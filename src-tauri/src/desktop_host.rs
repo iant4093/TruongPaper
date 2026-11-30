@@ -3429,6 +3429,11 @@ fn run_renderer(
         return RunEnd::SetupFailed;
     }
     host.set_live_renderer_attached(true);
+    // A restarted renderer (GPU change, lost device, recovery) attaches its surfaces on top:
+    // put Web / Video / Application wallpapers that are still running back above them.
+    crate::wallpaper_webview::reattach_all();
+    #[cfg(target_os = "windows")]
+    host.reattach_applications(&live_monitors_cached(app));
     tracing::info!(
         "desktop renderer attached to {} monitor(s) ({:?})",
         monitors.len(),

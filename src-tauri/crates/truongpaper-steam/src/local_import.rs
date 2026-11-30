@@ -101,13 +101,30 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Replaces `<local_root>/<folder>` with the staged copy.
+/// Replaces `<local_root>/<folder>` with the staged copy. An earlier import is moved aside
+/// first and deleted only after the new copy is in place: deleting it in place could stop half
+/// way (a file still in use on screen on Windows) and leave a broken wallpaper.
 fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
     let dest = local_root.join(folder);
-    if dest.exists() {
-        fs::remove_dir_all(&dest).context("Could not replace the earlier import")?;
+    let previous = if dest.exists() {
+        let aside = local_root.join(format!(".{folder}.previous"));
+        let _ = fs::remove_dir_all(&aside);
+        fs::rename(&dest, &aside).context(
+            "Could not replace the earlier import. If it is on screen, switch to another wallpaper and import again",
+        )?;
+        Some(aside)
+    } else {
+        None
+    };
+    if let Err(err) = fs::rename(staging, &dest) {
+        if let Some(aside) = &previous {
+            let _ = fs::rename(aside, &dest);
+        }
+        return Err(err).context("Could not finish the import");
     }
-    fs::rename(staging, &dest).context("Could not finish the import")?;
+    if let Some(aside) = previous {
+        let _ = fs::remove_dir_all(aside);
+    }
     Ok(dest)
 }
 
@@ -218,6 +235,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn importing_the_same_folder_again_replaces_it_cleanly() {
+        let base = tmp("reimport");
+        let src = base.join("Scene");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"title":"One","type":"scene"}"#,
+        )
+        .unwrap();
+        fs::write(src.join("old.bin"), [1u8; 4]).unwrap();
+        let root = base.join("local");
+        let first = import_local(&src, &root).unwrap();
+        fs::remove_file(src.join("old.bin")).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"title":"Two","type":"scene"}"#,
+        )
+        .unwrap();
+        let second = import_local(&src, &root).unwrap();
+        assert_eq!(first.wallpaper_id, second.wallpaper_id);
+        let dir = PathBuf::from(&second.install_dir);
+        assert!(!dir.join("old.bin").exists());
+        // Only the new copy is left: no moved-aside folder and no extra library item.
+        let left: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(scan_local_root(&root).len(), 1);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -109,6 +109,7 @@ struct OcclusionProbe {
     desktop: Option<truongpaper_platform::win_desktop::DesktopHandles>,
     monitors: Vec<truongpaper_platform::win_desktop::Win32MonitorDesc>,
     setup_attempts: u32,
+    last_setup: Option<std::time::Instant>,
 }
 
 #[cfg(target_os = "windows")]
@@ -118,6 +119,7 @@ impl OcclusionProbe {
             desktop: None,
             monitors: Vec::new(),
             setup_attempts: 0,
+            last_setup: None,
         }
     }
 
@@ -131,8 +133,12 @@ impl OcclusionProbe {
                 self.desktop = None;
                 self.setup_attempts = 0;
             }
-            if self.desktop.is_none() && self.setup_attempts < 5 {
-                self.setup_attempts += 1;
+            if self.desktop.is_none()
+                && crate::desktop_host::desktop_lookup_due(
+                    &mut self.setup_attempts,
+                    &mut self.last_setup,
+                )
+            {
                 self.desktop = truongpaper_platform::win_desktop::setup_desktop_layer();
             }
             self.monitors = truongpaper_platform::win_desktop::enumerate_monitors_win32();

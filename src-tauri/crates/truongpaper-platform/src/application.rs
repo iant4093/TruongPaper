@@ -484,6 +484,48 @@ mod imp {
             self.shared.suspended.load(Ordering::Acquire)
         }
 
+        /// Checks that the window is still behind the desktop icons on its monitor (Explorer
+        /// can move or drop its desktop window after sign-in or a restart) and fixes it on a
+        /// helper thread when not. The check itself only reads window state, so it never
+        /// blocks on the wallpaper's process.
+        pub fn keep_in_place(&self) {
+            let s = &self.shared;
+            if s.stopped.load(Ordering::Acquire) || s.suspended.load(Ordering::Acquire) {
+                return;
+            }
+            let Some(h) = *s.hwnd.lock() else {
+                return;
+            };
+            let hwnd = HWND(h as *mut _);
+            let rect = s.rect.lock().to_rect();
+            // SAFETY: read-only queries; they accept any handle value.
+            let (exists, attached, placed) = unsafe {
+                let mut current = RECT::default();
+                (
+                    IsWindow(Some(hwnd)).as_bool(),
+                    GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()),
+                    GetWindowRect(hwnd, &mut current).is_ok() && current == rect,
+                )
+            };
+            if !exists || (attached && placed) {
+                return;
+            }
+            on_helper_thread(&self.shared, move |s| {
+                // Window handles are not `Send`: rebuild it from the raw value.
+                let hwnd = HWND(h as *mut _);
+                if attached {
+                    let _guard = s.attach_lock.lock();
+                    if !s.stopped.load(Ordering::Acquire) && !s.suspended.load(Ordering::Acquire) {
+                        // SAFETY: a window of the wallpaper's process; may block, hence the
+                        // helper thread.
+                        unsafe { crate::win_desktop::keep_over_monitor(hwnd, rect) };
+                    }
+                } else {
+                    s.attach();
+                }
+            });
+        }
+
         /// Suspends (`true`) or resumes every process of the job. Repeated calls with the same
         /// state are no-ops (suspend counts would stack otherwise).
         pub fn set_suspended(&self, suspend: bool) {

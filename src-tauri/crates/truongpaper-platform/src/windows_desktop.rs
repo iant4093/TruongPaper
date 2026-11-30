@@ -257,7 +257,8 @@ pub unsafe fn attach_hwnd_to_desktop(
             SWP_NOACTIVATE,
         );
 
-        // Ensure WorkerW stays at the very bottom of Progman's children
+        // Ensure WorkerW stays at the very bottom of Progman's children. Explorer's window:
+        // asynchronous, so a hung Explorer cannot block the calling (often the UI) thread.
         let _ = SetWindowPos(
             desktop.worker_w,
             Some(HWND_BOTTOM),
@@ -265,7 +266,7 @@ pub unsafe fn attach_hwnd_to_desktop(
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
         // NOTE: never SPI_SETDESKWALLPAPER here; on 24H2 it destroys the child WorkerW.
     } else {

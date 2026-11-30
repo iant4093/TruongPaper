@@ -70,6 +70,8 @@ pub const EVENT_WALLPAPER_LOADED: &str = "wallpaper://loaded";
 /// Span mode is on but this wallpaper cannot span (Web / Video / Application): it stays on its
 /// own display. `{ monitorId, wallpaperId, message }`; Span applies to photos and scenes.
 pub const EVENT_SPAN_UNSUPPORTED: &str = "wallpaper://span-unsupported";
+/// Displays were added, removed or changed size: the UI reloads its display list. No payload.
+pub const EVENT_MONITORS_CHANGED: &str = "monitors://changed";
 /// First delay before the render thread retries after a setup failure / panic.
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// Longest delay between render thread restarts.
@@ -799,6 +801,22 @@ fn scene_cursor_sample(
 // Cursor polling
 // ---------------------------------------------------------------------------------------------
 
+/// Whether to look for Explorer's desktop window again: on each of the first few calls, then
+/// every 10 s. Explorer can take longer than a few tries to start at sign-in or after a crash,
+/// and giving up would leave Smart Pause and cursor input off for the whole session.
+pub fn desktop_lookup_due(attempts: &mut u32, last_try: &mut Option<Instant>) -> bool {
+    const QUICK_TRIES: u32 = 5;
+    const RETRY_EVERY: Duration = Duration::from_secs(10);
+    let now = Instant::now();
+    let due = *attempts < QUICK_TRIES
+        || last_try.is_none_or(|t| now.saturating_duration_since(t) >= RETRY_EVERY);
+    if due {
+        *attempts = attempts.saturating_add(1);
+        *last_try = Some(now);
+    }
+    due
+}
+
 /// Polls the desktop cursor for one monitor. The desktop windows ignore mouse
 /// events, so positions are read from the OS.
 #[derive(Default)]
@@ -807,6 +825,8 @@ pub struct CursorPoller {
     desktop: Option<truongpaper_platform::win_desktop::DesktopHandles>,
     #[cfg(target_os = "windows")]
     setup_attempts: u32,
+    #[cfg(target_os = "windows")]
+    last_setup: Option<Instant>,
 }
 
 impl CursorPoller {
@@ -849,8 +869,9 @@ impl CursorPoller {
             self.desktop = None;
             self.setup_attempts = 0;
         }
-        if self.desktop.is_none() && self.setup_attempts < 5 {
-            self.setup_attempts += 1;
+        if self.desktop.is_none()
+            && desktop_lookup_due(&mut self.setup_attempts, &mut self.last_setup)
+        {
             // SAFETY: plain Win32 window lookups.
             self.desktop = unsafe { truongpaper_platform::win_desktop::setup_desktop_layer() };
         }
@@ -1126,6 +1147,9 @@ mod platform {
         /// `TaskbarCreated` arrived: every window must be attached to the new desktop.
         explorer_restarted: bool,
         last_position_check: Instant,
+        /// A surface window was found destroyed or detached by the periodic check: report a
+        /// change so the render loop rebuilds (see [`Self::take_rebuild_required`]).
+        lost_found: bool,
     }
 
     unsafe extern "system" fn surface_wndproc(
@@ -1148,6 +1172,7 @@ mod platform {
                 events: rx,
                 explorer_restarted: false,
                 last_position_check: Instant::now(),
+                lost_found: false,
             }
         }
 
@@ -1307,7 +1332,7 @@ mod platform {
 
         /// `true` after explorer.exe restarted (TaskbarCreated) or the display topology changed.
         pub fn take_changed(&mut self) -> bool {
-            let mut changed = false;
+            let mut changed = std::mem::take(&mut self.lost_found);
             while let Ok(event) = self.events.try_recv() {
                 changed = true;
                 if matches!(event, DesktopLifecycleEvent::ExplorerRestarted) {
@@ -1333,6 +1358,18 @@ mod platform {
                 return;
             }
             self.last_position_check = Instant::now();
+            // Something else (a Windows wallpaper or slideshow change on 24H2) can destroy the
+            // desktop layer under the windows without any display or Explorer event.
+            // SAFETY: read-only checks of window handles.
+            let lost = self.hwnds.iter().any(|(_, hwnd, _)| unsafe {
+                !IsWindow(Some(*hwnd)).as_bool()
+                    || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
+            });
+            if lost {
+                tracing::info!("a wallpaper surface lost its desktop window; rebuilding");
+                self.lost_found = true;
+                return;
+            }
             for (id, hwnd, rect) in &self.hwnds {
                 // SAFETY: windows created by this thread in `create`.
                 if unsafe { win_desktop::keep_over_monitor(*hwnd, *rect) } {
@@ -3505,6 +3542,7 @@ fn run_renderer(
                 for id in &restore_ids {
                     crate::scheduler::note_monitor_disconnected(id);
                 }
+                let _ = app.emit(EVENT_MONITORS_CHANGED, ());
                 host.set_live_renderer_attached(!monitors.is_empty());
                 crate::wallpaper_webview::reattach_all();
                 #[cfg(target_os = "windows")]
@@ -3781,6 +3819,18 @@ fn run_renderer(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_lookup_keeps_retrying_slowly_after_the_quick_tries() {
+        let (mut attempts, mut last) = (0, None);
+        for _ in 0..5 {
+            assert!(desktop_lookup_due(&mut attempts, &mut last));
+        }
+        assert!(!desktop_lookup_due(&mut attempts, &mut last));
+        last = Some(Instant::now() - Duration::from_secs(11));
+        assert!(desktop_lookup_due(&mut attempts, &mut last));
+        assert!(!desktop_lookup_due(&mut attempts, &mut last));
+    }
+
     #[test]
     fn property_reload_is_debounced() {
         use std::time::{Duration, Instant};

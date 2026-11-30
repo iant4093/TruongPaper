@@ -556,6 +556,29 @@ impl WallpaperHost {
     /// display no longer counts towards `audio_demand` or other aggregate queries.
     pub fn retain_monitors(&self, connected: &[String]) {
         self.monitors.lock().retain(|id, _| connected.contains(id));
+        #[cfg(target_os = "windows")]
+        {
+            // An unplugged display's Application wallpaper would keep running unseen (or sit
+            // over another display): stop it, off this thread (`stop` waits for the exit).
+            let gone: Vec<_> = {
+                let mut apps = self.applications.lock();
+                let ids: Vec<String> = apps
+                    .keys()
+                    .filter(|id| !connected.contains(id))
+                    .cloned()
+                    .collect();
+                ids.into_iter().filter_map(|id| apps.remove(&id)).collect()
+            };
+            if !gone.is_empty() {
+                let _ = std::thread::Builder::new()
+                    .name("truongpaper-app-stop".into())
+                    .spawn(move || {
+                        for mut process in gone {
+                            process.stop();
+                        }
+                    });
+            }
+        }
         self.pending_photos
             .lock()
             .retain(|id, _| connected.contains(id));
@@ -663,6 +686,14 @@ impl WallpaperHost {
         for (id, process) in self.applications.lock().iter() {
             let rect = live.iter().find(|m| &m.id == id).map(application_rect);
             process.reattach(rect);
+        }
+    }
+
+    /// Puts Application wallpaper windows that Explorer moved or dropped back on their display.
+    #[cfg(target_os = "windows")]
+    pub fn keep_applications_in_place(&self) {
+        for process in self.applications.lock().values() {
+            process.keep_in_place();
         }
     }
 

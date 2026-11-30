@@ -923,8 +923,27 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
     }
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsWindow};
         for (label, rect) in placed {
             let Some(window) = handle.get_webview_window(&label) else {
+                // Destroyed with Explorer's desktop window: drop it so the scheduler shows the
+                // display's wallpaper again instead of leaving the Windows wallpaper there.
+                let gone = {
+                    let mut windows = WINDOWS.lock();
+                    let id = windows
+                        .iter()
+                        .find(|(_, w)| w.label == label)
+                        .map(|(id, _)| id.clone());
+                    id.inspect(|id| {
+                        windows.remove(id);
+                    })
+                };
+                if let Some(id) = gone {
+                    tracing::info!(
+                        "wallpaper window {label} is gone; showing {id}'s wallpaper again"
+                    );
+                    crate::scheduler::note_monitor_disconnected(&id);
+                }
                 continue;
             };
             let Ok(hwnd) = window.hwnd() else {
@@ -932,6 +951,23 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
             };
             let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
             // SAFETY: `hwnd` is a window of this process, used on the main thread.
+            let attached =
+                unsafe { GetParent(hwnd).is_ok_and(|parent| IsWindow(Some(parent)).as_bool()) };
+            if !attached {
+                // Every registered window is attached right away, so this one lost (or never
+                // got) its desktop layer: Explorer restarted or was still starting.
+                tracing::info!(
+                    "wallpaper window {label} is not on the desktop; attaching it again"
+                );
+                let (x, y) = (rect.left, rect.top);
+                let (w, h) = (
+                    (rect.right - x).max(1) as u32,
+                    (rect.bottom - y).max(1) as u32,
+                );
+                attach_to_desktop(&handle, window, (x, y, w, h));
+                continue;
+            }
+            // SAFETY: as above.
             if unsafe { truongpaper_platform::win_desktop::keep_over_monitor(hwnd, rect) } {
                 tracing::info!("wallpaper window {label} had moved off its display; moved back");
             }
@@ -1153,6 +1189,8 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
         // list is shared and cached, so this is a cheap comparison between refreshes.
         if display_check_at.is_none_or(|t| t.elapsed() >= GEOMETRY_REFRESH) {
             follow_display_changes(&app);
+            #[cfg(target_os = "windows")]
+            host.keep_applications_in_place();
             display_check_at = Some(Instant::now());
         }
 

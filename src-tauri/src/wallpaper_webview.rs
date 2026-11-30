@@ -921,9 +921,28 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
     if placed.is_empty() {
         return;
     }
+    use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsWindow};
+    let attached = |hwnd: windows::Win32::Foundation::HWND| {
+        // SAFETY: read-only queries; they accept any handle value.
+        unsafe { GetParent(hwnd).is_ok_and(|parent| IsWindow(Some(parent)).as_bool()) }
+    };
+    // Looked up here on the bridge thread, not on the UI thread: it messages Explorer, which
+    // may be starting or hung exactly when windows lost their desktop.
+    let any_unattached = placed.iter().any(|(label, _)| {
+        app.get_webview_window(label)
+            .and_then(|w| w.hwnd().ok())
+            .is_some_and(|h| !attached(windows::Win32::Foundation::HWND(h.0)))
+    });
+    struct SendDesktop(truongpaper_platform::win_desktop::DesktopHandles);
+    // SAFETY: plain window handles, only used on the main thread below.
+    unsafe impl Send for SendDesktop {}
+    let desktop = any_unattached
+        // SAFETY: plain Win32 window lookups.
+        .then(|| unsafe { truongpaper_platform::win_desktop::setup_desktop_layer() })
+        .flatten()
+        .map(SendDesktop);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsWindow};
         for (label, rect) in placed {
             let Some(window) = handle.get_webview_window(&label) else {
                 // Destroyed with Explorer's desktop window: drop it so the scheduler shows the
@@ -950,21 +969,21 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
                 continue;
             };
             let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
-            // SAFETY: `hwnd` is a window of this process, used on the main thread.
-            let attached =
-                unsafe { GetParent(hwnd).is_ok_and(|parent| IsWindow(Some(parent)).as_bool()) };
-            if !attached {
+            if !attached(hwnd) {
                 // Every registered window is attached right away, so this one lost (or never
-                // got) its desktop layer: Explorer restarted or was still starting.
-                tracing::info!(
-                    "wallpaper window {label} is not on the desktop; attaching it again"
-                );
-                let (x, y) = (rect.left, rect.top);
-                let (w, h) = (
-                    (rect.right - x).max(1) as u32,
-                    (rect.bottom - y).max(1) as u32,
-                );
-                attach_to_desktop(&handle, window, (x, y, w, h));
+                // got) its desktop layer: Explorer restarted or was still starting. Without a
+                // desktop yet, the next check tries again.
+                if let Some(desktop) = &desktop {
+                    tracing::info!(
+                        "wallpaper window {label} is not on the desktop; attaching it again"
+                    );
+                    // SAFETY: a window of this process on the main thread; fresh handles.
+                    unsafe {
+                        truongpaper_platform::win_desktop::attach_hwnd_to_desktop(
+                            hwnd, &desktop.0, rect,
+                        );
+                    }
+                }
                 continue;
             }
             // SAFETY: as above.

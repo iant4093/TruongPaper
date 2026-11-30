@@ -117,14 +117,15 @@ pub unsafe fn setup_desktop_layer() -> Option<DesktopHandles> {
     let ex_style = GetWindowLongPtrW(progman, GWL_EXSTYLE) as u32;
     let is_raised_layered_desktop = (ex_style & WS_EX_NOREDIRECTIONBITMAP.0) != 0;
 
-    // Spawn WorkerW behind desktop icons
+    // Spawn WorkerW behind desktop icons. A hung Explorer answers at once instead of costing
+    // the caller (sometimes the UI thread) the whole timeout.
     let mut result: usize = 0;
     let _ = SendMessageTimeoutW(
         progman,
         WM_SPAWN_WORKERW,
         WPARAM(0xD),
         LPARAM(0x1),
-        SMTO_NORMAL,
+        SMTO_NORMAL | SMTO_ABORTIFHUNG,
         1000,
         Some(&mut result as *mut usize),
     );

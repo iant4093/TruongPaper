@@ -511,16 +511,26 @@ mod imp {
                 return;
             }
             on_helper_thread(&self.shared, move |s| {
+                // An attach (or an earlier pass stuck on a hung window) is running: leave it
+                // to that one rather than piling up threads.
+                let Some(guard) = s.attach_lock.try_lock() else {
+                    return;
+                };
+                if s.stopped.load(Ordering::Acquire) || s.suspended.load(Ordering::Acquire) {
+                    return;
+                }
                 // Window handles are not `Send`: rebuild it from the raw value.
                 let hwnd = HWND(h as *mut _);
-                if attached {
-                    let _guard = s.attach_lock.lock();
-                    if !s.stopped.load(Ordering::Acquire) && !s.suspended.load(Ordering::Acquire) {
-                        // SAFETY: a window of the wallpaper's process; may block, hence the
-                        // helper thread.
-                        unsafe { crate::win_desktop::keep_over_monitor(hwnd, rect) };
-                    }
+                // Checked again under the lock: an attach may have finished meanwhile.
+                // SAFETY: read-only queries.
+                let attached_now =
+                    unsafe { GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()) };
+                if attached_now {
+                    // SAFETY: a window of the wallpaper's process; may block, hence the
+                    // helper thread (the lock keeps later passes from waiting behind it).
+                    unsafe { crate::win_desktop::keep_over_monitor(hwnd, rect) };
                 } else {
+                    drop(guard);
                     s.attach();
                 }
             });

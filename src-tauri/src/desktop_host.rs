@@ -1366,8 +1366,16 @@ mod platform {
                     || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
             });
             if lost {
-                tracing::info!("a wallpaper surface lost its desktop window; rebuilding");
-                self.lost_found = true;
+                // While Explorer is down (crash or restart) there is nothing to rebuild into:
+                // its TaskbarCreated message triggers the rebuild when it is back.
+                // SAFETY: a plain window lookup.
+                let explorer_up = unsafe {
+                    FindWindowW(w!("Progman"), PCWSTR::null()).is_ok_and(|h| !h.0.is_null())
+                };
+                if explorer_up {
+                    tracing::info!("a wallpaper surface lost its desktop window; rebuilding");
+                    self.lost_found = true;
+                }
                 return;
             }
             for (id, hwnd, rect) in &self.hwnds {

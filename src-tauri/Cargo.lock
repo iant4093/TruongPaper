@@ -6466,6 +6466,7 @@ name = "truongpaper-steam"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "flate2",
  "keyvalues-parser",
  "notify",
  "parking_lot",

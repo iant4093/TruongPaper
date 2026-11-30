@@ -1,0 +1,324 @@
+//! DepotDownloader's remembered Steam logins (`-remember-password`).
+//!
+//! DepotDownloader 3.4 keeps them in `account.config`, a raw-deflate protobuf-net
+//! `AccountSettingsStore` in .NET's per-user IsolatedStorage (outside TruongPaper's data
+//! folder, so uninstalling or signing out of TruongPaper left it behind):
+//!
+//! - field 2: `ContentServerPenalty` (`map<string, int32>`)
+//! - field 4: `LoginTokens` (`map<string, string>`, account name -> refresh token, keys
+//!   compared case-insensitively)
+//! - field 5: `GuardData` (`map<string, string>`, account name -> Steam Guard data)
+//!
+//! While a token exists for an account, DepotDownloader logs in with it and never asks for a
+//! password, so after "Sign out" any password "worked" for that account name. Signing out
+//! removes the account's entries; everything else in the file is kept byte for byte.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+const LOGIN_TOKENS: u64 = 4;
+const GUARD_DATA: u64 = 5;
+/// Largest `account.config` read (real files are a few KB).
+const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_varint(b: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *b.get(*at)?;
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// One top-level field: number, and the byte range of the whole field (tag included).
+struct Field {
+    number: u64,
+    raw: std::ops::Range<usize>,
+    /// Payload of a length-delimited field.
+    body: Option<std::ops::Range<usize>>,
+}
+
+/// Splits a protobuf message into its fields; `None` when it is not valid protobuf.
+fn fields(b: &[u8]) -> Option<Vec<Field>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < b.len() {
+        let start = at;
+        let tag = read_varint(b, &mut at)?;
+        let (number, wire) = (tag >> 3, tag & 7);
+        if number == 0 {
+            return None;
+        }
+        let body = match wire {
+            0 => {
+                read_varint(b, &mut at)?;
+                None
+            }
+            1 => {
+                at = at.checked_add(8).filter(|&e| e <= b.len())?;
+                None
+            }
+            2 => {
+                let len = usize::try_from(read_varint(b, &mut at)?).ok()?;
+                let end = at.checked_add(len).filter(|&e| e <= b.len())?;
+                let body = at..end;
+                at = end;
+                Some(body)
+            }
+            5 => {
+                at = at.checked_add(4).filter(|&e| e <= b.len())?;
+                None
+            }
+            _ => return None,
+        };
+        out.push(Field {
+            number,
+            raw: start..at,
+            body,
+        });
+    }
+    Some(out)
+}
+
+/// Key (field 1) of a map entry.
+fn entry_key(entry: &[u8]) -> Option<String> {
+    let f = fields(entry)?;
+    let key = f.iter().find(|f| f.number == 1)?.body.clone()?;
+    String::from_utf8(entry[key].to_vec()).ok()
+}
+
+/// `store` without the entries of `account` in the maps `remove` (field numbers). `None` when
+/// `store` is not an `AccountSettingsStore` or holds nothing for `account`.
+fn without_account(store: &[u8], account: &str, remove: &[u64]) -> Option<Vec<u8>> {
+    let parsed = fields(store)?;
+    // Only fields the format has: anything else means this is some other program's file.
+    if parsed
+        .iter()
+        .any(|f| ![2, 4, 5].contains(&f.number) || f.body.is_none())
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(store.len());
+    let mut removed = false;
+    for f in &parsed {
+        let drop = remove.contains(&f.number)
+            && f.body
+                .clone()
+                .and_then(|body| entry_key(&store[body]))
+                .is_some_and(|key| key.eq_ignore_ascii_case(account));
+        if drop {
+            removed = true;
+        } else {
+            out.extend_from_slice(&store[f.raw.clone()]);
+        }
+    }
+    removed.then_some(out)
+}
+
+fn inflate(compressed: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    flate2::read::DeflateDecoder::new(compressed)
+        .take(MAX_STORE_BYTES)
+        .read_to_end(&mut out)
+        .ok()?;
+    Some(out)
+}
+
+fn deflate(raw: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder =
+        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(raw)?;
+    encoder.finish()
+}
+
+/// Folders .NET may use as the per-user IsolatedStorage root.
+fn isolated_storage_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            roots.push(PathBuf::from(local).join("IsolatedStorage"));
+        }
+    } else if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        // .NET 8+ on macOS, then older .NET / other Unix.
+        roots.push(home.join("Library/Application Support/IsolatedStorage"));
+        roots.push(home.join(".local/share/IsolatedStorage"));
+    }
+    roots
+}
+
+/// Every `account.config` under `root` (IsolatedStorage nests it 4 folders deep).
+fn store_files(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() && depth < 6 {
+                stack.push((path, depth + 1));
+            } else if kind.is_file() && entry.file_name() == "account.config" {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Removes `account` from the DepotDownloader store at `path`. `Ok(true)` when it changed.
+fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result<bool> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_STORE_BYTES {
+        return Ok(false);
+    }
+    let compressed = std::fs::read(path)?;
+    let Some(updated) = inflate(&compressed).and_then(|raw| without_account(&raw, account, remove))
+    else {
+        return Ok(false);
+    };
+    let packed = deflate(&updated)?;
+    // Written next to the file and renamed over it, so a crash never leaves half a store.
+    let tmp = path.with_extension("config.truongpaper-tmp");
+    std::fs::write(&tmp, packed)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(true)
+}
+
+fn forget(account: &str, remove: &[u64]) -> usize {
+    let account = account.trim();
+    if account.is_empty() {
+        return 0;
+    }
+    let mut changed = 0;
+    for root in isolated_storage_roots() {
+        for file in store_files(&root) {
+            match forget_in_file(&file, account, remove) {
+                Ok(true) => changed += 1,
+                Ok(false) => {}
+                Err(err) => tracing::warn!("could not update {}: {err}", file.display()),
+            }
+        }
+    }
+    changed
+}
+
+/// Sign out: removes the remembered login token and Steam Guard data of `account`, so the
+/// next sign-in needs the password again. Returns how many stores changed.
+pub fn forget_account(account: &str) -> usize {
+    forget(account, &[LOGIN_TOKENS, GUARD_DATA])
+}
+
+/// Before a password sign-in: drops only the login token (Steam Guard data stays, so no extra
+/// code prompt), so DepotDownloader really checks the password instead of reusing the token.
+pub fn forget_login_token(account: &str) -> usize {
+    forget(account, &[LOGIN_TOKENS])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    fn bytes_field(number: u64, body: &[u8], out: &mut Vec<u8>) {
+        varint(number << 3 | 2, out);
+        varint(body.len() as u64, out);
+        out.extend_from_slice(body);
+    }
+
+    fn string_entry(key: &str, value: &str) -> Vec<u8> {
+        let mut e = Vec::new();
+        bytes_field(1, key.as_bytes(), &mut e);
+        bytes_field(2, value.as_bytes(), &mut e);
+        e
+    }
+
+    fn penalty_entry(key: &str, value: u64) -> Vec<u8> {
+        let mut e = Vec::new();
+        bytes_field(1, key.as_bytes(), &mut e);
+        varint(2 << 3, &mut e);
+        varint(value, &mut e);
+        e
+    }
+
+    fn store() -> Vec<u8> {
+        let mut s = Vec::new();
+        bytes_field(2, &penalty_entry("cdn.example", 3), &mut s);
+        bytes_field(4, &string_entry("Ian_T", "token-ian"), &mut s);
+        bytes_field(4, &string_entry("other", "token-other"), &mut s);
+        bytes_field(5, &string_entry("ian_t", "guard-ian"), &mut s);
+        s
+    }
+
+    fn keys(s: &[u8], number: u64) -> Vec<String> {
+        fields(s)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.number == number)
+            .filter_map(|f| entry_key(&s[f.body.unwrap()]))
+            .collect()
+    }
+
+    #[test]
+    fn sign_out_removes_only_that_accounts_token_and_guard_data() {
+        let out = without_account(&store(), "IAN_t", &[LOGIN_TOKENS, GUARD_DATA]).unwrap();
+        assert_eq!(keys(&out, 4), ["other"]);
+        assert!(keys(&out, 5).is_empty());
+        assert_eq!(keys(&out, 2), ["cdn.example"]);
+    }
+
+    #[test]
+    fn password_sign_in_keeps_guard_data() {
+        let out = without_account(&store(), "ian_t", &[LOGIN_TOKENS]).unwrap();
+        assert_eq!(keys(&out, 4), ["other"]);
+        assert_eq!(keys(&out, 5), ["ian_t"]);
+    }
+
+    #[test]
+    fn other_files_and_unknown_accounts_are_left_alone() {
+        assert!(without_account(&store(), "nobody", &[LOGIN_TOKENS]).is_none());
+        // Some other program's file: unknown field number.
+        let mut other = Vec::new();
+        bytes_field(9, &string_entry("ian_t", "x"), &mut other);
+        assert!(without_account(&other, "ian_t", &[LOGIN_TOKENS]).is_none());
+        assert!(without_account(b"not protobuf \xff\xff", "ian_t", &[LOGIN_TOKENS]).is_none());
+    }
+
+    #[test]
+    fn file_round_trip_through_deflate() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a.b/c.d/Url.x/AssemFiles");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("account.config");
+        std::fs::write(&file, deflate(&store()).unwrap()).unwrap();
+        let unrelated = nested.join("other.config");
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        assert_eq!(store_files(dir.path()), std::slice::from_ref(&file));
+        assert!(forget_in_file(&file, "ian_t", &[LOGIN_TOKENS, GUARD_DATA]).unwrap());
+        let raw = inflate(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(keys(&raw, 4), ["other"]);
+        // Nothing left to remove: the file is not rewritten.
+        assert!(!forget_in_file(&file, "ian_t", &[LOGIN_TOKENS]).unwrap());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        assert!(!nested.join("account.config.truongpaper-tmp").exists());
+    }
+}

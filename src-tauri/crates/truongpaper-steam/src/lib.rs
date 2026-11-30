@@ -1,6 +1,7 @@
 //! `truongpaper-steam`: Steam Workshop URL/ID parser, `ISteamRemoteStorage` metadata client,
 //! `DepotDownloader` v3.4.0 sidecar controller, and local Steam `431960` folder sync.
 
+pub mod account_store;
 pub mod browse;
 pub use browse::{browse_workshop, WorkshopBrowsePage, WorkshopBrowseQuery};
 

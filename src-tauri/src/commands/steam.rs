@@ -800,6 +800,13 @@ pub async fn steam_login_credentials(
 ) -> Result<String, String> {
     validate_password(&password).map_err(|e| e.to_string())?;
     let args = password_login_args(&username).map_err(|e| e.to_string())?;
+    // A token DepotDownloader remembered for this account would be used instead of the
+    // password, so a wrong password would "work". Drop it so the password is really checked.
+    let account = username.trim().to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        truongpaper_steam::account_store::forget_login_token(&account)
+    })
+    .await;
     let run = run_sidecar(
         &state.steam,
         args,
@@ -838,6 +845,16 @@ pub async fn steam_submit_2fa_code(state: State<'_, AppState>, code: String) -> 
 #[tauri::command]
 pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     state.steam.abort_all();
+    // DepotDownloader keeps its own remembered login outside TruongPaper's data: without
+    // removing it, the account stayed usable (any password worked) after signing out.
+    if let Some(account) = state.steam.account() {
+        let removed = tokio::task::spawn_blocking(move || {
+            truongpaper_steam::account_store::forget_account(&account)
+        })
+        .await
+        .unwrap_or(0);
+        tracing::info!("signed out of Steam; removed the saved login from {removed} store(s)");
+    }
     state.steam.set_account(None)?;
     // Remove a copy left by older builds without reading it first (a read can prompt).
     let _ = VAULT.clear_all();

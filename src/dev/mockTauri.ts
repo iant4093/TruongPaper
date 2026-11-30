@@ -296,6 +296,7 @@ export function createMockBackend(
     photoShowAlbum: false,
     photoShowExif: false,
     photoCaptionByMonitor: {},
+    photoSchemeColor: '',
   };
 
   const current1 = makePhoto({ isFavorite: true, lastShownAt: Date.now() - 300_000 });

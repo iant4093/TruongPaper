@@ -85,7 +85,9 @@ pub async fn settings_update(
         crate::commands::photo::refresh_photo_captions(&app);
     }
 
-    if before.adjust_windows_color != after.adjust_windows_color {
+    if before.adjust_windows_color != after.adjust_windows_color
+        || before.photo_scheme_color != after.photo_scheme_color
+    {
         crate::accent::refresh(&app);
     }
 

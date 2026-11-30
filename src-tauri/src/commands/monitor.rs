@@ -666,6 +666,7 @@ pub(crate) async fn show_photo(
             let source = set_photo_host_source(state, monitor_id)?;
             crate::commands::photo::set_host_caption(app, state, &item);
             if !on_screen {
+                crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
                 state.host.set_photo(monitor_id, path, decoded);
             }
             let _ = app.emit(
@@ -690,6 +691,7 @@ pub(crate) async fn show_photo(
                         crate::commands::photo::decode_for_desktop(&state.host, &path).await;
                     set_photo_host_source(state, monitor_id)?;
                     crate::commands::photo::set_host_caption(app, state, &item);
+                    crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
                     state.host.set_photo(monitor_id, path, decoded);
                     return Ok(());
                 }

@@ -147,9 +147,9 @@ impl PhotoServiceState {
         let source = if let Some(state) = app.try_state::<AppState>() {
             let source = set_photo_host_source(&state, monitor_id)?;
             set_host_caption(app, &state, item);
-            state
-                .host
-                .set_photo(monitor_id, PathBuf::from(&item.file_path), decoded);
+            let path = PathBuf::from(&item.file_path);
+            crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+            state.host.set_photo(monitor_id, path, decoded);
             source
         } else {
             WallpaperSource::PhotoApi

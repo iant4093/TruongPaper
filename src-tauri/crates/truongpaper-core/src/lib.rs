@@ -473,6 +473,11 @@ pub struct AppSettings {
     /// `photo_show_time` / `photo_show_album` / `photo_show_exif`.
     #[serde(default)]
     pub photo_caption_by_monitor: std::collections::BTreeMap<String, PhotoCaptionParts>,
+    /// Windows accent color while the primary display shows photos (with
+    /// `adjust_windows_color` on): `""` leaves it alone, `"auto"` matches each photo, or a
+    /// `"#rrggbb"` color.
+    #[serde(default)]
+    pub photo_scheme_color: String,
 }
 
 /// Which parts of the photo caption one display shows.
@@ -555,6 +560,7 @@ impl Default for AppSettings {
             photo_show_album: false,
             photo_show_exif: false,
             photo_caption_by_monitor: Default::default(),
+            photo_scheme_color: String::new(),
         }
     }
 }

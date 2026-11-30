@@ -23,6 +23,8 @@ import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIO
 import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
+import { ColorPicker, normalizeHex } from '../ColorPicker';
+import { isWindowsPlatform } from '../WindowControls';
 import { PhotoTransitionControls } from '../SourceDetails';
 
 const MIN_CACHE = 100 * MB;
@@ -128,6 +130,37 @@ export const CaptionControls: React.FC<{
       {toggle('album', 'Album name')}
       {toggle('exif', 'Camera settings', "Camera, lens, aperture, shutter and ISO from the photo's EXIF.")}
     </>
+  );
+};
+
+/** Starting color when "Custom color" is picked (the Windows default blue). */
+const DEFAULT_PHOTO_SCHEME_COLOR = '#0078D4';
+
+/** Windows: the accent color while the primary display shows photos (they have no scheme color). */
+export const PhotoSchemeColorControls: React.FC<{
+  settings: AppSettings | null;
+  onChange: (patch: Partial<AppSettings>) => void;
+}> = ({ settings, onChange }) => {
+  const raw = settings?.photoSchemeColor ?? '';
+  const custom = normalizeHex(raw);
+  const mode = raw === 'auto' ? 'auto' : custom ? 'custom' : '';
+  const turnedOff = settings?.adjustWindowsColor === false;
+  return (
+    <div className="settings-field" style={{ marginTop: 12 }}>
+      <span>Windows color</span>
+      <Dropdown<string> label="Windows color for photos" value={mode}
+        options={[['', 'Don’t change'], ['auto', 'Match each photo'], ['custom', 'Custom color']]}
+        onChange={(next) => onChange({ photoSchemeColor: next === 'custom' ? custom ?? DEFAULT_PHOTO_SCHEME_COLOR : next })} />
+      {mode === 'custom' && (
+        <ColorPicker label="Color" value={custom ?? DEFAULT_PHOTO_SCHEME_COLOR}
+          onChange={(hex) => onChange({ photoSchemeColor: hex })} />
+      )}
+      <span className="view-subtitle">
+        {turnedOff
+          ? 'Turned off in Settings › Windows color.'
+          : 'The accent color Windows uses while the main display shows photos.'}
+      </span>
+    </div>
   );
 };
 
@@ -376,6 +409,12 @@ export const PhotosApiView: React.FC = () => {
           monitors={monitors}
           onChange={(patch) => void runPhotoAction(() => updateSettings(patch))}
         />
+        {isWindowsPlatform() && (
+          <PhotoSchemeColorControls
+            settings={settings}
+            onChange={(patch) => void runPhotoAction(() => updateSettings(patch))}
+          />
+        )}
       </div>
 
       {/* Browse Official Album Catalog Drawer */}

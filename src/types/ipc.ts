@@ -260,6 +260,8 @@ export interface AppSettings {
   photoShowExif?: boolean;
   /** Photo caption per display (`monitorId -> parts`); displays without an entry use the three above. */
   photoCaptionByMonitor?: Record<string, PhotoCaptionParts>;
+  /** Windows accent color while the primary display shows photos: `''` leaves it alone, `'auto'` matches each photo, or `#rrggbb`. */
+  photoSchemeColor?: string;
 }
 
 /** Which parts of the photo caption one display shows. */

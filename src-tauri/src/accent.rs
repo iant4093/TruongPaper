@@ -1,10 +1,88 @@
 //! "Adjust Windows color" (Wallpaper Engine parity): the wallpaper on the primary display
 //! sets the Windows accent color from its `schemecolor` property, on apply and whenever the
-//! user changes that property. Settings > Windows color turns it off.
+//! user changes that property. Photos have no scheme color: Photography > Windows color picks
+//! one (a fixed color, or one matched to each photo). Settings > Windows color turns it off.
 //! Other platforms have no settable accent color, so this does nothing there.
 
 use crate::models::WallpaperItem;
 use serde_json::Value;
+
+/// `AppSettings::photo_scheme_color`: the accent color while the primary display shows photos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhotoSchemeColor {
+    /// `""`: photos leave the accent color alone.
+    Unchanged,
+    /// `"auto"`: the most common vivid color of each photo.
+    Auto,
+    /// `"#rrggbb"`.
+    Fixed([u8; 3]),
+}
+
+impl PhotoSchemeColor {
+    /// Anything unrecognized is [`PhotoSchemeColor::Unchanged`].
+    pub fn parse(raw: &str) -> Self {
+        let raw = raw.trim();
+        if raw.eq_ignore_ascii_case("auto") {
+            return Self::Auto;
+        }
+        let hex = raw.strip_prefix('#').unwrap_or(raw);
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0);
+            return Self::Fixed([channel(0), channel(2), channel(4)]);
+        }
+        Self::Unchanged
+    }
+
+    pub fn to_setting(self) -> String {
+        match self {
+            Self::Unchanged => String::new(),
+            Self::Auto => "auto".into(),
+            Self::Fixed([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+        }
+    }
+}
+
+/// Darkest brightest-channel value an accent picked from a photo keeps (a near-black accent
+/// makes the taskbar and title bars unreadable).
+const MIN_PHOTO_ACCENT_LEVEL: u32 = 96;
+
+/// The accent color of a photo (tightly packed RGBA): the average of the most common color
+/// group, where colorful pixels count more than grey ones, so a little vivid sky beats a
+/// large grey rock. Very dark results are brightened, keeping the hue. `None` for no pixels.
+pub fn photo_accent(width: u32, height: u32, rgba: &[u8]) -> Option<[u8; 3]> {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    // About 64 x 64 samples, whatever the image size.
+    let (step_x, step_y) = ((w / 64).max(1), (h / 64).max(1));
+    // 8 levels per channel; [weight, r, g, b] per group.
+    let mut groups = vec![[0u64; 4]; 512];
+    for y in (0..h).step_by(step_y) {
+        for x in (0..w).step_by(step_x) {
+            let i = (y * w + x) * 4;
+            let (r, g, b) = (rgba[i] as u64, rgba[i + 1] as u64, rgba[i + 2] as u64);
+            let chroma = r.max(g).max(b) - r.min(g).min(b);
+            let weight = 1 + chroma;
+            let group = &mut groups[((r >> 5) << 6 | (g >> 5) << 3 | (b >> 5)) as usize];
+            group[0] += weight;
+            group[1] += r * weight;
+            group[2] += g * weight;
+            group[3] += b * weight;
+        }
+    }
+    let best = groups.iter().max_by_key(|g| g[0]).filter(|g| g[0] > 0)?;
+    let mut rgb = [best[1] / best[0], best[2] / best[0], best[3] / best[0]].map(|c| c as u32);
+    let top = rgb.iter().copied().max().unwrap_or(0);
+    if top < MIN_PHOTO_ACCENT_LEVEL {
+        rgb = if top == 0 {
+            [MIN_PHOTO_ACCENT_LEVEL; 3]
+        } else {
+            rgb.map(|c| c * MIN_PHOTO_ACCENT_LEVEL / top)
+        };
+    }
+    Some(rgb.map(|c| c.min(255) as u8))
+}
 
 /// User property Wallpaper Engine reads the scheme color from.
 pub const SCHEME_COLOR_KEY: &str = "schemecolor";
@@ -23,15 +101,22 @@ pub fn scheme_color(item: &WallpaperItem) -> Option<[u8; 3]> {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::scheme_color;
+    use super::{photo_accent, scheme_color, PhotoSchemeColor};
     use crate::commands::monitor::live_monitors;
+    use crate::host::ActiveRuntime;
     use crate::models::WallpaperItem;
     use crate::state::AppState;
     use parking_lot::Mutex;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tauri::{AppHandle, Manager};
+    use truongpaper_renderer::RgbaImageData;
 
     /// Last color written, so re-applying the same wallpaper does not rebroadcast.
     static LAST: Mutex<Option<[u8; 3]>> = Mutex::new(None);
+    /// Bumped for every photo color request, so a slow background decode does not set the
+    /// color of a photo that is no longer on screen.
+    static PHOTO_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn enabled(state: &AppState) -> bool {
         state.settings.lock().adjust_windows_color
@@ -78,6 +163,69 @@ mod imp {
         }
     }
 
+    /// The photo at `path` is about to show on `monitor_id`; `decoded` is its display-sized
+    /// image when the caller already has it.
+    pub fn photo_shown(
+        app: &AppHandle,
+        monitor_id: &str,
+        path: &Path,
+        decoded: Option<&RgbaImageData>,
+    ) {
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        if !enabled(&state) || !is_primary(app, monitor_id) {
+            return;
+        }
+        photo_color(&state, path, decoded);
+    }
+
+    fn photo_color(state: &AppState, path: &Path, decoded: Option<&RgbaImageData>) {
+        let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let choice = PhotoSchemeColor::parse(&state.settings.lock().photo_scheme_color);
+        match choice {
+            PhotoSchemeColor::Unchanged => {}
+            PhotoSchemeColor::Fixed(rgb) => apply(rgb),
+            PhotoSchemeColor::Auto => {
+                if let Some(image) = decoded {
+                    if let Some(rgb) = photo_accent(image.width, image.height, &image.pixels) {
+                        apply(rgb);
+                    }
+                    return;
+                }
+                // No decoded image at hand: a small decode, off the caller's thread.
+                let path = path.to_path_buf();
+                let spawned = std::thread::Builder::new()
+                    .name("truongpaper-photo-accent".into())
+                    .spawn(move || {
+                        let small = crate::commands::photo::decode_photo_for_display(
+                            true,
+                            &path,
+                            Some((128, 128)),
+                        );
+                        let rgb = match small {
+                            Ok(Some(image)) => {
+                                photo_accent(image.width, image.height, &image.pixels)
+                            }
+                            Ok(None) => None,
+                            Err(err) => {
+                                tracing::debug!("photo accent: {err}");
+                                None
+                            }
+                        };
+                        if let Some(rgb) = rgb {
+                            if PHOTO_SEQ.load(Ordering::Acquire) == seq {
+                                apply(rgb);
+                            }
+                        }
+                    });
+                if let Err(err) = spawned {
+                    tracing::warn!("photo accent thread: {err}");
+                }
+            }
+        }
+    }
+
     /// Re-reads the primary display's wallpaper (after a property or settings change).
     pub fn refresh(app: &AppHandle) {
         let Some(state) = app.try_state::<AppState>() else {
@@ -90,11 +238,14 @@ mod imp {
         let Some(primary) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
             return;
         };
-        let Some(wallpaper_id) = state
-            .host
-            .monitor(&primary.id)
-            .and_then(|rt| rt.wallpaper_id)
-        else {
+        let Some(runtime) = state.host.monitor(&primary.id) else {
+            return;
+        };
+        if let ActiveRuntime::Photo { path: Some(path) } = &runtime.active {
+            photo_color(&state, path, None);
+            return;
+        }
+        let Some(wallpaper_id) = runtime.wallpaper_id else {
             return;
         };
         let row = crate::db::get_wallpaper(&state.db.lock(), &wallpaper_id);
@@ -114,14 +265,24 @@ mod imp {
 #[cfg(not(target_os = "windows"))]
 mod imp {
     use crate::models::WallpaperItem;
+    use std::path::Path;
     use tauri::AppHandle;
+    use truongpaper_renderer::RgbaImageData;
 
     pub fn wallpaper_applied(_app: &AppHandle, _monitor_id: &str, _item: &WallpaperItem) {}
+
+    pub fn photo_shown(
+        _app: &AppHandle,
+        _monitor_id: &str,
+        _path: &Path,
+        _decoded: Option<&RgbaImageData>,
+    ) {
+    }
 
     pub fn refresh(_app: &AppHandle) {}
 }
 
-pub use imp::{refresh, wallpaper_applied};
+pub use imp::{photo_shown, refresh, wallpaper_applied};
 
 #[cfg(test)]
 mod tests {
@@ -160,5 +321,49 @@ mod tests {
         user.insert("schemecolor".into(), json!("1 0 0"));
         assert_eq!(scheme_color(&item(project, user)), Some([255, 0, 0]));
         assert_eq!(scheme_color(&item(json!({}), Map::new())), None);
+    }
+
+    #[test]
+    fn photo_scheme_color_setting_round_trips() {
+        assert_eq!(PhotoSchemeColor::parse(""), PhotoSchemeColor::Unchanged);
+        assert_eq!(PhotoSchemeColor::parse(" AUTO "), PhotoSchemeColor::Auto);
+        assert_eq!(
+            PhotoSchemeColor::parse("#1E90fF"),
+            PhotoSchemeColor::Fixed([0x1e, 0x90, 0xff])
+        );
+        assert_eq!(
+            PhotoSchemeColor::parse("#12345"),
+            PhotoSchemeColor::Unchanged
+        );
+        assert_eq!(PhotoSchemeColor::parse("red"), PhotoSchemeColor::Unchanged);
+        assert_eq!(
+            PhotoSchemeColor::Fixed([0x1e, 0x90, 0xff]).to_setting(),
+            "#1e90ff"
+        );
+        assert_eq!(PhotoSchemeColor::Auto.to_setting(), "auto");
+        assert_eq!(PhotoSchemeColor::Unchanged.to_setting(), "");
+    }
+
+    fn solid(rgb: [u8; 3], width: u32, height: u32) -> Vec<u8> {
+        (0..width * height)
+            .flat_map(|_| [rgb[0], rgb[1], rgb[2], 255])
+            .collect()
+    }
+
+    #[test]
+    fn photo_accent_prefers_vivid_colors_and_avoids_black() {
+        // Mostly grey with a quarter of strong blue: the blue wins.
+        let mut px = solid([120, 120, 120], 100, 100);
+        for p in px.chunks_mut(4).take(2500) {
+            p[..3].copy_from_slice(&[20, 90, 230]);
+        }
+        let rgb = photo_accent(100, 100, &px).unwrap();
+        assert!(rgb[2] > 200 && rgb[0] < 40, "{rgb:?}");
+        // A near-black photo is brightened, keeping the hue.
+        let rgb = photo_accent(10, 10, &solid([30, 10, 10], 10, 10)).unwrap();
+        assert_eq!(u32::from(rgb[0]), MIN_PHOTO_ACCENT_LEVEL);
+        assert!(rgb[0] > rgb[1]);
+        assert_eq!(photo_accent(0, 0, &[]), None);
+        assert_eq!(photo_accent(10, 10, &[0; 4]), None);
     }
 }

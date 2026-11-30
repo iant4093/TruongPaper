@@ -132,6 +132,8 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if !crate::gpu_select::GpuPreference::is_valid_setting(&s.render_gpu) {
         s.render_gpu = truongpaper_core::DEFAULT_RENDER_GPU.into();
     }
+    s.photo_scheme_color =
+        crate::accent::PhotoSchemeColor::parse(&s.photo_scheme_color).to_setting();
     s
 }
 

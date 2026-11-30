@@ -288,12 +288,14 @@ globalThis.__WEColor = {
     const clear = (h) => { if (typeof h === 'function') h(); else timers.delete(h); };
     globalThis.engine.clearTimeout = clear;
     globalThis.engine.clearInterval = clear;
+    globalThis.__timersOff = new Set();
     globalThis.__fireTimers = function () {
         const now = globalThis.engine.runtime;
         for (const [id, t] of [...timers]) {
             if (!timers.has(id) || t.due > now) continue;
-            // The script that set it was disabled: its timers stop too.
-            if (t.slot !== undefined && !(t.slot in globalThis.__scripts)) { timers.delete(id); continue; }
+            // The script that set it was disabled for hanging or being slow: its timers stop
+            // too. (A script disabled for throwing keeps them: they may still drive its layer.)
+            if (t.slot !== undefined && globalThis.__timersOff.has(t.slot)) { timers.delete(id); continue; }
             if (t.repeat) t.due = now + Math.max(t.delay, 0.001); else timers.delete(id);
             globalThis.__curSlot = t.slot;
             try { t.fn(); } catch (e) { __log('error', `[timer] ${e}`); }
@@ -600,7 +602,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // reported so the next frame sends every slot again.
     g.__resetDiff = function () { LAST.clear(); PENDING.length = 0; };
     g.__errLogMs = 60000; g.__errDisableMs = 3000; g.__errFrames = 60; g.__slowMs = 100;
-    g.__disable = function (k) { delete g.__scripts[k]; LAST.delete(k); ERR.delete(k); };
+    g.__disable = function (k, stopTimers) {
+        delete g.__scripts[k]; LAST.delete(k); ERR.delete(k);
+        if (stopTimers) g.__timersOff.add(k);
+    };
     g.__hasHandler = function (name) {
         for (const k in g.__scripts) if (typeof g.__scripts[k].exports[name] === 'function') return true;
         return false;
@@ -616,7 +621,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // (`shared = shared || {}`, `console = {...}`), which Wallpaper Engine allows.
     for (const n of [
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
-        '__disable', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
+        '__disable', '__timersOff', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
         const d = Object.getOwnPropertyDescriptor(g, n);
         if (d) Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: d.enumerable });
@@ -683,6 +688,12 @@ pub fn sanitize_log_message(msg: &str) -> String {
 #[derive(Debug, Default)]
 struct Breaker {
     strikes: HashMap<String, u32>,
+    /// Consecutive cursor-event overruns per slot. Kept apart from `strikes`, which every
+    /// successful frame clears (and the render loop steps a frame after each cursor round).
+    cursor_strikes: HashMap<String, u32>,
+    /// Slots that already got a cursor strike since the last frame: Move, Up and Click of one
+    /// click count once.
+    cursor_struck: std::collections::HashSet<String>,
     slow_strikes: HashMap<String, u32>,
     disabled: Vec<String>,
     /// Slots disabled for throwing on every frame.
@@ -724,6 +735,31 @@ impl Breaker {
     fn frame_ok(&mut self) {
         if !self.strikes.is_empty() {
             self.strikes.clear();
+        }
+        self.cursor_struck.clear();
+    }
+
+    /// Records a cursor-event overrun by `slot`; returns `true` when it just reached
+    /// [`OVERRUN_STRIKES`] (at most one strike per frame).
+    fn cursor_overrun(&mut self, slot: &str) -> bool {
+        if !self.cursor_struck.insert(slot.to_string()) {
+            return false;
+        }
+        let n = self.cursor_strikes.entry(slot.to_string()).or_insert(0);
+        *n += 1;
+        if *n >= OVERRUN_STRIKES {
+            self.cursor_strikes.remove(slot);
+            self.disabled.push(slot.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A cursor event finished within its budget.
+    fn cursor_ok(&mut self) {
+        if !self.cursor_strikes.is_empty() {
+            self.cursor_strikes.clear();
         }
     }
 }
@@ -1659,7 +1695,9 @@ impl SceneScriptEngine {
                 .map_err(|e| js_err(ctx, e))
         });
         if res.is_err() && started.elapsed() >= budget {
-            self.record_overrun();
+            self.record_cursor_overrun();
+        } else if call && res.is_ok() {
+            self.breaker.borrow_mut().cursor_ok();
         }
         res
     }
@@ -1767,7 +1805,7 @@ impl SceneScriptEngine {
                         target: "scenescript",
                         "script '{slot}' took over {SLOW_SLOT_MS} ms for {SLOW_STRIKES} frames in a row; disabled"
                     );
-                    self.disable_slot(&slot);
+                    self.disable_slot(&slot, true);
                     self.slow_off.borrow_mut().insert(slot.clone());
                 }
                 for slot in failed {
@@ -1781,7 +1819,8 @@ impl SceneScriptEngine {
                         b.failed.push(slot.clone());
                         b.disabled.push(slot.clone());
                     }
-                    self.disable_slot(&slot);
+                    // Its timers keep running: they may still update its layer.
+                    self.disable_slot(&slot, false);
                 }
                 let mut it = slots.into_iter();
                 let mut changed = Vec::new();
@@ -1810,30 +1849,51 @@ impl SceneScriptEngine {
         }
     }
 
+    /// The slot that was running when the budget ran out.
+    fn blamed_slot(&self) -> Option<String> {
+        self.guarded(INIT_BUDGET, |ctx| {
+            eval_js::<Option<String>>(ctx, "globalThis.__curSlot")
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Blames the slot that was running when the frame budget ran out.
     fn record_overrun(&self) {
-        let slot: Option<String> = self
-            .guarded(INIT_BUDGET, |ctx| {
-                eval_js::<Option<String>>(ctx, "globalThis.__curSlot")
-            })
-            .ok()
-            .flatten();
-        let Some(slot) = slot else { return };
+        let Some(slot) = self.blamed_slot() else {
+            return;
+        };
         if self.breaker.borrow_mut().overrun(&slot) {
             tracing::warn!(
                 target: "scenescript",
                 "script '{slot}' overran the frame budget {OVERRUN_STRIKES} frames in a row; disabled"
             );
-            self.disable_slot(&slot);
+            self.disable_slot(&slot, true);
             self.slow_off.borrow_mut().insert(slot);
         }
     }
 
-    /// Removes a slot from the script runtime.
-    fn disable_slot(&self, slot: &str) {
+    /// [`Self::record_overrun`] for a cursor event handler.
+    fn record_cursor_overrun(&self) {
+        let Some(slot) = self.blamed_slot() else {
+            return;
+        };
+        if self.breaker.borrow_mut().cursor_overrun(&slot) {
+            tracing::warn!(
+                target: "scenescript",
+                "script '{slot}' overran the frame budget in {OVERRUN_STRIKES} cursor events in a row; disabled"
+            );
+            self.disable_slot(&slot, true);
+            self.slow_off.borrow_mut().insert(slot);
+        }
+    }
+
+    /// Removes a slot from the script runtime; `stop_timers` also stops the timers it set.
+    fn disable_slot(&self, slot: &str, stop_timers: bool) {
         let _ = self.guarded(INIT_BUDGET, |ctx| {
             let f: Function = ctx.globals().get("__disable").map_err(|e| js_err(ctx, e))?;
-            f.call::<_, ()>((slot,)).map_err(|e| js_err(ctx, e))
+            f.call::<_, ()>((slot, stop_timers))
+                .map_err(|e| js_err(ctx, e))
         });
         self.slot_values.borrow_mut().remove(slot);
         self.handlers.set([None; 4]);
@@ -2618,15 +2678,74 @@ export function update(v) { return v; }",
             "0",
         )
         .unwrap();
-        for _ in 0..OVERRUN_STRIKES {
+        for i in 0..OVERRUN_STRIKES {
             let started = Instant::now();
             assert!(e
                 .dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
                 .is_err());
             assert!(started.elapsed() < Duration::from_secs(1));
+            // Like the render loop: a frame after each round of cursor events. A healthy
+            // frame must not clear the cursor strikes.
+            assert!(e
+                .step_frame_diff(&frame(&Z64, &Z64, 0.1 * (i + 1) as f32))
+                .is_ok());
         }
         assert_eq!(e.take_disabled_slots(), ["cursor"]);
         assert!(!e.has_cursor_handler(CursorEventKind::Move));
+    }
+
+    #[test]
+    fn one_click_counts_as_one_cursor_strike() {
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(20));
+        e.register_property_script(
+            "cursor",
+            "L",
+            "export function cursorMove(ev) { while (true) {} }\nexport function cursorUp(ev) { while (true) {} }\nexport function cursorClick(ev) { while (true) {} }\nexport function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        for kind in [
+            CursorEventKind::Move,
+            CursorEventKind::Up,
+            CursorEventKind::Click,
+        ] {
+            assert!(e.dispatch_cursor_event(kind, 1.0, 1.0).is_err());
+        }
+        assert!(e.take_disabled_slots().is_empty());
+    }
+
+    #[test]
+    fn a_script_disabled_for_throwing_keeps_its_timers() {
+        let e = engine();
+        e.set_error_disable_after(Duration::from_millis(0));
+        e.register_property_script(
+            "clock",
+            "L",
+            "let n = 0;\nexport function init(v) { engine.setInterval(() => { shared.ticks = ++n; }, 0); return v; }\nexport function update(v) { throw new Error('unsupported'); }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "reader",
+            "L",
+            "export function update(v) { return String(shared.ticks || 0); }",
+            "0",
+        )
+        .unwrap();
+        let mut disabled = Vec::new();
+        for i in 0..80 {
+            let _ = e.step_frame_diff(&frame(&Z64, &Z64, 0.1 * (i + 1) as f32));
+            disabled.extend(e.take_disabled_slots());
+        }
+        assert_eq!(disabled, ["clock"]);
+        let then = e.step_frame(0.016, 9.0, [0.0; 3], &Z64, &Z64).unwrap();
+        let later = e.step_frame(0.016, 10.0, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_ne!(
+            then.get("reader"),
+            later.get("reader"),
+            "the interval kept firing"
+        );
     }
 
     fn busy_ms(ms: u32) -> String {

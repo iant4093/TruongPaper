@@ -1,6 +1,7 @@
 // src/services/updates.ts
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
+import { message } from '@tauri-apps/plugin-dialog';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 
@@ -72,8 +73,22 @@ export async function installUpdate(onProgress: (downloaded: number, total: numb
   try {
     await pending.install();
   } catch (error) {
-    // The wallpaper hosts are already shut down: restart so the desktop is not left without
-    // wallpapers (for example when the macOS admin prompt was cancelled).
+    const text = error instanceof Error ? error.message : String(error);
+    // macOS moved the old app away and could not put it back: there is nothing to relaunch,
+    // and the message says where the app was kept.
+    if (/restore the previous app/i.test(text)) {
+      await message(`The update could not be installed: ${text}`, { title: 'Update failed', kind: 'error' }).catch(() => {});
+      throw error;
+    }
+    // The wallpaper hosts are already shut down: say why, then restart so the desktop is not
+    // left without wallpapers (for example when the macOS admin prompt was cancelled).
+    // Relaunching exits this process, so the message has to come first.
+    await message(`The update could not be installed: ${text}
+
+TruongPaper will restart so your wallpapers come back.`, {
+      title: 'Update failed',
+      kind: 'error',
+    }).catch(() => {});
     await relaunch().catch(() => {});
     throw error;
   }

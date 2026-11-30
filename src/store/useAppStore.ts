@@ -431,7 +431,12 @@ export const useAppStore = create<AppState>((set, get) => {
       ]);
       set((state) => ({
         photoStatus,
-        monitors,
+        // A volume change still waiting to be sent wins over the value read just before it.
+        monitors: monitors.map((monitor) => {
+          if (!wallpaperWrites.hasPending(`monitor-volume:${monitor.monitorId}`)) return monitor;
+          const current = state.monitors.find((m) => m.monitorId === monitor.monitorId);
+          return current ? { ...monitor, volume: current.volume } : monitor;
+        }),
         selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
           ? state.selectedMonitorId
           : monitors[0]?.monitorId ?? null,

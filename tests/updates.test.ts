@@ -8,6 +8,8 @@ const getVersionMock = vi.fn(async () => '1.0.0');
 
 vi.mock('@tauri-apps/plugin-updater', () => ({ check: (...a: unknown[]) => checkMock(...a) }));
 vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: () => relaunchMock() }));
+const messageMock = vi.fn(async (_text: string, _options?: unknown) => {});
+vi.mock('@tauri-apps/plugin-dialog', () => ({ message: (text: string, options?: unknown) => messageMock(text, options) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...a: unknown[]) => invokeMock(...a) }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: () => getVersionMock() }));
 
@@ -34,6 +36,7 @@ function fakeUpdate(events: Array<{ event: string; data: Record<string, number> 
 beforeEach(() => {
   checkMock.mockReset();
   relaunchMock.mockClear();
+  messageMock.mockClear();
   invokeMock.mockReset();
   invokeMock.mockResolvedValue(undefined);
 });
@@ -159,7 +162,20 @@ describe('services/updates', () => {
     invokeMock.mockResolvedValue(undefined);
     update.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
+    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
     expect(relaunchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not relaunch when macOS could not put the previous app back', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    invokeMock.mockResolvedValue(undefined);
+    update.install.mockRejectedValueOnce(new Error('failed to install the update and to restore the previous app, which was left at /tmp/x'));
+    await expect(m.installUpdate(() => {})).rejects.toThrow('restore the previous app');
+    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/x'), expect.anything());
+    expect(relaunchMock).not.toHaveBeenCalled();
   });
 
   it('still installs if runtime_shutdown_for_update fails', async () => {

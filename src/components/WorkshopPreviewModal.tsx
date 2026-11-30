@@ -47,7 +47,7 @@ export const WorkshopPreviewModal: React.FC = () => {
   const startDownload = async (source: WorkshopDownloadSource) => {
     if (!preview) return;
     setStarting(source); setDownloadError(null);
-    try { await download(preview.workshopId, source === 'ggnetwork' ? source : undefined); }
+    try { await download(preview.workshopId, source); }
     catch (err) {
       if (isCancelMessage(err)) return; // the user stopped it
       const message = errorMessage(err);

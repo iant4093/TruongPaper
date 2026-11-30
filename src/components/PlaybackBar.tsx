@@ -40,7 +40,10 @@ const LoadErrors: React.FC = () => {
   const apply = useAppStore((s) => s.applyMonitorSource);
   const retry = (monitorId: string, wallpaperId: string | null) => {
     const monitor = monitors.find((m) => m.monitorId === monitorId);
-    const source: WallpaperSource | undefined = wallpaperId ? { kind: 'workshop', wallpaperId } : monitor?.activeSource;
+    // The display's own source: for a playlist that is the playlist, not the item that failed
+    // (re-applying only the item would take the display off its playlist).
+    const source: WallpaperSource | undefined =
+      monitor?.activeSource ?? (wallpaperId ? { kind: 'workshop', wallpaperId } : undefined);
     dismiss(monitorId);
     if (source) apply(monitorId, source).catch((err) => toast.error(err, 'Could not set wallpaper'));
   };

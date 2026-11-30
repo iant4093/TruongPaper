@@ -1,6 +1,6 @@
 import { Dropdown } from './Dropdown';
 // src/components/PresetBar.tsx
-// "[Preset: Default v]" selector above the Live Inspector, backed by
+// "[Choose a preset v]" selector above the Live Inspector, backed by
 // `wallpaper_save_preset` / `wallpaper_apply_preset`.
 import React, { useState } from 'react';
 import { Save } from 'lucide-react';
@@ -34,7 +34,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   return (
     <div className="preset-bar">
       <Dropdown label="Preset" value={selected}
-        options={[['', 'Preset: Default'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
+        options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
         onChange={(presetId) => {
           setSelected(presetId);
           if (presetId) applyPreset(wallpaperId, presetId).catch((err) => toast.error(err, 'Could not apply the preset'));

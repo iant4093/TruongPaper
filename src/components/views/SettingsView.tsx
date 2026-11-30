@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, LogIn, LogOut, RefreshCw, Upload } from 'lucide-react';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
-import { errorMessage, useAppStore } from '../../store/useAppStore';
+import { errorMessage, isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { plural } from '../../lib/format';
 import {
@@ -150,6 +150,7 @@ const BackupSection: React.FC = () => {
   const importBackup = useAppStore((s) => s.importBackup);
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
   const [busy, setBusy] = useState(false);
+  const [downloadingMissing, setDownloadingMissing] = useState(false);
   const [summary, setSummary] = useState<BackupImportSummary | null>(null);
 
   const doExport = async () => {
@@ -175,14 +176,20 @@ const BackupSection: React.FC = () => {
     finally { setBusy(false); }
   };
   const downloadMissing = async () => {
-    if (!summary) return;
-    let started = 0;
+    if (!summary || downloadingMissing) return;
+    // Each download resolves only when it is finished, so say so up front.
+    setDownloadingMissing(true);
+    toast.info(`Downloading ${plural(summary.missingWorkshopIds.length, 'wallpaper')}. Progress shows in Library.`);
+    let done = 0;
     let failure: unknown = null;
-    for (const id of summary.missingWorkshopIds) {
-      try { await downloadWorkshopItem(id); started += 1; } catch (err) { failure = err; }
-    }
-    if (started) toast.success(`Started ${plural(started, 'download')}`);
-    if (failure) toast.error(failure, 'Some downloads could not start');
+    try {
+      for (const id of summary.missingWorkshopIds) {
+        try { await downloadWorkshopItem(id); done += 1; }
+        catch (err) { if (!isCancelMessage(err)) failure = err; }
+      }
+    } finally { setDownloadingMissing(false); }
+    if (done) toast.success(`Downloaded ${plural(done, 'wallpaper')}`);
+    if (failure) toast.error(failure, 'Some wallpapers could not be downloaded');
   };
 
   return (
@@ -202,8 +209,8 @@ const BackupSection: React.FC = () => {
             {summary.missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
                 <span>{plural(summary.missingWorkshopIds.length, 'Workshop wallpaper')} {summary.missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.</span>
-                <button type="button" className="button button-primary" onClick={() => void downloadMissing()}>
-                  Download missing ({summary.missingWorkshopIds.length})
+                <button type="button" className="button button-primary" disabled={downloadingMissing} onClick={() => void downloadMissing()}>
+                  {downloadingMissing ? 'Downloading…' : `Download missing (${summary.missingWorkshopIds.length})`}
                 </button>
               </div>
             )}

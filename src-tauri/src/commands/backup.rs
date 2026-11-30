@@ -79,6 +79,9 @@ pub struct Backup {
     pub saved_albums: Vec<SavedAlbumBackup>,
     #[serde(default)]
     pub photo_favorites: Vec<String>,
+    /// Photography's "Photos from" choice (stored apart from the settings object).
+    #[serde(default)]
+    pub photo_filter: Option<PhotoFilterBackup>,
     #[serde(default)]
     pub wallpaper_properties: BTreeMap<String, Map<String, Value>>,
     #[serde(default)]
@@ -87,6 +90,13 @@ pub struct Backup {
     pub wallpaper_presets: BTreeMap<String, Vec<WallpaperPreset>>,
     #[serde(default)]
     pub library_index: Vec<LibraryIndexEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhotoFilterBackup {
+    pub mode: truongpaper_core::FilterMode,
+    pub featured_only: bool,
 }
 
 fn album_backup(row: &SavedAlbumRow) -> SavedAlbumBackup {
@@ -123,6 +133,12 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
             .map(album_backup)
             .collect(),
         photo_favorites: Vec::new(),
+        photo_filter: truongpaper_core::load_photo_settings(conn)
+            .ok()
+            .map(|p| PhotoFilterBackup {
+                mode: p.filter_mode,
+                featured_only: p.featured_only,
+            }),
         wallpaper_properties: BTreeMap::new(),
         wallpaper_adjustments: BTreeMap::new(),
         wallpaper_presets: BTreeMap::new(),
@@ -323,8 +339,13 @@ pub fn apply_backup(
         .map_err(s)?;
         let _ = truongpaper_core::set_album_enabled(conn, &album.album_slug, album.is_enabled);
     }
-    for id in &backup.photo_favorites {
-        let _ = truongpaper_core::set_favorite(conn, id, true);
+    for id in backup.photo_favorites.iter().take(10_000) {
+        if !id.trim().is_empty() && id.len() <= 256 {
+            truongpaper_core::restore_favorite(conn, id).map_err(s)?;
+        }
+    }
+    if let Some(filter) = &backup.photo_filter {
+        truongpaper_core::save_photo_filter(conn, filter.mode, filter.featured_only).map_err(s)?;
     }
 
     let missing: BTreeSet<String> = backup
@@ -625,6 +646,49 @@ mod tests {
         assert!((row.adjustments(IpcFitMode::Fill).zoom - 1.5).abs() < 1e-6);
         assert_eq!(db::list_playlists(&dst).unwrap().len(), 1);
         assert!(db::monitor_sources(&dst).unwrap().contains_key("M1"));
+    }
+
+    #[test]
+    fn photo_filter_and_favorites_survive_a_move_to_a_new_machine() {
+        let photo = |id: &str| truongpaper_core::NewCachedPhoto {
+            id: id.into(),
+            rel_path: format!("photos/{id}.jpg"),
+            album_slug: "a".into(),
+            album_url: "https://iantruongphotography.com/album/a".into(),
+            featured: false,
+            fallback_used: false,
+            width: 3000,
+            height: 2000,
+            bytes: 10,
+            downloaded_at: 1,
+        };
+        let is_favorite = |conn: &Connection, id: &str| -> bool {
+            conn.query_row(
+                "SELECT is_favorite FROM photos_cache WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, i32>(0),
+            )
+            .unwrap()
+                == 1
+        };
+        let src = test_db();
+        truongpaper_core::upsert_cached_photo(&src, &photo("p1")).unwrap();
+        truongpaper_core::set_favorite(&src, "p1", true).unwrap();
+        truongpaper_core::save_photo_filter(&src, truongpaper_core::FilterMode::Albums, true)
+            .unwrap();
+        let text = serde_json::to_string(&build_backup(&src, json!({})).unwrap()).unwrap();
+
+        // A new machine: no photos downloaded yet.
+        let dst = test_db();
+        apply_backup(&dst, &parse_backup(&text).unwrap()).unwrap();
+        let restored = truongpaper_core::load_photo_settings(&dst).unwrap();
+        assert_eq!(restored.filter_mode, truongpaper_core::FilterMode::Albums);
+        assert!(restored.featured_only);
+        // The favorite applies when that photo is downloaded.
+        truongpaper_core::upsert_cached_photo(&dst, &photo("p2")).unwrap();
+        assert!(!is_favorite(&dst, "p2"));
+        truongpaper_core::upsert_cached_photo(&dst, &photo("p1")).unwrap();
+        assert!(is_favorite(&dst, "p1"));
     }
 
     #[test]

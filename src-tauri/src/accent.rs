@@ -158,6 +158,8 @@ mod imp {
         if !enabled(&state) || !is_primary(app, monitor_id) {
             return;
         }
+        // A photo's color still being worked out must not land after this wallpaper's.
+        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
         if let Some(rgb) = scheme_color(item) {
             apply(rgb);
         }
@@ -245,6 +247,7 @@ mod imp {
             photo_color(&state, path, None);
             return;
         }
+        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
         let Some(wallpaper_id) = runtime.wallpaper_id else {
             return;
         };

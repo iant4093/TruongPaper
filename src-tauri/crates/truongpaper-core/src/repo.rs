@@ -21,6 +21,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Settings keys in the `settings` table.
 pub const SETTING_FILTER_MODE: &str = "photo_filter_mode";
 pub const SETTING_FEATURED_ONLY: &str = "photo_featured_only";
+/// Photo favorites restored from a backup before the photo was downloaded on this machine;
+/// applied by [`upsert_cached_photo`] when it arrives.
+pub const SETTING_PENDING_FAVORITES: &str = "photo_pending_favorites";
+/// Most pending favorites kept.
+const MAX_PENDING_FAVORITES: usize = 10_000;
 pub const SETTING_EXHAUSTION_AUTO_RESET: &str = "exhaustion_auto_reset";
 pub const SETTING_MAX_CACHE_BYTES: &str = "max_photo_cache_bytes";
 /// `{ "day": "YYYY-MM-DD", "count": n }`: full-size photos downloaded on that local day.
@@ -452,6 +457,31 @@ pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreRes
             photo.downloaded_at,
         ],
     )?;
+    let mut pending: Vec<String> =
+        get_setting(conn, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
+    if let Some(at) = pending.iter().position(|id| *id == photo.id) {
+        set_favorite(conn, &photo.id, true)?;
+        pending.swap_remove(at);
+        set_setting(conn, SETTING_PENDING_FAVORITES, &pending)?;
+    }
+    Ok(())
+}
+
+/// Marks `photo_id` a favorite (backup restore). A photo that is not downloaded on this
+/// machine yet becomes a favorite when it is.
+pub fn restore_favorite(conn: &Connection, photo_id: &str) -> CoreResult<()> {
+    let updated = conn.execute(
+        "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
+        params![photo_id],
+    )?;
+    if updated == 0 {
+        let mut pending: Vec<String> =
+            get_setting(conn, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
+        if !pending.iter().any(|id| id == photo_id) && pending.len() < MAX_PENDING_FAVORITES {
+            pending.push(photo_id.to_string());
+            set_setting(conn, SETTING_PENDING_FAVORITES, &pending)?;
+        }
+    }
     Ok(())
 }
 

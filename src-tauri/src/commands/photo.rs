@@ -36,14 +36,19 @@ const MIN_CACHED_PHOTOS: usize = 3;
 /// How long automatic refills leave a filter alone after it had nothing new.
 const QUIET_REFILL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-/// Refill outcomes after which asking again soon would only repeat the same API calls.
-fn found_nothing_new(outcome: &RefillOutcome) -> bool {
-    matches!(
-        outcome,
-        RefillOutcome::FilterExhaustedHoldingLast
-            | RefillOutcome::SmallPoolFullyQueued { .. }
-            | RefillOutcome::RetryCapReached { .. }
-    )
+/// After a refill whose downloads kept failing (stale image links, a server hiccup), wait this
+/// long instead of [`QUIET_REFILL`]: there may well be new photos to get.
+const QUIET_AFTER_FAILED_DOWNLOADS: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// How long automatic refills leave a filter alone after `outcome`; `None` to ask again.
+fn quiet_period(outcome: &RefillOutcome) -> Option<std::time::Duration> {
+    match outcome {
+        RefillOutcome::FilterExhaustedHoldingLast | RefillOutcome::SmallPoolFullyQueued { .. } => {
+            Some(QUIET_REFILL)
+        }
+        RefillOutcome::RetryCapReached { .. } => Some(QUIET_AFTER_FAILED_DOWNLOADS),
+        _ => None,
+    }
 }
 
 fn e(err: impl std::fmt::Display) -> String {
@@ -58,8 +63,13 @@ pub struct PhotoServiceState {
     pub limiter: Arc<SlidingRateLimiter>,
     pub is_refilling: Arc<AtomicBool>,
     pub refill_mutex: Arc<tokio::sync::Mutex<()>>,
+    /// Held from picking a display's next photo until it is recorded as shown: displays
+    /// whose timers fire together would otherwise both pick (and show) the same photo while
+    /// the first one is still decoding.
+    pub rotation_mutex: Arc<tokio::sync::Mutex<()>>,
     /// Filters whose last refill found nothing new to download, with when. Automatic refills
-    /// skip them for [`QUIET_REFILL`] instead of asking the API again after every photo.
+    /// skip them until the stored time ([`quiet_period`]) instead of asking the API again after
+    /// every photo.
     pub quiet_filters: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Shared with `AppState` (for `transitionUsed` and the cache budget mirror).
     pub settings: Arc<Mutex<AppSettings>>,
@@ -80,6 +90,7 @@ impl PhotoServiceState {
             is_refilling: Arc::new(AtomicBool::new(false)),
             quiet_filters: Arc::default(),
             refill_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            rotation_mutex: Arc::new(tokio::sync::Mutex::new(())),
             settings,
         }
     }
@@ -307,7 +318,7 @@ impl PhotoServiceState {
                 .quiet_filters
                 .lock()
                 .get(&key)
-                .is_some_and(|at| at.elapsed() < QUIET_REFILL);
+                .is_some_and(|until| std::time::Instant::now() < *until);
             if quiet {
                 return Ok(RefillOutcome::FilterExhaustedHoldingLast);
             }
@@ -325,10 +336,10 @@ impl PhotoServiceState {
             force_deck_refresh,
         )
         .await;
-        if outcome.as_ref().is_ok_and(found_nothing_new) {
+        if let Some(quiet) = outcome.as_ref().ok().and_then(quiet_period) {
             self.quiet_filters
                 .lock()
-                .insert(key, std::time::Instant::now());
+                .insert(key, std::time::Instant::now() + quiet);
         } else if outcome.is_ok() {
             self.quiet_filters.lock().remove(&key);
         }
@@ -573,6 +584,8 @@ async fn rotate_photo_targets(
     if target_monitors.is_empty() {
         return Err("No monitor is showing the Photos API source".into());
     }
+    // Taken before reading what is on screen, so another display's pick is already recorded.
+    let _rotating = state.rotation_mutex.lock().await;
     let (_, mut base_filter, max_cache_bytes, mut displayed_ids) =
         state.load_active_filter(None)?;
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
@@ -669,7 +682,10 @@ async fn photo_for_rotation(
     if let Some(item) = state.fresh_rotation_candidate(filter, displayed_ids, prefer_favorite)? {
         return Ok(Some(item));
     }
-    let can_refill = !state.limiter.is_offline()
+    // Offline only blocks refills until the (escalating) backoff runs out: otherwise a first
+    // launch before the network is up would never download anything until "Retry now".
+    let network_ok = !state.limiter.is_offline() || state.limiter.cooldown_remaining().is_none();
+    let can_refill = network_ok
         && (state.download_budget(filter) > 0 || filter.auto_reset_history_on_exhaustion);
     if can_refill {
         let _refill = state.refill_mutex.lock().await;
@@ -1138,19 +1154,27 @@ mod tests {
     fn a_filter_with_nothing_new_is_left_alone_by_automatic_refills() {
         let svc = service();
         let filter = PhotoFilter::default();
-        svc.quiet_filters
-            .lock()
-            .insert(format!("{filter:?}"), std::time::Instant::now());
+        svc.quiet_filters.lock().insert(
+            format!("{filter:?}"),
+            std::time::Instant::now() + QUIET_REFILL,
+        );
         // Answered without touching the network.
         let outcome = tauri::async_runtime::block_on(svc.refill(&filter, 0, &[], false)).unwrap();
         assert_eq!(outcome, RefillOutcome::FilterExhaustedHoldingLast);
-        assert!(found_nothing_new(&RefillOutcome::RetryCapReached {
-            unused_count: 0
-        }));
-        assert!(!found_nothing_new(&RefillOutcome::Offline));
-        assert!(!found_nothing_new(&RefillOutcome::DailyLimitReached {
-            unused_count: 0
-        }));
+        assert_eq!(
+            quiet_period(&RefillOutcome::FilterExhaustedHoldingLast),
+            Some(QUIET_REFILL)
+        );
+        // Failed downloads (stale links) are tried again much sooner.
+        assert_eq!(
+            quiet_period(&RefillOutcome::RetryCapReached { unused_count: 0 }),
+            Some(QUIET_AFTER_FAILED_DOWNLOADS)
+        );
+        assert_eq!(quiet_period(&RefillOutcome::Offline), None);
+        assert_eq!(
+            quiet_period(&RefillOutcome::DailyLimitReached { unused_count: 0 }),
+            None
+        );
     }
 
     #[test]

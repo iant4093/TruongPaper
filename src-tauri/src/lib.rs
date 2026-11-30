@@ -119,7 +119,10 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     clock.mark("database ready");
     let http = reqwest::Client::builder()
         .user_agent(concat!("TruongPaper/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(60))
+        // Connect and idle limits rather than a total one: full-size photos are 10-30 MB and a
+        // 60 s total timeout made them fail every time on connections under about 4 Mbit/s.
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
         .build()?;
     clock.mark("http client ready");
 

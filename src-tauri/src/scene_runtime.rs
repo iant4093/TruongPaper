@@ -1216,6 +1216,30 @@ mod tests {
     }
 
     #[test]
+    fn text_scripts_that_only_write_this_layer_keep_their_text() {
+        // RetroLake's 12h clocks: `update` sets `thisLayer.text` and returns nothing. The
+        // editor placeholder must not come back over the time.
+        let t = TempDir::new("text-thislayer");
+        t.write(
+            "scene.json",
+            br#"{ "general": { "orthogonalprojection": { "width": 100, "height": 100 } }, "objects": [
+                { "name": "Clock", "size": "100 20",
+                  "text": { "script": "let n = 0;\nexport function update() { n += 1; if (n % 2) thisLayer.text = 'tick ' + n; }", "value": "clock" } }
+            ] }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, [100.0, 100.0]).unwrap();
+        assert_eq!(text_of(&rt, "Clock"), "tick 1");
+        step(&mut rt);
+        // This frame wrote nothing: the text stays.
+        assert_eq!(text_of(&rt, "Clock"), "tick 1");
+        step(&mut rt);
+        assert_eq!(text_of(&rt, "Clock"), "tick 3");
+        rt.apply_user_properties("{}").unwrap();
+        step(&mut rt);
+        assert_ne!(text_of(&rt, "Clock"), "clock");
+    }
+
+    #[test]
     fn text_script_reaches_text_layer_sharing_a_name_with_a_picture() {
         let t = TempDir::new("text-dup");
         t.write(

@@ -550,6 +550,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 try {
                     const next = slot.exports.update(slot.currentValue);
                     if (next !== undefined) slot.currentValue = next;
+                    // A text script may write `thisLayer.text` and return nothing (common clock
+                    // scripts). The layer's text is then the property's value; keeping the old
+                    // value would put the placeholder ("clock") back over the time.
+                    else if (k.endsWith('/text') && typeof slot.thisLayer?.text === 'string') slot.currentValue = slot.thisLayer.text;
                     ERR.delete(k);
                 } catch (err) {
                     const now = __now();

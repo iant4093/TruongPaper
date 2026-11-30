@@ -5,10 +5,10 @@ import { SkipForward, Trash2 } from 'lucide-react';
 import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, ROTATION_INTERVALS, TRANSITION_LABEL, plural } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
-import type { FitMode, Playlist, TransitionType } from '../types/ipc';
+import type { FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
 import { Dropdown } from './Dropdown';
 import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid } from './PlaylistEditor';
-import { SegmentedControl, ToggleRow } from './ui';
+import { ToggleRow } from './ui';
 
 const saved = (action: Promise<unknown>) => action.then(() => toast.success('Saved'), (err) => toast.error(err));
 
@@ -47,7 +47,8 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
     <div className="source-settings">
       <div className="settings-field">
         <span>Photos from</span>
-        <SegmentedControl value={mode} options={PHOTO_POOL_OPTIONS}
+        {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
+        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS}
           onChange={(next) => void saved(setPhotoFilter(next, next === 'featured' ? true : featuredOnly))} />
         {mode === 'albums' && (
           <span className="view-subtitle">{albumCount ? plural(albumCount, 'album') + ' turned on.' : 'No albums turned on yet.'}</span>

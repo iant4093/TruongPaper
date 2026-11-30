@@ -120,6 +120,8 @@ fn configure_desktop_window(ns_window: &NSWindow, webview: bool) {
     // Let Finder desktop icons receive direct clicks; forward cursor via global monitor
     ns_window.setIgnoresMouseEvents(true);
     ns_window.setRestorable(false);
+    // Cmd+H / "Hide Others" must not take the wallpaper off the desktop.
+    ns_window.setCanHide(false);
     ns_window.orderFrontRegardless();
 }
 

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Merged into the app's Info.plist by Tauri. macOS asks for this when an audio-reactive
+	     wallpaper starts listening to a loopback input such as BlackHole. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Audio-reactive wallpapers listen to your system audio through a loopback input device such as BlackHole. Nothing is recorded or sent anywhere.</string>
+</dict>
+</plist>

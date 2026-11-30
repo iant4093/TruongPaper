@@ -83,13 +83,18 @@ fn folder_activity(dir: &Path) -> (u64, Option<std::time::SystemTime>) {
             if seen > MAX_ENTRIES {
                 return (bytes, newest);
             }
-            let Ok(meta) = entry.metadata() else {
+            let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            if meta.is_dir() {
+            if kind.is_dir() {
                 stack.push(entry.path());
                 continue;
             }
+            // Not `entry.metadata()`: on Windows that comes from the directory listing, which
+            // does not change while DepotDownloader keeps the (preallocated) file open.
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
             bytes = bytes.saturating_add(meta.len());
             if let Ok(modified) = meta.modified() {
                 newest = newest.max(Some(modified));
@@ -773,7 +778,7 @@ pub async fn steam_login_qr(app: AppHandle, state: State<'_, AppState>) -> Resul
     };
     result?;
     let account = account.ok_or_else(|| "Steam signed in, but the downloader did not report the account name. Try Username & 2FA.".to_string())?;
-    state.steam.set_account(Some(&account))?;
+    save_signed_in_account(&state, &account).await?;
     Ok(account)
 }
 
@@ -800,13 +805,20 @@ pub async fn steam_login_credentials(
 ) -> Result<String, String> {
     validate_password(&password).map_err(|e| e.to_string())?;
     let args = password_login_args(&username).map_err(|e| e.to_string())?;
-    // A token DepotDownloader remembered for this account would be used instead of the
-    // password, so a wrong password would "work". Drop it so the password is really checked.
+    // A token DepotDownloader remembered for another account name would be used instead of
+    // the password, so a wrong password would "work". Drop it so the password is really
+    // checked. The signed-in account keeps its token: a failed re-entry must not sign it out.
     let account = username.trim().to_string();
-    let _ = tokio::task::spawn_blocking(move || {
-        truongpaper_steam::account_store::forget_login_token(&account)
-    })
-    .await;
+    let signed_in = state
+        .steam
+        .account()
+        .is_some_and(|current| current.eq_ignore_ascii_case(&account));
+    if !signed_in {
+        let _ = tokio::task::spawn_blocking(move || {
+            truongpaper_steam::account_store::forget_login_token(&account)
+        })
+        .await;
+    }
     let run = run_sidecar(
         &state.steam,
         args,
@@ -823,7 +835,7 @@ pub async fn steam_login_credentials(
         }
     }
     let account = username.trim().to_string();
-    state.steam.set_account(Some(&account))?;
+    save_signed_in_account(&state, &account).await?;
     Ok(account)
 }
 
@@ -840,6 +852,22 @@ pub async fn steam_submit_2fa_code(state: State<'_, AppState>, code: String) -> 
     tx.send(code)
         .await
         .map_err(|_| "The Steam sign-in process already exited".to_string())
+}
+
+/// Saves `account` as the signed-in account. Switching from another account forgets that
+/// one's saved DepotDownloader login, as signing out would.
+async fn save_signed_in_account(state: &AppState, account: &str) -> Result<(), String> {
+    if let Some(previous) = state
+        .steam
+        .account()
+        .filter(|previous| !previous.eq_ignore_ascii_case(account))
+    {
+        let _ = tokio::task::spawn_blocking(move || {
+            truongpaper_steam::account_store::forget_account(&previous)
+        })
+        .await;
+    }
+    state.steam.set_account(Some(account))
 }
 
 #[tauri::command]

@@ -63,9 +63,9 @@ pub struct PhotoServiceState {
     pub limiter: Arc<SlidingRateLimiter>,
     pub is_refilling: Arc<AtomicBool>,
     pub refill_mutex: Arc<tokio::sync::Mutex<()>>,
-    /// Held from picking a display's next photo until it is recorded as shown: displays
-    /// whose timers fire together would otherwise both pick (and show) the same photo while
-    /// the first one is still decoding.
+    /// Held from picking a display's next photo until it is recorded as shown (not while
+    /// downloading): displays whose timers fire together would otherwise both pick (and show)
+    /// the same photo while the first one is still decoding.
     pub rotation_mutex: Arc<tokio::sync::Mutex<()>>,
     /// Filters whose last refill found nothing new to download, with when. Automatic refills
     /// skip them until the stored time ([`quiet_period`]) instead of asking the API again after
@@ -584,8 +584,6 @@ async fn rotate_photo_targets(
     if target_monitors.is_empty() {
         return Err("No monitor is showing the Photos API source".into());
     }
-    // Taken before reading what is on screen, so another display's pick is already recorded.
-    let _rotating = state.rotation_mutex.lock().await;
     let (_, mut base_filter, max_cache_bytes, mut displayed_ids) =
         state.load_active_filter(None)?;
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
@@ -607,14 +605,25 @@ async fn rotate_photo_targets(
         // Keep the API queue first for manual Next and occasionally mix in a favorite
         // for automatic rotation. A low queue still triggers a background refill.
         let prefer_favorite = mix_favorites && rand::random::<u8>() < 64;
-        let mut item = photo_for_rotation(
+        // Downloads happen first, without the rotation lock: a slow refill for one display must
+        // not hold up Next on another that has photos ready.
+        refill_for_rotation(
             state,
             &base_filter,
             max_cache_bytes,
             &displayed_ids,
             prefer_favorite,
         )
-        .await?;
+        .await;
+        // Pick, decode and record under the lock, reading what other displays show now.
+        let _rotating = state.rotation_mutex.lock().await;
+        let (_, _, _, on_screen) = state.load_active_filter(None)?;
+        for id in on_screen {
+            if !displayed_ids.contains(&id) {
+                displayed_ids.push(id);
+            }
+        }
+        let mut item = pick_for_rotation(state, &base_filter, &displayed_ids, prefer_favorite)?;
 
         let mut attempts = 0;
         while let Some(chosen) = item.take() {
@@ -670,17 +679,38 @@ fn no_other_photo_ready() -> String {
     "No photo for this display yet. Try another photo source.".into()
 }
 
-async fn photo_for_rotation(
+/// Unseen photos first; a photo shown before only when a refill attempt
+/// ([`refill_for_rotation`]) found no unseen one (offline, daily limit, or auto-reset off).
+fn pick_for_rotation(
+    state: &PhotoServiceState,
+    filter: &PhotoFilter,
+    displayed_ids: &[String],
+    prefer_favorite: bool,
+) -> Result<Option<PhotoItem>, String> {
+    if let Some(item) = state.fresh_rotation_candidate(filter, displayed_ids, prefer_favorite)? {
+        return Ok(Some(item));
+    }
+    state.rotation_candidate(filter, displayed_ids, prefer_favorite)
+}
+
+/// Downloads new photos when no unseen one is ready for `filter`. Errors are logged: rotation
+/// then falls back to photos already on disk.
+async fn refill_for_rotation(
     state: &PhotoServiceState,
     filter: &PhotoFilter,
     max_cache_bytes: u64,
     displayed_ids: &[String],
     prefer_favorite: bool,
-) -> Result<Option<PhotoItem>, String> {
-    // Serve unseen photos first; only fall back to PreviouslyShown after a refill attempt
-    // confirms no unseen photo can be fetched (offline, daily limit reached, or auto-reset off).
-    if let Some(item) = state.fresh_rotation_candidate(filter, displayed_ids, prefer_favorite)? {
-        return Ok(Some(item));
+) {
+    let fresh = |state: &PhotoServiceState| {
+        state
+            .fresh_rotation_candidate(filter, displayed_ids, prefer_favorite)
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    if fresh(state) {
+        return;
     }
     // Offline only blocks refills until the (escalating) backoff runs out: otherwise a first
     // launch before the network is up would never download anything until "Retry now".
@@ -689,10 +719,8 @@ async fn photo_for_rotation(
         && (state.download_budget(filter) > 0 || filter.auto_reset_history_on_exhaustion);
     if can_refill {
         let _refill = state.refill_mutex.lock().await;
-        if let Some(item) =
-            state.fresh_rotation_candidate(filter, displayed_ids, prefer_favorite)?
-        {
-            return Ok(Some(item));
+        if fresh(state) {
+            return;
         }
         if let Err(err) = state
             .refill(filter, max_cache_bytes, displayed_ids, false)
@@ -700,13 +728,7 @@ async fn photo_for_rotation(
         {
             tracing::warn!("photo refill failed: {err}");
         }
-        if let Some(item) =
-            state.fresh_rotation_candidate(filter, displayed_ids, prefer_favorite)?
-        {
-            return Ok(Some(item));
-        }
     }
-    state.rotation_candidate(filter, displayed_ids, prefer_favorite)
 }
 
 /// Gives the host the caption of the photo about to be shown. Album titles that are not known

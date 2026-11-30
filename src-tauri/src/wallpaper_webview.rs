@@ -896,6 +896,47 @@ fn follow_display_changes(app: &AppHandle) {
         return;
     }
     apply_geometry_updates(app, plan_geometry_updates(&rects, &monitors, false));
+    #[cfg(target_os = "windows")]
+    keep_windows_over_monitors(app, &monitors);
+}
+
+/// Puts back windows that Explorer moved off their display along with its desktop window
+/// (see [`truongpaper_platform::win_desktop::keep_over_monitor`]).
+#[cfg(target_os = "windows")]
+fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
+    let placed: Vec<(String, windows::Win32::Foundation::RECT)> = WINDOWS
+        .lock()
+        .iter()
+        .filter_map(|(id, w)| {
+            let m = monitors.iter().find(|m| &m.id == id)?;
+            let rect = windows::Win32::Foundation::RECT {
+                left: m.x,
+                top: m.y,
+                right: m.x + m.width as i32,
+                bottom: m.y + m.height as i32,
+            };
+            Some((w.label.clone(), rect))
+        })
+        .collect();
+    if placed.is_empty() {
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        for (label, rect) in placed {
+            let Some(window) = handle.get_webview_window(&label) else {
+                continue;
+            };
+            let Ok(hwnd) = window.hwnd() else {
+                continue;
+            };
+            let hwnd = windows::Win32::Foundation::HWND(hwnd.0);
+            // SAFETY: `hwnd` is a window of this process, used on the main thread.
+            if unsafe { truongpaper_platform::win_desktop::keep_over_monitor(hwnd, rect) } {
+                tracing::info!("wallpaper window {label} had moved off its display; moved back");
+            }
+        }
+    });
 }
 
 /// Closes the wallpaper window of `monitor_id` (no-op when none is open).

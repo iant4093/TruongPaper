@@ -287,6 +287,46 @@ pub unsafe fn attach_hwnd_to_desktop(
     true
 }
 
+/// Moves an attached wallpaper window back over `monitor_bounds` (virtual screen coordinates)
+/// when it is no longer there. A child window moves with its parent, and Explorer can move
+/// `Progman` / `WorkerW` after the window was attached (while it is still starting at sign-in,
+/// or when a display above or left of the primary changes the virtual screen's origin) without
+/// any display change: the wallpaper then sat shifted, with the Windows wallpaper showing in
+/// the strip it left. Returns whether the window was moved.
+///
+/// # Safety
+/// `hwnd` must be a window owned by this process.
+pub unsafe fn keep_over_monitor(hwnd: HWND, monitor_bounds: RECT) -> bool {
+    let mut current = RECT::default();
+    if GetWindowRect(hwnd, &mut current).is_err() || current == monitor_bounds {
+        return false;
+    }
+    let Ok(parent) = GetParent(hwnd) else {
+        return false;
+    };
+    let mut pts = [
+        POINT {
+            x: monitor_bounds.left,
+            y: monitor_bounds.top,
+        },
+        POINT {
+            x: monitor_bounds.right,
+            y: monitor_bounds.bottom,
+        },
+    ];
+    let _ = MapWindowPoints(None, Some(parent), &mut pts);
+    SetWindowPos(
+        hwnd,
+        None,
+        pts[0].x,
+        pts[0].y,
+        monitor_bounds.right - monitor_bounds.left,
+        monitor_bounds.bottom - monitor_bounds.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    )
+    .is_ok()
+}
+
 static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
 static LIFECYCLE_TX: OnceLock<Sender<DesktopLifecycleEvent>> = OnceLock::new();
 

@@ -1108,18 +1108,24 @@ mod platform {
     use std::num::NonZeroIsize;
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use tauri::AppHandle;
     use truongpaper_platform::win_desktop::{self, DesktopLifecycleEvent};
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
+    /// How often the surface windows are checked against their display's rectangle.
+    const POSITION_CHECK_EVERY: Duration = Duration::from_secs(1);
+
     pub struct DesktopSurfaces {
-        hwnds: Vec<(String, HWND)>,
+        /// Monitor id, window, and the display rectangle (virtual screen) it must cover.
+        hwnds: Vec<(String, HWND, RECT)>,
         events: Receiver<DesktopLifecycleEvent>,
         /// `TaskbarCreated` arrived: every window must be attached to the new desktop.
         explorer_restarted: bool,
+        last_position_check: Instant,
     }
 
     unsafe extern "system" fn surface_wndproc(
@@ -1141,6 +1147,7 @@ mod platform {
                 hwnds: Vec::new(),
                 events: rx,
                 explorer_restarted: false,
+                last_position_check: Instant::now(),
             }
         }
 
@@ -1168,7 +1175,7 @@ mod platform {
             geoms: &[MonitorGeometry],
             keep: &[String],
         ) -> Vec<SurfaceTarget> {
-            self.hwnds.retain(|(id, hwnd)| {
+            self.hwnds.retain(|(id, hwnd, _)| {
                 if keep.contains(id) {
                     return true;
                 }
@@ -1186,7 +1193,7 @@ mod platform {
         pub fn take_rebuild_required(&mut self) -> bool {
             let restarted = std::mem::take(&mut self.explorer_restarted);
             // SAFETY: read-only checks of window handles.
-            let lost = self.hwnds.iter().any(|(_, hwnd)| unsafe {
+            let lost = self.hwnds.iter().any(|(_, hwnd, _)| unsafe {
                 !IsWindow(Some(*hwnd)).as_bool()
                     || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
             });
@@ -1223,10 +1230,11 @@ mod platform {
                     let r = m.monitor_rect;
                     if keep.contains(&m.monitor_id) {
                         // Still drawing: only follow the desktop layer if it moved.
-                        if let Some((_, hwnd)) =
-                            self.hwnds.iter().find(|(id, _)| *id == m.monitor_id)
+                        if let Some((_, hwnd, rect)) =
+                            self.hwnds.iter_mut().find(|(id, _, _)| *id == m.monitor_id)
                         {
                             win_desktop::attach_hwnd_to_desktop(*hwnd, &desktop, r);
+                            *rect = r;
                         }
                         continue;
                     }
@@ -1251,7 +1259,7 @@ mod platform {
                         let _ = DestroyWindow(hwnd);
                         continue;
                     }
-                    self.hwnds.push((m.monitor_id.clone(), hwnd));
+                    self.hwnds.push((m.monitor_id.clone(), hwnd, r));
                     let Some(raw) = NonZeroIsize::new(hwnd.0 as isize) else {
                         continue;
                     };
@@ -1309,7 +1317,9 @@ mod platform {
             changed
         }
 
-        /// Dispatches messages for the surface windows owned by this thread.
+        /// Dispatches messages for the surface windows owned by this thread, and about once a
+        /// second puts back a window that Explorer moved off its display (see
+        /// [`win_desktop::keep_over_monitor`]).
         pub fn pump(&mut self) {
             // SAFETY: standard message loop on the thread that created the windows.
             unsafe {
@@ -1319,12 +1329,24 @@ mod platform {
                     let _ = DispatchMessageW(&msg);
                 }
             }
+            if self.last_position_check.elapsed() < POSITION_CHECK_EVERY {
+                return;
+            }
+            self.last_position_check = Instant::now();
+            for (id, hwnd, rect) in &self.hwnds {
+                // SAFETY: windows created by this thread in `create`.
+                if unsafe { win_desktop::keep_over_monitor(*hwnd, *rect) } {
+                    tracing::info!(
+                        "wallpaper window of {id} had moved off its display; moved back"
+                    );
+                }
+            }
         }
 
         /// Shows or hides the surface window of one display. Hidden, Explorer's desktop
         /// window behind it paints the Windows wallpaper.
         pub fn set_visible(&mut self, _app: &AppHandle, monitor_id: &str, visible: bool) {
-            for (id, hwnd) in &self.hwnds {
+            for (id, hwnd, _) in &self.hwnds {
                 if id != monitor_id {
                     continue;
                 }
@@ -1349,7 +1371,7 @@ mod platform {
         }
 
         pub fn teardown(&mut self, _app: &AppHandle) {
-            for (_, hwnd) in self.hwnds.drain(..) {
+            for (_, hwnd, _) in self.hwnds.drain(..) {
                 // SAFETY: windows created by this thread in `create`.
                 unsafe {
                     let _ = DestroyWindow(hwnd);

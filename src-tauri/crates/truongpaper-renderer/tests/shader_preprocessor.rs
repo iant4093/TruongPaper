@@ -189,7 +189,39 @@ fn self_including_header_terminates() {
         None,
         &NO_SLOTS,
     );
-    assert!(f.matches("float x_loop;").count() >= 16);
+    // The include inside the header it includes is a cycle: expanded once.
+    assert_eq!(f.matches("float x_loop;").count(), 1);
+}
+
+#[test]
+fn header_including_itself_many_times_stays_small() {
+    // Without cycle detection this grows as 4^16 copies until memory runs out.
+    let tmp = TempDir::new("include-bomb");
+    tmp.write(
+        "core/shaders/bomb.h",
+        "#include \"bomb.h\"
+#include \"bomb.h\"
+#include \"bomb.h\"
+#include \"bomb.h\"
+float x_bomb;
+",
+    );
+    tmp.write(
+        "wall/shaders/b.frag",
+        "#include \"bomb.h\"
+void main() {}
+",
+    );
+    let vfs = mount(&tmp);
+    let f = pp(
+        &vfs,
+        "shaders/b.frag",
+        WeShaderStage::Fragment,
+        &HashMap::new(),
+        None,
+        &NO_SLOTS,
+    );
+    assert_eq!(f.matches("float x_bomb;").count(), 1);
 }
 
 // ------------------------------------------------------------------------------------------

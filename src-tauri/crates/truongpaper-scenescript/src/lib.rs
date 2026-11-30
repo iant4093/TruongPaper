@@ -277,7 +277,8 @@ globalThis.__WEColor = {
         if (typeof fn !== 'function') return -1;
         const delay = Math.max(0, Number(ms) || 0) / 1000;
         const id = nextTimer++;
-        timers.set(id, { fn, delay, repeat, due: globalThis.engine.runtime + delay });
+        // The owning script is blamed (and disabled) when its timer overruns the frame budget.
+        timers.set(id, { fn, delay, repeat, due: globalThis.engine.runtime + delay, slot: globalThis.__curSlot });
         return id;
     };
     // Like Wallpaper Engine, the returned handle is a function that cancels the timer.
@@ -291,8 +292,12 @@ globalThis.__WEColor = {
         const now = globalThis.engine.runtime;
         for (const [id, t] of [...timers]) {
             if (!timers.has(id) || t.due > now) continue;
+            // The script that set it was disabled: its timers stop too.
+            if (t.slot !== undefined && !(t.slot in globalThis.__scripts)) { timers.delete(id); continue; }
             if (t.repeat) t.due = now + Math.max(t.delay, 0.001); else timers.delete(id);
+            globalThis.__curSlot = t.slot;
             try { t.fn(); } catch (e) { __log('error', `[timer] ${e}`); }
+            finally { globalThis.__curSlot = undefined; }
         }
     };
     globalThis.engine.isScreensaver = function () { return false; };
@@ -416,13 +421,18 @@ globalThis.__layerStubs = function () {
 // Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
 // must not take down the others.
 globalThis.__callAll = function (fname, arg) {
+    const outer = globalThis.__curSlot;
     for (const [k, slot] of Object.entries(globalThis.__scripts)) {
         const f = slot.exports[fname];
         if (typeof f !== 'function') continue;
+        // So a handler that runs out of time is blamed on its own script.
+        globalThis.__curSlot = k;
         try {
             f(arg);
         } catch (e) {
             __log('error', `[${k}] ${fname}: ${e}`);
+        } finally {
+            globalThis.__curSlot = outer;
         }
     }
 };
@@ -1476,6 +1486,7 @@ impl SceneScriptEngine {
                             addFile(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
                             finish() {{ return __spStore; }}
                         }};
+                        globalThis.__curSlot = {slot_key};
                         globalThis.__cur = {{
                             thisLayer: globalThis.__layers[{layer_name}] || {{}},
                             createScriptProperties() {{ return builder; }},
@@ -1483,6 +1494,7 @@ impl SceneScriptEngine {
                         }};
                     }})()",
                     layer_name = js_str(layer_name),
+                    slot_key = js_str(slot_key),
                 ),
             )?;
             let ns = load_script_module(ctx, unique, raw_es_script)?;
@@ -1501,6 +1513,7 @@ impl SceneScriptEngine {
                             if (r !== undefined) val = r;
                         }}
                         globalThis.__scripts[{slot_key}] = {{ exports, thisLayer: cur.thisLayer, currentValue: val, scriptProperties: cur.store }};
+                        globalThis.__curSlot = undefined;
                         return String(val);
                     }})()",
                     slot_key = js_str(slot_key),
@@ -1636,11 +1649,19 @@ impl SceneScriptEngine {
             _ => 0,
         };
         let call = self.has_cursor_handler(kind);
-        self.guarded(INIT_BUDGET, |ctx| {
+        // Sent every frame the pointer moves: a frame's budget, and a handler that keeps
+        // running out of it is disabled like an `update` that does.
+        let budget = self.frame_budget.get();
+        let started = Instant::now();
+        let res = self.guarded(budget, |ctx| {
             let f: Function = ctx.globals().get("__cursor").map_err(|e| js_err(ctx, e))?;
             f.call::<_, ()>((kind.callback(), num(world_x), num(world_y), mode, call))
                 .map_err(|e| js_err(ctx, e))
-        })
+        });
+        if res.is_err() && started.elapsed() >= budget {
+            self.record_overrun();
+        }
+        res
     }
 
     /// Tells every script that no media is playing, as Wallpaper Engine does at load when
@@ -2555,6 +2576,57 @@ mod tests {
         let out = e.step_frame_diff(&frame(&Z64, &Z64, 0.1)).unwrap();
         assert!(out.slots.iter().any(|(k, _)| k == "ok"));
         assert!(out.slots.iter().all(|(k, _)| k != "hang"));
+    }
+
+    #[test]
+    fn hung_timer_disables_the_script_that_set_it() {
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(20));
+        e.register_property_script(
+            "timer",
+            "L",
+            "export function init(v) { engine.setInterval(() => { while (true) {} }, 0); return v; }
+export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "ok",
+            "L",
+            "export function update(v) { return v + 1; }",
+            "0",
+        )
+        .unwrap();
+        for i in 0..OVERRUN_STRIKES {
+            let _ = e.step_frame_diff(&frame(&Z64, &Z64, 0.1 * (i + 1) as f32));
+        }
+        assert_eq!(e.take_disabled_slots(), ["timer"]);
+        // Its interval is gone with it: frames run normally again.
+        let out = e.step_frame_diff(&frame(&Z64, &Z64, 1.0)).unwrap();
+        assert!(out.slots.iter().any(|(k, _)| k == "ok"));
+    }
+
+    #[test]
+    fn hung_cursor_handler_is_disabled() {
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(20));
+        e.register_property_script(
+            "cursor",
+            "L",
+            "export function cursorMove(ev) { while (true) {} }
+export function update(v) { return v; }",
+            "0",
+        )
+        .unwrap();
+        for _ in 0..OVERRUN_STRIKES {
+            let started = Instant::now();
+            assert!(e
+                .dispatch_cursor_event(CursorEventKind::Move, 1.0, 1.0)
+                .is_err());
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+        assert_eq!(e.take_disabled_slots(), ["cursor"]);
+        assert!(!e.has_cursor_handler(CursorEventKind::Move));
     }
 
     fn busy_ms(ms: u32) -> String {

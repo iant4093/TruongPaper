@@ -163,7 +163,9 @@ core-foundation = "0.10"
 codegen-units = 1
 lto = "thin"
 opt-level = 3
-panic = "abort"
+# Unwind (not abort): the render thread and the scene loader catch panics from untrusted
+# Workshop content, block the scene and keep running (desktop_host.rs `catch_unwind`).
+panic = "unwind"
 strip = true
 
 # Proc-macros are dlopen'ed at compile time; stripping them breaks loading on macOS.

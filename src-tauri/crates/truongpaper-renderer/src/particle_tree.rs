@@ -423,21 +423,30 @@ impl SetGeometry {
 /// order), merging systems with the same material and renderer kind.
 pub fn plan_draw_sets(root: &ParticleFile) -> Vec<DrawSetPlan> {
     let mut out = Vec::new();
-    plan_rec(root, 1, &mut out);
+    let mut visits = MAX_PLAN_VISITS;
+    plan_rec(root, 1, &mut out, &mut visits);
     for s in &mut out {
         s.capacity = s.capacity.clamp(1, MAX_SET_QUADS);
     }
     out
 }
 
-fn plan_rec(file: &ParticleFile, instances: usize, out: &mut Vec<DrawSetPlan>) {
+/// Systems visited when planning one tree. Real trees have a handful; a file listing itself as
+/// a child many times would otherwise be walked (children ^ depth) times.
+const MAX_PLAN_VISITS: usize = 4096;
+
+fn plan_rec(file: &ParticleFile, instances: usize, out: &mut Vec<DrawSetPlan>, visits: &mut usize) {
+    if *visits == 0 {
+        return;
+    }
+    *visits -= 1;
     if let Some(rope) = draw_kind(file) {
-        let quads = instances * file.maxcount.clamp(1, 10_000) as usize;
+        let quads = instances.saturating_mul(file.maxcount.clamp(1, 10_000) as usize);
         match out
             .iter_mut()
             .find(|s| s.rope == rope && s.material == file.material)
         {
-            Some(s) => s.capacity += quads,
+            Some(s) => s.capacity = s.capacity.saturating_add(quads),
             None => out.push(DrawSetPlan {
                 material: file.material.clone(),
                 rope,
@@ -445,16 +454,16 @@ fn plan_rec(file: &ParticleFile, instances: usize, out: &mut Vec<DrawSetPlan>) {
             }),
         }
     }
-    let particles = instances * file.maxcount.clamp(1, 10_000) as usize;
+    let particles = instances.saturating_mul(file.maxcount.clamp(1, 10_000) as usize);
     for (i, c) in file.children.iter().enumerate() {
         let Some(Some(child)) = file.child_files.get(i) else {
             continue;
         };
         let n = match c.kind {
             ParticleChildKind::Static => instances,
-            _ => particles.min(c.maxcount.max(1) as usize * instances),
+            _ => particles.min((c.maxcount.max(1) as usize).saturating_mul(instances)),
         };
-        plan_rec(child, n, out);
+        plan_rec(child, n, out, visits);
     }
 }
 
@@ -498,6 +507,30 @@ mod tests {
         };
         root.resolve_children(&read);
         root
+    }
+
+    #[test]
+    fn planning_a_wide_self_similar_tree_stays_bounded() {
+        // 200 children per level, 4 levels: 1.6e9 visits without the cap.
+        let children = (0..200)
+            .map(|_| r#"{"name":"c.json","maxcount":10000}"#)
+            .collect::<Vec<_>>()
+            .join(",");
+        let level = |child: Option<std::sync::Arc<ParticleFile>>| {
+            let mut f = parse(&format!(
+                r#"{{"maxcount":10000,"material":"m.json","children":[{children}]}}"#
+            ));
+            f.child_files = vec![child; f.children.len()];
+            std::sync::Arc::new(f)
+        };
+        let mut file = level(None);
+        for _ in 0..4 {
+            file = level(Some(file));
+        }
+        let started = std::time::Instant::now();
+        let plan = plan_draw_sets(&file);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(plan.iter().all(|s| s.capacity <= MAX_SET_QUADS));
     }
 
     #[test]

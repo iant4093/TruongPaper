@@ -509,6 +509,10 @@ impl ModelResources {
         let Some(pipeline) = self.pipelines.get(&Self::key(m)) else {
             return;
         };
+        // A model without indices has an empty index buffer, and slicing it panics.
+        if model.index_count == 0 {
+            return;
+        }
         let depth_load = if self.clear_pending.replace(false) {
             wgpu::LoadOp::Clear(1.0)
         } else {

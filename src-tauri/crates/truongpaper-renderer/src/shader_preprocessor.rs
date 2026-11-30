@@ -165,8 +165,7 @@ fn prepare_shader_stage(
 ) -> IoResult<String> {
     // Recursively expand #include "..." directives via 4-layer VFS
     let hoisted = hoist_sampler_declarations(raw_source);
-    let expanded_body =
-        crate::shader_compat::fixup_hlsl_source(&expand_includes_recursive(vfs, &hoisted, 0)?);
+    let expanded_body = crate::shader_compat::fixup_hlsl_source(&expand_includes(vfs, &hoisted)?);
 
     let mut out = String::with_capacity(expanded_body.len() + 2048);
     out.push_str(WE_GLSL_PREAMBLE);
@@ -231,12 +230,37 @@ fn hoist_sampler_declarations(source: &str) -> String {
     hoisted
 }
 
-fn expand_includes_recursive(vfs: &WallpaperVfs, source: &str, depth: usize) -> IoResult<String> {
-    if depth > 16 {
-        return Ok(source.to_string());
-    }
+/// Largest shader source after `#include` expansion. Real shaders stay far below; a header that
+/// includes itself several times would otherwise grow exponentially until memory runs out.
+const MAX_EXPANDED_SHADER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Expands `#include`s. An include already being expanded (a cycle) is dropped, and the
+/// result is capped at [`MAX_EXPANDED_SHADER_BYTES`].
+fn expand_includes(vfs: &WallpaperVfs, source: &str) -> IoResult<String> {
+    let mut stack = Vec::new();
     let mut result = String::with_capacity(source.len());
+    expand_includes_recursive(vfs, source, 0, &mut stack, &mut result)?;
+    Ok(result)
+}
+
+fn expand_includes_recursive(
+    vfs: &WallpaperVfs,
+    source: &str,
+    depth: usize,
+    stack: &mut Vec<String>,
+    result: &mut String,
+) -> IoResult<()> {
+    if depth > 16 {
+        result.push_str(source);
+        return Ok(());
+    }
     for line in source.lines() {
+        if result.len() > MAX_EXPANDED_SHADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "shader is too large after #include expansion",
+            ));
+        }
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("#include") {
             let inc_path = rest
@@ -249,9 +273,14 @@ fn expand_includes_recursive(vfs: &WallpaperVfs, source: &str, depth: usize) -> 
             } else {
                 format!("shaders/{inc_path}")
             };
+            if stack.contains(&full_inc) {
+                // Already being expanded: a cycle.
+                continue;
+            }
             if let Ok(inc_content) = vfs.read_string(&full_inc) {
-                let expanded = expand_includes_recursive(vfs, &inc_content, depth + 1)?;
-                result.push_str(&expanded);
+                stack.push(full_inc);
+                expand_includes_recursive(vfs, &inc_content, depth + 1, stack, result)?;
+                stack.pop();
                 result.push('\n');
                 continue;
             }
@@ -259,7 +288,7 @@ fn expand_includes_recursive(vfs: &WallpaperVfs, source: &str, depth: usize) -> 
         result.push_str(line);
         result.push('\n');
     }
-    Ok(result)
+    Ok(())
 }
 
 /// Rule 4: Upgrades `varying vec2 <name>;` in the vertex shader to `varying vec4 <name>;`

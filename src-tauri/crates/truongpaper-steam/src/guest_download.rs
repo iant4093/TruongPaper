@@ -25,6 +25,11 @@ const CDNS: &[&str] = &[
 ];
 /// How long a file server gets to start answering before the next one is tried.
 const CDN_ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+/// The archive download may take as long as the connection needs; it only fails when no data
+/// arrives for [`CDN_IDLE_TIMEOUT`]. (reqwest's request timeout covers the whole body, so it
+/// is set far out instead of replacing the client's short default.)
+const CDN_BODY_TIMEOUT: Duration = Duration::from_secs(12 * 60 * 60);
+const CDN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 12_000;
@@ -270,7 +275,7 @@ pub async fn download_guest_workshop(
     let mut response = None;
     for url in urls {
         let host = url.host_str().unwrap_or_default().to_string();
-        let request = client.get(url).timeout(Duration::from_secs(15 * 60)).send();
+        let request = client.get(url).timeout(CDN_BODY_TIMEOUT).send();
         match tokio::time::timeout(CDN_ANSWER_TIMEOUT, request).await {
             Ok(Ok(resp)) if resp.status().is_success() => {
                 response = Some(resp);
@@ -292,9 +297,9 @@ pub async fn download_guest_workshop(
     let mut file = tokio::fs::File::create(&archive_path).await?;
     let mut received = 0u64;
     let mut last_report = 0.0;
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = tokio::time::timeout(CDN_IDLE_TIMEOUT, response.chunk())
         .await
+        .map_err(|_| anyhow::anyhow!("The GGNetwork download stopped responding."))?
         .map_err(|_| anyhow::anyhow!("The GGNetwork download was interrupted."))?
     {
         received += chunk.len() as u64;

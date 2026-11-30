@@ -51,17 +51,60 @@ pub struct SteamSession {
 const SIGN_IN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 const SIGN_IN_CANCELLED: &str = "Steam sign-in was cancelled.";
 
-/// A download whose sidecar prints nothing for this long is stuck and gets killed.
+/// A download whose sidecar prints nothing for this long, and whose files stopped changing, is
+/// stuck and gets killed. DepotDownloader prints progress only when a whole file is done, so a
+/// single large file is silent for minutes while it downloads.
 const DOWNLOAD_INACTIVITY: std::time::Duration = std::time::Duration::from_secs(180);
 const DOWNLOAD_CANCELLED: &str = "Download cancelled.";
 
 /// Limits for one sidecar run. `Default` means none.
 #[derive(Default)]
 struct SidecarLimits {
-    /// Kill the process when no event arrives for this long.
+    /// Kill the process when no event arrives for this long (and `watch_dir` did not change).
     inactivity: Option<std::time::Duration>,
+    /// Folder the sidecar writes into: while its files keep changing the run is not stalled.
+    watch_dir: Option<PathBuf>,
     /// Kill the process when notified.
     cancel: Option<Arc<Notify>>,
+}
+
+/// Total size and newest modification time of the files under `dir` (bounded walk), so a
+/// download that writes without printing still counts as alive.
+fn folder_activity(dir: &Path) -> (u64, Option<std::time::SystemTime>) {
+    const MAX_ENTRIES: usize = 20_000;
+    let (mut bytes, mut newest, mut seen) = (0u64, None, 0usize);
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return (bytes, newest);
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+                continue;
+            }
+            bytes = bytes.saturating_add(meta.len());
+            if let Ok(modified) = meta.modified() {
+                newest = newest.max(Some(modified));
+            }
+        }
+    }
+    (bytes, newest)
+}
+
+/// [`folder_activity`] off the async runtime; `None` without a folder.
+async fn watch_activity(dir: Option<&Path>) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let dir = dir?.to_path_buf();
+    tokio::task::spawn_blocking(move || folder_activity(&dir))
+        .await
+        .ok()
 }
 
 struct DownloadGuard<'a> {
@@ -264,6 +307,7 @@ async fn run_sidecar(
         .map_err(|e| e.to_string())
     });
     let id = session.register(task.abort_handle(), signing_in.then_some(two_fa_tx));
+    let mut activity = watch_activity(limits.watch_dir.as_deref()).await;
     loop {
         let next = tokio::select! {
             next = recv_within(&mut event_rx, limits.inactivity) => next,
@@ -278,6 +322,12 @@ async fn run_sidecar(
             Ok(Some(ev)) => ev,
             Ok(None) => break,
             Err(Stalled) => {
+                // Silent but still writing files: keep waiting.
+                let now = watch_activity(limits.watch_dir.as_deref()).await;
+                if now.is_some() && now != activity {
+                    activity = now;
+                    continue;
+                }
                 task.abort();
                 let _ = task.await;
                 session.unregister(id);
@@ -603,6 +653,7 @@ pub async fn steam_download_workshop_item(
                     .map_err(|e| e.to_string())?;
             let limits = SidecarLimits {
                 inactivity: Some(DOWNLOAD_INACTIVITY),
+                watch_dir: Some(staging_dir.clone()),
                 cancel: Some(Arc::clone(&download_guard.cancel)),
             };
             run_sidecar(&state.steam, args, false, None, limits, |ev| match &ev {
@@ -813,6 +864,28 @@ pub async fn steam_guest_availability(
     truongpaper_steam::guest_download::guest_availability(&workshop_ids)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod folder_activity_tests {
+    use super::folder_activity;
+
+    #[test]
+    fn folder_activity_sees_files_growing_in_subfolders() {
+        let dir = std::env::temp_dir().join(format!("tp-activity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("depot/sub")).unwrap();
+        let empty = folder_activity(&dir);
+        assert_eq!(empty, (0, None));
+        std::fs::write(dir.join("depot/sub/scene.pkg"), [0u8; 10]).unwrap();
+        let first = folder_activity(&dir);
+        assert_eq!(first.0, 10);
+        assert!(first.1.is_some());
+        std::fs::write(dir.join("depot/sub/scene.pkg"), [0u8; 25]).unwrap();
+        assert_ne!(folder_activity(&dir), first);
+        assert_eq!(folder_activity(&dir.join("missing")), (0, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

@@ -114,6 +114,9 @@ impl PhotoServiceState {
     /// Builds `PhotoStatus` synchronously (no I/O beyond SQLite).
     pub fn status(&self) -> Result<PhotoStatus, String> {
         let (mode, filter, max_cache_bytes, _) = self.load_active_filter(None)?;
+        // Read before taking the database lock: `settings_update` holds the settings lock while
+        // it writes the database, so the opposite order here could deadlock the app.
+        let downloads_per_day = self.settings.lock().photo_downloads_per_day;
         let conn = self.db.lock();
         let unused_queue = list_unused_queue(&conn, &self.app_data_dir, &filter).map_err(e)?;
         let offline = self.limiter.is_offline();
@@ -133,7 +136,7 @@ impl PhotoServiceState {
             is_refilling: self.is_refilling.load(Ordering::Relaxed),
             rate_limit_remaining: self.limiter.remaining(),
             downloads_today: photo_downloads_on(&conn, &local_day()).unwrap_or(0),
-            downloads_per_day: self.settings.lock().photo_downloads_per_day,
+            downloads_per_day,
             album_titles: crate::photo_caption::all_album_titles(&conn),
         })
     }
@@ -426,6 +429,11 @@ pub(crate) fn evict_undecodable_photo(
 
 /// [`evict_undecodable_photo`] plus the file removal (outside the SQLite mutex).
 async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
+    // A favorite stays: the failure may be passing (file briefly locked, disk error), and a
+    // favorite would not come back on its own. It is only skipped for this rotation.
+    if item.is_favorite {
+        return;
+    }
     let evicted = {
         let conn = state.db.lock();
         evict_undecodable_photo(&conn, item)
@@ -867,7 +875,63 @@ pub(crate) async fn trigger_refill(
 
     state.is_refilling.store(false, Ordering::Relaxed);
     state.emit_status(app);
+    if res.is_ok() {
+        show_photos_on_empty_displays(app);
+    }
     res
+}
+
+/// Photo displays still without a photo (nothing on disk when they were applied).
+fn empty_photo_displays(app: &AppHandle) -> Vec<String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Vec::new();
+    };
+    state
+        .host
+        .monitors_snapshot()
+        .into_iter()
+        .filter(|(_, rt)| {
+            matches!(rt.source, WallpaperSource::PhotoApi)
+                && rt.active == crate::host::ActiveRuntime::Photo { path: None }
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// After photos were downloaded: displays left empty (first start offline, cache cleared)
+/// show one now instead of at their next rotation, which could be half an hour away or never
+/// with manual rotation.
+fn show_photos_on_empty_displays(app: &AppHandle) {
+    for id in empty_photo_displays(app) {
+        crate::scheduler::note_monitor_disconnected(&id);
+    }
+}
+
+/// A photo display was left empty because nothing could be downloaded: keep trying in the
+/// background (20 s, then up to every 5 min, for about 25 min), so photos appear once the
+/// network is up. One retry task at a time.
+pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut wait = std::time::Duration::from_secs(20);
+        for _ in 0..8 {
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(std::time::Duration::from_secs(300));
+            if empty_photo_displays(&app).is_empty() {
+                break;
+            }
+            if let Some(photo) = app.try_state::<PhotoServiceState>() {
+                if let Err(err) = trigger_refill(&app, &photo, false).await {
+                    tracing::debug!("photo retry for empty displays: {err}");
+                }
+            }
+        }
+        RUNNING.store(false, Ordering::Release);
+    });
 }
 
 /// 5. `photo_add_album`

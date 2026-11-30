@@ -708,6 +708,7 @@ pub(crate) async fn show_photo(
                     .monitor(monitor_id)
                     .is_some_and(|rt| rt.active == (ActiveRuntime::Photo { path: None }))
                 {
+                    crate::commands::photo::retry_empty_displays_later(app);
                     let _ = app.emit(
                         EVENT_WALLPAPER_CHANGED,
                         WallpaperChangedPayload::<truongpaper_photo_api::PhotoItem> {

@@ -1488,6 +1488,12 @@ pub fn predecode_textures(
 
 /// Total decoded RGBA the predecoder may hold before the rest is left to the render thread.
 const PREDECODE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Most texture memory one scene may hold. Real scenes use a few hundred MB; each `.tex` may be
+/// up to 16384² (1 GiB as RGBA), and a small crafted package can name dozens of them, which
+/// would exhaust memory (an allocation failure aborts the app). Textures past it draw the
+/// placeholder.
+const MAX_SCENE_TEXTURE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// A texture above this many pixels switches predecoding to [`PREDECODE_BIG_THREADS`] threads.
 const PREDECODE_BIG_PIXELS: u64 = 16 * 1000 * 1000;
 const PREDECODE_BIG_THREADS: usize = 2;
@@ -2191,6 +2197,26 @@ impl SceneRenderer {
                     .map_err(|e| e.to_string())
                     .and_then(|b| decode_tex_file(&b))
             }
+        };
+        let in_use: u64 = self
+            .textures
+            .values()
+            .map(|t| u64::from(t.texture.width()) * u64::from(t.texture.height()) * 4)
+            .sum();
+        let wanted = match &decoded {
+            Ok(TexDecode::Image(d)) => u64::from(d.width) * u64::from(d.height) * 4,
+            Ok(TexDecode::EmbeddedVideo { width, height, .. }) => {
+                u64::from(*width) * u64::from(*height) * 4
+            }
+            Err(_) => 0,
+        };
+        let decoded = if in_use.saturating_add(wanted) > MAX_SCENE_TEXTURE_BYTES {
+            Err(format!(
+                "the scene's textures would need more than {} GB of memory",
+                MAX_SCENE_TEXTURE_BYTES >> 30
+            ))
+        } else {
+            decoded
         };
         match decoded {
             Ok(TexDecode::Image(d)) => {

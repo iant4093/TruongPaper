@@ -447,20 +447,37 @@ globalThis.__callAll = function (fname, arg) {
 pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
 (function () {
     const g = globalThis;
-    const f = (n) => { n = Number(n); return Number.isFinite(n) ? n : 0; };
+    // Layer state is read between scripts, when no script is "running" to blame. So only own
+    // data properties and plain values are read: a getter, or an object with valueOf/toString,
+    // set by a script would otherwise run here and could stall every frame unpunished.
+    const own = (o, k) => {
+        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        return d !== undefined && 'value' in d ? d.value : undefined;
+    };
+    const f = (n) => {
+        if (typeof n === 'string') n = Number(n);
+        return typeof n === 'number' && Number.isFinite(n) ? n : 0;
+    };
     // Layer state last exchanged with the host (sent or received), keyed by layer name.
     const snaps = new Map();
     const tmp = new Array(16).fill(0);
     const readLayer = (l, a) => {
-        const o = l.origin, s = l.scale, r = l.angles, z = l.size, c = l.color;
-        a[0] = f(o?.x); a[1] = f(o?.y); a[2] = f(o?.z);
-        a[3] = f(s?.x); a[4] = f(s?.y); a[5] = f(s?.z);
-        a[6] = f(r?.x); a[7] = f(r?.y); a[8] = f(r?.z);
-        a[9] = f(z?.x); a[10] = f(z?.y);
-        a[11] = f(c?.x); a[12] = f(c?.y); a[13] = f(c?.z);
-        a[14] = f(l.alpha); a[15] = l.visible ? 1 : 0;
+        const o = own(l, 'origin'), s = own(l, 'scale'), r = own(l, 'angles'), z = own(l, 'size'), c = own(l, 'color');
+        a[0] = f(own(o, 'x')); a[1] = f(own(o, 'y')); a[2] = f(own(o, 'z'));
+        a[3] = f(own(s, 'x')); a[4] = f(own(s, 'y')); a[5] = f(own(s, 'z'));
+        a[6] = f(own(r, 'x')); a[7] = f(own(r, 'y')); a[8] = f(own(r, 'z'));
+        a[9] = f(own(z, 'x')); a[10] = f(own(z, 'y'));
+        a[11] = f(own(c, 'x')); a[12] = f(own(c, 'y')); a[13] = f(own(c, 'z'));
+        const alpha = own(l, 'alpha');
+        a[14] = alpha === undefined ? 0 : f(alpha);
+        a[15] = own(l, 'visible') ? 1 : 0;
     };
-    const textOf = (l) => (l.text == null ? '' : String(l.text));
+    const textOf = (l) => {
+        const t = own(l, 'text');
+        return typeof t === 'string' ? t
+            : typeof t === 'number' || typeof t === 'boolean' ? String(t) : '';
+    };
     const remember = (name, l) => {
         readLayer(l, tmp);
         let sn = snaps.get(name);
@@ -2692,6 +2709,30 @@ export function update(v) { return v; }",
         }
         assert_eq!(e.take_disabled_slots(), ["cursor"]);
         assert!(!e.has_cursor_handler(CursorEventKind::Move));
+    }
+
+    #[test]
+    fn layer_getters_set_by_a_script_cannot_stall_frames() {
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(50));
+        e.register_layer("L", [0.0; 3], [1.0; 3], [0.0; 3], 1.0, true)
+            .unwrap();
+        e.register_property_script(
+            "L/text",
+            "L",
+            "let n = 0;\nexport function update(v) { if (++n === 2) { thisLayer.text = { toString() { for (;;) {} } }; Object.defineProperty(thisLayer, 'alpha', { get() { for (;;) {} } }); } return v; }",
+            "'x'",
+        )
+        .unwrap();
+        for i in 0..6 {
+            let started = Instant::now();
+            let _ = e.step_frame_diff(&frame(&Z64, &Z64, 0.1 * (i + 1) as f32));
+            assert!(
+                started.elapsed() < Duration::from_millis(40),
+                "frame {i} took {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]

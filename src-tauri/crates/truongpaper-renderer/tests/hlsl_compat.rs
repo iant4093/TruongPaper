@@ -243,3 +243,15 @@ fn float_loop_bounds_and_float_ternary_conditions() {
     ))
     .unwrap();
 }
+
+#[test]
+fn absurdly_nested_shader_is_rejected_instead_of_overflowing_the_stack() {
+    let deep = format!(
+        "void main() {{ gl_FragColor = vec4({}1.0{}); }}",
+        "(".repeat(5000),
+        ")".repeat(5000)
+    );
+    let vert = "attribute vec3 a_Position; void main() { gl_Position = vec4(a_Position, 1.0); }";
+    let err = translate_we_shader_pair("deep", vert, &deep).unwrap_err();
+    assert!(err.contains("nests brackets"), "{err}");
+}

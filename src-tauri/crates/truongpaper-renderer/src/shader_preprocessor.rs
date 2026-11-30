@@ -639,11 +639,42 @@ pub struct TranslatedWeShaderPair {
 /// `texture2D` at (set = 1, binding = N) and a `sampler` at (set = 1, binding = N + 8),
 /// parses both stages via `naga::front::glsl::Frontend`, validates them with
 /// `naga::valid::Validator`, and re-emits WGSL. Pure CPU; no `wgpu::Device` required.
+/// Deepest `(`/`[`/`{` nesting a Workshop shader may have. Real shaders stay under a few
+/// dozen; the GLSL parser recurses per level, and thousands of levels overflow the render
+/// thread's stack, which kills the process (no panic to recover from).
+const MAX_SHADER_NESTING: usize = 256;
+
+/// Deepest bracket nesting in `src` (unbalanced closers are ignored).
+fn max_bracket_depth(src: &str) -> usize {
+    let (mut depth, mut max) = (0usize, 0usize);
+    for b in src.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
+
 pub fn translate_we_shader_pair(
     label: &str,
     raw_vert_preprocessed: &str,
     raw_frag_preprocessed: &str,
 ) -> Result<TranslatedWeShaderPair, String> {
+    for (stage, src) in [
+        ("Vertex", raw_vert_preprocessed),
+        ("Fragment", raw_frag_preprocessed),
+    ] {
+        if max_bracket_depth(src) > MAX_SHADER_NESTING {
+            return Err(format!(
+                "{stage} shader in {label} nests brackets more than {MAX_SHADER_NESTING} deep"
+            ));
+        }
+    }
     let first = match translate_we_shader_pair_strict(
         label,
         raw_vert_preprocessed,

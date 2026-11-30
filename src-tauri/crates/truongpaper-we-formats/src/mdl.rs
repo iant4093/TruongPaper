@@ -141,10 +141,17 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         ));
     }
 
+    /// See `index_budget` below.
+    const MAX_INDEX_CHECKS: usize = 16 * 1024 * 1024;
+
     // The mesh block ends where the "MDLS" skeleton section begins (if any).
     let scan_limit = find_tag(bytes, b"MDLS", 9).unwrap_or(bytes.len());
 
     let offsets = 9..scan_limit.saturating_sub(16);
+    // Indices checked across every candidate offset. Real files match on the first candidate;
+    // a crafted file could make each offset check a long index run (quadratic: minutes for a
+    // few MB on the render thread).
+    let index_budget = std::cell::Cell::new(MAX_INDEX_CHECKS);
     let find_block = |offset: usize, layout: VertexLayout| {
         let v_start = offset + 8;
         let v_bytes = read_u32(bytes, offset + 4)?;
@@ -160,12 +167,22 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
             return None;
         }
         let vertex_count = v_bytes / layout.stride();
-        if !bytes[i_start..i_start + i_bytes]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .all(|i| usize::from(u16::from_le_bytes(*i)) < vertex_count)
-        {
+        // Charged only for the indices actually checked (the scan stops at the first bad one).
+        let mut checked = 0usize;
+        let mut valid = true;
+        for i in bytes[i_start..i_start + i_bytes].as_chunks::<2>().0 {
+            if checked == index_budget.get() {
+                index_budget.set(0);
+                return None;
+            }
+            checked += 1;
+            if usize::from(u16::from_le_bytes(*i)) >= vertex_count {
+                valid = false;
+                break;
+            }
+        }
+        index_budget.set(index_budget.get() - checked);
+        if !valid {
             return None;
         }
         Some((v_start, v_bytes, i_bytes, layout))
@@ -263,6 +280,28 @@ pub fn parse_mdl(bytes: &[u8], layer_size: [f32; 2]) -> IoResult<ParsedMdlMesh> 
         extended_layout: matches!(layout, VertexLayout::Extended | VertexLayout::Wide),
         sections,
     })
+}
+
+#[cfg(test)]
+mod scan_budget_tests {
+    #[test]
+    fn crafted_mesh_scan_stays_fast() {
+        // Repeating "00 00 0F 00" with one invalid index far in: every offset looks like a block
+        // whose index run is checked almost to the end (quadratic without the budget).
+        let mut bytes = b"MDLV0023".to_vec();
+        bytes.resize(16, 0);
+        while bytes.len() < 2_800_000 {
+            bytes.extend_from_slice(&[0, 0, 0x0F, 0]);
+        }
+        bytes[1_966_092..1_966_096].copy_from_slice(&[0xFF; 4]);
+        let started = std::time::Instant::now();
+        assert!(super::parse_mdl(&bytes, [1.0, 1.0]).is_err());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 }
 
 #[cfg(test)]

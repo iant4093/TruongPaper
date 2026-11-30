@@ -304,6 +304,10 @@ static REGISTERED: Mutex<Registered> = parking_lot::const_mutex(Registered {
     next: None,
     pause: None,
 });
+/// Serializes [`apply_hotkeys`]. `REGISTERED` itself is never held across a plugin call: those
+/// wait for the main thread, where [`on_shortcut`] locks `REGISTERED` (a hotkey pressed during
+/// a change would otherwise freeze the app).
+static APPLYING: Mutex<()> = parking_lot::const_mutex(());
 
 /// Empty = disabled (`None`); otherwise a valid Tauri accelerator such as `CmdOrCtrl+Alt+P`.
 pub fn parse_accelerator(raw: &str) -> Result<Option<Shortcut>, String> {
@@ -347,9 +351,9 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
     if wanted.next.is_some() && wanted.next == wanted.pause {
         return Err("Next and Pause cannot use the same shortcut".into());
     }
-    let mut registered = REGISTERED.lock();
+    let _applying = APPLYING.lock();
     let manager = app.global_shortcut();
-    let previous = registered.clone();
+    let previous = REGISTERED.lock().clone();
     for shortcut in [previous.next, previous.pause].into_iter().flatten() {
         let _ = manager.unregister(shortcut);
     }
@@ -375,8 +379,22 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
             }
         }
     }
-    *registered = wanted;
+    *REGISTERED.lock() = wanted;
     Ok(())
+}
+
+/// Startup registration: when one shortcut is taken by another application, the other one
+/// still works.
+pub fn register_startup_hotkeys(app: &AppHandle, next: &str, pause: &str) {
+    let Err(err) = apply_hotkeys(app, next, pause) else {
+        return;
+    };
+    tracing::warn!("global hotkeys not registered: {err}");
+    if !next.trim().is_empty() && apply_hotkeys(app, next, "").is_ok() {
+        tracing::warn!("only the Next wallpaper hotkey is registered");
+    } else if !pause.trim().is_empty() && apply_hotkeys(app, "", pause).is_ok() {
+        tracing::warn!("only the Pause / Resume hotkey is registered");
+    }
 }
 
 #[cfg(test)]

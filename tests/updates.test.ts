@@ -151,6 +151,17 @@ describe('services/updates', () => {
     ]);
   });
 
+  it('relaunches (wallpapers come back) and reports the error when install fails', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    invokeMock.mockResolvedValue(undefined);
+    update.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
+    await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
+    expect(relaunchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('still installs if runtime_shutdown_for_update fails', async () => {
     const m = await freshModule();
     const update = fakeUpdate();

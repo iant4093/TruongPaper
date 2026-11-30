@@ -237,10 +237,12 @@ export const PhotosApiView: React.FC = () => {
   // Debounce cache-limit slider commits so we don't spam the backend while dragging.
   useEffect(() => {
     if (cacheDraft === null) return;
+    const value = cacheDraft;
     const t = window.setTimeout(() => {
-      setCacheLimit(cacheDraft)
+      setCacheLimit(value)
         .catch((error) => toast.error(error, 'Could not change the storage limit'))
-        .finally(() => setCacheDraft(null));
+        // A newer drag position may be waiting: only clear the draft this write sent.
+        .finally(() => setCacheDraft((draft) => (draft === value ? null : draft)));
     }, 400);
     return () => window.clearTimeout(t);
   }, [cacheDraft, setCacheLimit]);

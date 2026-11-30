@@ -16,6 +16,7 @@
       {
         "label": "main",
         "title": "TruongPaper",
+        "visible": false,
         "url": "index.html",
         "width": 1280,
         "height": 820,

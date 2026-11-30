@@ -85,9 +85,11 @@ const AUTOSTART_ARG: &str = "--autostart";
 
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
-    if std::env::args().any(|a| a == AUTOSTART_ARG) {
+    // Studio is created hidden (tauri.conf.json), so a login start never flashes it.
+    if !std::env::args().any(|a| a == AUTOSTART_ARG) {
         if let Some(window) = app.get_webview_window("main") {
-            let _ = window.hide();
+            let _ = window.show();
+            let _ = window.set_focus();
         }
     }
     // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
@@ -196,9 +198,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // catalog fetches and cache eviction are not started here at all: they only run when the
     // UI asks for them.
     tray::setup_system_tray(app.handle())?;
-    if let Err(err) = controls::apply_hotkeys(app.handle(), &hotkeys.0, &hotkeys.1) {
-        tracing::warn!("global hotkeys not registered: {err}");
-    }
+    controls::register_startup_hotkeys(app.handle(), &hotkeys.0, &hotkeys.1);
     power::start(app.handle());
     smart_pause::spawn(app.handle().clone(), settings, host);
     #[cfg(target_os = "windows")]

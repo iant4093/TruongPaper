@@ -69,6 +69,13 @@ export async function installUpdate(onProgress: (downloaded: number, total: numb
   });
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
   await invoke('runtime_shutdown_for_update').catch(() => {});
-  await pending.install();
+  try {
+    await pending.install();
+  } catch (error) {
+    // The wallpaper hosts are already shut down: restart so the desktop is not left without
+    // wallpapers (for example when the macOS admin prompt was cancelled).
+    await relaunch().catch(() => {});
+    throw error;
+  }
   await relaunch();
 }

@@ -159,7 +159,8 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
     if (!draft.trim() || !Number.isFinite(wanted)) { setDraft(String(page)); return; }
     const next = Math.min(totalPages, Math.max(1, wanted));
     setDraft(String(next));
-    if (next !== page) onGo(next);
+    // Also when `next` is the page on screen: a failed load of another page left the query there.
+    onGo(next);
   };
   return <form className="workshop-page-jump" onSubmit={(e) => { e.preventDefault(); go(); }}>
     <label className="workshop-page-label">Page

@@ -40,6 +40,8 @@ export interface SteamDownloadProgress {
 
 /** Workshop id -> preview image for downloads started from the preview dialog. */
 const downloadPreviews = new Map<string, string>();
+/** Workshop id -> source chosen for its last download, so Retry uses the same one (not Steam). */
+const downloadSources = new Map<string, WorkshopDownloadSource>();
 
 export interface Steam2FaPrompt {
   kind: 'totp' | 'email';
@@ -511,6 +513,10 @@ export const useAppStore = create<AppState>((set, get) => {
           set({ selectedMonitorId: payload.monitorId });
         }),
 
+        // A display was plugged in, unplugged or resized: reload the display list.
+        listen('monitors://changed', () => {
+          void get().refreshLive().catch(() => {});
+        }),
         listen<PhotoStatus>('photo-queue://updated', (event) => {
           updateDisplay(() => set({ photoStatus: event.payload }));
         }),
@@ -703,10 +709,16 @@ export const useAppStore = create<AppState>((set, get) => {
       const retried = get().downloadsById[urlOrId]?.previewUrl;
       if (retried) downloadPreviews.set(urlOrId, retried);
       const inspected = get().inspectedWorkshop;
-      if (inspected?.previewUrl && (urlOrId === inspected.workshopId || urlOrId.includes(`id=${inspected.workshopId}`))) {
+      const isInspected = !!inspected && (urlOrId === inspected.workshopId || urlOrId.includes(`id=${inspected.workshopId}`));
+      if (isInspected && inspected?.previewUrl) {
         downloadPreviews.set(inspected.workshopId, inspected.previewUrl);
       }
-      await invoke<string>('steam_download_workshop_item', source ? { urlOrId, source } : { urlOrId });
+      const chosen = source ?? downloadSources.get(urlOrId);
+      if (chosen) {
+        downloadSources.set(urlOrId, chosen);
+        if (isInspected && inspected) downloadSources.set(inspected.workshopId, chosen);
+      }
+      await invoke<string>('steam_download_workshop_item', chosen ? { urlOrId, source: chosen } : { urlOrId });
     },
 
     syncLocalSteamFolders: async () => {
@@ -738,7 +750,15 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     deleteWallpaper: async (wallpaperId) => {
-      await invoke('library_delete_wallpaper', { wallpaperId });
+      try {
+        await invoke('library_delete_wallpaper', { wallpaperId });
+      } catch (error) {
+        // The library entry can be gone even when its files could not be deleted (locked on
+        // Windows): reload the list so no card is left that cannot be removed again.
+        const wallpapers = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
+        if (wallpapers) set({ wallpapers });
+        throw error;
+      }
       set((state) => ({
         wallpapers: state.wallpapers.filter((w) => w.wallpaperId !== wallpaperId),
         selectedWallpaperId:

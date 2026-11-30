@@ -260,6 +260,7 @@ describe('store → listen() event wiring', () => {
     const unlisten = await useAppStore.getState().initAppListeners();
     expect([...listeners.keys()].sort()).toEqual(
       [
+        'monitors://changed',
         'photo-queue://updated',
         'playback://pause-changed',
         'policy://state-changed',

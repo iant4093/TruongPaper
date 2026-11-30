@@ -55,6 +55,15 @@ export const App: React.FC = () => {
   // after a short delay. The web view then gives that memory back; reopening rebuilds it.
   const pageVisible = usePageVisible();
   const [dormant, setDormant] = useState(false);
+  const refreshLive = useAppStore((s) => s.refreshLive);
+  // Displays can change while Studio sits hidden: reload them when it is shown or focused.
+  useEffect(() => {
+    if (!pageVisible) return;
+    const refresh = () => { void refreshLive().catch(() => {}); };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [pageVisible, refreshLive]);
   useEffect(() => {
     if (pageVisible) { setDormant(false); return; }
     const timer = window.setTimeout(() => setDormant(true), 20_000);

@@ -67,7 +67,7 @@ export const WorkshopBrowser: React.FC = () => {
     update({ tags: [...query.tags.filter((tag) => !group?.tags.some((t) => t.tag === tag)), ...(value ? [value] : [])] });
   };
   const changePage = (page: number) => {
-    setQuery((q) => ({ ...q, page }));
+    setQuery((q) => (q.page === page ? q : { ...q, page }));
     scrollToTop(top.current);
   };
   // Steam pages hold 30 results, so use a column count that divides 30 (no half-empty last row).
@@ -144,10 +144,33 @@ export const WorkshopBrowser: React.FC = () => {
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
     {data && data.totalPages > 1 && <div className="workshop-pagination">
       <button className="button" aria-label="Previous Workshop page" disabled={loading || data.page <= 1} onClick={() => changePage(data.page - 1)}><ChevronLeft size={15} />Previous</button>
-      <span className="workshop-page-label">Page {data.page}</span>
+      <PageJump page={data.page} totalPages={data.totalPages} disabled={loading} onGo={changePage} />
       <button className="button" aria-label="Next Workshop page" disabled={loading || data.page >= data.totalPages} onClick={() => changePage(data.page + 1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;
+};
+
+/** "Page [n] of N": type a page number and press Enter (or leave the box) to go there. */
+export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: boolean; onGo: (page: number) => void }> = ({ page, totalPages, disabled, onGo }) => {
+  const [draft, setDraft] = useState(String(page));
+  useEffect(() => setDraft(String(page)), [page]);
+  const go = () => {
+    const wanted = Math.round(Number(draft));
+    if (!draft.trim() || !Number.isFinite(wanted)) { setDraft(String(page)); return; }
+    const next = Math.min(totalPages, Math.max(1, wanted));
+    setDraft(String(next));
+    if (next !== page) onGo(next);
+  };
+  return <form className="workshop-page-jump" onSubmit={(e) => { e.preventDefault(); go(); }}>
+    <label className="workshop-page-label">Page
+      <input type="text" inputMode="numeric" aria-label="Workshop page number" value={draft} disabled={disabled}
+        size={Math.max(2, String(totalPages).length)}
+        onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, '').slice(0, 5))}
+        onBlur={go}
+        onFocus={(e) => e.target.select()} />
+      of {totalPages.toLocaleString()}
+    </label>
+  </form>;
 };
 
 /** Largest column count dividing a 30-result page that keeps tiles at least 200 px wide. */

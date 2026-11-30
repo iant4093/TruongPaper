@@ -157,3 +157,23 @@ it('jumps back to the top of the results on Next', async () => {
   expect(scroller.scrollTop).toBe(0);
   scroller.remove();
 });
+
+it('goes straight to a typed page number, kept within the page count', async () => {
+  render(<WorkshopBrowser />);
+  await screen.findByRole('button', { name: 'Preview Test mountain' });
+  const box = screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement;
+  expect(box.value).toBe('1');
+  expect(screen.getByText(/of 3/)).toBeTruthy();
+  fireEvent.change(box, { target: { value: '3' } });
+  await act(async () => { fireEvent.submit(box.form!); });
+  expectLastBrowse({ query: expect.objectContaining({ page: 3 }) });
+  expect((screen.getByRole('textbox', { name: 'Workshop page number' }) as HTMLInputElement).value).toBe('3');
+  fireEvent.change(box, { target: { value: '99' } });
+  await act(async () => { fireEvent.submit(box.form!); });
+  // Already on the last page: no new request, and the box shows the last page.
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(2);
+  expect(box.value).toBe('3');
+  fireEvent.change(box, { target: { value: '' } });
+  fireEvent.blur(box);
+  expect(box.value).toBe('3');
+});

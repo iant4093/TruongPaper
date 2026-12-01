@@ -62,6 +62,7 @@ pub fn restart_app_after_update(app: tauri::AppHandle) {
 fn relaunch_after_update(app: &tauri::AppHandle) -> ! {
     #[cfg(target_os = "macos")]
     {
+        use tauri::Manager;
         if let Ok(exe) = tauri::process::current_binary(&app.env()) {
             if let Some(bundle_root) = macos_app_bundle_root(&exe) {
                 use std::os::unix::process::CommandExt;

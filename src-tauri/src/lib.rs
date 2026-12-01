@@ -358,6 +358,7 @@ pub fn run() {
             commands::settings::gpu_list_adapters,
             commands::updater::update_feed_status,
             commands::updater::runtime_shutdown_for_update,
+            commands::updater::restart_app_after_update,
             commands::runtime::runtime_get_memory_usage,
             commands::backup::backup_export,
             commands::backup::backup_import,

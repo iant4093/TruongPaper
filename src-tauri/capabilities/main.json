@@ -76,6 +76,7 @@
     "allow-gpu-list-adapters",
     "allow-update-feed-status",
     "allow-runtime-shutdown-for-update",
+    "allow-restart-app-after-update",
     "allow-backup-export",
     "allow-backup-import",
     "allow-runtime-get-memory-usage"

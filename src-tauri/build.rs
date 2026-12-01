@@ -57,6 +57,7 @@ const APP_COMMANDS: &[&str] = &[
     "gpu_list_adapters",
     "update_feed_status",
     "runtime_shutdown_for_update",
+    "restart_app_after_update",
     "runtime_get_memory_usage",
     "backup_export",
     "backup_import",

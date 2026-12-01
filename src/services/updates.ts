@@ -2,7 +2,6 @@
 import { getVersion } from '@tauri-apps/api/app';
 import { invoke } from '@tauri-apps/api/core';
 import { message } from '@tauri-apps/plugin-dialog';
-import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
 
 export interface AvailableUpdate {
@@ -89,8 +88,8 @@ TruongPaper will restart so your wallpapers come back.`, {
       title: 'Update failed',
       kind: 'error',
     }).catch(() => {});
-    await relaunch().catch(() => {});
+    await invoke('restart_app_after_update').catch(() => {});
     throw error;
   }
-  await relaunch();
+  await invoke('restart_app_after_update');
 }

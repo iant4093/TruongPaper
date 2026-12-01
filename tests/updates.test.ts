@@ -2,12 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const checkMock = vi.fn();
-const relaunchMock = vi.fn(async () => {});
 const invokeMock = vi.fn();
 const getVersionMock = vi.fn(async () => '1.0.0');
 
 vi.mock('@tauri-apps/plugin-updater', () => ({ check: (...a: unknown[]) => checkMock(...a) }));
-vi.mock('@tauri-apps/plugin-process', () => ({ relaunch: () => relaunchMock() }));
 const messageMock = vi.fn(async (_text: string, _options?: unknown) => {});
 vi.mock('@tauri-apps/plugin-dialog', () => ({ message: (text: string, options?: unknown) => messageMock(text, options) }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...a: unknown[]) => invokeMock(...a) }));
@@ -35,7 +33,6 @@ function fakeUpdate(events: Array<{ event: string; data: Record<string, number> 
 
 beforeEach(() => {
   checkMock.mockReset();
-  relaunchMock.mockClear();
   messageMock.mockClear();
   invokeMock.mockReset();
   invokeMock.mockResolvedValue(undefined);
@@ -140,13 +137,10 @@ describe('services/updates', () => {
       cb({ event: 'Progress', data: { chunkLength: 200 } });
     });
     update.install.mockImplementationOnce(async () => { order.push('install'); });
-    relaunchMock.mockImplementationOnce(async () => {
-      order.push('relaunch');
-    });
 
     const progress: Array<[number, number | null]> = [];
     await m.installUpdate((d, t) => progress.push([d, t]));
-    expect(order).toEqual(['download', 'runtime_shutdown_for_update', 'install', 'relaunch']);
+    expect(order).toEqual(['download', 'runtime_shutdown_for_update', 'install', 'restart_app_after_update']);
     expect(progress).toEqual([
       [0, 300],
       [100, 300],
@@ -163,7 +157,7 @@ describe('services/updates', () => {
     update.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
-    expect(relaunchMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
   });
 
   it('does not relaunch when macOS could not put the previous app back', async () => {
@@ -175,7 +169,7 @@ describe('services/updates', () => {
     update.install.mockRejectedValueOnce(new Error('failed to install the update and to restore the previous app, which was left at /tmp/x'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('restore the previous app');
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/x'), expect.anything());
-    expect(relaunchMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
   });
 
   it('still installs if runtime_shutdown_for_update fails', async () => {
@@ -183,10 +177,10 @@ describe('services/updates', () => {
     const update = fakeUpdate();
     checkMock.mockResolvedValue(update);
     await m.checkForUpdate();
-    invokeMock.mockRejectedValue(new Error('not running'));
+    invokeMock.mockRejectedValueOnce(new Error('not running')).mockResolvedValueOnce(undefined);
     await m.installUpdate(() => {});
     expect(update.install).toHaveBeenCalled();
-    expect(relaunchMock).toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
   });
 
   it('keeps the wallpapers running when the download fails', async () => {

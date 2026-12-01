@@ -414,10 +414,11 @@ pub async fn wallpaper_apply_preset(
     preset_id: String,
 ) -> Result<(), String> {
     let fit = default_fit(&state);
-    let row = {
+    let (before, row) = {
         let conn = state.db.lock();
+        let before = db::get_wallpaper(&conn, &wallpaper_id)?;
         db::apply_preset(&conn, &wallpaper_id, &preset_id)?;
-        db::get_wallpaper(&conn, &wallpaper_id)?
+        (before, db::get_wallpaper(&conn, &wallpaper_id)?)
     };
     if let Some(row) = row {
         let transition = IpcTransitionType::from_setting(&state.settings.lock().transition_type);
@@ -428,15 +429,59 @@ pub async fn wallpaper_apply_preset(
             &row.adjustments(fit),
             transition,
         );
-        crate::commands::monitor::forward_properties(&state, &wallpaper_id, &row.user_properties());
+        // A preset stores only the values it overrides; properties it does not mention go back
+        // to their defaults. Send every property whose effective value changes, including
+        // those, so the wallpaper on screen matches the inspector.
+        let project = state
+            .library
+            .project_json(Path::new(&row.install_dir))
+            .unwrap_or_default();
+        let old_user = before.map(|b| b.user_properties()).unwrap_or_default();
+        let changed = preset_property_changes(&project, &old_user, &row.user_properties());
+        crate::commands::monitor::forward_properties(&state, &wallpaper_id, &changed);
     }
     Ok(())
+}
+
+/// Effective properties (project defaults plus saved values) that differ between `old_user`
+/// and `new_user`.
+fn preset_property_changes(
+    project: &serde_json::Value,
+    old_user: &serde_json::Map<String, serde_json::Value>,
+    new_user: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use crate::commands::monitor::effective_user_properties;
+    let before = effective_user_properties(project, old_user);
+    let after = effective_user_properties(project, new_user);
+    after
+        .into_iter()
+        .filter(|(key, value)| before.get(key) != Some(value))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_preset_resets_properties_it_does_not_store() {
+        let project = json!({"general": {"properties": {
+            "clouds": {"type": "bool", "value": true},
+            "tint": {"type": "color", "value": "1 1 1"},
+            "speed": {"type": "slider", "value": 1}
+        }}});
+        // Changed after the preset was saved: clouds off, a custom tint.
+        let old = json!({"clouds": false, "tint": "1 0 0"});
+        // The preset only set the speed.
+        let new = json!({"speed": 2});
+        let changed =
+            preset_property_changes(&project, old.as_object().unwrap(), new.as_object().unwrap());
+        assert_eq!(
+            serde_json::Value::Object(changed),
+            json!({"clouds": true, "tint": "1 1 1", "speed": 2})
+        );
+    }
 
     #[test]
     fn delete_retries_until_the_folder_is_free() {

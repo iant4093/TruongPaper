@@ -18,6 +18,49 @@ use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Photos whose image download was rejected (403/404): id, last rejection, count. The first
+/// rejection refreshes the photo list (signed image links expire); a photo rejected again
+/// after that is left out of refills for [`REJECTED_HOLD`] instead of making every rotation
+/// download the whole list again.
+static REJECTED: Mutex<Vec<(String, Instant, u32)>> = parking_lot::const_mutex(Vec::new());
+const REJECTED_HOLD: Duration = Duration::from_secs(6 * 60 * 60);
+const MAX_REJECTED: usize = 512;
+
+/// Entries are keyed by data folder and photo id (one data folder per app; tests use many).
+fn rejection_key(app_data_dir: &Path, id: &str) -> String {
+    format!("{}|{id}", app_data_dir.display())
+}
+
+/// Ids (in `app_data_dir`) rejected at least twice within [`REJECTED_HOLD`].
+fn held_rejections(app_data_dir: &Path) -> Vec<String> {
+    let prefix = rejection_key(app_data_dir, "");
+    let mut list = REJECTED.lock();
+    list.retain(|(_, at, _)| at.elapsed() < REJECTED_HOLD);
+    list.iter()
+        .filter(|(_, _, n)| *n >= 2)
+        .filter_map(|(key, _, _)| key.strip_prefix(&prefix).map(str::to_string))
+        .collect()
+}
+
+/// Records a rejection of `id`; returns `true` for the first one in [`REJECTED_HOLD`].
+fn note_rejection(app_data_dir: &Path, id: &str) -> bool {
+    let key = rejection_key(app_data_dir, id);
+    let id = key.as_str();
+    let mut list = REJECTED.lock();
+    list.retain(|(_, at, _)| at.elapsed() < REJECTED_HOLD);
+    if let Some(entry) = list.iter_mut().find(|(known, _, _)| known == id) {
+        entry.1 = Instant::now();
+        entry.2 += 1;
+        return false;
+    }
+    if list.len() >= MAX_REJECTED {
+        list.remove(0);
+    }
+    list.push((id.to_string(), Instant::now(), 1));
+    true
+}
 use truongpaper_core::{
     classify_candidate, count_eligible_in_deck, count_unused_in_queue,
     evict_old_cached_files_preserving_history_unlocked, invalidate_photo_deck, local_day,
@@ -296,7 +339,7 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     let mut downloads = 0_usize;
     let mut api_rejections = 0_usize;
     let mut did_reset = false;
-    let mut skipped_ids: HashSet<String> = HashSet::new();
+    let mut skipped_ids: HashSet<String> = held_rejections(app_data_dir).into_iter().collect();
 
     for _round in 0..(MAX_REFILL_ATTEMPTS * 2) {
         let mut excluded = currently_displayed_ids.to_vec();
@@ -336,7 +379,7 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 });
             }
             reset_history(db, filter, currently_displayed_ids)?;
-            skipped_ids.clear();
+            skipped_ids = held_rejections(app_data_dir).into_iter().collect();
             did_reset = true;
             continue;
         }
@@ -410,7 +453,8 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 DownloadStep::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
                 DownloadStep::Offline => return Ok(RefillOutcome::Offline),
                 DownloadStep::Rejected { stale_url } => {
-                    if stale_url {
+                    // Refresh the list once per photo; a photo rejected again is held back.
+                    if note_rejection(app_data_dir, &meta.id) && stale_url {
                         let _ = invalidate_photo_deck(&db.lock(), &deck_key);
                     }
                     skipped_ids.insert(meta.id.clone());
@@ -829,6 +873,24 @@ async fn refill_queue_limited<T: PhotoTransport>(
                 continue;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rejection_tests {
+    use super::*;
+
+    #[test]
+    fn a_photo_rejected_twice_is_held_back_per_data_folder() {
+        let (a, b) = (Path::new("/data-a"), Path::new("/data-b"));
+        assert!(
+            note_rejection(a, "p1"),
+            "first rejection refreshes the list"
+        );
+        assert!(held_rejections(a).is_empty());
+        assert!(!note_rejection(a, "p1"));
+        assert_eq!(held_rejections(a), ["p1"]);
+        assert!(held_rejections(b).is_empty());
     }
 }
 

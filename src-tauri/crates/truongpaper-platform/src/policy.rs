@@ -259,8 +259,7 @@ fn mac_on_battery() -> bool {
             return false;
         }
         let kind = IOPSGetProvidingPowerSourceType(info);
-        let on_battery =
-            !kind.is_null() && CFString::wrap_under_get_rule(kind).to_string() == "Battery Power";
+        let on_battery = !kind.is_null() && CFString::wrap_under_get_rule(kind) == "Battery Power";
         CFRelease(info);
         on_battery
     }

@@ -229,12 +229,40 @@ pub fn is_on_battery_or_low_power() -> bool {
     #[cfg(target_os = "macos")]
     {
         // NSProcessInfo is thread-safe; isLowPowerModeEnabled may be queried off the main thread.
-        objc2_foundation::NSProcessInfo::processInfo().isLowPowerModeEnabled()
+        mac_on_battery() || objc2_foundation::NSProcessInfo::processInfo().isLowPowerModeEnabled()
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         false
+    }
+}
+
+/// Whether the Mac is running on battery (unplugged), via IOKit's power sources. Low Power Mode
+/// alone missed the common case: unplugged with Low Power Mode off (the macOS default).
+#[cfg(target_os = "macos")]
+fn mac_on_battery() -> bool {
+    use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+    use core_foundation::string::{CFString, CFStringRef};
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> CFTypeRef;
+        fn IOPSGetProvidingPowerSourceType(snapshot: CFTypeRef) -> CFStringRef;
+    }
+
+    // SAFETY: plain IOKit calls. The snapshot is owned (Copy rule) and released here; the
+    // returned type string belongs to the snapshot (Get rule), so it is read before the release.
+    unsafe {
+        let info = IOPSCopyPowerSourcesInfo();
+        if info.is_null() {
+            return false;
+        }
+        let kind = IOPSGetProvidingPowerSourceType(info);
+        let on_battery =
+            !kind.is_null() && CFString::wrap_under_get_rule(kind).to_string() == "Battery Power";
+        CFRelease(info);
+        on_battery
     }
 }
 

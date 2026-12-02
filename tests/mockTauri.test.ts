@@ -67,7 +67,7 @@ describe('createMockBackend (browser preview)', () => {
     const backend = createMockBackend();
     const status = backend.handle('photo_get_status') as { unusedQueue: unknown[]; maxCacheBytes: number };
     expect(status.unusedQueue).toHaveLength(5);
-    expect(status.maxCacheBytes).toBe(250 * 1024 * 1024);
+    expect(status.maxCacheBytes).toBe(2 * 1024 * 1024 * 1024);
     expect((backend.handle('monitors_list') as unknown[]).length).toBeGreaterThanOrEqual(2);
     expect((backend.handle('library_list_wallpapers') as Array<{ type: string }>).map((w) => w.type).sort()).toEqual(
       ['application', 'scene', 'video', 'web']

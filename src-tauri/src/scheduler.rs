@@ -7,8 +7,9 @@
 //!   same helpers the IPC commands use (`commands::monitor::{apply_source, show_photo,
 //!   show_playlist_item}`, `commands::photo::rotate_photo_next`). No IPC commands are added.
 //!
-//! Intervals: Photo API monitors use `AppSettings::rotation_interval_seconds`, playlist monitors
-//! use `Playlist::interval_seconds`, single Workshop monitors never rotate. `0` means
+//! Intervals: Photo API monitors use `AppSettings::rotation_interval_seconds` (at least
+//! [`crate::state::MIN_PHOTO_ROTATION_INTERVAL_SECONDS`]), playlist monitors use
+//! `Playlist::interval_seconds`, single Workshop monitors never rotate. `0` means
 //! "Never (Manual Only)": no timer, launch or wake rotation (launch still restores the persisted
 //! wallpaper). Paused monitors (`WallpaperHost::monitor_should_render() == false`, or the desktop
 //! asleep/locked) do not rotate; an overdue timer or a pending wake rotation fires once they are
@@ -117,7 +118,11 @@ pub fn monitor_interval_secs(
     playlist: Option<&Playlist>,
 ) -> u64 {
     match source {
-        WallpaperSource::PhotoApi => settings_interval_secs,
+        // Never shorter than the Photo API minimum, whatever reached the settings.
+        WallpaperSource::PhotoApi if settings_interval_secs > 0 => {
+            settings_interval_secs.max(crate::state::MIN_PHOTO_ROTATION_INTERVAL_SECONDS)
+        }
+        WallpaperSource::PhotoApi => 0,
         WallpaperSource::Playlist { .. } => playlist.map_or(0, |p| p.interval_seconds),
         WallpaperSource::Workshop { .. } | WallpaperSource::None => 0,
     }
@@ -601,7 +606,7 @@ pub fn invalidate_playlist_cache() {
 }
 
 /// Playlists parsed once and kept until [`invalidate_playlist_cache`].
-fn cached_playlists(conn: &rusqlite::Connection) -> Result<Arc<Vec<Playlist>>, String> {
+pub(crate) fn cached_playlists(conn: &rusqlite::Connection) -> Result<Arc<Vec<Playlist>>, String> {
     if let Some(cached) = PLAYLIST_CACHE.lock().as_ref() {
         return Ok(cached.clone());
     }
@@ -1255,10 +1260,19 @@ mod tests {
             monitor_interval_secs(&WallpaperSource::PhotoApi, 0, None),
             0
         );
+        // Photo API displays never rotate faster than every 5 minutes...
+        assert_eq!(
+            monitor_interval_secs(&WallpaperSource::PhotoApi, 10, None),
+            300
+        );
         let pl = WallpaperSource::Playlist {
             playlist_id: "p1".into(),
         };
         assert_eq!(monitor_interval_secs(&pl, 300, Some(&p)), 60);
+        // ...while playlists keep their own (10 s minimum) timer.
+        let mut fast = p.clone();
+        fast.interval_seconds = 10;
+        assert_eq!(monitor_interval_secs(&pl, 300, Some(&fast)), 10);
         assert_eq!(monitor_interval_secs(&pl, 300, None), 0, "deleted playlist");
         let w = WallpaperSource::Workshop {
             wallpaper_id: "w".into(),

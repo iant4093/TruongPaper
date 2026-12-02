@@ -2,7 +2,7 @@
 // changed right there instead of on another page.
 import React, { useEffect, useState } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, ROTATION_INTERVALS, TRANSITION_LABEL, plural } from '../lib/format';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import type { FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
@@ -57,7 +57,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
       <div className="settings-field">
         <span>Change photo every</span>
         <Dropdown<number> label="Change photo every" value={settings?.rotationIntervalSeconds ?? 1800}
-          options={ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
+          options={PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
           onChange={(rotationIntervalSeconds) => void saved(updateSettings({ rotationIntervalSeconds }))} />
       </div>
       <div className="settings-field">

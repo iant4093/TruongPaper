@@ -457,7 +457,8 @@ pub struct AppSettings {
     /// `schemecolor` (Wallpaper Engine's "Adjust Windows color").
     #[serde(default = "default_adjust_windows_color")]
     pub adjust_windows_color: bool,
-    /// Photos API: new full-size photos downloaded per day at most (`0` = unlimited).
+    /// Photos API: new photos downloaded per day at most (`0` = unlimited). Rotation reuses
+    /// photos already on disk once the day's budget is spent.
     #[serde(default = "default_photo_downloads_per_day")]
     pub photo_downloads_per_day: u32,
     /// Photo caption: clock and date in the bottom-left corner.
@@ -491,7 +492,7 @@ pub struct PhotoCaptionParts {
     pub exif: bool,
 }
 
-pub const DEFAULT_PHOTO_DOWNLOADS_PER_DAY: u32 = 0;
+pub const DEFAULT_PHOTO_DOWNLOADS_PER_DAY: u32 = 48;
 pub const MAX_PHOTO_DOWNLOADS_PER_DAY: u32 = 50;
 
 fn default_photo_downloads_per_day() -> u32 {
@@ -542,7 +543,7 @@ impl Default for AppSettings {
             skip_mismatched_orientation: true,
             default_fit_mode: "fill".into(),
             exhaustion_auto_reset: true,
-            max_photo_cache_bytes: 250 * 1024 * 1024,
+            max_photo_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
             fps_cap: serde_json::json!(60),
             quality_preset: "high".into(),
             pause_on_fullscreen: true,

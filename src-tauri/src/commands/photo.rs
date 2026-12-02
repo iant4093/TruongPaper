@@ -8,12 +8,12 @@
 
 use crate::commands::monitor::{
     live_monitor_orientations, lock_monitor_applies, lock_monitor_apply, set_photo_host_source,
-    validate_monitor_id,
+    validate_monitor_id, LiveMonitor,
 };
 use crate::host::WallpaperHost;
 use crate::models::{
-    IpcTransitionType, WallpaperChangedPayload, WallpaperSource, EVENT_PHOTO_QUEUE_UPDATED,
-    EVENT_WALLPAPER_CHANGED,
+    IpcTransitionType, Playlist, PlaylistItem, WallpaperChangedPayload, WallpaperSource,
+    EVENT_PHOTO_QUEUE_UPDATED, EVENT_WALLPAPER_CHANGED,
 };
 use crate::state::{AppState, SETTING_SKIP_MISMATCHED_ORIENTATION};
 use parking_lot::Mutex;
@@ -248,8 +248,10 @@ impl PhotoServiceState {
         self.rotation_candidate_with(filter, displayed, prefer_favorite)
     }
 
-    /// Full-size downloads a refill for `filter` may make now: `usize::MAX` when unlimited (`0`),
+    /// Photo downloads a refill for `filter` may make now: `usize::MAX` when unlimited (`0`),
     /// otherwise what is left of today's budget or enough to have [`MIN_CACHED_PHOTOS`] on disk.
+    /// Every refill (automatic rotation, manual Next, "Get new photos") goes through this, so
+    /// once the budget is spent rotation shows photos already on disk.
     fn download_budget(&self, filter: &PhotoFilter) -> usize {
         let per_day = self.settings.lock().photo_downloads_per_day as usize;
         if per_day == 0 {
@@ -348,6 +350,75 @@ impl PhotoServiceState {
         }
         outcome
     }
+}
+
+/// Whether a display with `source` draws Photo API photos (unassigned displays default to the
+/// Photo API; a playlist does when it has a photo item its mode plays).
+fn source_shows_photos(source: Option<&WallpaperSource>, playlists: &[Playlist]) -> bool {
+    match source {
+        None | Some(WallpaperSource::PhotoApi) => true,
+        Some(WallpaperSource::Playlist { playlist_id }) => playlists
+            .iter()
+            .find(|p| &p.playlist_id == playlist_id)
+            .is_some_and(|p| {
+                p.items.iter().any(|item| {
+                    matches!(item, PlaylistItem::PhotoApiDraw)
+                        && crate::scheduler::playlist_item_allowed(p.mode, item)
+                })
+            }),
+        Some(WallpaperSource::Workshop { .. } | WallpaperSource::None) => false,
+    }
+}
+
+/// Physical pixel sizes the downloaded photos must fill: every display that shows photos (all
+/// displays when none does yet), or the union of all displays in span mode (one photo is
+/// stretched across them).
+pub(crate) fn photo_display_sizes(
+    monitors: &[LiveMonitor],
+    sources: &HashMap<String, WallpaperSource>,
+    playlists: &[Playlist],
+    span: bool,
+) -> Vec<(u32, u32)> {
+    if span && monitors.len() > 1 {
+        let left = monitors.iter().map(|m| i64::from(m.x)).min().unwrap_or(0);
+        let top = monitors.iter().map(|m| i64::from(m.y)).min().unwrap_or(0);
+        let right = monitors
+            .iter()
+            .map(|m| i64::from(m.x) + i64::from(m.width))
+            .max()
+            .unwrap_or(0);
+        let bottom = monitors
+            .iter()
+            .map(|m| i64::from(m.y) + i64::from(m.height))
+            .max()
+            .unwrap_or(0);
+        let size = |v: i64| u32::try_from(v.max(0)).unwrap_or(u32::MAX);
+        return vec![(size(right - left), size(bottom - top))];
+    }
+    let showing: Vec<(u32, u32)> = monitors
+        .iter()
+        .filter(|m| source_shows_photos(sources.get(&m.id), playlists))
+        .map(|m| (m.width, m.height))
+        .collect();
+    if showing.is_empty() {
+        monitors.iter().map(|m| (m.width, m.height)).collect()
+    } else {
+        showing
+    }
+}
+
+/// Photo API JPEG width tier for the connected displays ([`photo_width_tier`]).
+fn photo_width_for_displays(app: &AppHandle, state: &PhotoServiceState) -> u32 {
+    let monitors = crate::desktop_host::live_monitors_cached(app);
+    let (sources, playlists) = {
+        let conn = state.db.lock();
+        (
+            crate::db::monitor_sources(&conn).unwrap_or_default(),
+            crate::scheduler::cached_playlists(&conn).unwrap_or_default(),
+        )
+    };
+    let span = crate::desktop_host::is_span_mode(&state.settings.lock().multi_monitor_mode);
+    photo_width_tier(&photo_display_sizes(&monitors, &sources, &playlists, span))
 }
 
 /// Monitors that `photo_rotate_next` updates.
@@ -594,6 +665,7 @@ async fn rotate_photo_targets(
     }
     let (_, mut base_filter, max_cache_bytes, mut displayed_ids) =
         state.load_active_filter(None)?;
+    base_filter.image_width = Some(photo_width_for_displays(app, state));
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
     // Every display draws its own photo; "span" is a presentation mode handled by the renderer
     // (the source display's runtime is stretched), so there is no clone branch here.
@@ -842,6 +914,7 @@ pub(crate) async fn trigger_refill(
 
     let res = async {
         let (_, mut filter, max_cache_bytes, displayed_ids) = state.load_active_filter(None)?;
+        filter.image_width = Some(photo_width_for_displays(app, state));
         let orientations = if state.settings.lock().skip_mismatched_orientation {
             let live = live_monitor_orientations(app);
             [false, true]
@@ -952,7 +1025,8 @@ pub async fn photo_add_album(
     let sample = client
         .fetch_random(&RandomPhotoQuery {
             album: Some(slug.clone()),
-            featured: false,
+            // Metadata only (album URL, cover fallback): nothing is downloaded.
+            ..Default::default()
         })
         .await
         .map_err(|err| match err {
@@ -1206,6 +1280,7 @@ pub async fn photo_reset_history(
     state: State<'_, PhotoServiceState>,
     album_slug: Option<String>,
 ) -> Result<(), String> {
+    let image_width = Some(photo_width_for_displays(&app, &state));
     {
         let mut conn = state.db.lock();
         let displayed_ids = list_displayed_photo_ids(&conn).map_err(e)?;
@@ -1214,6 +1289,7 @@ pub async fn photo_reset_history(
             featured_only: false,
             required_orientation: None,
             auto_reset_history_on_exhaustion: true,
+            image_width,
         };
         reset_exhausted_filter_history(&mut conn, &filter, &displayed_ids).map_err(e)?;
     }
@@ -1567,6 +1643,119 @@ mod tests {
             .is_some());
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(dir1).unwrap();
+    }
+
+    #[test]
+    fn daily_budget_applies_once_enough_photos_are_cached() {
+        let (state, dir) = temp_state("daily-budget");
+        let filter = PhotoFilter::default();
+        assert_eq!(state.settings.lock().photo_downloads_per_day, 48);
+        assert_eq!(state.download_budget(&filter), 48);
+        {
+            let conn = state.db.lock();
+            for _ in 0..48 {
+                record_photo_download(&conn, &local_day()).unwrap();
+            }
+        }
+        // Budget spent, nothing on disk yet: still enough to have a few photos to rotate.
+        assert_eq!(state.download_budget(&filter), MIN_CACHED_PHOTOS);
+        seed_shown_favorites(&state, &dir, 2, false);
+        assert_eq!(state.download_budget(&filter), 1);
+        // With MIN_CACHED_PHOTOS on disk, Next and automatic rotation download nothing more
+        // today and rotate through what is cached.
+        seed_shown_favorites(&state, &dir, MIN_CACHED_PHOTOS, false);
+        assert_eq!(state.download_budget(&filter), 0);
+        assert!(state
+            .rotation_candidate(&filter, &[], false)
+            .unwrap()
+            .is_some());
+        // "Unlimited" stays available as an explicit choice.
+        state.settings.lock().photo_downloads_per_day = 0;
+        assert_eq!(state.download_budget(&filter), usize::MAX);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn monitor(id: &str, x: i32, width: u32, height: u32) -> LiveMonitor {
+        LiveMonitor {
+            id: id.into(),
+            name: id.into(),
+            width,
+            height,
+            x,
+            y: 0,
+            scale_factor: 1.0,
+            is_primary: x == 0,
+        }
+    }
+
+    #[test]
+    fn width_tier_follows_the_displays_that_show_photos() {
+        let photo_playlist = Playlist {
+            playlist_id: "photos".into(),
+            name: "Photos".into(),
+            mode: crate::models::PlaylistMode::Mixed,
+            interval_seconds: 600,
+            items: vec![PlaylistItem::PhotoApiDraw],
+            transition: None,
+        };
+        let workshop_only = Playlist {
+            playlist_id: "scenes".into(),
+            mode: crate::models::PlaylistMode::WorkshopOnly,
+            ..photo_playlist.clone()
+        };
+        let playlists = [photo_playlist, workshop_only];
+        let laptop = monitor("LAPTOP", 0, 3024, 1964); // HiDPI panel, physical pixels
+        let portrait = monitor("SIDE", 3024, 1440, 2560);
+        let wide = monitor("WIDE", 4464, 5120, 2160);
+        let tier = |monitors: &[LiveMonitor], sources: &[(&str, WallpaperSource)], span| {
+            let sources: HashMap<String, WallpaperSource> = sources
+                .iter()
+                .map(|(id, s)| (id.to_string(), s.clone()))
+                .collect();
+            photo_width_tier(&photo_display_sizes(monitors, &sources, &playlists, span))
+        };
+        let scene = WallpaperSource::Workshop {
+            wallpaper_id: "w".into(),
+        };
+        let playlist = |id: &str| WallpaperSource::Playlist {
+            playlist_id: id.into(),
+        };
+
+        assert_eq!(tier(&[], &[], false), 3840, "unknown displays");
+        assert_eq!(tier(&[monitor("HD", 0, 1920, 1080)], &[], false), 2560);
+        assert_eq!(tier(std::slice::from_ref(&laptop), &[], false), 3840);
+        // A portrait display needs 1.5x its height: 3840.
+        assert_eq!(
+            tier(
+                &[monitor("HD", 0, 1920, 1080), portrait.clone()],
+                &[],
+                false
+            ),
+            3840
+        );
+        // The 5K display shows a scene: only the photo displays count.
+        let all = [laptop.clone(), portrait.clone(), wide.clone()];
+        assert_eq!(tier(&all, &[], false), 5120);
+        assert_eq!(tier(&all, &[("WIDE", scene.clone())], false), 3840);
+        assert_eq!(tier(&all, &[("WIDE", playlist("photos"))], false), 5120);
+        assert_eq!(tier(&all, &[("WIDE", playlist("scenes"))], false), 3840);
+        // No display shows photos yet (a refill from the Photography page): all displays count.
+        assert_eq!(
+            tier(
+                &[monitor("HD", 0, 1920, 1080)],
+                &[("HD", scene.clone())],
+                false
+            ),
+            2560
+        );
+        // Span: one photo across the union of the displays.
+        let pair = [monitor("A", 0, 1920, 1080), monitor("B", 1920, 1920, 1080)];
+        assert_eq!(
+            photo_display_sizes(&pair, &HashMap::new(), &[], true),
+            [(3840, 1080)]
+        );
+        assert_eq!(tier(&pair, &[], true), 3840);
+        assert_eq!(tier(&pair, &[], false), 2560);
     }
 
     #[test]

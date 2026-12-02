@@ -19,7 +19,7 @@ import { useAppStore } from '../../store/useAppStore';
 import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
-import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, safeAlbumUrl } from '../../lib/format';
+import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, safeAlbumUrl } from '../../lib/format';
 import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
@@ -30,16 +30,20 @@ import { PhotoTransitionControls } from '../SourceDetails';
 const MIN_CACHE = 100 * MB;
 const MAX_CACHE = 10 * GB;
 
+/** New photo downloads per day; `0` is unlimited. */
+const DEFAULT_PHOTO_DOWNLOADS_PER_DAY = 48;
+
 const DOWNLOADS_PER_DAY = [
-  [0, 'Unlimited'],
   [1, '1 a day'],
   [3, '3 a day'],
   [10, '10 a day'],
   [25, '25 a day'],
+  [48, '48 a day'],
+  [0, 'Unlimited'],
 ] as const;
 
 const photoDims = (p: PhotoItem) =>
-  p.width && p.height ? `${p.width} × ${p.height}` : 'Full resolution';
+  p.width && p.height ? `${p.width} × ${p.height}` : 'High-quality JPEG';
 
 /** Album titles from the latest photo status (read where a tile renders). */
 const photoAlbumName = (photo: PhotoItem) => photoAlbumTitle(photo, useAppStore.getState().photoStatus?.albumTitles);
@@ -387,9 +391,9 @@ export const PhotosApiView: React.FC = () => {
         <div className="settings-field" style={{ marginTop: 12 }}>
           <span>Change photo every</span>
           <Dropdown<number> label="Change photo every" value={settings?.rotationIntervalSeconds ?? 1800}
-            options={ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
+            options={PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
             onChange={(rotationIntervalSeconds) => void runPhotoAction(() => updateSettings({ rotationIntervalSeconds }), 'Saved')} />
-          <span className="view-subtitle">Playlists keep their own timer.</span>
+          <span className="view-subtitle">At least every 5 minutes. Playlists keep their own timer.</span>
         </div>
         <PhotoTransitionControls />
         <div className="settings-field" style={{ marginTop: 12 }}>
@@ -607,13 +611,16 @@ export const PhotosApiView: React.FC = () => {
 
         <div className="settings-field" style={{ marginTop: 14 }}>
           <span>New photos</span>
-          <Dropdown<number> label="New photos" value={settings?.photoDownloadsPerDay ?? 0}
+          <Dropdown<number> label="New photos" value={settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY}
             options={DOWNLOADS_PER_DAY}
             onChange={(photoDownloadsPerDay) => void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')} />
           <span className="view-subtitle">
             {photoStatus?.downloadsPerDay
-              ? `Full-size downloads per day. ${photoStatus.downloadsToday ?? 0} of ${photoStatus.downloadsPerDay} today.`
-              : 'Full-size downloads. Walks through every photo once in random order before reshuffling.'}
+              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${photoStatus.downloadsPerDay} today.`
+              : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
+          </span>
+          <span className="view-subtitle">
+            Photos are high-quality JPEGs sized for your displays (2560–5120 px wide). Full-resolution originals are on iantruongphotography.com.
           </span>
         </div>
 

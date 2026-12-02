@@ -17,8 +17,10 @@ pub const SETTING_SKIP_MISMATCHED_ORIENTATION: &str = "skip_mismatched_orientati
 /// `settings` key of the multi-monitor mode (`"independent"` by default). Photo rotation always
 /// picks one photo per display; `"span"` is applied by the renderer.
 pub const SETTING_MULTI_MONITOR_MODE: &str = "multi_monitor_mode";
-/// Smallest accepted non-zero rotation interval (`0` = "Never (Manual Only)").
-pub const MIN_ROTATION_INTERVAL_SECONDS: u64 = 10;
+/// Smallest accepted non-zero Photo API rotation interval (`0` = "Never (Manual Only)"). Every
+/// rotation may download a new photo from the photographer's site, so it is minutes, not
+/// seconds; playlists keep their own (10 s) minimum.
+pub const MIN_PHOTO_ROTATION_INTERVAL_SECONDS: u64 = 5 * 60;
 
 pub struct AppState {
     pub settings: Arc<Mutex<AppSettings>>,
@@ -102,11 +104,12 @@ pub fn merge_settings_patch(current: &AppSettings, patch: &Value) -> Result<AppS
 
 /// Normalizes values the backend depends on.
 pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
-    // 0 is the UI's "Never (Manual Only)"; any other value is at least the minimum.
+    // 0 is the UI's "Never (Manual Only)"; any other value is at least the minimum (stored
+    // values from builds that offered shorter intervals are raised when loaded).
     if s.rotation_interval_seconds != 0 {
         s.rotation_interval_seconds = s
             .rotation_interval_seconds
-            .max(MIN_ROTATION_INTERVAL_SECONDS);
+            .max(MIN_PHOTO_ROTATION_INTERVAL_SECONDS);
     }
     s.transition_duration_seconds =
         truongpaper_renderer::clamp_transition_duration(s.transition_duration_seconds);
@@ -190,7 +193,8 @@ pub fn migrate_render_gpu_auto(conn: &Connection, s: &mut AppSettings) -> bool {
 }
 
 /// Once only: `1` was the default daily photo download limit before unlimited (`0`), so earlier
-/// installs stored it. Move `1` to `0`; any other explicit limit (`3`, `10`, `25`, ...) stays.
+/// installs stored it. Move `1` to the current default; any other explicit limit (`3`, `10`,
+/// `25`, ...) stays.
 pub fn migrate_photo_downloads_unlimited(conn: &Connection, s: &mut AppSettings) -> bool {
     const FLAG: &str = "photo_downloads_unlimited_migrated";
     if get_setting::<bool>(conn, FLAG)
@@ -203,6 +207,54 @@ pub fn migrate_photo_downloads_unlimited(conn: &Connection, s: &mut AppSettings)
     let changed = s.photo_downloads_per_day == 1;
     if changed {
         s.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+        if persist_settings(conn, s).is_err() {
+            return false;
+        }
+    }
+    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    changed
+}
+
+/// Once only: unlimited (`0`) was the default daily photo download limit before
+/// [`truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY`], and every rotation downloaded a new
+/// full-size photo. Move installs still on `0` to the new default; an explicit limit stays, and
+/// choosing "Unlimited" again afterwards is kept. Returns whether the setting changed.
+pub fn migrate_photo_downloads_budget(conn: &Connection, s: &mut AppSettings) -> bool {
+    const FLAG: &str = "photo_downloads_budget_migrated";
+    if get_setting::<bool>(conn, FLAG)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let changed = s.photo_downloads_per_day == 0;
+    if changed {
+        s.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+        if persist_settings(conn, s).is_err() {
+            return false;
+        }
+    }
+    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    changed
+}
+
+/// Once only: installs still on the old 250 MB photo cache default move to
+/// [`truongpaper_core::DEFAULT_MAX_CACHE_BYTES`], so rotation has more photos on disk to reuse
+/// once the day's downloads are spent. A limit the user set stays, also when set to 250 MB
+/// again later. Returns whether the setting changed.
+pub fn migrate_photo_cache_default(conn: &Connection, s: &mut AppSettings) -> bool {
+    const FLAG: &str = "photo_cache_default_migrated";
+    if get_setting::<bool>(conn, FLAG)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let changed = s.max_photo_cache_bytes == truongpaper_core::LEGACY_DEFAULT_MAX_CACHE_BYTES;
+    if changed {
+        s.max_photo_cache_bytes = truongpaper_core::DEFAULT_MAX_CACHE_BYTES;
         if persist_settings(conn, s).is_err() {
             return false;
         }
@@ -298,8 +350,19 @@ mod tests {
             fps_cap: json!(75),
             ..AppSettings::default()
         });
-        assert_eq!(s.rotation_interval_seconds, MIN_ROTATION_INTERVAL_SECONDS);
-        for (raw, expected) in [(9, 10), (10, 10), (60, 60), (86_400, 86_400)] {
+        assert_eq!(
+            s.rotation_interval_seconds,
+            MIN_PHOTO_ROTATION_INTERVAL_SECONDS
+        );
+        for (raw, expected) in [
+            (9, 300),
+            (10, 300),
+            (60, 300),
+            (299, 300),
+            (300, 300),
+            (900, 900),
+            (86_400, 86_400),
+        ] {
             let s = sanitize_settings(AppSettings {
                 rotation_interval_seconds: raw,
                 ..AppSettings::default()
@@ -343,7 +406,7 @@ mod tests {
             AppSettings::default().rotation_interval_seconds
         );
         let s = AppSettings {
-            rotation_interval_seconds: 120,
+            rotation_interval_seconds: 900,
             skip_mismatched_orientation: false,
             ..AppSettings::default()
         };
@@ -351,7 +414,7 @@ mod tests {
         // photo_set_cache_limit writes the key directly; it must win over the blob.
         truongpaper_core::save_max_cache_bytes(&conn, 1234).unwrap();
         let loaded = load_settings(&conn);
-        assert_eq!(loaded.rotation_interval_seconds, 120);
+        assert_eq!(loaded.rotation_interval_seconds, 900);
         assert!(!loaded.skip_mismatched_orientation);
         assert_eq!(loaded.max_photo_cache_bytes, 1234);
         assert_eq!(
@@ -401,6 +464,90 @@ mod tests {
         s.render_gpu = "integrated".into();
         assert!(!migrate_render_gpu_auto(&conn, &mut s));
         assert_eq!(s.render_gpu, "integrated");
+    }
+
+    #[test]
+    fn stored_short_photo_interval_is_raised_when_loaded() {
+        let conn = test_db();
+        set_setting(
+            &conn,
+            SETTING_APP_SETTINGS,
+            &json!({"rotationIntervalSeconds": 60}),
+        )
+        .unwrap();
+        assert_eq!(
+            load_settings(&conn).rotation_interval_seconds,
+            MIN_PHOTO_ROTATION_INTERVAL_SECONDS
+        );
+        // Playlists keep their own 10 s minimum.
+        assert_eq!(crate::db::MIN_PLAYLIST_INTERVAL_SECONDS, 10);
+    }
+
+    #[test]
+    fn unlimited_downloads_move_to_the_daily_budget_once() {
+        assert_eq!(
+            AppSettings::default().photo_downloads_per_day,
+            truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY
+        );
+        assert_eq!(truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY, 48);
+        let conn = test_db();
+        let mut s = AppSettings {
+            photo_downloads_per_day: 0,
+            ..AppSettings::default()
+        };
+        assert!(migrate_photo_downloads_budget(&conn, &mut s));
+        assert_eq!(s.photo_downloads_per_day, 48);
+        assert_eq!(load_settings(&conn).photo_downloads_per_day, 48);
+        // Choosing "Unlimited" afterwards is kept.
+        s.photo_downloads_per_day = 0;
+        assert!(!migrate_photo_downloads_budget(&conn, &mut s));
+        assert_eq!(s.photo_downloads_per_day, 0);
+
+        // An explicit limit is never changed (and the migration still runs only once).
+        let conn = test_db();
+        let mut s = AppSettings {
+            photo_downloads_per_day: 10,
+            ..AppSettings::default()
+        };
+        assert!(!migrate_photo_downloads_budget(&conn, &mut s));
+        assert_eq!(s.photo_downloads_per_day, 10);
+        s.photo_downloads_per_day = 0;
+        assert!(!migrate_photo_downloads_budget(&conn, &mut s));
+        assert_eq!(s.photo_downloads_per_day, 0);
+    }
+
+    #[test]
+    fn old_cache_default_moves_to_two_gigabytes_once() {
+        const OLD: u64 = 250 * 1024 * 1024;
+        const NEW: u64 = 2 * 1024 * 1024 * 1024;
+        assert_eq!(AppSettings::default().max_photo_cache_bytes, NEW);
+        let conn = test_db();
+        truongpaper_core::save_max_cache_bytes(&conn, OLD).unwrap();
+        let mut s = load_settings(&conn);
+        assert_eq!(s.max_photo_cache_bytes, OLD);
+        assert!(migrate_photo_cache_default(&conn, &mut s));
+        assert_eq!(s.max_photo_cache_bytes, NEW);
+        // Both the settings blob and the key the photo pipeline reads.
+        assert_eq!(load_settings(&conn).max_photo_cache_bytes, NEW);
+        assert_eq!(
+            truongpaper_core::load_photo_settings(&conn)
+                .unwrap()
+                .max_cache_bytes,
+            NEW
+        );
+        // Picking 250 MB on purpose later is kept.
+        s.max_photo_cache_bytes = OLD;
+        assert!(!migrate_photo_cache_default(&conn, &mut s));
+        assert_eq!(s.max_photo_cache_bytes, OLD);
+
+        // A limit the user chose is never changed.
+        let conn = test_db();
+        let mut s = AppSettings {
+            max_photo_cache_bytes: 500 * 1024 * 1024,
+            ..AppSettings::default()
+        };
+        assert!(!migrate_photo_cache_default(&conn, &mut s));
+        assert_eq!(s.max_photo_cache_bytes, 500 * 1024 * 1024);
     }
 
     #[test]

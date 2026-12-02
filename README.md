@@ -80,12 +80,13 @@ The Workshop gallery below is the native macOS app using the public Steam catalo
 - Direct integration with the [Ian Truong Photography API](https://iantruongphotography.com/apps/photo-api): pull from all public photos, featured photos only (`?featured=true`), or any combination of saved albums (`?album=<slug>`)
 - Shuffled deck without repeats: TruongPaper lists the whole photo pool once with `GET /v1/photos` (checked again every six hours for new uploads), shuffles it into a local deck, and shows every photo once before any repeats
 - Browse the public album catalog in **Photography**, or paste an `https://iantruongphotography.com/album/...` URL or slug under **Saved albums**
-- Rotation runs from photos on disk: new photos first, then the ones already shown in a shuffled order, so a display never goes blank. New full-resolution downloads are unlimited by default; to save bandwidth, limit them to 1, 3, 10 or 25 a day in **Photography** (TruongPaper still keeps at least three photos on disk)
+- Display-sized photos: TruongPaper downloads high-quality JPEGs (quality 92) at the smallest of 2560, 3840 or 5120 px wide that fills your photo displays (a portrait display needs 1.5× its height), not the 20 MB+ originals; the full-resolution originals are on [iantruongphotography.com](https://iantruongphotography.com)
+- Rotation runs from photos on disk: new photos first, then the ones already shown in a shuffled order, so a display never goes blank. Up to 48 new photos are downloaded a day by default (1, 3, 10, 25, 48 or Unlimited in **Photography**; Unlimited uses more of the photographer's bandwidth), and TruongPaper always keeps at least three photos on disk. Photo displays change at most every 5 minutes (playlists keep their own timer), and when every photo has been shown the next pass starts with the photos still on disk
 - Persistent SQLite history (`photos_history`): a photo you have seen is not downloaded again (unless repeats are on), even after older image files are evicted to free disk space
 - Smart exhaustion handling: when every photo in an album or filter has been shown, TruongPaper can reset the history for that filter so new downloads may repeat photos (**Repeat photos after all are shown**)
 - Optional caption on photo wallpapers: time and date, album name, and camera settings read from the photo's EXIF (camera, focal length, aperture, shutter, ISO). Each part can be turned on for all displays or per display, long album names wrap, and the clock keeps time while wallpapers are paused
 - Per-photo actions: Favorite / Pin on disk (exempts from cache cleanup), Hide / Never show again (blacklists ID and advances), and View Album on `iantruongphotography.com`
-- Configurable disk cache limit (250 MB default, 100 MB – 10 GB slider) plus sliding-window rate limiting that stays under the API's 100 requests / 5 min limit, with automatic exponential backoff on `403`/`503`
+- Configurable disk cache limit (2 GB default, 100 MB – 10 GB slider) plus sliding-window rate limiting that stays under the API's 100 requests / 5 min limit, with automatic exponential backoff on `403`/`503`
 
 **Steam Workshop & Wallpaper Engine**
 

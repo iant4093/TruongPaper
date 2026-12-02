@@ -774,6 +774,7 @@ export function createMockBackend(
     },
     update_feed_status: () => 'ok',
     runtime_shutdown_for_update: () => null,
+    restart_app_after_update: () => null,
     runtime_get_memory_usage: () => ({ residentBytes: 164 * MB }),
   };
 

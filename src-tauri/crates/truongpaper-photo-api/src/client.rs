@@ -10,6 +10,8 @@ use crate::{
 };
 use std::future::Future;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use truongpaper_core::{parse_album_slug, CatalogPage, PublicCatalogAlbum};
 use url::Url;
@@ -233,10 +235,12 @@ pub struct RandomPhotoQuery {
     pub album: Option<String>,
     /// `featured=true` when set.
     pub featured: bool,
+    /// JPEG width tier (`width=2560|3840|5120`); `None` = the API's default (3840).
+    pub width: Option<u32>,
 }
 
 impl RandomPhotoQuery {
-    /// Builds the query string pairs: `album=<slug>` then `featured=true`.
+    /// Builds the query string pairs: `album=<slug>`, `featured=true`, then `width=<px>`.
     pub fn to_pairs(&self) -> PhotoApiResult<Vec<(&'static str, String)>> {
         let mut pairs = Vec::new();
         if let Some(album) = &self.album {
@@ -247,6 +251,9 @@ impl RandomPhotoQuery {
         }
         if self.featured {
             pairs.push(("featured", "true".to_string()));
+        }
+        if let Some(width) = self.width {
+            pairs.push(("width", width.to_string()));
         }
         Ok(pairs)
     }
@@ -280,6 +287,10 @@ pub struct PhotoApiClient<T> {
     random_url: String,
     catalog_url: String,
     list_url: String,
+    /// Set once the API answered `400` to a `width=` request (deployments before the JPEG tiers
+    /// only accept `width` together with `preview`): later requests from this client leave
+    /// `width` out instead of failing.
+    width_unsupported: Arc<AtomicBool>,
 }
 
 impl<T: PhotoTransport> PhotoApiClient<T> {
@@ -314,19 +325,53 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
             random_url: random_url.into(),
             catalog_url: catalog_url.into(),
             list_url: list_url.into(),
+            width_unsupported: Arc::default(),
         }
+    }
+
+    /// Whether the API rejected the `width` parameter (an older deployment).
+    pub fn width_unsupported(&self) -> bool {
+        self.width_unsupported.load(Ordering::Relaxed)
+    }
+
+    /// GET with `pairs`; when a request with `width` is answered `400`, remembers that and asks
+    /// again without it (older deployments serve their default image then).
+    async fn fetch_query(
+        &self,
+        url: &str,
+        pairs: &[(&'static str, String)],
+    ) -> PhotoApiResult<HttpResponse> {
+        let has_width = pairs.iter().any(|(k, _)| *k == "width");
+        let send = |with_width: bool| {
+            let borrowed: Vec<(&str, &str)> = pairs
+                .iter()
+                .filter(|(k, _)| with_width || *k != "width")
+                .map(|(k, v)| (*k, v.as_str()))
+                .collect();
+            async move { self.transport.fetch(url, &borrowed).await }
+        };
+        if !has_width || self.width_unsupported() {
+            return send(false).await;
+        }
+        let resp = send(true).await?;
+        if resp.status != 400 {
+            return Ok(resp);
+        }
+        tracing::info!("photo API does not accept a width tier yet; asking without it");
+        self.width_unsupported.store(true, Ordering::Relaxed);
+        send(false).await
     }
 
     /// `GET /v1/photos/random` with optional `album` / `featured` parameters.
     pub async fn fetch_random(&self, query: &RandomPhotoQuery) -> PhotoApiResult<ApiPhotoResponse> {
         let pairs = query.to_pairs()?;
-        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let resp = self.transport.fetch(&self.random_url, &borrowed).await?;
+        let resp = self.fetch_query(&self.random_url, &pairs).await?;
         check_status(resp.status, resp.retry_after)?;
         Ok(serde_json::from_slice(&resp.body)?)
     }
 
-    /// One page of `GET /v1/photos` with optional `album`, `featured`, and `cursor` parameters.
+    /// One page of `GET /v1/photos` with optional `album`, `featured`, `width` and `cursor`
+    /// parameters.
     pub async fn fetch_photo_list_page(
         &self,
         query: &RandomPhotoQuery,
@@ -336,8 +381,7 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
         if let Some(c) = cursor {
             pairs.push(("cursor", c.to_string()));
         }
-        let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let resp = self.transport.fetch(&self.list_url, &borrowed).await?;
+        let resp = self.fetch_query(&self.list_url, &pairs).await?;
         if resp.status == 404 && is_route_not_found(&resp.body) {
             return Err(PhotoApiError::EndpointNotFound);
         }
@@ -443,6 +487,7 @@ mod tests {
         "id":"e95f46a6b4d6b9b772df7c79",
         "imageUrl":"https://photos-api.iantruongphotography.com/v1/images/c7/YWxi",
         "width":6757}"#;
+    const SAMPLE_ID: &str = "e95f46a6b4d6b9b772df7c79";
 
     type Calls = Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>;
 
@@ -469,6 +514,7 @@ mod tests {
                 RandomPhotoQuery {
                     album: None,
                     featured: true,
+                    width: None,
                 },
                 vec![("featured", "true")],
             ),
@@ -476,6 +522,7 @@ mod tests {
                 RandomPhotoQuery {
                     album: Some("bald-mountain-11-1".into()),
                     featured: false,
+                    width: None,
                 },
                 vec![("album", "bald-mountain-11-1")],
             ),
@@ -485,8 +532,17 @@ mod tests {
                         "https://iantruongphotography.com/album/Bald-Mountain-11-1/".into(),
                     ),
                     featured: true,
+                    width: None,
                 },
                 vec![("album", "bald-mountain-11-1"), ("featured", "true")],
+            ),
+            (
+                RandomPhotoQuery {
+                    album: None,
+                    featured: true,
+                    width: Some(2560),
+                },
+                vec![("featured", "true"), ("width", "2560")],
             ),
         ];
         for (query, expected) in cases {
@@ -518,7 +574,7 @@ mod tests {
         }));
         let q = RandomPhotoQuery {
             album: Some("bad slug!".into()),
-            featured: false,
+            ..Default::default()
         };
         assert!(matches!(
             client.fetch_random(&q).await,
@@ -760,8 +816,8 @@ mod tests {
             Ok(HttpResponse::json(200, if has_cursor { &p1 } else { &p0 }))
         }));
         let q = RandomPhotoQuery {
-            album: None,
             featured: true,
+            ..Default::default()
         };
         let items = client.fetch_photo_list(&q).await.unwrap();
         assert_eq!(items.len(), 2);
@@ -793,6 +849,74 @@ mod tests {
         assert!(matches!(
             empty_pool.fetch_photo_list(&q).await,
             Err(PhotoApiError::NoPhotos)
+        ));
+    }
+    #[tokio::test]
+    async fn width_rejected_by_an_older_api_falls_back_to_no_width_once() {
+        let p0 = format!(r#"{{"items":[{SAMPLE}],"fallbackUsed":false,"nextCursor":"1"}}"#);
+        let p1 = format!(r#"{{"items":[{SAMPLE}],"fallbackUsed":false,"nextCursor":null}}"#);
+        let calls: Calls = Default::default();
+        let c = calls.clone();
+        // Older deployment: `width` without `preview` is a 400.
+        let client = PhotoApiClient::new(FnTransport(move |url: &str, q: &[(&str, &str)]| {
+            c.lock().push((
+                url.to_string(),
+                q.iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ));
+            if q.iter().any(|(k, _)| *k == "width") {
+                return Ok(HttpResponse::json(400, r#"{"error":"invalid_parameters"}"#));
+            }
+            let has_cursor = q.iter().any(|(k, _)| *k == "cursor");
+            Ok(if url == API_RANDOM_URL {
+                HttpResponse::json(200, SAMPLE)
+            } else {
+                HttpResponse::json(200, if has_cursor { &p1 } else { &p0 })
+            })
+        }));
+        let q = RandomPhotoQuery {
+            width: Some(3840),
+            ..Default::default()
+        };
+        assert_eq!(client.fetch_photo_list(&q).await.unwrap().len(), 2);
+        assert!(client.width_unsupported());
+        assert_eq!(client.fetch_random(&q).await.unwrap().id, SAMPLE_ID);
+        let calls = calls.lock();
+        let widths: Vec<bool> = calls
+            .iter()
+            .map(|(_, q)| q.iter().any(|(k, _)| k == "width"))
+            .collect();
+        // One rejected request, then the rest of the pages and the random call without width.
+        assert_eq!(widths, [true, false, false, false]);
+        assert_eq!(calls[2].1, vec![("cursor".to_string(), "1".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn width_is_sent_to_a_current_api_and_a_real_400_still_fails() {
+        let calls: Calls = Default::default();
+        let client = PhotoApiClient::new(recording(calls.clone(), |_| {
+            HttpResponse::json(200, SAMPLE)
+        }));
+        let q = RandomPhotoQuery {
+            width: Some(5120),
+            ..Default::default()
+        };
+        client.fetch_random(&q).await.unwrap();
+        client.fetch_random(&q).await.unwrap();
+        assert!(!client.width_unsupported());
+        assert!(calls
+            .lock()
+            .iter()
+            .all(|(_, q)| q == &vec![("width".to_string(), "5120".to_string())]));
+
+        // A request rejected with and without width is still invalid.
+        let client = PhotoApiClient::new(FnTransport(|_: &str, _: &[(&str, &str)]| {
+            Ok(HttpResponse::json(400, r#"{"error":"invalid_parameters"}"#))
+        }));
+        assert!(matches!(
+            client.fetch_random(&q).await,
+            Err(PhotoApiError::InvalidParameters)
         ));
     }
 }

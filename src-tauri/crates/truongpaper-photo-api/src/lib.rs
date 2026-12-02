@@ -65,6 +65,42 @@ pub const RATE_LIMIT_HARD_CAP: usize = 100;
 pub const RATE_LIMIT_MAX_REQUESTS: usize = 90;
 pub const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
 
+/// JPEG width tiers (px) the Photo API serves with `width=` (quality 92, display-sized; the
+/// originals are on the website).
+pub const PHOTO_WIDTH_TIERS: [u32; 3] = [2560, 3840, 5120];
+/// Tier used when the displays are unknown (also the API's default without `width=`).
+pub const DEFAULT_PHOTO_WIDTH: u32 = 3840;
+
+/// Photo width (px) that fills a `width` x `height` (physical pixels) display in "fill" mode,
+/// for the API's mostly 3:2 landscape photos: the display width, or 1.5x its height when that
+/// is more (portrait displays, and landscape ones narrower than 3:2 such as 4:3).
+pub fn fill_width_for_display(width: u32, height: u32) -> u32 {
+    let from_height = (u64::from(height) * 3).div_ceil(2);
+    u64::from(width)
+        .max(from_height)
+        .try_into()
+        .unwrap_or(u32::MAX)
+}
+
+/// Smallest [`PHOTO_WIDTH_TIERS`] entry that fills every display (`(width, height)` in physical
+/// pixels) in "fill" mode; the largest tier when even that is too narrow, and
+/// [`DEFAULT_PHOTO_WIDTH`] when no display is known.
+pub fn photo_width_tier(displays: &[(u32, u32)]) -> u32 {
+    let Some(needed) = displays
+        .iter()
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map(|&(w, h)| fill_width_for_display(w, h))
+        .max()
+    else {
+        return DEFAULT_PHOTO_WIDTH;
+    };
+    PHOTO_WIDTH_TIERS
+        .iter()
+        .copied()
+        .find(|&tier| tier >= needed)
+        .unwrap_or(PHOTO_WIDTH_TIERS[PHOTO_WIDTH_TIERS.len() - 1])
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApiPhotoResponse {
@@ -112,7 +148,37 @@ mod tests {
         assert_eq!(MAX_REFILL_ATTEMPTS, 12);
         assert_eq!(RATE_LIMIT_HARD_CAP, 100);
         const { assert!(RATE_LIMIT_MAX_REQUESTS < RATE_LIMIT_HARD_CAP) };
-        assert_eq!(DEFAULT_MAX_CACHE_BYTES, 250 * 1024 * 1024);
+        assert_eq!(DEFAULT_MAX_CACHE_BYTES, 2 * 1024 * 1024 * 1024);
+        assert!(PHOTO_WIDTH_TIERS.contains(&DEFAULT_PHOTO_WIDTH));
+    }
+
+    #[test]
+    fn width_tier_is_the_smallest_that_fills_every_display() {
+        // Landscape: the physical width.
+        assert_eq!(photo_width_tier(&[(1920, 1080)]), 2560);
+        assert_eq!(photo_width_tier(&[(2560, 1440)]), 2560);
+        assert_eq!(photo_width_tier(&[(3440, 1440)]), 3840);
+        assert_eq!(photo_width_tier(&[(3840, 2160)]), 3840);
+        // Portrait: 1.5x the height (a 3:2 landscape photo filling a tall screen).
+        assert_eq!(fill_width_for_display(1080, 1920), 2880);
+        assert_eq!(photo_width_tier(&[(1080, 1920)]), 3840);
+        assert_eq!(photo_width_tier(&[(1440, 2560)]), 3840);
+        // Landscape narrower than 3:2 (4:3) also needs 1.5x its height to fill.
+        assert_eq!(photo_width_tier(&[(2048, 1536)]), 2560);
+        assert_eq!(photo_width_tier(&[(2732, 2048)]), 3840);
+        // Mixed: the most demanding display wins.
+        assert_eq!(photo_width_tier(&[(1920, 1080), (1080, 1920)]), 3840);
+        assert_eq!(photo_width_tier(&[(2560, 1440), (1920, 1080)]), 2560);
+        // HiDPI: sizes are physical pixels (a 1512x982 pt MacBook panel at 2x).
+        assert_eq!(photo_width_tier(&[(1512 * 2, 982 * 2)]), 3840);
+        assert_eq!(photo_width_tier(&[(2560 * 2, 1440 * 2)]), 5120);
+        // Unknown displays: the default tier.
+        assert_eq!(photo_width_tier(&[]), DEFAULT_PHOTO_WIDTH);
+        assert_eq!(photo_width_tier(&[(0, 0)]), DEFAULT_PHOTO_WIDTH);
+        // Wider than the largest tier: the largest tier.
+        assert_eq!(photo_width_tier(&[(6016, 3384)]), 5120);
+        assert_eq!(photo_width_tier(&[(2160, 3840)]), 5120);
+        assert_eq!(photo_width_tier(&[(7680, 2160)]), 5120);
     }
 
     #[test]

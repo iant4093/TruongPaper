@@ -119,8 +119,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     clock.mark("database ready");
     let http = reqwest::Client::builder()
         .user_agent(concat!("TruongPaper/", env!("CARGO_PKG_VERSION")))
-        // Connect and idle limits rather than a total one: full-size photos are 10-30 MB and a
-        // 60 s total timeout made them fail every time on connections under about 4 Mbit/s.
+        // Connect and idle limits rather than a total one: photos are several MB, and a 60 s
+        // total timeout made the 10-30 MB originals the API used to serve fail every time on
+        // connections under about 4 Mbit/s. The `gzip` and `brotli` features make every request
+        // send `Accept-Encoding: gzip, br` and decode the reply (the paginated photo list is a
+        // few hundred KB of JSON per refresh, a fraction of that compressed).
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(30))
         .build()?;
@@ -141,7 +144,13 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!("wallpapers now draw on the GPU the displays are connected to");
         }
         if state::migrate_photo_downloads_unlimited(&conn, &mut settings) {
-            tracing::info!("photo downloads default moved to unlimited");
+            tracing::info!("photo downloads moved off the old one-a-day default");
+        }
+        if state::migrate_photo_downloads_budget(&conn, &mut settings) {
+            tracing::info!("photo downloads now use a daily budget; rotation reuses cached photos");
+        }
+        if state::migrate_photo_cache_default(&conn, &mut settings) {
+            tracing::info!("photo cache default raised to 2 GB");
         }
     }
     // Windows ids used to be GDI names (`\\.\DISPLAY5`); carry their data over to stable ids.

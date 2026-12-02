@@ -595,6 +595,35 @@ describe('status banner and photo timer', () => {
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: '5 min' })); });
     expect(useAppStore.getState().settings!.rotationIntervalSeconds).toBe(300);
   });
+
+  it('offers photo intervals of 5 minutes or more while playlists keep shorter ones', async () => {
+    await openApp();
+    await goto('Photography', /^Ian Truong Photography$/);
+    fireEvent.click(screen.getByRole('combobox', { name: 'Change photo every' }));
+    const options = screen.getAllByRole('option').map((o) => o.textContent);
+    expect(options).toContain('5 min');
+    expect(options).toContain('Never (manual only)');
+    expect(options).not.toContain('1 min');
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
+    const { PHOTO_ROTATION_INTERVALS, ROTATION_INTERVALS } = await import('../src/lib/format');
+    expect(ROTATION_INTERVALS.some((r) => r.seconds === 60)).toBe(true);
+    expect(PHOTO_ROTATION_INTERVALS.every((r) => r.seconds === 0 || r.seconds >= 300)).toBe(true);
+  });
+
+  it('downloads 48 new photos a day by default and keeps Unlimited as a choice', async () => {
+    await openApp();
+    await goto('Photography', /^Ian Truong Photography$/);
+    const picker = screen.getByRole('combobox', { name: 'New photos' });
+    expect(picker.textContent).toContain('48 a day');
+    expect(screen.getByText(/Full-resolution originals are on iantruongphotography\.com/)).toBeTruthy();
+    fireEvent.click(picker);
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Unlimited' })); });
+    expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(0);
+    expect(screen.getByText(/Unlimited uses more of the photographer’s bandwidth/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('combobox', { name: 'New photos' }));
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '48 a day' })); });
+    expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(48);
+  });
 });
 
 describe('playlist form', () => {

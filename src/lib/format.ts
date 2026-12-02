@@ -114,6 +114,14 @@ export const ROTATION_INTERVALS: Array<{ label: string; seconds: number }> = [
   { label: 'Never (manual only)', seconds: 0 },
 ];
 
+/** Shortest Photography interval: each new photo is downloaded from the photographer's site. */
+export const MIN_PHOTO_ROTATION_SECONDS = 300;
+
+/** Photography intervals (playlists keep the full {@link ROTATION_INTERVALS} list). */
+export const PHOTO_ROTATION_INTERVALS = ROTATION_INTERVALS.filter(
+  (r) => r.seconds === 0 || r.seconds >= MIN_PHOTO_ROTATION_SECONDS,
+);
+
 export const FIT_MODE_LABEL = {
   fit_blur: 'Fit, blurred edges',
   fill: 'Fill screen (crop)',

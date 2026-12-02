@@ -3,8 +3,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Default on-disk photo cache budget: 250 MB.
-pub const DEFAULT_MAX_CACHE_BYTES: u64 = 250 * 1024 * 1024;
+/// Default on-disk photo cache budget: 2 GB (about 600 display-sized photos), so rotation has
+/// plenty of variety from disk once the daily download budget is spent.
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// The default cache budget of earlier builds; installs still on it move to
+/// [`DEFAULT_MAX_CACHE_BYTES`] once.
+pub const LEGACY_DEFAULT_MAX_CACHE_BYTES: u64 = 250 * 1024 * 1024;
 
 /// Parses either `https://iantruongphotography.com/album/bald-mountain-11-1` or
 /// `bald-mountain-11-1` into a normalized (lower-case) album slug.
@@ -92,6 +96,10 @@ pub struct PhotoFilter {
     /// `Some("landscape")` or `Some("portrait")` when orientation filtering is enabled.
     pub required_orientation: Option<String>,
     pub auto_reset_history_on_exhaustion: bool,
+    /// Photo API JPEG width tier (`width=` parameter) the deck is fetched at; `None` sends no
+    /// width (the API's default tier).
+    #[serde(default)]
+    pub image_width: Option<u32>,
 }
 
 impl PhotoFilter {
@@ -107,9 +115,8 @@ impl PhotoFilter {
         })
     }
 
-    /// Canonical key identifying the API photo pool for `photo_deck` (independent of
-    /// display orientation and exhaustion auto-reset so one deck serves all monitors).
-    pub fn deck_key(&self) -> String {
+    /// Key of the API photo pool (albums and featured flag), shared by every width tier.
+    pub fn pool_key(&self) -> String {
         let mut slugs: Vec<String> = self
             .album_slugs
             .iter()
@@ -118,6 +125,17 @@ impl PhotoFilter {
         slugs.sort();
         slugs.dedup();
         format!("f={};a={}", u8::from(self.featured_only), slugs.join(","))
+    }
+
+    /// Canonical key identifying the API photo list for `photo_deck`: the pool plus the width
+    /// tier (each tier lists its own image links, and photos narrower than a tier are left out
+    /// of it). Independent of display orientation and exhaustion auto-reset so one deck serves
+    /// all monitors.
+    pub fn deck_key(&self) -> String {
+        match self.image_width {
+            Some(width) => format!("{};w={width}", self.pool_key()),
+            None => self.pool_key(),
+        }
     }
 }
 
@@ -360,7 +378,7 @@ pub struct PhotoStatus {
     pub offline: bool,
     /// Offline with no unused photo left: rotation is serving already-shown cached photos.
     pub showing_cached_only: bool,
-    /// New full-size photos downloaded today, and the daily limit.
+    /// New photos downloaded today, and the daily limit.
     #[serde(default)]
     pub downloads_today: u32,
     #[serde(default)]

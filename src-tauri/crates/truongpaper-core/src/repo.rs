@@ -28,7 +28,7 @@ pub const SETTING_PENDING_FAVORITES: &str = "photo_pending_favorites";
 const MAX_PENDING_FAVORITES: usize = 10_000;
 pub const SETTING_EXHAUSTION_AUTO_RESET: &str = "exhaustion_auto_reset";
 pub const SETTING_MAX_CACHE_BYTES: &str = "max_photo_cache_bytes";
-/// `{ "day": "YYYY-MM-DD", "count": n }`: full-size photos downloaded on that local day.
+/// `{ "day": "YYYY-MM-DD", "count": n }`: photos downloaded on that local day.
 pub const SETTING_PHOTO_DOWNLOADS_TODAY: &str = "photo_downloads_today";
 
 /// Unix epoch milliseconds.
@@ -50,7 +50,7 @@ struct DownloadDay {
     count: u32,
 }
 
-/// Full-size photos downloaded on `day`.
+/// Photos downloaded on `day`.
 pub fn photo_downloads_on(conn: &Connection, day: &str) -> CoreResult<u32> {
     Ok(
         get_setting::<DownloadDay>(conn, SETTING_PHOTO_DOWNLOADS_TODAY)?
@@ -59,7 +59,7 @@ pub fn photo_downloads_on(conn: &Connection, day: &str) -> CoreResult<u32> {
     )
 }
 
-/// Counts one full-size photo download on `day`.
+/// Counts one photo download on `day`.
 pub fn record_photo_download(conn: &Connection, day: &str) -> CoreResult<()> {
     let count = photo_downloads_on(conn, day)? + 1;
     set_setting(
@@ -598,7 +598,18 @@ pub fn reset_exhausted_filter_history(
     let mut rng = rand::thread_rng();
     let mut assigned_deck_ids = HashSet::with_capacity(deck_ids.len());
     if !deck_ids.is_empty() {
+        // The new pass starts with the photos still on disk (each group in a fresh random
+        // order): they cost no download, so photos that were evicted are only downloaded again
+        // once the cached ones have all been shown, and only as the daily budget allows.
+        let on_disk: HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM photos_cache WHERE file_present = 1")?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<HashSet<_>, _>>()?;
+            rows
+        };
         deck_ids.shuffle(&mut rng);
+        deck_ids.sort_by_key(|id| !on_disk.contains(id));
         for (idx, id) in deck_ids.iter().enumerate() {
             let order = idx as i64;
             tx.execute(
@@ -670,6 +681,26 @@ pub fn photo_deck_count(conn: &Connection, filter_key: &str) -> CoreResult<usize
         |r| r.get(0),
     )?;
     Ok(n.max(0) as usize)
+}
+
+/// Drops the decks of `filter`'s photo pool fetched at other width tiers (or without one), after
+/// the deck for `filter.deck_key()` was synced: the displays changed and those image links are
+/// no longer used. Shown history and cached files are keyed by photo id and stay.
+pub fn prune_other_width_decks(conn: &Connection, filter: &PhotoFilter) -> CoreResult<usize> {
+    let pool = filter.pool_key();
+    let keep = filter.deck_key();
+    // Pool keys hold only `f=`, `a=`, digits, lower-case letters, `-`, `,` and `;`, so `LIKE`
+    // has no wildcard to escape.
+    let pattern = format!("{pool};w=%");
+    let removed = conn.execute(
+        "DELETE FROM photo_deck WHERE (filter_key = ?1 OR filter_key LIKE ?2) AND filter_key <> ?3",
+        params![pool, pattern, keep],
+    )?;
+    conn.execute(
+        "DELETE FROM photo_deck_meta WHERE (filter_key = ?1 OR filter_key LIKE ?2) AND filter_key <> ?3",
+        params![pool, pattern, keep],
+    )?;
+    Ok(removed)
 }
 
 /// Marks `filter_key`'s deck as stale so the next refill refreshes fresh URLs from `GET /v1/photos`.
@@ -1544,6 +1575,8 @@ pub fn load_active_filter(
         },
         required_orientation,
         auto_reset_history_on_exhaustion: settings.exhaustion_auto_reset,
+        // Set by the caller, which knows the displays.
+        image_width: None,
     };
     let displayed = list_displayed_photo_ids(conn)?;
     Ok((settings, filter, displayed))
@@ -1967,6 +2000,88 @@ mod tests {
             next_deck_candidates(&conn, &dir.0, &f, std::slice::from_ref(&last), 10).unwrap();
         assert_eq!(next.len(), 3);
         assert!(next.iter().all(|c| c.already_on_disk && c.entry.id != last));
+    }
+
+    fn deck_entry(id: &str) -> DeckPhotoEntry {
+        DeckPhotoEntry {
+            id: id.into(),
+            album_slug: "s".into(),
+            album_url: "https://iantruongphotography.com/album/s".into(),
+            image_url: format!("https://photos-api.iantruongphotography.com/v1/images/{id}"),
+            width: Some(4000),
+            height: Some(3000),
+            bytes: 1000,
+            featured: false,
+            fallback_used: false,
+        }
+    }
+
+    #[test]
+    fn deck_key_includes_the_width_tier_and_other_tiers_are_pruned() {
+        let mut conn = db();
+        let mut f = filter();
+        f.album_slugs = vec!["b-2".into(), "a-1".into()];
+        assert_eq!(f.deck_key(), "f=0;a=a-1,b-2");
+        f.image_width = Some(3840);
+        assert_eq!(f.pool_key(), "f=0;a=a-1,b-2");
+        assert_eq!(f.deck_key(), "f=0;a=a-1,b-2;w=3840");
+
+        let entries = [deck_entry("p0"), deck_entry("p1")];
+        for key in [
+            "f=0;a=a-1,b-2",
+            "f=0;a=a-1,b-2;w=2560",
+            "f=0;a=a-1,b-2;w=3840",
+            "f=0;a=a-1,b-2,c-3;w=2560",
+            "f=1;a=a-1,b-2;w=2560",
+        ] {
+            sync_photo_deck(&mut conn, key, &entries, 1).unwrap();
+        }
+        assert_eq!(prune_other_width_decks(&conn, &f).unwrap(), 4);
+        for (key, kept) in [
+            ("f=0;a=a-1,b-2", false),
+            ("f=0;a=a-1,b-2;w=2560", false),
+            ("f=0;a=a-1,b-2;w=3840", true),
+            ("f=0;a=a-1,b-2,c-3;w=2560", true),
+            ("f=1;a=a-1,b-2;w=2560", true),
+        ] {
+            assert_eq!(photo_deck_count(&conn, key).unwrap() == 2, kept, "{key}");
+            assert_eq!(photo_deck_refreshed_at(&conn, key).unwrap().is_some(), kept);
+        }
+    }
+
+    #[test]
+    fn a_new_pass_starts_with_the_photos_still_on_disk() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        let mut f = filter();
+        f.image_width = Some(3840);
+        let entries: Vec<DeckPhotoEntry> =
+            (0..12).map(|i| deck_entry(&format!("p{i:02}"))).collect();
+        sync_photo_deck(&mut conn, &f.deck_key(), &entries, 1).unwrap();
+        // Every photo was downloaded and shown; the cache later evicted every other one.
+        for (i, e) in entries.iter().enumerate() {
+            add(&conn, &dir, &photo(&e.id, "s", 4000, 3000, 10, i as i64));
+            mark_photo_shown(&mut conn, &e.id).unwrap();
+            if i % 2 == 1 {
+                mark_file_evicted(&conn, &e.id).unwrap();
+            }
+        }
+        for _ in 0..5 {
+            reset_exhausted_filter_history(&mut conn, &f, &[]).unwrap();
+            let next = next_deck_candidates(&conn, &dir.0, &f, &[], 12).unwrap();
+            assert_eq!(next.len(), 12);
+            assert!(next[..6].iter().all(|c| c.already_on_disk), "{next:?}");
+            assert!(next[6..].iter().all(|c| !c.already_on_disk), "{next:?}");
+            // The cached photos are queued in the same order.
+            let mut queued = Vec::new();
+            for c in &next[..6] {
+                let (id, _) = pop_next_queued_photo(&conn, &dir.0, &f).unwrap().unwrap();
+                assert_eq!(id, c.entry.id);
+                mark_photo_shown(&mut conn, &id).unwrap();
+                queued.push(id);
+            }
+            assert!(pop_next_queued_photo(&conn, &dir.0, &f).unwrap().is_none());
+        }
     }
 
     #[test]

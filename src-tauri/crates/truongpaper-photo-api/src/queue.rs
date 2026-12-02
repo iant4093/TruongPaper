@@ -65,13 +65,15 @@ use truongpaper_core::{
     classify_candidate, count_eligible_in_deck, count_unused_in_queue,
     evict_old_cached_files_preserving_history_unlocked, invalidate_photo_deck, local_day,
     next_deck_candidates, now_ms, parse_album_slug, photo_deck_count, photo_deck_refreshed_at,
-    record_photo_download, reset_exhausted_filter_history, set_cached_photo_shuffle_order,
-    sync_photo_deck, update_deck_photo_dimensions, upsert_cached_photo, CandidateStatus,
-    DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
+    prune_other_width_decks, record_photo_download, reset_exhausted_filter_history,
+    set_cached_photo_shuffle_order, sync_photo_deck, update_deck_photo_dimensions,
+    upsert_cached_photo, CandidateStatus, DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
 };
 
-/// Largest image the refill loop will accept (the API serves originals around 10-30 MB).
-pub const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+/// Largest image the refill loop will accept. The API serves display-sized JPEGs (quality 92,
+/// at most 5120 px wide: a few MB, rarely over 10 MB); the cap only guards against a broken or
+/// hostile response (an older API deployment serving originals, up to ~30 MB, mostly still fits).
+pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Give up after this many API rejections (400 / 404 / unusable metadata) in one refill.
 pub const MAX_API_REJECTIONS: usize = 4;
 
@@ -92,7 +94,7 @@ pub enum RefillOutcome {
     Offline,
     /// [`MAX_REFILL_ATTEMPTS`] (or [`MAX_API_REJECTIONS`]) reached without a clear verdict.
     RetryCapReached { unused_count: usize },
-    /// The download budget (new full-size photos per day) is spent.
+    /// The download budget (new photos per day) is spent.
     DailyLimitReached { unused_count: usize },
 }
 
@@ -195,7 +197,7 @@ pub async fn refill_queue<T: PhotoTransport>(
     .await
 }
 
-/// [`refill_queue`] that downloads at most `max_downloads` full-size photos (each one is
+/// [`refill_queue`] that downloads at most `max_downloads` photos (each one is
 /// counted in the per-day budget).
 #[allow(clippy::too_many_arguments)]
 pub async fn refill_queue_with_budget<T: PhotoTransport>(
@@ -313,7 +315,15 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     };
 
     if needs_refresh {
-        match fetch_deck_entries(client, limiter, &slugs, filter.featured_only).await? {
+        match fetch_deck_entries(
+            client,
+            limiter,
+            &slugs,
+            filter.featured_only,
+            filter.image_width,
+        )
+        .await?
+        {
             DeckFetch::Unsupported => {
                 return refill_queue_limited(
                     client,
@@ -332,6 +342,8 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
             DeckFetch::Entries(entries) => {
                 let mut conn = db.lock();
                 sync_photo_deck(&mut conn, &deck_key, &entries, now_ms())?;
+                // The displays changed tier: the old list's links are not used any more.
+                prune_other_width_decks(&conn, filter)?;
             }
         }
     }
@@ -511,11 +523,13 @@ async fn fetch_deck_entries<T: PhotoTransport>(
     limiter: &SlidingRateLimiter,
     slugs: &[String],
     featured_only: bool,
+    width: Option<u32>,
 ) -> PhotoApiResult<DeckFetch> {
     let queries: Vec<RandomPhotoQuery> = if slugs.is_empty() {
         vec![RandomPhotoQuery {
             album: None,
             featured: featured_only,
+            width,
         }]
     } else {
         slugs
@@ -523,6 +537,7 @@ async fn fetch_deck_entries<T: PhotoTransport>(
             .map(|slug| RandomPhotoQuery {
                 album: Some(slug.clone()),
                 featured: featured_only,
+                width,
             })
             .collect()
     };
@@ -791,6 +806,7 @@ async fn refill_queue_limited<T: PhotoTransport>(
         let query = RandomPhotoQuery {
             album,
             featured: filter.featured_only,
+            width: filter.image_width,
         };
         let meta = match client.fetch_random(&query).await {
             Ok(meta) => {
@@ -939,6 +955,7 @@ mod tests {
             featured_only: false,
             required_orientation: None,
             auto_reset_history_on_exhaustion: true,
+            image_width: None,
         }
     }
 
@@ -1861,5 +1878,172 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out, RefillOutcome::TargetReached { unused_count: 5 });
+    }
+    /// Fake `/v1/photos` listing `count(width)` landscape photos `d0..` on one page, counting
+    /// list requests (with their query) and image downloads.
+    fn deck_api<F>(count: F) -> (impl PhotoTransport, Arc<Counters>)
+    where
+        F: Fn(Option<&str>) -> usize + Send + Sync + 'static,
+    {
+        let counters = Arc::new(Counters::default());
+        let c = counters.clone();
+        let img = make_jpeg(64, 48);
+        let t = FnTransport(move |url: &str, q: &[(&str, &str)]| {
+            if url == crate::API_PHOTOS_URL {
+                c.json.fetch_add(1, Ordering::SeqCst);
+                c.queries.lock().push(
+                    q.iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                );
+                let width = q.iter().find(|(k, _)| *k == "width").map(|(_, v)| *v);
+                let items: Vec<String> = (0..count(width))
+                    .map(|i| meta_json(&format!("d{i}"), "a", 64, 48, 100))
+                    .collect();
+                let page = format!(
+                    r#"{{"items":[{}],"fallbackUsed":false,"nextCursor":null}}"#,
+                    items.join(",")
+                );
+                Ok(HttpResponse::json(200, &page))
+            } else {
+                c.images.fetch_add(1, Ordering::SeqCst);
+                Ok(HttpResponse {
+                    status: 200,
+                    body: img.clone(),
+                    retry_after: None,
+                })
+            }
+        });
+        (t, counters)
+    }
+
+    async fn deck_refill<T: PhotoTransport>(
+        t: &T,
+        db: &Arc<Mutex<Connection>>,
+        dir: &Path,
+        f: &PhotoFilter,
+        displayed: &[String],
+    ) -> RefillOutcome {
+        refill_queue_with_deck(
+            t,
+            &SlidingRateLimiter::new(),
+            db,
+            dir,
+            f,
+            1 << 30,
+            displayed,
+            usize::MAX,
+            false,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deck_is_fetched_per_width_tier_without_redownloading_cached_photos() {
+        let dir = TempDir::new();
+        let db = new_db();
+        // The 3840 list has one photo more than the 2560 one (a stand-in for any difference
+        // between the tiers' lists).
+        let (t, counters) = deck_api(|w| if w == Some("2560") { 4 } else { 5 });
+        let mut f = filter(&[]);
+        f.image_width = Some(2560);
+        let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 4 });
+        assert_eq!(counters.json.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.images.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            counters.queries.lock()[0],
+            vec![("width".to_string(), "2560".to_string())]
+        );
+        assert_eq!(photo_deck_count(&db.lock(), "f=0;a=;w=2560").unwrap(), 4);
+
+        // A bigger display: the list is fetched again at the new tier; the four photos already
+        // on disk are not downloaded again (ids are the same in every tier), only the fifth.
+        f.image_width = Some(3840);
+        let out = deck_refill(&t, &db, &dir.0, &f, &[]).await;
+        assert_eq!(out, RefillOutcome::TargetReached { unused_count: 5 });
+        assert_eq!(counters.json.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            counters.queries.lock()[1],
+            vec![("width".to_string(), "3840".to_string())]
+        );
+        assert_eq!(counters.images.load(Ordering::SeqCst), 5);
+        let conn = db.lock();
+        assert_eq!(photo_deck_count(&conn, "f=0;a=;w=3840").unwrap(), 5);
+        assert_eq!(
+            photo_deck_count(&conn, "f=0;a=;w=2560").unwrap(),
+            0,
+            "the old tier's list is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_cycle_shows_cached_photos_before_downloading_evicted_ones() {
+        let dir = TempDir::new();
+        let db = new_db();
+        let (t, counters) = deck_api(|_| 10);
+        let mut f = filter(&[]);
+        f.image_width = Some(3840);
+
+        // Pass 1: every photo downloaded once and shown.
+        let mut displayed: Vec<String> = Vec::new();
+        for _ in 0..10 {
+            let next = truongpaper_core::pop_next_queued_photo(&db.lock(), &dir.0, &f).unwrap();
+            let id = match next {
+                Some((id, _)) => id,
+                None => {
+                    deck_refill(&t, &db, &dir.0, &f, &displayed).await;
+                    truongpaper_core::pop_next_queued_photo(&db.lock(), &dir.0, &f)
+                        .unwrap()
+                        .expect("queued from the deck")
+                        .0
+                }
+            };
+            mark_photo_shown(&mut db.lock(), &id).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+            displayed = vec![id];
+        }
+        assert_eq!(counters.images.load(Ordering::SeqCst), 10);
+
+        // The cache evicted three shown photos (not the one on screen).
+        let evicted: Vec<String> = (0..10)
+            .map(|i| format!("d{i}"))
+            .filter(|id| id != &displayed[0])
+            .take(3)
+            .collect();
+        for id in &evicted {
+            std::fs::remove_file(dir.0.join(format!("wallpapers/photos/{id}.jpg"))).unwrap();
+            mark_file_evicted(&db.lock(), id).unwrap();
+        }
+
+        // Auto-reset: the six photos still on disk come first, so nothing is downloaded now.
+        let out = deck_refill(&t, &db, &dir.0, &f, &displayed).await;
+        assert_eq!(
+            out,
+            RefillOutcome::FilterExhaustedAndReset { unused_count: 6 }
+        );
+        assert_eq!(counters.images.load(Ordering::SeqCst), 10, "no re-download");
+        let order = next_deck_candidates(&db.lock(), &dir.0, &f, &displayed, 10).unwrap();
+        assert_eq!(order.len(), 9);
+        assert!(order[..6].iter().all(|c| c.already_on_disk));
+        assert!(order[6..]
+            .iter()
+            .all(|c| !c.already_on_disk && evicted.contains(&c.entry.id)));
+
+        // Showing the cached ones; the evicted photos are downloaded again only after them.
+        let mut cached_pass = Vec::new();
+        loop {
+            let next = truongpaper_core::pop_next_queued_photo(&db.lock(), &dir.0, &f).unwrap();
+            let Some((id, _)) = next else {
+                break;
+            };
+            mark_photo_shown(&mut db.lock(), &id).unwrap();
+            cached_pass.push(id);
+        }
+        assert_eq!(cached_pass.len(), 6);
+        assert!(cached_pass.iter().all(|id| !evicted.contains(id)));
+        deck_refill(&t, &db, &dir.0, &f, &[cached_pass[5].clone()]).await;
+        assert_eq!(counters.images.load(Ordering::SeqCst), 13);
     }
 }

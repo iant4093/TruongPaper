@@ -60,7 +60,7 @@ export interface PhotoStatus {
   rateLimitRemaining: number;
   offline: boolean;
   showingCachedOnly: boolean;
-  /** New full-size photos downloaded today, and the daily limit. */
+  /** New photos downloaded today, and the daily limit. */
   downloadsToday?: number;
   downloadsPerDay?: number;
   /** Known album titles, `slug -> title`. */
@@ -250,7 +250,7 @@ export interface AppSettings {
   renderGpu: string;
   /** Windows: the primary display's wallpaper sets the accent color from its scheme color. */
   adjustWindowsColor?: boolean;
-  /** New full-size photos downloaded per day (1-50); rotation reuses photos already on disk. */
+  /** New photos downloaded per day (1-50, default 48; 0 = unlimited); rotation reuses photos already on disk. */
   photoDownloadsPerDay?: number;
   /** Photo caption: clock and date (bottom left). */
   photoShowTime?: boolean;

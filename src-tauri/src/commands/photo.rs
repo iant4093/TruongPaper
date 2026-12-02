@@ -517,6 +517,69 @@ async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
     }
 }
 
+/// Setting set once [`drop_cached_photos_without_camera_settings`] has run.
+const CAMERA_SETTINGS_REFRESH_FLAG: &str = "photo_camera_settings_refreshed";
+
+/// Once only: the Photo API's screen-sized JPEGs carried no EXIF for a while, so photos
+/// downloaded then have no camera settings caption. Their files are dropped like a cache
+/// eviction (`file_present = 0`, `photos_history` untouched): unshown ones download again from
+/// the deck and shown ones on the next pass, both now with camera settings. Favorites and
+/// photos on screen keep their files. Returns how many files were dropped.
+pub(crate) fn drop_cached_photos_without_camera_settings(
+    db: &Arc<Mutex<Connection>>,
+    app_data_dir: &Path,
+) -> Result<usize, String> {
+    let rows = {
+        let conn = db.lock();
+        if truongpaper_core::get_setting::<bool>(&conn, CAMERA_SETTINGS_REFRESH_FLAG)
+            .map_err(e)?
+            .unwrap_or(false)
+        {
+            return Ok(0);
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, file_path FROM photos_cache WHERE file_present = 1 AND is_favorite = 0",
+            )
+            .map_err(e)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(e)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(e)?;
+        rows
+    };
+    // The file reads happen outside the SQLite mutex.
+    let stale: Vec<(String, PathBuf)> = rows
+        .into_iter()
+        .map(|(id, rel)| (id, app_data_dir.join(rel)))
+        .filter(|(_, path)| path.exists() && crate::photo_caption::read_exif_line(path).is_none())
+        .collect();
+    let mut dropped = 0;
+    for (id, path) in stale {
+        let claimed = {
+            let conn = db.lock();
+            if list_displayed_photo_ids(&conn).map_err(e)?.contains(&id) {
+                false
+            } else {
+                conn.execute(
+                    "UPDATE photos_cache SET file_present = 0
+                     WHERE id = ?1 AND file_present = 1 AND is_favorite = 0",
+                    rusqlite::params![id],
+                )
+                .map_err(e)?
+                    > 0
+            }
+        };
+        if claimed {
+            remove_cached_photo_files(&path);
+            dropped += 1;
+        }
+    }
+    truongpaper_core::set_setting(&db.lock(), CAMERA_SETTINGS_REFRESH_FLAG, &true).map_err(e)?;
+    Ok(dropped)
+}
+
 async fn prepare_photo(
     host: Option<&Arc<WallpaperHost>>,
     item: &PhotoItem,
@@ -1586,6 +1649,77 @@ mod tests {
         let mut state = service();
         state.app_data_dir = dir.clone();
         (state, dir)
+    }
+
+    #[test]
+    fn cached_photos_without_camera_settings_are_dropped_once() {
+        let (state, dir) = temp_state("camera-settings");
+        let exif = crate::photo_caption::tests::sample_exif();
+        for (id, bytes) in [
+            ("with-exif", exif.as_slice()),
+            ("plain", TINY_PNG.as_slice()),
+            ("favorite", TINY_PNG.as_slice()),
+            ("on-screen", TINY_PNG.as_slice()),
+        ] {
+            let rel_path = format!("{id}.jpg");
+            std::fs::write(dir.join(&rel_path), bytes).unwrap();
+            std::fs::write(photo_preview_path(&dir.join(&rel_path)), b"preview").unwrap();
+            let conn = state.db.lock();
+            upsert_cached_photo(
+                &conn,
+                &NewCachedPhoto {
+                    id: id.into(),
+                    rel_path,
+                    album_slug: "album".into(),
+                    album_url: "https://example.com/album".into(),
+                    featured: false,
+                    fallback_used: false,
+                    width: 1,
+                    height: 1,
+                    bytes: bytes.len() as u64,
+                    downloaded_at: 1,
+                },
+            )
+            .unwrap();
+        }
+        {
+            let conn = state.db.lock();
+            set_favorite(&conn, "favorite", true).unwrap();
+            assign_photo_to_monitor(&conn, "DISPLAY-1", "on-screen").unwrap();
+        }
+
+        assert_eq!(
+            drop_cached_photos_without_camera_settings(&state.db, &dir),
+            Ok(1)
+        );
+        let present = |id: &str| {
+            state
+                .db
+                .lock()
+                .query_row(
+                    "SELECT file_present FROM photos_cache WHERE id = ?1",
+                    [id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+        };
+        assert!(!present("plain"));
+        assert!(!dir.join("plain.jpg").exists());
+        assert!(!photo_preview_path(&dir.join("plain.jpg")).exists());
+        for kept in ["with-exif", "favorite", "on-screen"] {
+            assert!(present(kept), "{kept}");
+            assert!(dir.join(format!("{kept}.jpg")).exists(), "{kept}");
+        }
+
+        // Once only: a later start leaves photos without EXIF alone.
+        assign_photo_to_monitor(&state.db.lock(), "DISPLAY-1", "with-exif").unwrap();
+        assert_eq!(
+            drop_cached_photos_without_camera_settings(&state.db, &dir),
+            Ok(0)
+        );
+        assert!(present("on-screen"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

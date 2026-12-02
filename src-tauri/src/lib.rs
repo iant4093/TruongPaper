@@ -185,6 +185,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let photo =
         PhotoServiceState::new(state.db.clone(), app_data_dir, http, state.settings.clone());
     let (settings, host) = (state.settings.clone(), state.host.clone());
+    let (photo_db, photo_dir) = (photo.db.clone(), photo.app_data_dir.clone());
     app.manage(state);
     app.manage(photo);
     controls::listen_selected_monitor(app.handle());
@@ -216,6 +217,13 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "windows")]
     commands::lock_screen::start_sync(app.handle());
     scheduler::spawn(app.handle().clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        match commands::photo::drop_cached_photos_without_camera_settings(&photo_db, &photo_dir) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("dropped {n} cached photos without camera settings"),
+            Err(err) => tracing::warn!("could not refresh cached photos: {err}"),
+        }
+    });
     clock.mark("setup finished");
     Ok(())
 }

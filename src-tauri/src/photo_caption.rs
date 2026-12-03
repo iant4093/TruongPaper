@@ -442,12 +442,12 @@ fn parse_tiff(data: &[u8]) -> Option<CameraSettings> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::TimeZone;
 
     /// Little-endian TIFF with Make, Model and an EXIF IFD.
-    fn sample_exif() -> Vec<u8> {
+    pub(crate) fn sample_exif() -> Vec<u8> {
         let mut t: Vec<u8> = b"II*\0".to_vec();
         t.extend_from_slice(&8u32.to_le_bytes());
         // IFD0 at 8: 3 entries.

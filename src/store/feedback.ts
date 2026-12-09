@@ -28,54 +28,99 @@ export const TOAST_ERROR_MS = 8000;
 interface FeedbackState {
   toasts: Toast[];
   confirm: ConfirmRequest | null;
+  /** Questions waiting for the visible confirm, in arrival order (store state so an
+   *  external `setState` reset cannot orphan them outside zustand). */
+  confirmQueue: ConfirmRequest[];
   push: (toast: Omit<Toast, 'id' | 'tone'> & { tone?: ToastTone }) => number;
   dismiss: (id: number) => void;
   ask: (request: Omit<ConfirmRequest, 'id' | 'resolve'>) => Promise<boolean>;
-  answer: (ok: boolean, id?: number) => void;
+  /** `id` is required: an answer aimed at a specific prompt must never resolve another. */
+  answer: (ok: boolean, id: number) => void;
 }
 
 let nextId = 1;
 const MAX_TOASTS = 3;
+/** Hard bound so protecting Undo toasts can never grow the list without limit. */
+const HARD_MAX_TOASTS = MAX_TOASTS * 3;
 
-export const useFeedback = create<FeedbackState>((set, get) => {
-  // Questions waiting for the visible confirm to be answered, in arrival order.
-  const confirmQueue: ConfirmRequest[] = [];
-  return {
+/** Confirm ids whose promise has already been settled by the store itself. */
+const settledConfirmIds = new Set<number>();
+/** Raw promise resolvers, kept off the request so `answer` can settle after publishing
+ *  the next queued confirm without a reset subscription resolving it `false` first. */
+const rawConfirmResolvers = new WeakMap<ConfirmRequest, (ok: boolean) => void>();
+
+export const useFeedback = create<FeedbackState>((set, get) => ({
   toasts: [],
   confirm: null,
+  confirmQueue: [],
   push: (toast) => {
     const id = nextId++;
     set((state) => {
       const toasts = [...state.toasts, { ...toast, tone: toast.tone ?? 'info', id }];
-      // Evict the oldest plain toasts first. A toast carrying an Undo is never evicted to
-      // make room: in production (`floatingToasts={false}`) the status banner is the only
-      // surface, and an evicted Undo could never be pressed again.
+      // Evict the oldest plain toasts first, but never the toast just pushed: it is the
+      // newest entry and evicting it would return a phantom id the caller cannot dismiss.
+      // An Undo toast is skipped while any older plain toast is evictable; when every
+      // older toast carries Undo the list may exceed MAX_TOASTS (the new toast stays),
+      // up to a hard cap where the oldest toast overall is evicted, Undo or not.
       while (toasts.length > MAX_TOASTS) {
-        const at = toasts.findIndex((t) => !t.undo);
+        const at = toasts.findIndex((t, i) => i < toasts.length - 1 && !t.undo);
         if (at === -1) break;
         toasts.splice(at, 1);
       }
+      while (toasts.length > HARD_MAX_TOASTS) toasts.splice(0, 1);
       return { toasts };
     });
     return id;
   },
   dismiss: (id) => set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) })),
-  ask: (request) => new Promise<boolean>((resolve) => {
-    const entry: ConfirmRequest = { ...request, id: nextId++, resolve };
+  ask: (request) => new Promise<boolean>((rawResolve) => {
+    const id = nextId++;
+    const entry: ConfirmRequest = {
+      ...request,
+      id,
+      resolve: (ok) => {
+        if (settledConfirmIds.has(id)) return;
+        settledConfirmIds.add(id);
+        rawResolve(ok);
+      },
+    };
+    rawConfirmResolvers.set(entry, rawResolve);
     // Never replace the visible question: it resolves false today, and a click or Enter
     // aimed at it could land on the replacement. Queue behind it instead.
-    if (get().confirm) confirmQueue.push(entry);
-    else set({ confirm: entry });
+    const { confirm, confirmQueue } = get();
+    if (confirm) set({ confirmQueue: [...confirmQueue, entry] });
+    else if (confirmQueue.length > 0) {
+      // A partial external reset cleared `confirm` but left the queue: promote the
+      // oldest queued question rather than stranding it behind this new one.
+      const [head, ...rest] = confirmQueue;
+      set({ confirm: head, confirmQueue: [...rest, entry] });
+    } else set({ confirm: entry });
   }),
   answer: (ok, id) => {
     const current = get().confirm;
-    if (!current) return;
-    // An answer aimed at a specific prompt must not resolve a different (newer) one.
-    if (id !== undefined && id !== current.id) return;
-    set({ confirm: confirmQueue.shift() ?? null });
-    current.resolve(ok);
+    if (!current || id !== current.id) return;
+    const queue = get().confirmQueue;
+    // Mark settled before publishing the next confirm so a reset-detection subscription
+    // firing during `set` does not resolve this one `false` ahead of the real answer.
+    settledConfirmIds.add(current.id);
+    set({ confirm: queue[0] ?? null, confirmQueue: queue.slice(1) });
+    (rawConfirmResolvers.get(current) ?? current.resolve)(ok);
   },
-  };
+}));
+
+// An external `setState` reset (tests, a future reset action) can drop the visible or
+// queued confirm without going through `answer`; resolve any such orphan `false`
+// instead of leaving its promise pending forever. Requests still present in the new
+// state, and ones `answer` already settled, are left alone.
+useFeedback.subscribe((state, prev) => {
+  const present = new Set<number>();
+  if (state.confirm) present.add(state.confirm.id);
+  for (const queued of state.confirmQueue ?? []) present.add(queued.id);
+  for (const request of [prev.confirm, ...(prev.confirmQueue ?? [])]) {
+    if (request && !settledConfirmIds.has(request.id) && !present.has(request.id)) {
+      request.resolve(false);
+    }
+  }
 });
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));

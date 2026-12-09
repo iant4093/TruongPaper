@@ -7,7 +7,9 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: (cmd: string, args?: unknown) =
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: (opts: unknown) => openMock(opts) }));
 import { LocalImport } from '../src/components/LocalImport';
+import { WorkshopImport } from '../src/components/WorkshopImport';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 import type { WallpaperItem } from '../src/types/ipc';
 
 const item = { wallpaperId: 'local:clip-1234abcd', title: 'clip', type: 'video' } as unknown as WallpaperItem;
@@ -68,6 +70,47 @@ it('reports import errors', async () => {
   fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
   await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
   expect(status).toHaveBeenLastCalledWith('That folder has no project.json.');
+});
+
+it('disables every instance while an import is pending, then re-enables them', async () => {
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  let releaseImport!: (v: typeof item) => void;
+  invokeMock.mockImplementation(() => new Promise((resolve) => { releaseImport = resolve; }));
+  render(<><LocalImport /><LocalImport label="Import a video or folder" /></>);
+  const triggers = () => screen.getAllByRole('button', { name: /Import/ }) as HTMLButtonElement[];
+  fireEvent.click(triggers()[0]);
+  await act(async () => { fireEvent.click(screen.getAllByRole('menuitem', { name: 'Video file' })[0]); });
+  // Busy is shared: both instances are inert and say so while the import hangs.
+  await vi.waitFor(() => expect(triggers().every((b) => b.disabled)).toBe(true));
+  expect(triggers()[0].textContent).toContain('Importing…');
+  expect(triggers()[1].textContent).toContain('Importing…');
+  await act(async () => { releaseImport(item); });
+  await vi.waitFor(() => expect(triggers().every((b) => !b.disabled)).toBe(true));
+  expect(useAppStore.getState().selectedWallpaperId).toBe('local:clip-1234abcd');
+});
+
+it('reports failures through onError when the caller provides one', async () => {
+  const status = vi.fn();
+  const onError = vi.fn();
+  openMock.mockResolvedValue('/bad');
+  invokeMock.mockRejectedValue(new Error('That folder has no project.json.'));
+  render(<LocalImport onStatus={status} onError={onError} />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
+  expect(onError).toHaveBeenCalledWith('That folder has no project.json.');
+  // The error must not be reported as a status message instead.
+  expect(status.mock.calls.map((c) => String(c[0]))).not.toContain('That folder has no project.json.');
+});
+
+it('surfaces import failures as an error toast through the production WorkshopImport caller', async () => {
+  useFeedback.setState({ toasts: [] });
+  openMock.mockResolvedValue('/bad');
+  invokeMock.mockRejectedValue(new Error('That folder has no project.json.'));
+  render(<WorkshopImport />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
+  const toasts = useFeedback.getState().toasts;
+  expect(toasts.some((t) => t.tone === 'error' && t.message.includes('That folder has no project.json.'))).toBe(true);
 });
 
 it('shows the two choices in a menu that closes on Escape', () => {

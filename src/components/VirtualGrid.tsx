@@ -38,6 +38,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   // not strand the roving tab stop on whatever now sits at the old index.
   const [focusKey, setFocusKey] = useState<string | null>(null);
   const pendingFocus = useRef<string | null>(null);
+  // Keyboard-jump target offset in the no-scroller case, kept apart from viewport.top so
+  // a measure() pass cannot reset it to 0 and undo the jump before the tile renders.
+  const jumpTopRef = useRef<number | null>(null);
+  const [focusTick, setFocusTick] = useState(0);
 
   const cols = Math.max(1, Math.floor((width + COL_GAP) / (minColumn + COL_GAP)));
   const colWidth = width > 0 ? (width - COL_GAP * (cols - 1)) / cols : 0;
@@ -56,7 +60,15 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     if (!node) return;
     setWidth(node.clientWidth);
     const scroller = scrollParent(node);
-    if (!scroller) { setViewport((v) => (v.height === 0 && v.top === 0 ? v : { top: 0, height: 0 })); return; }
+    if (!scroller) {
+      // No scroller element (document/window scrolls instead): derive the in-grid top
+      // from the window position — unless a keyboard jump is pending, which wins and
+      // must survive this measure instead of being reset to the top.
+      const windowTop = Math.floor(Math.max(0, -node.getBoundingClientRect().top) / SCROLL_STEP) * SCROLL_STEP;
+      const top = jumpTopRef.current ?? windowTop;
+      setViewport((v) => (v.height === 0 && v.top === top ? v : { top, height: 0 }));
+      return;
+    }
     const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
     const top = Math.floor(Math.max(0, scroller.scrollTop - offset) / SCROLL_STEP) * SCROLL_STEP;
     const next = { top, height: scroller.clientHeight };
@@ -66,16 +78,32 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   useLayoutEffect(() => {
     measure();
     const node = ref.current;
-    const scroller = scrollParent(node);
     let frame = 0;
-    const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(measure); };
-    scroller?.addEventListener('scroll', schedule, { passive: true });
+    // The scroll container may differ from the mount-time one (or appear later): track
+    // the bound scroller and rebind whenever a scheduled pass finds a different parent,
+    // and also listen to window scroll for the document-scrolling case.
+    let boundScroller = scrollParent(node);
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const next = scrollParent(ref.current);
+        if (next !== boundScroller) {
+          boundScroller?.removeEventListener('scroll', schedule);
+          boundScroller = next;
+          boundScroller?.addEventListener('scroll', schedule, { passive: true });
+        }
+        measure();
+      });
+    };
+    boundScroller?.addEventListener('scroll', schedule, { passive: true });
+    window.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
     const observer = typeof ResizeObserver !== 'undefined' && node ? new ResizeObserver(schedule) : null;
     if (node) observer?.observe(node);
     return () => {
       cancelAnimationFrame(frame);
-      scroller?.removeEventListener('scroll', schedule);
+      boundScroller?.removeEventListener('scroll', schedule);
+      window.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
       observer?.disconnect();
     };
@@ -109,12 +137,21 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const wanted = pendingFocus.current;
     if (wanted === null) return;
     const target = tileForKey(wanted);
-    if (target) { pendingFocus.current = null; target.focus(); return; }
+    if (target) { pendingFocus.current = null; jumpTopRef.current = null; target.focus(); return; }
     // The wanted tile was filtered out of the list: forget it instead of pending forever.
-    if (!items.some((item) => getKey(item) === wanted)) pendingFocus.current = null;
+    if (!items.some((item) => getKey(item) === wanted)) { pendingFocus.current = null; jumpTopRef.current = null; }
     // tileForKey reads the live DOM; re-check whenever the rendered window changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [start, end, items]);
+  }, [start, end, items, focusTick]);
+
+  // A column-count change re-windows the grid and can unmount the focused tile: queue
+  // the focused key for recovery (the effect above refocuses it once it renders again).
+  const prevColsRef = useRef(cols);
+  useEffect(() => {
+    if (prevColsRef.current === cols) return;
+    prevColsRef.current = cols;
+    if (focusKey) { pendingFocus.current = focusKey; setFocusTick((t) => t + 1); }
+  }, [cols, focusKey]);
 
   const move = (to: number) => {
     const index = Math.min(lastIndex, Math.max(0, to));
@@ -131,8 +168,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
       scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24;
     } else if (windowed) {
-      // No scroller to scroll: move the window itself so the target row renders.
-      setViewport((v) => ({ ...v, top: Math.floor(index / cols) * rowHeight }));
+      // No scroller to scroll: move the window itself so the target row renders. The
+      // offset lives in jumpTopRef too, so measure() preserves it across passes.
+      jumpTopRef.current = Math.floor(index / cols) * rowHeight;
+      setViewport((v) => ({ ...v, top: jumpTopRef.current ?? 0 }));
     }
   };
 

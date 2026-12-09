@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useModalFocus } from '../lib/useModalFocus';
 import { TOAST_ERROR_MS, TOAST_MS, toast, useFeedback, type ConfirmRequest, type Toast } from '../store/feedback';
+import { toast as feedbackToast } from '../store/feedback';
 import { useAppStore, type PendingUntrustedApplication } from '../store/useAppStore';
 
 /** At most this many toasts on screen; the rest wait their turn in the queue below. */
@@ -10,6 +11,7 @@ const MAX_VISIBLE_TOASTS = 3;
 
 const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = ({ toast, onDismiss: dismiss }) => {
   const hovered = useRef(false);
+  const [undoing, setUndoing] = useState(false);
   useEffect(() => {
     let timer: number;
     const arm = () => {
@@ -26,9 +28,16 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
       onMouseEnter={() => { hovered.current = true; }} onMouseLeave={() => { hovered.current = false; }}>
       <span className="toast-text">{toast.message}</span>
       {toast.undo && (
-        <button type="button" className="button toast-undo"
-          onClick={() => { const undo = toast.undo; dismiss(toast.id); void Promise.resolve(undo?.()).catch(() => {}); }}>
-          Undo
+        <button type="button" className="button toast-undo" disabled={undoing} aria-busy={undoing}
+          onClick={async () => {
+            // Await the undo before dismissing: on failure keep the toast (and say so)
+            // instead of silently losing both the action and the chance to retry.
+            if (!toast.undo || undoing) return;
+            setUndoing(true);
+            try { await toast.undo(); dismiss(toast.id); }
+            catch (err) { setUndoing(false); feedbackToast.error(err, 'Undo failed'); }
+          }}>
+          {undoing ? 'Undoing…' : 'Undo'}
         </button>
       )}
       <button type="button" className="icon-button toast-close" aria-label="Dismiss message" onClick={() => dismiss(toast.id)}><X size={14} /></button>
@@ -41,16 +50,17 @@ const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }
   const cancelRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   // Shared modal behaviour: focus moves to Cancel, Tab stays inside, Escape cancels, focus returns.
-  useModalFocus(true, dialogRef, () => answer(false), cancelRef);
+  // Every answer carries this prompt's id, so it can never resolve a different (newer) prompt.
+  useModalFocus(true, dialogRef, () => answer(false, request.id), cancelRef);
   return (
-    <div className="modal-backdrop" onClick={() => answer(false)}>
+    <div className="modal-backdrop" onClick={() => answer(false, request.id)}>
       <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
         aria-describedby={request.message ? 'confirm-message' : undefined} onClick={(e) => e.stopPropagation()}>
         <h3 id="confirm-title">{request.title}</h3>
         {request.message && <p id="confirm-message">{request.message}</p>}
         <div className="confirm-actions">
-          <button type="button" ref={cancelRef} className="button" onClick={() => answer(false)}>Cancel</button>
-          <button type="button" className="button button-danger" onClick={() => answer(true)}>{request.confirmLabel}</button>
+          <button type="button" ref={cancelRef} className="button" onClick={() => answer(false, request.id)}>Cancel</button>
+          <button type="button" className="button button-danger" onClick={() => answer(true, request.id)}>{request.confirmLabel}</button>
         </div>
       </div>
     </div>
@@ -77,36 +87,72 @@ const UntrustedApplicationPromptContent: React.FC<{
   externalConfirming: boolean;
   errorText: string | null;
   onConfirmingChange: (pending: PendingUntrustedApplication | null) => void;
+  onHeldClear: () => void;
   onError: (identity: string, message: string) => void;
-}> = ({ pending, externalConfirming, errorText, onConfirmingChange, onError }) => {
+}> = ({ pending, externalConfirming, errorText, onConfirmingChange, onHeldClear, onError }) => {
   const confirmTrust = useAppStore((s) => s.confirmApplicationTrust);
+  const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const dismiss = useAppStore((s) => s.dismissUntrustedApplication);
   const title = useAppStore((s) => s.wallpapers.find((w) => w.wallpaperId === pending.wallpaperId)?.title);
   const [confirming, setConfirming] = useState(false);
-  const busy = confirming || externalConfirming;
+  // A failed attempt keeps this prompt (wrapper-held) with its inline error so it can be
+  // retried; that retained state is not "busy" — the error text is how a remount after a
+  // generic-confirm interruption knows the attempt already settled as failed.
+  const [failed, setFailed] = useState(false);
+  const busy = confirming || (externalConfirming && !failed && !errorText);
   const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  // Initial focus must never target the disabled Cancel button (busy prompts have both
+  // buttons disabled, e.g. when a generic confirm interrupted and this prompt remounts):
+  // hand the shared hook a proxy that is empty while busy, so it skips straight to the
+  // first enabled control — or leaves focus with the opener when none is enabled.
+  const initialFocusProxy = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    initialFocusProxy.current = busy
+      ? (dialogRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? null)
+      : cancelRef.current;
+  }, [busy]);
+  // Dismiss only this prompt: clear the wrapper-held copy, and clear the store slot only
+  // when it still holds this item (a newer park must not be dropped by an old cancel).
+  const handleDismiss = () => {
+    if (busy) return;
+    onHeldClear();
+    const slot = useAppStore.getState().pendingUntrustedApplication;
+    if (!slot || trustIdentity(slot) === trustIdentity(pending)) dismiss();
+  };
   // Modal focus stays armed while confirming: the prompt must not vanish or lose its
   // place before the backend work it started has settled.
-  useModalFocus(true, dialogRef, () => { if (!busy) dismiss(); }, cancelRef);
+  useModalFocus(true, dialogRef, handleDismiss, initialFocusProxy);
   const name = title ?? 'Application wallpaper';
   const run = () => {
     if (busy) return;
     setConfirming(true);
+    setFailed(false);
     // The store clears the pending slot as soon as confirming starts; reporting the
     // pending apply up lets the wrapper keep this prompt mounted until it settles.
     onConfirmingChange(pending);
-    void confirmTrust(pending.wallpaperId)
-      .then(() => toast.success(`Now showing ${name}`))
+    // Trust-record failures come back through the store (it restores its slot); an
+    // apply-phase failure after trust succeeded leaves the slot empty, so a retry
+    // replays the apply directly instead of asking the store to confirm a gone slot.
+    const slot = useAppStore.getState().pendingUntrustedApplication;
+    const attempt = slot && trustIdentity(slot) === trustIdentity(pending)
+      ? confirmTrust(pending.wallpaperId)
+      : applyMonitorSource(pending.monitorId, pending.source);
+    void attempt
+      .then(() => { toast.success(`Now showing ${name}`); onConfirmingChange(null); })
       .catch((err) => {
-        // Inline error too: the tray popover has no toast host, so a toast alone is invisible there.
+        // Keep the prompt with its inline error + retry (the wrapper keeps holding this
+        // item): clearing the held copy here would strand the user with no way to retry
+        // an apply-phase failure, which the store does not restore. Inline error too:
+        // the tray popover has no toast host, so a toast alone is invisible there.
+        setFailed(true);
         onError(trustIdentity(pending), err instanceof Error ? err.message : String(err));
         toast.error(err, `Could not run ${name}`);
       })
-      .finally(() => { setConfirming(false); onConfirmingChange(null); });
+      .finally(() => setConfirming(false));
   };
   return (
-    <div className="modal-backdrop" onClick={() => { if (!busy) dismiss(); }}>
+    <div className="modal-backdrop" onClick={handleDismiss}>
       <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="trust-title"
         aria-describedby="trust-message" onClick={(e) => e.stopPropagation()}>
         <h3 id="trust-title">Run “{name}”?</h3>
@@ -116,7 +162,7 @@ const UntrustedApplicationPromptContent: React.FC<{
         </p>
         {errorText && <p role="alert" style={{ color: 'var(--danger-text)', fontSize: 12 }}>{errorText}</p>}
         <div className="confirm-actions">
-          <button type="button" ref={cancelRef} className="button" disabled={busy} onClick={() => dismiss()}>Cancel</button>
+          <button type="button" ref={cancelRef} className="button" disabled={busy} onClick={handleDismiss}>Cancel</button>
           <button type="button" className="button button-primary" disabled={busy} onClick={run}>
             {busy ? 'Running…' : 'Trust and run'}
           </button>
@@ -133,17 +179,28 @@ export const UntrustedApplicationPrompt: React.FC = () => {
   // inline error outlives the prompt's unmount/remount across that gap.
   const [confirmingPending, setConfirmingPending] = useState<PendingUntrustedApplication | null>(null);
   const [error, setError] = useState<{ identity: string; message: string } | null>(null);
-  const displayed = pending ?? confirmingPending;
+  // The wrapper-held item wins over a newly parked slot: while a confirm/retry is in
+  // flight (or held after a failure for retry), a new park must not retarget this prompt.
+  // The new park waits in the store slot and surfaces once the held item settles/cancels.
+  const displayed = confirmingPending ?? pending;
+  const displayedIdentity = displayed ? trustIdentity(displayed) : null;
+  // A stale inline error belongs to a settled prompt only: clear it when the prompt
+  // goes away (cancel/success) or a different park takes over, not just at run start.
+  useEffect(() => {
+    if (!displayedIdentity) setError(null);
+    else setError((prev) => (prev && prev.identity !== displayedIdentity ? null : prev));
+  }, [displayedIdentity]);
   // One modal at a time: a generic confirm dialog takes priority and this prompt waits.
   if (!displayed || confirmOpen) return null;
-  const identity = trustIdentity(displayed);
+  const identity = displayedIdentity;
   return (
     <UntrustedApplicationPromptContent
-      key={identity}
+      key={identity!}
       pending={displayed}
       externalConfirming={!!confirmingPending && trustIdentity(confirmingPending) === identity}
       errorText={error?.identity === identity ? error.message : null}
       onConfirmingChange={(next) => { setConfirmingPending(next); if (next) setError(null); }}
+      onHeldClear={() => { setConfirmingPending(null); setError(null); }}
       onError={(id, message) => setError({ identity: id, message })}
     />
   );
@@ -192,9 +249,12 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
 export const StatusBanner: React.FC = () => {
   const latest = useFeedback((s) => s.toasts[s.toasts.length - 1]);
   const dismiss = useFeedback((s) => s.dismiss);
-  // Each toast is shown here at most once: only an id newer than every id already shown
-  // may become the banner. When the newest is dismissed, its (older) predecessors in the
-  // store list must not resurrect with a fresh timer.
+  const [undoing, setUndoing] = useState(false);
+  // Each plain toast is shown here at most once: only an id newer than every id already
+  // shown may become the banner, and a superseded plain predecessor must not resurrect
+  // with a fresh timer when its successor is dismissed. A retained Undo toast is the
+  // exception: its action is still available in the store, so when the successor above
+  // it is dismissed the Undo resurfaces instead of being hidden below max-shown forever.
   const maxShownRef = useRef(latest?.id ?? 0);
   const [shownId, setShownId] = useState<number | null>(latest?.id ?? null);
   useEffect(() => {
@@ -203,9 +263,10 @@ export const StatusBanner: React.FC = () => {
       maxShownRef.current = latest.id;
       setShownId(latest.id);
     } else if (latest.id !== shownId) {
-      setShownId(null);
+      setShownId(latest.undo ? latest.id : null);
     }
   }, [latest, shownId]);
+  useEffect(() => { setUndoing(false); }, [shownId]);
   const shown = latest && latest.id === shownId ? latest : null;
   useEffect(() => {
     if (!shown) return;
@@ -220,9 +281,15 @@ export const StatusBanner: React.FC = () => {
           title={shown.message}>
           <span className="status-banner-text">{shown.message}</span>
           {shown.undo && (
-            <button type="button" className="status-banner-undo"
-              onClick={() => { const undo = shown.undo; dismiss(shown.id); void Promise.resolve(undo?.()).catch(() => {}); }}>
-              Undo
+            <button type="button" className="status-banner-undo" disabled={undoing} aria-busy={undoing}
+              onClick={async () => {
+                // Await first; dismiss only on success so a failed undo stays retryable.
+                if (!shown.undo || undoing) return;
+                setUndoing(true);
+                try { await shown.undo(); dismiss(shown.id); }
+                catch (err) { setUndoing(false); feedbackToast.error(err, 'Undo failed'); }
+              }}>
+              {undoing ? 'Undoing…' : 'Undo'}
             </button>
           )}
           <button type="button" className="status-banner-close" aria-label="Dismiss message" onClick={() => dismiss(shown.id)}><X size={12} /></button>

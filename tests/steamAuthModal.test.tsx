@@ -130,9 +130,29 @@ describe('<SteamAuthModal />', () => {
     const dark = matrix.flat().filter(Boolean).length;
     expect(ctx.rects.length).toBe(dark + 1);
     expect(document.querySelector('canvas')!.width).toBe((29 + 8) * 5);
-    // Top-left finder pattern: 7×7 ring is dark on its border.
-    expect(matrix[0].slice(0, 7).every(Boolean)).toBe(true);
-    expect(matrix[1][1]).toBe(false);
+    // Assert on the painted pixels (the fake-context fillRect calls), not
+    // the fixture matrix: finder patterns are 7×7 with a dark border ring,
+    // a white ring (Chebyshev distance 2 from centre), and a dark centre.
+    const painted = new Set(ctx.rects.slice(1).map((r) => `${r.x},${r.y}`));
+    for (const r of ctx.rects.slice(1)) {
+      expect(r.style).toBe('#090b12');
+      expect([r.w, r.h]).toEqual([5, 5]);
+    }
+    const darkAt = (c: number, row: number) => painted.has(`${(c + 4) * 5},${(row + 4) * 5}`);
+    // Top-left finder (origin 0,0): border dark, ring-2 white, centre dark.
+    expect(darkAt(0, 0)).toBe(true);
+    expect(darkAt(6, 0)).toBe(true);
+    expect(darkAt(0, 6)).toBe(true);
+    expect(darkAt(1, 1)).toBe(false);
+    expect(darkAt(3, 3)).toBe(true);
+    expect(darkAt(2, 2)).toBe(true);
+    // Top-right finder (origin col 22) and bottom-left finder (origin row 22).
+    expect(darkAt(22, 0)).toBe(true);
+    expect(darkAt(28, 0)).toBe(true);
+    expect(darkAt(25, 3)).toBe(true);
+    expect(darkAt(0, 22)).toBe(true);
+    expect(darkAt(0, 28)).toBe(true);
+    expect(darkAt(3, 25)).toBe(true);
   });
 
   it('submits credentials, then the Steam Guard code', async () => {
@@ -199,11 +219,22 @@ describe('<SteamAuthModal />', () => {
 
   it('Close resets QR/2FA state', async () => {
     await act(async () => {
-      useAppStore.setState({ authModalOpen: true, qrMatrix: [[true]] });
+      useAppStore.setState({
+        authModalOpen: true,
+        qrMatrix: [[true]],
+        need2Fa: { kind: 'email', prompt: 'Check your email' },
+      });
       render(<SteamAuthModal />);
     });
+    // The stale 2FA prompt is actually showing before the close.
+    fireEvent.click(screen.getByText('Username and code'));
+    expect(screen.getByText('Check your email')).toBeTruthy();
     fireEvent.click(screen.getByText('Close'));
     expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, qrMatrix: null, need2Fa: null });
+    // Reopening on the password tab shows no stale prompt.
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+    expect(screen.queryByText('Check your email')).toBeNull();
+    expect(screen.getByPlaceholderText('Steam Username')).toBeTruthy();
   });
 
   it('Close stops a running QR sign-in', async () => {

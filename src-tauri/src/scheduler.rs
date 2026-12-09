@@ -205,6 +205,12 @@ pub struct PlannedRotation {
     /// restore) instead of advancing: a Photo API draw must show the persisted photo
     /// again rather than consuming a new draw.
     pub resumed: bool,
+    /// Generation stamp assigned by [`RotationScheduler::plan`] at emission
+    /// (per-scheduler sequence, `0` until stamped). A detached outcome carrying an
+    /// older stamp than the latest plan for its monitor is stale and dropped, so a
+    /// late failure/success cannot retry or clear bookkeeping for a rotation that
+    /// a newer plan has already superseded.
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +258,10 @@ pub struct RotationScheduler {
     retries: Vec<(PlannedRotation, Instant)>,
     /// Consecutive failures per monitor.
     failures: HashMap<String, u8>,
+    /// Next plan generation stamp (see [`PlannedRotation::seq`]).
+    next_seq: u64,
+    /// Latest stamped generation per monitor; older outcomes are stale.
+    latest_seq: HashMap<String, u64>,
 }
 
 impl RotationScheduler {
@@ -270,12 +280,32 @@ impl RotationScheduler {
             playable_workshop_ids: None,
             retries: Vec::new(),
             failures: HashMap::new(),
+            next_seq: 0,
+            latest_seq: HashMap::new(),
         }
+    }
+
+    /// Whether `plan` was superseded by a newer plan for the same monitor.
+    /// Unstamped plans (`seq == 0`, e.g. hand-built in tests) are never stale.
+    fn is_stale(&self, plan: &PlannedRotation) -> bool {
+        plan.seq != 0
+            && self
+                .latest_seq
+                .get(&plan.monitor_id)
+                .is_some_and(|&latest| plan.seq < latest)
     }
 
     /// A planned rotation failed or timed out: plan the same rotation again after
     /// [`RETRY_DELAY`] (at most [`MAX_RETRIES`] times in a row).
     pub fn note_failed(&mut self, plan: PlannedRotation, now: Instant) {
+        if self.is_stale(&plan) {
+            tracing::debug!(
+                "rotation scheduler: dropping stale failed outcome for {} (seq {})",
+                plan.monitor_id,
+                plan.seq
+            );
+            return;
+        }
         let count = self.failures.entry(plan.monitor_id.clone()).or_insert(0);
         *count += 1;
         self.retries
@@ -309,12 +339,21 @@ impl RotationScheduler {
         self.next_wake = Some(self.next_wake.map_or(due, |n| n.min(due)));
     }
 
-    /// A rotation of `monitor_id` went through: clears its failure count.
-    pub fn note_succeeded(&mut self, monitor_id: &str) {
-        self.failures.remove(monitor_id);
+    /// A rotation went through: clears its failure count. A stale (superseded)
+    /// plan's late success must not clear the newer plan's bookkeeping.
+    pub fn note_succeeded(&mut self, plan: &PlannedRotation) {
+        if self.is_stale(plan) {
+            tracing::debug!(
+                "rotation scheduler: dropping stale success outcome for {} (seq {})",
+                plan.monitor_id,
+                plan.seq
+            );
+            return;
+        }
+        self.failures.remove(&plan.monitor_id);
         // The advance that produced the current position has been shown; it is no longer
         // eligible for rollback on a later, unrelated failure.
-        self.position_prev.remove(monitor_id);
+        self.position_prev.remove(&plan.monitor_id);
     }
 
     /// Re-queues a position change whose database write failed, so the next tick retries it
@@ -405,6 +444,10 @@ impl RotationScheduler {
         }
 
         let mut out = Vec::new();
+        // Forced presses whose monitor took an early branch (source change / manual
+        // note / launch-restore) this tick: restored into `self.forced` below so the
+        // press is applied next tick instead of being silently consumed.
+        let mut requeue_forced: Vec<String> = Vec::new();
         for m in monitors {
             let first_index = m
                 .playlist
@@ -455,6 +498,31 @@ impl RotationScheduler {
                 // superseded by the failed rotation.
                 self.position_prev.remove(id);
             }
+            // A disconnect/reconnect restore (below) must not silently drop a pending
+            // retry: capture it before the schedule entry is borrowed, and take it
+            // out of `retries` (its failure count is kept) so the restore branch can
+            // re-emit a still-valid draw instead of a resumed restore. The retry loop
+            // at the end of `plan` would otherwise drop it against the restore plan
+            // while clearing the failure count.
+            let restore_queued = launch
+                || is_new
+                || self
+                    .monitors
+                    .get(&m.monitor_id)
+                    .is_some_and(|s| s.restore_pending);
+            let pending_retry = if restore_queued {
+                let found = self
+                    .retries
+                    .iter()
+                    .find(|(p, _)| p.monitor_id == m.monitor_id)
+                    .map(|(p, _)| p.clone());
+                if found.is_some() {
+                    self.retries.retain(|(p, _)| p.monitor_id != m.monitor_id);
+                }
+                found
+            } else {
+                None
+            };
             let playable_ids = self.playable_workshop_ids.as_ref();
             let s = self
                 .monitors
@@ -473,6 +541,11 @@ impl RotationScheduler {
                 s.playlist_index = first_index;
                 s.wake_pending = false;
                 if !s.restore_pending {
+                    // Forced presses were already taken for this tick; requeue them
+                    // so the explicit next is not consumed by this early branch.
+                    for _ in 0..forced.iter().filter(|id| *id == &m.monitor_id).count() {
+                        requeue_forced.push(m.monitor_id.clone());
+                    }
                     continue;
                 }
             }
@@ -483,6 +556,9 @@ impl RotationScheduler {
                     s.playlist_index = first_index;
                 }
                 if !s.restore_pending {
+                    for _ in 0..forced.iter().filter(|id| *id == &m.monitor_id).count() {
+                        requeue_forced.push(m.monitor_id.clone());
+                    }
                     continue;
                 }
             }
@@ -501,8 +577,35 @@ impl RotationScheduler {
                 let rotated = rotate
                     .then(|| rotation_action(s, m, true, playable_ids))
                     .flatten();
-                let resumed = rotated.is_none();
-                let action = rotated.unwrap_or(restore);
+                let no_rotation = rotated.is_none();
+                let mut resumed = no_rotation;
+                let mut action = rotated.unwrap_or(restore);
+                // Disconnect/reconnect during a pending Photo API draw retry: the
+                // retry was for a slot that was never drawn, so re-emit that draw
+                // (resumed=false) instead of resuming the advanced slot, which
+                // would re-show the previous photo and drop the retry. Still-valid
+                // check via `revalidated_retry`; NextPhoto retries pass it trivially.
+                if no_rotation {
+                    if let Some(retry) = &pending_retry {
+                        let is_draw_retry = match &retry.action {
+                            RotationAction::NextPhoto => retry.source == WallpaperSource::PhotoApi,
+                            RotationAction::ShowPlaylistItem { item, .. } => {
+                                matches!(item, PlaylistItem::PhotoApiDraw)
+                            }
+                            RotationAction::Restore => false,
+                        };
+                        if is_draw_retry {
+                            if let Some(plan) = revalidated_retry(retry, m, playable_ids) {
+                                if let RotationAction::ShowPlaylistItem { index, .. } = &plan.action
+                                {
+                                    s.playlist_index = *index;
+                                }
+                                action = plan.action;
+                                resumed = false;
+                            }
+                        }
+                    }
+                }
                 s.last_rotation = now;
                 s.wake_pending = false;
                 out.push(PlannedRotation {
@@ -511,7 +614,13 @@ impl RotationScheduler {
                     trigger: RotationTrigger::AppLaunch,
                     action,
                     resumed,
+                    seq: 0,
                 });
+                if forced.contains(&m.monitor_id) {
+                    for _ in 0..forced.iter().filter(|id| *id == &m.monitor_id).count() {
+                        requeue_forced.push(m.monitor_id.clone());
+                    }
+                }
                 continue;
             }
             if forced.contains(&m.monitor_id) {
@@ -541,6 +650,7 @@ impl RotationScheduler {
                         trigger: RotationTrigger::Manual,
                         action,
                         resumed: false,
+                        seq: 0,
                     });
                 }
                 continue;
@@ -581,25 +691,15 @@ impl RotationScheduler {
                     trigger,
                     action,
                     resumed: false,
+                    seq: 0,
                 });
             }
         }
 
-        // Clone mode: one draw is mirrored to every Photo API monitor, so their timers restart.
-        let cloned_draw = clone_photos
-            && out.iter().any(|p| {
-                p.action == RotationAction::NextPhoto && p.source == WallpaperSource::PhotoApi
-            });
-        if cloned_draw {
-            for m in monitors
-                .iter()
-                .filter(|m| m.source == WallpaperSource::PhotoApi)
-            {
-                if let Some(s) = self.monitors.get_mut(&m.monitor_id) {
-                    s.last_rotation = now;
-                    s.wake_pending = false;
-                }
-            }
+        // Forced presses consumed by an early branch above fire on the next tick.
+        if !requeue_forced.is_empty() {
+            self.forced.extend(requeue_forced);
+            request_replan();
         }
 
         // Failed rotations whose retry is due. A newer plan or a changed source supersedes them.
@@ -607,7 +707,10 @@ impl RotationScheduler {
         let mut waiting = Vec::new();
         for (retry, due) in std::mem::take(&mut self.retries) {
             let Some(m) = monitors.iter().find(|m| m.monitor_id == retry.monitor_id) else {
-                self.failures.remove(&retry.monitor_id);
+                // Disconnected: keep the retry (and its failure count) waiting for
+                // the reconnect restore, which re-emits a still-valid draw. Dropping
+                // it here would lose the pending rotation on the first absent tick.
+                waiting.push((retry, now + NOT_RENDERABLE_RECHECK));
                 continue;
             };
             if m.source != retry.source || out.iter().any(|p| p.monitor_id == retry.monitor_id) {
@@ -640,6 +743,13 @@ impl RotationScheduler {
                         }
                     };
                     if let Some(s) = self.monitors.get_mut(&plan.monitor_id) {
+                        // Reset the in-memory position to the retry plan's index
+                        // before it is emitted: the stored plan is the authority,
+                        // and a diverged `playlist_index` would otherwise be what
+                        // the position loop below persists / the next advance reads.
+                        if let RotationAction::ShowPlaylistItem { index, .. } = &plan.action {
+                            s.playlist_index = *index;
+                        }
                         // The retry is this rotation's execution: restart the timer here
                         // so a short interval does not fire again immediately after it.
                         s.last_rotation = now;
@@ -655,6 +765,25 @@ impl RotationScheduler {
         }
         let mut next: Option<Instant> = waiting.iter().map(|(_, due)| *due).min();
         self.retries = waiting;
+        // Clone mode: one draw is mirrored to every Photo API monitor, so their timers
+        // restart. Computed *after* the retry loop above: a retry-only draw (no fresh
+        // plan this tick) still mirrors, and every monitor actually drawn — fresh or
+        // retry — must have its timer restarted here.
+        let cloned_draw = clone_photos
+            && out.iter().any(|p| {
+                p.action == RotationAction::NextPhoto && p.source == WallpaperSource::PhotoApi
+            });
+        if cloned_draw {
+            for m in monitors
+                .iter()
+                .filter(|m| m.source == WallpaperSource::PhotoApi)
+            {
+                if let Some(s) = self.monitors.get_mut(&m.monitor_id) {
+                    s.last_rotation = now;
+                    s.wake_pending = false;
+                }
+            }
+        }
         for m in monitors {
             let Some(s) = self.monitors.get(&m.monitor_id) else {
                 continue;
@@ -662,9 +791,31 @@ impl RotationScheduler {
             if let WallpaperSource::Playlist { playlist_id } = &m.source {
                 let current = (playlist_id.clone(), s.playlist_index);
                 if m.playlist.is_some() && self.positions.get(&m.monitor_id) != Some(&current) {
-                    if let Some(prev) = self.positions.get(&m.monitor_id) {
-                        self.position_prev
-                            .insert(m.monitor_id.clone(), prev.clone());
+                    // Rollback base only from an actually-displayed previous item:
+                    // an advancing (non-resumed) plan for this same index in this
+                    // tick, on the same playlist, whose previous persisted item is
+                    // still allowed+playable. Fallback restores, reconnect resumes
+                    // and manual/source-change restarts change the persisted index
+                    // without an advance — their previous persisted item was not
+                    // what this tick's display came from, so rolling back to it on
+                    // a later failure would desync position from display.
+                    if let Some(prev) = self.positions.get(&m.monitor_id).cloned() {
+                        let advanced = out.iter().any(|p| {
+                            p.monitor_id == m.monitor_id
+                                && !p.resumed
+                                && matches!(&p.action, RotationAction::ShowPlaylistItem { index, .. } if *index == current.1)
+                        });
+                        let prev_displayable = m
+                            .playlist
+                            .as_ref()
+                            .and_then(|playlist| playlist.items.get(prev.1))
+                            .is_some_and(|item| {
+                                playlist_item_allowed(m.playlist.as_ref().unwrap().mode, item)
+                                    && item_playable_in(item, playable_ids)
+                            });
+                        if prev.0 == current.0 && advanced && prev_displayable {
+                            self.position_prev.insert(m.monitor_id.clone(), prev);
+                        }
                     }
                     self.position_changes.push((
                         m.monitor_id.clone(),
@@ -690,6 +841,15 @@ impl RotationScheduler {
             next = Some(next.map_or(due, |n| n.min(due)));
         }
         self.next_wake = next;
+        // Stamp every emitted plan with the next generation for its monitor
+        // (retry emissions get a fresh stamp too, superseding the failed attempt).
+        for i in 0..out.len() {
+            self.next_seq += 1;
+            let seq = self.next_seq;
+            let monitor_id = out[i].monitor_id.clone();
+            out[i].seq = seq;
+            self.latest_seq.insert(monitor_id, seq);
+        }
         out
     }
 }
@@ -821,8 +981,9 @@ static PLAYLIST_CACHE: Mutex<Option<Arc<Vec<Playlist>>>> = parking_lot::const_mu
 /// Set by [`stop`] (updater shutdown): the loop exits on its next tick and the
 /// supervisor treats that clean return as final (no restart), so no timer-driven
 /// rotation can respawn wallpaper hosts while the installer overwrites the binary.
-/// A rotation already executing inside a tick may still finish; the updater's host
-/// shutdown runs after this and clears whatever it applied.
+/// A tick already in flight re-checks this flag before applying each plan (and
+/// before the cloned draw) and returns early; a rotation whose apply has already
+/// started may still finish, and the updater's host shutdown clears it.
 static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Stops the rotation scheduler for good (process-lifetime; used before an app update
@@ -830,6 +991,14 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 pub fn stop() {
     STOPPED.store(true, Ordering::Relaxed);
     REPLAN.store(true, Ordering::Relaxed);
+}
+
+/// Whether the updater shutdown has stopped the scheduler: also checked inside an
+/// in-flight tick (before executing each plan and before the cloned draw), not
+/// only at the loop top, so a tick already running cannot keep applying wallpaper
+/// hosts after the updater starts tearing them down.
+fn stopped() -> bool {
+    STOPPED.load(Ordering::Relaxed)
 }
 
 /// Asks the runtime loop for a full tick on its next second.
@@ -1018,11 +1187,9 @@ async fn run_loop(app: AppHandle, first_start: bool, launched: std::sync::Arc<At
             last_suspended = suspended;
             last_interval = settings_interval;
             last_full = now;
-            run_tick(&app, &mut scheduler, &live).await;
-            // Only now is the launch rotation durably done: a panic in the first tick
-            // (before this point) must let the supervisor restart with `launched`
-            // still false so "Rotate on App Launch" is replayed, not lost. A tick
-            // that saw no monitors leaves `scheduler.launched` false and replays too.
+            run_tick(&app, &mut scheduler, &live, &launched).await;
+            // The launch flag itself is stored inside `run_tick` before `execute`
+            // (see there); this post-tick store is a harmless belt-and-braces repeat.
             if scheduler.launched {
                 launched.store(true, Ordering::Relaxed);
             }
@@ -1030,7 +1197,15 @@ async fn run_loop(app: AppHandle, first_start: bool, launched: std::sync::Arc<At
     }
 }
 
-async fn run_tick(app: &AppHandle, scheduler: &mut RotationScheduler, live: &[String]) {
+async fn run_tick(
+    app: &AppHandle,
+    scheduler: &mut RotationScheduler,
+    live: &[String],
+    launched: &AtomicBool,
+) {
+    if stopped() {
+        return;
+    }
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
@@ -1087,6 +1262,17 @@ async fn run_tick(app: &AppHandle, scheduler: &mut RotationScheduler, live: &[St
         crate::power::wake_generation(),
         clone_photos,
     );
+    // The launch rotation is committed once its plans are chosen, *before* positions
+    // are persisted and plans executed: storing the flag only after the tick meant a
+    // panic during `execute` restarted with `launched` false while the advanced
+    // positions were already persisted, replaying (and double-advancing) the launch
+    // rotation. A tick that saw no monitors leaves `scheduler.launched` false.
+    if scheduler.launched {
+        launched.store(true, Ordering::Relaxed);
+    }
+    if stopped() {
+        return;
+    }
     let changes = scheduler.take_position_changes();
     if !changes.is_empty() {
         let conn = state.db.lock();
@@ -1097,6 +1283,9 @@ async fn run_tick(app: &AppHandle, scheduler: &mut RotationScheduler, live: &[St
                 scheduler.queue_position_change(monitor, playlist, index);
             }
         }
+    }
+    if stopped() {
+        return;
     }
     for (plan, outcome) in execute(app, plans, clone_photos).await {
         note_outcome(scheduler, plan, outcome, Instant::now());
@@ -1120,7 +1309,7 @@ fn note_outcome(
     if outcome.failed {
         scheduler.note_failed(plan, now);
     } else {
-        scheduler.note_succeeded(&plan.monitor_id);
+        scheduler.note_succeeded(&plan);
     }
 }
 
@@ -1154,6 +1343,9 @@ async fn execute(
     plans: Vec<PlannedRotation>,
     clone_photos: bool,
 ) -> Vec<(PlannedRotation, PlanOutcome)> {
+    if stopped() {
+        return Vec::new();
+    }
     let mut set = tokio::task::JoinSet::new();
     for plan in plans {
         let app = app.clone();
@@ -1172,6 +1364,17 @@ async fn execute(
             }
             Err(err) => tracing::warn!("rotation scheduler: a rotation task failed: {err}"),
         }
+    }
+    if cloned_photo_draw && stopped() {
+        // Updater shutdown won the race: do not start the shared draw. The clone
+        // plans are reported still-running (neither success nor retry) — the loop
+        // is exiting on its next tick anyway.
+        for (_, outcome) in &mut results {
+            if outcome.cloned_draw {
+                outcome.still_running = true;
+            }
+        }
+        return results;
     }
     if cloned_photo_draw {
         // The shared draw runs as a detached task (never cancelled mid-draw, like every
@@ -1268,6 +1471,9 @@ async fn run_plan_with_timeout(
         tracing::warn!("rotation scheduler: {id} stayed busy for {LOCK_WAIT_TIMEOUT:?}");
         return PLAN_FAILED;
     };
+    if stopped() {
+        return PlanOutcome::default();
+    }
     let (app, task_plan) = (app.clone(), plan.clone());
     let watcher_plan = plan.clone();
     let mut task = tokio::spawn(async move {
@@ -1350,6 +1556,9 @@ async fn wait_bounded<T>(
 
 /// Runs one rotation; the caller holds the monitor's apply lock.
 async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -> PlanOutcome {
+    if stopped() {
+        return PlanOutcome::default();
+    }
     let (Some(state), Some(photo)) = (
         app.try_state::<AppState>(),
         app.try_state::<PhotoServiceState>(),
@@ -1380,6 +1589,9 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
             tracing::warn!("rotation scheduler: cannot re-read the source of {id}: {err}");
             return PLAN_FAILED;
         }
+    }
+    if stopped() {
+        return PlanOutcome::default();
     }
     let mut cloned_photo_draw = false;
     let res = match &p.action {
@@ -1495,6 +1707,7 @@ mod tests {
             trigger: RotationTrigger::Timer,
             action: RotationAction::NextPhoto,
             resumed: false,
+            seq: 0,
         }
     }
 
@@ -1510,7 +1723,10 @@ mod tests {
             .plan(t0 + Duration::from_secs(1), &monitors, 0, false)
             .is_empty());
         let retried = s.plan(t0 + RETRY_DELAY, &monitors, 0, false);
-        assert_eq!(retried, vec![photo_plan("m")]);
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].monitor_id, "m");
+        assert_eq!(retried[0].action, RotationAction::NextPhoto);
+        assert!(retried[0].seq > 0, "retry emission is generation-stamped");
         assert!(s.plan(t0 + RETRY_DELAY * 2, &monitors, 0, false).is_empty());
     }
 
@@ -2311,5 +2527,174 @@ mod tests {
         }
         assert_eq!(sch.retries.len(), 1);
         assert_eq!(sch.next_wake(), Some(t0 + RETRY_DELAY));
+    }
+
+    #[test]
+    fn stale_detached_outcomes_are_dropped_by_generation() {
+        let t0 = Instant::now();
+        let mut s = RotationScheduler::new(0);
+        let monitors = [photo_tick("m", 60)];
+        let launch = s.plan(t0, &monitors, 0, false);
+        assert_eq!(launch.len(), 1);
+        assert!(launch[0].seq > 0);
+        note_outcome(&mut s, launch[0].clone(), PLAN_STILL_RUNNING, t0);
+        assert!(s.retries.is_empty());
+        // A newer plan supersedes the still-running launch rotation.
+        let newer = s.plan(secs(t0, 60), &monitors, 0, false);
+        assert_eq!(newer.len(), 1);
+        assert!(newer[0].seq > launch[0].seq);
+        // The launch rotation's late detached failure is stale: no retry.
+        note_outcome(&mut s, launch[0].clone(), PLAN_FAILED, secs(t0, 60));
+        assert!(s.retries.is_empty());
+        assert!(s.failures.is_empty());
+        // The newer plan's failure is recorded...
+        note_outcome(&mut s, newer[0].clone(), PLAN_FAILED, secs(t0, 60));
+        assert_eq!(s.retries.len(), 1);
+        // ...and the stale plan's late success must not clear that bookkeeping.
+        note_outcome(
+            &mut s,
+            launch[0].clone(),
+            PlanOutcome::default(),
+            secs(t0, 60),
+        );
+        assert_eq!(s.retries.len(), 1);
+        assert!(s.failures.contains_key("m"));
+    }
+
+    #[test]
+    fn forced_next_is_requeued_when_a_manual_note_consumes_the_tick() {
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.plan(t0, &ticks, 0, false);
+        assert_eq!(s.playlist_index("A"), Some(1));
+        s.note_manual(ManualNote {
+            monitor_id: Some("A".into()),
+            restart_playlist: false,
+        });
+        s.note_force_next("A");
+        // The manual-note branch owns this tick; the forced press is requeued, not lost.
+        assert!(s.plan(secs(t0, 5), &ticks, 0, false).is_empty());
+        let plans = s.plan(secs(t0, 6), &ticks, 0, false);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].trigger, RotationTrigger::Manual);
+        assert!(matches!(
+            plans[0].action,
+            RotationAction::ShowPlaylistItem { index: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn clone_timer_reset_includes_a_retry_only_draw() {
+        let t0 = Instant::now();
+        let monitors = vec![photo_tick("A", 60), photo_tick("B", 60)];
+        let mut s = RotationScheduler::new(0);
+        let launch = s.plan(t0, &monitors, 0, true);
+        assert_eq!(launch.len(), 2);
+        s.note_failed(launch[0].clone(), t0);
+        // At +45 only A's retry draws (B is not due until +60); the clone reset
+        // computed after the retry loop must still restart B's timer.
+        let retried = s.plan(secs(t0, 45), &monitors, 0, true);
+        assert_eq!(retried.len(), 1);
+        assert_eq!(retried[0].monitor_id, "A");
+        assert!(s.plan(secs(t0, 60), &monitors, 0, true).is_empty());
+        assert_eq!(s.plan(secs(t0, 105), &monitors, 0, true).len(), 2);
+    }
+
+    #[test]
+    fn position_prev_is_only_set_for_advances_from_a_displayed_item() {
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+
+        // A real advance records the displayed previous item as rollback base...
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false);
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+        s.note_succeeded(&launch[0]);
+        // ...but a manual restart (new item already shown by the command, no
+        // scheduler advance) must not resurrect the pre-restart item as the base.
+        s.note_manual(ManualNote {
+            monitor_id: Some("A".into()),
+            restart_playlist: true,
+        });
+        assert!(s.plan(secs(t0, 1), &ticks, 0, false).is_empty());
+        assert_eq!(s.playlist_index("A"), Some(0));
+        assert!(!s.position_prev.contains_key("A"));
+
+        // A reconnect fallback (current item removed while disconnected) likewise.
+        let mut s = RotationScheduler::new(0);
+        let launch = s.plan(t0, &ticks, 0, false);
+        s.note_succeeded(&launch[0]);
+        let advanced = s.plan(secs(t0, 60), &ticks, 0, false);
+        s.note_succeeded(&advanced[0]);
+        s.plan(secs(t0, 61), &[], 0, false);
+        let edited = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b")]);
+        let plans = s.plan(secs(t0, 120), &[playlist_tick("A", &edited)], 0, false);
+        assert!(plans[0].resumed);
+        assert!(!s.position_prev.contains_key("A"));
+    }
+
+    #[test]
+    fn reconnect_requeues_a_pending_photo_draw_retry() {
+        let t0 = Instant::now();
+        let p = playlist(
+            PlaylistMode::Mixed,
+            vec![ws("a"), PlaylistItem::PhotoApiDraw, ws("c")],
+        );
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        let launch = s.plan(t0, &ticks, 0, false);
+        assert!(matches!(
+            &launch[0].action,
+            RotationAction::ShowPlaylistItem {
+                index: 1,
+                item: PlaylistItem::PhotoApiDraw,
+                ..
+            }
+        ));
+        s.note_failed(launch[0].clone(), t0);
+        assert_eq!(s.retries.len(), 1);
+        // A full tick while disconnected must not drop the pending retry...
+        assert!(s.plan(secs(t0, 1), &[], 0, false).is_empty());
+        assert_eq!(s.retries.len(), 1, "retry survives the disconnected tick");
+        // ...and the reconnect restore (bridge note) before the retry is due must
+        // re-emit the draw, not resume the advanced slot.
+        s.mark_disconnected("A");
+        let plans = s.plan(secs(t0, 10), &ticks, 0, false);
+        assert_eq!(plans.len(), 1);
+        assert!(!plans[0].resumed, "pending draw is requeued, not resumed");
+        assert!(matches!(
+            &plans[0].action,
+            RotationAction::ShowPlaylistItem {
+                index: 1,
+                item: PlaylistItem::PhotoApiDraw,
+                ..
+            }
+        ));
+        assert!(s.retries.is_empty(), "retry consumed by the re-emission");
+        assert_eq!(s.playlist_index("A"), Some(1));
+    }
+
+    #[test]
+    fn retry_emission_resets_playlist_index_to_the_retry_plan() {
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        let launch = s.plan(t0, &ticks, 0, false);
+        s.take_position_changes();
+        s.note_failed(launch[0].clone(), t0);
+        // Diverge the in-memory position from the stored retry plan's index.
+        s.monitors.get_mut("A").unwrap().playlist_index = 0;
+        let plans = s.plan(secs(t0, 45), &ticks, 0, false);
+        assert_eq!(plans.len(), 1);
+        assert!(matches!(
+            plans[0].action,
+            RotationAction::ShowPlaylistItem { index: 1, .. }
+        ));
+        assert_eq!(s.playlist_index("A"), Some(1));
     }
 }

@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::Mutex;
 use windows::core::{Interface, BSTR, HRESULT, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, RECT, S_OK};
+use windows::Win32::Foundation::{HMODULE, RECT, S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
 };
@@ -70,6 +70,9 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 const MAX_FRAME_ERRORS: u32 = 30;
 /// Upper bound for engine creation in [`WinVideoDecoder::open`] (D3D11 device + engine).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for joining the decode thread in `Drop`: a thread stuck inside
+/// Media Foundation is detached rather than stalling process teardown forever.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Clamps a playback rate to `0.1..=2.0`; non-finite values fall back to `1.0`.
 pub fn clamp_video_rate(rate: f32) -> f32 {
@@ -256,7 +259,25 @@ impl Drop for WinVideoDecoder {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // Bounded join: poll for completion up to JOIN_TIMEOUT (the decode
+            // loop polls commands at IDLE_POLL cadence, so a healthy thread
+            // exits almost immediately), then abandon — dropping the handle
+            // detaches a thread stuck inside Media Foundation instead of
+            // blocking teardown on it forever.
+            let deadline = Instant::now() + JOIN_TIMEOUT;
+            loop {
+                if thread.is_finished() {
+                    let _ = thread.join();
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    tracing::warn!(
+                        "video decode thread did not exit within {JOIN_TIMEOUT:?}; detaching it"
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }
@@ -330,8 +351,16 @@ impl Drop for MfGuard {
     }
 }
 
+/// COM + Media Foundation guards. Field declaration order is drop order in
+/// Rust, so `mf` is declared first: `MFShutdown` must run before
+/// `CoUninitialize` (a `(ComGuard, MfGuard)` tuple would drop COM first).
+struct MediaFoundationGuards {
+    _mf: MfGuard,
+    _com: ComGuard,
+}
+
 /// Starts COM (MTA) and Media Foundation on the current thread.
-fn start_media_foundation() -> Result<(ComGuard, MfGuard)> {
+fn start_media_foundation() -> Result<MediaFoundationGuards> {
     // SAFETY: plain COM/MF initialization calls; the guards undo them in reverse order.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED)
@@ -339,7 +368,10 @@ fn start_media_foundation() -> Result<(ComGuard, MfGuard)> {
             .context("CoInitializeEx")?;
         let com = ComGuard;
         MFStartup(MF_VERSION, MFSTARTUP_FULL).context("MFStartup")?;
-        Ok((com, MfGuard))
+        Ok(MediaFoundationGuards {
+            _mf: MfGuard,
+            _com: com,
+        })
     }
 }
 
@@ -688,7 +720,14 @@ impl Engine {
             &mut pts,
         );
         if hr != S_OK {
-            return Ok(None);
+            // `S_FALSE` is the documented "no new frame" tick. Any other
+            // HRESULT is a real failure and must count toward the caller's
+            // backoff/Failed latch instead of looking like an idle tick.
+            if hr == S_FALSE {
+                return Ok(None);
+            }
+            return Err(anyhow::Error::from(windows::core::Error::from_hresult(hr)))
+                .context("OnVideoStreamTick");
         }
         let (mut width, mut height) = (0u32, 0u32);
         self.engine

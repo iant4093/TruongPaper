@@ -148,9 +148,11 @@ fn classify(reply: ProviderReply, id: &str) -> GuestAvailability {
     }
 }
 
-/// One shared guest-download id rule (matches the Workshop id parser: 6-12 digits).
+/// One shared guest-download id rule: the Workshop id normalizer itself (6-12
+/// significant digits, leading zeros stripped, all-zero rejected), not a
+/// pre-normalization length/digit approximation that would admit `00000000001`.
 fn valid_guest_id(id: &str) -> bool {
-    (6..=12).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
+    crate::workshop_id::normalize_workshop_id(id).is_some()
 }
 
 /// One cheap lookup request (no download), 8 s timeout, 64 KiB body cap.

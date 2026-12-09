@@ -77,9 +77,27 @@ export function Dropdown<T extends string | number>({
     };
   }, [open]);
 
+  // After position/maxHeight are committed (position is a dependency, so this re-runs
+  // once placement lands): scrolling into view before placement can scroll the page
+  // instead of the menu and fight the placement pass.
   useLayoutEffect(() => {
     if (open) menu.current?.children[active]?.scrollIntoView?.({ block: 'nearest' });
-  }, [active, open]);
+  }, [active, open, position]);
+
+  // Escape at window capture, like the context menu: a modal's document-capture handler
+  // would otherwise swallow the keypress and strand this dropdown open behind it. Only
+  // this dropdown closes — propagation stops before lower layers see the key.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open]);
 
   // Keep open/active reconciled with the options and disabled state: shrinking options
   // clamp the active index, empty/disabled options close the menu.

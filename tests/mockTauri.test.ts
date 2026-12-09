@@ -53,6 +53,13 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
 describe('createMockBackend (browser preview)', () => {
   it.each([...IPC_COMMANDS])('handles %s without throwing', (cmd) => {
     const backend = createMockBackend(() => {}, () => {});
+    if (cmd === 'steam_submit_2fa_code') {
+      // Rust validates the code, then requires a sign-in waiting for it: start
+      // a credentials sign-in first so the valid sample code has one waiting.
+      backend.handle('steam_login_credentials', { username: 'ian', password: 'secret' });
+      expect(() => backend.handle(cmd, SAMPLE_ARGS[cmd] ?? {})).not.toThrow();
+      return;
+    }
     if (cmd === 'wallpaper_apply_preset') {
       // Real preset flow: save a preset for the scene, then apply the id it returned.
       const saved = backend.handle('wallpaper_save_preset', { wallpaperId: 'workshop:2841928371', presetName: 'Night' }) as { presetId: string };
@@ -116,31 +123,72 @@ describe('createMockBackend (browser preview)', () => {
     expect(() => backend.handle('steam_download_workshop_item', { urlOrId: 'https://steamcommunity.com.evil.example/sharedfiles/filedetails/?id=2841928371' })).toThrow(/Invalid Steam Workshop|Not a Steam Workshop/);
   });
 
-  it('accepts 4-10 character alphanumeric Steam Guard codes (the Rust rule)', () => {
+  it('accepts 4-10 character alphanumeric Steam Guard codes (the Rust rule), then requires a waiting sign-in', () => {
     const backend = createMockBackend(() => {}, () => {});
+    // Rust `steam_submit_2fa_code` validates the code first, then errors
+    // "No Steam sign-in is waiting for a code" when nothing is waiting — a
+    // valid-format code on a fresh backend must throw that, not succeed.
     for (const code of ['AB1X', 'AB12C', 'AB12CD', 'AB12CD34EF']) {
-      expect(backend.handle('steam_submit_2fa_code', { code })).toBeNull();
+      expect(() => backend.handle('steam_submit_2fa_code', { code })).toThrow(/No Steam sign-in is waiting/);
     }
     for (const code of ['AB1', 'AB12CD34EFG', 'AB-12', 'AB 1', '']) {
       expect(() => backend.handle('steam_submit_2fa_code', { code })).toThrow(/Invalid/);
     }
+    // With a sign-in waiting (credentials submitted), the same valid code is accepted.
+    backend.handle('steam_login_credentials', { username: 'ian', password: 'secret' });
+    expect(backend.handle('steam_submit_2fa_code', { code: 'AB12C' })).toBeNull();
   });
 
-  it('scopes photo_reset_history to one album, like the Rust filter', () => {
+  it('normalizes zero-padded Workshop ids to the canonical id (the Rust rule)', () => {
     const backend = createMockBackend(() => {}, () => {});
-    const history = () => (backend.handle('photo_get_status') as { historyCount: number }).historyCount;
-    const before = history();
-    expect(before).toBeGreaterThan(0);
-    // An album with no shown photos resets nothing.
-    backend.handle('photo_reset_history', { albumSlug: 'no-such-album-xyz' });
-    expect(history()).toBe(before);
-    // One album clears only its own history; other albums' entries remain.
+    // Leading zeros are stripped before the 6-12 digit check.
+    expect(backend.handle('steam_inspect_url', { urlOrId: '0002841928371' })).toMatchObject({ workshopId: '2841928371' });
+    expect(backend.handle('steam_inspect_url', { urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=0002841928371' })).toMatchObject({ workshopId: '2841928371' });
+    expect(backend.handle('steam_cancel_download', { urlOrId: '0002841928371' })).toBe(false);
+    // All-zero ids have no canonical form and are rejected, however padded.
+    for (const bad of ['000000', '0000000000', '0', '00012345']) {
+      expect(() => backend.handle('steam_inspect_url', { urlOrId: bad })).toThrow(/Invalid Steam Workshop|Not a Steam Workshop/);
+    }
+  });
+
+  it('scopes photo_reset_history like the Rust filter (preserving on-screen photos)', () => {
+    // Rust `photo_reset_history` -> `reset_exhausted_filter_history` with the
+    // album filter built from the slug: a valid slug clears only that album,
+    // an absent slug (None) clears every album, and a present-but-malformed
+    // slug (parse_album_slug fails -> empty slug list -> AND 0) matches
+    // nothing. Either way the photos currently on screen keep their history
+    // entries. Fixture: history counts bald 3 / cape-horn 3 / seattle 3 /
+    // husky 3 / mt-rainier 2 = 14, with one on-screen photo in bald-mountain
+    // and one in cape-horn.
+    const history = (backend: ReturnType<typeof createMockBackend>) =>
+      (backend.handle('photo_get_status') as { historyCount: number }).historyCount;
+
+    // One album with an on-screen photo: only its non-displayed entries go (3-1).
+    let backend = createMockBackend(() => {}, () => {});
     backend.handle('photo_reset_history', { albumSlug: 'bald-mountain-11-1' });
-    expect(history()).toBeLessThan(before);
-    expect(history()).toBeGreaterThan(0);
-    // No slug resets everything.
+    expect(history(backend)).toBe(12);
+
+    // One album with nothing on screen: all of its entries go (3).
+    backend = createMockBackend(() => {}, () => {});
+    backend.handle('photo_reset_history', { albumSlug: 'seattle-street-night' });
+    expect(history(backend)).toBe(11);
+
+    // An album with no shown photos at all resets nothing.
+    backend = createMockBackend(() => {}, () => {});
+    backend.handle('photo_reset_history', { albumSlug: 'no-such-album-xyz' });
+    expect(history(backend)).toBe(14);
+
+    // No slug at all (None): every album resets, on-screen entries preserved (1+1).
+    backend = createMockBackend(() => {}, () => {});
     backend.handle('photo_reset_history', {});
-    expect(history()).toBe(0);
+    expect(history(backend)).toBe(2);
+
+    // Empty/malformed slugs match nothing — they must not widen to clear-all.
+    for (const albumSlug of ['', '   ', 'no such slug!']) {
+      backend = createMockBackend(() => {}, () => {});
+      backend.handle('photo_reset_history', { albumSlug });
+      expect(history(backend)).toBe(14);
+    }
   });
 
   it('rejects commands outside the contract', () => {

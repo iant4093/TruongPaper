@@ -212,6 +212,38 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
   });
 
+  it('only the newest settings write publishes, also when the older write fails late', async () => {
+    useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let updates = 0;
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') {
+        updates += 1;
+        if (updates === 1) { await firstGate; throw new Error('older write failed'); }
+        return null;
+      }
+      // The newer write's read lands first (fresh 60); the older write's
+      // failure path would re-read the stale 30 if its seq guard were missing.
+      if (cmd === 'settings_get') { reads += 1; return reads === 1 ? { fpsCap: 60, qualityPreset: 'high' } : { fpsCap: 30, qualityPreset: 'low' }; }
+      return null;
+    });
+    const first = useAppStore.getState().updateSettings({ fpsCap: 30 });
+    const second = useAppStore.getState().updateSettings({ fpsCap: 60 });
+    await second;
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
+    releaseFirst();
+    await expect(first).rejects.toThrow('older write failed');
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
+  });
+
+  it('a failed workshop download rejects without any restart or refresh invoke', async () => {
+    invokeMock.mockRejectedValueOnce(new Error('Steam login required'));
+    await expect(useAppStore.getState().downloadWorkshopItem('2841928371')).rejects.toThrow('Steam login required');
+    expect(calls().map(([cmd]) => cmd)).toEqual(['steam_download_workshop_item']);
+  });
+
   it('a failed settings write puts back what the backend has', async () => {
     useAppStore.setState({ settings: { fpsCap: 30 } as never });
     invokeMock.mockImplementation(async (cmd: string) => {
@@ -437,13 +469,18 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
       playlists: [{ playlistId: 'a', name: 'A' } as never, { playlistId: 'b', name: 'B' } as never],
       wallpapers: [{ wallpaperId: 'w1', userProperties: {}, adjustments: {} } as never],
     });
-    useAppStore.getState().selectWallpaper('w1');
+    // Prime BOTH other sources as actually set before each selector runs, so
+    // a selector that forgets to clear either one cannot pass by accident
+    // (e.g. selectPlaylist leaving a primed wallpaper/photo selection).
+    useAppStore.setState({ selectedWallpaperId: 'w1', selectedPhotoSource: true, selectedPlaylistId: null });
     useAppStore.getState().selectPlaylist('a');
     expect(useAppStore.getState()).toMatchObject({ selectedPlaylistId: 'a', selectedWallpaperId: null, selectedPhotoSource: false });
-    // The photo source is exclusive too: priming only via selectWallpaper would
-    // not catch selectPlaylist forgetting to clear selectedPhotoSource.
+    useAppStore.setState({ selectedWallpaperId: 'w1', selectedPlaylistId: 'a', selectedPhotoSource: false });
     useAppStore.getState().selectPhotoSource();
     expect(useAppStore.getState()).toMatchObject({ selectedPlaylistId: null, selectedWallpaperId: null, selectedPhotoSource: true });
+    useAppStore.setState({ selectedPhotoSource: true, selectedPlaylistId: 'a', selectedWallpaperId: null });
+    useAppStore.getState().selectWallpaper('w1');
+    expect(useAppStore.getState()).toMatchObject({ selectedPlaylistId: null, selectedWallpaperId: 'w1', selectedPhotoSource: false });
     useAppStore.getState().selectPlaylist('a');
     expect(useAppStore.getState()).toMatchObject({ selectedPlaylistId: 'a', selectedWallpaperId: null, selectedPhotoSource: false });
     await useAppStore.getState().deletePlaylist('b');

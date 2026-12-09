@@ -125,7 +125,14 @@ pub fn title_from_slug(slug: &str) -> String {
         .join(" ")
 }
 
+/// Trims a stored title, treating whitespace-only values as absent.
+fn clean_title(title: String) -> Option<String> {
+    let title = title.trim().to_string();
+    (!title.is_empty()).then_some(title)
+}
+
 /// Album title for a slug: a saved album, then the cached catalog, then `None`.
+/// Whitespace-only stored titles count as absent in both sources.
 pub fn known_album_title(conn: &Connection, slug: &str) -> Option<String> {
     let saved: Option<String> = conn
         .query_row(
@@ -135,12 +142,13 @@ pub fn known_album_title(conn: &Connection, slug: &str) -> Option<String> {
         )
         .optional()
         .ok()
-        .flatten();
+        .flatten()
+        .and_then(clean_title);
     saved.or_else(|| {
         get_setting::<HashMap<String, String>>(conn, SETTING_ALBUM_TITLES)
             .ok()
             .flatten()
-            .and_then(|titles| titles.get(slug).cloned())
+            .and_then(|titles| titles.get(slug).cloned().and_then(clean_title))
     })
 }
 
@@ -185,18 +193,30 @@ pub fn caption_for(album_slug: &str, known_title: Option<String>, file: &Path) -
 }
 
 /// Every known album title (saved albums win over catalog titles), `slug -> title`.
+/// Whitespace-only titles are skipped in both sources (a blank saved title must not
+/// shadow a real catalog title), and surviving titles are trimmed.
 pub fn all_album_titles(conn: &Connection) -> HashMap<String, String> {
     let mut titles: HashMap<String, String> = get_setting(conn, SETTING_ALBUM_TITLES)
         .ok()
         .flatten()
         .unwrap_or_default();
+    titles.retain(|_, title| clean_title(title.clone()).is_some());
+    for title in titles.values_mut() {
+        if let Some(clean) = clean_title(title.clone()) {
+            *title = clean;
+        }
+    }
     if let Ok(mut stmt) =
         conn.prepare("SELECT album_slug, title FROM saved_albums WHERE title <> ''")
     {
         if let Ok(rows) =
             stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
         {
-            titles.extend(rows.flatten());
+            for row in rows.flatten() {
+                if let Some(clean) = clean_title(row.1) {
+                    titles.insert(row.0, clean);
+                }
+            }
         }
     }
     titles
@@ -291,17 +311,39 @@ fn trim_decimal(v: f64) -> String {
 
 /// The caption line for a photo file, or `None` without EXIF.
 pub fn read_exif_line(path: &Path) -> Option<String> {
-    // Only regular files: opening a FIFO (or device) could block forever.
-    if !path.is_file() {
+    // Open first, then check the *opened* file: a path check followed by an open-by-path
+    // races a swap (a FIFO/device swapped in after `is_file` would block the open
+    // forever). On Unix the open is non-blocking so even that swap cannot wedge us —
+    // the fd metadata check then rejects anything that is not a regular file.
+    let file = open_nonblocking(path)?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
     let mut head = Vec::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(256 * 1024)
-        .read_to_end(&mut head)
-        .ok()?;
+    file.take(256 * 1024).read_to_end(&mut head).ok()?;
     parse_jpeg_exif(&head).and_then(|s| s.line())
+}
+
+/// Opens `path` for reading; on Unix with `O_NONBLOCK` so opening a FIFO/device cannot
+/// block before the caller can fstat the descriptor (regular files ignore the flag).
+fn open_nonblocking(path: &Path) -> Option<std::fs::File> {
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0x0800;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        std::fs::File::open(path).ok()
+    }
 }
 
 /// Finds the EXIF APP1 segment of a JPEG and reads the camera settings.

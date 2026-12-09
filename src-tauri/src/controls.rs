@@ -130,6 +130,36 @@ pub fn migrate_monitor_ids(conn: &Connection, renames: &[(String, String)]) -> C
     Ok(moved + usize::from(pause_changed) + usize::from(volumes_changed))
 }
 
+/// Whether any legacy-id data is still waiting to move (a row that
+/// [`migrate_monitor_ids`] would move, or a pause/volume entry under the old id).
+/// `false` after a completed move, so a retry whose only leftover is the unsaved
+/// `monitor_ids_migrated` flag skips the move entirely instead of re-running it
+/// against whatever display now holds a legacy GDI name.
+pub fn monitor_id_migration_pending(conn: &Connection, renames: &[(String, String)]) -> bool {
+    let pause = load_pause(conn);
+    let volumes = load_monitor_volumes(conn);
+    renames
+        .iter()
+        .filter(|(old, new)| old != new)
+        .any(|(old, new)| {
+            pause.monitors.contains_key(old)
+                || volumes.contains_key(old)
+                || ["monitor_assignments", "playlist_positions"]
+                    .iter()
+                    .any(|table| {
+                        conn.query_row(
+                            &format!(
+                                "SELECT EXISTS(SELECT 1 FROM {table} WHERE monitor_id = ?1 \
+                                 AND NOT EXISTS (SELECT 1 FROM {table} WHERE monitor_id = ?2))"
+                            ),
+                            rusqlite::params![old, new],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap_or(false)
+                    })
+        })
+}
+
 /// `(GDI name, stable id)` for every connected Windows display whose id changed.
 pub fn legacy_monitor_id_renames() -> Vec<(String, String)> {
     truongpaper_platform::display_identity::display_identities()
@@ -258,9 +288,29 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             let Some(playlist) = playlist else {
                 return Err("This playlist has nothing to advance".into());
             };
+            // Seed exactly like the scheduler: the persisted position only counts
+            // when it is mode-allowed *and playable* (the scheduler's in-memory
+            // position is local to its loop task and not accessible here; the
+            // persisted position it mirrors is the accessible equivalent), and the
+            // fallback is the first allowed+playable item, not first-allowed.
             let current = current
-                .filter(|index| playlist.items.get(*index).is_some())
-                .or_else(|| crate::commands::monitor::first_playlist_index(&playlist))
+                .filter(|index| {
+                    playlist.items.get(*index).is_some_and(|item| {
+                        crate::scheduler::playlist_item_allowed(playlist.mode, item)
+                            && match item {
+                                crate::models::PlaylistItem::PhotoApiDraw => true,
+                                crate::models::PlaylistItem::Workshop { wallpaper_id } => {
+                                    crate::commands::monitor::workshop_playable(
+                                        &state,
+                                        wallpaper_id,
+                                    )
+                                }
+                            }
+                    })
+                })
+                .or_else(|| {
+                    crate::commands::monitor::first_playable_playlist_index(&state, &playlist)
+                })
                 .unwrap_or(0);
             // Mirror the scheduler's advance exactly: the next mode-allowed *and playable*
             // item (installed/readable/OS-supported/trusted), wrapping. `Ok` must mean the
@@ -356,6 +406,13 @@ static APPLYING: Mutex<()> = parking_lot::const_mutex(());
 /// at the start of the next [`apply_hotkeys`] instead of being forgotten.
 static ORPHANED: Mutex<Vec<Shortcut>> = parking_lot::const_mutex(Vec::new());
 
+/// Whether failed-unregister shortcuts are waiting for their next retry. The settings
+/// command uses this to route same-value saves through [`apply_hotkeys`] (whose first
+/// step retries orphans) instead of skipping the call entirely when nothing changed.
+pub fn has_orphaned_hotkeys() -> bool {
+    !ORPHANED.lock().is_empty()
+}
+
 /// Empty = disabled (`None`); otherwise a valid Tauri accelerator such as `CmdOrCtrl+Alt+P`.
 ///
 /// Modifier-less (and Shift-only) shortcuts are rejected for ordinary keys: a global `P` or
@@ -417,16 +474,20 @@ pub fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, state: ShortcutState) {
     }
 }
 
+/// Records `shortcut` in [`ORPHANED`] (once), for retry at the next swap.
+fn track_orphan(shortcut: Shortcut) {
+    let mut orphans = ORPHANED.lock();
+    if !orphans.contains(&shortcut) {
+        orphans.push(shortcut);
+    }
+}
+
 /// Replaces the registered hotkeys. On failure (invalid, duplicate or already taken by another
 /// application) the previous hotkeys stay registered and a clear error is returned.
+/// The empty target is the force path: it clears tracking even if a previous shortcut
+/// refuses to unregister (updater shutdown / disabling both hotkeys), tracking any
+/// failure as orphaned instead of aborting back to the removed hotkeys.
 pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), String> {
-    let wanted = Registered {
-        next: parse_accelerator(next)?,
-        pause: parse_accelerator(pause)?,
-    };
-    if wanted.next.is_some() && wanted.next == wanted.pause {
-        return Err("Next and Pause cannot use the same shortcut".into());
-    }
     let _applying = APPLYING.lock();
     let manager = app.global_shortcut();
     // Unregister with one retry and a log line: a discarded error here leaves an OS-level
@@ -449,6 +510,10 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
             }
         }
     };
+    // Retry orphans before every early return below (invalid/duplicate wanted), so a
+    // same-value or rejected apply still gets the retry instead of skipping it. The
+    // settings command only calls this when a hotkey changed, so this is also the
+    // retry a same-value re-save would get if it reached here at all.
     {
         let mut orphans = ORPHANED.lock();
         let pending = std::mem::take(&mut *orphans);
@@ -458,24 +523,47 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
             }
         }
     }
+    let wanted = Registered {
+        next: parse_accelerator(next)?,
+        pause: parse_accelerator(pause)?,
+    };
+    if wanted.next.is_some() && wanted.next == wanted.pause {
+        return Err("Next and Pause cannot use the same shortcut".into());
+    }
     let previous = REGISTERED.lock().clone();
     // Publish the wanted mapping first: a press delivered during the swap is then either
     // ignored (still physically on the old shortcut) or routed to the new action, never
     // misrouted through the stale mapping.
     *REGISTERED.lock() = wanted.clone();
+    // An empty target is a force-unregister (updater shutdown, or the user disabling
+    // both hotkeys): it must clear tracking even when a previous shortcut refuses to
+    // unregister, instead of aborting back to the very hotkeys being removed. Failures
+    // stay tracked as orphans for the next swap's retry.
+    let target_empty = wanted.next.is_none() && wanted.pause.is_none();
     let mut released: Vec<Shortcut> = Vec::new();
     for shortcut in [previous.next, previous.pause].into_iter().flatten() {
         if unregister(shortcut) {
             released.push(shortcut);
+        } else if target_empty {
+            tracing::warn!(
+                "hotkey {shortcut:?} could not be unregistered on the force-clear path; \
+                 it stays tracked as orphaned and routing to it is cleared"
+            );
+            track_orphan(shortcut);
         } else {
             // The old shortcut is still OS-registered, so abort the swap and keep it
             // tracked as active instead of publishing a mapping that ignores it.
             let mut restored = previous.clone();
+            let mut failed_restores: Vec<Shortcut> = Vec::new();
             for s in released {
                 if let Err(err) = manager.register(s) {
                     tracing::warn!(
                         "could not restore hotkey {s:?} after an aborted swap ({err}); it is no longer registered"
                     );
+                    // Tracked (not silently dropped) so the next swap retries it;
+                    // it is also removed from the restored mapping below.
+                    track_orphan(s);
+                    failed_restores.push(s);
                     if restored.next == Some(s) {
                         restored.next = None;
                     }
@@ -485,10 +573,30 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 }
             }
             *REGISTERED.lock() = restored;
-            return Err(format!(
-                "Could not release the previous hotkey '{shortcut:?}'; your previous hotkeys stay in effect"
-            ));
+            return Err(if failed_restores.is_empty() {
+                format!(
+                    "Could not release the previous hotkey '{shortcut:?}'; your previous hotkeys stay in effect"
+                )
+            } else {
+                format!(
+                    "Could not release the previous hotkey '{shortcut:?}'; your previous hotkeys could not be fully restored — {} failed to re-register and {} no longer active (tracked as orphaned for retry on the next hotkey change)",
+                    failed_restores
+                        .iter()
+                        .map(|s| format!("{s:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if failed_restores.len() == 1 {
+                        "is"
+                    } else {
+                        "are"
+                    }
+                )
+            });
         }
+    }
+    if target_empty {
+        // `REGISTERED` already holds the empty wanted mapping.
+        return Ok(());
     }
     let mut done: Vec<Shortcut> = Vec::new();
     for (label, raw, shortcut) in [
@@ -501,7 +609,7 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
             Err(err) => {
                 for s in done {
                     if !unregister(s) {
-                        ORPHANED.lock().push(s);
+                        track_orphan(s);
                     }
                 }
                 let original = format!(
@@ -527,16 +635,33 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 // and stranding live-but-untracked hotkeys.
                 for s in restored_shortcuts {
                     if !unregister(s) {
-                        ORPHANED.lock().push(s);
+                        track_orphan(s);
                     }
                 }
                 *REGISTERED.lock() = Registered::default();
-                return Err(format!(
-                    "{original}; additionally the previous hotkeys could not be restored ({}), so no global hotkeys are active now",
-                    rollback_errors.join("; ")
-                ));
+                let orphaned = ORPHANED.lock().len();
+                return Err(if orphaned == 0 {
+                    format!(
+                        "{original}; additionally the previous hotkeys could not be restored ({}), so no global hotkeys are active now",
+                        rollback_errors.join("; ")
+                    )
+                } else {
+                    // Orphans are still OS-registered (and swallow their keypress),
+                    // so "none active" would be false: none are *tracked* as active,
+                    // and the orphans are retried on the next hotkey change.
+                    format!(
+                        "{original}; additionally the previous hotkeys could not be restored ({}), so no global hotkeys are tracked as active now; {orphaned} shortcut(s) remain registered with the OS untracked (orphaned, still swallowing their keypress) and will be retried on the next hotkey change",
+                        rollback_errors.join("; ")
+                    )
+                });
             }
         }
+    }
+    // Successful commit: an orphan that is now wanted/registered is no longer an
+    // orphan — drop it so the next swap does not try to unregister a live hotkey.
+    {
+        let mut orphans = ORPHANED.lock();
+        orphans.retain(|s| Some(*s) != wanted.next && Some(*s) != wanted.pause);
     }
     Ok(())
 }
@@ -682,6 +807,29 @@ mod tests {
         assert_eq!(load_monitor_volumes(&conn).get(&new), Some(&0.25));
         // Running again changes nothing.
         assert_eq!(migrate_monitor_ids(&conn, &renames[..1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn migration_pending_reflects_only_rows_still_to_move() {
+        let conn = test_db();
+        let old = r"\\.\DISPLAY5".to_string();
+        let new = "DISPLAY#STABLE".to_string();
+        let renames = vec![(old.clone(), new.clone())];
+        assert!(!monitor_id_migration_pending(&conn, &renames));
+        conn.execute(
+            "INSERT INTO monitor_assignments (monitor_id, source_json, updated_at)
+             VALUES (?1, 'a', 0)",
+            rusqlite::params![old],
+        )
+        .unwrap();
+        assert!(monitor_id_migration_pending(&conn, &renames));
+        migrate_monitor_ids(&conn, &renames).unwrap();
+        // After the move the retry guard reports nothing pending, so a leftover
+        // unsaved migrated-flag cannot re-run the move.
+        assert!(!monitor_id_migration_pending(&conn, &renames));
+        // A pause entry under the old id alone is still pending work.
+        persist_pause(&conn, Some(&old), true).unwrap();
+        assert!(monitor_id_migration_pending(&conn, &renames));
     }
 
     #[test]

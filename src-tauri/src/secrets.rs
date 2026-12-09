@@ -46,13 +46,32 @@ impl Store for OsKeyring {
     }
 }
 
+/// Why loading the vault failed, kept distinct so `put` can tell a corrupt entry
+/// (decode failed after a successful read — safe to replace from an empty map) from a
+/// failed read (denied/locked — must propagate, never clobber unreadable secrets).
+/// Without the distinction `put` had to re-read the keychain to tell them apart,
+/// prompting a second time on untrusted builds.
+#[derive(Debug, Clone)]
+enum LoadError {
+    Read(String),
+    Decode(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Read(e) | LoadError::Decode(e) => f.write_str(e),
+        }
+    }
+}
+
 pub struct Vault<S: Store = OsKeyring> {
     store: S,
     /// The decoded vault, read from the keychain at most once per launch. macOS asks for the
     /// keychain password on every read by a build it hasn't been told to trust, so repeated
     /// reads (each menu bar refresh checks the Steam account) would show the prompt again
     /// and again. A failed read (for example "Deny") is cached too, so it is not retried.
-    cache: Mutex<Option<Result<BTreeMap<String, String>, String>>>,
+    cache: Mutex<Option<Result<BTreeMap<String, String>, LoadError>>>,
 }
 
 impl<S: Store> Vault<S> {
@@ -91,17 +110,23 @@ impl<S: Store> Vault<S> {
 
     fn load_map(
         &self,
-        cache: &mut Option<Result<BTreeMap<String, String>, String>>,
-    ) -> Result<BTreeMap<String, String>, String> {
+        cache: &mut Option<Result<BTreeMap<String, String>, LoadError>>,
+    ) -> Result<BTreeMap<String, String>, LoadError> {
         cache
-            .get_or_insert_with(|| self.store.read().and_then(Self::decode))
+            .get_or_insert_with(|| match self.store.read() {
+                Ok(raw) => Self::decode(raw).map_err(LoadError::Decode),
+                Err(e) => Err(LoadError::Read(e)),
+            })
             .clone()
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>, String> {
         Self::validate_key(key)?;
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(self.load_map(&mut cache)?.remove(key))
+        Ok(self
+            .load_map(&mut cache)
+            .map_err(|e| e.to_string())?
+            .remove(key))
     }
 
     pub fn put(&self, key: &str, value: Option<&str>) -> Result<(), String> {
@@ -111,19 +136,15 @@ impl<S: Store> Vault<S> {
         if matches!(*cache, Some(Err(_))) {
             *cache = None;
         }
+        // Reuse the load result (and its read/decode distinction) directly: a corrupt
+        // (non-JSON) entry fails decode on every retry and would permanently block
+        // sign-in, so start from an empty map — the write below replaces it. A genuine
+        // read error still propagates so we never clobber unreadable secrets blindly.
+        // No second keychain read, so an untrusted build is prompted at most once here.
         let mut map = match self.load_map(&mut cache) {
             Ok(map) => map,
-            Err(err) => {
-                // A corrupt (non-JSON) vault entry would fail decode on every retry and
-                // permanently block sign-in. Distinguish that from a keychain read failure
-                // (denied/locked): if the raw read succeeds but decode fails, start from an
-                // empty map — the write below replaces the corrupt entry. A genuine read
-                // error still propagates so we never clobber unreadable secrets blindly.
-                match self.store.read() {
-                    Ok(raw) => Self::decode(raw).unwrap_or_default(),
-                    Err(_) => return Err(err),
-                }
-            }
+            Err(LoadError::Decode(_)) => BTreeMap::new(),
+            Err(LoadError::Read(err)) => return Err(err),
         };
         match value.map(str::trim).filter(|s| !s.is_empty()) {
             Some(v) => {
@@ -297,11 +318,57 @@ mod tests {
         // Reads still surface the corruption...
         assert!(vault.get("steam_username").is_err());
         // ...but a fresh sign-in (`put`) replaces the corrupt entry.
+        // `put` clears the cached decode error and re-reads exactly once; it must not
+        // fall back to a second read (a second keychain prompt on untrusted builds).
+        assert_eq!(
+            vault.store.reads.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
         vault.put("steam_username", Some("ian")).unwrap();
+        assert_eq!(
+            vault.store.reads.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
         assert_eq!(vault.get("steam_username").unwrap().as_deref(), Some("ian"));
         let raw = vault.store.value.lock().unwrap().clone().unwrap();
         let map: BTreeMap<String, String> = serde_json::from_str(&raw).unwrap();
         assert_eq!(map.get("steam_username").map(String::as_str), Some("ian"));
+    }
+
+    struct UnreadableStore {
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Store for UnreadableStore {
+        fn read(&self) -> Result<Option<String>, String> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err("keychain denied".into())
+        }
+        fn write(&self, _value: &str) -> Result<(), String> {
+            panic!("a failed read must never clobber the vault blindly")
+        }
+        fn clear(&self) -> Result<(), String> {
+            panic!("a failed read must never clobber the vault blindly")
+        }
+    }
+
+    #[test]
+    fn put_after_a_failed_read_reads_once_and_propagates() {
+        let vault = Vault::new(UnreadableStore {
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        assert_eq!(vault.get("steam_username").unwrap_err(), "keychain denied");
+        // Cached error is cleared for the fresh sign-in retry, which reads once
+        // more and then propagates without a fallback re-read or a write.
+        assert_eq!(
+            vault.put("steam_username", Some("ian")).unwrap_err(),
+            "keychain denied"
+        );
+        assert_eq!(
+            vault.store.reads.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
     }
 
     #[test]

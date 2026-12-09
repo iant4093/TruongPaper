@@ -129,36 +129,25 @@ pub fn merge_settings_patch(current: &AppSettings, patch: &Value) -> Result<AppS
 
 /// Normalizes values the backend depends on.
 pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
+    // Whitespace-only caption keys are dropped here; core's sanitize (below) drops
+    // empty/control-character/overlong keys and caps the count, so the union of both
+    // rules applies regardless of which side a stored blob came from.
+    s.photo_caption_by_monitor
+        .retain(|k, _| !k.trim().is_empty());
+    // Core-owned bounds (rotation-interval cap, cache-budget clamp, caption caps).
+    // Semantics are identical to the constants above, which now only name the
+    // app-level rotation minimum / UI contract for callers and tests.
+    s.sanitize();
     // 0 is the UI's "Never (Manual Only)"; any other value is at least the minimum (stored
-    // values from builds that offered shorter intervals are raised when loaded).
+    // values from builds that offered shorter intervals are raised when loaded). This
+    // 300 s floor is app-level (a rotation may download a photo); core's clamp only
+    // caps the maximum and preserves 1..=299 — a known divergence the core side is
+    // being aligned on separately. Until then this raise must stay here.
     if s.rotation_interval_seconds != 0 {
         s.rotation_interval_seconds = s.rotation_interval_seconds.clamp(
             MIN_PHOTO_ROTATION_INTERVAL_SECONDS,
             MAX_PHOTO_ROTATION_INTERVAL_SECONDS,
         );
-    }
-    s.max_photo_cache_bytes = s
-        .max_photo_cache_bytes
-        .clamp(MIN_PHOTO_CACHE_BYTES, MAX_PHOTO_CACHE_BYTES);
-    if s.photo_caption_by_monitor.len() > MAX_PHOTO_CAPTION_MONITORS
-        || s.photo_caption_by_monitor
-            .keys()
-            .any(|k| k.trim().is_empty() || k.chars().count() > MAX_PHOTO_CAPTION_MONITOR_ID_LEN)
-    {
-        s.photo_caption_by_monitor.retain(|k, _| {
-            !k.trim().is_empty() && k.chars().count() <= MAX_PHOTO_CAPTION_MONITOR_ID_LEN
-        });
-        while s.photo_caption_by_monitor.len() > MAX_PHOTO_CAPTION_MONITORS {
-            let Some(last) = s
-                .photo_caption_by_monitor
-                .keys()
-                .next_back()
-                .map(|k| k.to_string())
-            else {
-                break;
-            };
-            s.photo_caption_by_monitor.remove(&last);
-        }
     }
     s.transition_duration_seconds =
         truongpaper_renderer::clamp_transition_duration(s.transition_duration_seconds);
@@ -409,7 +398,9 @@ pub fn load_settings(conn: &Connection) -> AppSettings {
 /// Keys owned by the photo pipeline win over the settings blob.
 pub fn overlay_photo_keys(conn: &Connection, s: &mut AppSettings) {
     if let Ok(Some(v)) = get_setting::<u64>(conn, truongpaper_core::SETTING_MAX_CACHE_BYTES) {
-        s.max_photo_cache_bytes = v;
+        // `settings_get` overlays onto the live settings without a full sanitize, so
+        // clamp here: a legacy/directly-written key must not reach the UI unclamped.
+        s.max_photo_cache_bytes = truongpaper_core::clamp_max_cache_bytes(v);
     }
     if let Ok(Some(v)) = get_setting::<bool>(conn, truongpaper_core::SETTING_EXHAUSTION_AUTO_RESET)
     {
@@ -470,7 +461,9 @@ mod tests {
             &json!({"rotationIntervalSeconds": 60, "pauseOnMaximized": true, "unknownKey": 1}),
         )
         .unwrap();
-        assert_eq!(merged.rotation_interval_seconds, 60);
+        // 60s is below the 5-minute non-zero minimum, so deserialize raises it (core
+        // clamp); sanitize_settings applies the same raise on the update path.
+        assert_eq!(merged.rotation_interval_seconds, 300);
         assert!(merged.pause_on_maximized);
         assert_eq!(merged.transition_type, base.transition_type);
         assert!(merge_settings_patch(&base, &json!({"pauseOnMaximized": "yes"})).is_err());
@@ -553,6 +546,41 @@ mod tests {
             ..AppSettings::default()
         });
         assert_eq!(native.fps_cap, json!("display_native"));
+    }
+
+    #[test]
+    fn sanitize_drops_whitespace_only_and_control_caption_keys() {
+        let mut captions = std::collections::BTreeMap::new();
+        captions.insert("   ".to_string(), Default::default());
+        captions.insert("MON\tBAD".to_string(), Default::default());
+        captions.insert("".to_string(), Default::default());
+        captions.insert("MONITOR-1".to_string(), Default::default());
+        let s = sanitize_settings(AppSettings {
+            photo_caption_by_monitor: captions,
+            ..AppSettings::default()
+        });
+        assert_eq!(
+            s.photo_caption_by_monitor.keys().collect::<Vec<_>>(),
+            vec!["MONITOR-1"]
+        );
+    }
+
+    #[test]
+    fn overlay_clamps_the_direct_cache_key_for_settings_get() {
+        let conn = test_db();
+        // Written directly, bypassing the clamping write path (legacy blob).
+        truongpaper_core::set_setting(&conn, truongpaper_core::SETTING_MAX_CACHE_BYTES, &1234u64)
+            .unwrap();
+        let mut s = AppSettings {
+            max_photo_cache_bytes: 500 * 1024 * 1024,
+            ..AppSettings::default()
+        };
+        overlay_photo_keys(&conn, &mut s);
+        assert_eq!(s.max_photo_cache_bytes, MIN_PHOTO_CACHE_BYTES);
+        truongpaper_core::set_setting(&conn, truongpaper_core::SETTING_MAX_CACHE_BYTES, &u64::MAX)
+            .unwrap();
+        overlay_photo_keys(&conn, &mut s);
+        assert_eq!(s.max_photo_cache_bytes, MAX_PHOTO_CACHE_BYTES);
     }
 
     #[test]

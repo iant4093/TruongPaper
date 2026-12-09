@@ -176,18 +176,40 @@ impl SteamSession {
         }
     }
 
+    /// Registers a sidecar task and returns its id, or `None` (aborting the task) when the
+    /// session is shutting down. The check happens under the `tasks` lock, and
+    /// `abort_all_and_wait` stores the shutdown flag *before* draining under the same
+    /// lock, so a task registered here either lands in the drain snapshot or is refused —
+    /// never spawned after shutdown began draining.
     fn register(
         &self,
         handle: tokio::task::JoinHandle<Result<(), String>>,
         two_fa: Option<mpsc::Sender<String>>,
-    ) -> u64 {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.tasks.lock().insert(id, handle);
+    ) -> Option<u64> {
+        let id = {
+            let mut tasks = self.tasks.lock();
+            if self.shutting_down.load(Ordering::SeqCst) {
+                drop(tasks);
+                handle.abort();
+                return None;
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            tasks.insert(id, handle);
+            id
+        };
         if let Some(two_fa) = two_fa {
             *self.two_fa_tx.lock() = Some((id, two_fa));
             self.logins.lock().insert(id);
         }
-        id
+        Some(id)
+    }
+
+    /// Clears the bootstrap-shutdown flag. Called on a successful sign-in save: a completed
+    /// login is a live session again, so core-assets bootstraps must not stay refused just
+    /// because an earlier sign-out abort set the flag. (Real app shutdown never signs in
+    /// again afterwards.)
+    fn reset_shutdown(&self) {
+        self.shutting_down.store(false, Ordering::SeqCst);
     }
 
     /// Stops every running sign-in and waits (bounded) for the sidecars to actually die, so an
@@ -244,6 +266,9 @@ impl SteamSession {
             tracing::debug!("core assets bootstrap skipped: session is shutting down");
             return;
         }
+        // Reap finished handles here (the only push point): the list must not grow by one
+        // dead JoinHandle per bootstrap for the life of the session.
+        tasks.retain(|handle| !handle.is_finished());
         tasks.push(tokio::spawn(fut));
     }
 
@@ -277,12 +302,20 @@ impl SteamSession {
         }
         self.logins.lock().clear();
         *self.two_fa_tx.lock() = None;
+        // Await all drained tasks concurrently: sequential per-handle 5s timeouts could
+        // stall Exit/shutdown by 5s per stuck sidecar.
+        let mut set = tokio::task::JoinSet::new();
         for handle in handles {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            set.spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            });
         }
         for handle in bootstraps {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            set.spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 }
 
@@ -379,6 +412,14 @@ async fn run_sidecar(
     } else {
         None
     };
+    // Re-check shutdown immediately before spawning/registering: callers checked before
+    // their own awaits (e.g. the bootstrap's assets-needed probe), and shutdown may have
+    // begun — and already drained — while this call was waiting on the gate above.
+    // `register` refuses again under the tasks lock; this early-out avoids spawning a
+    // sidecar at all when the flag is already set.
+    if session.shutting_down.load(Ordering::SeqCst) {
+        return Err("Steam session is shutting down".into());
+    }
     let task = tokio::spawn(async move {
         run_depot_downloader_sidecar(
             &bin,
@@ -392,7 +433,10 @@ async fn run_sidecar(
         .await
         .map_err(|e| e.to_string())
     });
-    let id = session.register(task, signing_in.then_some(two_fa_tx));
+    let Some(id) = session.register(task, signing_in.then_some(two_fa_tx)) else {
+        drop(_login_gate);
+        return Err("Steam session is shutting down".into());
+    };
     drop(_login_gate);
     let mut activity = watch_activity(limits.watch_dir.as_deref()).await;
     loop {
@@ -522,6 +566,19 @@ impl SteamSession {
                     return None;
                 }
                 let _ = self.set_account(Some(&name));
+                if self.account_generation.load(Ordering::SeqCst) != generation {
+                    // A sign-out/sign-in landed between the check and the write (`account()`
+                    // is synchronous and cannot hold `login_gate`): undo the migration —
+                    // but only if the file still holds *this* migrated name, so a newer
+                    // login's account name is never removed from under it.
+                    let still_migrated = std::fs::read_to_string(self.account_path())
+                        .map(|current| current.trim() == name)
+                        .unwrap_or(false);
+                    if still_migrated {
+                        let _ = self.set_account(None);
+                    }
+                    return None;
+                }
                 return Some(name);
             }
         }
@@ -666,13 +723,14 @@ pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String
         // re-upserting its row here. Legit recreates clear their tombstone explicitly
         // (local import, Workshop re-download) before syncing.
         let pending = db::pending_delete_dirs(&conn)?;
+        // Canonicalized comparison (verbatim tombstones must still match the row paths).
         for w in &found {
-            if !pending.iter().any(|d| d == &w.install_dir) {
+            if !crate::commands::library::tombstone_covers(&pending, &w.install_dir) {
                 db::upsert_discovered(&conn, w)?;
             }
         }
         for w in &local {
-            if !pending.iter().any(|d| d == &w.install_dir) {
+            if !crate::commands::library::tombstone_covers(&pending, &w.install_dir) {
                 crate::commands::library::upsert_local(&conn, w)?;
             }
         }
@@ -714,6 +772,11 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
             return;
         }
     };
+    // The shutdown flag was checked before the filelist build above; re-check right before
+    // the sidecar run (run_sidecar re-checks again immediately before spawn/register).
+    if session.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
     let result = run_sidecar(
         &session,
         args,
@@ -909,6 +972,20 @@ pub async fn steam_download_workshop_item(
                 );
             }
         }
+        if installed.is_ok() && download_cancelled.load(Ordering::SeqCst) {
+            // Cancelled after the install swap but before the (slow) sync: undo the
+            // install instead of leaving the new folder in the library. `install_staged`
+            // already removed the old folder's backup on success, so for a re-download
+            // this cannot restore the previous copy — the monitors are still reapplied
+            // (and simply keep showing photos if the item is gone).
+            cancel_watcher.abort();
+            let rollback_dir = out_dir.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || std::fs::remove_dir_all(rollback_dir)).await;
+            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                .await;
+            return Err(DOWNLOAD_CANCELLED.to_string());
+        }
         let items = sync_library(&state).await;
         crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing).await;
         cancel_watcher.abort();
@@ -1030,30 +1107,39 @@ pub async fn steam_login_credentials(
     // the password, so a wrong password would "work". Drop it so the password is really
     // checked. The signed-in account keeps its token: a failed re-entry must not sign it out.
     let account = username.trim().to_string();
-    let signed_in = state
-        .steam
-        .account()
-        .is_some_and(|current| current.eq_ignore_ascii_case(&account));
-    if !signed_in {
-        let acc = account.clone();
-        let still_present = tokio::task::spawn_blocking(move || {
-            truongpaper_steam::account_store::forget_login_token(&acc);
-            truongpaper_steam::account_store::has_login_token(&acc)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        if still_present {
-            return Err(format!(
-                "Could not clear the saved Steam login for '{account}'; refusing to check the password against a remembered token"
-            ));
+    // Login-start generation bump under `login_gate`, held across the forget-token await
+    // below: bumping outside the gate (after that await) let a concurrent sign-out landing
+    // in between be overwritten by this attempt's fresh token, resurrecting the account
+    // the user just signed out of. The gate is dropped before `run_sidecar` (which takes
+    // it again for sign-in registration); a sign-out after that bumps the generation
+    // again, and the save-side re-check then rejects this attempt.
+    let login_generation = {
+        let _gate = state.steam.login_gate.lock().await;
+        let signed_in = state
+            .steam
+            .account()
+            .is_some_and(|current| current.eq_ignore_ascii_case(&account));
+        let generation = state
+            .steam
+            .account_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        if !signed_in {
+            let acc = account.clone();
+            let still_present = tokio::task::spawn_blocking(move || {
+                truongpaper_steam::account_store::forget_login_token(&acc);
+                truongpaper_steam::account_store::has_login_token(&acc)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if still_present {
+                return Err(format!(
+                    "Could not clear the saved Steam login for '{account}'; refusing to check the password against a remembered token"
+                ));
+            }
         }
-    }
-    // Login-start generation bump (see `steam_login_qr`).
-    let login_generation = state
-        .steam
-        .account_generation
-        .fetch_add(1, Ordering::SeqCst)
-        + 1;
+        generation
+    };
     let run = run_sidecar(
         &state.steam,
         args,
@@ -1114,15 +1200,44 @@ async fn save_signed_in_account(
         .account()
         .filter(|previous| !previous.eq_ignore_ascii_case(account))
     {
-        let _ = tokio::task::spawn_blocking(move || {
-            truongpaper_steam::account_store::forget_account(&previous)
+        // Re-check immediately before the forget: the account read above (file/keychain)
+        // is not under any generation guarantee, and a newer attempt's bump must not have
+        // its predecessor's token forgotten by this stale save.
+        if state.steam.account_generation.load(Ordering::SeqCst) != login_generation {
+            return Err(superseded());
+        }
+        let previous_forget = previous.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let removed = truongpaper_steam::account_store::forget_account(&previous_forget);
+            let still_present = truongpaper_steam::account_store::has_login_token(&previous_forget);
+            (removed, still_present)
         })
         .await;
+        match outcome {
+            Ok((_, true)) => {
+                // Report, but do not strand the new login: the previous account's token
+                // surviving is a cleanup failure, not a reason to lose the sign-in that
+                // just succeeded.
+                tracing::error!(
+                    "saved login for '{previous}' could not be removed while switching to '{account}'"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::error!(
+                    "forgetting the previous Steam login for '{previous}' failed while switching to '{account}': {err}"
+                );
+            }
+        }
     }
     if state.steam.account_generation.load(Ordering::SeqCst) != login_generation {
         return Err(superseded());
     }
-    state.steam.set_account(Some(account))
+    state.steam.set_account(Some(account))?;
+    // A successful login is a live session again: clear any bootstrap-shutdown flag an
+    // earlier sign-out abort left set (see `reset_shutdown`).
+    state.steam.reset_shutdown();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1138,7 +1253,12 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
         .steam
         .account_generation
         .fetch_add(1, Ordering::SeqCst);
-    state.steam.abort_all_and_wait().await;
+    // Abort only the sign-in tasks (gate already held, hence the `_inner` form): they are
+    // the ones that could rewrite the shared account store while the token is wiped.
+    // Unlike `abort_all_and_wait` this does not set `shutting_down` — that flag is for
+    // real session shutdown, and setting it here permanently refused core-assets
+    // bootstraps until restart. Downloads keep running across a sign-out.
+    state.steam.cancel_logins_inner().await;
     // Remove a copy left by older builds without reading it first (a read can prompt).
     // Propagated: if the keychain copy survives, the next launch's legacy migration would
     // silently sign the user back in — report failure instead and leave state untouched.
@@ -1367,7 +1487,7 @@ mod tests {
             Ok::<(), String>(())
         });
         let (tx, mut rx) = mpsc::channel(1);
-        let id = session.register(task, Some(tx));
+        let id = session.register(task, Some(tx)).unwrap();
         assert_eq!(session.running_count(), 1);
         session
             .two_fa_sender()
@@ -1393,9 +1513,9 @@ mod tests {
         };
         let (download, login) = (sleep(), sleep());
         let (download_h, login_h) = (download.abort_handle(), login.abort_handle());
-        session.register(download, None);
+        session.register(download, None).unwrap();
         let (tx, _rx) = mpsc::channel(1);
-        session.register(login, Some(tx));
+        session.register(login, Some(tx)).unwrap();
         session.cancel_logins().await;
         assert!(
             login_h.is_finished(),

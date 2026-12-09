@@ -8,7 +8,7 @@ import { OFFLINE_NOTICE, formatBytes, photoAlbumTitle, photoPreviewSrc, safeAlbu
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import type { WallpaperSource } from '../types/ipc';
 import { LoadErrorCard } from '../components/LoadErrorCard';
-import { UntrustedApplicationPrompt } from '../components/Feedback';
+import { FeedbackHost } from '../components/Feedback';
 import { CancelledError } from '../store/feedback';
 
 export const TrayApp: React.FC = () => {
@@ -66,7 +66,11 @@ export const TrayApp: React.FC = () => {
           // Only what changes while the popover is closed; library and settings arrive by event.
           refreshLive().then(() => setActionError(null)).catch((error) => setActionError(String(error)));
           // Never move focus behind a pending trust prompt: it owns focus while open.
-          if (!useAppStore.getState().pendingUntrustedApplication) nextRef.current?.focus();
+          // The store slot alone isn't enough — the wrapper-held prompt stays mounted
+          // (with its backdrop) while a confirm is in flight after the slot cleared.
+          const promptOpen = !!useAppStore.getState().pendingUntrustedApplication
+            || !!document.querySelector('.tray-shell .modal-backdrop');
+          if (!promptOpen) nextRef.current?.focus();
         }
       })
       .then((fn) => {
@@ -109,12 +113,19 @@ export const TrayApp: React.FC = () => {
   const failedTitle = loadFailure
     ? wallpapers.find((w) => w.wallpaperId === loadFailure.wallpaperId)?.title ?? 'Wallpaper'
     : '';
+  const [retryingLoad, setRetryingLoad] = useState(false);
   const retryLoad = () => {
-    if (!activeMonitor || !loadFailure) return;
+    if (!activeMonitor || !loadFailure || retryingLoad) return;
     // The display's own source (a playlist stays a playlist), not only the item that failed.
     const source: WallpaperSource = activeMonitor.activeSource;
-    dismissWallpaperError(activeMonitor.monitorId);
-    run(() => applyMonitorSource(activeMonitor.monitorId, source));
+    const monitorId = activeMonitor.monitorId;
+    // Keep the card until the retry settles so a failure doesn't lose it (and its error).
+    setRetryingLoad(true);
+    setActionError(null);
+    applyMonitorSource(monitorId, source)
+      .then(() => dismissWallpaperError(monitorId))
+      .catch((error) => { if (!(error instanceof CancelledError)) setActionError(String(error)); })
+      .finally(() => setRetryingLoad(false));
   };
 
   const showPhotos = async () => {
@@ -237,6 +248,7 @@ export const TrayApp: React.FC = () => {
           {loadFailure && activeMonitorId && (
             <LoadErrorCard className="tray-load-error" title={failedTitle} message={loadFailure.message}
               monitorName={monitors.length > 1 ? activeMonitor?.name : undefined}
+              retrying={retryingLoad}
               onRetry={retryLoad} onDismiss={() => dismissWallpaperError(activeMonitorId)} />
           )}
           {actionError && <div className="tray-wallpaper-error" role="alert" title={actionError}>{actionError}</div>}
@@ -255,9 +267,16 @@ export const TrayApp: React.FC = () => {
         </div>
       )}
 
-      {/* A tray-initiated apply of an untrusted Application wallpaper parks in the
-          store; without this prompt surface it would silently do nothing. */}
-      <UntrustedApplicationPrompt />
+      {/* FeedbackHost (floating toasts off — the tray has no room for them) mounts the
+          generic confirm dialog and the untrusted-Application prompt: a tray-initiated
+          apply of an untrusted Application parks in the store, and without this prompt
+          surface it would silently do nothing.
+          Residual risk, no credible frontend mitigation: the pending apply lives only in
+          this webview's in-memory store. If the tray webview is destroyed while a prompt
+          is showing (idle-close timeout in the backend/tray host), the pending apply is
+          lost with it — the backend keeps no durable pending state to re-surface on the
+          next mount. Extending that timeout is a tray-host (Rust) change, not done here. */}
+      <FeedbackHost floatingToasts={false} />
     </div>
   );
 };

@@ -7,6 +7,7 @@
   ],
   "permissions": [
     "core:app:allow-version",
+    "core:resources:allow-close",
     "core:event:allow-listen",
     "core:event:allow-unlisten",
     "core:event:allow-emit",
@@ -67,6 +68,7 @@
     "allow-playback-next",
     "allow-monitor-set-volume",
     "allow-application-is-trusted",
+    "allow-application-fingerprint",
     "allow-application-set-trusted",
     "allow-playlist-list",
     "allow-playlist-save",

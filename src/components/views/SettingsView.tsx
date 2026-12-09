@@ -57,7 +57,16 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
   const dirty = next.trim() !== nextHotkey.trim() || pause.trim() !== pauseHotkey.trim();
   /** True once the user typed; a settings event then must not overwrite the draft. */
   const editedRef = useRef(false);
-  useEffect(() => { if (!editedRef.current) { setNext(nextHotkey); setPause(pauseHotkey); } }, [nextHotkey, pauseHotkey]);
+  const prevPropsRef = useRef({ nextHotkey, pauseHotkey });
+  useEffect(() => {
+    const prev = prevPropsRef.current;
+    prevPropsRef.current = { nextHotkey, pauseHotkey };
+    const external = prev.nextHotkey !== nextHotkey || prev.pauseHotkey !== pauseHotkey;
+    // An external replacement (e.g. a backup restore) wins over an unsaved draft:
+    // clear the edited latch and adopt the incoming values instead of ignoring them.
+    if (external) { editedRef.current = false; setNext(nextHotkey); setPause(pauseHotkey); }
+    else if (!editedRef.current) { setNext(nextHotkey); setPause(pauseHotkey); }
+  }, [nextHotkey, pauseHotkey]);
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     if (saving) return;
@@ -152,7 +161,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
 const BACKUP_FILTER = [{ name: 'TruongPaper backup', extensions: ['json'] }];
 
 /** Save everything to one file, or restore it on this or another computer. */
-const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void }> = ({ onBusyChange }) => {
+const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void; disabled?: boolean }> = ({ onBusyChange, disabled = false }) => {
   const exportBackup = useAppStore((s) => s.exportBackup);
   const importBackup = useAppStore((s) => s.importBackup);
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
@@ -163,6 +172,7 @@ const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void }> = ({ o
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
 
   const doExport = async () => {
+    if (downloadingMissing || disabled) return;
     setBusyAction('export');
     try {
       const path = await saveDialog({ defaultPath: 'truongpaper-backup.json', filters: BACKUP_FILTER, title: 'Save backup' });
@@ -173,6 +183,7 @@ const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void }> = ({ o
     finally { setBusyAction(null); }
   };
   const doImport = async () => {
+    if (downloadingMissing || disabled) return;
     setBusyAction('import');
     try {
       const picked = await openDialog({ multiple: false, directory: false, filters: BACKUP_FILTER, title: 'Restore from backup' });
@@ -190,7 +201,7 @@ const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void }> = ({ o
     finally { setBusyAction(null); }
   };
   const downloadMissing = async () => {
-    if (!summary || downloadingMissing) return;
+    if (!summary || downloadingMissing || busy || disabled) return;
     // Each download resolves only when it is finished, so say so up front.
     setDownloadingMissing(true);
     toast.info(`Downloading ${plural(summary.missingWorkshopIds.length, 'wallpaper')}. Progress shows in Library.`);
@@ -222,8 +233,8 @@ const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void }> = ({ o
           Settings, playlists and favorites in one file. Wallpaper files are not included.
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button" disabled={busy} aria-busy={busyAction === 'export'} onClick={() => void doExport()}><Download size={14} /> {busyAction === 'export' ? 'Saving backup…' : 'Save backup…'}</button>
-          <button type="button" className="button" disabled={busy} aria-busy={busyAction === 'import'} onClick={() => void doImport()}><Upload size={14} /> {busyAction === 'import' ? 'Restoring…' : 'Restore from backup…'}</button>
+          <button type="button" className="button" disabled={busy || downloadingMissing || disabled} aria-busy={busyAction === 'export'} onClick={() => void doExport()}><Download size={14} /> {busyAction === 'export' ? 'Saving backup…' : 'Save backup…'}</button>
+          <button type="button" className="button" disabled={busy || downloadingMissing || disabled} aria-busy={busyAction === 'import'} onClick={() => void doImport()}><Upload size={14} /> {busyAction === 'import' ? 'Restoring…' : 'Restore from backup…'}</button>
         </div>
         {summary && (
           <div className="backup-summary" role="status">
@@ -233,7 +244,7 @@ const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void }> = ({ o
             {summary.missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
                 <span>{plural(summary.missingWorkshopIds.length, 'Workshop wallpaper')} {summary.missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.</span>
-                <button type="button" className="button button-primary" disabled={downloadingMissing} onClick={() => void downloadMissing()}>
+                <button type="button" className="button button-primary" disabled={downloadingMissing || busy || disabled} onClick={() => void downloadMissing()}>
                   {downloadingMissing ? 'Downloading…' : `Download missing (${summary.missingWorkshopIds.length})`}
                 </button>
               </div>
@@ -268,6 +279,7 @@ export const SettingsView: React.FC = () => {
   const [update, setUpdate] = useState<AvailableUpdate | null>(availableUpdate());
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const [installing, setInstalling] = useState(false);
   const [progress, setProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
 
   useEffect(() => {
@@ -296,12 +308,15 @@ export const SettingsView: React.FC = () => {
   };
 
   const runInstall = async () => {
+    setInstalling(true);
     setUpdateMsg('Downloading update…');
     try {
       await installUpdate((downloaded, total) => setProgress({ downloaded, total }));
     } catch (err) {
       setUpdateMsg(err instanceof Error ? err.message : String(err));
       setProgress(null);
+    } finally {
+      setInstalling(false);
     }
   };
 
@@ -382,7 +397,7 @@ export const SettingsView: React.FC = () => {
 
       <GlobalShortcuts nextHotkey={settings.nextHotkey} pauseHotkey={settings.pauseHotkey} disabled={backupBusy} />
 
-      <BackupSection onBusyChange={setBackupBusy} />
+      <BackupSection onBusyChange={setBackupBusy} disabled={installing} />
 
       <SectionTitle>Steam account</SectionTitle>
       <div className="card" style={{ padding: 16, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -405,7 +420,7 @@ export const SettingsView: React.FC = () => {
       <SectionTitle>Updates</SectionTitle>
       <div className="card" style={{ padding: 16 }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button type="button" className="button" disabled={checking || backupBusy} onClick={() => void runCheck()}>
+          <button type="button" className="button" disabled={checking || backupBusy || installing} onClick={() => void runCheck()}>
             <RefreshCw size={14} /> {checking ? 'Checking…' : 'Check for Updates'}
           </button>
           {update && (

@@ -14,8 +14,10 @@ import { ensureApplicationTrusted, isApplicationTrusted } from '../applicationTr
 
 /** Display name with a stable fallback when the backend sends an empty one. */
 export const monitorLabel = (m: MonitorInfo) => m.name?.trim() || m.monitorId || 'Display';
-/** The primary display's measured refresh rate (“165 Hz”), or null when none is reported.
- *  The backend sends the primary's rate on every monitor, so only the primary row may show it. */
+/** The primary display's reported refresh rate (“165 Hz”), or null when none is reported.
+ *  The payload cannot distinguish a measured rate from a 60 Hz fallback, so the label
+ *  makes no “measured” claim. The backend sends the primary's rate on every monitor,
+ *  so only the primary row may show it. */
 export const refreshRateLabel = (m: MonitorInfo) =>
   m.isPrimary && Number.isFinite(m.refreshRateHz) && m.refreshRateHz > 0 ? `${Math.round(m.refreshRateHz)} Hz` : null;
 
@@ -84,21 +86,28 @@ export const MonitorsView: React.FC = () => {
   const [msg, setMsg] = useState<string | null>(null);
   // Application wallpapers the backend has not trusted yet (current executable fingerprint).
   const [untrustedApps, setUntrustedApps] = useState<ReadonlySet<string>>(new Set());
-  // Bumped when trust is granted locally, so a still-pending pre-trust check started before
-  // the grant cannot resurrect the resolved "not trusted" label afterwards.
+  // Bumped per whole-list check; a locally granted trust invalidates only its own entry
+  // (tracked in `justTrustedRef` and filtered out of any still-pending pre-grant check),
+  // instead of discarding every other app's pending result with it.
   const trustCheckSeq = useRef(0);
+  const justTrustedRef = useRef<Set<string>>(new Set());
   const forgetUntrusted = (wallpaperId: string) => {
-    trustCheckSeq.current += 1;
+    justTrustedRef.current.add(wallpaperId);
     setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
   };
   useEffect(() => {
     let alive = true;
     const seq = ++trustCheckSeq.current;
+    // A fresh check is authoritative again (the program may have changed since a grant).
+    justTrustedRef.current.clear();
     const apps = wallpapers.filter((w) => w.type === 'application');
     if (apps.length === 0) { setUntrustedApps(new Set()); return; }
     void Promise.allSettled(apps.map((w) => isApplicationTrusted(w.wallpaperId))).then((results) => {
       if (!alive || seq !== trustCheckSeq.current) return;
-      setUntrustedApps(new Set(apps.filter((_, i) => { const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false; }).map((w) => w.wallpaperId)));
+      setUntrustedApps(new Set(apps.filter((_, i) => {
+        if (justTrustedRef.current.has(apps[i].wallpaperId)) return false;
+        const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false;
+      }).map((w) => w.wallpaperId)));
     });
     return () => { alive = false; };
   }, [wallpapers]);
@@ -109,30 +118,35 @@ export const MonitorsView: React.FC = () => {
     ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
     ['none', 'No wallpaper (system wallpaper)'] as const,
   ], [wallpapers, playlists, untrustedApps]);
+  // A newer picker change supersedes an older one's toasts: only the latest may speak.
+  const showsSeq = useRef(0);
   const setShows = async (monitor: MonitorInfo, key: string) => {
+    const seq = ++showsSeq.current;
     const source = sourceFromKey(key);
-    const label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
+    let label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
     const name = monitorLabel(monitor);
     if (source.kind === 'workshop') {
       const wallpaper = wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
       if (wallpaper?.type === 'application') {
         try {
           if (!await ensureApplicationTrusted(wallpaper)) {
-            toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+            if (seq === showsSeq.current) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
             return;
           }
           forgetUntrusted(wallpaper.wallpaperId);
+          // Recompute the label after the grant: the pre-trust label says "not trusted".
+          label = label.replace(/\s*\(Application — not trusted\)$/, '');
         } catch (err) {
-          toast.error(err, `Could not check trust for ${wallpaper.title}`);
+          if (seq === showsSeq.current) toast.error(err, `Could not check trust for ${wallpaper.title}`);
           return;
         }
       }
     }
     try {
       await applyMonitorSource(monitor.monitorId, source);
-      toast.success(`${name} now shows ${label}`);
+      if (seq === showsSeq.current) toast.success(`${name} now shows ${label}`);
     } catch (err) {
-      toast.error(err, `Could not change ${name}`);
+      if (seq === showsSeq.current) toast.error(err, `Could not change ${name}`);
     }
   };
   const [lockScreenPending, setLockScreenPending] = useState(false);
@@ -165,22 +179,24 @@ export const MonitorsView: React.FC = () => {
   const [cloning, setCloning] = useState(false);
   const cloneToAll = async () => {
     if (!active || cloning) return;
-    // Snapshot the source and target list at click time; neither may drift mid-clone.
-    const activeId = active.monitorId;
-    const activeSource = active.activeSource;
-    const targets = monitors.map((m) => m.monitorId);
-    if (activeSource.kind === 'workshop') {
-      const wallpaper = wallpapers.find((w) => w.wallpaperId === activeSource.wallpaperId);
-      if (wallpaper?.type === 'application') {
-        let trusted = false;
-        try { trusted = await ensureApplicationTrusted(wallpaper); }
-        catch (err) { toast.error(err, `Could not check trust for ${wallpaper.title}`); return; }
-        if (!trusted) { toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`); return; }
-        forgetUntrusted(wallpaper.wallpaperId);
-      }
-    }
+    // Claim the clone synchronously, before any await: a second click during the trust
+    // prompt must not start a duplicate clone.
     setCloning(true);
     try {
+      // Snapshot the source and target list at click time; neither may drift mid-clone.
+      const activeId = active.monitorId;
+      const activeSource = active.activeSource;
+      const targets = monitors.map((m) => m.monitorId);
+      if (activeSource.kind === 'workshop') {
+        const wallpaper = wallpapers.find((w) => w.wallpaperId === activeSource.wallpaperId);
+        if (wallpaper?.type === 'application') {
+          let trusted = false;
+          try { trusted = await ensureApplicationTrusted(wallpaper); }
+          catch (err) { toast.error(err, `Could not check trust for ${wallpaper.title}`); return; }
+          if (!trusted) { toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`); return; }
+          forgetUntrusted(wallpaper.wallpaperId);
+        }
+      }
       for (const monitorId of targets) {
         if (monitorId !== activeId) await applyMonitorSource(monitorId, activeSource);
       }
@@ -191,8 +207,14 @@ export const MonitorsView: React.FC = () => {
       setCloning(false);
     }
   };
-  // A lock-screen result belongs to the monitor/wallpaper it was produced for.
-  useEffect(() => { setLockScreenStatus(null); }, [active?.monitorId, wallpaper?.wallpaperId, photo?.id]);
+  // A lock-screen result belongs to the monitor/wallpaper it was produced for: bumping
+  // the sequence on a context switch makes any in-flight call's result stale on arrival.
+  const lockScreenSeq = useRef(0);
+  useEffect(() => {
+    lockScreenSeq.current += 1;
+    setLockScreenStatus(null);
+    setLockScreenPending(false);
+  }, [active?.monitorId, wallpaper?.wallpaperId, photo?.id]);
 
   const report = (action: Promise<unknown>) => {
     setMsg(null);
@@ -200,17 +222,19 @@ export const MonitorsView: React.FC = () => {
   };
   const setLockScreen = async () => {
     if (!active) return;
+    const seq = ++lockScreenSeq.current;
     setLockScreenPending(true);
     setLockScreenStatus(null);
     try {
       await invoke('wallpaper_set_lock_screen', { monitorId: active.monitorId });
+      if (seq !== lockScreenSeq.current) return;
       setLockScreenStatus(mac
         ? 'The still is selected in Finder. Add it in System Settings → Wallpaper and enable Show on all Spaces, then lock your Mac to check.'
         : 'Lock screen image set.');
     } catch (err) {
-      setLockScreenStatus(String(err));
+      if (seq === lockScreenSeq.current) setLockScreenStatus(String(err));
     } finally {
-      setLockScreenPending(false);
+      if (seq === lockScreenSeq.current) setLockScreenPending(false);
     }
   };
 
@@ -340,7 +364,7 @@ export const MonitorsView: React.FC = () => {
           <div role="alert" className="offline-notice" style={{ marginTop: 4 }}>
             <span>
               Span is on, but “{spanOffender.item!.title}” can’t span displays — {monitorLabel(spanOffender.monitor)} keeps showing it on its own.
-              Turn off Span above to stretch photos and scenes across every display.
+              Turn Span off above, or choose a photo or scene, if you want one picture stretched across every display.
             </span>
           </div>
         )}

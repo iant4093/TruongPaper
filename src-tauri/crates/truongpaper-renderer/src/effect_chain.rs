@@ -597,6 +597,8 @@ impl EffectChainPlan {
                 }
             }
             if let Some(name) = bad_target {
+                // The rolled-back effect does not count against the cap either.
+                runnable_effects = runnable_effects.saturating_sub(1);
                 plan.steps.truncate(rollback.0);
                 current = rollback.1;
                 plan.uses_full_frame_buffer = rollback.2;

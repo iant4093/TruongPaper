@@ -50,6 +50,13 @@ pub async fn playlist_delete(
                 let conn = state.db.lock();
                 db::monitor_sources(&conn).map(|mut s| s.remove(&monitor_id))
             };
+            // A DB read failure must surface like any other refresh failure, not be
+            // swallowed as "not the fallback" and silently skipped.
+            if let Err(err) = &current {
+                first_error
+                    .get_or_insert_with(|| format!("could not read the display sources: {err}"));
+                continue;
+            }
             let still_fallback = matches!(
                 current,
                 Ok(ref cur)

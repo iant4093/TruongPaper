@@ -91,8 +91,10 @@ describe('load', () => {
     localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([{ albumSlug: 'never-migrated' }]));
     await useAppStore.getState().refreshAll({ light: true });
     const cmds = invokeMock.mock.calls.map((c) => c[0]);
-    // Positive: the four light fetches happen, and land in state.
-    expect(cmds).toEqual(expect.arrayContaining(['photo_get_status', 'monitors_list', 'library_list_wallpapers', 'settings_get']));
+    // Exact invoke set: the four light fetches, nothing else (in particular
+    // no steam_account — the light tray load must not touch Steam state).
+    expect([...cmds].sort()).toEqual(['library_list_wallpapers', 'monitors_list', 'photo_get_status', 'settings_get']);
+    expect(cmds).not.toContain('steam_account');
     expect(useAppStore.getState().photoStatus).toBe(photoStatus);
     expect(useAppStore.getState().monitors).toEqual(monitors);
     expect(useAppStore.getState().selectedMonitorId).toBe('M-light');
@@ -128,10 +130,14 @@ describe('load', () => {
       }
       return [];
     });
+    // Sequential overlap: start the first load, wait until its migration is
+    // actually in flight (gated inside photo_add_album), then start the
+    // second load while the first migration is still running.
     const first = useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some((c) => c[0] === 'photo_add_album')).toBe(true));
     const second = useAppStore.getState().refreshAll();
-    await Promise.all([first, second]);
     release();
+    await Promise.all([first, second]);
     // Settle first, then recount: the migration writes its flag only after
     // every album is done, and the single-flight promise clears in the same
     // microtask chain. Waiting for the flag plus one macrotask of settling

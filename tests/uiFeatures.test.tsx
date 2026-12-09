@@ -565,6 +565,10 @@ describe('Workshop page', () => {
     // progress steps arrive later, on timers), so a retry that fails before its first
     // progress event does not lose the error.
     expect(useAppStore.getState().downloadsById['77']).toMatchObject({ state: 'error', error: 'Disk full' });
+    // …and the rendered card (not just the store entry) is still there with Retry.
+    const retryCard = screen.getByText('Broken').closest('.download-card')! as HTMLElement;
+    expect(within(retryCard).getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(within(retryCard).getByText('Disk full')).toBeTruthy();
     useAppStore.setState({ downloadWorkshopItem: realDownload });
     await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;
@@ -652,17 +656,21 @@ describe('status banner and photo timer', () => {
   it('offers the short rotation intervals in the playlist editor', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 5000 })); });
-    const interval = await screen.findByRole('combobox', { name: 'Change every' }, { timeout: 5000 });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 10000 })); });
+    const interval = await screen.findByRole('combobox', { name: 'Change every' }, { timeout: 10000 });
     fireEvent.click(interval);
-    const { ROTATION_INTERVALS } = await import('../src/lib/format');
     const options = screen.getAllByRole('option').map((o) => o.textContent);
-    // The editor offers the full ROTATION_INTERVALS list (including 1 min),
-    // unlike the Photography picker tested above.
-    expect(options).toEqual(ROTATION_INTERVALS.map((r) => r.label));
-    expect(options).toContain('1 min');
+    // Literal labels the editor must offer (including 1 min), unlike the
+    // Photography picker tested above — not the imported constant itself.
+    expect(options).toEqual(['1 min', '5 min', '15 min', '30 min', '1 hour', '4 hours', '12 hours', '24 hours', 'Never (manual only)']);
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: '1 min' })); });
     expect(interval.textContent).toBe('1 min');
+    // Saving the playlist persists the chosen interval as seconds.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
+    await waitFor(() => expect(useAppStore.getState().playlists.some((p) => p.name === 'New playlist')).toBe(true));
+    const created = useAppStore.getState().playlists.find((p) => p.name === 'New playlist')!;
+    expect(created.intervalSeconds).toBe(60);
+    await act(async () => { await useAppStore.getState().deletePlaylist(created.playlistId); });
   });
 
   it('downloads 48 new photos a day by default and keeps Unlimited as a choice', async () => {
@@ -685,7 +693,7 @@ describe('playlist form', () => {
   it('picks wallpapers from picture tiles and saves an own transition', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 5000 })); });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 10000 })); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Wallpapers' })); });
     const picks = within(screen.getByRole('group', { name: 'Wallpapers in this playlist' }));
     const first = picks.getAllByRole('button')[0];

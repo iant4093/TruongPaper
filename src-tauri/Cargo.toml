@@ -60,6 +60,7 @@ keyring.workspace = true
 wgpu.workspace = true
 pollster = "0.4"
 tauri.workspace = true
+tray-icon.workspace = true
 tauri-plugin-shell.workspace = true
 tauri-plugin-dialog.workspace = true
 tauri-plugin-autostart.workspace = true
@@ -114,6 +115,12 @@ keyvalues-parser = "0.2"
 notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
 raw-window-handle = "0.6"
 tauri = { version = "2.2", features = ["macos-private-api", "tray-icon", "protocol-asset"] }
+# Direct tray-icon dependency (same 0.25 spec Tauri uses) solely to enable its
+# `ksni` feature via feature unification: Tauri 2.x does not re-export a
+# tray-icon/ksni passthrough, and the Linux tray popover needs the ksni
+# backend. The ksni crate itself is target-gated to Linux/BSD in tray-icon,
+# so macOS/Windows builds are unaffected.
+tray-icon = { version = "0.25", default-features = false, features = ["serde", "libappindicator", "ksni"] }
 tauri-plugin-shell = "2.2"
 tauri-plugin-dialog = "2.2"
 tauri-plugin-autostart = "2.2"

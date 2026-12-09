@@ -58,7 +58,9 @@ impl LibraryCache {
             || after.len() != len
             || after.modified().ok() != modified
         {
-            return None;
+            // Unstable across the read: don't cache it under a stat key that describes
+            // different bytes, but the parsed value itself is still usable this once.
+            return Some(value);
         }
         self.projects.lock().insert(
             install_dir.to_path_buf(),
@@ -137,7 +139,8 @@ pub async fn list_items(state: &AppState) -> Result<Vec<WallpaperItem>, String> 
         db::list_wallpapers(&conn)?
             .into_iter()
             // A folder whose deletion is still pending must not resurrect via a sync.
-            .filter(|r| !pending.iter().any(|d| d == &r.install_dir))
+            // Canonicalized comparison: a verbatim tombstone path must still match.
+            .filter(|r| !tombstone_covers(&pending, &r.install_dir))
             .collect()
     };
     let fit = default_fit(state);
@@ -184,6 +187,63 @@ pub fn is_direct_child(child: &Path, parent: &Path) -> bool {
         (Ok(c), Ok(p)) => c.parent() == Some(p.as_path()),
         _ => false,
     }
+}
+
+/// Whether two install-dir strings denote the same folder: canonicalized when both exist
+/// (so a verbatim `.../wallpapers/local/x/../x` tombstone still matches the row's path),
+/// exact-string otherwise.
+fn same_install_dir(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (Path::new(a).canonicalize(), Path::new(b).canonicalize()) {
+        (Ok(pa), Ok(pb)) => pa == pb,
+        _ => false,
+    }
+}
+
+/// Whether any pending-delete tombstone covers `install_dir` (see [`same_install_dir`]).
+pub(crate) fn tombstone_covers(pending: &[String], install_dir: &str) -> bool {
+    pending.iter().any(|d| same_install_dir(d, install_dir))
+}
+
+/// Lexical (no filesystem access) "strictly inside `parent`", resolving `.`/`..` textually:
+/// for paths that no longer exist, where canonicalization cannot answer.
+fn lexically_within(child: &Path, parent: &Path) -> bool {
+    fn normalized(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    let (child, parent) = (normalized(child), normalized(parent));
+    child != parent && child.starts_with(&parent)
+}
+
+/// Lexical direct-child check (see [`lexically_within`]).
+fn lexically_direct_child(child: &Path, parent: &Path) -> bool {
+    fn normalized(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    let (child, parent) = (normalized(child), normalized(parent));
+    child.parent() == Some(parent.as_path())
 }
 
 /// `true` for preview files that are actually images. The asset-protocol grant in
@@ -267,21 +327,29 @@ pub async fn library_import_local(
             return Err(err);
         }
     };
-    reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
+    // Upsert *before* reapplying: reapplying first would re-show from the stale pre-import
+    // row. The tombstone clear is part of the commit: if it fails, the error is propagated
+    // (after putting the released monitors back) instead of silently leaving the new item
+    // hidden by its own pending-delete record.
     let fit = default_fit(&state);
-    let row = {
+    let outcome = {
         let conn = state.db.lock();
-        upsert_local(&conn, &found)?;
-        // A successful (re)import into this folder is a legit recreate: clear any
-        // pending-delete tombstone for it, or the new item stays hidden by `list_items`.
-        if let Err(err) = db::remove_pending_delete_dir(&conn, &found.install_dir) {
-            tracing::warn!(
-                "imported {} but could not clear its pending-delete record: {err}",
-                found.install_dir
-            );
-        }
-        db::get_wallpaper(&conn, &found.wallpaper_id)?
+        (|| {
+            upsert_local(&conn, &found)?;
+            // A successful (re)import into this folder is a legit recreate: clear any
+            // pending-delete tombstone for it, or the new item stays hidden by `list_items`.
+            db::remove_pending_delete_dir(&conn, &found.install_dir)?;
+            db::get_wallpaper(&conn, &found.wallpaper_id)
+        })()
     };
+    let row = match outcome {
+        Ok(row) => row,
+        Err(err) => {
+            reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
+            return Err(err);
+        }
+    };
+    reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
     state.library.invalidate(Path::new(&found.install_dir));
     row.and_then(|r| state.library.item(&r, fit))
         .ok_or_else(|| "The imported wallpaper could not be read".to_string())
@@ -296,37 +364,58 @@ pub async fn library_delete_wallpaper(
     state: State<'_, AppState>,
     wallpaper_id: String,
 ) -> Result<(), String> {
-    let switched = switch_monitors_off(&app, &state, &wallpaper_id, true).await;
-    // Record the pending folder deletion before the DB row goes: if file removal then fails
-    // (or the app exits), the startup sweep retries it and the folder cannot resurrect.
-    // This tombstones *every* folder, including Steam-managed ones (whose files are left
-    // for Steam below): without a record a sync would rediscover the folder and resurrect
-    // the library row the user just deleted. The sweep keeps non-owned tombstones (it only
-    // deletes files for app-owned folders) and sync/listings honor them.
+    // Record the pending folder deletion *before* switching monitors off or touching the
+    // row: if recording fails, abort here with everything intact (monitors still showing
+    // the wallpaper, row present). If file removal then fails (or the app exits), the
+    // startup sweep retries it and the folder cannot resurrect. This tombstones *every*
+    // folder, including Steam-managed ones (whose files are left for Steam below): without
+    // a record a sync would rediscover the folder and resurrect the library row the user
+    // just deleted. The sweep keeps non-owned tombstones (it only deletes files for
+    // app-owned folders) and sync/listings honor them.
     let pending_dir = {
         let conn = state.db.lock();
-        let row = db::get_wallpaper(&conn, &wallpaper_id)?;
-        match &row {
-            Some(row) => match db::add_pending_delete_dir(&conn, &row.install_dir) {
-                Ok(()) => Some(row.install_dir.clone()),
-                Err(err) => {
-                    // Do not proceed as if tombstoned: surface the failure and leave
-                    // `pending_dir` unset so no later cleanup pretends a record exists.
-                    tracing::error!(
-                        "could not record pending delete for {}: {err}",
-                        row.install_dir
-                    );
-                    None
-                }
-            },
-            _ => None,
-        }
+        let row = db::get_wallpaper(&conn, &wallpaper_id)?
+            .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+        db::add_pending_delete_dir(&conn, &row.install_dir).map_err(|err| {
+            tracing::error!(
+                "could not record pending delete for {}: {err}",
+                row.install_dir
+            );
+            format!(
+                "Could not record the pending deletion for '{}': {err}",
+                row.install_dir
+            )
+        })?;
+        row.install_dir.clone()
     };
+    let switched = switch_monitors_off(&app, &state, &wallpaper_id, true).await;
+    // The tombstone is committed before the row goes, so a failed/`None` row delete must
+    // clear it again — otherwise the still-present row stays hidden and the startup sweep
+    // would delete its files from under it.
     let row = {
         let conn = state.db.lock();
-        db::delete_wallpaper(&conn, &wallpaper_id)?
-    }
-    .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+        match db::delete_wallpaper(&conn, &wallpaper_id) {
+            Ok(Some(row)) => row,
+            Err(err) => {
+                if let Err(clear_err) = db::remove_pending_delete_dir(&conn, &pending_dir) {
+                    tracing::error!(
+                        "could not clear pending delete for {pending_dir} after failed row \
+                         deletion: {clear_err}"
+                    );
+                }
+                return Err(err);
+            }
+            Ok(None) => {
+                if let Err(clear_err) = db::remove_pending_delete_dir(&conn, &pending_dir) {
+                    tracing::error!(
+                        "could not clear pending delete for {pending_dir} after row deletion \
+                         returned nothing: {clear_err}"
+                    );
+                }
+                return Err(format!("Wallpaper '{wallpaper_id}' is not in the library"));
+            }
+        }
+    };
     state.host.unmount_if(&wallpaper_id);
 
     let install_dir = PathBuf::from(&row.install_dir);
@@ -362,12 +451,10 @@ pub async fn library_delete_wallpaper(
     // Steam-managed folder the files stay, so the tombstone must stay too, or the next
     // sync resurrects the row.
     if removed.is_ok() && owned {
-        if let Some(dir) = &pending_dir {
-            if let Err(err) = db::remove_pending_delete_dir(&state.db.lock(), dir) {
-                tracing::warn!(
-                    "deleted {dir} but could not clear its pending-delete record: {err}"
-                );
-            }
+        if let Err(err) = db::remove_pending_delete_dir(&state.db.lock(), &pending_dir) {
+            tracing::warn!(
+                "deleted {pending_dir} but could not clear its pending-delete record: {err}"
+            );
         }
     }
     removed
@@ -386,8 +473,17 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
     let local_root = app_data_dir.join("wallpapers").join("local");
     for dir in dirs {
         let path = PathBuf::from(&dir);
-        let owned =
-            is_strictly_within(&path, &workshop_root) || is_direct_child(&path, &local_root);
+        // Canonical checks fail for a folder that is already gone; fall back to the lexical
+        // roots so a gone app-owned folder is still recognized (and its tombstone cleared
+        // below via the NotFound-tolerant removal) instead of being kept forever.
+        let owned = is_strictly_within(&path, &workshop_root)
+            || is_direct_child(&path, &local_root)
+            || lexically_within(&path, &workshop_root)
+            || lexically_direct_child(&path, &local_root);
+        if !path.exists() && owned {
+            let _ = db::remove_pending_delete_dir(conn, &dir);
+            continue;
+        }
         if !owned {
             // Steam-managed folder: never delete its files here, and keep the tombstone so
             // syncs/listings continue to hide the deleted row (see `library_delete_wallpaper`).
@@ -420,12 +516,13 @@ const DELETE_RETRY_DELAYS: &[Duration] = &[
 /// Before an install replaces `wallpaper_id`'s folder: switches every monitor showing it to
 /// photos and unmounts its files, then waits for the renderer to let go. Windows refuses to
 /// rename a folder while a file inside it is open or memory-mapped. Returns the monitors to
-/// give the wallpaper back to with [`reapply_wallpaper`].
+/// give the wallpaper back to with [`reapply_wallpaper`], each with the host generation and
+/// user-apply ticket captured *after* the release switch.
 pub(crate) async fn release_wallpaper_files(
     app: &AppHandle,
     state: &AppState,
     wallpaper_id: &str,
-) -> Vec<(String, crate::models::WallpaperSource)> {
+) -> Vec<(String, crate::models::WallpaperSource, u64, u64)> {
     // Each monitor's saved source (the wallpaper itself, or a playlist that is showing it).
     let saved = db::monitor_sources(&state.db.lock()).unwrap_or_default();
     let monitors: Vec<(String, crate::models::WallpaperSource)> = state
@@ -447,6 +544,13 @@ pub(crate) async fn release_wallpaper_files(
         tokio::time::sleep(DELETE_SETTLE).await;
     }
     monitors
+        .into_iter()
+        .map(|(id, source)| {
+            let generation = state.host.monitor(&id).map_or(0, |rt| rt.generation);
+            let ticket = crate::commands::monitor::apply_ticket(&id);
+            (id, source, generation, ticket)
+        })
+        .collect()
 }
 
 /// Gives each monitor its saved source back after [`release_wallpaper_files`].
@@ -454,19 +558,20 @@ pub(crate) async fn reapply_wallpaper(
     app: &AppHandle,
     state: &AppState,
     wallpaper_id: &str,
-    monitors: &[(String, crate::models::WallpaperSource)],
+    monitors: &[(String, crate::models::WallpaperSource, u64, u64)],
 ) {
     let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
         return;
     };
-    for (monitor_id, source) in monitors {
+    for (monitor_id, source, generation, ticket) in monitors {
         let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
-        // Only restore monitors still in the Photo API state the release left them in: a
-        // manual change made during the (possibly long) reinstall must not be clobbered.
-        let still_released = state
-            .host
-            .monitor(monitor_id)
-            .is_none_or(|rt| rt.source == crate::models::WallpaperSource::PhotoApi);
+        // Only restore monitors still exactly in the state the release left them in: same
+        // Photo API source, same host generation, and no user apply issued meanwhile. A
+        // manual switch made during the (possibly long) reinstall — even back to the
+        // Photo API the release itself chose — must not be clobbered.
+        let still_released = state.host.monitor(monitor_id).is_some_and(|rt| {
+            rt.source == crate::models::WallpaperSource::PhotoApi && rt.generation == *generation
+        }) && crate::commands::monitor::apply_ticket(monitor_id) == *ticket;
         if !still_released {
             continue;
         }

@@ -197,16 +197,19 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{emit, REMOTE_DISCONNECTED};
+    use super::{emit, CONSOLE_DISCONNECTED, REMOTE_DISCONNECTED};
+    use std::ffi::c_void;
     use std::sync::atomic::Ordering;
-    use windows::core::{w, PCWSTR};
+    use windows::core::{w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
     use windows::Win32::System::RemoteDesktop::{
+        ProcessIdToSessionId, WTSConnectState, WTSFreeMemory, WTSQuerySessionInformationW,
         WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
     };
     use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     unsafe extern "system" fn wndproc(
@@ -254,21 +257,56 @@ mod platform {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    /// Seeds the remote-session flag from the current system metric: this session already
-    /// running over Remote Desktop at startup hides the console desktop, exactly as after a
-    /// remote connect (see [`super::start`]). Locked / console-disconnected have no metric
-    /// equivalent; those states arrive as WTS events once registration succeeds, and the
-    /// retry loop below re-seeds this one on every attempt so a remote connect that happens
-    /// inside the retry window is still picked up.
+    /// Seeds the remote-session flag from the current system metric in *both* directions:
+    /// this session already running over Remote Desktop at startup hides the console
+    /// desktop, exactly as after a remote connect (see [`super::start`]), and a session
+    /// that is local again must clear it. Re-seeded on every registration retry below so a
+    /// connect/disconnect inside the retry window is still picked up.
     fn seed_remote_state() {
         // SAFETY: read-only system metric.
-        if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
-            REMOTE_DISCONNECTED.store(true, Ordering::Relaxed);
+        let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+        REMOTE_DISCONNECTED.store(remote, Ordering::Relaxed);
+    }
+
+    /// Seeds the console-disconnect flag from this session's WTS connect state (best
+    /// available at startup: fast-user-switching may already have disconnected the console
+    /// before we launch, and no event fires for a state that predates us).
+    ///
+    /// Residual: the *locked* state has no equivalent query among the enabled API surface
+    /// (`OpenInputDesktop` needs the `Win32_System_StationsAndDesktops` feature), and a
+    /// locked session still reports `WTSActive` here — lock state therefore arrives only
+    /// as a WTS event once registration below succeeds.
+    fn seed_console_state() {
+        // SAFETY: plain WTS queries; the returned buffer is freed with `WTSFreeMemory`.
+        unsafe {
+            let mut session_id: u32 = 0;
+            if ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id).is_err() {
+                return;
+            }
+            let mut buffer = PWSTR::null();
+            let mut bytes: u32 = 0;
+            if WTSQuerySessionInformationW(
+                None,
+                session_id,
+                WTSConnectState,
+                &mut buffer,
+                &mut bytes,
+            )
+            .is_ok()
+            {
+                // The buffer holds one `WTS_CONNECTSTATE_CLASS` (i32); 4 = WTSDisconnected.
+                if bytes >= 4 && !buffer.is_null() {
+                    let state = *(buffer.0 as *const i32);
+                    CONSOLE_DISCONNECTED.store(state == 4, Ordering::Relaxed);
+                }
+                WTSFreeMemory(buffer.0 as *mut c_void);
+            }
         }
     }
 
     pub fn seed_initial_state() {
         seed_remote_state();
+        seed_console_state();
     }
 
     pub fn start() {
@@ -306,23 +344,42 @@ mod platform {
                     REGISTER_NOTIFICATION_FLAGS(0), // DEVICE_NOTIFY_WINDOW_HANDLE == 0
                 );
                 // At login (autostart) Terminal Services may not be ready yet and this fails
-                // (RPC_S_INVALID_BINDING); without it lock/unlock is never seen. Retry for a
-                // minute: 0.5 s, 1 s, 2 s, 4 s ... capped at 8 s. Each attempt re-seeds the
-                // remote-session state so a connect inside the window is not missed merely
-                // because no event could be delivered yet.
+                // (RPC_S_INVALID_BINDING); without it lock/unlock is never seen. Retry until
+                // it succeeds — 0.5 s, 1 s, 2 s, 4 s ... capped at 8 s, indefinitely (a
+                // minute-long outage at login must not disable lock detection for the whole
+                // session). Each attempt re-seeds the remote/console state so a connect
+                // inside the retry window is not missed merely because no event could be
+                // delivered yet, and messages are pumped while waiting so display-power
+                // broadcasts registered above are not queued unhandled behind the retry.
                 let mut delay = std::time::Duration::from_millis(500);
                 let mut waited = std::time::Duration::ZERO;
                 while let Err(err) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
                     seed_remote_state();
-                    if waited >= std::time::Duration::from_secs(60) {
-                        tracing::warn!("lock/unlock detection unavailable: {err}");
-                        break;
+                    seed_console_state();
+                    if waited >= std::time::Duration::from_secs(60)
+                        && waited < std::time::Duration::from_secs(60) + delay
+                    {
+                        tracing::warn!(
+                            "lock/unlock detection still unavailable after 60s ({err}); \
+                             retrying in the background"
+                        );
                     }
-                    std::thread::sleep(delay);
+                    // Pump this thread's messages during the wait instead of sleeping
+                    // blind: `WM_POWERBROADCAST` display events must not stall behind the
+                    // retry loop.
+                    let deadline = std::time::Instant::now() + delay;
+                    let mut msg = MSG::default();
+                    while std::time::Instant::now() < deadline {
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            let _ = DispatchMessageW(&msg);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
                     waited += delay;
                     delay = (delay * 2).min(std::time::Duration::from_secs(8));
                 }
                 seed_remote_state();
+                seed_console_state();
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = DispatchMessageW(&msg);

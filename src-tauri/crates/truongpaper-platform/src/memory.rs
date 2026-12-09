@@ -37,7 +37,16 @@ pub fn resident_memory_bytes() -> anyhow::Result<u64> {
     let mut children: u64 = 0;
     let mut inaccessible = 0usize;
     let mut exited = 0usize;
-    for pid in descendant_pids(&process_parents()?, me) {
+    let snapshot = process_snapshot()?;
+    let parents: Vec<(u32, u32)> = snapshot.iter().map(|e| (e.pid, e.parent_pid)).collect();
+    for pid in descendant_pids(&parents, me) {
+        // Identity captured at snapshot time; a recycled pid opened below must
+        // present the same creation time or it is a different process entirely.
+        let expected_created = snapshot
+            .iter()
+            .find(|e| e.pid == pid)
+            .map(|e| e.created_100ns)
+            .unwrap_or(0);
         // SAFETY: the handle is closed below; a process that exited just fails to open.
         unsafe {
             let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -54,6 +63,19 @@ pub fn resident_memory_bytes() -> anyhow::Result<u64> {
                     continue;
                 }
             };
+            if expected_created != 0 {
+                match process_creation_100ns(h) {
+                    Ok(created) if created == expected_created => {}
+                    // Exited and the pid was recycled (or the creation time could
+                    // not be verified): never attribute another process's working
+                    // set to this descendant.
+                    _ => {
+                        exited += 1;
+                        let _ = CloseHandle(h);
+                        continue;
+                    }
+                }
+            }
             match working_set(h) {
                 Ok(bytes) => children += bytes,
                 Err(_) => {
@@ -93,16 +115,46 @@ unsafe fn working_set(h: windows::Win32::Foundation::HANDLE) -> anyhow::Result<u
     Ok(counters.WorkingSetSize as u64)
 }
 
-/// `(pid, parent pid)` of every running process. A failed snapshot is an error, never an
+/// One process from a snapshot: identity triple (pid, parent pid, creation
+/// time in 100ns units since 1601, 0 when it could not be read). Pids are
+/// recycled, so the creation time is the part that tells *which* process a
+/// pid referred to at snapshot time.
+#[cfg(target_os = "windows")]
+struct ProcessSnapshotEntry {
+    pid: u32,
+    parent_pid: u32,
+    created_100ns: u64,
+}
+
+/// Creation time of the process behind `h` as a single 100ns count, for
+/// comparison against the value captured in the snapshot.
+///
+/// # Safety
+/// `h` must be a valid process handle on the current call.
+#[cfg(target_os = "windows")]
+unsafe fn process_creation_100ns(h: windows::Win32::Foundation::HANDLE) -> anyhow::Result<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: all out-pointers valid for the call.
+    unsafe { GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user) }?;
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// Snapshot of every running process. A failed snapshot is an error, never an
 /// empty list: "no descendants found" and "could not look" must not be indistinguishable
 /// (the caller would silently under-report RAM).
 #[cfg(target_os = "windows")]
-fn process_parents() -> anyhow::Result<Vec<(u32, u32)>> {
+fn process_snapshot() -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let mut out = Vec::new();
     // SAFETY: snapshot handle closed below; the entry carries its own size.
     unsafe {
@@ -116,7 +168,25 @@ fn process_parents() -> anyhow::Result<Vec<(u32, u32)>> {
         let mut failure: Option<windows::core::Error> = None;
         if first.is_ok() {
             loop {
-                out.push((e.th32ProcessID, e.th32ParentProcessID));
+                // Capture the creation time now, while the snapshot entry is
+                // current: opening by pid later could hit a recycled pid, and
+                // this time is what the later open is verified against (0 =
+                // unreadable, e.g. a protected process; identity then falls
+                // back to the pid alone).
+                let created_100ns =
+                    match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
+                        Ok(h) => {
+                            let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
+                            let _ = CloseHandle(h);
+                            created
+                        }
+                        Err(_) => 0,
+                    };
+                out.push(ProcessSnapshotEntry {
+                    pid: e.th32ProcessID,
+                    parent_pid: e.th32ParentProcessID,
+                    created_100ns,
+                });
                 match Process32NextW(snap, &mut e) {
                     Ok(()) => {}
                     Err(err) => {

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { MonitorOff, Pause, Play, SkipForward } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
@@ -21,6 +21,7 @@ function usePlaybackInfo() {
       paused: monitor?.userPaused ?? false,
       autoPaused,
       kind: monitor?.activeSource.kind,
+      activeWallpaperId: monitor?.activeWallpaperId ?? null,
       canRotate: monitor?.activeSource.kind === 'photo_api' || monitor?.activeSource.kind === 'playlist',
       playlistName: monitor?.activeSource.kind === 'playlist'
         ? s.playlists.find((p) => monitor.activeSource.kind === 'playlist' && p.playlistId === monitor.activeSource.playlistId)?.name
@@ -38,14 +39,23 @@ const LoadErrors: React.FC = () => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const dismiss = useAppStore((s) => s.dismissWallpaperError);
   const apply = useAppStore((s) => s.applyMonitorSource);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const retry = (monitorId: string, wallpaperId: string | null) => {
+    if (retryingId) return;
     const monitor = monitors.find((m) => m.monitorId === monitorId);
     // The display's own source: for a playlist that is the playlist, not the item that failed
     // (re-applying only the item would take the display off its playlist).
     const source: WallpaperSource | undefined =
       monitor?.activeSource ?? (wallpaperId ? { kind: 'workshop', wallpaperId } : undefined);
-    dismiss(monitorId);
-    if (source) apply(monitorId, source).catch((err) => toast.error(err, 'Could not set wallpaper'));
+    if (!source) return;
+    // Keep the card until the retry settles: dismissing up front would lose it (and its
+    // error) even when the retry then fails. On success the card goes; on failure it
+    // stays so Try again remains available.
+    setRetryingId(monitorId);
+    apply(monitorId, source)
+      .then(() => dismiss(monitorId))
+      .catch((err) => toast.error(err, 'Could not set wallpaper'))
+      .finally(() => setRetryingId((current) => (current === monitorId ? null : current)));
   };
   return <>
     {Object.entries(wallpaperErrors).map(([monitorId, failure]) => (
@@ -53,6 +63,7 @@ const LoadErrors: React.FC = () => {
         title={wallpapers.find((w) => w.wallpaperId === failure.wallpaperId)?.title ?? 'Wallpaper'}
         message={failure.message}
         monitorName={monitors.length > 1 ? monitors.find((m) => m.monitorId === monitorId)?.name : undefined}
+        retrying={retryingId === monitorId}
         onRetry={() => retry(monitorId, failure.wallpaperId)} onDismiss={() => dismiss(monitorId)} />
     ))}
   </>;
@@ -68,15 +79,47 @@ export const PlaybackBar: React.FC = () => {
     setPending(true);
     void Promise.resolve(action()).finally(() => setPending(false));
   };
+  // "Next" stays pending until the display's item actually changes (the store's
+  // wallpaper://changed handling updates activeWallpaperId/title/preview), not merely
+  // until the enqueue call resolves — a fast ack would re-enable it before the next
+  // item is on screen and invites double-advances.
+  const [nextPending, setNextPending] = useState(false);
+  const nextSnapshotRef = useRef<{ monitorId?: string; activeWallpaperId: string | null; title: string; preview?: string } | null>(null);
+  useEffect(() => {
+    const snap = nextSnapshotRef.current;
+    if (!nextPending || !snap) return;
+    if (info.monitorId !== snap.monitorId || info.activeWallpaperId !== snap.activeWallpaperId
+      || info.title !== snap.title || info.preview !== snap.preview) {
+      nextSnapshotRef.current = null;
+      setNextPending(false);
+    }
+  }, [info, nextPending]);
+  const runNext = () => {
+    if (!info.monitorId || pending || nextPending) return;
+    const snap = { monitorId: info.monitorId, activeWallpaperId: info.activeWallpaperId, title: info.title, preview: info.preview };
+    nextSnapshotRef.current = snap;
+    setNextPending(true);
+    playbackNext(info.monitorId)
+      .catch((err) => {
+        toast.error(err, 'Could not go to the next one');
+        if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); }
+      });
+    // Failsafe: if the next item is identical (same title/preview/id), the change
+    // detection above can never fire — don't strand the button disabled forever.
+    window.setTimeout(() => {
+      if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); }
+    }, 8000);
+  };
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const none = info.kind === 'none';
   const state = none ? 'System wallpaper' : info.paused ? 'Paused' : info.autoPaused ? 'Auto-paused' : 'Playing';
   const removeWallpaper = () => {
-    if (!info.monitorId) return;
-    applyMonitorSource(info.monitorId, { kind: 'none' }).then(
+    if (!info.monitorId || pending || nextPending) return;
+    const monitorId = info.monitorId;
+    runOnce(() => applyMonitorSource(monitorId, { kind: 'none' }).then(
       () => toast.success(`${info.monitorName ?? 'This display'} now shows the system wallpaper`),
       (err) => toast.error(err, 'Could not remove the wallpaper'),
-    );
+    ));
   };
   const nextLabel = info.kind === 'playlist' ? 'Next in playlist' : 'Next photo';
   return (
@@ -91,7 +134,7 @@ export const PlaybackBar: React.FC = () => {
           </div>
         </div>
         {!info.canRotate && <span className="playback-hint" id="next-photo-hint">Next is for photos and playlists.</span>}
-        <button type="button" className="button playback-control" disabled={!info.monitorId || none}
+        <button type="button" className="button playback-control" disabled={!info.monitorId || none || pending || nextPending}
           title="Stop TruongPaper on this display and show the system wallpaper"
           onClick={removeWallpaper}>
           <MonitorOff size={14} />No wallpaper
@@ -102,10 +145,10 @@ export const PlaybackBar: React.FC = () => {
           onClick={() => { if (info.monitorId) runOnce(() => setPlaybackPaused(!info.paused, info.monitorId).catch((err) => toast.error(err, 'Could not change playback'))); }}>
           {info.paused ? <Play size={14} /> : <Pause size={14} />}{info.paused ? 'Resume' : 'Pause'}
         </button>
-        <button type="button" className="button playback-control" disabled={!info.canRotate || !info.monitorId || pending}
+        <button type="button" className="button playback-control" disabled={!info.canRotate || !info.monitorId || pending || nextPending}
           aria-describedby={info.canRotate ? undefined : 'next-photo-hint'}
-          aria-busy={pending}
-          onClick={() => { if (info.monitorId) runOnce(() => playbackNext(info.monitorId).catch((err) => toast.error(err, 'Could not go to the next one'))); }}>
+          aria-busy={pending || nextPending}
+          onClick={runNext}>
           {nextLabel}<SkipForward size={14} />
         </button>
       </footer>

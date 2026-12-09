@@ -13,12 +13,15 @@
 //! in the editor). Semantics implemented here:
 //! - `mode`: `"loop"` wraps, `"mirror"` ping-pongs, `"single"` plays once and holds the last key,
 //!   `"timeofday"` maps the local time of day onto the timeline length.
-//! - `startpaused`: the animation waits for a script `play()`, so it holds frame 0.
+//! - `startpaused`: the animation waits for a script `play()`, so it holds frame 0
+//!   (see [`Timeline::play`] / [`Timeline::pause`] / [`Timeline::set_frame`]).
 //! - Between keys the value follows a cubic Bezier through each key's `front` / `back` handle.
-//!   A handle's `y` is a value offset from its key; its `x` is a time-fraction offset from its
-//!   key toward the neighbouring key (front positive, back negative). Disabled handles lie on
-//!   the straight line between the keys, which makes the segment linear. The curve parameter
-//!   is solved numerically for the segment's time fraction.
+//!   In WE's stored form a handle's `x` spans half a segment (front control at
+//!   `0.5 * front_x`, back control at `1 + 0.5 * back_x`) and its `y` is a value offset
+//!   from its key. A disabled handle is stored as `(0, 0)` at its key, so the control
+//!   point is the key point itself. The curve parameter is solved numerically for the
+//!   segment's time fraction. A key flagged `step` holds the previous key's value until
+//!   its own frame, then jumps.
 //! - `wraploop`: a looping segment blends the last key back into the first across the wrap.
 //! - `relative` (timeline option or per-key): key values are offsets from the property's bound
 //!   base value, applied by [`Timeline::sample_with_base`].
@@ -35,6 +38,24 @@ struct Key {
     back_y: f32,
     back_enabled: bool,
     relative: bool,
+    /// `step` key: the segment ending here holds the previous value until this frame.
+    step: bool,
+}
+
+/// Play/pause clock state (interior mutability so the `&self` sampling API can
+/// support script `play()`/`pause()`/`setFrame()` after a `startpaused` load).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PlayState {
+    playing: bool,
+    /// Once play/pause/set_frame has been called, sampling is stateful-clock based
+    /// instead of a pure function of the seconds argument.
+    stateful: bool,
+    /// Effective seconds currently shown while paused (frozen).
+    frozen: f32,
+    /// Accumulated effective seconds while playing.
+    offset: f32,
+    /// Last `seconds` argument seen (NaN before the first sample).
+    last: f32,
 }
 
 impl Key {
@@ -51,6 +72,7 @@ impl Key {
             back_y: 0.0,
             back_enabled: false,
             relative: false,
+            step: false,
         }
     }
 }
@@ -75,6 +97,7 @@ pub struct Timeline {
     pub relative: bool,
     /// Loop mode blends the last key back into the first instead of jumping.
     pub wrap_loop: bool,
+    play_state: std::cell::Cell<PlayState>,
 }
 
 fn handle_parts(v: Option<&Value>) -> (bool, f32, f32) {
@@ -115,6 +138,7 @@ impl Timeline {
                             back_y,
                             back_enabled,
                             relative: k.get("relative").and_then(Value::as_bool).unwrap_or(false),
+                            step: k.get("step").and_then(Value::as_bool).unwrap_or(false),
                         })
                     })
                     .filter(|k| {
@@ -177,17 +201,65 @@ impl Timeline {
         };
         let relative = bool_option(opts, "relative") || bool_option(Some(anim), "relative");
         let wrap_loop = bool_option(opts, "wraploop") || bool_option(Some(anim), "wraploop");
+        let explicit_length = num("length");
+        let length = explicit_length.unwrap_or_else(|| last_key.max(1.0));
+        let start_paused = opts
+            .and_then(|o| o.get("startpaused"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut channels = channels;
+        // WE wraploop load fix-up (only with an explicit length, which defines the
+        // wrap point): drop keys past the length, make the key at the length carry
+        // the first key's value, and give that synthetic/overwritten end key a back
+        // handle of `-first.front` so the wrap segment is continuous.
+        if wrap_loop {
+            if let Some(len) = explicit_length {
+                for keys in &mut channels {
+                    if keys.first().is_none_or(|k| k.value.is_nan()) {
+                        continue;
+                    }
+                    let original = keys.clone();
+                    keys.retain(|k| k.frame <= len);
+                    if keys.is_empty() {
+                        *keys = original;
+                        continue;
+                    }
+                    let first = keys[0];
+                    match keys.last_mut() {
+                        Some(last) if last.frame == len => {
+                            last.value = first.value;
+                            last.back_x = -first.front_x;
+                            last.back_y = -first.front_y;
+                            last.back_enabled = first.front_enabled;
+                        }
+                        _ => {
+                            let mut synthetic = first;
+                            synthetic.frame = len;
+                            synthetic.value = first.value;
+                            synthetic.back_x = -first.front_x;
+                            synthetic.back_y = -first.front_y;
+                            synthetic.back_enabled = first.front_enabled;
+                            keys.push(synthetic);
+                        }
+                    }
+                }
+            }
+        }
         Some(Self {
             channels,
             fps: num("fps").unwrap_or(30.0),
-            length: num("length").unwrap_or(last_key.max(1.0)),
+            length,
             mode,
-            start_paused: opts
-                .and_then(|o| o.get("startpaused"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            start_paused,
             relative,
             wrap_loop,
+            play_state: std::cell::Cell::new(PlayState {
+                playing: !start_paused,
+                stateful: false,
+                frozen: 0.0,
+                offset: 0.0,
+                last: f32::NAN,
+            }),
         })
     }
 
@@ -196,15 +268,99 @@ impl Timeline {
         self.frame_at_wall(seconds, None)
     }
 
-    /// Like [`Self::frame_at`], with an explicit wall-clock seconds-of-day for
-    /// `TimeOfDay` timelines (the scene host passes its local clock when it has one).
-    pub fn frame_at_wall(&self, seconds: f32, wall_seconds_of_day: Option<f32>) -> f32 {
-        if self.start_paused {
-            return 0.0;
+    /// Starts (or resumes) playback — the script `play()` counterpart for a
+    /// `startpaused` timeline. Resuming continues from the frozen frame; callers
+    /// are expected to sample regularly (as `step_animations` does each frame).
+    pub fn play(&self) {
+        let mut s = self.play_state.get();
+        s.stateful = true;
+        s.playing = true;
+        self.play_state.set(s);
+    }
+
+    /// Freezes playback at the currently shown frame (script `pause()`).
+    pub fn pause(&self) {
+        let mut s = self.play_state.get();
+        s.stateful = true;
+        s.playing = false;
+        s.frozen = s.offset;
+        self.play_state.set(s);
+    }
+
+    /// Whether the timeline clock is currently advancing.
+    pub fn is_playing(&self) -> bool {
+        self.play_state.get().playing
+    }
+
+    /// Jumps to `frame` and holds it there (script `setFrame()`), until [`Self::play`].
+    pub fn set_frame(&self, frame: f32) {
+        let mut s = self.play_state.get();
+        s.stateful = true;
+        s.playing = false;
+        s.frozen = if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
+            (frame.max(0.0) / self.fps).min(86_400.0 * 365.0)
+        } else {
+            0.0
+        };
+        s.offset = s.frozen;
+        self.play_state.set(s);
+    }
+
+    /// Effective elapsed seconds for sampling, honouring the play-state clock.
+    /// Before any play/pause/set_frame call this is the legacy stateless mapping
+    /// (`seconds` itself, or 0 for a start-paused timeline) while still tracking
+    /// the last-seen seconds so a later `play()` resumes smoothly.
+    fn effective_seconds(&self, seconds: f32) -> f32 {
+        let mut s = self.play_state.get();
+        if !s.stateful {
+            if seconds.is_finite() {
+                s.last = seconds;
+                if s.playing {
+                    s.offset = seconds.max(0.0);
+                    s.frozen = s.offset;
+                }
+            }
+            let effective = if s.playing { seconds } else { s.frozen };
+            self.play_state.set(s);
+            return effective;
         }
+        if !seconds.is_finite() {
+            return s.frozen;
+        }
+        if s.last.is_finite() {
+            if s.playing {
+                // Clamp the accumulated clock to the f32 range: a huge `seconds`
+                // delta must not overflow the f32 offset to infinity.
+                s.offset = (s.offset as f64 + (seconds - s.last).max(0.0) as f64)
+                    .clamp(0.0, f32::MAX as f64) as f32;
+                s.frozen = s.offset;
+            }
+        } else if s.playing {
+            s.offset =
+                (s.frozen as f64 + seconds.max(0.0) as f64).clamp(0.0, f32::MAX as f64) as f32;
+            s.frozen = s.offset;
+        }
+        s.last = seconds;
+        self.play_state.set(s);
+        s.frozen
+    }
+
+    /// Like [`Self::frame_at`], with an explicit wall-clock seconds-of-day for
+    /// `TimeOfDay` timelines (the scene host passes its local clock when it has
+    /// one; otherwise the local system clock is used).
+    pub fn frame_at_wall(&self, seconds: f32, wall_seconds_of_day: Option<f32>) -> f32 {
         let len = self.length.max(f32::EPSILON);
         match self.mode {
             TimelineMode::TimeOfDay => {
+                let s = self.play_state.get();
+                if !s.playing {
+                    // Start-paused (never played) or explicitly paused/set: hold.
+                    return if s.stateful {
+                        (s.frozen * self.fps).clamp(0.0, len)
+                    } else {
+                        0.0
+                    };
+                }
                 let secs = wall_seconds_of_day
                     .filter(|s| s.is_finite())
                     .map(|s| s.rem_euclid(86_400.0))
@@ -212,10 +368,11 @@ impl Timeline {
                 (secs / 86_400.0 * len).clamp(0.0, len)
             }
             _ => {
-                if !seconds.is_finite() {
+                let effective = self.effective_seconds(seconds);
+                if !effective.is_finite() {
                     return 0.0;
                 }
-                let f = seconds.max(0.0) * self.fps;
+                let f = effective.max(0.0) * self.fps;
                 match self.mode {
                     TimelineMode::Single => f.min(len),
                     TimelineMode::Loop => f.rem_euclid(len),
@@ -268,14 +425,13 @@ impl Timeline {
     }
 }
 
-/// UTC seconds of day. The crate has no local-timezone plumbing, so `TimeOfDay`
-/// timelines sampled through [`Timeline::frame_at`] follow UTC; hosts with a local
-/// clock should pass it via [`Timeline::frame_at_wall`].
+/// Local seconds of day via the system timezone (chrono `Local`), used when a
+/// `TimeOfDay` timeline is sampled without an explicit wall clock. Hosts with
+/// their own clock can still pass it via [`Timeline::frame_at_wall`].
 fn system_time_of_day_seconds() -> f32 {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => (d.as_secs() % 86_400) as f32 + d.subsec_nanos() as f32 / 1e9,
-        Err(_) => 0.0,
-    }
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    (now.hour() * 3600 + now.minute() * 60 + now.second()) as f32 + now.nanosecond() as f32 / 1e9
 }
 
 fn effective_value(k: &Key, base: f64, timeline_relative: bool) -> f64 {
@@ -366,22 +522,32 @@ fn sample_segment(a: &Key, b: &Key, frame: f64, base: f64, timeline_relative: bo
     if span <= 0.0 || !span.is_finite() {
         return clamp_f32(v3);
     }
+    // A `step` end key holds the previous value until its frame, then jumps.
+    if b.step && frame < b_frame {
+        return clamp_f32(v0);
+    }
     let t = ((frame - a_frame) / span).clamp(0.0, 1.0);
     // Control points in (time-fraction, value) space. All arithmetic is f64 so
     // `value + handle` cannot overflow f32 the way the old f32 sum could; a non-finite
     // result falls back to the linear interpolation between the keys.
+    // WE stores handle x over a half segment: front control at `0.5 * front_x`,
+    // back control at `1 + 0.5 * back_x`. A disabled handle is stored `(0, 0)` at
+    // its key, so its control point is the key point (time 0/1, key value).
     let (x1, y1) = if a.front_enabled {
-        ((a.front_x as f64).clamp(-2.0, 3.0), v0 + a.front_y as f64)
+        (
+            (a.front_x as f64 * 0.5).clamp(-2.0, 3.0),
+            v0 + a.front_y as f64,
+        )
     } else {
-        (1.0 / 3.0, v0 + (v3 - v0) / 3.0)
+        (0.0, v0)
     };
     let (x2, y2) = if b.back_enabled {
         (
-            (1.0 + b.back_x as f64).clamp(-2.0, 3.0),
+            (1.0 + b.back_x as f64 * 0.5).clamp(-2.0, 3.0),
             v3 + b.back_y as f64,
         )
     } else {
-        (2.0 / 3.0, v3 + (v0 - v3) / 3.0)
+        (1.0, v3)
     };
     let s = solve_bezier_param(0.0, x1, x2, 1.0, t);
     let y = cubic(v0, y1, y2, v3, s);
@@ -478,8 +644,10 @@ mod tests {
             r#"{{ {keys}, "options": {{ "fps": 10, "length": 10, "mode": "mirror" }} }}"#
         ));
         assert!((mi.sample(1.5)[0] - 5.0).abs() < 1e-3);
-        // No handles: disabled Bezier handles lie on the line, so the segment is linear
-        // (frame 2 of 0->10 over frames 0..10 is 2.0, not the old smoothstep 1.04).
+        // No handles: WE stores disabled handles as (0, 0) at their keys, so both
+        // control points sit on the keys; x and y then share the same easing in the
+        // curve parameter, which cancels — the segment is still linear in time
+        // (frame 2 of 0->10 over frames 0..10 is 2.0).
         assert!((mi.sample(1.8)[0] - 2.0).abs() < 1e-3);
     }
 
@@ -597,6 +765,54 @@ mod tests {
             t.sample(0.5).iter().all(|v| v.is_finite()),
             "{:?}",
             t.sample(0.5)
+        );
+    }
+
+    #[test]
+    fn step_key_holds_the_previous_value_until_its_frame() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 3 }, { "frame": 10, "value": 7, "step": true },
+                         { "frame": 20, "value": 7 } ],
+            "options": { "fps": 10, "length": 20, "mode": "single" } }"#,
+        );
+        assert_eq!(t.sample(0.5), vec![3.0]);
+        assert_eq!(t.sample(0.99), vec![3.0]);
+        assert_eq!(t.sample(1.0), vec![7.0]);
+    }
+
+    #[test]
+    fn play_resumes_a_start_paused_timeline_from_frame_zero() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 30, "value": 1 } ],
+            "options": { "fps": 30, "length": 150, "mode": "single", "startpaused": true } }"#,
+        );
+        assert_eq!(t.sample(10.0), vec![0.0]);
+        assert!(!t.is_playing());
+        t.play();
+        assert!(t.is_playing());
+        // Half a second of playback from the frozen frame 0.
+        let v = t.sample(10.5)[0];
+        assert!((v - 0.5).abs() < 1e-3, "{v}");
+        t.pause();
+        assert_eq!(t.sample(20.0), vec![0.5]);
+        t.set_frame(0.0);
+        assert_eq!(t.sample(25.0), vec![0.0]);
+    }
+
+    #[test]
+    fn wraploop_load_fixup_synthesises_the_length_key() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 10 },
+                         { "frame": 99, "value": 99 } ],
+            "options": { "fps": 10, "length": 20, "mode": "loop", "wraploop": true } }"#,
+        );
+        // Frame 19 is 90% from the last real key (10 at frame 10) back to the
+        // synthetic length key (first value 0 at frame 20); the frame-99 key was
+        // dropped at load.
+        assert!(
+            (t.sample(1.9)[0] - 1.0).abs() < 1e-3,
+            "{}",
+            t.sample(1.9)[0]
         );
     }
 

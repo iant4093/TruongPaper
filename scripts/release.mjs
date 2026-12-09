@@ -135,6 +135,15 @@ const build = spawnSync(process.execPath, [tauriCli, 'build', ...args], { cwd: r
 if (build.error) fail(`Failed to run the Tauri build: ${build.error.message}`);
 if (build.status !== 0) process.exit(build.status ?? 1);
 
+// Tauri writes builds for an explicit (or TAURI_ENV_TARGET_TRIPLE) triple
+// under target/<triple>/release/ and native host builds under target/release/.
+// Key the release dir on the resolved triple's SOURCE — the same rule
+// verify-depotdownloader.mjs uses — not on whether --target was typed: an
+// env-supplied triple with no --target flag must not look in target/release/.
+const targetReleaseDir = (targetArg ?? process.env.TAURI_ENV_TARGET_TRIPLE)
+  ? join(root, 'src-tauri', 'target', targetTriple, 'release')
+  : join(root, 'src-tauri', 'target', 'release');
+
 // 2b. Catch signing/runtime failures in the actual bundled downloader before delivery.
 // verify-depotdownloader.mjs re-checks the pinned SHA-256 before executing anything.
 // Tauri writes cross-target (--target) builds under target/<triple>/release/
@@ -146,17 +155,12 @@ execFileSync(process.execPath, [join(root, 'scripts', 'verify-depotdownloader.mj
   env: {
     ...process.env,
     TAURI_ENV_TARGET_TRIPLE: targetTriple,
-    TRUONGPAPER_PACKAGED_RELEASE_DIR: targetArg
-      ? join(root, 'src-tauri', 'target', targetTriple, 'release')
-      : join(root, 'src-tauri', 'target', 'release'),
+    TRUONGPAPER_PACKAGED_RELEASE_DIR: targetReleaseDir,
   },
 });
 
 // 3. latest.json — upload it plus the (version-named) archive next to it to GitHub release v<version>.
-// Tauri writes cross-target builds under target/<triple>/release/, native ones under target/release/.
-const bundleDir = targetArg
-  ? join(root, 'src-tauri', 'target', targetTriple, 'release', 'bundle')
-  : join(root, 'src-tauri', 'target', 'release', 'bundle');
+const bundleDir = join(targetReleaseDir, 'bundle');
 const downloadBase = endpoint.includes('/releases/latest/download/')
   ? endpoint.replace(/\/releases\/latest\/download\/.*$/, `/releases/download/v${version}/`)
   : '';
@@ -172,7 +176,10 @@ for (const sub of ['macos', 'nsis', 'msi', 'appimage']) {
   const dir = join(bundleDir, sub);
   if (!existsSync(dir)) continue;
   for (const f of readdirSync(dir)) {
-    if (f.endsWith('.sig')) archives.push({ file: f.slice(0, -4), dir, sig: readFileSync(join(dir, f), 'utf8').trim() });
+    if (f.endsWith('.sig')) {
+      const sigPath = join(dir, f);
+      archives.push({ file: f.slice(0, -4), dir, sig: readFileSync(sigPath, 'utf8').trim(), sigMtime: statSync(sigPath).mtimeMs });
+    }
   }
 }
 if (!archives.length) {
@@ -204,6 +211,15 @@ if (pickMtime < startedAt) {
   fail(
     `Signed archive ${pick.file} predates this build (modified ${new Date(pickMtime).toISOString()}); ` +
       'refusing to publish a stale artifact. Delete old bundle output and rebuild.',
+  );
+}
+// The .sig is half of the published artifact (it lands in latest.json): a
+// fresh archive beside a stale signature would publish the old signature
+// for the new archive, so it gets the same mtime freshness gate.
+if (pick.sigMtime < startedAt) {
+  fail(
+    `Signature ${pick.file}.sig predates this build (modified ${new Date(pick.sigMtime).toISOString()}); ` +
+      'refusing to publish a stale signature. Delete old bundle output and rebuild.',
   );
 }
 // Versioned archive name so artifacts from different releases cannot collide

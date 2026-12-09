@@ -264,11 +264,19 @@ impl AtlasPacker {
             let id = f.image_id.clamp(0, self.n as i32 - 1) as u32;
             let (x, y) = (f.x, f.y);
             let (nx, ny) = (floor_div(x), floor_div(y));
-            // Axis endpoints keep their floored edges: width = floored right - floored origin.
+            // Floor all four mapped corners, not just the axis endpoints: for a
+            // rotated/sheared frame the far corner (origin + both axes) must land
+            // on its own floored position, or the implied far corner drifts by a
+            // scaled pixel into the slot padding. The axis endpoints keep their
+            // floored edges; any far-corner residual is absorbed by the V axis.
             let width = floor_div(x + f.width) - nx;
             let width_y = floor_div(y + f.width_y) - ny;
             let height_x = floor_div(x + f.height_x) - nx;
             let height = floor_div(y + f.height) - ny;
+            let far_x = floor_div(x + f.width + f.height_x) - nx;
+            let far_y = floor_div(y + f.width_y + f.height) - ny;
+            let height_x = height_x + (far_x - (width + height_x));
+            let width_y = width_y + (far_y - (height + width_y));
             f.x = nx + (id % self.cols * self.sw) as f32;
             f.y = ny + (id / self.cols * self.sh) as f32;
             f.width = width;

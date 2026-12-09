@@ -10,12 +10,17 @@
 use crate::accent::{abgr, accent_palette, accent_palette_bytes, argb};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, WPARAM,
+    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, LPARAM, WPARAM,
 };
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD,
-    RRF_RT_ANY,
+    REG_VALUE_TYPE, RRF_RT_ANY,
 };
+
+/// Serializes the whole snapshot/write/rollback sequence: concurrent callers
+/// must not interleave (one caller's rollback could restore over another
+/// caller's fresh writes).
+static SET_ACCENT_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
@@ -45,13 +50,17 @@ fn set_dword(key: PCWSTR, name: PCWSTR, value: u32) -> Result<(), String> {
 }
 
 fn set_binary(key: PCWSTR, name: PCWSTR, value: &[u8]) -> Result<(), String> {
+    set_binary_typed(key, name, value, REG_BINARY.0)
+}
+
+fn set_binary_typed(key: PCWSTR, name: PCWSTR, value: &[u8], reg_type: u32) -> Result<(), String> {
     // SAFETY: `value` outlives the call and its length is passed.
     let status = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             key,
             name,
-            REG_BINARY.0,
+            reg_type,
             Some(value.as_ptr().cast()),
             value.len() as u32,
         )
@@ -64,33 +73,47 @@ fn set_binary(key: PCWSTR, name: PCWSTR, value: &[u8]) -> Result<(), String> {
 }
 
 /// Previous raw value of one registry entry, snapshotted before any write so a
-/// failed `set_accent_color` can be rolled back best-effort.
+/// failed `set_accent_color` can be rolled back best-effort. The registry type
+/// is captured alongside the bytes so rollback restores the exact original
+/// type (a 512-byte cap that silently truncated or retyped values could not).
 enum PrevValue {
-    Bytes(Vec<u8>),
+    Bytes { reg_type: u32, bytes: Vec<u8> },
     Missing,
     Unreadable,
 }
 
+/// Snapshot buffer size: accent values are a few dozen bytes; 4 KiB covers any
+/// plausible multi-string a future value might hold without an unbounded read.
+const SNAPSHOT_CAP: usize = 4096;
+
 fn snapshot_value(key: PCWSTR, name: PCWSTR) -> PrevValue {
-    let mut buf = vec![0u8; 512];
+    let mut buf = vec![0u8; SNAPSHOT_CAP];
     let mut len = buf.len() as u32;
-    // SAFETY: `buf`/`len` outlive the call; sizes are passed alongside.
+    let mut value_type = REG_VALUE_TYPE(0);
+    // SAFETY: `buf`/`len`/`value_type` outlive the call; sizes are passed alongside.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             key,
             name,
             RRF_RT_ANY,
-            None,
+            Some(&mut value_type),
             Some(buf.as_mut_ptr().cast()),
             Some(&mut len),
         )
     };
     if status == ERROR_SUCCESS {
         buf.truncate((len as usize).min(buf.len()));
-        PrevValue::Bytes(buf)
+        PrevValue::Bytes {
+            reg_type: value_type.0,
+            bytes: buf,
+        }
     } else if status == ERROR_FILE_NOT_FOUND {
         PrevValue::Missing
+    } else if status == ERROR_MORE_DATA {
+        // Value larger than the snapshot cap: the previous value is unknown,
+        // so it must not be overwritten unrestored.
+        PrevValue::Unreadable
     } else {
         PrevValue::Unreadable
     }
@@ -118,13 +141,13 @@ impl AccentEntry {
     /// Best-effort restore of this entry's previous value (errors logged, not fatal).
     fn rollback(&self, prev: &PrevValue) {
         let result = match prev {
-            PrevValue::Bytes(bytes) => match &self.value {
-                NewValue::Dword(_) if bytes.len() == 4 => set_dword(
+            PrevValue::Bytes { reg_type, bytes } => match &self.value {
+                NewValue::Dword(_) if *reg_type == REG_DWORD.0 && bytes.len() == 4 => set_dword(
                     self.key,
                     self.name,
-                    u32::from_le_bytes(bytes.try_into().unwrap()),
+                    u32::from_le_bytes(bytes.clone().try_into().unwrap()),
                 ),
-                _ => set_binary(self.key, self.name, bytes),
+                _ => set_binary_typed(self.key, self.name, bytes, *reg_type),
             },
             PrevValue::Missing => {
                 // SAFETY: plain registry value deletion by key/name constants.
@@ -182,6 +205,8 @@ fn broadcast_setting_change() -> Result<(), String> {
 /// broadcast) fails, the touched values are rolled back best-effort before the
 /// error is returned, so the user's accent is never left half-updated.
 pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
+    // Serialize snapshot/write/rollback as one unit (see SET_ACCENT_LOCK).
+    let _guard = SET_ACCENT_LOCK.lock();
     let palette = accent_palette(rgb);
     // Disable "pick accent from my background automatically" FIRST and propagate failure:
     // if it stays on, Windows may overwrite the accent below from its own wallpaper, so a
@@ -227,6 +252,14 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
         .iter()
         .map(|e| snapshot_value(e.key, e.name))
         .collect();
+    // An unreadable previous value (including one larger than the snapshot
+    // cap) could not be restored on rollback, so fail before any write
+    // instead of overwriting it unrestored.
+    if previous.iter().any(|p| matches!(p, PrevValue::Unreadable)) {
+        return Err(
+            "could not snapshot a current accent value; refusing to overwrite it".to_string(),
+        );
+    }
     let attempt = || -> Result<(), String> {
         for entry in &entries {
             entry.write_new()?;
@@ -236,6 +269,11 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
     if let Err(err) = attempt() {
         for (entry, prev) in entries.iter().zip(&previous) {
             entry.rollback(prev);
+        }
+        // Rollback changed the values back: tell Explorer/apps to reload the
+        // restored accent (best-effort; the original error is returned).
+        if let Err(rb_err) = broadcast_setting_change() {
+            tracing::warn!("accent rollback rebroadcast failed: {rb_err}");
         }
         return Err(err);
     }

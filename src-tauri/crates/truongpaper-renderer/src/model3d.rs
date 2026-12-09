@@ -5,8 +5,8 @@
 //! (`layer_pass_matrices`); this module only owns the GPU side: mesh buffers, pipelines (keyed by
 //! blend/cull/depth state), the shared scene-sized depth target and the shader.
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
@@ -49,6 +49,15 @@ pub struct ModelMaterial {
 
 /// `a * b` computed in f64 and saturated to the finite f32 range (two large finite
 /// material constants must not multiply to an infinite emissive/tint uniform).
+/// Non-finite -> 0, otherwise clamped to the finite f32 range (in f64).
+fn saturated_finite(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        (v as f64).clamp(f32::MIN as f64, f32::MAX as f64) as f32
+    }
+}
+
 fn saturated_mul(a: f32, b: f32) -> f32 {
     let v = a as f64 * b as f64;
     if v.is_nan() {
@@ -70,7 +79,7 @@ fn floats(v: &Value) -> Option<Vec<f32>> {
         }
     };
     match v {
-        Value::Number(n) => finite(vec![*n as f32]),
+        Value::Number(n) | Value::BigNumber(n, _) => finite(vec![*n as f32]),
         Value::String(s) => finite(
             s.split_whitespace()
                 .map(|t| t.parse().ok())
@@ -184,20 +193,35 @@ pub struct GpuModel {
 }
 
 struct DepthTarget {
-    view: wgpu::TextureView,
+    // The texture (not a view): `TextureView` is not `Clone` in this wgpu, and a
+    // fresh view is created per draw from the retained texture.
+    texture: wgpu::Texture,
     width: u32,
     height: u32,
 }
 
-/// Shared 3D state: shader, bind-group layout, pipelines and the scene-sized depth buffer.
+/// Most per-size depth targets retained at once (the initial scene size plus a
+/// few group-target sizes); older sizes are evicted FIFO.
+const MAX_DEPTH_TARGETS: usize = 8;
+
+/// Per-size depth targets plus which sizes have been cleared this frame.
+#[derive(Default)]
+struct DepthCache {
+    targets: HashMap<(u32, u32), DepthTarget>,
+    order: Vec<(u32, u32)>,
+    cleared: HashSet<(u32, u32)>,
+}
+
+/// Shared 3D state: shader, bind-group layout, pipelines and the depth buffers
+/// (one per colour-target size the models are drawn into).
 pub struct ModelResources {
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     color_format: wgpu::TextureFormat,
-    depth: DepthTarget,
-    clear_pending: Cell<bool>,
+    initial_depth_size: (u32, u32),
+    depth_cache: RefCell<DepthCache>,
 }
 
 const SHADER: &str = r#"
@@ -306,14 +330,21 @@ impl ModelResources {
             label: Some("model3d_shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
+        let initial_depth_size = (width.max(1), height.max(1));
+        let mut depth_cache = DepthCache::default();
+        depth_cache.targets.insert(
+            initial_depth_size,
+            Self::create_depth(device, width, height),
+        );
+        depth_cache.order.push(initial_depth_size);
         Self {
             bgl,
             sampler,
             shader,
             pipelines: HashMap::new(),
             color_format,
-            depth: Self::create_depth(device, width, height),
-            clear_pending: Cell::new(true),
+            initial_depth_size,
+            depth_cache: RefCell::new(depth_cache),
         }
     }
 
@@ -334,20 +365,63 @@ impl ModelResources {
             view_formats: &[],
         });
         DepthTarget {
-            view: tex.create_view(&wgpu::TextureViewDescriptor::default()),
+            texture: tex,
             width,
             height,
         }
     }
 
-    /// Depth buffer extent; it must match the color target it is drawn with.
+    /// Depth buffer extent for [`Self::draw`]; it must match the color target it
+    /// is drawn with. Prefer [`Self::draw_sized`] for non-scene-sized targets.
     pub fn depth_size(&self) -> (u32, u32) {
-        (self.depth.width, self.depth.height)
+        self.initial_depth_size
     }
 
-    /// Call once per frame before the first model draw: the next draw clears depth.
+    /// Call once per frame before the first model draw: the next draw of each
+    /// size clears its depth target.
     pub fn begin_frame(&self) {
-        self.clear_pending.set(true);
+        if let Ok(mut cache) = self.depth_cache.try_borrow_mut() {
+            cache.cleared.clear();
+        }
+    }
+
+    /// Returns the depth view for `size` and whether this frame's first draw at
+    /// that size must clear it. Creates the target when a device is given.
+    fn depth_for(
+        &self,
+        device: Option<&wgpu::Device>,
+        size: (u32, u32),
+    ) -> Option<(wgpu::TextureView, bool)> {
+        let mut cache = self.depth_cache.try_borrow_mut().ok()?;
+        let created = if cache.targets.contains_key(&size) {
+            false
+        } else {
+            let device = device?;
+            // Evict FIFO (never the initial scene size) to bound retained memory.
+            while cache.order.len() >= MAX_DEPTH_TARGETS {
+                let Some(at) = cache
+                    .order
+                    .iter()
+                    .position(|&s| s != self.initial_depth_size && s != size)
+                else {
+                    break;
+                };
+                let evicted = cache.order.remove(at);
+                cache.targets.remove(&evicted);
+                cache.cleared.remove(&evicted);
+            }
+            cache
+                .targets
+                .insert(size, Self::create_depth(device, size.0, size.1));
+            cache.order.push(size);
+            true
+        };
+        let first_this_frame = cache.cleared.insert(size);
+        let view = cache.targets.get(&size).map(|t| {
+            t.texture
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        })?;
+        Some((view, created || first_this_frame))
     }
 
     fn ensure_pipeline(&mut self, device: &wgpu::Device, key: PipelineKey) {
@@ -542,12 +616,61 @@ impl ModelResources {
         }
     }
 
-    /// Draws `model` into `color` (the scene target), depth-testing against the shared buffer.
+    /// Draws `model` into `color` (sized `color_size`, e.g. a group target),
+    /// depth-testing against that size's cached depth buffer. This is the
+    /// size-aware entry point; a single shared depth buffer for every colour
+    /// view mismatches the attachment size whenever the view is not scene-sized.
+    pub fn draw_sized(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        color_size: (u32, u32),
+        model: &GpuModel,
+        frame: &ModelFrame,
+    ) {
+        self.draw_inner(
+            Some(device),
+            queue,
+            encoder,
+            color,
+            (color_size.0.max(1), color_size.1.max(1)),
+            model,
+            frame,
+        );
+    }
+
+    /// Draws `model` into `color` (the scene target), depth-testing against the
+    /// shared buffer of [`Self::depth_size`]. For differently-sized targets use
+    /// [`Self::draw_sized`].
     pub fn draw(
         &self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
+        model: &GpuModel,
+        frame: &ModelFrame,
+    ) {
+        self.draw_inner(
+            None,
+            queue,
+            encoder,
+            color,
+            self.initial_depth_size,
+            model,
+            frame,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inner(
+        &self,
+        device: Option<&wgpu::Device>,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        color_size: (u32, u32),
         model: &GpuModel,
         frame: &ModelFrame,
     ) {
@@ -563,7 +686,14 @@ impl ModelResources {
             model: frame.model.to_cols_array_2d(),
             tint: tint.to_array(),
             emissive: [m.emissive.x, m.emissive.y, m.emissive.z, f32::from(m.lit)],
-            ambient: frame.ambient.extend(0.0).to_array(),
+            // Saturated: an ambient sum that overflowed f32 at the caller (or was
+            // handed in inf/NaN directly) must not upload a non-finite uniform.
+            ambient: [
+                saturated_finite(frame.ambient.x),
+                saturated_finite(frame.ambient.y),
+                saturated_finite(frame.ambient.z),
+                0.0,
+            ],
             light_dir: frame.light_dir.extend(0.0).to_array(),
             light_color: frame.light_color.extend(0.0).to_array(),
         };
@@ -575,7 +705,10 @@ impl ModelResources {
         if model.index_count == 0 {
             return;
         }
-        let depth_load = if self.clear_pending.replace(false) {
+        let Some((depth_view, clear_depth)) = self.depth_for(device, color_size) else {
+            return;
+        };
+        let depth_load = if clear_depth {
             wgpu::LoadOp::Clear(1.0)
         } else {
             wgpu::LoadOp::Load
@@ -591,7 +724,7 @@ impl ModelResources {
                 },
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.depth.view,
+                view: &depth_view,
                 depth_ops: Some(wgpu::Operations {
                     load: depth_load,
                     store: wgpu::StoreOp::Store,

@@ -160,10 +160,10 @@ fn next_ready_token() -> String {
 /// tied to this window's build, so a stale document's leftover signal cannot complete a
 /// later load.
 fn ready_token_script() -> String {
-    "(() => { let scheduled = false, sent = false, token = null; \
-     const setToken = (t) => { if (typeof t === 'string' && t) token = t; }; \
+    "(() => { let scheduled = false, sent = false, token = null, locked = false; \
+     const setToken = (t) => { if (!locked && typeof t === 'string' && t) { token = t; locked = true; } }; \
      try { Object.defineProperty(window, '__truongpaper_set_ready_token', \
-       { configurable: true, writable: true, enumerable: false, value: setToken }); } \
+       { configurable: false, writable: false, enumerable: false, value: setToken }); } \
      catch { window.__truongpaper_set_ready_token = setToken; } \
      window.__truongpaper_signal_ready = () => { \
        if (scheduled) return; scheduled = true; let tries = 0; \
@@ -613,17 +613,31 @@ static WINDOWS: LazyLock<Mutex<HashMap<String, WebWindow>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Runs `js` in `window` only when the window is on a wallpaper origin: the Rust-side
-/// check drops the common stale-page case outright, and [`guarded_script`] re-checks at
-/// the page itself (covering the race between the check and execution, and any platform
-/// whose `url()` lookup fails — a failed lookup falls through to the in-page guard only).
+/// check drops the common stale-page case outright (and a failed `url()` lookup outright
+/// too — the origin is then unverifiable), and [`guarded_script`] re-checks at the page
+/// itself (covering the race between the check and execution).
 /// Returns whether the script was actually dispatched, so callers that record "sent" state
 /// (bridge pause/audio) only record success: a swallowed failure used to leave the bridge
 /// believing the page had the state while it kept the previous one forever.
 fn eval_window(window: &tauri::WebviewWindow, js: &str) -> bool {
-    if let Ok(url) = window.url() {
-        if !wallpaper_origin_allowed(&url) {
+    // The origin gate is checked synchronously here: when the URL lookup fails the origin
+    // cannot be verified, so report failure (callers that record "sent" state retry next
+    // pass) instead of claiming a merely *queued* script was dispatched. Residual: a
+    // token the page rejects in-page is unobservable from here — the token is handed over
+    // on load-finish before the bridge wakes, and the in-page guard drops foreign pages.
+    match window.url() {
+        Ok(url) => {
+            if !wallpaper_origin_allowed(&url) {
+                tracing::debug!(
+                    "not evaluating on {}: not a wallpaper origin ({url})",
+                    window.label()
+                );
+                return false;
+            }
+        }
+        Err(err) => {
             tracing::debug!(
-                "not evaluating on {}: not a wallpaper origin ({url})",
+                "url lookup on {} failed ({err}); not evaluating",
                 window.label()
             );
             return false;
@@ -772,29 +786,29 @@ pub async fn show(
             }
             // A finished load on a foreign origin is not our wallpaper page (top-level
             // navigation away, stale document): it gets no load scripts, no ready signal,
-            // and the bridge never marks the window loaded for it. If this window was
-            // already loaded, the page navigated away from under us (WKWebView's navigation
-            // callback cannot tell main frame from subframe, so the macOS gate cannot block
-            // top-level escapes — WebView2's can and does): clear the loaded state so the
+            // and the bridge never marks the window loaded for it. Whether or not this
+            // window had finished a good load before (WKWebView's navigation callback
+            // cannot tell main frame from subframe, so the macOS gate cannot block
+            // top-level escapes — WebView2's can and does), clear the loaded state so the
             // bridge stops dispatching to the foreign page, and navigate back home so the
-            // wallpaper recovers instead of leaving a foreign page on the desktop.
+            // wallpaper recovers instead of leaving a foreign page on the desktop. A
+            // window whose very first load finished off-origin recovers the same way.
             if !wallpaper_origin_allowed(payload.url()) {
                 tracing::debug!(
                     "page load on {} finished off-origin ({}); not dispatching",
                     window.label(),
                     payload.url()
                 );
-                if page_loaded.swap(false, Ordering::AcqRel) {
-                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
-                        w.loaded = false;
-                        w.paused_sent = None;
-                        w.audio_sent = None;
-                        w.os_suspended = false;
-                    }
-                    wake_bridge();
-                    if let Err(err) = window.navigate(home_url.clone()) {
-                        tracing::warn!("returning {} to its wallpaper page: {err}", window.label());
-                    }
+                page_loaded.store(false, Ordering::Release);
+                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                    w.loaded = false;
+                    w.paused_sent = None;
+                    w.audio_sent = None;
+                    w.os_suspended = false;
+                }
+                wake_bridge();
+                if let Err(err) = window.navigate(home_url.clone()) {
+                    tracing::warn!("returning {} to its wallpaper page: {err}", window.label());
                 }
                 return;
             }
@@ -1334,13 +1348,18 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
     let mut last_epoch = u64::MAX;
     let mut last_suspended = false;
     let mut reassert_at = Instant::now();
+    // A pause/audio dispatch that failed (off-origin, eval error) left `paused_sent` /
+    // `audio_sent` unset, but with no host change the gated block below would not run
+    // again to retry it. Any failure dirties the next pass so it re-runs promptly.
+    let mut dispatch_dirty = false;
 
     while !host.is_shutting_down() {
         let epoch = host.epoch();
         let suspended = crate::power::rendering_suspended();
         // Pause / audio / source bookkeeping only runs when the host changed (or the display
         // slept); a live Web page below still ticks on its own.
-        let changed = epoch != last_epoch || suspended != last_suspended;
+        let changed = epoch != last_epoch || suspended != last_suspended || dispatch_dirty;
+        dispatch_dirty = false;
         last_epoch = epoch;
         last_suspended = suspended;
         let mut has_windows = !WINDOWS.lock().is_empty();
@@ -1425,6 +1444,8 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
                         w.paused_sent = Some(paused);
                     }
+                } else {
+                    dispatch_dirty = true;
                 }
             }
 
@@ -1469,6 +1490,8 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                         if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
                             w.audio_sent = Some(script);
                         }
+                    } else {
+                        dispatch_dirty = true;
                     }
                 }
             }

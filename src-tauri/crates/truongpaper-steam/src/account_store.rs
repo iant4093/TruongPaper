@@ -106,13 +106,10 @@ fn read_store_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// `store` is not an `AccountSettingsStore` or holds nothing for `account`.
 fn without_account(store: &[u8], account: &str, remove: &[u64]) -> Option<Vec<u8>> {
     let parsed = fields(store)?;
-    // Only fields the format has: anything else means this is some other program's file.
-    if parsed
-        .iter()
-        .any(|f| ![2, 4, 5].contains(&f.number) || f.body.is_none())
-    {
-        return None;
-    }
+    // Unknown/future fields are preserved byte-for-byte on rewrite (only entries in
+    // `remove` whose key matches are dropped): rejecting them would make legacy or
+    // newer stores unwritable even though the token removal itself is well-defined.
+    // `has_login_token` applies the same no-whitelist rule, so both agree on a store.
     let mut out = Vec::with_capacity(store.len());
     let mut removed = false;
     for f in &parsed {
@@ -159,32 +156,105 @@ fn isolated_storage_roots() -> Vec<PathBuf> {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             roots.push(PathBuf::from(local).join("IsolatedStorage"));
         }
-    } else if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        // .NET 8+ on macOS, then older .NET / other Unix.
-        roots.push(home.join("Library/Application Support/IsolatedStorage"));
-        roots.push(home.join(".local/share/IsolatedStorage"));
+    } else {
+        // .NET on Unix honours $XDG_DATA_HOME (default ~/.local/share).
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            roots.push(PathBuf::from(xdg).join("IsolatedStorage"));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            // .NET 8+ on macOS, then older .NET / other Unix.
+            roots.push(home.join("Library/Application Support/IsolatedStorage"));
+            roots.push(home.join(".local/share/IsolatedStorage"));
+        }
     }
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|r| seen.insert(r.clone()));
     roots
 }
 
 /// Every `account.config` under `root` (IsolatedStorage nests it 4 folders deep).
+/// Symlinked dirs/files are followed deliberately, but only when their canonical
+/// target stays inside the canonicalized root, so a link cannot pull the scan (or a
+/// rewrite) outside IsolatedStorage. Unreadable dirs are logged instead of silently
+/// skipped. Stale `truongpaper-tmp-*` crash leftovers from [`forget_in_file`] are
+/// swept on the scan (only ones older than an hour, so a concurrent update's temp
+/// file is never removed from under it).
 fn store_files(root: &Path) -> Vec<PathBuf> {
+    const TMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
     let mut found = Vec::new();
+    let canonical_root = root.canonicalize().ok();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                if dir.exists() {
+                    tracing::warn!(
+                        "skipping unreadable isolated storage dir {}: {err}",
+                        dir.display()
+                    );
+                }
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
             let path = entry.path();
-            if kind.is_dir() && depth < 6 {
-                stack.push((path, depth + 1));
-            } else if kind.is_file() && entry.file_name() == "account.config" {
-                found.push(path);
+            let file_name = entry.file_name();
+            if file_name.to_string_lossy().contains("truongpaper-tmp") {
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|modified| {
+                        std::time::SystemTime::now()
+                            .duration_since(modified)
+                            .is_ok_and(|age| age > TMP_STALE_AFTER)
+                    });
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            let is_link = kind.is_symlink();
+            let is_dir = kind.is_dir() || (is_link && path.is_dir());
+            let is_file = kind.is_file() || (is_link && path.is_file());
+            if is_dir && depth < 6 {
+                if is_link {
+                    match (path.canonicalize(), &canonical_root) {
+                        (Ok(canon_dir), Some(canon_root)) if canon_dir.starts_with(canon_root) => {
+                            stack.push((canon_dir, depth + 1));
+                        }
+                        _ => {
+                            tracing::warn!(
+                                "skipping symlinked isolated storage dir outside its root: {}",
+                                path.display()
+                            );
+                        }
+                    }
+                } else {
+                    stack.push((path, depth + 1));
+                }
+            } else if is_file && file_name == "account.config" {
+                if is_link {
+                    match (path.canonicalize(), &canonical_root) {
+                        (Ok(canon_file), Some(canon_root))
+                            if canon_file.starts_with(canon_root) =>
+                        {
+                            found.push(path);
+                        }
+                        _ => {
+                            tracing::warn!(
+                                "skipping symlinked account store outside its root: {}",
+                                path.display()
+                            );
+                        }
+                    }
+                } else {
+                    found.push(path);
+                }
             }
         }
     }
@@ -192,12 +262,38 @@ fn store_files(root: &Path) -> Vec<PathBuf> {
 }
 
 /// Removes `account` from the DepotDownloader store at `path`. `Ok(true)` when it changed.
+fn malformed_entry(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string())
+}
+
 fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result<bool> {
+    // Oversized/unparseable stores are failures, not "nothing to remove": the caller
+    // records them in `failed_stores` so fail-closed sign-in paths notice the token
+    // may still be present (mirroring `has_login_token`).
     let Some(compressed) = read_store_bounded(path)? else {
-        return Ok(false);
+        return Err(malformed_entry("account store exceeds the size limit"));
     };
-    let Some(updated) = inflate(&compressed).and_then(|raw| without_account(&raw, account, remove))
-    else {
+    let Some(raw) = inflate(&compressed) else {
+        return Err(malformed_entry("account store is not valid deflate data"));
+    };
+    let Some(parsed) = fields(&raw) else {
+        return Err(malformed_entry("account store is not valid protobuf"));
+    };
+    // A malformed entry in a field we are removing (no readable key) cannot be proven
+    // to belong to another account: fail closed and leave the file untouched instead
+    // of silently keeping a possibly-matching token.
+    if parsed.iter().any(|f| {
+        remove.contains(&f.number)
+            && f.body
+                .clone()
+                .and_then(|body| entry_key(&raw[body]))
+                .is_none()
+    }) {
+        return Err(malformed_entry(
+            "account store has a malformed entry that cannot be attributed",
+        ));
+    }
+    let Some(updated) = without_account(&raw, account, remove) else {
         return Ok(false);
     };
     let packed = deflate(&updated)?;
@@ -207,8 +303,12 @@ fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result
     // been group/world-readable and would expose the remaining tokens. On Windows there is
     // no mode bit to set; the file inherits the per-user IsolatedStorage ACLs instead.
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
     let tmp = path.with_extension(format!(
-        "config.truongpaper-tmp{}-{}",
+        "config.truongpaper-tmp{}-{}-{nanos}",
         std::process::id(),
         TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
@@ -229,6 +329,24 @@ fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result
     if let Err(err) = write_result {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
+    }
+    // Freshness recheck: the store may have changed between our read and the rename
+    // (another process writing a new token). Re-reading and comparing the exact bytes
+    // we transformed aborts the rewrite instead of clobbering the newer store. This is
+    // reported as a failure (`failed_stores`) like other unwritable stores.
+    match read_store_bounded(path) {
+        Ok(Some(current)) if current == compressed => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "account store changed while it was being updated",
+            ));
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
     }
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -321,11 +439,14 @@ pub fn has_login_token(account: &str) -> bool {
                 return true;
             };
             if parsed.iter().any(|f| {
+                // A field-4 entry whose key cannot be read counts as present: it may
+                // well be this account's token, and whether it is cannot be proven.
                 f.number == LOGIN_TOKENS
-                    && f.body
+                    && (f
+                        .body
                         .clone()
                         .and_then(|body| entry_key(&raw[body]))
-                        .is_some_and(|key| key.eq_ignore_ascii_case(account))
+                        .is_none_or(|key| key.eq_ignore_ascii_case(account)))
             }) {
                 return true;
             }
@@ -427,6 +548,13 @@ mod tests {
         // Nothing left to remove: the file is not rewritten.
         assert!(!forget_in_file(&file, "ian_t", &[LOGIN_TOKENS]).unwrap());
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
-        assert!(!nested.join("account.config.truongpaper-tmp").exists());
+        // No temp leftovers at all (the temp suffix carries pid/counter/nanos, so
+        // checking one fixed name would pass vacuously).
+        let leftovers: Vec<_> = std::fs::read_dir(&nested)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("truongpaper-tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
     }
 }

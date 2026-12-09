@@ -7,9 +7,10 @@
 use crate::db;
 use parking_lot::Mutex;
 use rusqlite::Connection;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use tauri::http::{header, Method, Request, Response, StatusCode};
 use tokio::io::AsyncReadExt;
 
@@ -26,6 +27,35 @@ const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CACHE_FILES: usize = 2048;
 static GENERATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Content hashes by canonical path + stat: hashing up to 64 MiB on every request — cache
+/// hits and 304 revalidations included — is wasted work while the file is unchanged, so a
+/// matching `(size, mtime)` reuses the hash and only a stat change re-reads the source.
+static HASH_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, (u64, SystemTime, u64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Recent decode failures by cache-file path: a corrupt/undecodable source is retried at
+/// most once per TTL instead of re-running the decoder on every tile request.
+static DECODE_FAILURES: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const DECODE_FAILURE_TTL: Duration = Duration::from_secs(30);
+
+fn decode_failure_recent(key: &str) -> bool {
+    DECODE_FAILURES
+        .lock()
+        .get(key)
+        .is_some_and(|at| at.elapsed() < DECODE_FAILURE_TTL)
+}
+
+fn record_decode_failure(key: &str) {
+    let mut failures = DECODE_FAILURES.lock();
+    if failures.len() >= 512 {
+        failures.clear();
+    }
+    failures.insert(key.to_string(), Instant::now());
+}
+
+fn clear_decode_failure(key: &str) {
+    DECODE_FAILURES.lock().remove(key);
+}
 
 /// What `serve` needs from the app state.
 #[derive(Clone)]
@@ -149,11 +179,26 @@ fn fnv1a_bytes(hash: u64, bytes: &[u8]) -> u64 {
     })
 }
 
-/// FNV-1a over the source contents, read in bounded chunks (never more than
-/// [`MAX_SOURCE_BYTES`] + 1): two sources with the same path, size and mtime but different
-/// bytes must not share a fingerprint.
-async fn content_hash(source: &Path) -> anyhow::Result<u64> {
-    let mut file = tokio::fs::File::open(source).await?;
+/// FNV-1a over the contents of an already-open source file, read in bounded chunks
+/// (never more than [`MAX_SOURCE_BYTES`] + 1): two sources with the same path, size and
+/// mtime but different bytes must not share a fingerprint. Reuses the stat-keyed cache
+/// ([`HASH_CACHE`]) so an unchanged source is not re-read on every request.
+async fn content_hash(
+    source: &Path,
+    len: u64,
+    modified: SystemTime,
+    file: &mut tokio::fs::File,
+) -> anyhow::Result<u64> {
+    if let Some(&(_, _, hash)) =
+        HASH_CACHE
+            .lock()
+            .get(source)
+            .filter(|&&(cached_len, cached_modified, _)| {
+                cached_len == len && cached_modified == modified
+            })
+    {
+        return Ok(hash);
+    }
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut total: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
@@ -166,6 +211,15 @@ async fn content_hash(source: &Path) -> anyhow::Result<u64> {
         anyhow::ensure!(total <= MAX_SOURCE_BYTES, "preview file is too large");
         hash = fnv1a_bytes(hash, &buf[..n]);
     }
+    anyhow::ensure!(
+        total == len,
+        "preview source changed while it was being hashed"
+    );
+    let mut cache = HASH_CACHE.lock();
+    if cache.len() >= 1024 {
+        cache.clear();
+    }
+    cache.insert(source.to_path_buf(), (len, modified, hash));
     Ok(hash)
 }
 
@@ -191,13 +245,21 @@ async fn load(
         source.starts_with(&root),
         "preview is outside its wallpaper folder"
     );
-    let meta = tokio::fs::metadata(&source).await?;
     // Only regular files: the decoder opens this path under the generation lock, and a
-    // FIFO/device there would wedge every later preview behind it forever.
+    // FIFO/device there would wedge every later preview behind it forever. The path check
+    // refuses non-regular files before any open; metadata + hash then come from the one
+    // opened fd (fstat on the fd, hashed from the same file) so they cannot describe
+    // different files the way separate metadata/hash opens could.
+    anyhow::ensure!(
+        tokio::fs::metadata(&source).await?.is_file(),
+        "preview is not a regular file"
+    );
+    let mut source_file = tokio::fs::File::open(&source).await?;
+    let meta = source_file.metadata().await?;
     anyhow::ensure!(meta.is_file(), "preview is not a regular file");
     anyhow::ensure!(meta.len() <= MAX_SOURCE_BYTES, "preview file is too large");
     let modified = meta.modified()?;
-    let hash = content_hash(&source).await?;
+    let hash = content_hash(&source, meta.len(), modified, &mut source_file).await?;
     let fingerprint = preview_fingerprint(&source, meta.len(), modified, hash);
     let etag = etag_for(&fingerprint);
     // Keyed by id + fingerprint: an updated source misses this file and regenerates. The
@@ -212,10 +274,20 @@ async fn load(
     if let Some(bytes) = fresh(&cached).await {
         return Ok(LoadedPreview { bytes, etag });
     }
+    // A source that just failed to decode (corrupt/undecodable) is not re-decoded on
+    // every tile request: briefly refuse from the negative cache instead.
+    let failure_key = cached.to_string_lossy().into_owned();
+    anyhow::ensure!(
+        !decode_failure_recent(&failure_key),
+        "preview recently failed to decode"
+    );
+    let expected_len = meta.len();
     let cache_dir = cache_dir.to_path_buf();
     let written = cached.clone();
-    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let bytes = encode(&source)?;
+    let generated = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+        // Decode from the path only after the fd fingerprint above matched; the decode
+        // re-verifies the path still has that exact size/mtime before opening it.
+        let bytes = encode_checked(&source, Some((expected_len, modified)))?;
         std::fs::create_dir_all(&cache_dir)?;
         let temp = written.with_extension("part");
         if std::fs::write(&temp, &bytes)
@@ -228,7 +300,18 @@ async fn load(
         }
         Ok(bytes)
     })
-    .await??;
+    .await;
+    let bytes = match generated {
+        Ok(Ok(bytes)) => {
+            clear_decode_failure(&failure_key);
+            bytes
+        }
+        Ok(Err(err)) => {
+            record_decode_failure(&failure_key);
+            return Err(err);
+        }
+        Err(err) => return Err(err.into()),
+    };
     Ok(LoadedPreview { bytes, etag })
 }
 
@@ -246,7 +329,13 @@ async fn fresh(path: &Path) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .await
         .ok()?;
-    (bytes.len() as u64 <= MAX_PREVIEW_BYTES).then_some(bytes)
+    // Size alone is not a hit test: a ≤ bound file that is not a JPEG (corrupt, or a
+    // stray file under our cache name) must miss and be regenerated, not served as one.
+    (bytes.len() as u64 <= MAX_PREVIEW_BYTES && is_jpeg(&bytes)).then_some(bytes)
+}
+
+fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\xFF\xD8\xFF")
 }
 
 /// Oldest-first eviction plan for `(path, size, modified)` entries over both bounds.
@@ -307,10 +396,24 @@ fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, ma
 }
 
 /// First frame, scaled to fit `PREVIEW_EDGE`, as a JPEG.
+#[allow(dead_code)] // exercised by tests; production goes through `encode_checked`
 fn encode(source: &Path) -> anyhow::Result<Vec<u8>> {
+    encode_checked(source, None)
+}
+
+/// [`encode`] that first verifies the path still is the file the fd fingerprint was taken
+/// from (same size + mtime) before the decoder opens it.
+fn encode_checked(source: &Path, expected: Option<(u64, SystemTime)>) -> anyhow::Result<Vec<u8>> {
     // Re-checked here too: this runs under the generation lock, where a non-regular file
     // (FIFO, device) would block the open indefinitely.
     anyhow::ensure!(source.is_file(), "preview is not a regular file");
+    if let Some((len, modified)) = expected {
+        let meta = std::fs::metadata(source)?;
+        anyhow::ensure!(
+            meta.is_file() && meta.len() == len && meta.modified()? == modified,
+            "preview source changed before decoding"
+        );
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);

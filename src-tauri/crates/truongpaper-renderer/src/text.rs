@@ -23,13 +23,20 @@ fn cap_bitmap_dims(width: u32, height: u32) -> (u32, u32) {
     let scale = (MAX_TEXT_BITMAP_PIXELS as f64 / (w * h) as f64).sqrt();
     w = ((w as f64 * scale).floor() as u64).max(1);
     h = ((h as f64 * scale).floor() as u64).max(1);
-    while w * h > MAX_TEXT_BITMAP_PIXELS {
-        if w >= h && w > 1 {
-            w -= 1;
-        } else if h > 1 {
-            h -= 1;
-        } else {
-            break;
+    if w * h > MAX_TEXT_BITMAP_PIXELS {
+        // One direct proportional rescale (plus a hair under 1 for rounding)
+        // instead of shaving a pixel per iteration, which spins for a long
+        // time when the overshoot is large. Flooring can only shrink further.
+        let over = ((w * h) as f64 / MAX_TEXT_BITMAP_PIXELS as f64).sqrt() * 1.000_001;
+        w = (((w as f64 / over).floor()) as u64).max(1);
+        h = (((h as f64 / over).floor()) as u64).max(1);
+        if w * h > MAX_TEXT_BITMAP_PIXELS {
+            // Degenerate 1xN/Nx1 shapes: cap the long side directly.
+            if w > h {
+                w = (MAX_TEXT_BITMAP_PIXELS / h.max(1)).max(1);
+            } else {
+                h = (MAX_TEXT_BITMAP_PIXELS / w.max(1)).max(1);
+            }
         }
     }
     (w as u32, h as u32)
@@ -360,13 +367,28 @@ pub fn grow_text_box(
 
 /// Bitmap size for a layer: the layer size, or the measured text when the layer has none.
 pub fn bitmap_size(font: &FontVec, text: &str, style: &TextStyle, layer: (f32, f32)) -> (u32, u32) {
-    let clamp = |v: f32| (v.ceil().max(1.0) as u32).min(MAX_TEXT_BITMAP_DIMENSION);
+    // Area cap first (proportional), then the per-side cap (also proportional):
+    // clamping each side independently first distorts the aspect ratio before
+    // the area cap ever sees the real shape.
+    let sized = |w: f32, h: f32| -> (u32, u32) {
+        let raw = |v: f32| (v.ceil().max(1.0) as u64).max(1);
+        let (w, h) = cap_bitmap_dims(raw(w) as u32, raw(h) as u32);
+        let (mut w, mut h) = (w as u64, h as u64);
+        let side_scale = (MAX_TEXT_BITMAP_DIMENSION as f64 / w as f64)
+            .min(MAX_TEXT_BITMAP_DIMENSION as f64 / h as f64)
+            .min(1.0);
+        if side_scale < 1.0 {
+            w = ((w as f64 * side_scale).floor() as u64).max(1);
+            h = ((h as f64 * side_scale).floor() as u64).max(1);
+        }
+        (w as u32, h as u32)
+    };
     let valid = |v: f32| v.is_finite() && v >= 1.0;
     let (mut w, mut h) = layer;
     if valid(w) && valid(h) {
         let ((gw, gh), _) =
             grow_text_box(&FontMetrics::new(font, style.pointsize), text, style, layer);
-        return cap_bitmap_dims(clamp(gw), clamp(gh));
+        return sized(gw, gh);
     }
     if !valid(w) || !valid(h) {
         let (mw, mh) = measure_text(
@@ -381,7 +403,7 @@ pub fn bitmap_size(font: &FontVec, text: &str, style: &TextStyle, layer: (f32, f
             h = mh;
         }
     }
-    cap_bitmap_dims(clamp(w), clamp(h))
+    sized(w, h)
 }
 
 /// Draws `text` into a `width` x `height` bitmap.

@@ -14,6 +14,10 @@ pub enum Value {
     Null,
     Bool(bool),
     Number(f64),
+    /// A plain-integer lexeme whose magnitude exceeds 2^53 (where f64 stops being
+    /// exact), kept verbatim so serialization round-trips it losslessly. The f64 is
+    /// the nearest double (for `as_f64`); `as_i64`/`as_u64` parse the lexeme exactly.
+    BigNumber(f64, String),
     String(String),
     Array(Vec<Value>),
     /// Insertion-ordered key/value pairs. Lookups return the last duplicate (like `serde_json`).
@@ -67,7 +71,7 @@ impl Value {
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Value::Number(n) => Some(*n),
+            Value::Number(n) | Value::BigNumber(n, _) => Some(*n),
             _ => None,
         }
     }
@@ -84,6 +88,8 @@ impl Value {
             {
                 Some(*n as i64)
             }
+            // Exact from the lexeme (the f64 may have rounded past 2^53).
+            Value::BigNumber(_, lexeme) => lexeme.parse::<i64>().ok(),
             _ => None,
         }
     }
@@ -96,6 +102,7 @@ impl Value {
             {
                 Some(*n as u64)
             }
+            Value::BigNumber(_, lexeme) => lexeme.parse::<u64>().ok(),
             _ => None,
         }
     }
@@ -143,6 +150,8 @@ fn write_value(out: &mut String, v: &Value) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => write_number(out, *n),
+        // Echo the original lexeme: the f64 has already lost low-order digits.
+        Value::BigNumber(_, lexeme) => out.push_str(lexeme),
         Value::String(s) => write_string(out, s),
         Value::Array(items) => {
             out.push('[');
@@ -450,7 +459,17 @@ impl Parser<'_> {
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
         let parsed: Result<f64, _> = s.parse();
         match parsed {
-            Ok(v) if v.is_finite() => Ok(Value::Number(v)),
+            Ok(v) if v.is_finite() => {
+                // Plain integers beyond 2^53 are not exact in f64: keep the lexeme.
+                let digits = s.strip_prefix('-').unwrap_or(s);
+                let beyond_safe = !s.contains(['.', 'e', 'E'])
+                    && (digits.len() > 16 || (digits.len() == 16 && digits > "9007199254740992"));
+                if beyond_safe {
+                    Ok(Value::BigNumber(v, s.to_string()))
+                } else {
+                    Ok(Value::Number(v))
+                }
+            }
             // Overflow (1e999) parses to ±inf: reject at the boundary instead of letting a
             // non-finite value flow into every numeric consumer downstream.
             _ => Err(JsonError {
@@ -494,6 +513,20 @@ mod tests {
         assert_eq!(Value::parse(&out).unwrap(), v);
         assert_eq!(Value::Number(f64::NAN).to_string(), "null");
         assert_eq!(Value::Number(0.1).to_string(), "0.1");
+    }
+
+    #[test]
+    fn big_integers_round_trip_losslessly() {
+        // 9007199254740993 = 2^53 + 1 rounds to ...992 in f64.
+        let v = Value::parse("[9007199254740993,-9007199254740993,9007199254740992]").unwrap();
+        let out = v.to_json_string();
+        assert_eq!(out, "[9007199254740993,-9007199254740993,9007199254740992]");
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr[0].as_i64(), Some(9_007_199_254_740_993));
+        assert_eq!(arr[1].as_i64(), Some(-9_007_199_254_740_993));
+        assert_eq!(arr[2].as_i64(), Some(9_007_199_254_740_992));
+        assert_eq!(arr[0].as_f64(), Some(9_007_199_254_740_992.0));
+        assert_eq!(Value::parse(&out).unwrap(), v);
     }
 
     #[test]

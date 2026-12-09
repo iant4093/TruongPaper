@@ -25,6 +25,6 @@ export const ResourceUsage: React.FC<{ cachedBytes: number }> = ({ cachedBytes }
   }, [visible]);
   return <div className="sidebar-resources">
     <div className="resource-row" title="Space used by cached photos on disk"><span>Photo storage</span><span>{formatBytes(cachedBytes)}</span></div>
-    <div className="resource-row" title="Resident RAM used by the main app process. Helper processes are separate."><span>RAM</span><span aria-live="off">{ram === null ? '—' : formatBytes(ram)}</span></div>
+    <div className="resource-row" title="RAM used by the main app process. On Windows this includes child processes (WebView2, wallpaper hosts); on macOS it is the main app process only."><span>RAM</span><span aria-live="off">{ram === null ? '—' : formatBytes(ram)}</span></div>
   </div>;
 };

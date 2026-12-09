@@ -7,6 +7,7 @@ import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App } from '../src/App';
 import { DownloadCard } from '../src/components/WallpaperCard';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 
 const initial = useAppStore.getState();
 
@@ -20,6 +21,7 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  useFeedback.setState({ toasts: [], confirm: null });
   useAppStore.setState(initial, true);
 });
 
@@ -94,6 +96,52 @@ describe('Library downloads', () => {
   });
 });
 
+  it('cancels from the Library card optimistically and resets when the backend has no such download', async () => {
+    await openApp();
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    const cancelCalls: string[] = [];
+    useAppStore.setState({
+      cancelWorkshopDownload: async (id: string) => { cancelCalls.push(id); await cancelGate; return false; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    fireEvent.click(within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }));
+    // Optimistic: the card shows Cancelling… (inert) before the backend answers.
+    const cancelling = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    expect(cancelling.textContent).toBe('Cancelling…');
+    expect(cancelling.disabled).toBe(true);
+    expect(cancelCalls).toEqual(['123']);
+    await act(async () => { releaseCancel(); });
+    // Not-found (false): the Cancelling… mark resets and the user is told.
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+      expect(btn.textContent).toBe('Cancel download');
+      expect(btn.disabled).toBe(false);
+    });
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(true);
+  });
+
+  it('guards a double-clicked Retry on a failed Library card', async () => {
+    await openApp();
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    const attempts: string[] = [];
+    useAppStore.setState({
+      downloadWorkshopItem: async (id: string) => { attempts.push(id); await retryGate; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Retry' })); });
+    // While the retry runs the button shows Retrying… and ignores more clicks.
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /Retrying/ })).toBeTruthy());
+    fireEvent.click(within(card).getByRole('button', { name: /Retrying/ }));
+    expect(attempts).toEqual(['123']);
+    await act(async () => { releaseRetry(); });
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: 'Retry' })).toBeTruthy());
+    expect(attempts).toEqual(['123']);
+  });
+
 describe('DownloadCard', () => {
   it('cancels once and shows Cancelling…', () => {
     const onCancel = vi.fn();
@@ -106,6 +154,16 @@ describe('DownloadCard', () => {
     const button = screen.getByRole('button', { name: 'Cancel download: T' }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
     expect(button.textContent).toBe('Cancelling…');
+  });
+
+  it('renders the retrying state inert', () => {
+    const onRetry = vi.fn();
+    render(<DownloadCard workshopId="9" title="T" preview={null} percent={10} failed error="Boom" retrying
+      onCancel={vi.fn()} onRetry={onRetry} onDismiss={vi.fn()} />);
+    const button = screen.getByRole('button', { name: 'Retrying…' }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
   it('calls onRetry and onDismiss from a failed card', () => {
@@ -126,16 +184,22 @@ describe('DownloadCard', () => {
 describe('download previews', () => {
   it('keeps the preview image of the item opened in the preview dialog', async () => {
     await openApp();
-    let previewUrl = '';
-    await act(async () => { previewUrl = (await useAppStore.getState().inspectWorkshopUrl('3800000777')).previewUrl; });
+    // Open the Workshop preview dialog from the UI and start the download
+    // from its button (not via store calls directly).
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Workshop' })); });
+    await screen.findByRole('searchbox', { name: 'Search Steam Workshop' }, { timeout: 10000 });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Preview Quiet mountain lake' }, { timeout: 10000 })); });
+    const dialog = await screen.findByRole('dialog', { name: 'Workshop Preview' });
+    const previewUrl = useAppStore.getState().inspectedWorkshop?.previewUrl;
     expect(previewUrl).toBeTruthy();
-    await act(async () => {
-      await useAppStore.getState().downloadWorkshopItem('3800000777');
-      useAppStore.getState().closeWorkshopPreview();
-    });
-    // The browser-preview mock emits progress events for the download.
-    await vi.waitFor(() => expect(useAppStore.getState().downloadsById['3800000777']?.previewUrl).toBe(previewUrl));
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Download with Steam' })); });
+    // The browser-preview mock emits progress events for the download, and
+    // the download entry carries the dialog item's preview image.
+    await vi.waitFor(() => expect(useAppStore.getState().downloadsById['3800000001']?.previewUrl).toBe(previewUrl));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Library' })); });
     const bar = await screen.findByRole('progressbar', { name: /^Downloading / });
-    expect(bar.closest('article')!.querySelector('img')).toBeTruthy();
+    const img = bar.closest('article')!.querySelector('img');
+    expect(img).toBeTruthy();
+    expect(img!.getAttribute('src')).toBe(previewUrl);
   });
 });

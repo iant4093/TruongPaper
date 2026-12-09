@@ -425,12 +425,12 @@ impl SceneRuntime {
                         {
                             if pre_pulled.get(&slot) != Some(&current) {
                                 value = current.clone();
-                                if prop == ScriptProperty::Visible {
-                                    if let Err(err) =
-                                        rt.engine.set_slot_bool(&slot, current == "true")
-                                    {
-                                        tracing::warn!("scene {scene_path}: {slot}: {err}");
-                                    }
+                                // Engine `currentValue` sync for every pulled prop (not
+                                // just Visible), so the first `update` after load sees the
+                                // pulled value instead of the stale init return. The
+                                // corrected value also lands in host `slot_values` below.
+                                if let Err(err) = rt.engine.set_slot_value(&slot, &current) {
+                                    tracing::warn!("scene {scene_path}: {slot}: {err}");
                                 }
                             }
                         }
@@ -467,7 +467,9 @@ impl SceneRuntime {
     /// running in the engine, and gating on `registered_slots` alone would stop them (and
     /// the engine) for good when it was the sole slot.
     fn wants_script_frames(&self) -> bool {
-        !self.registered_slots.is_empty() || !self.failed_slots.is_empty()
+        !self.registered_slots.is_empty()
+            || !self.failed_slots.is_empty()
+            || !self.disabled_slots.is_empty()
     }
 
     /// Runs one zero-length script frame so `update` outputs (text, origin, visibility) are in
@@ -794,6 +796,7 @@ impl SceneRuntime {
             .iter()
             .map(|(layer, field)| (layer.clone(), *field))
             .collect();
+        let mut touched: Vec<String> = Vec::new();
         for (layer, field) in owned {
             let Some(state) = self.synced.get(&layer).cloned() else {
                 continue;
@@ -817,7 +820,30 @@ impl SceneRuntime {
                         "visible" => target.visible = state.visible,
                         _ => {}
                     }
+                    if !touched.contains(&layer) {
+                        touched.push(layer.clone());
+                    }
                 }
+            }
+        }
+        // The direct field writes above bypass the graph's world-matrix recompute (nodes
+        // copy layer transforms and recompute every world matrix only on the normal apply
+        // paths): re-apply each touched layer's current fields through `apply_layer_state`,
+        // which recomputes, so preserved transforms actually reach the drawn nodes.
+        for name in touched {
+            if let Some(li) = self.graph.find_layer(&name) {
+                let layer = &self.graph.layers[li];
+                let (origin, scale, angles, size, color, alpha, visible) = (
+                    layer.transform.origin,
+                    layer.transform.scale,
+                    layer.transform.angles,
+                    layer.transform.size,
+                    layer.color,
+                    layer.alpha,
+                    layer.visible,
+                );
+                self.graph
+                    .apply_layer_state(&name, origin, scale, angles, size, color, alpha, visible);
             }
         }
     }
@@ -826,6 +852,9 @@ impl SceneRuntime {
     /// values re-resolve) and calls `applyUserProperties(changedProps)` on every script.
     pub fn apply_user_properties(&mut self, changed_json: &str) -> anyhow::Result<()> {
         let changed_json = plain_properties_json(changed_json);
+        // Validate before any state change: re-enabling breaker-disabled slots first would
+        // resurrect them even when the payload is malformed and nothing is applied.
+        serde_json::from_str::<serde_json::Value>(&changed_json)?;
         self.reapply_all = true;
         self.reenable_disabled_slots();
         self.graph.apply_user_properties(&changed_json)?;
@@ -843,7 +872,13 @@ impl SceneRuntime {
             }
         }
         self.push_layers()?;
-        self.engine.apply_user_properties(&changed_json)?;
+        let applied = self.engine.apply_user_properties(&changed_json);
+        // Slots the engine disabled while applying (slow/throwing `applyUserProperties`)
+        // keep their timers running in the engine: register them host-side here (failed /
+        // disabled slots) or `wants_script_frames` would drop a sole such slot and stop
+        // stepping — timers included — for good.
+        self.drop_disabled_slots();
+        applied?;
         self.pull_layers()?;
         self.settle_scripts();
         Ok(())
@@ -861,6 +896,12 @@ impl SceneRuntime {
         master_volume: f32,
         rng: &mut SoundRng,
     ) -> Vec<SoundLayerPlan> {
+        // Clone each planned object with the graph's *effective* visibility and sound
+        // volume baked in as plain values, matched by object index (never by name — two
+        // sound layers can share a name): `plan_scene_sounds` re-resolves the clone's
+        // bound `visible`/`volume` against user properties, which would otherwise undo
+        // script writes (a script-shown layer stayed silent; same-name layers took the
+        // first layer's volume).
         let objects: Vec<truongpaper_we_formats::scene_schema::SceneObject> = self
             .graph
             .scene
@@ -871,41 +912,42 @@ impl SceneRuntime {
                 if obj.sound.is_none() {
                     return None;
                 }
-                let visible = self
+                let layer_index = self
                     .graph
                     .layers
                     .iter()
-                    .position(|l| l.object_index == index)
-                    .map_or_else(
-                        || {
-                            truongpaper_we_formats::scene_schema::resolve_bound_bool(
-                                &obj.visible,
-                                &self.graph.user_props,
-                            )
-                        },
-                        |li| self.graph.effective_visible(li),
-                    );
-                visible.then(|| obj.clone())
+                    .position(|l| l.object_index == index);
+                let visible = layer_index.map_or_else(
+                    || {
+                        truongpaper_we_formats::scene_schema::resolve_bound_bool(
+                            &obj.visible,
+                            &self.graph.user_props,
+                        )
+                    },
+                    |li| self.graph.effective_visible(li),
+                );
+                if !visible {
+                    return None;
+                }
+                let mut planned = obj.clone();
+                planned.visible = truongpaper_we_formats::scene_schema::UserBoundValue::Plain(true);
+                if let Some(li) = layer_index {
+                    if let SceneLayerKind::Sound { volume, .. } = &self.graph.layers[li].kind {
+                        planned.volume = Some(
+                            truongpaper_we_formats::scene_schema::UserBoundValue::Plain(*volume),
+                        );
+                    }
+                }
+                Some(planned)
             })
             .collect();
-        let mut plans = truongpaper_audio::plan_scene_sounds(
+        let plans = truongpaper_audio::plan_scene_sounds(
             vfs,
             &objects,
             &self.graph.user_props,
             master_volume,
             rng,
         );
-        for plan in &mut plans {
-            if plan.object_name.is_empty() {
-                continue;
-            }
-            if let Some(li) = self.graph.find_layer(&plan.object_name) {
-                if let SceneLayerKind::Sound { volume, .. } = &self.graph.layers[li].kind {
-                    plan.layer_volume = *volume;
-                    plan.volume = truongpaper_audio::effective_volume(*volume, master_volume);
-                }
-            }
-        }
         plans
     }
 
@@ -1126,7 +1168,13 @@ impl SceneRuntime {
                     self.graph.find_layer(&s.name)
                 };
                 if let Some(value) = li.and_then(|li| self.graph.property_value_string(li, prop)) {
-                    self.slot_values.insert(slot_key, value);
+                    self.slot_values.insert(slot_key.clone(), value.clone());
+                    // Sync the engine's own `currentValue` too (all props via the generic
+                    // setter): `slot_values` alone leaves the script reading its stale
+                    // bound value on the next frame.
+                    if let Err(err) = self.engine.set_slot_value(&slot_key, &value) {
+                        tracing::warn!("scene {}: {slot_key}: {err}", self.graph.scene_path);
+                    }
                 }
             }
         }

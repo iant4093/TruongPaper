@@ -41,6 +41,9 @@ pub const MAX_MATERIAL_PASSES: usize = 64;
 pub const MAX_EFFECT_BINDS: usize = 16;
 /// Texture slots a material may name (`g_Texture0` .. `g_Texture7`).
 pub const MAX_TEXTURE_SLOTS: usize = 8;
+/// Most `combos` entries one pass may declare (stock materials use a handful; the
+/// map is cloned out of the parsed document like `constantshadervalues`).
+pub const MAX_COMBOS: usize = 256;
 /// Most entries of one pass's `constantshadervalues` kept (stock materials use far fewer;
 /// the map is deep-cloned out of the parsed document, so an uncapped one doubles a huge
 /// crafted file's memory for nothing).
@@ -80,7 +83,7 @@ fn get_bool(v: &Value, key: &str) -> Option<bool> {
 /// absent instead of saturating into absurd widths/scales downstream.
 fn get_number(v: &Value, key: &str) -> Option<f64> {
     match v.get(key)? {
-        Value::Number(n) => n.is_finite().then_some(*n),
+        Value::Number(n) | Value::BigNumber(n, _) => n.is_finite().then_some(*n),
         Value::String(s) => s.trim().parse().ok().filter(|n: &f64| n.is_finite()),
         _ => None,
     }
@@ -112,9 +115,11 @@ fn parse_texture_slots(v: &Value) -> Vec<Option<String>> {
 fn parse_combos(v: &Value) -> HashMap<String, i32> {
     let mut out = HashMap::new();
     if let Some(Value::Object(entries)) = v.get("combos") {
-        for (k, val) in entries {
+        // Capped like the other per-pass maps: an uncapped clone of a huge crafted
+        // combos object would double its memory for nothing.
+        for (k, val) in entries.iter().take(MAX_COMBOS) {
             let n = match val {
-                Value::Number(n) if n.is_finite() => Some(*n as i32),
+                Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n as i32),
                 Value::Bool(b) => Some(i32::from(*b)),
                 Value::String(s) => s.trim().parse::<i32>().ok(),
                 _ => None,

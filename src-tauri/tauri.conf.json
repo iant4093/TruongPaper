@@ -34,7 +34,6 @@
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$APPDATA/TruongPaper/**",
           "$APPDATA/wallpapers/**",
           "$APPLOCALDATA/wallpapers/**",
           "$HOME/Library/Application Support/com.iantruong.truongpaper/wallpapers/**"
@@ -63,13 +62,14 @@
     ],
     "createUpdaterArtifacts": true,
     "macOS": {
+      "minimumSystemVersion": "14.2",
       "signingIdentity": "-",
       "entitlements": "./Entitlements.plist"
     }
   },
   "plugins": {
     "shell": {
-      "open": "^https://([a-z0-9-]+\\.)?iantruongphotography\\.com/.*$"
+      "open": "^https://iantruongphotography\\.com/album/[a-z0-9-]+/?$"
     },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU4NTMyRDQ1NTdDOTYxMTcKUldRWFljbFhSUzFUNkZ5Wm43anhwUmdYWUgvYTdsR3ZWUWU4Y3c4aDNpUmx0TFBjUkZuTHFJZ1QK",

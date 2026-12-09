@@ -251,6 +251,12 @@ fn album_wrap_width(display_width: f32, exif_width: f32, room: f32) -> f32 {
     let sane = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
     let (display_width, exif_width) = (sane(display_width), sane(exif_width));
     let explicit_room = (room.is_finite() && room > 0.0).then_some(room);
+    // No room beside the clock (room <= 0 / non-finite): do not substitute the
+    // full display width as the room — album lines would run straight over the
+    // clock column. Fall back to the minimal readable width only.
+    if explicit_room.is_none() {
+        return display_width * 0.25;
+    }
     let room = explicit_room.unwrap_or(display_width);
     let preferred = (display_width * 0.4).max(exif_width);
     // The 25% floor keeps a readable width, but never past an explicit `room`: applying

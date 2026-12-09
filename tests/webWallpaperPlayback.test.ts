@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page() {
+function page(authenticate = true) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   class Media extends EventTarget {
@@ -47,8 +47,39 @@ function page() {
     play() { this.playState = 'running'; },
   };
   const animations = [animation, reveal];
-  const timeout = vi.fn((_handler: unknown, _delay?: number, ..._args: unknown[]) => 1);
-  const interval = vi.fn((_handler: unknown, _delay?: number, ..._args: unknown[]) => 2);
+  // Realistic native timers: unique handles tracked in a map, clear* removes
+  // them, and tests fire the captured native callbacks explicitly — the
+  // preload's timer freeze/clear/re-arm logic only means something against
+  // handles that behave like the real platform's.
+  const timerHandles = new Map<number, { cb: unknown; delay?: number; args: unknown[] }>();
+  let nextTimerHandle = 100;
+  const armTimer = (cb: unknown, delay: number | undefined, args: unknown[]) => {
+    const handle = ++nextTimerHandle;
+    timerHandles.set(handle, { cb, delay, args });
+    return handle;
+  };
+  const timeout = vi.fn((handler: unknown, delay?: number, ...args: unknown[]) => armTimer(handler, delay, args));
+  const interval = vi.fn((handler: unknown, delay?: number, ...args: unknown[]) => armTimer(handler, delay, args));
+  const clearTimeoutNative = vi.fn((handle: number) => { timerHandles.delete(handle); });
+  const clearIntervalNative = vi.fn((handle: number) => { timerHandles.delete(handle); });
+  // Sandbox Element/AudioContext so creation-while-paused paths are exercised.
+  class FakeAnimation {
+    playState = 'running';
+    playbackRate = 1;
+    pause() { this.playState = 'paused'; }
+    play() { this.playState = 'running'; }
+  }
+  class FakeElement {
+    animate() { return new FakeAnimation(); }
+  }
+  class FakeAudioContext {
+    state = 'running';
+    destination = {};
+    suspend = vi.fn(async () => { this.state = 'suspended'; });
+    resume = vi.fn(async () => { this.state = 'running'; });
+    addEventListener = vi.fn();
+    createGain() { return { gain: { value: 1 } }; }
+  }
   // Instrumented native frame functions: the preload binds these at load
   // time, so tests can prove which native handle it cancelled.
   const nativeRequest = (callback: (time: number) => void) => { pending.set(++next, callback); return next; };
@@ -61,7 +92,10 @@ function page() {
     __truongpaper_apply_web_adjustments(_adj: Record<string, number>) {},
     setTimeout: timeout as (handler: () => void, delay?: number, ...args: unknown[]) => number,
     setInterval: interval as (handler: () => void, delay?: number, ...args: unknown[]) => number,
+    clearTimeout: clearTimeoutNative as (handle: number) => void,
+    clearInterval: clearIntervalNative as (handle: number) => void,
     AudioNode,
+    AudioContext: FakeAudioContext,
   };
   const root = { style: {} as Record<string, string> };
   // Captured document listeners: tests dispatch real play/animationstart/
@@ -78,27 +112,62 @@ function page() {
   const clock = { t: 0, now() { return this.t; } };
   const wall = { t: 1_700_000_000_000 };
   const date = { now: () => wall.t };
-  runInNewContext(preload, { window: win, document, HTMLMediaElement: Media, AudioNode, performance: clock, Date: date });
+  const hostControls = ['__truongpaper_set_paused', '__truongpaper_set_volume', '__truongpaper_apply_web_adjustments'];
+  // The sandbox window is a Proxy: the preload defines its host controls
+  // non-writable/non-configurable (a wallpaper must not overwrite them),
+  // which would make the test facade's token-prepending wrapper illegal
+  // under the Proxy invariants. Intercepting defineProperty for just those
+  // names keeps them assignable in the sandbox; the real webview is
+  // unaffected. The captured raw functions below are still the originals.
+  const sandboxWindow = new Proxy(win, {
+    defineProperty(target, prop, descriptor) {
+      if (typeof prop === 'string' && hostControls.includes(prop)) {
+        return Reflect.defineProperty(target, prop, { ...descriptor, configurable: true, writable: true });
+      }
+      return Reflect.defineProperty(target, prop, descriptor);
+    },
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof prop === 'string' && hostControls.includes(prop) && typeof value === 'function') {
+        return (...args: unknown[]) => (value as (...a: unknown[]) => void)('test-host-token', ...args);
+      }
+      return value;
+    },
+  });
+  runInNewContext(preload, { window: sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, performance: clock, Date: date });
   // Host controls are token-gated (the wallpaper's own scripts must not be able to
   // unpause/unmute themselves): authenticate like the Rust bridge does, then wrap the
   // controls so existing call sites keep their pre-token signatures. The raw
-  // (unwrapped) controls are exposed for the gating test.
+  // (unwrapped) controls are exposed for the gating test. With
+  // authenticate=false the token is never set, leaving the pre-auth state the
+  // null-token test pins.
   const hostToken = 'test-host-token';
   const raw: Record<string, (...args: never[]) => void> = {};
   const w = win as unknown as Record<string, unknown>;
-  if (typeof w.__truongpaper_set_host_token === 'function') {
-    (w.__truongpaper_set_host_token as (t: string) => void)(hostToken);
-  }
-  for (const name of ['__truongpaper_set_paused', '__truongpaper_set_volume', '__truongpaper_apply_web_adjustments']) {
+  for (const name of hostControls) {
     const orig = w[name];
     if (typeof orig === 'function') {
       raw[name] = orig as (...args: never[]) => void;
-      w[name] = (...args: unknown[]) => (orig as (...a: unknown[]) => void)(hostToken, ...args);
     }
   }
+  if (authenticate && typeof w.__truongpaper_set_host_token === 'function') {
+    (w.__truongpaper_set_host_token as (t: string) => void)(hostToken);
+  }
+  // Tests drive the controls through the sandbox-window Proxy (which
+  // prepends the host token); `raw` above bypasses it with explicit tokens.
   return {
-    win, playing, idle, animation, reveal, AudioNode, root, clock, wall, date, timeout, interval,
-    nativeRequest, nativeCancel, raw, hostToken,
+    win: sandboxWindow as unknown as typeof win, playing, idle, animation, reveal, AudioNode, root, clock, wall, date, timeout, interval,
+    nativeRequest, nativeCancel, raw, hostToken, timerHandles, clearTimeoutNative, clearIntervalNative,
+    FakeElement, FakeAudioContext, FakeAnimation,
+    latestTimer() {
+      return [...timerHandles.entries()].at(-1) as [number, { cb: unknown; delay?: number; args: unknown[] }] | undefined;
+    },
+    fireTimerHandle(handle: number) {
+      const entry = timerHandles.get(handle);
+      if (!entry) return;
+      timerHandles.delete(handle);
+      (entry.cb as (...a: unknown[]) => void)(...entry.args);
+    },
     fire(type: string, target: unknown) {
       for (const handler of docHandlers.get(type) ?? []) handler({ target });
     },
@@ -121,6 +190,7 @@ it('freezes canvas frames, animations and playing media, then resumes the same w
   frame(100);
   expect(draw).not.toHaveBeenCalled();
   expect(animation.playState).toBe('paused');
+  expect(playing.paused).toBe(true); // the playing media itself is frozen, not just its frames
 
   win.cancelAnimationFrame(cancelledId);
   win.__truongpaper_set_paused(false);
@@ -287,8 +357,9 @@ it('runs Date.now, performance.now and timers at the playback speed', () => {
   expect(date.now()).toBe(start + 1600);
 });
 
-it('ignores host controls called without the host token (wallpaper self-unpause attempts)', () => {
-  const { raw, hostToken, animation } = page();
+it('ignores host controls called without the host token (wallpaper self-unpause attempts)', async () => {
+  const p = page();
+  const { raw, hostToken, animation, playing, root } = p;
   // Raw controls with no/wrong token must not pause; with the token they must.
   (raw.__truongpaper_set_paused as (t: string, p: boolean) => void)(undefined as never, true);
   expect(animation.playState).toBe('running');
@@ -296,4 +367,145 @@ it('ignores host controls called without the host token (wallpaper self-unpause 
   expect(animation.playState).toBe('running');
   (raw.__truongpaper_set_paused as (t: string, p: boolean) => void)(hostToken, true);
   expect(animation.playState).toBe('paused');
+  (raw.__truongpaper_set_paused as (t: string, p: boolean) => void)(hostToken, false);
+
+  // The same gating covers volume and picture/speed adjustments.
+  await playing.play();
+  (raw.__truongpaper_set_volume as (t: string, v: number) => void)('wrong-token', 1);
+  expect(playing.outputLevel()).toBe(0); // master volume untouched (still 0)
+  (raw.__truongpaper_apply_web_adjustments as (t: string, a: Record<string, number>) => void)('wrong-token', { playbackSpeed: 2, brightness: 0.5 });
+  expect(playing.playbackRate).toBe(1);
+  expect(root.style.filter).toBeUndefined(); // untouched by the blocked call
+  (raw.__truongpaper_set_volume as (t: string, v: number) => void)(hostToken, 0.5);
+  expect(playing.outputLevel()).toBeCloseTo(0.5);
+  (raw.__truongpaper_apply_web_adjustments as (t: string, a: Record<string, number>) => void)(hostToken, { playbackSpeed: 2 });
+  expect(playing.playbackRate).toBe(2);
+});
+
+it('ignores host controls called with a null token before any host token is set', () => {
+  const { raw, animation, playing } = page(false);
+  // Pre-auth the stored token is null: a null-token call must never match it.
+  (raw.__truongpaper_set_paused as (t: unknown, p: boolean) => void)(null, true);
+  expect(animation.playState).toBe('running');
+  (raw.__truongpaper_apply_web_adjustments as (t: unknown, a: Record<string, number>) => void)(null, { playbackSpeed: 2 });
+  expect(playing.playbackRate).toBe(1);
+});
+
+it('keeps the reveal animation exempt when animationstart fires at rate 2', () => {
+  const { win, fire, idle, animation, reveal } = page();
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(animation.playbackRate).toBe(2);
+  expect(reveal.playbackRate).toBe(1);
+  animation.playbackRate = 1;
+  reveal.playbackRate = 1;
+  fire('animationstart', idle);
+  expect(animation.playbackRate).toBe(2);
+  expect(reveal.playbackRate).toBe(1); // exempt, like in apply_web_adjustments
+});
+
+it('freezes timers while paused, clearTimeout/clearInterval prevent firing, intervals re-arm', () => {
+  const p = page();
+  const { win, clearTimeoutNative } = p;
+  const tick = vi.fn();
+  win.setTimeout(tick, 1000);
+  const first = p.latestTimer()!;
+  p.fireTimerHandle(first[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+
+  // Pausing with a pending timer clears its native handle; resuming re-arms a fresh one.
+  const tick2 = vi.fn();
+  win.setTimeout(tick2, 1000);
+  const pending = p.latestTimer()!;
+  win.__truongpaper_set_paused(true);
+  expect(clearTimeoutNative).toHaveBeenCalledWith(pending[0]);
+  expect(p.timerHandles.has(pending[0])).toBe(false);
+  expect(tick2).not.toHaveBeenCalled();
+  win.__truongpaper_set_paused(false);
+  const rearmed = p.latestTimer()!;
+  expect(rearmed[0]).not.toBe(pending[0]);
+  p.fireTimerHandle(rearmed[0]);
+  expect(tick2).toHaveBeenCalledTimes(1);
+
+  // clearTimeout removes the entry: even the stale native callback is dropped.
+  const tick3 = vi.fn();
+  const id3 = win.setTimeout(tick3, 100);
+  const armed3 = p.latestTimer()!;
+  const staleCb = armed3[1].cb as () => void;
+  win.clearTimeout(id3);
+  expect(clearTimeoutNative).toHaveBeenCalledWith(armed3[0]);
+  staleCb();
+  expect(tick3).not.toHaveBeenCalled();
+
+  // Intervals fire repeatedly, re-arming a new native timeout each time.
+  const itick = vi.fn();
+  const iid = win.setInterval(itick, 50);
+  let ih = p.latestTimer()!;
+  p.fireTimerHandle(ih[0]);
+  expect(itick).toHaveBeenCalledTimes(1);
+  ih = p.latestTimer()!;
+  p.fireTimerHandle(ih[0]);
+  expect(itick).toHaveBeenCalledTimes(2);
+  const staleIntervalCb = ih[1].cb as () => void;
+  win.clearInterval(iid);
+  staleIntervalCb();
+  expect(itick).toHaveBeenCalledTimes(2);
+});
+
+it('freezes animations and audio contexts created while paused until resume', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  const element = new p.FakeElement();
+  const anim = element.animate();
+  expect(anim.playState).toBe('paused');
+  const Ctx = (win as unknown as { AudioContext: new () => InstanceType<typeof p.FakeAudioContext> }).AudioContext;
+  const ctx = new Ctx();
+  expect(ctx.suspend).toHaveBeenCalledTimes(1);
+  expect(ctx.state).toBe('suspended');
+  win.__truongpaper_set_paused(false);
+  expect(anim.playState).toBe('running');
+  expect(ctx.resume).toHaveBeenCalledTimes(1);
+  expect(ctx.state).toBe('running');
+});
+
+it('suspends contexts that connect while paused, bypasses offline rendering, dedupes master gain', () => {
+  const { win, AudioNode } = page();
+  let gainCreations = 0;
+  const master = { gain: { value: 1 } };
+  const context = {
+    destination: {},
+    state: 'running',
+    createGain: () => { gainCreations += 1; return master; },
+    addEventListener: vi.fn(),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  win.__truongpaper_set_volume(0.5);
+  win.__truongpaper_set_paused(true);
+  const node = new AudioNode(context);
+  node.connect(context.destination);
+  expect(master.gain.value).toBe(0);
+  expect(context.suspend).toHaveBeenCalledTimes(1);
+  win.__truongpaper_set_paused(false);
+  expect(context.resume).toHaveBeenCalledTimes(1);
+  expect(master.gain.value).toBe(0.5);
+  // A second node on the same context reuses the one master gain node.
+  const node2 = new AudioNode(context);
+  node2.connect(context.destination);
+  expect(gainCreations).toBe(1);
+  expect(AudioNode.nativeConnect).toHaveBeenCalledWith(master);
+  // Offline rendering bypasses master routing entirely.
+  const offline = {
+    destination: {},
+    state: 'running',
+    startRendering: vi.fn(),
+    createGain: vi.fn(() => master),
+    addEventListener: vi.fn(),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  const offlineNode = new AudioNode(offline);
+  expect(offlineNode.connect(offline.destination)).toBe(offline.destination);
+  expect(offline.createGain).not.toHaveBeenCalled();
+  expect(AudioNode.nativeConnect).toHaveBeenLastCalledWith(offline.destination);
 });

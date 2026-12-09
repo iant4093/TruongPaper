@@ -72,6 +72,7 @@ pub fn region_defaults_to_12_hour(region: &str) -> bool {
             | "AE"
             | "AG"
             | "AL"
+            | "AR"
             | "AS"
             | "AU"
             | "BB"
@@ -83,6 +84,7 @@ pub fn region_defaults_to_12_hour(region: &str) -> bool {
             | "BS"
             | "BT"
             | "CA"
+            | "CL"
             | "CO"
             | "CR"
             | "CU"
@@ -142,6 +144,7 @@ pub fn region_defaults_to_12_hour(region: &str) -> bool {
             | "PR"
             | "PS"
             | "PW"
+            | "PY"
             | "QA"
             | "SA"
             | "SB"
@@ -161,6 +164,7 @@ pub fn region_defaults_to_12_hour(region: &str) -> bool {
             | "TW"
             | "UM"
             | "US"
+            | "UY"
             | "VC"
             | "VE"
             | "VG"
@@ -212,6 +216,8 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         match (language, region) {
             ("fr", "CA") => Some(false),
             ("en", "001") => Some(true),
+            // `ar_001` (Arabic, world) prefers `h` although `001` prefers `H`.
+            ("ar", "001") => Some(true),
             _ => None,
         }
     }
@@ -329,7 +335,9 @@ mod tests {
         assert!(!region_defaults_to_12_hour("DE"));
         assert!(!region_defaults_to_12_hour("gb"));
         // CLDR `h` regions that were missing from the old short table.
-        for r in ["AE", "HK", "419", "KW", "QA", "SA", "EG", "KR", "MX", "PH"] {
+        for r in [
+            "AE", "HK", "419", "KW", "QA", "SA", "EG", "KR", "MX", "PH", "AR", "CL", "PY", "UY",
+        ] {
             assert!(region_defaults_to_12_hour(r), "{r}");
         }
     }
@@ -348,6 +356,9 @@ mod tests {
         assert!(!locale_defaults_to_12_hour("fr_CA"));
         assert!(locale_defaults_to_12_hour("en_CA"));
         assert!(!locale_defaults_to_12_hour("fr_FR"));
+        // `ar_001` prefers `h` although bare `001` prefers `H`.
+        assert!(locale_defaults_to_12_hour("ar_001"));
+        assert!(!region_defaults_to_12_hour("001"));
         // Script subtags are skipped when looking for the region.
         assert!(locale_defaults_to_12_hour("zh_Hans_US"));
         assert!(!locale_defaults_to_12_hour("de_DE"));

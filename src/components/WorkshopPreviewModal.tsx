@@ -55,18 +55,33 @@ export const WorkshopPreviewModal: React.FC = () => {
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
   React.useEffect(() => { setDownloadError(null); setStarting(null); setCancelling(false); setApplying(false); }, [preview?.workshopId]);
+  // Keep the stale guest status on screen (and the GG download disabled) while a
+  // recheck is in flight: deleting the cached entry alone re-enabled the button
+  // before the probe answered. The entry is still dropped in the store so the loader
+  // actually re-probes; locally we keep showing the stale value until it resolves.
+  const [staleGuestStatus, setStaleGuestStatus] = useState<typeof guestStatus>(undefined);
+  const [guestRefreshing, setGuestRefreshing] = useState(false);
   React.useEffect(() => {
     if (!preview) return;
+    const workshopId = preview.workshopId;
+    setStaleGuestStatus(useAppStore.getState().guestAvailability[workshopId]);
+    setGuestRefreshing(true);
     // A cached "unavailable" is never rechecked by the store loader, so drop the cached
     // entry first: reopening this preview rechecks GGNetwork availability fresh.
-    const workshopId = preview.workshopId;
     useAppStore.setState((state) => {
       if (!(workshopId in state.guestAvailability)) return state;
       const { [workshopId]: _cached, ...rest } = state.guestAvailability;
       return { guestAvailability: rest };
     });
-    void loadGuestAvailability([workshopId]);
+    void loadGuestAvailability([workshopId])
+      // The loader swallows failures, so its promise settling is the probe's end signal.
+      .finally(() => { if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) setGuestRefreshing(false); });
   }, [preview?.workshopId, loadGuestAvailability]);
+  const displayedGuestStatus = guestStatus ?? staleGuestStatus;
+  // Disabled while rechecking only when a stale status exists to preserve: with no
+  // stale entry there is nothing being re-enabled, and the button behaves as before.
+  const guestUnavailable = displayedGuestStatus === 'unavailable'
+    || (guestRefreshing && staleGuestStatus !== undefined);
   const progressState = preview ? downloadsById[preview.workshopId]?.state : undefined;
   // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
   React.useEffect(() => { if (progressState !== 'downloading') setCancelling(false); }, [progressState]);
@@ -159,8 +174,8 @@ export const WorkshopPreviewModal: React.FC = () => {
               {!installed && progress?.state !== 'downloading' && (
                 <div className="workshop-download-actions">
                   {workshopTypeFromTags(preview.tags) !== 'Application' && (
-                    <button className="button button-primary" disabled={!!starting || guestStatus === 'unavailable'} onClick={() => void startDownload('ggnetwork')}>
-                      {guestStatus === 'unavailable' ? 'Not on GGNetwork' : starting === 'ggnetwork' ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
+                    <button className="button button-primary" disabled={!!starting || guestUnavailable} onClick={() => void startDownload('ggnetwork')}>
+                      {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : starting === 'ggnetwork' || (guestRefreshing && staleGuestStatus !== undefined) ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
                     </button>
                   )}
                   <button className="button" disabled={!!starting} onClick={() => void startDownload('steam')}>
@@ -219,9 +234,19 @@ export const WorkshopPreviewModal: React.FC = () => {
                             toast.info(`“${installed.title}” was not run — it needs your trust first.`);
                             return;
                           }
+                          // Revalidate the target after the trust await: the monitor list
+                          // or selection may have changed while the prompt was up. Fall
+                          // back to the current selection, then the first display.
+                          const fresh = useAppStore.getState();
+                          const validMonitorId = fresh.monitors.some((m) => m.monitorId === monitorId)
+                            ? monitorId
+                            : fresh.monitors.some((m) => m.monitorId === fresh.selectedMonitorId)
+                              ? fresh.selectedMonitorId
+                              : fresh.monitors[0]?.monitorId;
+                          if (!validMonitorId) { toast.error(new Error('No display is available.'), 'Could not set the wallpaper'); return; }
                           // Select only once trust passes, so declining leaves selection untouched.
                           selectWallpaper(installed.wallpaperId);
-                          await applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: installed.wallpaperId });
+                          await applyMonitorSource(validMonitorId, { kind: 'workshop', wallpaperId: installed.wallpaperId });
                           // Close only if this preview is still the open one.
                           if (useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) closeWorkshopPreview();
                         })()

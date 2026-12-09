@@ -65,18 +65,20 @@ pub fn select_sound_path<'a, R: Rng + ?Sized>(
     }
 }
 
-/// A resolved, ready-to-decode sound layer.
+/// A resolved, ready-to-decode sound layer. Candidate bytes are shared `Arc`s so
+/// advancing a layer (or cloning a plan) never deep-copies the audio data on the
+/// caller's thread.
 #[derive(Debug, Clone)]
 pub struct SoundLayerPlan {
     pub object_name: String,
     /// VFS path of the initially selected file (first readable candidate in play order).
     pub path: String,
     /// Encoded bytes of the initially selected file.
-    pub bytes: Vec<u8>,
+    pub bytes: std::sync::Arc<[u8]>,
     /// Every readable candidate file (`(path, bytes)`) in initial play order. `Loop`
     /// advances through them in order (wrapping), `Random` re-picks, `Single` plays the
     /// first once.
-    pub candidates: Vec<(String, Vec<u8>)>,
+    pub candidates: Vec<(String, std::sync::Arc<[u8]>)>,
     pub mode: SoundPlaybackMode,
     /// Effective amplitude in `[0, 1]` at plan time (layer × master).
     pub volume: f64,
@@ -87,6 +89,40 @@ pub struct SoundLayerPlan {
     /// Random delay range between sounds (`mintime`/`maxtime` seconds, sanitized).
     pub min_delay_s: f32,
     pub max_delay_s: f32,
+}
+
+impl SoundLayerPlan {
+    /// Compatibility constructor from owned byte vectors (converts them to the shared
+    /// candidate representation without copying).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        object_name: String,
+        path: String,
+        bytes: Vec<u8>,
+        candidates: Vec<(String, Vec<u8>)>,
+        mode: SoundPlaybackMode,
+        volume: f64,
+        layer_volume: f32,
+        master_volume: f32,
+        min_delay_s: f32,
+        max_delay_s: f32,
+    ) -> Self {
+        Self {
+            object_name,
+            path,
+            bytes: std::sync::Arc::from(bytes),
+            candidates: candidates
+                .into_iter()
+                .map(|(p, b)| (p, std::sync::Arc::from(b)))
+                .collect(),
+            mode,
+            volume,
+            layer_volume,
+            master_volume,
+            min_delay_s,
+            max_delay_s,
+        }
+    }
 }
 
 /// Resolves every visible sound object in `objects` to a [`SoundLayerPlan`].
@@ -115,10 +151,10 @@ pub fn plan_scene_sounds<R: Rng + ?Sized>(
         if mode == SoundPlaybackMode::Random {
             ordered.shuffle(rng);
         }
-        let mut candidates: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut candidates: Vec<(String, std::sync::Arc<[u8]>)> = Vec::new();
         for rel in ordered {
             match vfs.read_bytes(rel) {
-                Ok(b) => candidates.push((rel.clone(), b)),
+                Ok(b) => candidates.push((rel.clone(), std::sync::Arc::from(b))),
                 Err(e) => {
                     tracing::warn!("Sound layer '{}': cannot read {rel}: {e}", obj.name);
                 }
@@ -169,6 +205,9 @@ pub struct SceneSoundPlayer<B: Backend = DefaultBackend> {
     layers: Vec<ActiveLayer>,
     master_volume: f32,
     paused: bool,
+    /// When the current pause began (inter-delay `next_at` deadlines shift by the
+    /// paused duration on resume, so delays freeze instead of elapsing while paused).
+    paused_since: Option<std::time::Instant>,
 }
 
 impl SceneSoundPlayer<DefaultBackend> {
@@ -186,6 +225,7 @@ impl<B: Backend> SceneSoundPlayer<B> {
             layers: Vec::new(),
             master_volume: 1.0,
             paused: false,
+            paused_since: None,
         }
     }
 
@@ -228,22 +268,23 @@ impl<B: Backend> SceneSoundPlayer<B> {
         }
         let mut started = 0;
         for plan in plans {
-            // Try candidates in play order until one decodes and plays.
-            let mut layer = None;
+            // Try candidates in play order until one decodes and plays. The plan is
+            // MOVED into the active layer (no deep clone of its candidate bytes).
+            let mut played = None;
             for index in 0..plan.candidates.len() {
                 if let Some(handle) = self.play_candidate(&plan, index) {
-                    layer = Some(ActiveLayer {
-                        handle,
-                        plan: plan.clone(),
-                        index,
-                        next_at: None,
-                    });
+                    played = Some((handle, index));
                     break;
                 }
             }
-            match layer {
-                Some(layer) => {
-                    self.layers.push(layer);
+            match played {
+                Some((handle, index)) => {
+                    self.layers.push(ActiveLayer {
+                        handle,
+                        plan,
+                        index,
+                        next_at: None,
+                    });
                     started += 1;
                 }
                 None => tracing::warn!(
@@ -257,28 +298,52 @@ impl<B: Backend> SceneSoundPlayer<B> {
 
     fn play_candidate(&mut self, plan: &SoundLayerPlan, index: usize) -> Option<StaticSoundHandle> {
         let (path, bytes) = plan.candidates.get(index)?;
+        // Per-plan master volume (the volume the plan was made with), not the first
+        // plan's: a batch of plans made at different master levels must each play at
+        // their own level until a live `set_master_volume` overrides every layer.
+        self.play_candidate_bytes(
+            &plan.object_name,
+            path,
+            bytes,
+            plan.layer_volume,
+            plan.master_volume,
+        )
+    }
+
+    fn play_candidate_bytes(
+        &mut self,
+        object_name: &str,
+        path: &str,
+        bytes: &std::sync::Arc<[u8]>,
+        layer_volume: f32,
+        master_volume: f32,
+    ) -> Option<StaticSoundHandle> {
         let sound_data = match StaticSoundData::from_cursor(Cursor::new(bytes.clone())) {
             Ok(d) => d,
             Err(e) => {
-                tracing::warn!(
-                    "Sound layer '{}': cannot decode {path}: {e}",
-                    plan.object_name
-                );
+                tracing::warn!("Sound layer '{object_name}': cannot decode {path}: {e}");
                 return None;
             }
         };
         // No loop_region: advancement (Loop/Random) is driven by `tick` so every file in
         // the list actually plays, with the mintime/maxtime delay in between.
-        let sound_data = sound_data.volume(effective_volume(plan.layer_volume, self.master_volume));
+        let target_volume = effective_volume(layer_volume, master_volume);
+        // Paused start: begin at zero gain so no samples escape before the pause lands
+        // (the previous play-then-pause ordering produced an audible blip).
+        let initial_volume = if self.paused { 0.0 } else { target_volume };
+        let sound_data = sound_data.volume(initial_volume);
         match self.manager.play(sound_data) {
             Ok(mut handle) => {
                 if self.paused {
                     handle.pause(Tween::default());
+                    // Restore the real gain while still paused, so resume plays at the
+                    // target level from the first sample.
+                    handle.set_volume(target_volume, Tween::default());
                 }
                 Some(handle)
             }
             Err(e) => {
-                tracing::warn!("Sound layer '{}': play failed: {e}", plan.object_name);
+                tracing::warn!("Sound layer '{object_name}': play failed: {e}");
                 None
             }
         }
@@ -313,6 +378,12 @@ impl<B: Backend> SceneSoundPlayer<B> {
     /// `Random` re-picks, `Single` ends. Callers invoke this once per frame/tick; the
     /// sampled `mintime`/`maxtime` delay applies between sounds.
     pub fn tick(&mut self) {
+        // Frozen while paused: inter-delay deadlines must not elapse (and finished
+        // sounds must not advance) behind the pause. `set_paused(false)` shifts
+        // `next_at` by the paused duration.
+        if self.paused {
+            return;
+        }
         let now = std::time::Instant::now();
         let mut i = 0;
         while i < self.layers.len() {
@@ -334,17 +405,19 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 i += 1;
                 continue;
             }
-            // Advance: Loop -> next in order; Random -> a fresh pick.
-            let (plan, current) = {
+            // Advance: Loop -> next in order; Random -> a fresh pick. Only the small
+            // per-candidate fields are cloned (path string + Arc bytes), never the
+            // whole plan with its audio data.
+            let (mode, current) = {
                 let layer = &self.layers[i];
-                (layer.plan.clone(), layer.index)
+                (layer.plan.mode, layer.index)
             };
-            let count = plan.candidates.len();
+            let count = self.layers[i].plan.candidates.len();
             if count == 0 {
                 self.layers.remove(i);
                 continue;
             }
-            let start = match plan.mode {
+            let start = match mode {
                 SoundPlaybackMode::Loop => (current + 1) % count,
                 SoundPlaybackMode::Random => {
                     use rand::seq::SliceRandom;
@@ -357,7 +430,24 @@ impl<B: Backend> SceneSoundPlayer<B> {
             let mut advanced = None;
             for step in 0..count {
                 let index = (start + step) % count;
-                if let Some(handle) = self.play_candidate(&plan, index) {
+                let (object_name, path, bytes, layer_volume, master_volume) = {
+                    let plan = &self.layers[i].plan;
+                    let cand = &plan.candidates[index];
+                    (
+                        plan.object_name.clone(),
+                        cand.0.clone(),
+                        cand.1.clone(),
+                        plan.layer_volume,
+                        plan.master_volume,
+                    )
+                };
+                if let Some(handle) = self.play_candidate_bytes(
+                    &object_name,
+                    &path,
+                    &bytes,
+                    layer_volume,
+                    master_volume,
+                ) {
                     advanced = Some((handle, index));
                     break;
                 }
@@ -394,6 +484,22 @@ impl<B: Backend> SceneSoundPlayer<B> {
             l.plan.mode != SoundPlaybackMode::Single
                 || l.handle.state() != kira::sound::PlaybackState::Stopped
         });
+        if paused && !self.paused {
+            self.paused_since = Some(std::time::Instant::now());
+        }
+        if !paused {
+            if let Some(since) = self.paused_since.take() {
+                // Freeze inter-delay accounting across the pause: shift every pending
+                // `next_at` by how long we were paused, so a delay cannot elapse
+                // (and fire immediately on resume) while paused.
+                let shift = since.elapsed();
+                for layer in &mut self.layers {
+                    if let Some(due) = layer.next_at {
+                        layer.next_at = Some(due + shift);
+                    }
+                }
+            }
+        }
         self.paused = paused;
         for layer in &mut self.layers {
             if paused {
@@ -571,7 +677,7 @@ mod tests {
         let ambience = &plans[0];
         assert_eq!(ambience.path, "sounds/a.wav");
         assert_eq!(ambience.mode, SoundPlaybackMode::Loop);
-        assert_eq!(ambience.bytes, wav_bytes(64));
+        assert!(&*ambience.bytes == wav_bytes(64).as_slice());
         assert!((ambience.volume - 0.4).abs() < 1e-6);
 
         let rain = &plans[1];
@@ -631,18 +737,18 @@ mod tests {
         player.set_paused(true);
         player.set_paused(false);
 
-        let bad = SoundLayerPlan {
-            object_name: "bad".into(),
-            path: "x.wav".into(),
-            bytes: b"not audio".to_vec(),
-            candidates: vec![("x.wav".into(), b"not audio".to_vec())],
-            mode: SoundPlaybackMode::Single,
-            volume: 1.0,
-            layer_volume: 1.0,
-            master_volume: 1.0,
-            min_delay_s: 0.0,
-            max_delay_s: 0.0,
-        };
+        let bad = SoundLayerPlan::new(
+            "bad".into(),
+            "x.wav".into(),
+            b"not audio".to_vec(),
+            vec![("x.wav".into(), b"not audio".to_vec())],
+            SoundPlaybackMode::Single,
+            1.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+        );
         assert_eq!(player.play_plans(vec![bad]), 0);
 
         player.stop_all();

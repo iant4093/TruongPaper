@@ -94,10 +94,18 @@ fn parse_http_date_epoch_secs(value: &str) -> Option<i64> {
     if parts.next() != Some("GMT") {
         return None;
     }
+    // Strict full-consume: trailing tokens after `GMT` invalidate the date.
+    if parts.next().is_some() {
+        return None;
+    }
     let mut time_parts = time.split(':');
     let hour: i64 = time_parts.next()?.parse().ok()?;
     let minute: i64 = time_parts.next()?.parse().ok()?;
     let second: i64 = time_parts.next()?.parse().ok()?;
+    // Extra `:` fields in the time invalidate the date too.
+    if time_parts.next().is_some() {
+        return None;
+    }
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
         return None;
     }
@@ -205,7 +213,10 @@ pub trait PhotoTransport: Send + Sync {
         max_bytes: u64,
     ) -> impl Future<Output = PhotoApiResult<DownloadOutcome>> + Send {
         async move {
-            let resp = self.fetch(url, &[]).await?;
+            // Route through the parameterized fetch so `max_bytes` is the transport cap,
+            // not the smaller JSON-body cap of plain `fetch`.
+            let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            let resp = self.fetch_with_cap(url, &[], cap).await?;
             let outcome = DownloadOutcome {
                 status: resp.status,
                 retry_after: resp.retry_after,
@@ -284,7 +295,23 @@ impl PhotoTransport for reqwest::Client {
             )));
         }
         let mut body: Vec<u8> = Vec::new();
-        while let Some(chunk) = resp.chunk().await.map_err(transport_err)? {
+        while let Some(chunk) = match resp.chunk().await {
+            Ok(chunk) => chunk,
+            Err(e) => {
+                if success {
+                    return Err(transport_err(e));
+                }
+                // Non-2xx: the status (and Retry-After) are already known, so a mid-body
+                // read failure must not discard them as a generic transport error. Return
+                // the partial body collected so far for classification (a 404 route-error
+                // JSON usually arrives complete in the first chunk).
+                return Ok(HttpResponse {
+                    status,
+                    body,
+                    retry_after,
+                });
+            }
+        } {
             if body.len() + chunk.len() > max_bytes {
                 if success {
                     return Err(PhotoApiError::Rejected(format!(
@@ -292,10 +319,12 @@ impl PhotoTransport for reqwest::Client {
                     )));
                 }
                 // Non-2xx: classification (and Retry-After) outranks the body, which the
-                // caller does not need beyond the small route-error JSON.
+                // caller does not need beyond the small route-error JSON. Keep the
+                // collected prefix (instead of emptying the body) so a 404 can still be
+                // told apart as route-not-found vs no-photos.
                 return Ok(HttpResponse {
                     status,
-                    body: Vec::new(),
+                    body,
                     retry_after,
                 });
             }
@@ -463,10 +492,19 @@ pub fn check_status(status: u16, retry_after: Option<Duration>) -> PhotoApiResul
 }
 
 fn is_route_not_found(body: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("error")?.as_str().map(|s| s == "not_found"))
-        .unwrap_or(false)
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+        return v.get("error").and_then(|e| e.as_str()) == Some("not_found");
+    }
+    // Oversized/truncated error bodies (the transport keeps only a prefix): the route
+    // error field near the start still classifies the 404, so look for `"error"` followed
+    // shortly by `"not_found"` in the lossy prefix instead of misreading it as no-photos.
+    let text = String::from_utf8_lossy(body);
+    if let Some(at) = text.find("\"error\"") {
+        let window = &text[at..];
+        let window = &window[..window.len().min(64)];
+        return window.contains("\"not_found\"");
+    }
+    false
 }
 
 /// Client for the Ian Truong Photography public API.
@@ -639,6 +677,9 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
             .await?;
         match resp.status {
             200..=299 => {
+                if resp.body.is_empty() {
+                    return Err(PhotoApiError::Rejected("empty image".into()));
+                }
                 if resp.body.len() > MAX_IMAGE_DOWNLOAD_BYTES {
                     return Err(PhotoApiError::Rejected(format!(
                         "image larger than {MAX_IMAGE_DOWNLOAD_BYTES} bytes"

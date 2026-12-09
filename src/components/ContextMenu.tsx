@@ -94,7 +94,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
       event.preventDefault();
-      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      // Capture the opener from where the click landed: a mouse right-click may not
+      // focus the target first (WKWebView), so activeElement alone misses it. Walk the
+      // composed path to the nearest focusable/control ancestor, else fall back.
+      const pathEl = event.composedPath?.().find((n): n is Element => n instanceof Element);
+      const targetEl = pathEl ?? (event.target instanceof Element ? event.target : null);
+      const fromTarget = targetEl?.closest?.('button, input, textarea, select, a[href], [tabindex]') as HTMLElement | null | undefined;
+      openerRef.current = fromTarget ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       const s = useAppStore.getState();
       const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
       const kind = monitor?.activeSource.kind;
@@ -160,7 +166,9 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   const enabled = menu.items.map((item, i) => (item.disabled ? -1 : i)).filter((i) => i >= 0);
   const run = (item: ContextMenuItem) => {
     if (item.disabled) return;
-    close();
+    // Restore focus like Escape/Tab do; the action itself may move focus on (e.g. paste
+    // into a field), which then wins because it runs after the restore.
+    closeAndRestore();
     void item.run();
   };
   const onKeyDown = (event: React.KeyboardEvent) => {

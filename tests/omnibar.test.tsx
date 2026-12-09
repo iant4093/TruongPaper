@@ -48,6 +48,18 @@ describe('parseImportLink classification', () => {
   );
 });
 
+/** A real paste event, plus the insertion jsdom cannot perform itself:
+ *  the browser sets the input value (native setter, so React's value
+ *  tracking sees it) and fires `input`, which is what the controlled
+ *  inputs' onChange listens to. Returns after the value lands. */
+async function pasteInto(input: HTMLInputElement, text: string) {
+  fireEvent.paste(input, { clipboardData: { getData: () => text } });
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  setter.call(input, text);
+  fireEvent.input(input);
+  await vi.waitFor(() => expect(input.value).toBe(text));
+}
+
 describe('<WorkshopImport />', () => {
   const initial = useAppStore.getState();
   beforeEach(() => {
@@ -87,10 +99,7 @@ describe('<WorkshopImport />', () => {
     render(<WorkshopBrowser />);
     const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
     const pasted = 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371';
-    // The paste itself (jsdom does not insert clipboard text, so set the
-    // resulting value the way a real paste would), then submit the form.
-    fireEvent.paste(input, { clipboardData: { getData: () => pasted } });
-    fireEvent.change(input, { target: { value: pasted } });
+    await pasteInto(input as HTMLInputElement, pasted);
     await act(async () => { fireEvent.submit(input.closest('form')!); });
     expect(invokeMock).toHaveBeenCalledWith('steam_inspect_url', { urlOrId: '2841928371' });
     expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: '2841928371' });
@@ -107,8 +116,7 @@ describe('<WorkshopImport />', () => {
     render(<PhotosApiView />);
     const input = screen.getByRole('textbox', { name: 'Ian Truong Photography album link or slug' });
     const pasted = 'https://iantruongphotography.com/album/cape-horn-11-7';
-    fireEvent.paste(input, { clipboardData: { getData: () => pasted } });
-    fireEvent.change(input, { target: { value: pasted } });
+    await pasteInto(input as HTMLInputElement, pasted);
     await act(async () => { fireEvent.submit(input.closest('form')!); });
     expect(invokeMock).toHaveBeenCalledWith('photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: undefined });
     expect(useAppStore.getState().savedAlbums.map((a) => a.albumSlug)).toEqual(['cape-horn-11-7']);

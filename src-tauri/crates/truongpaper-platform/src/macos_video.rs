@@ -262,8 +262,9 @@ unsafe impl Encode for VideoSize {
 ///
 /// Returns `true` once resolved (a composition was installed, the transform is the
 /// identity, or the loaded tracks contain no video) and `false` while the item's asset
-/// has not loaded yet (no tracks / no asset), in which case the caller retries when
-/// loading completes or on the next frame request.
+/// has not loaded yet (no tracks / no asset), the duration/natural size are not yet
+/// usable, or composition creation failed — in which cases the caller retries when
+/// loading completes or on the next frame request instead of latching a failure as done.
 ///
 /// `item.tracks` elements are `AVPlayerItemTrack`s, not `AVAssetTrack`s: the metadata
 /// this needs (`mediaType`, `preferredTransform`, `naturalSize`, `trackID`) lives on
@@ -305,43 +306,53 @@ fn apply_preferred_transform(item: &AnyObject) -> bool {
         }
         let natural: VideoSize = msg_send![&*track, naturalSize];
         let duration: CMTime = msg_send![item, duration];
-        // `videoCompositionWithAsset:applyingCuts:` takes the AVAsset, not the item.
-        let asset: Option<Retained<AnyObject>> = msg_send![item, asset];
-        let Some(asset) = asset else { return false };
-        let nil: *mut AnyObject = std::ptr::null_mut();
-        let composition: Option<Retained<AnyObject>> = msg_send![
-            class!(AVMutableVideoComposition),
-            videoCompositionWithAsset: &*asset,
-            applyingCuts: nil
-        ];
+        // Validate before composing: an unloaded/invalid duration or a degenerate
+        // natural size would produce a broken instruction/render size. `CMTime`
+        // fields are integers, so finiteness is covered by valid + positive.
+        if !duration.is_valid() || duration.timescale <= 0 || duration.value <= 0 {
+            return false;
+        }
+        if !natural.width.is_finite()
+            || !natural.height.is_finite()
+            || natural.width <= 0.0
+            || natural.height <= 0.0
+        {
+            return false;
+        }
+        // Verified against the SDK's AVVideoComposition.h: the mutable factory is
+        // `+[AVMutableVideoComposition videoComposition]` (instructions/render size
+        // are set manually below). There is no `videoCompositionWithAsset:applyingCuts:`
+        // selector in any SDK header, so messaging it would throw at runtime.
+        let composition: Option<Retained<AnyObject>> =
+            msg_send![class!(AVMutableVideoComposition), videoComposition];
         let Some(composition) = composition else {
-            return true;
+            return false;
         };
         let instruction_alloc: Allocated<AnyObject> =
             msg_send![class!(AVMutableVideoCompositionInstruction), alloc];
         let instruction: Option<Retained<AnyObject>> = msg_send![instruction_alloc, init];
         let Some(instruction) = instruction else {
-            return true;
+            return false;
         };
         let layer_instruction: Option<Retained<AnyObject>> = msg_send![
             class!(AVMutableVideoCompositionLayerInstruction),
             videoCompositionLayerInstructionWithAssetTrack: &*track
         ];
         let Some(layer_instruction) = layer_instruction else {
-            return true;
+            return false;
         };
         let _: () = msg_send![&*layer_instruction, setTransform: transform, atTime: kCMTimeZero];
         let layer_array: Option<Retained<AnyObject>> =
             msg_send![class!(NSArray), arrayWithObject: &*layer_instruction];
         let Some(layer_array) = layer_array else {
-            return true;
+            return false;
         };
         let _: () = msg_send![&*instruction, setTimeRange: CMTimeRangeMake(kCMTimeZero, duration)];
         let _: () = msg_send![&*instruction, setLayerInstructions: &*layer_array];
         let instructions: Option<Retained<AnyObject>> =
             msg_send![class!(NSArray), arrayWithObject: &*instruction];
         let Some(instructions) = instructions else {
-            return true;
+            return false;
         };
         let _: () = msg_send![&*composition, setInstructions: &*instructions];
         let swapped = transform.b.abs() > 0.5 || transform.c.abs() > 0.5;
@@ -411,6 +422,10 @@ pub struct MacVideoDecoder {
     /// `true` once the preferred-transform composition has been resolved (installed,
     /// identity, or no video track); shared with the async load completion.
     transform_resolved: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Last volume/mute successfully applied on the main queue (updated only when
+    /// `on_main` actually ran the message; see `set_volume`/`set_muted`).
+    volume: f32,
+    muted: bool,
     paused: bool,
     /// `true` once a frame was handed out: while paused afterwards the output has nothing new,
     /// so decoding is skipped entirely.
@@ -534,12 +549,15 @@ impl MacVideoDecoder {
                             completionHandler: &*completion
                         ];
                     });
-                    let no_queue: *mut AnyObject = std::ptr::null_mut();
+                    // The block messages AVPlayer (main-actor isolated), so it must run
+                    // on the main queue: `queue: nil` would deliver it synchronously
+                    // on the posting thread instead.
+                    let queue: *mut AnyObject = msg_send![class!(NSOperationQueue), mainQueue];
                     let token: Option<Retained<AnyObject>> = msg_send![
                         &*center,
                         addObserverForName: &*name,
                         object: &*item,
-                        queue: no_queue,
+                        queue: queue,
                         usingBlock: &*block
                     ];
                     token
@@ -555,6 +573,8 @@ impl MacVideoDecoder {
                 rate: 1.0,
                 shared_rate,
                 transform_resolved,
+                volume: 1.0,
+                muted: false,
                 paused: true,
                 delivered_frame: false,
             })
@@ -658,80 +678,102 @@ impl MacVideoDecoder {
     }
 
     /// Sets the playback rate (clamped to `0.1..=2.0`). Applied immediately while playing.
+    ///
+    /// Rust-side state is only updated when the main-queue message actually ran
+    /// (or, while paused, when no message is needed): a dropped `on_main` dispatch
+    /// must not leave `rate()`/the loop-observer rate claiming a value the player
+    /// never received — the next sync retries against the true state.
     pub fn set_rate(&mut self, rate: f32) {
-        self.rate = clamp_video_rate(rate);
-        // Only a playing decoder advertises a rate to the loop observer; while
-        // paused the shared rate stays zeroed so a loop seek cannot resume it
-        // (`play` re-stores the remembered rate).
-        if !self.paused {
-            self.shared_rate
-                .store(self.rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let rate = clamp_video_rate(rate);
+        if self.paused {
+            // Only a playing decoder advertises a rate to the loop observer; while
+            // paused the shared rate stays zeroed so a loop seek cannot resume it
+            // (`play` re-stores the remembered rate).
+            self.rate = rate;
+            return;
         }
-        if !self.paused {
-            let player = SendRetained(self.player.clone());
-            let rate = self.rate;
-            let _ = on_main(move || {
-                let player = player.into_inner();
-                // SAFETY: `player` is a live AVPlayer; `setRate:` takes a `float`.
-                unsafe {
-                    let _: () = msg_send![&*player, setRate: rate];
-                }
-            });
+        let player = SendRetained(self.player.clone());
+        let applied = on_main(move || {
+            let player = player.into_inner();
+            // SAFETY: `player` is a live AVPlayer; `setRate:` takes a `float`.
+            unsafe {
+                let _: () = msg_send![&*player, setRate: rate];
+            }
+        })
+        .is_some();
+        if applied {
+            self.rate = rate;
+            self.shared_rate
+                .store(rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     pub fn set_volume(&mut self, volume: f32) {
-        let player = SendRetained(self.player.clone());
         let volume = clamp_video_volume(volume);
-        let _ = on_main(move || {
+        let player = SendRetained(self.player.clone());
+        let applied = on_main(move || {
             let player = player.into_inner();
             // SAFETY: `player` is a live AVPlayer; `setVolume:` takes a `float`.
             unsafe {
                 let _: () = msg_send![&*player, setVolume: volume];
             }
-        });
+        })
+        .is_some();
+        if applied {
+            self.volume = volume;
+        }
     }
 
     pub fn set_muted(&mut self, muted: bool) {
         let player = SendRetained(self.player.clone());
-        let _ = on_main(move || {
+        let applied = on_main(move || {
             let player = player.into_inner();
             // SAFETY: `player` is a live AVPlayer; `setMuted:` takes a `BOOL`.
             unsafe {
                 let _: () = msg_send![&*player, setMuted: muted];
             }
-        });
+        })
+        .is_some();
+        if applied {
+            self.muted = muted;
+        }
     }
 
     pub fn play(&mut self) {
-        self.paused = false;
-        self.shared_rate
-            .store(self.rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let player = SendRetained(self.player.clone());
         let rate = self.rate;
-        let _ = on_main(move || {
+        let applied = on_main(move || {
             let player = player.into_inner();
             // SAFETY: `player` is a live AVPlayer; a non-zero rate starts playback.
             unsafe {
                 let _: () = msg_send![&*player, setRate: rate];
             }
-        });
+        })
+        .is_some();
+        if applied {
+            self.paused = false;
+            self.shared_rate
+                .store(rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn pause(&mut self) {
-        self.paused = true;
-        // Zero the shared rate so a pending loop-seek completion cannot restart
-        // playback (`play`/`set_rate` while playing store it again).
-        self.shared_rate
-            .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let player = SendRetained(self.player.clone());
-        let _ = on_main(move || {
+        let applied = on_main(move || {
             let player = player.into_inner();
             // SAFETY: `player` is a live AVPlayer.
             unsafe {
                 let _: () = msg_send![&*player, pause];
             }
-        });
+        })
+        .is_some();
+        if applied {
+            self.paused = true;
+            // Zero the shared rate so a pending loop-seek completion cannot restart
+            // playback (`play`/`set_rate` while playing store it again).
+            self.shared_rate
+                .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub fn is_paused(&self) -> bool {
@@ -764,7 +806,10 @@ impl MacVideoDecoder {
             unsafe {
                 let error: Option<Retained<AnyObject>> = msg_send![&*item, error];
                 let error = error?;
-                let description: Option<Retained<NSString>> = msg_send![&*error, description];
+                // `localizedDescription` (NSError property), not `description`
+                // (the NSObject debug dump).
+                let description: Option<Retained<NSString>> =
+                    msg_send![&*error, localizedDescription];
                 description.map(|d| d.to_string())
             }
         })
@@ -773,6 +818,16 @@ impl MacVideoDecoder {
 
     pub fn rate(&self) -> f32 {
         self.rate
+    }
+
+    /// Last volume successfully applied on the main queue.
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    /// Last mute state successfully applied on the main queue.
+    pub fn muted(&self) -> bool {
+        self.muted
     }
 }
 

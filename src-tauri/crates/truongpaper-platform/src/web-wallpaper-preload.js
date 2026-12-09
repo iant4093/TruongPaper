@@ -109,10 +109,12 @@
             current = fn;
             if (typeof fn !== 'function') return;
             try {
+              // Late-attach replay must keep the listener as receiver: pages may
+              // rely on `this` when a method is attached after the payload arrived.
               if (name === 'applyUserProperties' && cachedProps) {
-                fn(cachedProps);
+                fn.call(listener, cachedProps);
               } else if (name === 'applyGeneralProperties' && cachedGeneral) {
-                fn(cachedGeneral);
+                fn.call(listener, cachedGeneral);
               }
             } catch (err) {
               console.error('[TruongPaper WebBridge] ' + name + ' error:', err);

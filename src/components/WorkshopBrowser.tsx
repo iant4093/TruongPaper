@@ -12,7 +12,7 @@ import { safeWorkshopPreviewUrl } from './WorkshopPreviewModal';
 const DEFAULT_QUERY: WorkshopBrowseQuery = { search: '', sort: 'trending', page: 1, days: 7, tags: [] };
 const count = (value: number) => new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 
-export const WorkshopBrowser: React.FC = () => {
+export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true }) => {
   const [query, setQuery] = useState(DEFAULT_QUERY);
   const [input, setInput] = useState('');
   const [data, setData] = useState<WorkshopBrowsePage | null>(null);
@@ -31,6 +31,16 @@ export const WorkshopBrowser: React.FC = () => {
   const loadGuestAvailability = useAppStore((s) => s.loadGuestAvailability);
   const previewRequest = useRef(0);
   const top = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  // This view stays mounted but hidden between Workshop tabs. Becoming active again
+  // lands focus in the search box (the control that hid may have unmounted/was hidden);
+  // becoming hidden cancels any in-flight preview, like unmounting used to.
+  const wasActiveRef = useRef(active);
+  useEffect(() => {
+    if (active && !wasActiveRef.current) searchInputRef.current?.focus();
+    wasActiveRef.current = active;
+    if (!active) { previewRequest.current++; closePreview(); setPreviewing(null); }
+  }, [active, closePreview]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -108,7 +118,7 @@ export const WorkshopBrowser: React.FC = () => {
         else update({ search: input.trim() });
       }}>
         <Search size={16} aria-hidden="true" />
-        <input aria-label="Search Steam Workshop" type="search" maxLength={200} placeholder="Search wallpapers, or paste a Workshop link or ID…" value={input} onChange={(e) => setInput(e.target.value)} />
+        <input ref={searchInputRef} aria-label="Search Steam Workshop" type="search" maxLength={200} placeholder="Search wallpapers, or paste a Workshop link or ID…" value={input} onChange={(e) => setInput(e.target.value)} />
         <button className="button" type="submit">Search</button>
       </form>
     </div>
@@ -152,8 +162,11 @@ export const WorkshopBrowser: React.FC = () => {
     </div>
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
     {data && data.totalPages > 1 && <div className="workshop-pagination">
-      <button className="button" aria-label="Previous Workshop page" disabled={loading || !!error || data.page <= 1} onClick={() => changePage(data.page - 1)}><ChevronLeft size={15} />Previous</button>
-      <PageJump page={data.page} totalPages={data.totalPages} disabled={loading || !!error} onGo={changePage} />
+      {/* On error the last-good page stays reachable: Previous goes back from the failed
+          query page (jumping to it refetches it) and the page jump stays enabled (same
+          page retries). Only forward navigation stays disabled while errored. */}
+      <button className="button" aria-label="Previous Workshop page" disabled={loading || (error ? query.page <= 1 : data.page <= 1)} onClick={() => changePage(error ? query.page - 1 : data.page - 1)}><ChevronLeft size={15} />Previous</button>
+      <PageJump page={data.page} totalPages={data.totalPages} disabled={loading} onGo={changePage} />
       <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || data.page >= data.totalPages} onClick={() => changePage(data.page + 1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;

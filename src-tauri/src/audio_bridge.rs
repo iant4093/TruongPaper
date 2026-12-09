@@ -4,7 +4,7 @@
 //! worker and releases its capture backend. Demand starts a fresh worker on resume.
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use truongpaper_audio::AudioSpectrumFrame;
 
@@ -55,11 +55,23 @@ pub fn set_tick_hz(hz: f32) {
 
 static BRIDGE: Mutex<Option<AudioBridge>> = parking_lot::const_mutex(None);
 
-/// Bumped on every [`set_demand`] call. A `Some` caller that started its worker outside the
-/// lock only publishes when its sequence is still the latest demand: a concurrent `None`
-/// (demand withdrawn) or a newer `Some` bumped the counter while the start was in flight, so
-/// the stale bridge is dropped instead of resurrecting demand nobody wants any more.
-static DEMAND_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Latest demand claim: sequence plus whether any demand is wanted at all. Bumped on every
+/// [`set_demand`] call under this mutex, so the publish/removal checks (taken under
+/// `BRIDGE`, then this lock) read the sequence and the wanted flag atomically together:
+/// a `Some` caller that started its worker outside the lock only publishes as the winner
+/// while its sequence is still the latest; if a *newer `Some`* superseded it, it may still
+/// publish as a fallback (the newest starter might fail to spawn — see [`set_demand`]),
+/// but once demand was withdrawn (`wanted == false`) a stale bridge must never resurrect.
+#[derive(Clone, Copy)]
+struct DemandState {
+    seq: u64,
+    wanted: bool,
+}
+
+static DEMAND: Mutex<DemandState> = parking_lot::const_mutex(DemandState {
+    seq: 0,
+    wanted: false,
+});
 
 fn start() -> Option<AudioBridge> {
     let all_paused = Arc::new(AtomicBool::new(false));
@@ -101,7 +113,12 @@ pub fn sensitivity_gain(sensitivity: f32) -> f32 {
 pub fn set_demand(demand: Option<f32>) {
     match demand {
         Some(sensitivity) => {
-            let seq = DEMAND_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+            let seq = {
+                let mut demand = DEMAND.lock();
+                demand.seq += 1;
+                demand.wanted = true;
+                demand.seq
+            };
             let gain = sensitivity_gain(sensitivity).to_bits();
             let running = {
                 let current = BRIDGE.lock();
@@ -115,25 +132,40 @@ pub fn set_demand(demand: Option<f32>) {
                 return;
             }
             let Some(bridge) = start() else {
+                // Our spawn failed. An older concurrent starter may have published its
+                // bridge as a fallback while we were starting (see below): adopt it —
+                // re-apply this call's gain and resume — instead of leaving demand with
+                // no worker at all.
+                let current = BRIDGE.lock();
+                if let Some(winner) = current.as_ref() {
+                    winner.gain.store(gain, Ordering::Relaxed);
+                    winner.all_paused.store(false, Ordering::Relaxed);
+                    winner._worker.resume();
+                }
                 return;
             };
             bridge.gain.store(gain, Ordering::Relaxed);
-            // Publish only if this demand is still the latest one: a concurrent `None` (or a
-            // `Some` that started its own worker) bumped `DEMAND_SEQ` while `start` ran
-            // outside the lock, and publishing unconditionally would resurrect withdrawn
-            // demand. When a winner already holds the slot and this call is still the latest
-            // demand, re-apply this call's gain (and the resume) to the winner before
-            // dropping our duplicate, so the loser's sensitivity is not lost.
+            // Publish decision, taken under `BRIDGE` with the demand state read in the
+            // same section: while `start` ran outside the lock a concurrent `None`
+            // (withdrawn) or newer `Some` may have superseded this call. Withdrawn demand
+            // never publishes (no resurrecting an unwanted worker). A superseded `Some`
+            // with the slot still empty publishes as a *fallback*: the newer starter may
+            // fail to spawn, and a working bridge beats none — if the newer starter does
+            // succeed it finds this winner, applies its gain and drops its duplicate.
+            // When a winner already holds the slot, re-apply this call's gain (and the
+            // resume) to it before dropping our duplicate.
             let loser = {
                 let mut current = BRIDGE.lock();
-                if DEMAND_SEQ.load(Ordering::Acquire) != seq {
+                let demand = *DEMAND.lock();
+                let publish_fallback = demand.wanted && current.is_none() && demand.seq != seq;
+                if !demand.wanted && demand.seq != seq {
                     Some(bridge)
                 } else if let Some(winner) = current.as_ref() {
                     winner.gain.store(gain, Ordering::Relaxed);
                     winner.all_paused.store(false, Ordering::Relaxed);
                     winner._worker.resume();
                     Some(bridge)
-                } else {
+                } else if demand.seq == seq || publish_fallback {
                     // Re-apply the requested tick under the lock: `start` read it before this
                     // point, and `set_tick_hz` only swaps it while holding `BRIDGE`, so this
                     // read is the latest one (no lost tick update).
@@ -142,6 +174,8 @@ pub fn set_demand(demand: Option<f32>) {
                         .set_tick_hz(f32::from_bits(TICK_HZ.load(Ordering::Relaxed)));
                     *current = Some(bridge);
                     None
+                } else {
+                    Some(bridge)
                 }
             };
             // A concurrent caller won the race (or demand moved on): stop our duplicate
@@ -149,9 +183,24 @@ pub fn set_demand(demand: Option<f32>) {
             drop(loser);
         }
         None => {
-            // Bump first, so a worker start already in flight fails its publish check.
-            DEMAND_SEQ.fetch_add(1, Ordering::AcqRel);
-            let old = BRIDGE.lock().take();
+            // Claim withdrawal first, so a worker start already in flight fails its
+            // publish check. Removal is sequence-checked under the same lock publishes
+            // take: a delayed `None` must not remove a bridge a newer `Some` has since
+            // published (its demand is live; nobody would restart the worker).
+            let seq = {
+                let mut demand = DEMAND.lock();
+                demand.seq += 1;
+                demand.wanted = false;
+                demand.seq
+            };
+            let old = {
+                let mut current = BRIDGE.lock();
+                if DEMAND.lock().seq == seq {
+                    current.take()
+                } else {
+                    None
+                }
+            };
             drop(old);
         }
     }

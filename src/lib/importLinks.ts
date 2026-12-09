@@ -4,7 +4,16 @@ type ImportTarget =
 
 const STEAM_HOSTS = new Set(['steamcommunity.com', 'www.steamcommunity.com']);
 
-const isWorkshopId = (s: string): boolean => /^\d{6,12}$/.test(s);
+/** Mirrors backend `normalize_workshop_id`: ASCII digits, leading zeros stripped,
+ *  result 6–12 digits and non-zero (all-zero rejected). Returns the canonical id. */
+const normalizeWorkshopId = (s: string): string | null => {
+  if (!/^\d+$/.test(s)) return null;
+  const stripped = s.replace(/^0+/, '');
+  return stripped.length >= 6 && stripped.length <= 12 ? stripped : null;
+};
+
+/** Nested `steam://openurl/` wrappers are capped like the backend parser. */
+const MAX_STEAM_URL_DEPTH = 4;
 
 /**
  * Steam Workshop id from a raw id, an http(s)/scheme-less steamcommunity.com
@@ -14,9 +23,15 @@ const isWorkshopId = (s: string): boolean => /^\d{6,12}$/.test(s);
  * the id query value must be exactly 6–12 digits with nothing trailing it.
  */
 export function parseSteamWorkshopId(raw: string): string | null {
+  return parseSteamWorkshopIdDepth(raw, 0);
+}
+
+function parseSteamWorkshopIdDepth(raw: string, depth: number): string | null {
+  if (depth > MAX_STEAM_URL_DEPTH) return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (isWorkshopId(trimmed)) return trimmed;
+  const normalized = normalizeWorkshopId(trimmed);
+  if (normalized) return normalized;
 
   const lowered = trimmed.toLowerCase();
   let candidate: string;
@@ -41,27 +56,29 @@ export function parseSteamWorkshopId(raw: string): string | null {
     const prefixes = ['/sharedfiles/filedetails', '/workshop/filedetails'];
     const pathOk = prefixes.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
     if (!pathOk) return null;
-    for (const id of parsed.searchParams.getAll('id')) {
-      if (isWorkshopId(id)) return id;
-    }
-    return null;
+    // Only the first `id` value counts (backend `query_pairs().find(...)`): a later
+    // valid duplicate must not rescue a first value that is malformed.
+    const firstId = parsed.searchParams.get('id');
+    return firstId === null ? null : normalizeWorkshopId(firstId);
   }
 
   if (parsed.protocol === 'steam:') {
     const host = parsed.hostname.toLowerCase();
     if (host === 'url') {
       const segments = parsed.pathname.split('/').slice(1);
-      if (segments[0] !== 'CommunityFilePage') return null;
+      if (!segments[0] || segments[0].toLowerCase() !== 'communityfilepage') return null;
       const id = segments[1] ?? '';
       if (segments.slice(2).some((seg) => seg !== '')) return null;
-      return isWorkshopId(id) ? id : null;
+      return normalizeWorkshopId(id);
     }
     if (host === 'openurl') {
       const prefix = 'steam://openurl/';
       if (!lowered.startsWith(prefix)) return null;
-      const rest = candidate.slice(prefix.length);
+      // Trim before the nested-steam guard/recursion: padding must not smuggle a
+      // nested `steam://` past the check (backend does the same).
+      const rest = candidate.slice(prefix.length).trim();
       if (rest.toLowerCase().startsWith('steam://')) return null;
-      return parseSteamWorkshopId(rest);
+      return parseSteamWorkshopIdDepth(rest, depth + 1);
     }
     return null;
   }

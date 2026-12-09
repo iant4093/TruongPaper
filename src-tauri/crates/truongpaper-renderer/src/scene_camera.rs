@@ -74,10 +74,20 @@ pub fn camera_basis(origin: Vec3, angles: Vec3) -> (Vec3, Vec3, Vec3) {
             (origin.y as f64 + forward.y as f64 * dist) as f32,
             (origin.z as f64 + forward.z as f64 * dist) as f32,
         );
-        if center.is_finite() || !origin.is_finite() {
+        if !origin.is_finite() {
             break;
         }
-        dist *= 1e-3;
+        if center.is_finite() && center != origin {
+            break;
+        }
+        // Non-finite result: shrink towards the origin. Result rounded back onto
+        // the origin (centre == eye after the f32 cast): escalate the baseline
+        // instead, so the look-at direction stays representable.
+        if center.is_finite() {
+            dist *= 10.0;
+        } else {
+            dist *= 1e-3;
+        }
     }
     (origin, center, up)
 }

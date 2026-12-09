@@ -302,6 +302,14 @@ impl ParticleSystemInstance {
             if geo.vertices.len() + 4 > u16::MAX as usize {
                 break;
             }
+            // Size computed in f64 and saturated to the finite f32 range; a
+            // non-finite product (NaN inputs) drops the particle instead of
+            // emitting a poisoned vertex.
+            let half_size = p.size as f64 * 0.5 * self.draw_scale as f64;
+            if half_size.is_nan() {
+                continue;
+            }
+            let half_size = half_size.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
             let base = geo.vertices.len() as u16;
             let pos = self.abs_position(p).to_array();
             let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
@@ -338,12 +346,7 @@ impl ParticleSystemInstance {
                 };
                 geo.vertices.push(SpriteParticleVertex {
                     position: pos,
-                    texcoord_rot_size: [
-                        corner[0],
-                        corner[1],
-                        p.rotation.z,
-                        p.size * 0.5 * self.draw_scale,
-                    ],
+                    texcoord_rot_size: [corner[0], corner[1], p.rotation.z, half_size],
                     color: [p.color.x, p.color.y, p.color.z, p.alpha],
                     velocity_life: [p.velocity.x, p.velocity.y, p.velocity.z, norm_age],
                     rotation_xy: uv,
@@ -379,7 +382,12 @@ impl ParticleSystemInstance {
             let next = pt((i + 1).min(n - 1));
             let dir = (next - prev).truncate().normalize_or_zero();
             let normal = Vec3::new(-dir.y, dir.x, 0.0);
-            let half = p.size * 0.5 * self.draw_scale;
+            // Saturated in f64 like the sprite path; NaN drops this rope point.
+            let half_f64 = p.size as f64 * 0.5 * self.draw_scale as f64;
+            if half_f64.is_nan() {
+                continue;
+            }
+            let half = half_f64.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
             let v = i as f32 / (n - 1) as f32;
             let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
             for (side, u) in [(1.0f32, 0.0f32), (-1.0, 1.0)] {

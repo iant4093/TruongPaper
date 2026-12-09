@@ -18,6 +18,13 @@ export const TRANSITION_LENGTHS: ReadonlyArray<readonly [number, string]> = [
   [0.5, '0.5 s'], [1, '1 s'], [1.5, '1.5 s'], [2, '2 s'], [3, '3 s'],
 ];
 
+/** Picks of each kind, kept across mode switches so toggling mode is not destructive. */
+export interface PlaylistModeStash {
+  playlistId: string;
+  workshop: PlaylistItem[];
+  photos: PlaylistItem[];
+}
+
 export const PlaylistEditor: React.FC<{
   value: Playlist;
   onChange: (next: Playlist) => void;
@@ -25,35 +32,53 @@ export const PlaylistEditor: React.FC<{
   compact?: boolean;
   /** A save is in flight in the host: the whole form is inert. */
   disabled?: boolean;
-}> = ({ value: draft, onChange, compact, disabled = false }) => {
+  /** Lifted mode stash (survives the host view unmounting, e.g. leaving the Playlists tab). */
+  stash?: PlaylistModeStash | null;
+  onStashChange?: (stash: PlaylistModeStash) => void;
+}> = ({ value: draft, onChange, compact, disabled = false, stash: stashProp, onStashChange }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
   const workshopItems = wallpapers.filter((w) => w.type !== 'photo');
   const chosen = new Set(draft.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])));
   const photoDraws = draft.items.filter((i) => i.kind === 'photo_api_draw').length;
   const transition: TransitionChoice = draft.transition?.type ?? 'photos';
-  const toggle = (wallpaperId: string) => onChange({
-    ...draft,
-    items: chosen.has(wallpaperId)
-      ? draft.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
-      : [...draft.items, { kind: 'workshop', wallpaperId }],
-  });
   // Picks of the other kind survive mode toggles: stash them (per playlist) instead of
-  // destructively rewriting items when the mode changes.
-  const stash = useRef<{ playlistId: string; workshop: PlaylistItem[]; photos: PlaylistItem[] } | null>(null);
-  if (stash.current === null || stash.current.playlistId !== draft.playlistId) {
-    stash.current = {
+  // destructively rewriting items when the mode changes. The stash is kept current on
+  // every pick edit (toggle / photos-per-round), not only on mode switches, and is
+  // lifted by the Playlists host so it survives leaving the tab; the drawer host keeps
+  // the local ref below.
+  const stashRef = useRef<PlaylistModeStash | null>(null);
+  if (stashRef.current === null || stashRef.current.playlistId !== draft.playlistId) {
+    stashRef.current = {
       playlistId: draft.playlistId,
       workshop: draft.items.filter((i) => i.kind === 'workshop'),
       photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
     };
   }
+  const stash: PlaylistModeStash = stashProp && stashProp.playlistId === draft.playlistId
+    ? stashProp
+    : stashRef.current;
+  const commitStash = (workshop: PlaylistItem[], photos: PlaylistItem[]) => {
+    const next: PlaylistModeStash = { playlistId: draft.playlistId, workshop, photos };
+    stashRef.current = next;
+    onStashChange?.(next);
+  };
+  const toggle = (wallpaperId: string) => {
+    const items: PlaylistItem[] = chosen.has(wallpaperId)
+      ? draft.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
+      : [...draft.items, { kind: 'workshop', wallpaperId }];
+    commitStash(
+      items.filter((i) => i.kind === 'workshop'),
+      draft.items.some((i) => i.kind === 'photo_api_draw') ? draft.items.filter((i) => i.kind === 'photo_api_draw') : stash.photos,
+    );
+    onChange({ ...draft, items });
+  };
   const switchMode = (mode: Playlist['mode']) => {
     const currentWorkshop = draft.items.filter((i) => i.kind === 'workshop');
     const currentPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
-    const workshop = currentWorkshop.length > 0 ? currentWorkshop : stash.current!.workshop;
-    const photos = currentPhotos.length > 0 ? currentPhotos : stash.current!.photos;
-    stash.current = { playlistId: draft.playlistId, workshop, photos };
+    const workshop = currentWorkshop.length > 0 ? currentWorkshop : stash.workshop;
+    const photos = currentPhotos.length > 0 ? currentPhotos : stash.photos;
+    commitStash(workshop, photos);
     const items: PlaylistItem[] = mode === 'photos_only'
       ? (photos.length > 0 ? photos : [{ kind: 'photo_api_draw' }])
       : mode === 'workshop_only'
@@ -66,7 +91,9 @@ export const PlaylistEditor: React.FC<{
     <div className={`playlist-editor${compact ? ' is-compact' : ''}`}>
       <label className="settings-field">
         <span>Name</span>
-        <input type="text" className="text-input" aria-label="Playlist name" value={draft.name} maxLength={MAX_PLAYLIST_NAME_LENGTH}
+        {/* No maxLength attribute: it counts UTF-16 units, while the limit (and the
+            backend) counts code points — slicing in onChange enforces the real cap. */}
+        <input type="text" className="text-input" aria-label="Playlist name" value={draft.name}
           disabled={disabled}
           onChange={(e) => onChange({ ...draft, name: [...e.target.value].slice(0, MAX_PLAYLIST_NAME_LENGTH).join('') })} />
       </label>
@@ -101,13 +128,11 @@ export const PlaylistEditor: React.FC<{
             <input type="number" className="text-input" min={0} max={10} value={photoDraws} aria-label="Photos per round" disabled={disabled}
               onChange={(e) => {
                 const n = Math.max(0, Math.min(10, Number(e.target.value) || 0));
-                onChange({
-                  ...draft,
-                  items: [
-                    ...Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const })),
-                    ...draft.items.filter((i) => i.kind === 'workshop'),
-                  ],
-                });
+                const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
+                const workshop = draft.items.filter((i) => i.kind === 'workshop');
+                // Keep the stash current: a later mode switch must restore these picks.
+                commitStash(workshop.length > 0 ? workshop : stash.workshop, photos);
+                onChange({ ...draft, items: [...photos, ...workshop] });
               }} />
           </label>
         )}

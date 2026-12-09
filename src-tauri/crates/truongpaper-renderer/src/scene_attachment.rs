@@ -33,18 +33,15 @@ pub fn parse_attachments(bytes: &[u8]) -> Vec<PuppetAttachment> {
         return Vec::new();
     };
     let mut pos = start + 9 + 4;
-    // The u32 after the version string is the section end offset. Honour it as a bound
-    // (relative to the section start, falling back to an absolute file offset) so a bogus
-    // count cannot read into whatever section follows. A zero/garbage value (some writers
-    // leave 0) falls back to the whole file, as before.
+    // The u32 after the version string is the section end offset as an absolute
+    // file offset. Honour it as a bound so a bogus count cannot read into
+    // whatever section follows. An invalid value (some writers leave 0) falls
+    // back to EOF only — it is not a section-relative offset.
     let raw_end = bytes
         .get(start + 9..start + 13)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
         .unwrap_or(0);
-    let relative_end = start.checked_add(raw_end);
-    let section_end = if raw_end > 0 && relative_end.is_some_and(|e| e > pos && e <= bytes.len()) {
-        relative_end.unwrap()
-    } else if raw_end > pos && raw_end <= bytes.len() {
+    let section_end = if raw_end > pos && raw_end <= bytes.len() {
         raw_end
     } else {
         bytes.len()
@@ -193,7 +190,7 @@ mod tests {
         b.extend(0u32.to_le_bytes()); // placeholder, patched below
         b.extend(2u16.to_le_bytes()); // count claims two…
         b.extend(&first);
-        let end = (b.len() - start) as u32; // …but the section ends here
+        let end = b.len() as u32; // absolute file offset: the section ends here
         b[start + 9..start + 13].copy_from_slice(&end.to_le_bytes());
         b.extend(&second);
         let a = parse_attachments(&b);

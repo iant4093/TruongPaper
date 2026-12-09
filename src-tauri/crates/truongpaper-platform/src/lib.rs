@@ -39,9 +39,9 @@ pub use application::{
 pub use geometry::ScreenRect;
 pub use policy::{
     apply_system_policy, decide_occlusion_by_coverage, decide_occlusion_snapshot,
-    decide_occlusion_win32, is_on_battery_or_low_power, BatteryPolicy, MonitorPlaybackPolicy,
-    OcclusionPrefs, PolicyDecision, PolicyMonitor, SnapshotWindow, SystemPowerState,
-    WindowSnapshot, POLICY_POLL_INTERVAL,
+    decide_occlusion_win32, decide_occlusion_win32_zoomed, is_on_battery_or_low_power,
+    BatteryPolicy, MonitorPlaybackPolicy, OcclusionPrefs, PolicyDecision, PolicyMonitor,
+    SnapshotWindow, SystemPowerState, WindowSnapshot, POLICY_POLL_INTERVAL,
 };
 pub use wpe_protocol::{guess_mime_type, handle_wpe_protocol_request, WpeAssetSource};
 
@@ -84,6 +84,10 @@ pub fn parse_http_byte_range(range_header: &str, total_len: usize) -> Option<(us
     let spec = range_header.strip_prefix("bytes=")?.trim();
     let range_part = spec.split(',').next()?.trim();
     let (start_str, end_str) = range_part.split_once('-')?;
+    // Trim around the '-' separator too (`bytes=2 - 3`), matching the
+    // well-formed check in wpe_protocol — otherwise a spaced range is
+    // misclassified as malformed (200) instead of parsed (206).
+    let (start_str, end_str) = (start_str.trim(), end_str.trim());
 
     if start_str.is_empty() {
         let suffix_len = parse_usize_saturating(end_str)?;
@@ -151,6 +155,11 @@ mod tests {
         // Only the first range of a multi-range request is honored.
         assert_eq!(parse_http_byte_range("bytes=0-1, 4-5", 10), Some((0, 1)));
         assert_eq!(parse_http_byte_range("bytes= 2-3", 10), Some((2, 3)));
+        // Whitespace around the '-' separator parses the same as without.
+        assert_eq!(parse_http_byte_range("bytes=2 - 3", 10), Some((2, 3)));
+        assert_eq!(parse_http_byte_range("bytes=2- 3", 10), Some((2, 3)));
+        assert_eq!(parse_http_byte_range("bytes= -3", 10), Some((7, 9)));
+        assert_eq!(parse_http_byte_range("bytes=2 -", 10), Some((2, 9)));
         // Unsatisfiable / invalid.
         assert_eq!(parse_http_byte_range("bytes=10-", 10), None);
         assert_eq!(parse_http_byte_range("bytes=5-2", 10), None);
@@ -192,6 +201,8 @@ mod tests {
         assert!(VIDEO_WALLPAPER_HOST_HTML.contains("__truongpaper_apply_video_adjustments"));
         assert!(VIDEO_WALLPAPER_HOST_HTML.contains("__truongpaper_set_paused"));
         assert!(VIDEO_WALLPAPER_HOST_HTML.contains("id=\"fg-video\""));
+        assert!(VIDEO_WALLPAPER_HOST_HTML.contains("id=\"video-error\""));
+        assert!(VIDEO_WALLPAPER_HOST_HTML.contains("addEventListener('error'"));
         // The video URL is resolved against the page URL so it works on both WKWebView
         // (`wpe://localhost/`) and WebView2 (`http://wpe.localhost/`).
         assert!(!VIDEO_WALLPAPER_HOST_HTML.contains("'wpe://localhost/'"));

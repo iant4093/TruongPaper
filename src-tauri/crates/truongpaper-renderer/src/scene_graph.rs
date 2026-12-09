@@ -125,6 +125,37 @@ fn normalized_f64(v: Vec3) -> Option<Vec3> {
     }
 }
 
+/// `a - b` normalised, with the subtraction itself in f64: subtracting in f32 first
+/// overflows to infinity for opposite-huge endpoints (and collapses to zero for
+/// endpoints whose difference is below the f32 spacing at their magnitude).
+fn normalized_diff_f64(a: Vec3, b: Vec3) -> Option<Vec3> {
+    let (x, y, z) = (
+        a.x as f64 - b.x as f64,
+        a.y as f64 - b.y as f64,
+        a.z as f64 - b.z as f64,
+    );
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 0.0 && len.is_finite() {
+        Some(Vec3::new(
+            (x / len) as f32,
+            (y / len) as f32,
+            (z / len) as f32,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Squared length of `a - b` in f64 (subtraction in f64, see above).
+fn diff_length_squared_f64(a: Vec3, b: Vec3) -> f64 {
+    let (x, y, z) = (
+        a.x as f64 - b.x as f64,
+        a.y as f64 - b.y as f64,
+        a.z as f64 - b.z as f64,
+    );
+    x * x + y * y + z * z
+}
+
 /// Squared length in f64, so huge eye/center coordinates do not overflow to infinity
 /// (which reads as "not degenerate" for the wrong reason) the way f32 did.
 fn length_squared_f64(v: Vec3) -> f64 {
@@ -136,7 +167,7 @@ fn length_squared_f64(v: Vec3) -> f64 {
 /// finite, non-zero and not parallel to the view direction.
 fn sane_up(eye: Vec3, center: Vec3, up: Vec3) -> Vec3 {
     let up = finite_or_vec3(up, Vec3::Y);
-    let Some(dir_n) = normalized_f64(center - eye) else {
+    let Some(dir_n) = normalized_diff_f64(center, eye) else {
         return Vec3::Y;
     };
     // A tiny/zero up must not simply become Y: when the view itself is (near-)vertical
@@ -156,7 +187,10 @@ fn sane_up(eye: Vec3, center: Vec3, up: Vec3) -> Vec3 {
             Vec3::Y
         }
     } else {
-        up
+        // Return the normalised up in f64 precision: the caller's original vector
+        // can carry a huge/tiny magnitude that reintroduces the overflow/precision
+        // problems the normalisation just avoided downstream.
+        up_n
     }
 }
 
@@ -167,7 +201,11 @@ fn farz_fallback(nearz: f32) -> f32 {
     if v > nearz {
         v
     } else {
-        f32::MAX
+        // Only reachable at nearz == f32::MAX, where no f32 exceeds nearz; return a
+        // finite half-max instead of a far plane equal to the near plane (which
+        // makes the projection singular). Callers keep the pair valid by pulling
+        // the near plane below it (see `sane_perspective_params`).
+        f32::MAX / 2.0
     }
 }
 
@@ -180,10 +218,20 @@ fn point_along(origin: Vec3, dir: Vec3, mut dist: f64) -> Vec3 {
             (origin.y as f64 + dir.y as f64 * dist) as f32,
             (origin.z as f64 + dir.z as f64 * dist) as f32,
         );
-        if p.is_finite() || !origin.is_finite() {
+        if !origin.is_finite() {
             return p;
         }
-        dist *= 1e-3;
+        if p.is_finite() && p != origin {
+            return p;
+        }
+        // Non-finite: shrink towards the origin. Rounded back onto the origin
+        // (offset below the f32 spacing at this magnitude): escalate instead, so
+        // the returned point never silently equals the origin it must differ from.
+        if p.is_finite() {
+            dist *= 10.0;
+        } else {
+            dist *= 1e-3;
+        }
     }
     origin
 }
@@ -226,9 +274,12 @@ fn sane_perspective_params(
     } else {
         farz_fallback(nearz)
     };
+    // At nearz == f32::MAX the fallback far plane sits below the near plane; pull
+    // the near plane under it so the pair stays a valid perspective range.
+    let nearz = if farz > nearz { nearz } else { farz * 0.5 };
     let eye = finite_or_vec3(eye, Vec3::new(0.0, 0.0, 1.0));
     let center = finite_or_vec3(center, Vec3::ZERO);
-    let center = if length_squared_f64(center - eye) <= f32::EPSILON as f64 {
+    let center = if diff_length_squared_f64(center, eye) <= f32::EPSILON as f64 {
         point_along(eye, Vec3::NEG_Z, surviving_distance(eye))
     } else {
         center
@@ -678,7 +729,7 @@ fn finite_inverse(m: &Mat4) -> Mat4 {
 
 fn raw_number(v: &Value, key: &str) -> Option<f32> {
     match v.get(key)? {
-        Value::Number(n) => Some(*n as f32).filter(|n| n.is_finite()),
+        Value::Number(n) | Value::BigNumber(n, _) => Some(*n as f32).filter(|n| n.is_finite()),
         Value::String(s) => s.trim().parse().ok().filter(|n: &f32| n.is_finite()),
         Value::Object(_) => raw_number(v.get(key)?, "value"),
         _ => None,
@@ -688,14 +739,14 @@ fn raw_number(v: &Value, key: &str) -> Option<f32> {
 fn value_to_bool(v: &Value) -> Option<bool> {
     match v {
         Value::Bool(b) => Some(*b),
-        Value::Number(n) => Some(*n != 0.0),
+        Value::Number(n) | Value::BigNumber(n, _) => Some(*n != 0.0),
         _ => None,
     }
 }
 
 fn value_to_f32(v: &Value) -> Option<f32> {
     match v {
-        Value::Number(n) => Some(*n as f32).filter(|n| n.is_finite()),
+        Value::Number(n) | Value::BigNumber(n, _) => Some(*n as f32).filter(|n| n.is_finite()),
         Value::String(s) => s.trim().parse::<f32>().ok().filter(|n| n.is_finite()),
         _ => None,
     }
@@ -916,6 +967,7 @@ fn object_has_script(obj: &SceneObject) -> bool {
         || obj.color.script().is_some()
         || obj.brightness.script().is_some()
         || obj.size.as_ref().is_some_and(|s| s.script().is_some())
+        || obj.text.as_ref().is_some_and(|t| t.script().is_some())
         || obj.effects.iter().any(|e| {
             e.visible.script().is_some()
                 || e.passes.iter().any(|p| {
@@ -1716,10 +1768,10 @@ impl SceneGraph {
     /// Applies every keyframe animation at `seconds` after the scene started.
     pub fn step_animations(&mut self, seconds: f32) {
         if let Some(tl) = &self.zoom_timeline {
-            let zoom_bound = raw_bound(self.general_raw.get("zoom"), value_to_f32);
-            let zoom_base = opt_f32(&zoom_bound, &self.user_props, 1.0);
+            // Zoom is a scalar holder: `relative` does not apply (WE only offsets
+            // vector/string holders), so no base is passed.
             if let Some(z) = tl
-                .sample_with_base(seconds, &[zoom_base])
+                .sample(seconds)
                 .first()
                 .copied()
                 .filter(|z| *z > 0.0 && z.is_finite())
@@ -1733,7 +1785,12 @@ impl SceneGraph {
         let mut transform_changed = false;
         let anims = std::mem::take(&mut self.animations);
         for (li, prop, tl) in &anims {
-            let base = self.animation_base(*li, *prop);
+            // Scalar holders (alpha/brightness) ignore `relative` bases; only
+            // vector holders (origin/scale/angles/size/color) offset from base.
+            let base = match prop {
+                ScriptProperty::Alpha | ScriptProperty::Brightness => Vec::new(),
+                _ => self.animation_base(*li, *prop),
+            };
             let comps = tl.sample_with_base(seconds, &base);
             let value = comps
                 .iter()

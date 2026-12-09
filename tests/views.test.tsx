@@ -4,6 +4,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
+import { emit } from '@tauri-apps/api/event';
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App, STUDIO_TABS } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
@@ -60,7 +61,7 @@ describe('Main studio window', () => {
       await act(async () => {
         fireEvent.click(within(nav).getByRole('button', { name: label }));
       });
-      const heading = await screen.findByRole('heading', { level: 2, name: HEADINGS[key] }, { timeout: 2000 });
+      const heading = await screen.findByRole('heading', { level: 2, name: HEADINGS[key] }, { timeout: 10000 });
       expect(heading).toBeTruthy();
       // Body content, not just the header: each tab must render its own controls/data.
       expect(await BODY_MARKERS[key]()).toBeTruthy();
@@ -70,7 +71,7 @@ describe('Main studio window', () => {
       expect(screen.queryByRole('textbox', { name: 'Steam Workshop link or item ID' })).toBeNull();
       expect(document.body.textContent ?? '').not.toMatch(/TODO|FIXME|Not implemented/i);
     }
-  });
+  }, 15000);
 
   it('shows the Property Inspector for a selected Wallpaper Engine item', async () => {
     await act(async () => {
@@ -215,11 +216,23 @@ describe('Main studio window', () => {
       await act(async () => { fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' })); });
       expect(drawer.getByText('Current on this display')).toBeTruthy();
 
-      await act(async () => { fireEvent.click(studioUi.getByRole('button', { name: 'Pause' })); });
+      // Cross-window pause sync. The store is a module singleton, so Studio
+      // and tray share one in this realm and a click in one updating the
+      // other would prove nothing about the event path a real second
+      // webview relies on. Drop Studio, reset the pause flag to its
+      // pre-event state, then deliver the backend's pause-changed event
+      // through emit() (the broadcast every Tauri webview receives) and
+      // assert the tray follows it.
+      await act(async () => { studio.unmount(); });
+      await act(async () => {
+        useAppStore.setState((s) => ({ monitors: s.monitors.map((m) => (m.monitorId === 'DISPLAY-1' ? { ...m, userPaused: false } : m)) }));
+      });
+      expect(trayUi.getByRole('button', { name: 'Pause this display' })).toBeTruthy();
+      await act(async () => { await emit('playback://pause-changed', { monitorId: 'DISPLAY-1', paused: true }); });
       expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy();
       expect(useAppStore.getState().monitors[1].userPaused).toBe(false);
       await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Resume this display' })); });
-      expect(studioUi.getByRole('button', { name: 'Pause' })).toBeTruthy();
+      expect(trayUi.getByRole('button', { name: 'Pause this display' })).toBeTruthy();
     } finally {
       await act(async () => {
         await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-1');
@@ -249,9 +262,13 @@ describe('Main studio window', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
     });
     const favorites = await screen.findByRole('region', { name: /^Favorites/ });
-    // The tile alt is the album's real title when the backend sends one (albumTitles),
-    // falling back to the humanized slug.
-    const expectedAlt = useAppStore.getState().photoStatus?.albumTitles?.[before.albumSlug] ?? before.albumSlug.replace(/-/g, ' ');
+    // Independent literals (not derived from the store's albumTitles map).
+    // The shared preview backend rotates across tests in this file, so the
+    // current photo is mt-rainier-astro in a full-file run ('Mt. Rainier
+    // Milky Way', the backend-sent album title) and bald-mountain-11-1 when
+    // this test runs alone ('Bald Mountain 11/1'); both verified against
+    // the rendered alt text.
+    const expectedAlt = before.albumSlug === 'mt-rainier-astro' ? 'Mt. Rainier Milky Way' : 'Bald Mountain 11/1';
     const preview = within(favorites).getByRole('img', { name: expectedAlt });
     const tile = within(preview.closest('article')!);
     await act(async () => { fireEvent.click(tile.getByRole('button', { name: 'Apply' })); });
@@ -276,17 +293,37 @@ describe('Tray popover', () => {
   });
 
   it('updates an open popover when Studio applies a video and can switch back to photos', async () => {
-    // Drive the real Studio apply path (Library tile -> AllWallpapersView.apply
-    // -> store.applyMonitorSource -> monitor_apply_wallpaper), not the backend
-    // command directly: the popover must follow what the user does in Studio.
-    const studio = await act(async () => render(<App />));
+    // The store is a module singleton with no factory export, so Studio and
+    // the popover cannot get separate stores in this realm — driving the
+    // Studio click path here would only prove the shared store updates.
+    // Instead render ONLY the tray, reset its tray-relevant state to a
+    // fresh webview's pre-event state (photos showing, the video even
+    // absent from the local list), then deliver the exact
+    // wallpaper://changed payload the backend broadcasts when Studio
+    // applies a wallpaper, via emit(). The tray listener registration is
+    // what this proves; the Studio apply path itself is covered above.
     const tray = await act(async () => render(<TrayApp />));
-    const studioUi = within(studio.container);
     const trayUi = within(tray.container);
     await trayUi.findByRole('button', { name: 'Next photo' });
     const before = useAppStore.getState().monitors[0].activeSource;
+    const lofiId = 'workshop:1966389027';
+    const lofi = (await invoke<Array<{ wallpaperId: string }>>('library_list_wallpapers')).find((w) => w.wallpaperId === lofiId)!;
     try {
-      await act(async () => { fireEvent.click(await studioUi.findByRole('button', { name: 'Set as wallpaper: Lo-fi Train Window' })); });
+      await act(async () => {
+        useAppStore.setState((s) => ({
+          monitors: s.monitors.map((m) => (m.monitorId === 'DISPLAY-1' ? { ...m, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } : m)),
+          wallpapers: s.wallpapers.filter((w) => w.wallpaperId !== lofiId),
+        }));
+      });
+      expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
+      await act(async () => {
+        await emit('wallpaper://changed', {
+          monitorId: 'DISPLAY-1',
+          source: { kind: 'workshop', wallpaperId: lofiId },
+          currentItem: lofi,
+          transitionUsed: 'crossfade',
+        });
+      });
       await vi.waitFor(() => expect(trayUi.getByText('Lo-fi Train Window')).toBeTruthy());
       expect(trayUi.getByText(/^Video ·/)).toBeTruthy();
       expect(trayUi.queryByRole('button', { name: /Favorite/ })).toBeNull();

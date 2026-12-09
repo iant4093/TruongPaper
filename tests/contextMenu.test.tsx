@@ -82,4 +82,107 @@ describe('context menu', () => {
     await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
     expect(screen.queryByRole('menu')).toBeNull();
   });
+
+  it('Escape at window capture beats a modal competitor and restores focus to the opener; Tab closes the same way', async () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    const competitor = vi.fn((e: KeyboardEvent) => { e.stopPropagation(); });
+    render(<ContextMenu onOpenSettings={() => {}} />);
+    await act(async () => { fireEvent.contextMenu(opener); });
+    expect(screen.getByRole('menu')).toBeTruthy();
+    // A modal-style document-capture handler competing for Escape: the
+    // context menu's window-capture handler must run first and stop the
+    // event, so the competitor never sees it.
+    document.addEventListener('keydown', competitor, true);
+    try {
+      await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(competitor).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(opener);
+      // Tab is also handled at window capture (closes + restores focus);
+      // unlike Escape it does not stop propagation, so the competitor may
+      // also see it — the menu-close/focus-restore is the pinned behaviour.
+      await act(async () => { fireEvent.contextMenu(opener); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Tab' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      document.removeEventListener('keydown', competitor, true);
+      opener.remove();
+    }
+  });
+
+  it('offers Copy for a non-field selection and runs it', async () => {
+    const div = document.createElement('div');
+    div.textContent = 'hello selection';
+    document.body.appendChild(div);
+    const range = document.createRange();
+    range.selectNodeContents(div);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText, readText: vi.fn(async () => '') } });
+    try {
+      const items = contextMenuItems(div, actions());
+      expect(items.map((i) => i.label)).toEqual(['Copy', 'Next wallpaper', 'Pause all', 'Settings']);
+      await items[0].run();
+      expect(writeText).toHaveBeenCalledWith('hello selection');
+    } finally {
+      window.getSelection()?.removeAllRanges();
+      div.remove();
+    }
+  });
+
+  it('guards password/read-only fields and really executes Cut/Copy/Paste on fields', async () => {
+    const exec = vi.fn(() => false);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'XYZ') } });
+    const byLabel = (items: ReturnType<typeof contextMenuItems>, label: string) => items.find((i) => i.label === label)!;
+    try {
+      // Password field: Cut/Copy disabled even with a selection.
+      const pw = document.createElement('input');
+      pw.type = 'password';
+      pw.value = 'secret';
+      document.body.appendChild(pw);
+      pw.focus();
+      pw.setSelectionRange(0, 3);
+      const pwItems = contextMenuItems(pw, actions());
+      expect(byLabel(pwItems, 'Cut').disabled).toBe(true);
+      expect(byLabel(pwItems, 'Copy').disabled).toBe(true);
+      pw.remove();
+
+      // Read-only field: Cut/Paste disabled, Copy still offered with a selection.
+      const ro = document.createElement('input');
+      ro.readOnly = true;
+      ro.value = 'hello';
+      document.body.appendChild(ro);
+      ro.setSelectionRange(1, 3);
+      const roItems = contextMenuItems(ro, actions());
+      expect(byLabel(roItems, 'Cut').disabled).toBe(true);
+      expect(byLabel(roItems, 'Paste').disabled).toBe(true);
+      expect(byLabel(roItems, 'Copy').disabled).toBeFalsy();
+      ro.remove();
+
+      // Ordinary field: Paste really replaces the selection; Cut/Copy run execCommand.
+      const input = document.createElement('input');
+      input.value = 'hello';
+      document.body.appendChild(input);
+      input.focus();
+      input.setSelectionRange(1, 3);
+      const items = contextMenuItems(input, actions());
+      await byLabel(items, 'Paste').run();
+      expect(input.value).toBe('hXYZlo');
+      input.setSelectionRange(0, 2);
+      await byLabel(contextMenuItems(input, actions()), 'Copy').run();
+      expect(exec).toHaveBeenCalledWith('copy');
+      await byLabel(contextMenuItems(input, actions()), 'Cut').run();
+      expect(exec).toHaveBeenCalledWith('cut');
+      input.remove();
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+    }
+  });
 });

@@ -33,7 +33,6 @@ fn rejection_key(app_data_dir: &Path, id: &str) -> String {
     format!("{}|{id}", app_data_dir.display())
 }
 
-/// Ids (in `app_data_dir`) rejected at least twice within [`REJECTED_HOLD`].
 /// Removes leftover `*.jpg.part` files from cancelled/failed downloads. Runs at refill start;
 /// refills are serialized by the caller, so no live download can own one of these files.
 async fn sweep_stale_parts(photos_dir: &Path) {
@@ -52,6 +51,7 @@ async fn sweep_stale_parts(photos_dir: &Path) {
     }
 }
 
+/// Ids (in `app_data_dir`) rejected at least twice within [`REJECTED_HOLD`].
 fn held_rejections(app_data_dir: &Path) -> Vec<String> {
     let prefix = rejection_key(app_data_dir, "");
     let mut list = REJECTED.lock();
@@ -698,12 +698,19 @@ async fn download_and_cache_photo<T: PhotoTransport>(
     // Drop guard: cancelling this future mid-download (timeout/shutdown) must not leak the
     // .part file. After a successful rename the path no longer exists, so removal is a no-op.
     struct PartGuard(std::path::PathBuf);
+    impl PartGuard {
+        /// Keeps the secured replacement file instead of deleting it on drop (used when the
+        /// final path cannot be cleared and the `.part` is the only copy of the download).
+        fn keep(&mut self) {
+            self.0 = std::path::PathBuf::new();
+        }
+    }
     impl Drop for PartGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-    let _part_guard = PartGuard(part_path.clone());
+    let mut part_guard = PartGuard(part_path.clone());
 
     // Reuse an existing final file only when it looks intact; a zero-byte or oversized
     // leftover (interrupted earlier attempt) is discarded and downloaded again.
@@ -715,6 +722,7 @@ async fn download_and_cache_photo<T: PhotoTransport>(
     // once a replacement download has been secured (just before the rename below), so a
     // throttled/offline/rejected attempt leaves the previous file untouched.
     let mut did_download = false;
+    let mut skip_rename = false;
     if !reusable {
         // Take the token right before the request.
         if !limiter.try_acquire() {
@@ -762,14 +770,56 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         // Replacement secured: now the non-reusable leftover may go (rename would replace
         // it on Unix, but remove first so Windows rename semantics match too).
         if !reusable && final_path.exists() {
-            let _ = tokio::fs::remove_file(&final_path).await;
+            if let Err(e) = tokio::fs::remove_file(&final_path).await {
+                // The remove failed (e.g. the leftover is locked on Windows, where the
+                // rename below would then fail the whole refill). If the existing file is
+                // in fact usable, keep it and drop the duplicate download; otherwise
+                // propagate a distinct error and KEEP the secured replacement at
+                // `part_path` for the next attempt instead of discarding it silently.
+                let existing_usable = match tokio::fs::metadata(&final_path).await {
+                    Ok(m) => m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64,
+                    Err(_) => false,
+                };
+                if existing_usable {
+                    tracing::warn!(
+                        id = %meta.id,
+                        path = %final_path.display(),
+                        err = %e,
+                        "could not remove leftover photo file; keeping the existing usable file"
+                    );
+                    skip_rename = true;
+                    // The kept file was already on disk: a later insert failure must not
+                    // delete it as an orphaned fresh download, nor burn a download slot.
+                    did_download = false;
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                } else {
+                    tracing::warn!(
+                        id = %meta.id,
+                        path = %final_path.display(),
+                        replacement = %part_path.display(),
+                        err = %e,
+                        "could not remove leftover photo file; keeping secured replacement"
+                    );
+                    part_guard.keep();
+                    return Err(PhotoApiError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "could not remove leftover photo {}; secured replacement kept at {}: {e}",
+                            final_path.display(),
+                            part_path.display()
+                        ),
+                    )));
+                }
+            }
         }
         // Commit order: rename into place first, insert the DB row next, and only then evict
         // and charge the budgets — a failed rename/insert must neither burn a daily download
         // slot nor cost the user already-cached photos.
-        if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(e.into());
+        if !skip_rename {
+            if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(e.into());
+            }
         }
     }
 
@@ -872,6 +922,9 @@ async fn refill_queue_limited<T: PhotoTransport>(
     let mut history_dups = 0_usize;
     let mut api_rejections = 0_usize;
     let mut downloads = 0_usize;
+    // Held rejections (recorded by the deck path and by this path) must also keep the
+    // random fallback from re-downloading a photo whose signed link keeps failing.
+    let mut skipped_ids: HashSet<String> = held_rejections(app_data_dir).into_iter().collect();
 
     loop {
         let unused = unused_count(db, filter)?;
@@ -962,6 +1015,12 @@ async fn refill_queue_limited<T: PhotoTransport>(
             continue;
         }
 
+        if skipped_ids.contains(&meta.id) {
+            // Held (or rejected earlier in this refill): do not download it again.
+            api_rejections += 1;
+            continue;
+        }
+
         match classify(db, &meta, filter, currently_displayed_ids)? {
             CandidateStatus::AlreadyInUnusedQueue => {
                 consecutive_queue_dups += 1;
@@ -1007,6 +1066,10 @@ async fn refill_queue_limited<T: PhotoTransport>(
             DownloadStep::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
             DownloadStep::Offline => return Ok(RefillOutcome::Offline),
             DownloadStep::Rejected { .. } => {
+                // Record like the deck path so a twice-rejected photo is held back from
+                // later refills (both paths), and skip it for the rest of this refill.
+                let _ = note_rejection(app_data_dir, &meta.id);
+                skipped_ids.insert(meta.id.clone());
                 api_rejections += 1;
                 continue;
             }

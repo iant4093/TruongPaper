@@ -356,6 +356,20 @@ export function createMockBackend(
 
   let wallpapers = initialWallpapers();
   const trustedApplications = new Set<string>();
+  /** Deterministic 64-char hex stand-in for the backend sha256 fingerprint, stable
+   *  per wallpaper id (the mock has no executable bytes to hash). */
+  const mockFingerprint = (wallpaperId: string): string => {
+    let out = '';
+    let seed = 2166136261;
+    while (out.length < 64) {
+      for (let i = 0; i < wallpaperId.length; i += 1) {
+        seed ^= wallpaperId.charCodeAt(i);
+        seed = Math.imul(seed, 16777619) >>> 0;
+      }
+      out += seed.toString(16).padStart(8, '0');
+    }
+    return out.slice(0, 64);
+  };
   /** In-flight Workshop downloads by workshop id; cancelling stops their scheduled steps. */
   const activeDownloads = new Map<string, { cancelled: boolean }>();
   let steamAccount: string | null = null;
@@ -402,7 +416,7 @@ export function createMockBackend(
   ];
   const presets: WallpaperPreset[] = [];
   /** Current item index per monitor showing a playlist (for `playback_next`). */
-  const playlistIndexByMonitor = new Map<string, number>();
+  const playlistIndexByMonitor = new Map<string, { playlistId: string; index: number }>();
 
   const photoStatus = (): PhotoStatus => ({
     filterMode,
@@ -433,8 +447,21 @@ export function createMockBackend(
     );
   };
 
+  /** Backend `download_budget`: daily limit (`0` = unlimited), but always enough to
+   *  have 3 photos cached. Cached here = queued + on-screen + favorited distinct ids. */
+  const downloadBudget = (): number => {
+    const perDay = settings.photoDownloadsPerDay ?? 48;
+    if (perDay === 0) return Number.POSITIVE_INFINITY;
+    const cached = new Set<string>([
+      ...queue.map((p) => p.id),
+      ...Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
+      ...favorites.keys(),
+    ]);
+    return Math.max(perDay - downloadsToday, 3 - cached.size, 0);
+  };
+
   const refillQueue = () => {
-    while (queue.length < 5) {
+    while (queue.length < 5 && downloadBudget() > 0) {
       const p = makePhoto();
       queue = [...queue, p];
       cachedBytes += p.bytes;
@@ -443,9 +470,13 @@ export function createMockBackend(
     }
   };
 
-  const rotate = (monitorId: string): PhotoItem => {
+  const rotate = (monitorId: string, fromPlaylistAdvance = false): PhotoItem => {
     // Existence + source matter: rotating a photo onto a Workshop/none display (or a
     // monitor that is not connected) must fail like the backend, not silently show.
+    // A playlist display may rotate only while its runtime is actually a photo
+    // (backend `photo_rotation_allowed`): a playlist showing a Workshop item has no
+    // photo runtime to advance. The locked playlist-advance path passes
+    // `fromPlaylistAdvance`, switching that display to a photo item deliberately.
     const monitor = monitors.find((m) => m.monitorId === monitorId);
     if (!monitor) throw new Error(`Monitor '${monitorId}' is not connected`);
     if (monitor.activeSource.kind === 'workshop') {
@@ -454,9 +485,22 @@ export function createMockBackend(
     if (monitor.activeSource.kind === 'none') {
       throw new Error('This display has no wallpaper: nothing to advance');
     }
+    if (monitor.activeSource.kind === 'playlist' && !fromPlaylistAdvance) {
+      const photoRuntime = monitor.activeWallpaperId === null && !!currentByMonitor[monitorId];
+      if (!photoRuntime) throw new Error('No monitor is showing the Photos API source');
+    }
     if (queue.length === 0) refillQueue();
-    const [next, ...rest] = queue;
-    queue = rest;
+    let next = queue[0];
+    if (next) {
+      queue = queue.slice(1);
+    } else {
+      // Budget spent and queue empty: reuse a cached photo (backend's
+      // previously-shown/favorites pool) rather than failing or inventing one.
+      const cached = [...favorites.values(), ...Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p)];
+      const reusable = cached.find((p) => p.id !== currentByMonitor[monitorId]?.id) ?? cached[0];
+      if (!reusable) throw new Error('No monitor is showing the Photos API source');
+      next = reusable;
+    }
     const shown = { ...next, lastShownAt: Date.now() };
     currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
     historyByAlbum.set(shown.albumSlug, (historyByAlbum.get(shown.albumSlug) ?? 0) + 1);
@@ -473,6 +517,33 @@ export function createMockBackend(
     }
     emitEvent('photo-queue://updated', photoStatus());
     return shown;
+  };
+
+  /** Mirror of backend `parse_album_slug`: trim, drop trailing slashes, take the
+   *  segment after the last `/album/` (else last `/`), cut query/hash, lowercase;
+   *  only ASCII letters/digits/`-` survive, anything else (incl. empty) is null. */
+  const parseAlbumSlug = (input: string): string | null => {
+    const trimmed = input.trim().replace(/\/+$/, '');
+    if (!trimmed) return null;
+    const afterAlbum = trimmed.lastIndexOf('/album/');
+    const tail = afterAlbum >= 0
+      ? trimmed.slice(afterAlbum + '/album/'.length)
+      : trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
+    const slug = tail.split(/[?#]/)[0].trim().toLowerCase();
+    return slug && /^[a-z0-9-]+$/.test(slug) ? slug : null;
+  };
+
+  /** Distinct on-screen photo count per album, for history resets that must
+   *  preserve the photos currently displayed (backend exclusion clause). */
+  const onScreenCountByAlbum = (): Map<string, number> => {
+    const counts = new Map<string, number>();
+    const seen = new Set<string>();
+    for (const photo of Object.values(currentByMonitor)) {
+      if (!photo || seen.has(photo.id)) continue;
+      seen.add(photo.id);
+      counts.set(photo.albumSlug, (counts.get(photo.albumSlug) ?? 0) + 1);
+    }
+    return counts;
   };
 
   // Mirrors the backend `workshop_id.rs` exactly (via the shared frontend parser):
@@ -512,7 +583,9 @@ export function createMockBackend(
   const playlistItemPlayable = (item: Playlist['items'][number]): boolean => {
     if (item.kind !== 'workshop') return true;
     const w = wallpapers.find((x) => x.wallpaperId === item.wallpaperId);
-    return !!w && (w.type !== 'application' || trustedApplications.has(item.wallpaperId));
+    // The mock platform is mac-shaped: Windows-only items are never playable here
+    // (backend `workshop_playable` OS-support check), so playlists skip them.
+    return !!w && !w.windowsOnly && (w.type !== 'application' || trustedApplications.has(item.wallpaperId));
   };
 
   const firstPlayablePlaylistIndex = (playlist: Playlist): number =>
@@ -521,7 +594,7 @@ export function createMockBackend(
   /** Show playlist item `index` on a monitor. A photo item draws a fresh photo only when advancing. */
   const showPlaylistItem = (monitorId: string, playlist: Playlist, index: number, drawPhoto: boolean) => {
     const item = playlist.items[index];
-    playlistIndexByMonitor.set(monitorId, index);
+    playlistIndexByMonitor.set(monitorId, { playlistId: playlist.playlistId, index });
     const source: WallpaperSource = { kind: 'playlist', playlistId: playlist.playlistId };
     if (item.kind === 'workshop') {
       const wallpaper = findWallpaper(item.wallpaperId);
@@ -533,30 +606,76 @@ export function createMockBackend(
     }
     monitors = monitors.map((m) => (m.monitorId === monitorId
       ? { ...m, activeSource: source, activeWallpaperId: null } : m));
-    if (drawPhoto) return rotate(monitorId);
+    if (drawPhoto) return rotate(monitorId, true);
     const current = currentByMonitor[monitorId] ?? null;
     emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
     emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
     return current;
   };
 
-  /** Mirror of the backend hotkey validation (parse + modifier rule), without OS registration. */
-  const validateAccelerator = (raw: string): void => {
+  /**
+   * Parse an accelerator to a canonical `Mods+Key` string (or null when empty =
+   * disabled), mirroring the backend Tauri `Shortcut` parser: modifier aliases and
+   * order, key case, and known key names all normalize, unknown keys are rejected.
+   * The mock platform is mac-shaped, so `CmdOrCtrl` canonicalizes to `Cmd`.
+   */
+  const canonicalAccelerator = (raw: string): string | null => {
     const trimmed = raw.trim();
-    if (!trimmed) return;
+    if (!trimmed) return null;
     if ([...trimmed].length > 64) throw new Error('Shortcut is too long (64 characters maximum)');
     const parts = trimmed.split('+').map((p) => p.trim());
     if (parts.some((p) => !p)) throw new Error(`'${raw}' is not a valid shortcut`);
-    const modifiers = parts.slice(0, -1).map((p) => p.toLowerCase());
-    const key = parts[parts.length - 1];
-    const allowedModifiers = new Set(['ctrl', 'control', 'alt', 'shift', 'cmd', 'command', 'cmdorctrl', 'super', 'meta']);
-    if (modifiers.some((m) => !allowedModifiers.has(m)) || /\s/.test(key)) {
-      throw new Error(`'${raw}' is not a valid shortcut`);
+    const modifierAliases: Record<string, string> = {
+      ctrl: 'ctrl', control: 'ctrl', alt: 'alt', option: 'alt', shift: 'shift',
+      cmd: 'cmd', command: 'cmd', meta: 'cmd', super: 'cmd', cmdorctrl: 'cmd', commandorcontrol: 'cmd',
+    };
+    const modifiers = new Set<string>();
+    for (const part of parts.slice(0, -1)) {
+      const canonical = modifierAliases[part.toLowerCase()];
+      if (!canonical) throw new Error(`'${raw}' is not a valid shortcut`);
+      modifiers.add(canonical);
     }
-    const bareOk = /^f([1-9]|[12]\d|3[0-5])$/i.test(key) || /^(media|audio)/i.test(key);
-    if (!bareOk && modifiers.every((m) => m === 'shift')) {
+    const rawKey = parts[parts.length - 1];
+    let key: string | null = null;
+    let bareOk = false;
+    if (/^[a-zA-Z0-9]$/.test(rawKey)) {
+      key = rawKey.toUpperCase();
+    } else if (rawKey.length === 1 && !/\s/.test(rawKey)) {
+      key = rawKey; // punctuation key (split already removed '+')
+    } else {
+      const fKey = /^f([1-9]|[12]\d|3[0-5])$/i.exec(rawKey);
+      const namedKeys: Record<string, string> = {
+        escape: 'Escape', esc: 'Escape', enter: 'Enter', return: 'Enter', space: 'Space',
+        tab: 'Tab', backspace: 'Backspace', delete: 'Delete', del: 'Delete', insert: 'Insert',
+        home: 'Home', end: 'End', pageup: 'PageUp', pagedown: 'PageDown',
+        arrowup: 'ArrowUp', up: 'ArrowUp', arrowdown: 'ArrowDown', down: 'ArrowDown',
+        arrowleft: 'ArrowLeft', left: 'ArrowLeft', arrowright: 'ArrowRight', right: 'ArrowRight',
+        capslock: 'CapsLock', numlock: 'NumLock', scrolllock: 'ScrollLock',
+        printscreen: 'PrintScreen', pause: 'Pause', plus: '+', minus: '-',
+        mediaplay: 'MediaPlay', mediapause: 'MediaPause', mediaplaypause: 'MediaPlayPause',
+        mediastop: 'MediaStop', medianexttrack: 'MediaNextTrack', mediaprevtrack: 'MediaPrevTrack',
+        mediatracknext: 'MediaNextTrack', mediatrackprevious: 'MediaPrevTrack', mediaselect: 'MediaSelect',
+        audiovolumeup: 'AudioVolumeUp', audiovolumedown: 'AudioVolumeDown', audiomute: 'AudioMute',
+        volumeup: 'AudioVolumeUp', volumedown: 'AudioVolumeDown', volumemute: 'AudioMute',
+      };
+      const numpad = /^numpad([0-9])$/i.exec(rawKey);
+      if (fKey) {
+        key = `F${Number(fKey[1])}`;
+        bareOk = true;
+      } else if (numpad) {
+        key = `Numpad${numpad[1]}`;
+      } else {
+        const named = namedKeys[rawKey.toLowerCase()];
+        if (!named) throw new Error(`'${raw}' is not a valid shortcut`);
+        key = named;
+        bareOk = /^(Media|Audio)/.test(named);
+      }
+    }
+    if (!bareOk && [...modifiers].every((m) => m === 'shift')) {
       throw new Error(`'${raw}' is not a valid shortcut: it needs a Ctrl, Alt or Cmd modifier`);
     }
+    const ordered = ['ctrl', 'alt', 'shift', 'cmd'].filter((m) => modifiers.has(m));
+    return [...ordered, key].join('+');
   };
 
   /** Mirror of the backend `sanitize_settings` normalization. */
@@ -593,9 +712,18 @@ export function createMockBackend(
       s.photoSchemeColor = '';
     }
     if (s.photoCaptionByMonitor) {
-      s.photoCaptionByMonitor = Object.fromEntries(
-        Object.entries(s.photoCaptionByMonitor).filter(([k]) => k.trim().length > 0),
-      );
+      // Mirror backend sanitize + the capped deserializer: drop empty/whitespace,
+      // overlong (>256 chars) or control-character monitor ids, keep at most 64
+      // entries, and default missing caption parts to false.
+      const entries = Object.entries(s.photoCaptionByMonitor)
+        .filter(([k]) => k.trim().length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f]/.test(k))
+        .slice(0, 64)
+        .map(([k, parts]): [string, typeof parts] => [k, {
+          time: parts?.time === true,
+          album: parts?.album === true,
+          exif: parts?.exif === true,
+        }]);
+      s.photoCaptionByMonitor = Object.fromEntries(entries);
     }
     return s;
   };
@@ -690,7 +818,9 @@ export function createMockBackend(
         if (p?.id !== id) continue;
         const showing = monitors.find((m) => m.monitorId === monitorId);
         if (showing && showing.activeSource.kind !== 'workshop' && showing.activeSource.kind !== 'none') {
-          rotate(monitorId);
+          // A replacement may be impossible (e.g. a playlist now showing a Workshop
+          // item); the blacklist itself already landed, so a failed skip is not an error.
+          try { rotate(monitorId); } catch { /* keep the blacklisted photo off the queue only */ }
         }
       }
       return null;
@@ -706,9 +836,21 @@ export function createMockBackend(
       return null;
     },
     photo_reset_history: (args) => {
-      const slug = typeof args.albumSlug === 'string' && args.albumSlug.trim() ? args.albumSlug : null;
-      if (slug) historyByAlbum.delete(slug);
-      else historyByAlbum.clear();
+      // Absent slug (None) resets every album; a present slug is normalized with
+      // `parse_album_slug` semantics and a malformed one (incl. empty/whitespace)
+      // matches nothing — it must never widen to a reset-all. On-screen photos keep
+      // their history either way (backend `reset_exhausted_filter_history`).
+      const onScreen = onScreenCountByAlbum();
+      if (args.albumSlug === undefined || args.albumSlug === null) {
+        historyByAlbum.clear();
+        for (const [slug, count] of onScreen) historyByAlbum.set(slug, count);
+      } else {
+        const slug = parseAlbumSlug(String(args.albumSlug));
+        if (!slug) return null;
+        const keep = onScreen.get(slug) ?? 0;
+        if (keep > 0) historyByAlbum.set(slug, keep);
+        else historyByAlbum.delete(slug);
+      }
       return null;
     },
 
@@ -790,7 +932,12 @@ export function createMockBackend(
     },
     steam_submit_2fa_code: (args) => {
       if (!/^[A-Za-z0-9]{4,10}$/.test(String(args.code ?? '').trim())) throw new Error('Invalid Steam Guard code');
-      schedule(() => finishSteamLogin?.(), 200);
+      // Format first, then the waiting sign-in (backend order): a valid code with no
+      // credentials sign-in in flight is an error, not a silent success.
+      if (!finishSteamLogin) throw new Error('No Steam sign-in is waiting for a code');
+      const finish = finishSteamLogin;
+      finishSteamLogin = null;
+      schedule(() => finish(), 200);
       return null;
     },
     steam_logout: () => { steamAccount = null; return null; },
@@ -818,7 +965,7 @@ export function createMockBackend(
       const path = String(args.path ?? '');
       const contents = String(args.contents ?? '');
       if (!path.trim()) throw new Error('Choose a file for the playlists');
-      if (contents.length > 10 * 1024 * 1024) throw new Error('Playlist export is larger than 10 MB');
+      if (new TextEncoder().encode(contents).length > 10 * 1024 * 1024) throw new Error('Playlist export is larger than 10 MB');
       let parsed: unknown;
       try {
         parsed = JSON.parse(contents);
@@ -830,7 +977,7 @@ export function createMockBackend(
       }
       return null;
     },
-    steam_cancel_login: () => { cancelSteamLogin?.(); cancelSteamLogin = null; return null; },
+    steam_cancel_login: () => { cancelSteamLogin?.(); cancelSteamLogin = null; finishSteamLogin = null; return null; },
     steam_account: () => steamAccount,
     steam_sync_local_folders: () => wallpapers,
     library_list_wallpapers: () => wallpapers,
@@ -863,13 +1010,15 @@ export function createMockBackend(
       const wallpaperId = String(args.wallpaperId);
       wallpapers = wallpapers.filter((w) => w.wallpaperId !== wallpaperId);
       // Mirror the backend scrub: drop the item from every playlist, delete playlists it
-      // empties, and fall displays showing those (or the wallpaper directly) back to Photos.
+      // empties *or leaves with no item its mode allows* (e.g. workshop_only left with
+      // only photo draws), and fall displays showing those (or the wallpaper directly)
+      // back to Photos.
       const droppedPlaylists = new Set<string>();
       playlists = playlists
         .map((p) => ({ ...p, items: p.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId)) }))
         .filter((p) => {
-          if (p.items.length === 0) droppedPlaylists.add(p.playlistId);
-          return p.items.length > 0;
+          if (!p.items.some((item) => playlistItemAllowed(p, item))) droppedPlaylists.add(p.playlistId);
+          return p.items.some((item) => playlistItemAllowed(p, item));
         });
       monitors = monitors.map((m) => {
         const direct = m.activeWallpaperId === wallpaperId;
@@ -892,6 +1041,11 @@ export function createMockBackend(
       }
       if (source.kind === 'workshop') {
         const target = findWallpaper(source.wallpaperId);
+        // The mock platform is mac-shaped: a Windows-only wallpaper cannot apply here
+        // (backend OS-support check, before the trust check).
+        if (target.windowsOnly) {
+          throw new Error(`'${target.title}' is a Windows-only Application wallpaper`);
+        }
         // Mirror the backend choke point: an Application wallpaper's program refuses to run
         // until the user trusted it via application_set_trusted.
         if (target.type === 'application' && !trustedApplications.has(target.wallpaperId)) {
@@ -986,14 +1140,30 @@ export function createMockBackend(
       const playlist = playlists.find((p) => p.playlistId === playlistId);
       if (!playlist) throw new Error(`Playlist '${playlistId}' not found`);
       const len = playlist.items.length;
-      const current = playlistIndexByMonitor.get(monitor.monitorId) ?? 0;
-      let next = -1;
-      for (let step = 1; step <= len; step += 1) {
-        const idx = (current + step) % len;
+      // Revalidate the stored position against the *current* playlist: a position
+      // recorded for another playlist, one now out of bounds (the playlist was
+      // edited/shrunk), or one pointing at an item the mode/playability no longer
+      // allows is stale — fall back to the first playable item instead of stepping
+      // from a position that no longer means what it did.
+      const stored = playlistIndexByMonitor.get(monitor.monitorId);
+      const playableAt = (idx: number) => {
         const item = playlist.items[idx];
-        if (playlistItemAllowed(playlist, item) && playlistItemPlayable(item)) { next = idx; break; }
+        return !!item && playlistItemAllowed(playlist, item) && playlistItemPlayable(item);
+      };
+      const hasValidCurrent = !!stored && stored.playlistId === playlistId
+        && stored.index >= 0 && stored.index < len && playableAt(stored.index);
+      let next = -1;
+      if (hasValidCurrent) {
+        const current = stored.index;
+        for (let step = 1; step <= len; step += 1) {
+          const idx = (current + step) % len;
+          if (playableAt(idx)) { next = idx; break; }
+        }
+        if (next === current && playlist.items[next].kind === 'workshop') next = -1;
+      } else {
+        next = firstPlayablePlaylistIndex(playlist);
       }
-      if (next < 0 || (next === current && playlist.items[next].kind === 'workshop')) {
+      if (next < 0) {
         throw new Error('This playlist has nothing to advance');
       }
       return showPlaylistItem(monitor.monitorId, playlist, next, true);
@@ -1073,15 +1243,24 @@ export function createMockBackend(
           if (!value || typeof value !== 'object' || Array.isArray(value)) {
             throw new Error('Invalid settings: photoCaptionByMonitor must be an object');
           }
-          for (const parts of Object.values(value as Record<string, unknown>)) {
+          // Backend `PhotoCaptionParts` fields are `#[serde(default)]`: a missing part
+          // defaults to false (unknown parts are dropped); a present non-boolean
+          // still rejects the whole update, like the serde type error would.
+          const normalized: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
+          for (const [monitorId, parts] of Object.entries(value as Record<string, unknown>)) {
             if (!parts || typeof parts !== 'object' || Array.isArray(parts)) {
               throw new Error('Invalid settings: photoCaptionByMonitor values must be objects');
             }
             const p = parts as Record<string, unknown>;
-            if (typeof p.time !== 'boolean' || typeof p.album !== 'boolean' || typeof p.exif !== 'boolean') {
-              throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
+            for (const part of ['time', 'album', 'exif'] as const) {
+              if (p[part] !== undefined && typeof p[part] !== 'boolean') {
+                throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
+              }
             }
+            normalized[monitorId] = { time: p.time === true, album: p.album === true, exif: p.exif === true };
           }
+          (merged as unknown as Record<string, unknown>)[key] = normalized;
+          continue;
         } else if (typeof value !== typeof current) {
           throw new Error(`Invalid settings: ${key} must be a ${typeof current}`);
         } else if (typeof value === 'number' && !Number.isFinite(value)) {
@@ -1096,11 +1275,12 @@ export function createMockBackend(
       }
       const hotkeysChanged = merged.nextHotkey !== settings.nextHotkey || merged.pauseHotkey !== settings.pauseHotkey;
       if (hotkeysChanged) {
-        validateAccelerator(String(merged.nextHotkey));
-        validateAccelerator(String(merged.pauseHotkey));
-        const next = String(merged.nextHotkey).trim().toLowerCase();
-        const pause = String(merged.pauseHotkey).trim().toLowerCase();
-        if (next !== '' && next === pause) throw new Error('Next and Pause cannot use the same shortcut');
+        // Duplicate detection on the parsed shortcut, not the raw string: aliases
+        // (`Control`/`Ctrl`, `CmdOrCtrl` on this mac-shaped mock), modifier order and
+        // key case all denote the same accelerator.
+        const next = canonicalAccelerator(String(merged.nextHotkey));
+        const pause = canonicalAccelerator(String(merged.pauseHotkey));
+        if (next !== null && next === pause) throw new Error('Next and Pause cannot use the same shortcut');
       }
       settings = sanitizeMockSettings(merged);
       emitEvent('settings://changed', settings);
@@ -1115,9 +1295,27 @@ export function createMockBackend(
       if (!id.trim()) throw new Error('Invalid wallpaper id');
       return trustedApplications.has(id);
     },
+    application_fingerprint: (args) => {
+      // An explicitly blank id is invalid; a missing one (generic preview sample
+      // calls) still returns the deterministic preview fingerprint.
+      if (args.wallpaperId !== undefined && !String(args.wallpaperId).trim()) {
+        throw new Error('Invalid wallpaper id');
+      }
+      return mockFingerprint(String(args.wallpaperId ?? ''));
+    },
     application_set_trusted: (args) => {
       const id = String(args.wallpaperId ?? '');
       if (!id.trim()) throw new Error('Invalid wallpaper id');
+      // When the caller binds consent to a fingerprint, trust is recorded only for
+      // that exact value (backend verifies atomically; a blank expectation fails
+      // closed). Legacy preview calls without an expectation are accepted.
+      if (args.expectedFingerprint !== undefined) {
+        const expected = typeof args.expectedFingerprint === 'string' ? args.expectedFingerprint.trim() : '';
+        if (!expected) throw new Error('Missing expected executable fingerprint');
+        if (expected !== mockFingerprint(id)) {
+          throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
+        }
+      }
       trustedApplications.add(id);
       return null;
     },

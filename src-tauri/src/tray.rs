@@ -73,17 +73,19 @@ impl TrayClickPairing {
 /// Whether a blur-hide must suppress the toggle this click is about to perform. With a
 /// paired press the blur only counts when it happened *after* that press went down (the
 /// press blurred the popover, then its release arrives); a blur from an unrelated focus
-/// loss just before the press must not swallow a genuine tray click. Without a paired
-/// press (Up-only backends) the fixed recency window is all there is.
+/// loss just before the press must not swallow a genuine tray click. The paired case has
+/// no recency-to-`Up` bound: a slow press (down, blur, a long hold, then up — also capped
+/// by `CLICK_PAIR_TIMEOUT`) is still the press that caused the blur however late the
+/// release lands. Without a paired press (Up-only backends) the fixed recency window is
+/// all there is.
 fn blur_suppresses_toggle(
     blur_at: std::time::Instant,
     paired_down: Option<std::time::Instant>,
     now: std::time::Instant,
 ) -> bool {
-    let recent = now.saturating_duration_since(blur_at) < std::time::Duration::from_millis(300);
     match paired_down {
-        Some(down) => recent && blur_at >= down,
-        None => recent,
+        Some(down) => blur_at >= down,
+        None => now.saturating_duration_since(blur_at) < std::time::Duration::from_millis(300),
     }
 }
 
@@ -119,6 +121,28 @@ fn tray_rect_raw(rect: &Rect) -> IRect {
     IRect::new(x, y, w, h)
 }
 
+/// The tray rect with the ksni zero-rect substitution applied: backends that report a
+/// zero size (ksni may report a zero/default rect) anchor the rect at the event's own
+/// position instead. Applied to both halves of a click so `Down`/`Up` pairing and the
+/// popover anchor compare the same rect.
+fn tray_rect_or_position(rect: &Rect, position: PhysicalPosition<f64>) -> Rect {
+    let raw = tray_rect_raw(rect);
+    if raw.w == 0.0 && raw.h == 0.0 {
+        Rect {
+            position: Position::Physical(PhysicalPosition::new(
+                position.x.round() as i32,
+                position.y.round() as i32,
+            )),
+            size: rect.size,
+        }
+    } else {
+        Rect {
+            position: rect.position,
+            size: rect.size,
+        }
+    }
+}
+
 /// One connected display in physical pixels, for locating the tray icon.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PhysicalMonitor {
@@ -143,6 +167,24 @@ fn logical_point_to_physical(lx: f64, ly: f64, monitors: &[PhysicalMonitor]) -> 
     monitors.iter().find_map(|m| {
         let (x, y) = (lx * m.scale, ly * m.scale);
         m.contains(x, y).then_some((x, y))
+    })
+}
+
+/// On macOS the monitor rects collected above are in logical points (tao reports
+/// `CGDisplayBounds` converted from logical, whatever the `Physical*` wrapper types say),
+/// while the icon center is in physical pixels: comparing the physical center against
+/// those rects picks the wrong display (differently-scaled rects overlap there). Convert
+/// the center to logical points through each candidate's own scale and test containment
+/// in logical bounds instead.
+#[cfg(target_os = "macos")]
+fn macos_monitor_for_physical_center<'a>(
+    monitors: &'a [PhysicalMonitor],
+    cx: f64,
+    cy: f64,
+) -> Option<&'a PhysicalMonitor> {
+    monitors.iter().find(|m| {
+        let (lx, ly) = (cx / m.scale, cy / m.scale);
+        lx >= m.x && lx < m.x + m.w && ly >= m.y && ly < m.y + m.h
     })
 }
 
@@ -259,6 +301,7 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             TrayIconEvent::Click {
                 button,
                 button_state: MouseButtonState::Down,
+                position,
                 rect,
                 ..
             } => {
@@ -266,6 +309,9 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 // label now so it cannot show a state stale by a missed event.
                 refresh_pause_label(tray.app_handle());
                 if button == MouseButton::Left {
+                    // Same zero-rect substitution as the `Up` handler, so the stored press
+                    // rect pairs with the release rect on backends reporting a zero rect.
+                    let rect = tray_rect_or_position(&rect, position);
                     CLICK_PAIRING
                         .lock()
                         .on_down(std::time::Instant::now(), tray_rect_raw(&rect));
@@ -280,18 +326,7 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             } => {
                 // ksni (Linux) may report a zero/default rect: anchor the popover at the
                 // event's own position instead of the primary display's origin.
-                let raw = tray_rect_raw(&rect);
-                let rect = if raw.w == 0.0 && raw.h == 0.0 {
-                    Rect {
-                        position: Position::Physical(PhysicalPosition::new(
-                            position.x.round() as i32,
-                            position.y.round() as i32,
-                        )),
-                        size: rect.size,
-                    }
-                } else {
-                    rect
-                };
+                let rect = tray_rect_or_position(&rect, position);
                 // Only a release that pairs with a press on the icon toggles the popover.
                 let (paired, down_at) = {
                     let mut pairing = CLICK_PAIRING.lock();
@@ -452,11 +487,13 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
     let (point_x, point_y) = {
         #[cfg(target_os = "macos")]
         {
-            let scale = monitors
-                .iter()
-                .find(|m| m.contains(icon_x + icon_w / 2.0, icon_y + icon_h / 2.0))
-                .map(|m| m.scale)
-                .unwrap_or(fallback_scale);
+            let scale = macos_monitor_for_physical_center(
+                &monitors,
+                icon_x + icon_w / 2.0,
+                icon_y + icon_h / 2.0,
+            )
+            .map(|m| m.scale)
+            .unwrap_or(fallback_scale);
             (
                 (icon_x + icon_w / 2.0) / scale,
                 (icon_y + icon_h / 2.0) / scale,

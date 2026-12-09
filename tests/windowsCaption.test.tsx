@@ -56,6 +56,18 @@ describe('WindowsCaptionButtons', () => {
     expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
   });
 
+  it('unsubscribes immediately when the resize subscription resolves after unmount', async () => {
+    const lateUnlisten = vi.fn();
+    let lateResolve!: (fn: () => void) => void;
+    win.onResized.mockImplementationOnce((() => new Promise<() => void>((resolve) => { lateResolve = resolve; })) as never);
+    const { unmount } = render(<WindowsCaptionButtons />);
+    unmount();
+    // The subscription lands after unmount: it must be torn down at once
+    // instead of leaking a live resize handler on a dead component.
+    await act(async () => { lateResolve(lateUnlisten); });
+    expect(lateUnlisten).toHaveBeenCalledTimes(1);
+  });
+
   it('unsubscribes from resize events on unmount', async () => {
     let unmount: () => void = () => {};
     await act(async () => { ({ unmount } = render(<WindowsCaptionButtons />)); });

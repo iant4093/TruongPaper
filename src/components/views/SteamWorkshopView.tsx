@@ -141,7 +141,7 @@ const DownloadsList: React.FC = () => {
                     .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
                     .finally(() => setRetrying((set) => { const next = new Set(set); next.delete(d.workshopId); return next; }));
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
-                <button type="button" className="button" onClick={() => dismissDownload(d.workshopId)}>Dismiss</button>
+                <button type="button" className="button" disabled={retrying.has(d.workshopId)} onClick={() => dismissDownload(d.workshopId)}>Dismiss</button>
               </div>
             </>
           ) : (
@@ -158,7 +158,7 @@ const DownloadsList: React.FC = () => {
   );
 };
 
-const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () => void }> = ({ onBrowse, onOpenDetails }) => {
+const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () => void; active?: boolean }> = ({ onBrowse, onOpenDetails, active = true }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
   const monitors = useAppStore((s) => s.monitors);
@@ -172,7 +172,10 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const [syncing, setSyncing] = useState(false);
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  useSlashToFocus(searchRef);
+  // Both tab contents stay mounted (hidden) once visited: while Installed is hidden its
+  // search box must not answer "/" — pass an empty ref until this tab is the active one.
+  const inactiveSlashRef = useRef<HTMLInputElement>(null);
+  useSlashToFocus(active ? searchRef : inactiveSlashRef);
 
   const items = useMemo(() => filterWorkshopItems(wallpapers, filter, query), [wallpapers, filter, query]);
   const workshopCount = useMemo(() => wallpapers.filter((w) => w.type !== 'photo').length, [wallpapers]);
@@ -234,7 +237,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             kind={WALLPAPER_TYPE_LABEL[w.type]} badge={isLocalSteamItem(w) ? 'Steam app' : w.windowsOnly ? 'Windows only' : undefined}
             audioReactive={w.audioReactive}
             active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === w.wallpaperId}
-            applying={applyingId === w.wallpaperId}
+            applying={applyingId !== null}
             favorite={!!w.isFavorite} canApply={!!activeMonitorId} tabIndex={cell.tabIndex}
             onApply={apply} onDetails={details} onFavorite={favorite} />
         )} />
@@ -272,7 +275,7 @@ export const SteamWorkshopView: React.FC<{ onOpenDetails?: () => void }> = ({ on
     <ViewHeader title="Workshop" subtitle="Find your next wallpaper." actions={<WorkshopImport />} />
     <SteamStatusLine />
     <div className="workshop-tabs"><SegmentedControl label="Workshop section" value={tab} options={[["discover", "Discover"], ["installed", "Installed"]]} onChange={setTab} /></div>
-    {visited.has('discover') && <div hidden={tab !== 'discover'}><WorkshopBrowser /></div>}
-    {visited.has('installed') && <div hidden={tab !== 'installed'}><InstalledWorkshopView onBrowse={() => setTab('discover')} onOpenDetails={onOpenDetails} /></div>}
+    {visited.has('discover') && <div hidden={tab !== 'discover'}><WorkshopBrowser active={tab === 'discover'} /></div>}
+    {visited.has('installed') && <div hidden={tab !== 'installed'}><InstalledWorkshopView active={tab === 'installed'} onBrowse={() => setTab('discover')} onOpenDetails={onOpenDetails} /></div>}
   </div>;
 };

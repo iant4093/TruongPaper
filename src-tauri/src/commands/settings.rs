@@ -36,16 +36,20 @@ pub async fn settings_update(
         let hotkeys_changed =
             before.next_hotkey != after.next_hotkey || before.pause_hotkey != after.pause_hotkey;
         // Registered first: a shortcut that is invalid or taken rejects the whole update.
-        if hotkeys_changed {
+        // Same-value saves still route through apply_hotkeys when orphaned shortcuts are
+        // pending, so their retry (apply_hotkeys' first step) isn't skipped indefinitely.
+        if hotkeys_changed || crate::controls::has_orphaned_hotkeys() {
             crate::controls::apply_hotkeys(&app, &after.next_hotkey, &after.pause_hotkey)?;
         }
-        let restore_hotkeys = |app: &AppHandle| {
+        // Rollback failures are reported, not just logged: the returned error must say when
+        // the hotkeys/autostart could not be put back, or the caller believes the previous
+        // state was fully restored when it was not.
+        let restore_hotkeys = |app: &AppHandle| -> Result<(), String> {
             if hotkeys_changed {
-                if let Err(err) =
-                    crate::controls::apply_hotkeys(app, &before.next_hotkey, &before.pause_hotkey)
-                {
-                    tracing::warn!("cannot restore the previous hotkeys: {err}");
-                }
+                crate::controls::apply_hotkeys(app, &before.next_hotkey, &before.pause_hotkey)
+                    .map_err(|err| format!("could not restore the previous hotkeys: {err}"))
+            } else {
+                Ok(())
             }
         };
         // The OS autostart entry is part of the update: a failure rejects it and the stored
@@ -53,8 +57,10 @@ pub async fn settings_update(
         let launch_changed = before.launch_at_login != after.launch_at_login;
         if launch_changed {
             if let Err(err) = apply_launch_at_login(&app, after.launch_at_login) {
-                restore_hotkeys(&app);
-                return Err(err);
+                return Err(match restore_hotkeys(&app) {
+                    Ok(()) => err,
+                    Err(rollback_err) => format!("{err}; {rollback_err}"),
+                });
             }
         }
         let persisted = {
@@ -62,11 +68,16 @@ pub async fn settings_update(
             persist_settings(&conn, &after)
         };
         if let Err(err) = persisted {
-            restore_hotkeys(&app);
-            if launch_changed {
-                let _ = apply_launch_at_login(&app, before.launch_at_login);
+            let mut messages = vec![err.to_string()];
+            if let Err(rollback_err) = restore_hotkeys(&app) {
+                messages.push(rollback_err);
             }
-            return Err(err.to_string());
+            if launch_changed {
+                if let Err(rollback_err) = apply_launch_at_login(&app, before.launch_at_login) {
+                    messages.push(format!("could not restore launch-at-login: {rollback_err}"));
+                }
+            }
+            return Err(messages.join("; "));
         }
         *guard = after.clone();
         (before, after)

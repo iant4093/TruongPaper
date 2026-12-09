@@ -1307,6 +1307,9 @@ mod platform {
         /// Handles from the last successful `setup_desktop_layer`, for drift repair in `pump`
         /// (parent/layered/order checks need them; a fresh lookup costs a window message).
         desktop: Option<win_desktop::DesktopHandles>,
+        /// When the cached handles were last refreshed after going stale (throttles the
+        /// re-lookup `pump` does when a repair fails against dead handles).
+        last_handle_refresh: Option<Instant>,
     }
 
     unsafe extern "system" fn surface_wndproc(
@@ -1331,6 +1334,7 @@ mod platform {
                 last_position_check: Instant::now(),
                 lost_found: false,
                 desktop: None,
+                last_handle_refresh: None,
             }
         }
 
@@ -1383,6 +1387,33 @@ mod platform {
             restarted || lost
         }
 
+        /// Whether the handles cached at creation no longer name live windows (Explorer
+        /// recreated its desktop layer — on 24H2 a fresh `WorkerW` — under our windows).
+        fn desktop_handles_stale(&self) -> bool {
+            self.desktop.as_ref().is_some_and(|d| {
+                [d.progman, d.worker_w, d.shell_dll_defview]
+                    .iter()
+                    .any(|h| !h.0.is_null() && unsafe { !IsWindow(Some(*h)).as_bool() })
+            })
+        }
+
+        /// Re-looks-up Explorer's desktop handles (throttled): repairs in `pump` verify
+        /// against the cached handles, so a recreated desktop layer must replace them or
+        /// every later repair keeps failing against the dead set.
+        fn refresh_desktop_handles(&mut self) {
+            if self
+                .last_handle_refresh
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            {
+                return;
+            }
+            self.last_handle_refresh = Some(Instant::now());
+            // SAFETY: plain Win32 window lookups on this (render) thread.
+            if let Some(fresh) = unsafe { win_desktop::setup_desktop_layer() } {
+                self.desktop = Some(fresh);
+            }
+        }
+
         fn create_except(
             &mut self,
             _app: &AppHandle,
@@ -1414,17 +1445,33 @@ mod platform {
                     let r = m.monitor_rect;
                     if keep.contains(&m.monitor_id) {
                         // Still drawing: only follow the desktop layer if it moved.
-                        if let Some((_, hwnd, rect, hidden)) = self
+                        if let Some(index) = self
                             .hwnds
-                            .iter_mut()
-                            .find(|(id, _, _, _)| *id == m.monitor_id)
+                            .iter()
+                            .position(|(id, _, _, _)| *id == m.monitor_id)
                         {
-                            win_desktop::attach_hwnd_to_desktop(*hwnd, &desktop, r);
-                            *rect = r;
-                            // Attach forces WS_VISIBLE: re-hide windows that are hidden on
-                            // purpose (macOS's own wallpaper showing through).
-                            if *hidden {
-                                let _ = ShowWindow(*hwnd, SW_HIDE);
+                            let hwnd = self.hwnds[index].1;
+                            let hidden = self.hwnds[index].3;
+                            if win_desktop::attach_hwnd_to_desktop(hwnd, &desktop, r) {
+                                // Only a verified attach may record the new rect / re-hide:
+                                // recording a failed one left the window elsewhere while the
+                                // drift repair believed it in place.
+                                self.hwnds[index].2 = r;
+                                // Attach forces WS_VISIBLE: re-hide windows that are hidden on
+                                // purpose (macOS's own wallpaper showing through).
+                                if hidden {
+                                    let _ = ShowWindow(hwnd, SW_HIDE);
+                                }
+                            } else {
+                                tracing::warn!(
+                                    "keeping window of {} failed to attach to the desktop",
+                                    m.monitor_id
+                                );
+                                // Surface the failure so the render loop rebuilds instead of
+                                // trusting this window again (`lost_found` wakes it,
+                                // `explorer_restarted` makes the rebuild a full one).
+                                self.lost_found = true;
+                                self.explorer_restarted = true;
                             }
                         }
                         continue;
@@ -1550,6 +1597,13 @@ mod platform {
                 }
                 return;
             }
+            // Explorer may have recreated its desktop layer (a new `WorkerW` on 24H2) since
+            // creation: the handles cached then are dead, and every repair below would
+            // verify (and fail) against them forever. Refresh them when stale.
+            if self.desktop_handles_stale() {
+                self.refresh_desktop_handles();
+            }
+            let mut repair_failed = false;
             for (id, hwnd, rect, hidden) in &self.hwnds {
                 // SAFETY: windows created by this thread in `create`.
                 if unsafe { win_desktop::keep_over_monitor(*hwnd, self.desktop.as_ref(), *rect) } {
@@ -1563,7 +1617,24 @@ mod platform {
                     if *hidden {
                         let _ = ShowWindow(*hwnd, SW_HIDE);
                     }
+                } else if self.desktop.as_ref().is_some_and(|d| {
+                    let target = if d.is_raised_layered_desktop {
+                        d.progman
+                    } else {
+                        d.worker_w
+                    };
+                    // SAFETY: read-only parent lookup of our own window. A repair that
+                    // returned false with the wrong parent failed verification (a plain
+                    // "already in place" false has the right parent).
+                    unsafe { GetParent(*hwnd).is_ok_and(|p| p != target) }
+                }) {
+                    repair_failed = true;
                 }
+            }
+            if repair_failed {
+                // Failed repair against (possibly) stale handles: re-look them up so the
+                // next check repairs against the live desktop layer.
+                self.refresh_desktop_handles();
             }
         }
 
@@ -2531,6 +2602,11 @@ struct Carry {
     last_uniforms: Option<CompositorUniforms>,
     started: Instant,
     awaiting_photo: Option<u64>,
+    /// A pending diagnostics-clear must survive the rebuild or the UI keeps the old scene's
+    /// messages forever.
+    diag_clear: Option<Option<String>>,
+    /// Whether the (new) surface window must stay hidden (system wallpaper showing through).
+    hidden: bool,
 }
 
 /// Prefers an sRGB swapchain format (photos are uploaded as `Rgba8UnormSrgb`).
@@ -2617,6 +2693,8 @@ impl MonitorRenderer {
             last_uniforms,
             started,
             awaiting_photo,
+            diag_clear,
+            hidden,
             ..
         } = self;
         Carry {
@@ -2628,6 +2706,8 @@ impl MonitorRenderer {
             last_uniforms,
             started,
             awaiting_photo,
+            diag_clear,
+            hidden,
         }
     }
 
@@ -2640,6 +2720,8 @@ impl MonitorRenderer {
         self.last_uniforms = carry.last_uniforms;
         self.started = carry.started;
         self.awaiting_photo = carry.awaiting_photo;
+        self.diag_clear = carry.diag_clear;
+        self.hidden = carry.hidden;
         self.dirty = true;
     }
 
@@ -3472,7 +3554,9 @@ pub fn start(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<AppSe
 
 struct Gpu {
     adapter: wgpu::Adapter,
-    device: wgpu::Device,
+    /// `Arc` so [`PollOnDrop`] can hold its own handle and poll during unwinding
+    /// (this wgpu version's `Device` is not `Clone`).
+    device: Arc<wgpu::Device>,
     queue: wgpu::Queue,
 }
 
@@ -3566,7 +3650,7 @@ fn open_device(adapter: wgpu::Adapter) -> Option<Gpu> {
             }));
             Some(Gpu {
                 adapter,
-                device,
+                device: Arc::new(device),
                 queue,
             })
         }
@@ -3591,6 +3675,19 @@ enum RunEnd {
     DeviceLost,
     /// The GPU setting changed; rebuild at once on the newly chosen adapter.
     GpuChanged,
+}
+
+/// Polls the device on drop. Declared in `run_renderer` right after the GPU is created (so
+/// it drops after the monitors/surfaces declared later): a panic unwinding through the
+/// renderer then still waits for queued work and presents before its surfaces and device
+/// are dropped — and before the supervisor tears the platform windows down — instead of
+/// destroying swapchains with work in flight (the NVIDIA Vulkan shutdown crash).
+struct PollOnDrop(Arc<wgpu::Device>);
+
+impl Drop for PollOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.poll(wgpu::Maintain::Wait);
+    }
 }
 
 /// Sleeps `total` in short slices, returning early on shutdown.
@@ -3672,7 +3769,10 @@ fn run_renderer(
     // Actual primary-display refresh rate for the `display_native` fps cap (refreshed with the
     // geometry; `None` falls back to `DEFAULT_FPS`).
     let mut refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
-    let mut surface_geoms = geoms.clone();
+    // Only geometries whose surface was *successfully* created are recorded here (set from
+    // the monitors that came up below): preset from `geoms`, a display whose first creation
+    // failed looked identical to the target set and was never retried.
+    let mut surface_geoms: Vec<MonitorGeometry>;
     let mut targets = desktop.create(app, instance, &geoms);
     let Some(first) = targets.first() else {
         tracing::warn!("no desktop surfaces were created; desktop renderer not attached");
@@ -3686,6 +3786,10 @@ fn run_renderer(
         drop(targets);
         return RunEnd::SetupFailed;
     };
+    // Polls the device when this scope is left by unwinding (declared before `monitors`,
+    // so it drops after them): surfaces never die with work still in flight, and the
+    // supervisor's window teardown only runs after the poll.
+    let _poll_on_drop = PollOnDrop(gpu.device.clone());
     let device_lost = Arc::new(AtomicBool::new(false));
     {
         let flag = Arc::clone(&device_lost);
@@ -3713,6 +3817,13 @@ fn run_renderer(
         drop(monitors);
         return RunEnd::SetupFailed;
     }
+    // Record only the geometries that actually came up; a display missing here differs
+    // from the next refresh's target set and is retried by the rebuild below.
+    surface_geoms = geoms
+        .iter()
+        .filter(|g| monitors.iter().any(|m| m.monitor_id == g.id))
+        .cloned()
+        .collect();
     host.set_live_renderer_attached(true);
     // A restarted renderer (GPU change, lost device, recovery) attaches its surfaces on top:
     // put Web / Video / Application wallpapers that are still running back above them.
@@ -3742,6 +3853,10 @@ fn run_renderer(
     let mut last_clock_minute: Option<i64> = None;
     let mut next_frame_at = Instant::now();
     let mut span_notified: HashSet<(String, u64)> = HashSet::new();
+    // Last generation each display itself presented (for `wallpaper://loaded`): the host
+    // dedupes by the *span source's* generation, so spanned displays need their own record
+    // or only the first of them would ever emit.
+    let mut presented_per_display: HashMap<String, u64> = HashMap::new();
 
     let end = loop {
         with_faults(|l| l.set_current(None));
@@ -3811,13 +3926,12 @@ fn run_renderer(
                 // Only displays that still had a renderer keep their window.
                 let keep: Vec<String> = kept.iter().map(|m| m.monitor_id.clone()).collect();
                 geoms = next;
-                geoms_at = Instant::now();
-                // `surface_geoms` (the last successfully built set) only advances after the
-                // recreation below covers every display: marking it before creating made a
-                // transient failure (Explorer still starting, a surface that would not
-                // configure) look identical to the failed target set, so nothing retried
-                // and that display stayed black. A partial failure now differs from
-                // `surface_geoms` and the next refresh rebuilds it.
+                // `geoms_at` (last *successful* geometry refresh) is only reset after the
+                // recreation below covers every display: resetting it before creating made
+                // a transient/partial failure look just-refreshed, delaying the retry by a
+                // full refresh interval. `surface_geoms` likewise only records per-monitor
+                // successes below, so a partial rebuild — even at unchanged geometry —
+                // differs from the target set and is retried.
                 // Let queued work finish before windows are destroyed, as at shutdown:
                 // destroying a swapchain with a present in flight is what the shutdown
                 // poll protects against, and the in-loop rebuild destroys windows too.
@@ -3854,15 +3968,37 @@ fn run_renderer(
                 let rebuilt_all = geoms
                     .iter()
                     .all(|g| monitors.iter().any(|m| m.monitor_id == g.id));
+                // Record exactly the geometries that came up this time. On a partial
+                // rebuild at unchanged geometry this *subset* (not the previous full set)
+                // is what makes the next refresh see a difference and retry the missing
+                // displays, even though `geoms` itself did not change.
+                surface_geoms = geoms
+                    .iter()
+                    .filter(|g| monitors.iter().any(|m| m.monitor_id == g.id))
+                    .cloned()
+                    .collect();
+                // New surfaces start visible: re-hide the ones carried over as hidden, or
+                // they would paint over the system wallpaper until the visibility pass
+                // (which only fires on a change) noticed.
+                for m in &monitors {
+                    if m.hidden {
+                        desktop.set_visible(app, &m.monitor_id, false);
+                    }
+                }
                 if rebuilt_all {
-                    surface_geoms = geoms.clone();
+                    geoms_at = Instant::now();
                 } else {
                     tracing::warn!(
                         "desktop surfaces cover only {}/{} displays after recreation; \
-                         surface_geoms stays behind so the next refresh retries",
+                         retrying the missing displays at the next refresh",
                         monitors.len(),
                         geoms.len()
                     );
+                    // Retry soon, not a full refresh interval from now: backdate the
+                    // last-success clock to just inside the retry window.
+                    geoms_at = Instant::now()
+                        .checked_sub(GEOMETRY_REFRESH - Duration::from_secs(2))
+                        .unwrap_or_else(Instant::now);
                 }
                 if !geoms.is_empty() {
                     let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
@@ -4073,6 +4209,10 @@ fn run_renderer(
                 m.dirty = true;
             }
             if hide {
+                // Hidden monitors skip `frame` (which recomputes `stalled`): clear it here
+                // too, or a stall from before hiding holds the loop in its fast retry wait
+                // and blocks idling for every other display.
+                m.stalled = false;
                 continue;
             }
             let should_render = playing(&m.monitor_id);
@@ -4120,14 +4260,21 @@ fn run_renderer(
                     &m.monitor_id
                 };
                 if m.generation == Some(rt.generation)
-                    && rt.presented_generation != rt.generation
                     && !m.dirty
                     && m.awaiting_photo.is_none()
                     && (matches!(m.content, Content::Scene(_))
                         || matches!(m.content, Content::Photo) && m.to.is_some())
-                    && host.note_presented(presented_id, rt.generation)
                 {
-                    emit_loaded(app, &m.monitor_id, rt.wallpaper_id.clone());
+                    // Record with the host (deduped by the source generation, wakes the
+                    // webview bridge), then emit per display: every spanned display
+                    // presents the same source generation, and each must announce its own
+                    // load exactly once — the host-deduped boolean alone let only the
+                    // first spanned display through.
+                    host.note_presented(presented_id, rt.generation);
+                    if presented_per_display.get(&m.monitor_id) != Some(&rt.generation) {
+                        presented_per_display.insert(m.monitor_id.clone(), rt.generation);
+                        emit_loaded(app, &m.monitor_id, rt.wallpaper_id.clone());
+                    }
                 } else if m.load_failed && m.generation == Some(rt.generation) {
                     // Nothing will be presented; release the outgoing Web/Video window so the
                     // error card is not hidden behind the old wallpaper.

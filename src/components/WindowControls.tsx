@@ -13,13 +13,13 @@ const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
 };
 
 const dot = (color: string): React.CSSProperties => ({
-  width: 12,
-  height: 12,
+  // 24px hit area with a 12px visible dot painted at its centre.
+  width: 24,
+  height: 24,
   borderRadius: '50%',
   border: 'none',
   padding: 0,
-  background: color,
-  boxShadow: 'inset 0 0 0 0.5px rgba(0,0,0,0.35)',
+  background: `radial-gradient(circle, ${color} 6px, transparent 6.5px)`,
   cursor: 'pointer',
 });
 
@@ -40,16 +40,17 @@ export const WindowControls: React.FC = () => {
       {/* Closing the studio only hides it; TruongPaper keeps running in the menu bar / system tray. */}
       <button type="button" aria-label="Hide window" title="Close (hide to tray)" style={dot('#ff5f57')} onClick={run((w) => w.hide())} />
       <button type="button" aria-label="Minimize window" title="Minimize" style={dot('#febc2e')} onClick={run((w) => w.minimize())} />
-      <button type="button" aria-label={maximized ? 'Restore window' : 'Maximize window'} title={maximized ? 'Restore Down' : 'Maximize'}
+      <button type="button" aria-label={maximized === null ? 'Toggle window size' : maximized ? 'Restore window' : 'Maximize window'} title={maximized === null ? 'Window size' : maximized ? 'Restore Down' : 'Maximize'}
         style={dot('#28c840')} onClick={run(async (w) => { await w.toggleMaximize(); setMaximized(await w.isMaximized()); })} />
     </div>
   );
 };
 
 /** 10x10 glyphs drawn like Windows 11's Segoe Fluent caption icons. */
-const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> = ({ kind }) => (
+const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' | 'unknown' }> = ({ kind }) => (
   <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1"
     shapeRendering="crispEdges">
+    {kind === 'unknown' && <rect x="0.5" y="0.5" width="9" height="9" rx="1" strokeDasharray="2 2" />}
     {kind === 'minimize' && <path d="M0 5.5h10" />}
     {kind === 'maximize' && <rect x="0.5" y="0.5" width="9" height="9" rx="1" />}
     {kind === 'restore' && <><rect x="0.5" y="2.5" width="7" height="7" rx="1" /><path d="M2.5 2.5V1.5a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-1" /></>}
@@ -72,10 +73,10 @@ export const WindowsCaptionButtons: React.FC = () => {
     <div className="caption-buttons">
       <button type="button" className="caption-button" aria-label="Minimize window" title="Minimize"
         onClick={run((w) => w.minimize())}><Glyph kind="minimize" /></button>
-      <button type="button" className="caption-button" aria-label={maximized ? 'Restore window' : 'Maximize window'}
-        title={maximized ? 'Restore Down' : 'Maximize'}
+      <button type="button" className="caption-button" aria-label={maximized === null ? 'Toggle window size' : maximized ? 'Restore window' : 'Maximize window'}
+        title={maximized === null ? 'Window size' : maximized ? 'Restore Down' : 'Maximize'}
         onClick={run(async (w) => { await w.toggleMaximize(); setMaximized(await w.isMaximized()); })}>
-        <Glyph kind={maximized ? 'restore' : 'maximize'} />
+        <Glyph kind={maximized === null ? 'unknown' : maximized ? 'restore' : 'maximize'} />
       </button>
       {/* Closing the studio only hides it; TruongPaper keeps running in the system tray. */}
       <button type="button" className="caption-button caption-close" aria-label="Hide window" title="Close (hide to tray)"

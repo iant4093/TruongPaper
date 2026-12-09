@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   DEPOTDOWNLOADER_VERSION as version,
+  DEPOTDOWNLOADER_LICENSE_SHA256,
   assertFileSha256,
   pinForTarget,
   sha256Bytes,
@@ -68,18 +69,36 @@ async function downloadFile(url, destPath, expectedSha256) {
   renameSync(tmpPath, destPath);
 }
 
-/** Fetch the GPL license text unless a non-empty copy is already on disk. */
+/**
+ * Fetch the GPL license text unless the pinned copy is already on disk.
+ * The on-disk file must match the pinned digest for this DepotDownloader
+ * version (depotdownloader-pins.mjs) and carry the GPLv2 markers — any
+ * non-empty file used to pass, so a truncated or substituted "license"
+ * shipped unverified. A mismatch is refetched (and the download itself is
+ * digest-checked before it touches disk).
+ */
 async function ensureLicenses() {
   const licensesDir = join(outDir, 'licenses');
   mkdirSync(licensesDir, { recursive: true });
   const licensePath = join(licensesDir, 'DepotDownloader-LICENSE.txt');
-  if (existsSync(licensePath) && statSync(licensePath).size > 0) return;
-  // A zero-length file is a truncated earlier write, not a license: refetch it.
+  const licenseOk = () => {
+    if (!existsSync(licensePath) || statSync(licensePath).size === 0) return false;
+    const bytes = readFileSync(licensePath);
+    if (sha256Bytes(bytes) !== DEPOTDOWNLOADER_LICENSE_SHA256) return false;
+    const text = bytes.toString('utf8');
+    return text.includes('GNU GENERAL PUBLIC LICENSE') && text.includes('Version 2, June 1991');
+  };
+  if (licenseOk()) return;
+  // Wrong/truncated/stale copy: refetch it rather than shipping it as the license.
   if (existsSync(licensePath)) unlinkSync(licensePath);
   await downloadFile(
     `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
     licensePath,
+    DEPOTDOWNLOADER_LICENSE_SHA256,
   );
+  if (!licenseOk()) {
+    throw new Error(`[depotdownloader] Bundled license at ${licensePath} does not match the pinned GPLv2 digest/markers. Refusing to bundle it.`);
+  }
 }
 
 if (!alreadyBundled) {

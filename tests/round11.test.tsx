@@ -156,8 +156,12 @@ describe('Playlist export', () => {
 
   it('does nothing when the dialog is cancelled', async () => {
     saveMock.mockResolvedValueOnce(null);
+    useAppStore.setState({ playlists: [playlist as never] });
     render(<PlaylistsView />);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
+    // The save dialog was invoked (there is a non-empty playlist to export)…
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    // …but cancelling it writes nothing through the backend.
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_export')).toBe(false);
   });
 });

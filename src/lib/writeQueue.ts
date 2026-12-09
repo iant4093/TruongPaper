@@ -30,6 +30,11 @@ export class WriteQueue {
   private running: Entry | null = null;
   /** Bumped on every schedule(), so a slow older write cannot report a stale failure. */
   private sequence = new Map<string, number>();
+  /** Latest settled failure per key with a global sequence stamp. `drain()` consults
+   *  this at the end so a failure that settles (and leaves the live maps) between two
+   *  collection iterations is still reported instead of resolving success. */
+  private failureSeq = 0;
+  private failuresByKey = new Map<string, { error: unknown; seq: number }>();
 
   constructor(private readonly delayMs = 150) {}
 
@@ -96,6 +101,11 @@ export class WriteQueue {
    * not snapshot a value that never landed.
    */
   async drain(prefix = ''): Promise<void> {
+    // Failures collected across every iteration: a write flushed and failed while an
+    // earlier batch was being awaited can settle (and leave the maps) before the next
+    // collection runs, so re-collecting alone would miss it and resolve success.
+    const startFailureSeq = this.failureSeq;
+    let firstFailure: { error: unknown } | null = null;
     for (;;) {
       const dones: Promise<void>[] = [];
       for (const [key, entry] of this.pending) {
@@ -105,11 +115,20 @@ export class WriteQueue {
       for (const entry of this.queued) {
         if (entry.key.startsWith(prefix)) dones.push(entry.done);
       }
-      if (dones.length === 0) return;
-      await Promise.all(dones);
+      if (dones.length === 0) break;
+      const settled = await Promise.allSettled(dones);
+      for (const result of settled) {
+        if (result.status === 'rejected' && !firstFailure) firstFailure = { error: result.reason };
+      }
       // A write scheduled while awaiting (often coalescing over one just awaited) is not
       // in `dones`; loop and wait for it too instead of resolving early.
     }
+    // Include failures that settled during this drain but were never collected above.
+    const recorded = [...this.failuresByKey.entries()]
+      .filter(([key, failure]) => key.startsWith(prefix) && failure.seq > startFailureSeq)
+      .sort((a, b) => a[1].seq - b[1].seq);
+    if (recorded.length > 0) throw recorded[0][1].error;
+    if (firstFailure) throw firstFailure.error;
   }
 
   /** Keys of writes for `prefix` that are debouncing, queued, or actually in flight. */
@@ -164,8 +183,11 @@ export class WriteQueue {
     entry.waiters.forEach((w) => (!failed || superseded ? w.resolve() : w.reject(error)));
     // Only the latest write's failure rejects `done` (and therefore drain()); a failure
     // superseded by a newer write resolves quietly, mirroring the waiters above.
-    if (failed && !superseded) entry.failDone(error);
-    else entry.settleDone();
+    if (failed && !superseded) {
+      entry.failDone(error);
+      this.failureSeq += 1;
+      this.failuresByKey.set(entry.key, { error, seq: this.failureSeq });
+    } else entry.settleDone();
     // Start the next queued write synchronously so flush() observes it immediately.
     const next = this.queued.shift();
     if (next) this.start(next);
@@ -178,3 +200,5 @@ export const propertyWriteKey = (wallpaperId: string, propKey: string) => `prop:
 // Trailing separator so prefix matching cannot confuse `adj:workshop:123:` with
 // `adj:workshop:1234:` (property keys already carry the same separator).
 export const adjustmentWriteKey = (wallpaperId: string) => `adj:${wallpaperId}:`;
+/** Separator-terminated like `adj:` so `DISPLAY-1` cannot prefix-match `DISPLAY-12`. */
+export const monitorVolumeWriteKey = (monitorId: string) => `monitor-volume:${monitorId}:`;

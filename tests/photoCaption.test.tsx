@@ -87,6 +87,23 @@ describe('CaptionControls', () => {
     });
   });
 
+  it('falls back to All displays when the selected display is removed', async () => {
+    const onChange = vi.fn();
+    const s = settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });
+    const { rerender } = render(<CaptionControls settings={s} monitors={two} onChange={onChange} />);
+    await act(async () => { fireEvent.click(screen.getByRole('combobox', { name: 'Caption display' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Right' })); });
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);
+    // Right is unplugged: the scope falls back to All displays (the defaults),
+    // without emitting any change.
+    rerender(<CaptionControls settings={s} monitors={[two[0], monitor('C', 'Third')]} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Caption display' }).textContent).toContain('All displays');
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText('Every display shows the same caption. Pick a display to change only that one.')).toBeTruthy();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('shows which displays have their own caption and can reset one', async () => {
     const onChange = vi.fn();
     const s = settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });

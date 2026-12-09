@@ -45,12 +45,15 @@ describe('PhotoSchemeColorControls', () => {
     expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '#0078D4' });
     rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#1e90ff' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
-    expect(screen.getByRole('button', { name: 'Color' })).toBeTruthy();
+    // The stored custom color is the picker's initial value (normalized).
+    expect(screen.getByRole('button', { name: 'Color' }).textContent).toContain('#1E90FF');
     // Applying a color in the picker sends that hex (normalized) as the custom color.
+    onChange.mockClear();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Color' })); });
+    expect((screen.getByRole('textbox', { name: 'Hex' }) as HTMLInputElement).value).toBe('#1E90FF');
     fireEvent.change(screen.getByRole('textbox', { name: 'Hex' }), { target: { value: '#12ab34' } });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply' })); });
-    expect(onChange).toHaveBeenLastCalledWith({ photoSchemeColor: '#12AB34' });
+    expect(onChange.mock.calls).toEqual([[{ photoSchemeColor: '#12AB34' }]]);
     await pick('Don’t change');
     expect(onChange).toHaveBeenLastCalledWith({ photoSchemeColor: '' });
   });

@@ -16,19 +16,31 @@
   let paused = false;
   // Host controls below are token-gated: the token lives only in this closure and is handed
   // over by the backend (via the non-enumerable setter) after the page loads, so wallpaper
-  // script naming `__truongpaper_set_paused(false)` etc. cannot drive them. Best effort:
-  // the setter's name is guessable by a page that overwrites it first, but such a page is
-  // the wallpaper's own script and only loses its own handshake.
+  // script naming `__truongpaper_set_paused(false)` etc. cannot drive them. The setter and
+  // the controls are defined non-writable/non-configurable, so a page script cannot
+  // overwrite the properties (assignment fails silently in sloppy mode / throws in strict
+  // mode), and the setter accepts a token only once (first set wins, then it is locked).
+  // Residual race, honestly: this preload runs before page scripts, but the backend hands
+  // over the token only on load-finish — a page script that *calls* the setter with its own
+  // token before that eval wins the race and locks the backend out (it only loses its own
+  // handshake). The threat model here is accidental/self-service defeat by the wallpaper's
+  // own code, not a malicious page: the page is the wallpaper. The backend setting the
+  // token immediately on load-finish keeps the window as small as this design allows.
   let hostToken = null;
+  let hostTokenLocked = false;
+  const setHostToken = (token) => {
+    if (hostTokenLocked) return;
+    if (typeof token === 'string' && token) { hostToken = token; hostTokenLocked = true; }
+  };
   try {
     Object.defineProperty(window, '__truongpaper_set_host_token', {
-      configurable: true, writable: true, enumerable: false,
-      value: (token) => { if (typeof token === 'string' && token) hostToken = token; },
+      configurable: false, writable: false, enumerable: false,
+      value: setHostToken,
     });
   } catch {}
   function defineHostControl(name, fn) {
     try {
-      Object.defineProperty(window, name, { configurable: true, writable: true, enumerable: false, value: fn });
+      Object.defineProperty(window, name, { configurable: false, writable: false, enumerable: false, value: fn });
     } catch {
       window[name] = fn;
     }
@@ -142,7 +154,7 @@
     for (const master of masterNodes.values()) master.gain.value = paused ? 0 : masterVolume;
   }
   defineHostControl('__truongpaper_set_volume', (token, level) => {
-    if (token !== hostToken) return;
+    if (!hostToken || token !== hostToken) return;
     masterVolume = Math.min(1, Math.max(0, Number(level) || 0));
     for (const element of activeMedia) syncMedia(element);
     document.querySelectorAll('video, audio').forEach(syncMedia);
@@ -197,7 +209,8 @@
     const animate = Element.prototype.animate;
     Element.prototype.animate = function (...args) {
       const animation = animate.apply(this, args);
-      if (paused && animation && animation.playState === 'running') {
+      // The host's reveal exemption, as in the pause sweep: never freeze it.
+      if (paused && animation && animation.id !== 'truongpaper-reveal' && animation.playState === 'running') {
         try {
           animation.pause();
           runningAnimations.add(animation);
@@ -228,11 +241,15 @@
     if (event.target instanceof HTMLMediaElement) syncRate(event.target);
   }, true);
   document.addEventListener('animationstart', () => {
-    if (rate !== 1) for (const a of document.getAnimations()) a.playbackRate = rate;
+    if (rate !== 1) for (const a of document.getAnimations()) { if (a.id !== 'truongpaper-reveal') a.playbackRate = rate; }
   }, true);
   // Wallpapers animate from the frame timestamp, performance.now(), Date.now() (GSAP, most
-  // canvas effects) or timers: all of them run at `rate`. `new Date()` keeps the real time so
-  // clocks stay right.
+  // canvas effects) or timers: all of them run at `rate` and freeze while paused. `new
+  // Date()` with no arguments joins the same page clock (below); explicit-argument
+  // construction keeps native semantics. Residual escapes, best-effort only: Web Workers
+  // run their own clocks (terminating one to freeze it would kill its state, so workers
+  // are left running and documented here rather than silently assumed frozen), and event
+  // timestamps are remapped only where `Event.prototype.timeStamp` is wrappable.
   const realPerfNow = performance.now.bind(performance);
   const realDateNow = Date.now;
   let clockBase = 0;
@@ -252,7 +269,35 @@
   try {
     Object.defineProperty(performance, 'now', { configurable: true, writable: true, value: () => pageClock(realPerfNow()) });
   } catch {}
-  Date.now = pageDateNow;
+  // `new Date()` (no arguments) returns the frozen/scaled page time instead of escaping
+  // the clock freeze; explicit arguments delegate to the native constructor. Guards keep
+  // this inert where `window.Date` is not a constructor (test doubles).
+  const RealDate = window.Date;
+  if (typeof RealDate === 'function') {
+    const FrozenDate = function (...args) {
+      return args.length === 0 ? new RealDate(pageDateNow()) : Reflect.construct(RealDate, args);
+    };
+    FrozenDate.prototype = RealDate.prototype;
+    Object.setPrototypeOf(FrozenDate, RealDate);
+    FrozenDate.now = pageDateNow;
+    try { window.Date = FrozenDate; } catch {}
+  } else {
+    try { Date.now = pageDateNow; } catch {}
+  }
+  // Event timestamps ride the real performance timeline: remap reads through the page
+  // clock where the platform allows wrapping the getter.
+  try {
+    if (typeof Event !== 'undefined') {
+      const ts = Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp');
+      if (ts && typeof ts.get === 'function' && ts.configurable) {
+        const realTimeStamp = ts.get;
+        Object.defineProperty(Event.prototype, 'timeStamp', {
+          configurable: true,
+          get() { return pageClock(realTimeStamp.call(this)); },
+        });
+      }
+    }
+  } catch {}
   // Timers run on the page clock and freeze with it: each entry tracks its due time in page
   // milliseconds, the underlying real timer is cancelled while paused, and remaining time
   // (due - pageNow, scaled by rate) is re-armed on resume. Ids are ours, so clear* is wrapped
@@ -274,9 +319,14 @@
     } else {
       entry.duePage = Math.max(entry.duePage + entry.intervalMs, pageClock(realPerfNow()) + entry.intervalMs);
     }
-    if (typeof entry.handler === 'function') entry.handler(...entry.args);
-    else if (typeof entry.handler === 'string') (0, eval)(entry.handler);
-    if (entry.intervalMs !== null && pendingTimers.has(entry.id)) scheduleTimer(entry);
+    // Native timers call handlers with `window`/`globalThis` as `this` (never the timer
+    // entry), and a throwing interval handler must not kill the interval's re-arm.
+    try {
+      if (typeof entry.handler === 'function') entry.handler.call(window, ...entry.args);
+      else if (typeof entry.handler === 'string') (0, eval)(entry.handler);
+    } finally {
+      if (entry.intervalMs !== null && pendingTimers.has(entry.id)) scheduleTimer(entry);
+    }
   }
   function addTimer(handler, delay, intervalMs, args) {
     const id = ++nextTimerId;
@@ -313,7 +363,7 @@
     window.clearInterval = clearTimer;
   }
   defineHostControl('__truongpaper_apply_web_adjustments', (token, adj) => {
-    if (token !== hostToken) return;
+    if (!hostToken || token !== hostToken) return;
     const next = Math.min(3, Math.max(0.1, Number(adj?.playbackSpeed ?? 1) || 1));
     if (next !== rate) {
       const now = realPerfNow();
@@ -327,6 +377,16 @@
       for (const element of activeMedia) syncRate(element);
       for (const a of document.getAnimations()) {
         if (a.id !== 'truongpaper-reveal') a.playbackRate = rate;
+      }
+      // Pending native timers were armed with the old rate's remaining time: cancel and
+      // re-arm each one so the new rate applies immediately instead of after the old
+      // (already-scheduled) delay elapses.
+      for (const entry of pendingTimers.values()) {
+        if (entry.handle !== null) {
+          realClearTimeout(entry.handle);
+          entry.handle = null;
+        }
+        scheduleTimer(entry);
       }
     }
     const root = document.documentElement;
@@ -345,7 +405,7 @@
   });
 
   defineHostControl('__truongpaper_set_paused', (token, next) => {
-    if (token !== hostToken) return;
+    if (!hostToken || token !== hostToken) return;
     if (paused === next) return;
     paused = next;
     syncMasterNodes();

@@ -495,6 +495,12 @@ where
                         }
                         running = false;
                     }
+                    // Publish silence while paused (once per pause): otherwise readers
+                    // keep the last pre-pause spectrum frozen on screen indefinitely.
+                    if !published_silence {
+                        latest_frame.store(Arc::new(AudioSpectrumFrame::default()));
+                        published_silence = true;
+                    }
                     std::thread::park_timeout(PAUSED_POLL);
                     next_deadline = Instant::now();
                     retry_at = next_deadline;
@@ -658,9 +664,15 @@ mod cpal_backend {
                 return true;
             }
             // The default device (Windows) / first loopback device (macOS) changed.
+            // Only a definite change counts: a missing current name (device query
+            // failed) against a stored name is NOT a change — treating `None` as
+            // different would restart-loop against the same device every health check.
             let host = cpal::default_host();
             let current = find_device(&host).and_then(|(device, _)| device.name().ok());
-            current != self.device_name
+            match (&current, &self.device_name) {
+                (Some(current), Some(stored)) => current != stored,
+                _ => false,
+            }
         }
     }
 

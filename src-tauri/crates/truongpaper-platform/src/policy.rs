@@ -53,7 +53,7 @@ impl MonitorPlaybackPolicy {
     }
 }
 
-/// `AppSettings.battery_policy` (`'continue' | 'pause_animations' | 'switch_to_photo'`).
+/// `AppSettings.battery_policy` (`'continue_playing' | 'pause_animations' | 'switch_to_photo'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BatteryPolicy {
     Continue,
@@ -65,9 +65,12 @@ pub enum BatteryPolicy {
 
 impl BatteryPolicy {
     /// Parses the settings string; unknown values fall back to the default (`pause_animations`).
+    /// The canonical settings value is `continue_playing`; the legacy `continue` (which the
+    /// settings sanitizer rewrites to `pause_animations`, so it must not be the only accepted
+    /// spelling) is still accepted here for any unmigrated value.
     pub fn from_setting(value: &str) -> Self {
         match value {
-            "continue" => Self::Continue,
+            "continue_playing" | "continue" => Self::Continue,
             "switch_to_photo" => Self::SwitchToPhoto,
             _ => Self::PauseAnimations,
         }
@@ -105,6 +108,32 @@ pub fn decide_occlusion_win32(
     normal_windows: &[ScreenRect],
     prefs: OcclusionPrefs,
 ) -> MonitorPlaybackPolicy {
+    // Rects alone cannot distinguish a zoomed (maximized) whole-monitor window
+    // from a borderless fullscreen one; treat them as unzoomed here and use
+    // [`decide_occlusion_win32_zoomed`] / [`decide_occlusion_snapshot`] where
+    // the zoomed bit is known (the production snapshot path).
+    let windows: Vec<SnapshotWindow> = normal_windows
+        .iter()
+        .map(|&rect| SnapshotWindow {
+            rect,
+            zoomed: false,
+        })
+        .collect();
+    decide_occlusion_win32_zoomed(monitor_rect, work_area_rect, foreground, &windows, prefs)
+}
+
+/// Like [`decide_occlusion_win32`], but each candidate window carries its zoomed
+/// (maximized) bit. A zoomed window covering the whole monitor (possible with
+/// an auto-hidden taskbar, where the work area is the whole monitor) counts as
+/// maximized, not fullscreen — the fullscreen branch already excludes zoomed
+/// windows, so without this it was classified as neither.
+pub fn decide_occlusion_win32_zoomed(
+    monitor_rect: ScreenRect,
+    work_area_rect: ScreenRect,
+    foreground: Option<ScreenRect>,
+    normal_windows: &[SnapshotWindow],
+    prefs: OcclusionPrefs,
+) -> MonitorPlaybackPolicy {
     // 1. Foreground fullscreen app/game
     if prefs.pause_on_fullscreen {
         if let Some(fg) = foreground {
@@ -115,15 +144,17 @@ pub fn decide_occlusion_win32(
     }
 
     // 2. Any visible normal window covering >= 92% of the monitor work area.
-    // Whole-monitor-covering windows are excluded: they are fullscreen-class
-    // (handled above when that pref is on), not maximized.
+    // Whole-monitor-covering windows are excluded (fullscreen-class, handled
+    // above when that pref is on) — unless zoomed, in which case they are
+    // maximized windows whose rect reaches the monitor edges.
     if prefs.pause_on_maximized {
         let work_area = work_area_rect.area();
         if work_area > 0.0
             && normal_windows.iter().any(|w| {
-                !w.covers(&monitor_rect)
-                    && w.intersection_area(&work_area_rect) * 100.0
-                        >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
+                (w.zoomed && w.rect.covers(&monitor_rect))
+                    || (!w.rect.covers(&monitor_rect)
+                        && w.rect.intersection_area(&work_area_rect) * 100.0
+                            >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT)
             })
         {
             return MonitorPlaybackPolicy::PausedMaximized;
@@ -371,12 +402,16 @@ pub fn decide_occlusion_snapshot(
     if prefs.pause_on_maximized {
         let work_area = work_area_rect.area();
         // Whole-monitor-covering windows are fullscreen-class (handled above), not
-        // maximized — even when the fullscreen pref is off.
+        // maximized — even when the fullscreen pref is off. Zoomed windows are the
+        // exception: with an auto-hidden taskbar a maximized window covers the whole
+        // monitor, and the fullscreen branch excludes it, so it must count here or
+        // it is classified as neither.
         if work_area > 0.0
             && snapshot.windows.iter().any(|w| {
-                !w.rect.covers(&monitor_rect)
-                    && w.rect.intersection_area(&work_area_rect) * 100.0
-                        >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
+                (w.zoomed && w.rect.covers(&monitor_rect))
+                    || (!w.rect.covers(&monitor_rect)
+                        && w.rect.intersection_area(&work_area_rect) * 100.0
+                            >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT)
             })
         {
             return MonitorPlaybackPolicy::PausedMaximized;
@@ -680,6 +715,27 @@ mod tests {
             decide_occlusion_snapshot(m, primary_work(), &snapshot, BOTH),
             MonitorPlaybackPolicy::PausedFullscreen
         );
+        // A zoomed whole-monitor window (auto-hidden taskbar) is maximized, in
+        // both the snapshot and the zoom-aware pure decision — never fullscreen.
+        let zoomed_full = WindowSnapshot {
+            foreground: None,
+            windows: vec![SnapshotWindow {
+                rect: full,
+                zoomed: true,
+            }],
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &zoomed_full, MAX_ONLY),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &zoomed_full, BOTH),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            decide_occlusion_win32_zoomed(m, primary_work(), None, &zoomed_full.windows, MAX_ONLY),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
     }
 
     #[test]
@@ -731,6 +787,11 @@ mod tests {
 
     #[test]
     fn battery_policy_parsing_and_names() {
+        assert_eq!(
+            BatteryPolicy::from_setting("continue_playing"),
+            BatteryPolicy::Continue
+        );
+        // Legacy spelling kept for unmigrated values.
         assert_eq!(
             BatteryPolicy::from_setting("continue"),
             BatteryPolicy::Continue

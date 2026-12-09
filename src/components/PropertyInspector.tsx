@@ -64,9 +64,14 @@ export function relativizeToInstallDir(selected: string, installDir: string | un
   return selected;
 }
 
-/** Wallpaper Engine bools arrive as boolean, 0/1 numbers, or 'true'/'false' strings. */
+/** Wallpaper Engine bools arrive as boolean, 0/1 numbers, or 'true'/'false' strings
+ *  in any case/whitespace ('True', ' FALSE '). */
 export function propertyBoolValue(value: string | number | boolean | undefined): boolean {
-  return value === true || value === 1 || value === 'true' || value === '1';
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    return normalized === 'true' || normalized === '1';
+  }
+  return value === true || value === 1;
 }
 
 /**
@@ -78,10 +83,17 @@ export function propertyBoolValue(value: string | number | boolean | undefined):
  */
 type ConditionValue = string | number | boolean | undefined;
 
-/** Bool encodings Wallpaper Engine mixes freely: true, 1, '1', 'true' (and their falses). */
+/** Bool encodings Wallpaper Engine mixes freely: true, 1, '1', 'true' (and their falses),
+ *  with strings compared trimmed and case-folded (' True ', 'FALSE'). */
 function asBool(value: ConditionValue): boolean | null {
-  if (value === true || value === 1 || value === 'true' || value === '1') return true;
-  if (value === false || value === 0 || value === 'false' || value === '0') return false;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1') return true;
+    if (normalized === 'false' || normalized === '0') return false;
+    return null;
+  }
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0) return false;
   return null;
 }
 
@@ -175,34 +187,42 @@ export function evaluatePropertyCondition(
   condition: string | undefined,
   currentValues: Record<string, string | number | boolean>
 ): boolean {
-  if (!condition || condition.trim() === '') return true;
+  // Malformed project.json can put anything in `condition`; calling .trim() on a
+  // non-string here would throw before the fail-open parser below ever runs.
+  if (typeof condition !== 'string' || condition.trim() === '') return true;
   const tokens = tokenizeCondition(condition);
   if (!tokens || tokens.length === 0) return true;
   let pos = 0;
   const peek = () => tokens[pos];
+  // An operand is a literal/property, a `!`-negated operand (negation binds to the
+  // operand, not to a following comparison: `!a.value > 0` is `(!a.value) > 0`), a
+  // parenthesized operand `(a.value)`, or a parenthesized boolean expression used as
+  // an operand (e.g. the right side of a chained comparison: `a == (b > 0)`).
   const parseOperand = (): ConditionValue | null => {
     const tok = peek();
     if (!tok) return null;
+    if (tok.kind === 'not') {
+      pos += 1;
+      const inner = parseOperand();
+      return inner === null ? null : !conditionTruthy(inner);
+    }
+    if (tok.kind === 'lparen') {
+      const saved = pos;
+      pos += 1;
+      const grouped = parseOperand();
+      if (grouped !== null && peek()?.kind === 'rparen') { pos += 1; return grouped; }
+      pos = saved + 1;
+      const inner = parseOr();
+      if (inner === null || peek()?.kind !== 'rparen') return null;
+      pos += 1;
+      return inner;
+    }
     if (tok.kind === 'prop') { pos += 1; return currentValues[tok.name]; }
     if (tok.kind !== 'value') return null;
     pos += 1;
     return tok.value;
   };
   const parsePrimary = (): boolean | null => {
-    const tok = peek();
-    if (!tok) return null;
-    if (tok.kind === 'not') {
-      pos += 1;
-      const inner = parseUnary();
-      return inner === null ? null : !inner;
-    }
-    if (tok.kind === 'lparen') {
-      pos += 1;
-      const inner = parseOr();
-      if (inner === null || peek()?.kind !== 'rparen') return null;
-      pos += 1;
-      return inner;
-    }
     const lhs = parseOperand();
     if (lhs === null) return null;
     const next = peek();

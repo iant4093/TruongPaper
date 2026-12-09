@@ -182,7 +182,10 @@ fn is_truthy_flag(value: &Value) -> bool {
     match value {
         Value::Bool(b) => *b,
         Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1"),
+        Value::String(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            t == "true" || t.parse::<f64>().is_ok_and(|f| f.is_finite() && f != 0.0)
+        }
         _ => false,
     }
 }
@@ -218,20 +221,51 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // Tolerant extraction: id attribute with either quote style /name case, start-tag end
     // found while skipping quoted attribute values, case-insensitive close tag.
     let lower = html.to_ascii_lowercase();
-    // Require an actual `id="valve-ssr-data"` / `id='…'` attribute (optional spaces around
-    // `=`), not any stray "id" substring in the 24 bytes before the marker, which could
-    // shadow the real script tag. Byte-prefix checks via `ends_with` are also
-    // char-boundary safe (no slicing inside a multibyte character).
-    let id_attr_prefixes = [
-        "id=\"", "id='", "id= \"", "id= '", "id =\"", "id ='", "id = \"", "id = '",
-    ];
+    // Require an actual `<script … id="valve-ssr-data">` start tag: the marker must be the
+    // value of an `id` attribute (any whitespace incl. tabs/newlines around `=`, quoted or
+    // unquoted) inside a `<script` tag, with whitespace before the attribute name — so a
+    // `data-id="…valve-ssr-data…"` or a stray earlier "id" cannot shadow the real tag.
+    let lower_bytes = lower.as_bytes();
+    let is_marker_at = |at: usize| -> bool {
+        // `<script` tag context: the last `<` before the marker opens a script tag whose
+        // name ends at whitespace, `/`, or `>` (a boundary, not e.g. `<scriptx`).
+        let Some(tag_start) = lower[..at].rfind('<') else {
+            return false;
+        };
+        let tag = &lower_bytes[tag_start..];
+        if !tag.starts_with(b"<script") {
+            return false;
+        }
+        match tag.get(7) {
+            Some(&b) if b.is_ascii_whitespace() || b == b'/' || b == b'>' => {}
+            _ => return false,
+        }
+        // Walk backwards from the marker value: optional quote, whitespace*, `=`,
+        // whitespace*, `id`, then whitespace (the attribute-name boundary).
+        let mut i = at;
+        if i > 0 && (lower_bytes[i - 1] == b'"' || lower_bytes[i - 1] == b'\'') {
+            i -= 1;
+        }
+        while i > 0 && lower_bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i == 0 || lower_bytes[i - 1] != b'=' {
+            return false;
+        }
+        i -= 1;
+        while i > 0 && lower_bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        if i < 2 || &lower_bytes[i - 2..i] != b"id" {
+            return false;
+        }
+        i -= 2;
+        i > tag_start && lower_bytes[i - 1].is_ascii_whitespace()
+    };
     let marker = lower
         .match_indices("valve-ssr-data")
         .map(|(at, _)| at)
-        .find(|&at| {
-            let before = &lower[..at];
-            id_attr_prefixes.iter().any(|p| before.ends_with(p))
-        })
+        .find(|&at| is_marker_at(at))
         .context(
             "Steam changed its Workshop page format. Try again later or import a direct link.",
         )?;
@@ -305,7 +339,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             .as_array()
             .map(|tags| {
                 tags.iter()
-                    .filter_map(|tag| tag["tag"].as_str().map(str::to_owned))
+                    .filter_map(|tag| tag["tag"].as_str())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default();
@@ -347,13 +384,20 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             tags.iter()
                                 .filter(|tag| !is_truthy_flag(&tag["admin_only"]))
                                 .filter_map(|tag| {
-                                    let name = tag["name"].as_str()?;
+                                    // Empty/whitespace-only tag names are unusable: drop
+                                    // them (the group is then skipped if none remain).
+                                    let name = tag["name"].as_str()?.trim();
+                                    if name.is_empty() {
+                                        return None;
+                                    }
+                                    let label = tag["display_name"]
+                                        .as_str()
+                                        .map(str::trim)
+                                        .filter(|l| !l.is_empty())
+                                        .unwrap_or(name);
                                     Some(WorkshopTag {
                                         tag: name.to_owned(),
-                                        label: tag["display_name"]
-                                            .as_str()
-                                            .unwrap_or(name)
-                                            .to_owned(),
+                                        label: label.to_owned(),
                                     })
                                 })
                                 .collect()

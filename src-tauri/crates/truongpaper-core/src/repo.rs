@@ -424,7 +424,10 @@ pub fn remove_cached_photo_files(path: &Path) {
 /// Inserts a freshly downloaded photo into the unused queue (`last_shown_at = NULL`) and
 /// refreshes all metadata when the id already exists.
 pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreResult<()> {
-    conn.execute(
+    // One transaction for the row upsert plus the pending-favorite consume below: separate
+    // autocommits could lose the favorite if the second write failed after the first landed.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO photos_cache (
             id, file_path, file_present, album_slug, album_url,
             featured, fallback_used, width, height, orientation,
@@ -457,13 +460,13 @@ pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreRes
             photo.downloaded_at,
         ],
     )?;
-    let mut pending: Vec<String> =
-        get_setting(conn, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
+    let mut pending: Vec<String> = get_setting(&tx, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
     if let Some(at) = pending.iter().position(|id| *id == photo.id) {
-        set_favorite(conn, &photo.id, true)?;
+        set_favorite(&tx, &photo.id, true)?;
         pending.swap_remove(at);
-        set_setting(conn, SETTING_PENDING_FAVORITES, &pending)?;
+        set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
     }
+    tx.commit()?;
     Ok(())
 }
 

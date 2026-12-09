@@ -101,9 +101,17 @@ fn parse_workshop_id_depth(input: &str, depth: usize) -> Option<String> {
                             && candidate[.."steam://openurl/".len()]
                                 .eq_ignore_ascii_case("steam://openurl/")
                     })?;
-                    // Trim before the nested-steam guard/recursion: padding must not
-                    // smuggle a nested `steam://` past the check.
-                    let rest = rest.trim();
+                    // Mirror the url crate's preprocessing before the nested-steam
+                    // guard/recursion: remove ALL tab/LF/CR anywhere, then strip
+                    // leading/trailing C0 controls and space. Without this, padding
+                    // like `ste\tam://` or `\x01steam://` (which `Url::parse` above
+                    // already stripped) would smuggle a nested `steam://` past the
+                    // raw trimmed check.
+                    let cleaned: String = rest
+                        .chars()
+                        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+                        .collect();
+                    let rest = cleaned.trim_matches(|c: char| c <= ' ');
                     if rest.to_ascii_lowercase().starts_with("steam://") {
                         return None;
                     }

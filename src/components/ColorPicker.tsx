@@ -85,7 +85,11 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
   };
 
   return (
-    <div className="property-field">
+    // Escape is handled at the wrapper so it works with focus on the trigger too, not
+    // only inside the panel form.
+    <div className="property-field" onKeyDown={(event) => {
+      if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); close(); }
+    }}>
       <span id={`${id}-label`}>{label}</span>
       <button
         type="button"
@@ -93,7 +97,7 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
         id={`${id}-trigger`}
         aria-labelledby={`${id}-label`}
         aria-expanded={open}
-        aria-controls={`${id}-picker`}
+        aria-controls={open ? `${id}-picker` : undefined}
         disabled={disabled}
         onClick={() => {
           if (open) close();
@@ -117,12 +121,6 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
             if (!valid) return;
             if (valid !== current) onChange(valid);
             close();
-          }}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              event.stopPropagation();
-              close();
-            }
           }}
         >
           <label className="color-picker-channel">

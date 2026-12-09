@@ -528,6 +528,21 @@ impl ParticleSystemInstance {
         (r as f32) / (u32::MAX as f32)
     }
 
+    /// Random in `[min, max]` with the bounds kept in f64: casting a >f32::MAX f64
+    /// JSON bound to f32 first collapses it to infinity (or the wrong endpoint).
+    /// The result is clamped to the finite f32 range.
+    #[inline]
+    fn rand_range_f64(&mut self, min: f64, max: f64) -> f32 {
+        let min = if min.is_finite() { min } else { 0.0 };
+        let max = if max.is_finite() { max } else { min };
+        let v = min + (max - min) * self.rand01() as f64;
+        if v.is_nan() {
+            clamp_f64_to_f32(min)
+        } else {
+            clamp_f64_to_f32(v)
+        }
+    }
+
     #[inline]
     fn rand_range(&mut self, min: f32, max: f32) -> f32 {
         // In f64 with finite fallbacks: a range cast from a huge f64 JSON number arrives
@@ -564,16 +579,24 @@ impl ParticleSystemInstance {
     }
 
     fn step_self(&mut self, dt: f32, cursor_layer_pos: Vec3) {
+        let elapsed_before = self.elapsed_time_f64;
         self.elapsed_time_f64 += dt as f64;
         self.elapsed_time = self
             .elapsed_time_f64
             .clamp(f32::MIN as f64, f32::MAX as f64) as f32;
-        if self
+        // Emission runs for the part of this step up to `emit_until`; a step that
+        // crosses the deadline still spawns (pro-rated by the partial dt) instead
+        // of discarding the whole step. Emission stops after this step.
+        let emit_dt: f32 = if !self.emitting {
+            0.0
+        } else if let Some(until) = self.emit_until {
+            ((until as f64 - elapsed_before).clamp(0.0, dt as f64)) as f32
+        } else {
+            dt
+        };
+        let crosses_emit_until = self
             .emit_until
-            .is_some_and(|t| self.elapsed_time_f64 > t as f64)
-        {
-            self.emitting = false;
-        }
+            .is_some_and(|t| self.elapsed_time_f64 > t as f64);
 
         // 1. Update cursor-bound control points
         for cp in &self.spec.controlpoint {
@@ -586,12 +609,13 @@ impl ParticleSystemInstance {
         // 2. Spawn new particles from emitters
         let max_count = self.max_count();
         let spec = self.spec.clone();
+        let mut any_spawned = false;
         for (e_idx, emitter) in spec.emitter.iter().enumerate() {
             let mut to_spawn = 0usize;
-            if !self.spawned_instantaneous && emitter.instantaneous > 0 {
+            if emit_dt > 0.0 && !self.spawned_instantaneous && emitter.instantaneous > 0 {
                 to_spawn += (emitter.instantaneous as usize).min(max_count.max(1));
             }
-            let add = emitter.rate * self.overrides.rate.max(0.0) * dt;
+            let add = emitter.rate * self.overrides.rate.max(0.0) * emit_dt;
             if add.is_finite() && add > 0.0 {
                 self.emit_accumulators[e_idx] += add;
             }
@@ -610,13 +634,14 @@ impl ParticleSystemInstance {
             self.emit_accumulators[e_idx] = (acc - periodic as f32).clamp(0.0, cap);
             to_spawn += periodic;
 
-            if !self.emitting {
+            if emit_dt <= 0.0 {
                 continue;
             }
             for _ in 0..to_spawn {
                 if self.particles.len() >= max_count {
                     break;
                 }
+                any_spawned = true;
                 let mut p = self.spawn_one_particle(emitter);
                 if self.worldspace {
                     p.position += self.anchor;
@@ -632,16 +657,22 @@ impl ParticleSystemInstance {
                 self.particles.push(p);
             }
         }
-        // Only consume the one-shot instantaneous spawn when emission actually ran: a
-        // first step that lands past `emit_until` (emitting now false) must not burn it.
-        if self.emitting {
+        // Only consume the one-shot instantaneous spawn when at least one particle
+        // actually spawned: a step capped at max_count (or at 0) must not burn it,
+        // so it can still fire after older particles die.
+        if any_spawned {
             self.spawned_instantaneous = true;
+        }
+        if crosses_emit_until {
+            self.emitting = false;
         }
 
         // 3. Run operators and integrate active particles
         let operators = self.spec.operators();
         let cps = self.control_points;
-        let time = self.elapsed_time;
+        // The authoritative f64 clock, not its f32 mirror (which stops advancing
+        // against large elapsed times in long sessions).
+        let time = self.elapsed_time_f64;
 
         let (anchor, worldspace) = (self.anchor, self.worldspace);
         let mut deaths = Vec::new();
@@ -688,9 +719,9 @@ impl ParticleSystemInstance {
             let rz = self.rand_range(-dmax.z, dmax.z);
             origin + Vec3::new(rx * dirs.x, ry * dirs.y, rz * dirs.z)
         } else {
-            let r_min = emitter.distancemin.as_f64().unwrap_or(0.0) as f32;
-            let r_max = emitter.distancemax.as_f64().unwrap_or(100.0) as f32;
-            let radius = self.rand_range(r_min, r_max);
+            let r_min = emitter.distancemin.as_f64().unwrap_or(0.0);
+            let r_max = emitter.distancemax.as_f64().unwrap_or(100.0);
+            let radius = self.rand_range_f64(r_min, r_max);
             let theta = self.rand_range(0.0, std::f32::consts::TAU);
             let phi = self.rand_range(-1.0, 1.0).acos();
             let dir = Vec3::new(
@@ -725,20 +756,20 @@ impl ParticleSystemInstance {
             let name = init.get("name").and_then(|v| v.as_str()).unwrap_or("");
             match name {
                 "lifetimerandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(5.0) as f32;
-                    p.lifetime = self.rand_range(min, max).max(0.05);
+                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(5.0);
+                    p.lifetime = self.rand_range_f64(min, max).max(0.05);
                 }
                 "sizerandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(10.0) as f32;
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(30.0) as f32;
-                    p.size = self.rand_range(min, max);
+                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(10.0);
+                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(30.0);
+                    p.size = self.rand_range_f64(min, max);
                     p.initial_size = p.size;
                 }
                 "alpharandom" => {
-                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
-                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                    p.alpha = self.rand_range(min, max);
+                    let min = init.get("min").and_then(|v| v.as_f64()).unwrap_or(0.5);
+                    let max = init.get("max").and_then(|v| v.as_f64()).unwrap_or(1.0);
+                    p.alpha = self.rand_range_f64(min, max);
                     p.initial_alpha = p.alpha;
                 }
                 "colorrandom" => {
@@ -1043,7 +1074,7 @@ impl Operator {
     }
 
     /// Advances one particle by `dt` (`life_frac` is its normalized age, `time` the system clock).
-    fn apply(&self, p: &mut SingleParticle, dt: f32, life_frac: f32, time: f32, cps: &[Vec3; 8]) {
+    fn apply(&self, p: &mut SingleParticle, dt: f32, life_frac: f32, time: f64, cps: &[Vec3; 8]) {
         match *self {
             Self::Movement { gravity, drag } => {
                 p.velocity += gravity * dt;
@@ -1165,7 +1196,7 @@ pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
 fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
     match val {
         Some(Value::String(s)) => parse_vec3_str(s, default),
-        Some(Value::Number(n)) => {
+        Some(Value::Number(n) | Value::BigNumber(n, _)) => {
             let v = *n as f32;
             if v.is_finite() {
                 Vec3::splat(v)
@@ -1177,24 +1208,46 @@ fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
     }
 }
 
+/// Saturating f64 -> f32 conversion (NaN -> 0).
+fn clamp_f64_to_f32(v: f64) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+    }
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+    // Computed in f64: `(b - a) * t` in f32 overflows for opposite-huge endpoints
+    // even when the interpolated result is perfectly representable. The result is
+    // clamped between the endpoints (for finite inputs).
+    let v = a as f64 + (b as f64 - a as f64) * t as f64;
+    if a.is_finite() && b.is_finite() && t.is_finite() {
+        let (lo, hi) = if a <= b {
+            (a as f64, b as f64)
+        } else {
+            (b as f64, a as f64)
+        };
+        clamp_f64_to_f32(v.clamp(lo, hi))
+    } else {
+        clamp_f64_to_f32(v)
+    }
 }
 
 /// A stable value in 0..1 from a particle's `noise_seed` and a per-use key.
 /// `time_scale * time` reduced by a whole number of periods of every trig term it feeds
 /// (`t` and `1.3 t` are both periodic in `20 pi`), so the noise keeps its precision after days.
-fn wrap_turbulence_time(time_scale: f32, time: f32) -> f32 {
-    const PERIOD: f32 = 20.0 * std::f32::consts::PI;
-    let v = time_scale * time;
+fn wrap_turbulence_time(time_scale: f32, time: f64) -> f32 {
+    const PERIOD: f64 = 20.0 * std::f64::consts::PI;
+    let v = time_scale as f64 * time;
     if !v.is_finite() {
         return 0.0;
     }
     // Short runs keep the exact original value.
     if v.abs() < PERIOD {
-        return v;
+        return v as f32;
     }
-    (time.rem_euclid(PERIOD / time_scale.abs()) * time_scale).rem_euclid(PERIOD)
+    v.rem_euclid(PERIOD) as f32
 }
 
 fn seeded(seed: f32, key: f32) -> f32 {
@@ -1390,11 +1443,14 @@ mod round13_tests {
         late.emit_until = Some(0.001);
         late.step(1.0, Vec3::ZERO);
         assert!(!late.emitting);
+        // The step crosses `emit_until`: emission runs up to the deadline within
+        // the step (partial dt), so the instantaneous burst fires now instead of
+        // being discarded with the crossing step.
         assert!(
-            !late.spawned_instantaneous,
-            "late first step must not burn the burst"
+            late.spawned_instantaneous,
+            "crossing step must spend the burst, not discard it"
         );
-        assert!(late.particles.is_empty());
+        assert_eq!(late.particles.len(), 5);
         late.emit_until = None;
         late.emitting = true;
         late.step(0.016, Vec3::ZERO);
@@ -1424,6 +1480,6 @@ mod round13_tests {
         assert!((0.0..period).contains(&big));
         assert_eq!(wrap_turbulence_time(0.0, 5.0), 0.0);
         assert_eq!(wrap_turbulence_time(-1.5, 3.0), -4.5);
-        assert_eq!(wrap_turbulence_time(1.0, f32::NAN), 0.0);
+        assert_eq!(wrap_turbulence_time(1.0, f64::NAN), 0.0);
     }
 }

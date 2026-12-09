@@ -231,10 +231,20 @@ export const AllWallpapersView: React.FC<{
   const details = useCallback((id: string) => { select(id); onOpenDetails(); }, [select, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
     setWallpaperFavorite(id, next).then(
-      () => toast.success(next ? 'Added to favorites' : 'Removed from favorites'),
+      () => {
+        toast.success(next ? 'Added to favorites' : 'Removed from favorites');
+        // Un-starring under the Favorites filter unmounts the focused card: move
+        // focus to the search box instead of dropping it on <body>.
+        if (!next && filter === 'favorites') searchRef.current?.focus();
+      },
       (err) => toast.error(err, 'Could not update favorites'),
     );
-  }, [setWallpaperFavorite]);
+  }, [setWallpaperFavorite, filter]);
+  // Dismissing a download card unmounts its focused button: land on the search box.
+  const dismissDownloadCard = useCallback((workshopId: string) => {
+    dismissDownload(workshopId);
+    searchRef.current?.focus();
+  }, [dismissDownload]);
 
   const canApply = !!activeMonitorId;
   const loaded = useAppStore((s) => s.loaded);
@@ -255,7 +265,7 @@ export const AllWallpapersView: React.FC<{
       preview={entry.download.previewUrl} percent={entry.download.progressPercent}
       failed={entry.download.state === 'error'} error={entry.download.error}
       cancelling={cancelling.has(entry.download.workshopId)} retrying={retryingDownloads.has(entry.download.workshopId)} tabIndex={cell.tabIndex}
-      onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownload} />
+      onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownloadCard} />
   ) : entry.kind === 'playlist' ? (
     <WallpaperCard id={entry.id} title={entry.playlist.name} preview={playlistPreviews.get(entry.playlist.playlistId)}
       kind={`Playlist · ${plural(entry.playlist.items.length, 'item')}`}
@@ -273,7 +283,7 @@ export const AllWallpapersView: React.FC<{
       active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
       canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}
       onApply={apply} onDetails={details} onFavorite={favorite} />
-  ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownload, favorite, apply, photoPreview, playlistPreviews, retryDownload, retryingDownloads]);
+  ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownloadCard, favorite, apply, photoPreview, playlistPreviews, retryDownload, retryingDownloads]);
 
   return (
     <div>
@@ -320,14 +330,14 @@ export const AllWallpapersView: React.FC<{
         )
         : <div className="view-loading" role="status">Loading…</div>)}
       <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers" renderItem={renderEntry} />
-      {!emptyLibrary && entries.length === 0 && (search || filter !== 'all') && (
+      {loaded && !loadFailed && !emptyLibrary && entries.length === 0 && (search || filter !== 'all') && (
         <div className="empty-state" role="status">
           {filter === 'favorites' && !search
             ? <>No favorites yet. Press the star on a wallpaper to keep it here.</>
-            : <>No matches{search ? <> for “{query.trim()}”</> : null}.</>}
+            : <>No matches{search ? <> for “{deferredQuery.trim()}”</> : null}.</>}
           <div className="empty-actions">
-            {search && <button type="button" className="button" onClick={() => setQuery('')}>Clear search</button>}
-            {filter !== 'all' && <button type="button" className="button" onClick={() => setFilter('all')}>Show all</button>}
+            {search && <button type="button" className="button" onClick={() => { setQuery(''); searchRef.current?.focus(); }}>Clear search</button>}
+            {filter !== 'all' && <button type="button" className="button" onClick={() => { setFilter('all'); searchRef.current?.focus(); }}>Show all</button>}
           </div>
         </div>
       )}

@@ -5,7 +5,7 @@
 //! clean-room core assets (`resources/core-assets/assets/`, see [`set_bundled_assets_dir`]),
 //! then built-in virtual files.
 
-use crate::binary::{parse_pkg_index, PkgArchive};
+use crate::binary::{normalize_pkg_key, parse_pkg_index, PkgArchive};
 use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,6 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 static BUNDLED_ASSETS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Reserved root name of the built-in video player page: a wallpaper shipping a file of
+/// this name must never shadow the host page, so [`WeVirtualFileSystem::open_asset`]
+/// consults the built-in layer FIRST for exactly this (collapsed, case-insensitive)
+/// root segment. Mirrors the renderer's `VIDEO_HOST_PAGE` predicate (the renderer
+/// crate owns the URL form; this crate cannot depend on it).
+pub const RESERVED_VIDEO_HOST_PAGE: &str = "__video_host__.html";
 
 /// Registers the app's bundled core-assets tree (our own implementations of the stock effects and
 /// shader headers). Every [`WeVirtualFileSystem`] mounted afterwards falls back to it when a file is
@@ -81,7 +88,9 @@ impl MappedPkg {
     /// Zero-copy slice of the entry body. `virtual_path` must already be `/`-separated; lookup is
     /// case-insensitive.
     pub fn read_entry(&self, virtual_path: &str) -> Option<&[u8]> {
-        let entry = self.index.entries.get(&virtual_path.to_lowercase())?;
+        // Same normalization the index was built with: lower-case plus `./`/empty
+        // segment collapse (and backslash separators), not lowercasing alone.
+        let entry = self.index.entries.get(&normalize_pkg_key(virtual_path))?;
         let end = entry.offset.checked_add(entry.length)?;
         self.backing.as_slice().get(entry.offset..end)
     }
@@ -260,7 +269,7 @@ impl WeVirtualFileSystem {
             b"varying vec2 v_TexCoord;\nuniform sampler2D g_Texture0;\nvoid main() {\n    gl_FragColor = texSample2D(g_Texture0, v_TexCoord);\n}\n",
         );
         builtin_virtual_files.insert(
-            "__video_host__.html",
+            RESERVED_VIDEO_HOST_PAGE,
             include_bytes!("../../truongpaper-platform/src/video-wallpaper-host.html"),
         );
         builtin_virtual_files.insert(
@@ -340,8 +349,44 @@ impl WeVirtualFileSystem {
             // segment like `.. ` or `.. .` would become `..` at open time: reject any
             // segment ending in a space or dot (other than "." itself, dropped above)
             // on every platform, plus any remaining `..`/prefix segment.
+            // Any `:` anywhere in a segment is rejected (incl. ADS forms like
+            // `file.txt:hidden` and drive-relative `C:foo`, also caught below):
+            // checking only segment-final colons let ADS streams through on Windows.
+            // Whitespace-only segments (` `, a tab) are rejected too — they collapse
+            // to empty names at open time on Windows. Reserved DOS device stems
+            // (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an extension)
+            // are rejected in every segment.
+            let stem = seg.split('.').next().unwrap_or(seg);
+            let stem_upper = stem.to_ascii_uppercase();
+            let reserved_device = matches!(
+                stem_upper.as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            );
             if seg == ".."
-                || seg.ends_with(':')
+                || seg.contains(':')
+                || seg.trim().is_empty()
+                || reserved_device
                 || (seg.len() > 1 && (seg.ends_with(' ') || seg.ends_with('.')))
             {
                 return Err(rejected());
@@ -365,9 +410,29 @@ impl WeVirtualFileSystem {
         asset.read(0..size)
     }
 
+    /// Case-insensitive lookup in the built-in layer (like `.pkg` entries, which are
+    /// lower-cased): `SHADERS/COMMON.H` and `shaders/common.h` are the same file.
+    fn builtin_lookup(&self, rel: &str) -> Option<&'static [u8]> {
+        self.builtin_virtual_files
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(rel))
+            .map(|(_, v)| *v)
+    }
+
     /// Resolves the asset without loading a loose file into memory.
     pub fn open_asset(&self, virtual_path: &str) -> IoResult<VfsAsset<'_>> {
         let rel = Self::sanitize_virtual_path(virtual_path)?;
+
+        // Reserved name first: the built-in video host page at the root must never be
+        // shadowed by a wallpaper file of the same name in any lower layer. Matching
+        // runs on the sanitized (collapsed) path, so `./__video_host__.html`,
+        // `//__video_host__.html`, and case variants are the reserved name too
+        // (percent-decoding happens upstream in the protocol layer, before the VFS).
+        if !rel.contains('/') && rel.eq_ignore_ascii_case(RESERVED_VIDEO_HOST_PAGE) {
+            if let Some(bytes) = self.builtin_lookup(&rel) {
+                return Ok(VfsAsset::Bytes(bytes));
+            }
+        }
 
         // Layer 1: loose file in the wallpaper directory.
         if let Some(asset) = open_contained(
@@ -408,8 +473,8 @@ impl WeVirtualFileSystem {
             }
         }
 
-        // Layer 4c: built-in in-memory virtual files.
-        if let Some(bytes) = self.builtin_virtual_files.get(rel.as_str()) {
+        // Layer 4c: built-in in-memory virtual files (case-insensitive like `.pkg`).
+        if let Some(bytes) = self.builtin_lookup(&rel) {
             return Ok(VfsAsset::Bytes(bytes));
         }
 

@@ -50,6 +50,7 @@ const APP_COMMANDS: &[&str] = &[
     "playback_next",
     "monitor_set_volume",
     "application_is_trusted",
+    "application_fingerprint",
     "application_set_trusted",
     "playlist_list",
     "playlist_save",

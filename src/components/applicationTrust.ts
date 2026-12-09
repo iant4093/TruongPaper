@@ -1,8 +1,9 @@
 // Application wallpapers are programs: the backend refuses to run one until the user has
 // trusted the current executable fingerprint (`application_is_trusted` /
-// `application_set_trusted`). Views that apply an Application wallpaper directly call
-// `ensureApplicationTrusted` first; it asks once, records trust through IPC, and reports
-// whether the apply may proceed. IPC failures propagate so callers can toast them.
+// `application_fingerprint` / `application_set_trusted`). Views that apply an Application
+// wallpaper directly call `ensureApplicationTrusted` first; it asks once, records trust
+// through IPC bound to the fingerprint shown at the prompt, and reports whether the apply
+// may proceed. IPC failures propagate so callers can toast them.
 import { invoke } from '@tauri-apps/api/core';
 import { confirmAction } from '../store/feedback';
 import type { WallpaperItem } from '../types/ipc';
@@ -10,6 +11,28 @@ import type { WallpaperItem } from '../types/ipc';
 /** Whether this Application wallpaper's current executable is already trusted. */
 export async function isApplicationTrusted(wallpaperId: string): Promise<boolean> {
   return invoke<boolean>('application_is_trusted', { wallpaperId });
+}
+
+/** Current executable fingerprint (sha256 hex), or null when it cannot be read. */
+async function currentFingerprint(wallpaperId: string): Promise<string | null> {
+  try {
+    const fingerprint = await invoke<string>('application_fingerprint', { wallpaperId });
+    return typeof fingerprint === 'string' && fingerprint ? fingerprint : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Fingerprints match when equal, or when one is the `path|sha256:<hex>` form of the
+ *  other's bare hex (the backend accepts both forms). */
+function fingerprintMatches(captured: string, other: string): boolean {
+  if (captured === other) return true;
+  const hex = (value: string) => {
+    const trimmed = value.trim();
+    const at = trimmed.lastIndexOf('sha256:');
+    return at >= 0 ? trimmed.slice(at + 'sha256:'.length) : trimmed;
+  };
+  return hex(captured) === hex(other);
 }
 
 /**
@@ -21,6 +44,9 @@ export async function ensureApplicationTrusted(
 ): Promise<boolean> {
   if (wallpaper.type !== 'application') return true;
   if (await isApplicationTrusted(wallpaper.wallpaperId)) return true;
+  // Capture the fingerprint at prompt time: consent binds to exactly these bytes, and
+  // `application_set_trusted` verifies atomically backend-side that they have not changed.
+  const expectedFingerprint = await currentFingerprint(wallpaper.wallpaperId);
   const ok = await confirmAction(
     `Run “${wallpaper.title}”?`,
     'Trust and run',
@@ -28,11 +54,17 @@ export async function ensureApplicationTrusted(
       + 'Only trust it if you got it from a source you trust. You’ll be asked again if the program changes.',
   );
   if (!ok) return false;
-  // Consent is bound to the executable's current fingerprint, so never act on the
-  // pre-prompt answer alone: recheck right before recording trust (another window may
-  // have trusted meanwhile, or the program may have changed during the prompt), and
-  // verify afterwards that the recorded fingerprint is still the current one.
+  // Re-check right before recording trust: another window may have trusted meanwhile.
   if (await isApplicationTrusted(wallpaper.wallpaperId)) return true;
-  await invoke('application_set_trusted', { wallpaperId: wallpaper.wallpaperId });
+  const returned = await invoke<unknown>('application_set_trusted', {
+    wallpaperId: wallpaper.wallpaperId,
+    expectedFingerprint: expectedFingerprint ?? '',
+  });
+  // Re-verify the fingerprint that was trusted is still the prompt-time one: prefer a
+  // fingerprint returned by the set call, else re-read the current fingerprint.
+  if (expectedFingerprint && typeof returned === 'string' && returned
+    && !fingerprintMatches(expectedFingerprint, returned)) return false;
+  const current = await currentFingerprint(wallpaper.wallpaperId);
+  if (expectedFingerprint && current && !fingerprintMatches(expectedFingerprint, current)) return false;
   return isApplicationTrusted(wallpaper.wallpaperId);
 }

@@ -85,25 +85,67 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         if main_variable && !re!(r"\bvoid\s+main\b").is_match(&l) {
             l = re!(r"\bmain\b").replace_all(&l, "tp_main_var").into_owned();
         }
-        if let Some(c) =
-            re!(r"^(\s*)const\s+(\w+)\s+(\w+)\s*=\s*(.+?)\s*;\s*(?://.*)?$").captures(&l.clone())
-        {
-            let (indent, ty, name, rhs) = (&c[1], &c[2], &c[3], &c[4]);
-            if !is_constant_initializer(rhs, &uniforms, &macro_converted) {
-                // GLSL (and naga) only allow constant expressions here; HLSL does not mind.
-                // A global becomes a macro so every function sees the value; a local loses
-                // its `const`.
-                l = if depth == 0 {
-                    macro_converted.insert(name.to_string());
-                    format!("{indent}#define {name} ({rhs})")
-                } else {
-                    format!("{indent}{ty} {name} = {rhs};")
-                };
+        if let Some(c) = re!(r"^(\s*)const\s+(\w+)\s+(.+?)\s*;\s*(?://.*)?$").captures(&l.clone()) {
+            // Grouped declarators (`const float a = u_x, b = 2.0;`) are split per
+            // declarator: capturing the whole rest as one RHS turned `b`'s
+            // initializer into part of `a`'s macro and dropped `b` entirely.
+            let (indent, ty) = (c[1].to_string(), c[2].to_string());
+            let plain_eq = |s: &str| {
+                s.char_indices().find_map(|(i, ch)| {
+                    if ch != '=' {
+                        return None;
+                    }
+                    let prev = s[..i].chars().next_back();
+                    let next = s[i + 1..].chars().next();
+                    if next == Some('=') || prev.is_some_and(|p| "=<>!+-*/%&|".contains(p)) {
+                        None
+                    } else {
+                        Some(i)
+                    }
+                })
+            };
+            let mut converted: Vec<String> = Vec::new();
+            let mut kept: Vec<String> = Vec::new();
+            for declarator in split_top_level(&c[3]) {
+                let declarator = declarator.trim();
+                if declarator.is_empty() {
+                    continue;
+                }
+                let converted_decl = plain_eq(declarator).and_then(|eq| {
+                    let (name, rhs) = (declarator[..eq].trim(), declarator[eq + 1..].trim());
+                    if !name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        || name.is_empty()
+                        || is_constant_initializer(rhs, &uniforms, &macro_converted)
+                    {
+                        return None;
+                    }
+                    // GLSL (and naga) only allow constant expressions here; HLSL does
+                    // not mind. A global becomes a macro so every function sees the
+                    // value; a local loses its `const`.
+                    Some(if depth == 0 {
+                        macro_converted.insert(name.to_string());
+                        format!("{indent}#define {name} ({rhs})")
+                    } else {
+                        format!("{indent}{ty} {name} = {rhs};")
+                    })
+                });
+                match converted_decl {
+                    Some(line) => converted.push(line),
+                    None => kept.push(declarator.to_string()),
+                }
+            }
+            if !converted.is_empty() {
+                if !kept.is_empty() {
+                    converted.push(format!("{indent}const {ty} {};", kept.join(", ")));
+                }
+                l = converted.join("\n");
             }
         }
         l = comparison_arithmetic(&l);
         if !bools.is_empty() {
-            l = re!(r"(\w+\s*(?:\*=|\+=|-=)\s*)(\w+)(\s*;)")
+            l = re!(r"((?:\w+(?:\s*\.\s*\w+|\s*\[[^\]]*\])*)\s*(?:\*=|\+=|-=)\s*)(\w+)(\s*;)")
                 .replace_all(&l, |c: &regex::Captures| {
                     if bools.contains(&c[2]) {
                         format!("{}float({}){}", &c[1], &c[2], &c[3])
@@ -113,7 +155,9 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 })
                 .into_owned();
         }
-        if let Some(c) = re!(r"^(\s*)(\w+)\s*(\*=|\+=|-=)\s*(.+?)\s*;(.*)$").captures(&l.clone()) {
+        if let Some(c) = re!(r"^(\s*)(\w+(?:\.\w+|\[[^\]]*\])*)\s*(\*=|\+=|-=)\s*(.+?)\s*;(.*)$")
+            .captures(&l.clone())
+        {
             // `bar *= a > 0.0 && b < 1.0;` multiplies by a bool in HLSL. Only the
             // comparison subexpression is wrapped: wrapping the whole RHS turns a vec2
             // ternary/arithmetic RHS into `float(vec2)`, which collapses the value.
@@ -128,7 +172,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             }
         }
         if !l.trim_start().starts_with('#') {
-            l = negate_non_bool(&l);
+            l = negate_non_bool(&l, &bools);
             l = ternary_condition_bool(&l, &bools);
             l = for_loop_int_bounds(&l);
             l = convert_vector_statement(&l, &widths);
@@ -312,21 +356,56 @@ fn for_loop_int_bounds(line: &str) -> String {
             format!("int({e})")
         }
     };
-    // The bound capture runs to the next `;`, so a compound condition
-    // (`i <= radius && flag`) would swallow `&& flag` into the `int(...)` cast. Split the
-    // bound at the first top-level `&&`/`||` and keep the rest of the condition intact.
-    let (bound, tail) = match top_level_logical_split(&c[6]) {
-        Some(at) => (c[6][..at].trim_end(), format!(" {};{}", &c[6][at..], &c[7])),
-        None => (c[6].trim(), format!(";{}", &c[7])),
-    };
+    // The bound capture runs to the next `;`, so a compound condition is split at
+    // every top-level `&&`/`||`: the first segment is the captured bound, and each
+    // later segment that compares against the loop variable gets its bound wrapped
+    // too (`i <= a && i >= b` casts both `a` and `b`, not just the first).
+    let var = c[2].to_string();
+    let mut condition = String::new();
+    let mut rest = &c[6];
+    let mut first = true;
+    loop {
+        let (segment, separator) = match top_level_logical_split(rest) {
+            Some(at) => (&rest[..at], Some(&rest[at..at + 2])),
+            None => (rest, None),
+        };
+        if first {
+            condition.push_str(&wrap(segment));
+            first = false;
+        } else {
+            let seg = segment.trim();
+            let seg_re = re!(r"^(\w+)\s*(<=|>=|<|>|!=)\s*(.+)$");
+            let flipped = re!(r"^(.+?)\s*(<=|>=|<|>|!=)\s*(\w+)$");
+            if let Some(s) = seg_re
+                .captures(seg)
+                .filter(|s| s.get(1).is_some_and(|m| m.as_str() == var.as_str()))
+            {
+                condition.push_str(&format!(" {} {} {}", &s[1], &s[2], wrap(&s[3])));
+            } else if let Some(s) = flipped
+                .captures(seg)
+                .filter(|s| s.get(3).is_some_and(|m| m.as_str() == var.as_str()))
+            {
+                condition.push_str(&format!(" {} {} {}", wrap(&s[1]), &s[2], &s[3]));
+            } else {
+                condition.push_str(&format!(" {seg}"));
+            }
+        }
+        match separator {
+            Some(sep) => {
+                condition.push_str(&format!(" {sep}"));
+                rest = &rest[segment.len() + 2..];
+            }
+            None => break,
+        }
+    }
     format!(
-        "{}{}; {} {} {}{}",
+        "{}{}; {} {} {};{}",
         &c[1],
         wrap(&c[3]),
         &c[4],
         &c[5],
-        wrap(bound),
-        tail
+        condition,
+        &c[7]
     )
 }
 
@@ -351,7 +430,7 @@ fn top_level_logical_split(s: &str) -> Option<usize> {
 
 /// HLSL converts a float to bool for `!x`; GLSL requires a bool operand. In value positions
 /// (call arguments, ternary branches, arithmetic) the result is a float again, as in HLSL.
-fn negate_non_bool(line: &str) -> String {
+fn negate_non_bool(line: &str, bools: &HashSet<String>) -> String {
     // Capture the whole run of `!`s: `!!x` is a double negation (bool(x) in a condition,
     // float(bool(x)) in a value), not a single one — rewriting only the second `!` would
     // invert the meaning.
@@ -368,12 +447,24 @@ fn negate_non_bool(line: &str) -> String {
             continue;
         }
         let before = line[..whole.start()].trim_end();
+        // `a == !h` / `a != !h`: only a *known bool* LHS makes this a condition
+        // context (`!bool(h)` compares bool-to-bool). Against a float LHS the
+        // negation is a value: `float(!bool(h))`. Unknown LHS types are values.
+        let comparison_bool = (before.ends_with("==") || before.ends_with("!=")) && {
+            let lhs = before[..before.len().saturating_sub(2)].trim_end();
+            let ident: String = lhs
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            bools.contains(&ident) || matches!(ident.as_str(), "true" | "false")
+        };
         let value_context = !bool_decl
             && (before.ends_with([',', '?', ':', '*', '+', '/', '-', '='])
-                // `a == !h` / `a != !h`: the trailing `=` belongs to the comparison, so
-                // this is a condition context, not an assignment/value context.
-                && !before.ends_with("==")
-                && !before.ends_with("!=")
+                && !comparison_bool
                 && !before.ends_with("&&")
                 && !before.ends_with("||")
                 || (before.ends_with('(')
@@ -668,7 +759,16 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     let mut globals_at = 0usize;
     for line in result.split_inclusive('\n') {
         let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with("precision ") {
+        // Leading directives, precision, the fragment output declaration and
+        // simple global declarations (`uniform`/`varying`/`out vec4 ...;` lines
+        // ending in `;` with no function body) all stay above the inserted
+        // globals; the first function definition or statement stops the scan.
+        // Stopping at `out vec4 out_FragColor;` (the first non-directive) would
+        // put the globals before body `#define`s they may depend on.
+        let code = t.split("//").next().unwrap_or(t).trim();
+        let is_leading_decl =
+            code.ends_with(';') && !code.contains('{') && !code.starts_with("return ");
+        if t.is_empty() || t.starts_with('#') || t.starts_with("precision ") || is_leading_decl {
             globals_at += line.len();
         } else {
             break;
@@ -744,9 +844,11 @@ fn matching_close_paren(s: &str, open: usize) -> Option<usize> {
 }
 
 /// The RHS of a compound assignment with its bool/comparison subexpression converted to
-/// float, and nothing else touched: a ternary wraps only its condition, a root-level
-/// comparison/logical wraps whole, and comparisons nested in grouping parens under an
-/// arithmetic root wrap in place (`float(a < b) * vec` stays a vec).
+/// float, and nothing else touched: a ternary is left alone (its condition must stay
+/// bool), a root-level comparison/logical wraps whole, and comparisons nested in
+/// grouping parens under an arithmetic root wrap in place (`float(a < b) * vec` stays
+/// a vec) — except grouping parens that are themselves a condition (followed by `?`,
+/// or an `if(`/`while(` header), which must stay bool.
 fn wrap_compound_rhs(rhs: &str) -> String {
     let rhs = rhs.trim();
     if rhs.is_empty() {
@@ -766,26 +868,11 @@ fn wrap_compound_rhs(rhs: &str) -> String {
             _ => {}
         }
     }
-    if let Some(qi) = question {
-        let cond = rhs[..qi].trim();
-        if !has_top_level_comparison(cond) && !call_spans_whole_expression(cond) {
-            return rhs.to_string();
-        }
-        if cond.starts_with("float(") && call_spans_whole_expression(cond) {
-            return rhs.to_string();
-        }
-        let inner = if call_spans_whole_expression(cond) && cond.starts_with('(') {
-            cond[1..cond.len() - 1].trim()
-        } else {
-            cond
-        };
-        if !has_top_level_comparison(inner) {
-            // `(a < b)` with the comparison inside the parens.
-            if !(call_spans_whole_expression(cond) && has_top_level_comparison(cond)) {
-                return rhs.to_string();
-            }
-        }
-        return format!("float({inner}) {}", &rhs[qi..]);
+    if question.is_some() {
+        // A ternary condition must stay bool: `float(cond) ? a : b` is invalid GLSL.
+        // The comparison/logical condition is already a bool, and the branches carry
+        // the value type, so a ternary RHS is left untouched.
+        return rhs.to_string();
     }
     if has_top_level_comparison(rhs) {
         if rhs.starts_with("float(") && call_spans_whole_expression(rhs) {
@@ -804,7 +891,21 @@ fn wrap_compound_rhs(rhs: &str) -> String {
             if !is_call {
                 if let Some(close) = matching_close_paren(rhs, i) {
                     let inner = &rhs[i + 1..close];
-                    if has_top_level_comparison(inner) && !inner.trim_start().starts_with("float(")
+                    // A group that is a condition — followed by `?`, or directly after
+                    // an `if`/`while` header — must stay bool, not become `float(...)`.
+                    let next_non_space = rhs[close + 1..].trim_start().chars().next();
+                    let before_group = rhs[..i].trim_end();
+                    let header_before = ["if", "while"].iter().any(|kw| {
+                        before_group.strip_suffix(kw).is_some_and(|pre| {
+                            pre.chars()
+                                .next_back()
+                                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                        })
+                    });
+                    let is_condition = next_non_space == Some('?') || header_before;
+                    if !is_condition
+                        && has_top_level_comparison(inner)
+                        && !inner.trim_start().starts_with("float(")
                     {
                         out.push_str(&format!("float({})", inner.trim()));
                         i = close + 1;
@@ -823,9 +924,11 @@ fn wrap_compound_rhs(rhs: &str) -> String {
 /// `(a < b) * x` / `x * (a < b)` -> `float(a < b) * x`; HLSL converts the bool implicitly.
 fn comparison_arithmetic(line: &str) -> String {
     // Any arithmetic operator (not just `*`) converts the bool in HLSL.
-    let before =
-        re!(r"(^|[^\w])\(([^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)\)(\s*[*+\-/])");
-    let after = re!(r"([*+\-/]\s*)\(([^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)\)");
+    // The inner pattern allows `&&`/`||` between comparisons (still no nested
+    // parens, commas or single `&`/`|`), so `(a < b && c < d) * x` converts too.
+    let inner = r"[^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?(?:\s*(?:&&|\|\|)\s*[^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)*";
+    let before = re!(&format!(r"(^|[^\w])\(({inner})\)(\s*[*+\-/])"));
+    let after = re!(&format!(r"([*+\-/]\s*)\(({inner})\)"));
     let l = before.replace_all(line, "${1}float(${2})${3}");
     after.replace_all(&l, "${1}float(${2})").into_owned()
 }
@@ -982,8 +1085,9 @@ mod tests {
         let out = fixup_hlsl_source(
             "v *= x > 0.0 ? vec2(1.0) : vec2(0.0);\nw *= (a < b) * vec2(2.0);\nbar *= x > 0.0 && x < 1.0;\n",
         );
+        // A ternary condition must stay bool: `float(x > 0.0) ? ...` would be invalid.
         assert!(
-            out.contains("v *= float(x > 0.0) ? vec2(1.0) : vec2(0.0);"),
+            out.contains("v *= x > 0.0 ? vec2(1.0) : vec2(0.0);"),
             "{out}"
         );
         assert!(out.contains("w *= float(a < b) * vec2(2.0);"), "{out}");
@@ -993,8 +1097,12 @@ mod tests {
     #[test]
     fn negation_after_equality_is_a_condition_not_a_value() {
         let out = fixup_hlsl_source("x = a == !h;\ny = b != !h;\n");
-        assert!(out.contains("a == !bool(h)"), "{out}");
-        assert!(out.contains("b != !bool(h)"), "{out}");
+        // `a`/`b` are not known bools, so the negation is a float value.
+        assert!(out.contains("a == float(!bool(h))"), "{out}");
+        assert!(out.contains("b != float(!bool(h))"), "{out}");
+        // Against a known-bool LHS it stays a bool condition operand.
+        let out = fixup_hlsl_source("bool flag;\nx = flag == !h;\n");
+        assert!(out.contains("flag == !bool(h)"), "{out}");
     }
 
     #[test]

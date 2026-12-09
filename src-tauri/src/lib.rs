@@ -83,6 +83,59 @@ fn data_dir(
 /// Argument the login item starts TruongPaper with: wallpapers start, Studio stays hidden.
 const AUTOSTART_ARG: &str = "--autostart";
 
+/// Desktops that ship a StatusNotifierWatcher host for libappindicator tray icons
+/// (token = lower-cased `XDG_CURRENT_DESKTOP`/`DESKTOP_SESSION` entry).
+const LINUX_STATUS_NOTIFIER_DESKTOPS: &[&str] = &[
+    "kde", "plasma", "xfce", "lxqt", "mate", "budgie", "cinnamon", "deepin", "lxde", "pantheon",
+    // Ubuntu's session enables GNOME's AppIndicators extension (bundled); plain
+    // `GNOME` does not, so `ubuntu` is listed instead of `gnome`.
+    "ubuntu", "unity",
+];
+
+/// Whether a `:`-separated desktop-session value names a desktop with a
+/// StatusNotifierWatcher host. Pure core of [`linux_status_notifier_likely_present`].
+fn status_notifier_likely_present(desktop: &str) -> bool {
+    desktop.split(':').any(|token| {
+        let token = token.trim().to_ascii_lowercase();
+        LINUX_STATUS_NOTIFIER_DESKTOPS.iter().any(|known| {
+            token == *known
+                || token
+                    .strip_prefix(known)
+                    .is_some_and(|rest| rest.starts_with('-'))
+        })
+    })
+}
+
+/// Best available Linux tray-visibility signal.
+///
+/// Tauri/tray-icon has no query for whether an icon actually became visible, and on
+/// Linux `TrayIconBuilder::build` returns `Ok` even when no StatusNotifier host is
+/// running (libappindicator registers the item and nobody displays it). Trusting
+/// that `Ok` would enable close-to-hide behind an invisible tray and strand a
+/// windowless process. There is no D-Bus client dependency to ask the
+/// StatusNotifierWatcher directly, so the desktop-session environment is the
+/// signal: known watcher-shipping desktops enable close-to-hide, everything else
+/// fails safe (closing Studio quits the app instead of hiding it).
+///
+/// Residual risk: the heuristic can false-positive (a listed desktop whose watcher
+/// is not running, e.g. Ubuntu's AppIndicators extension disabled) — then the tray
+/// is still invisible while close hides — and false-negative (an unlisted setup
+/// with a watcher installed loses close-to-hide only). A real fix needs a D-Bus
+/// `StatusNotifierWatcher` presence check behind a platform API.
+fn linux_status_notifier_likely_present() -> bool {
+    [
+        "XDG_CURRENT_DESKTOP",
+        "DESKTOP_SESSION",
+        "XDG_SESSION_DESKTOP",
+    ]
+    .iter()
+    .any(|var| {
+        std::env::var(var)
+            .map(|value| status_notifier_likely_present(&value))
+            .unwrap_or(false)
+    })
+}
+
 /// A critical startup step failed: log it, show it to the user (release GUI builds have no
 /// console to print to), and propagate so setup aborts with context instead of a bare panic.
 fn startup_fail(
@@ -206,12 +259,31 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .flatten()
             .unwrap_or(false);
         if !done {
-            match controls::migrate_monitor_ids(&conn, &controls::legacy_monitor_id_renames()) {
+            let renames = controls::legacy_monitor_id_renames();
+            // Guard for the retry-after-flag-failure case: if a previous launch moved
+            // everything but could not save the flag, no legacy rows are left to move
+            // and `migrate_monitor_ids` must not run again (it could otherwise move a
+            // disconnected monitor's old row onto a different monitor that inherited
+            // its GDI number). Pending means a legacy row/entry still exists.
+            let migrated = if controls::monitor_id_migration_pending(&conn, &renames) {
+                controls::migrate_monitor_ids(&conn, &renames)
+            } else {
+                Ok(0)
+            };
+            match migrated {
                 Ok(n) => {
                     if n > 0 {
                         tracing::info!("moved {n} per-display records to stable monitor ids");
                     }
-                    let _ = truongpaper_core::set_setting(&conn, "monitor_ids_migrated", &true);
+                    if let Err(err) =
+                        truongpaper_core::set_setting(&conn, "monitor_ids_migrated", &true)
+                    {
+                        // Not marked migrated: the pending check above makes the
+                        // retry on the next launch a no-op if the move itself landed.
+                        tracing::warn!(
+                            "monitor id migration flag could not be saved, will retry next launch: {err}"
+                        );
+                    }
                 }
                 Err(err) => {
                     tracing::warn!("could not move per-display records to stable ids: {err}")
@@ -265,7 +337,17 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             false
         }
     };
-    if tray_created {
+    // On Linux `Ok` alone does not prove a visible tray (no StatusNotifier host),
+    // so close-to-hide additionally needs the desktop-session signal above.
+    let tray_reopenable =
+        tray_created && (!cfg!(target_os = "linux") || linux_status_notifier_likely_present());
+    if tray_created && !tray_reopenable {
+        tracing::warn!(
+            "system tray created but no StatusNotifier host detected (Linux); \
+             close-to-hide is disabled so the Studio window can still close the app"
+        );
+    }
+    if tray_reopenable {
         // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
         if let Some(window) = app.get_webview_window("main") {
             let studio = window.clone();
@@ -433,6 +515,7 @@ pub fn run() {
             controls::playback_next,
             commands::monitor::monitor_set_volume,
             commands::monitor::application_is_trusted,
+            commands::monitor::application_fingerprint,
             commands::monitor::application_set_trusted,
             // --- Playlists, Auto-Updater & Global Settings ---
             commands::playlist::playlist_list,
@@ -512,6 +595,17 @@ mod tests {
             .filter(|l| l.starts_with('\''))
             .filter_map(|l| l.split('\'').nth(1).map(str::to_string))
             .collect()
+    }
+
+    #[test]
+    fn linux_close_to_hide_needs_a_status_notifier_desktop() {
+        for yes in ["KDE", "KDE-Plasma", "XFCE", "ubuntu:GNOME", "LXQt", "MATE"] {
+            assert!(super::status_notifier_likely_present(yes), "{yes}");
+        }
+        // Plain GNOME has no watcher by default; empty/unknown fails safe (off).
+        for no in ["GNOME", "", "unknownde", "kdenlive"] {
+            assert!(!super::status_notifier_likely_present(no), "{no}");
+        }
     }
 
     #[test]
@@ -648,6 +742,7 @@ mod tests {
             "playback_set_paused",
             "playback_next",
             "application_is_trusted",
+            "application_fingerprint",
             "application_set_trusted",
             "settings_get",
         ]

@@ -231,11 +231,24 @@ export const PhotosApiView: React.FC = () => {
   // must not be presented as "no saved albums".
   const [albumsLoadState, setAlbumsLoadState] = useState<'unknown' | 'ready' | 'failed'>('unknown');
   const [albumsRetry, setAlbumsRetry] = useState(0);
+  // Sequenced against add/toggle/remove below: a load that started before a mutation
+  // must not publish over it (the mutation bumps this sequence, discarding the load).
+  const albumsSeq = useRef(0);
   useEffect(() => {
     let alive = true;
+    const seq = ++albumsSeq.current;
     invoke<SavedAlbum[]>('photo_list_albums')
-      .then((list) => { if (alive) { useAppStore.setState({ savedAlbums: list }); setAlbumsLoadState('ready'); } })
-      .catch(() => { if (alive) setAlbumsLoadState('failed'); });
+      .then((list) => {
+        if (!alive || seq !== albumsSeq.current) return;
+        // Functional merge: entries already in the store win (they may be newer than
+        // this snapshot); only albums the store doesn't have yet are added from it.
+        useAppStore.setState((state) => {
+          const have = new Set(state.savedAlbums.map((a) => a.albumSlug));
+          return { savedAlbums: [...state.savedAlbums, ...list.filter((a) => !have.has(a.albumSlug))] };
+        });
+        setAlbumsLoadState('ready');
+      })
+      .catch(() => { if (alive && seq === albumsSeq.current) setAlbumsLoadState('failed'); });
     return () => { alive = false; };
   }, [albumsRetry]);
 
@@ -251,7 +264,13 @@ export const PhotosApiView: React.FC = () => {
     ? DOWNLOADS_PER_DAY
     : [...DOWNLOADS_PER_DAY, [downloadsPerDay, downloadsPerDay === 0 ? 'Unlimited' : `${downloadsPerDay} a day`] as const];
   const featuredOnly = photoStatus?.featuredOnly ?? false;
-  useEffect(() => { if (mode === 'albums') setAlbumsFeaturedOnly(featuredOnly); }, [mode, featuredOnly]);
+  // Sync only while already in albums mode: entering albums from All/Featured must not
+  // overwrite the remembered preference with that mode's derived flag.
+  const prevModeRef = useRef(mode);
+  useEffect(() => {
+    if (mode === 'albums' && prevModeRef.current === 'albums') setAlbumsFeaturedOnly(featuredOnly);
+    prevModeRef.current = mode;
+  }, [mode, featuredOnly]);
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
@@ -261,13 +280,15 @@ export const PhotosApiView: React.FC = () => {
   const queue = offlinePhotosForDisplay(photoStatus, activeMonitor, settings?.skipMismatchedOrientation ?? true);
   const favorites = photoStatus?.favoritePhotos ?? [];
 
-  const runPhotoAction = async (action: () => Promise<void>, done?: string) => {
+  const runPhotoAction = async (action: () => Promise<void>, done?: string): Promise<boolean> => {
     setPendingActions((n) => n + 1);
     try {
       await action();
       if (done) toast.success(done);
+      return true;
     } catch (error) {
       toast.error(error);
+      return false;
     } finally {
       setPendingActions((n) => n - 1);
     }
@@ -296,11 +317,18 @@ export const PhotosApiView: React.FC = () => {
     if (pending !== null) void setCacheLimit(pending).catch((error) => toast.error(error, 'Could not change the storage limit'));
   }, [setCacheLimit]);
 
+  // 'ready' only when the latest catalog load succeeded, so an empty catalog is
+  // distinguishable from one that is still loading (or superseded then closed).
+  const [catalogReady, setCatalogReady] = useState(false);
   const loadCatalog = async () => {
     const seq = ++catalogSeq.current;
     setCatalogError(null);
+    setCatalogReady(false);
     try {
       await fetchPublicCatalog();
+      // Guard the success publish too: a superseded load settling late must not mark
+      // the (newer, still-loading) catalog ready or overwrite its error state.
+      if (seq === catalogSeq.current) setCatalogReady(true);
     } catch (err) {
       if (seq === catalogSeq.current) setCatalogError(err instanceof Error ? err.message : String(err));
     }
@@ -309,7 +337,7 @@ export const PhotosApiView: React.FC = () => {
   const openCatalog = async () => {
     const next = !catalogOpen;
     setCatalogOpen(next);
-    if (!next) catalogSeq.current += 1;
+    if (!next) { catalogSeq.current += 1; setCatalogReady(false); }
     if (next) {
       requestAnimationFrame(() => catalogSection.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }));
       await loadCatalog();
@@ -329,6 +357,7 @@ export const PhotosApiView: React.FC = () => {
   };
   const removeSavedAlbum = async (slug: string, name: string) => {
     if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'Its photos will no longer be used.')) return;
+    albumsSeq.current += 1;
     await runPhotoAction(() => removeAlbum(slug), `Removed ${name}`);
   };
 
@@ -342,6 +371,7 @@ export const PhotosApiView: React.FC = () => {
       return;
     }
     setAlbumSubmitting(true);
+    albumsSeq.current += 1;
     try {
       const saved = await addAlbum(parsed.albumSlug);
       setAlbumMsg(null);
@@ -441,6 +471,7 @@ export const PhotosApiView: React.FC = () => {
           label="Photo source"
           value={mode}
           options={PHOTO_POOL_OPTIONS}
+          disabled={photoStatus?.isRefilling}
           onChange={(next) => void runPhotoAction(() => setPhotoFilter(next, next === 'featured' ? true : albumsFeaturedOnly))}
         />
         {mode === 'albums' && (
@@ -448,7 +479,15 @@ export const PhotosApiView: React.FC = () => {
             <ToggleRow
               label="Featured only"
               checked={featuredOnly}
-              onChange={(next) => { setAlbumsFeaturedOnly(next); void runPhotoAction(() => setPhotoFilter('albums', next)); }}
+              disabled={photoStatus?.isRefilling}
+              onChange={(next) => {
+                // Roll the remembered preference back when the save fails, so it never
+                // diverges from what the backend actually applied.
+                const previous = albumsFeaturedOnly;
+                setAlbumsFeaturedOnly(next);
+                void runPhotoAction(() => setPhotoFilter('albums', next))
+                  .then((ok) => { if (!ok) setAlbumsFeaturedOnly(previous); });
+              }}
             />
           </div>
         )}
@@ -535,15 +574,15 @@ export const PhotosApiView: React.FC = () => {
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
                     disabled={savedSlugs.has(album.slug) || photoActionPending}
-                    onClick={() => void runPhotoAction(async () => { await addAlbum(album.slug, album.title); }, 'Saved')}
+                    onClick={() => void runPhotoAction(async () => { albumsSeq.current += 1; await addAlbum(album.slug, album.title); setAlbumsLoadState('ready'); }, 'Saved')}
                   >
                     {savedSlugs.has(album.slug) ? 'Saved' : 'Add album'}
                   </button>
                 </div>
               ))}
-              {publicCatalog.length === 0 && !catalogError && (
-                <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading catalog…</div>
-              )}
+              {publicCatalog.length === 0 && !catalogError && (catalogReady
+                ? <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>No albums in the catalog yet.</div>
+                : <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>Loading catalog…</div>)}
             </div>
           </motion.div>
         )}
@@ -574,7 +613,7 @@ export const PhotosApiView: React.FC = () => {
             {album.imageCount != null && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
             <label className="album-switch">
               <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending}
-                onChange={(e) => void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked))} />
+                onChange={(e) => { albumsSeq.current += 1; void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked)); }} />
               <span>{album.isEnabled ? 'On' : 'Off'}</span>
             </label>
             <div className="album-actions">
@@ -745,10 +784,10 @@ export const PhotosApiView: React.FC = () => {
           })}>
             <RefreshCw size={14} /> {photoStatus?.isRefilling ? 'Downloading…' : 'Get new photos'}
           </button>
-          <button type="button" className="button" onClick={() => void clearCache()}>
+          <button type="button" className="button" disabled={photoStatus?.isRefilling} onClick={() => void clearCache()}>
             <Trash2 size={14} /> Clear cache
           </button>
-          <button type="button" className="button" onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'All photos can show again')}>
+          <button type="button" className="button" disabled={photoStatus?.isRefilling} onClick={() => void runPhotoAction(() => resetPhotoHistory(), 'All photos can show again')}>
             <History size={14} /> Show all photos again
           </button>
         </div>

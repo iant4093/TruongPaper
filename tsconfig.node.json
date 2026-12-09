@@ -16,6 +16,10 @@
       "node"
     ]
   },
+  // scripts/generate-core-asset-textures.mjs is deliberately excluded: it is a
+  // one-off asset generator with well over a hundred implicit-any errors under
+  // checkJs/strict (143 × TS7006 when last measured), none of which block the
+  // app build. Tracked exclusion — include it here only once those are fixed.
   "include": [
     "vite.config.ts",
     "vitest.config.ts",

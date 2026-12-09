@@ -35,6 +35,9 @@ it('browses, filters, and pages without a login or download', async () => {
   fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' }));
   await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Newest' })); });
   expectLastBrowse({query:expect.objectContaining({page:1,sort:'newest'})});
+  // Still no login or download after the filter/page/sort interactions.
+  expect(invokeMock.mock.calls.every(([cmd]) => cmd === 'steam_browse_workshop' || cmd === 'steam_guest_availability')).toBe(true);
+  expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_login_credentials' || cmd === 'steam_login_qr' || cmd === 'steam_download_workshop_item')).toBe(false);
 });
 it('previews a result and downloads only after the explicit button', async () => {
   render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
@@ -98,6 +101,25 @@ it('supports a direct Workshop link inside Discover and keyword search', async (
   await act(async () => {fireEvent.submit(input.closest('form')!);});
   expectLastBrowse({query:expect.objectContaining({search:'mountain',page:1})});
   fireEvent.change(input,{target:{value:'https://steamcommunity.com/sharedfiles/filedetails/?id=1234567890'}});
+  await act(async () => {fireEvent.submit(input.closest('form')!);});
+  expect(invokeMock).toHaveBeenLastCalledWith('steam_inspect_url',{urlOrId:'1234567890'});
+});
+it('does not browse a pasted direct link after the debounce, only previews it on submit', async () => {
+  render(<WorkshopBrowser />);
+  const input = screen.getByLabelText('Search Steam Workshop');
+  await screen.findByRole('button', {name:'Preview Test mountain'});
+  invokeMock.mockClear();
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(input,{target:{value:'https://steamcommunity.com/sharedfiles/filedetails/?id=1234567890'}});
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    // The debounced search effect guards steam_workshop links: typing one
+    // must not fire a browse carrying it as a search term (or anything else).
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_inspect_url')).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
   await act(async () => {fireEvent.submit(input.closest('form')!);});
   expect(invokeMock).toHaveBeenLastCalledWith('steam_inspect_url',{urlOrId:'1234567890'});
 });
@@ -170,6 +192,32 @@ it('uses column counts that fill a 30-result page evenly', async () => {
   for (const width of [300, 500, 800, 1100, 1300, 1800]) expect(30 % columnsFor(width)).toBe(0);
   expect(columnsFor(1200)).toBe(5);
   expect(columnsFor(700)).toBe(3);
+});
+
+it('wires ResizeObserver width changes to the results grid columns', async () => {
+  let observerCallback: ((entries: Array<{ contentRect: { width: number } }>) => void) | null = null;
+  const disconnect = vi.fn();
+  class FakeResizeObserver {
+    constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) { observerCallback = cb; }
+    observe() {}
+    unobserve() {}
+    disconnect = disconnect;
+  }
+  vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+  try {
+    render(<WorkshopBrowser />);
+    await screen.findByRole('button', {name:'Preview Test mountain'});
+    const grid = document.querySelector('.workshop-browse-grid') as HTMLElement;
+    expect(observerCallback).not.toBeNull();
+    // Default before any measurement.
+    expect(grid.style.gridTemplateColumns).toContain('repeat(3');
+    await act(async () => { observerCallback!([{ contentRect: { width: 1200 } }]); });
+    expect(grid.style.gridTemplateColumns).toContain('repeat(5');
+    await act(async () => { observerCallback!([{ contentRect: { width: 700 } }]); });
+    expect(grid.style.gridTemplateColumns).toContain('repeat(3');
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 it('jumps back to the top of the results on Next', async () => {

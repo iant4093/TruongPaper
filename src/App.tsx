@@ -12,6 +12,7 @@ import { errorMessage, useAppStore } from './store/useAppStore';
 import { toast } from './store/feedback';
 import { usePageVisible } from './lib/hooks';
 import type { Playlist } from './types/ipc';
+import type { PlaylistModeStash } from './components/PlaylistEditor';
 
 // Everything except the Library is split out, so the first screen loads (and parses) less code.
 const lazyView = <K extends string>(load: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
@@ -36,6 +37,27 @@ const WorkshopPreviewModal = lazyView(() => import('./components/WorkshopPreview
  * load): shows the failure with a reload instead of a white screen. `main.tsx` wraps the
  * whole app in it; the app also wraps the current view so switching tabs retries.
  */
+/**
+ * Small per-modal boundary: a lazy modal chunk that fails to load (or throws while
+ * rendering) must not take the whole Studio/draft down with it — the modal simply
+ * does not appear, and the rest of the app keeps working.
+ */
+export class ModalErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.error('A modal failed to load', error);
+  }
+
+  render(): React.ReactNode {
+    return this.state.error ? null : this.props.children;
+  }
+}
+
 export class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null };
 
@@ -120,7 +142,7 @@ export const App: React.FC = () => {
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
   const [activeTab, setActiveTab] = useState<StudioTab>('all');
   // A dirty playlist draft survives leaving the Playlists tab (the view unmounts, App does not).
-  const [playlistDraftState, setPlaylistDraftState] = useState<{ draft: Playlist | null; original: Playlist | null } | null>(null);
+  const [playlistDraftState, setPlaylistDraftState] = useState<{ draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null } | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -173,7 +195,9 @@ export const App: React.FC = () => {
     if (source?.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
     else if (source?.kind === 'playlist') s.selectPlaylist(source.playlistId);
     else if (source?.kind === 'photo_api') s.selectPhotoSource();
-    // 'none' has no selection of its own: leave the current selection as the details subject.
+    // 'none' has no selection of its own, and no monitor means nothing to show:
+    // don't latch the drawer open onto whatever stale selection happens to exist.
+    if (!source || source.kind === 'none') return;
     setDetailsOpen(true);
   }, []);
 
@@ -217,10 +241,17 @@ export const App: React.FC = () => {
 
   return (
     <div className={`app-window-frame studio-shell${nativeMacTitlebar ? ' native-titlebar' : ''}${windowsCaption ? ' windows-caption' : ''}`}>
-      <Suspense fallback={null}>
-        {authOpen && <SteamAuthModal />}
-        {previewOpen && <WorkshopPreviewModal />}
-      </Suspense>
+      {/* Each lazy modal gets its own boundary, so a failed chunk loses only that modal. */}
+      <ModalErrorBoundary>
+        <Suspense fallback={null}>
+          {authOpen && <SteamAuthModal />}
+        </Suspense>
+      </ModalErrorBoundary>
+      <ModalErrorBoundary>
+        <Suspense fallback={null}>
+          {previewOpen && <WorkshopPreviewModal />}
+        </Suspense>
+      </ModalErrorBoundary>
       <FeedbackHost floatingToasts={false} />
       <ContextMenu onOpenSettings={openSettings} />
       <aside className="app-sidebar">

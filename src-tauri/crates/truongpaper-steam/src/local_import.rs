@@ -3,7 +3,7 @@
 //! The source is always copied (never moved or linked). Symlinks anywhere in the source are
 //! rejected, and the copy is limited to [`MAX_IMPORT_BYTES`].
 
-use crate::local_sync::{read_item_dir, DiscoveredWorkshopWallpaper};
+use crate::local_sync::{read_item_dir, read_text_file_capped, DiscoveredWorkshopWallpaper};
 use anyhow::{bail, ensure, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,7 +91,11 @@ pub fn planned_local_import_id(source: &Path) -> Option<String> {
             return None;
         }
         let raw = crate::local_sync::read_text_file_capped(&project, MAX_PROJECT_BYTES)?;
-        serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+        let parsed: serde_json::Value =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+        if !parsed.is_object() {
+            return None;
+        }
         // Same tree limits as import (symlinks anywhere / oversize / too many entries).
         measure(&canonical, 0, &mut 0).ok()?;
     } else if meta.is_file() {
@@ -267,9 +271,15 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
             project_meta.is_file() && project_meta.len() <= MAX_PROJECT_BYTES,
             "That folder has no usable project.json."
         );
-        let raw = fs::read_to_string(&project).context("project.json is not readable text.")?;
-        serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+        // Bounded by bytes actually read (cap+1): a file growing between the stat above
+        // and the read cannot exceed the cap.
+        let raw = read_text_file_capped(&project, MAX_PROJECT_BYTES)
+            .context("project.json is not readable text.")?;
+        let parsed: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
             .context("project.json is not valid JSON.")?;
+        // Validate the object shape BEFORE any install swap below: a non-object JSON
+        // document would otherwise replace the previous copy and only then be rejected.
+        ensure!(parsed.is_object(), "project.json must be a JSON object.");
         measure(&canonical, 0, &mut 0)?;
         copy_tree(&canonical, &staged, &mut 0, &mut 0)?;
     } else if meta.is_file() {
@@ -305,6 +315,43 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
     finish(&dest, &folder)
 }
 
+/// Newest mtime anywhere inside `dir` (bounded walk), falling back to `dir`'s own mtime
+/// when the walk cannot read an entry. A long-running import keeps touching files deep
+/// in its staging tree while the staging root's own mtime stays at creation time, so
+/// the sweep must judge staleness by the newest file, not the top-level directory.
+fn newest_mtime_within(dir: &Path) -> Option<std::time::SystemTime> {
+    fn walk(dir: &Path, seen: &mut usize, newest: &mut Option<std::time::SystemTime>) {
+        *seen += 1;
+        if *seen > 2_000 {
+            return;
+        }
+        if let Ok(modified) = dir.metadata().and_then(|m| m.modified()) {
+            if newest.is_none_or(|n| modified > n) {
+                *newest = Some(modified);
+            }
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if *seen > 2_000 {
+                return;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, seen, newest);
+            } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                if newest.is_none_or(|n| modified > n) {
+                    *newest = Some(modified);
+                }
+            }
+        }
+    }
+    let mut newest = None;
+    walk(dir, &mut 0, &mut newest);
+    newest
+}
+
 /// Removes `.import-*` staging folders stranded by a crashed import (the tempdir
 /// cleanup never ran). Only stale entries go: a fresh one may belong to an import
 /// running right now in this process.
@@ -318,14 +365,11 @@ fn sweep_stale_import_staging(local_root: &Path) {
         if !name.to_string_lossy().starts_with(".import-") {
             continue;
         }
-        let stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .is_ok_and(|modified| {
-                std::time::SystemTime::now()
-                    .duration_since(modified)
-                    .is_ok_and(|age| age > STALE_AFTER)
-            });
+        let stale = newest_mtime_within(&entry.path()).is_some_and(|modified| {
+            std::time::SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|age| age > STALE_AFTER)
+        });
         if stale {
             let path = entry.path();
             if let Err(err) = fs::remove_dir_all(&path) {
@@ -358,6 +402,7 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
             let aside = entry.path();
             let dest = local_root.join(folder);
             let marker = local_root.join(format!(".{folder}.installing"));
+            let mut keep_marker = false;
             if dest.exists() {
                 if let Err(err) = fs::remove_dir_all(&aside) {
                     tracing::warn!(
@@ -367,10 +412,14 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                 }
             } else if marker.exists() {
                 if let Err(err) = fs::rename(&aside, &dest) {
+                    // Restore failed: keep the `.installing` marker (and the aside copy)
+                    // so the next scan retries the restore instead of discarding the
+                    // only surviving copy as an unmarked stranded folder.
                     tracing::warn!(
                         "could not restore stranded previous import {}: {err}",
                         aside.display()
                     );
+                    keep_marker = true;
                 }
             } else if let Err(err) = fs::remove_dir_all(&aside) {
                 tracing::warn!(
@@ -378,7 +427,9 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                     aside.display()
                 );
             }
-            let _ = fs::remove_file(&marker);
+            if !keep_marker {
+                let _ = fs::remove_file(&marker);
+            }
         }
         // Clear orphaned markers whose install finished without leaving a `.previous`.
         for entry in fs::read_dir(local_root).into_iter().flatten().flatten() {

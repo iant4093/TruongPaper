@@ -285,7 +285,12 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
                     occlusion.iter().map(|(id, _)| id.clone()),
                     seeding,
                 );
-                seeding = false;
+                // Keep seeding until a tick actually sees a monitor: a zero-monitor first
+                // tick (displays not enumerated yet) must not end the launch pass, or the
+                // first real sightings would be announced as transitions.
+                if !occlusion.is_empty() {
+                    seeding = false;
+                }
                 for change in &changes {
                     if let Some(policy) = pm.get(&change.monitor_id) {
                         host.set_policy(&change.monitor_id, policy);

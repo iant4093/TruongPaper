@@ -87,6 +87,52 @@ describe('<PropertyInspector />', () => {
     expect(screen.getByText('1.00')).toBeTruthy();
   });
 
+  it('fires bool, slider and text change handlers (slider/text writes flush deferred)', async () => {
+    const { onPropertyChange } = renderInspector({ enable_rain: true, mode: 2, caption: 'hi' });
+    // Bool checkbox: discrete control, written immediately.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Enable Rain' }));
+    expect(onPropertyChange).toHaveBeenCalledWith('enable_rain', false);
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'enable_rain', propValue: false,
+    });
+    invokeMock.mockClear();
+    onPropertyChange.mockClear();
+    await act(async () => {}); // let the immediate bool write settle in the queue
+    // Slider (rain_speed): local update now, backend write deferred to flush.
+    const slider = screen.getByRole('slider', { name: 'Rain Speed' });
+    fireEvent.change(slider, { target: { value: '1.5' } });
+    expect(onPropertyChange).toHaveBeenCalledWith('rain_speed', 1.5);
+    expect(invokeMock).not.toHaveBeenCalled();
+    fireEvent.pointerUp(slider);
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'rain_speed', propValue: 1.5,
+    });
+    await act(async () => {}); // let the slider write settle in the queue
+    invokeMock.mockClear();
+    onPropertyChange.mockClear();
+    // Text (caption): local update now, backend write deferred until blur.
+    const text = screen.getByRole('textbox', { name: 'Caption' });
+    fireEvent.change(text, { target: { value: 'hello' } });
+    expect(onPropertyChange).toHaveBeenCalledWith('caption', 'hello');
+    expect(invokeMock).not.toHaveBeenCalled();
+    fireEvent.blur(text);
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'caption', propValue: 'hello',
+    });
+  });
+
+  it('renders bool encodings as checkbox state (0/false off, 1/true on)', async () => {
+    const cases: Array<[string | number | boolean, boolean]> = [
+      ['0', false], ['false', false], [0, false], [false, false],
+      ['1', true], ['true', true], [1, true], [true, true],
+    ];
+    for (const [value, checked] of cases) {
+      renderInspector({ enable_rain: value });
+      expect((screen.getByRole('checkbox', { name: 'Enable Rain' }) as HTMLInputElement).checked).toBe(checked);
+      cleanup();
+    }
+  });
+
   it('orders controls by their order field, not by fixture insertion order', () => {
     const props = project.general!.properties!;
     // Same properties, same order values — inserted in reverse. If rendering
@@ -178,6 +224,19 @@ describe('evaluatePropertyCondition edge cases', () => {
     ['true', true],
     ['0', false],
     ['some weird ++ expression', true], // fails open
+    // Grouping: parens override the default &&-binds-tighter precedence.
+    ['(z.value || c.value) && a.value == 2', false],
+    ['(a.value == 2 || a.value == 1) && c.value', true],
+    ['((a.value == 1))', true],
+    // Quoted strings keep operator characters intact (not parsed as operators).
+    ["b.value == 'x && y'", false],
+    ["b.value != 'x || y'", true],
+    ["b.value == 'x) && (y'", false],
+    // Property-to-property comparisons on the right-hand side.
+    ['a.value == c.value', true], // 1 == true under bool-encoding normalization
+    ['a.value > z.value', true],
+    ['b.value == a.value', false],
+    ['c.value == a.value', true],
   ])('%s → %s', (cond, expected) => {
     expect(evaluatePropertyCondition(cond, v)).toBe(expected);
   });

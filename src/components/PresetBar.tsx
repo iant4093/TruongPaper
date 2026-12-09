@@ -43,24 +43,37 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     }
   };
 
+  // Applies are serialized through this chain: a new apply waits for the previous one
+  // to settle instead of firing concurrently (the store drains its own queue, but the
+  // component must not race its own selection/rollback bookkeeping either).
+  const applyChainRef = useRef<Promise<unknown>>(Promise.resolve());
   const onApply = (presetId: string) => {
     const previous = selectedRef.current;
     setSelected(presetId);
-    if (!presetId) return;
+    // Bump on every choice — including "Choose a preset" (clear) — so a late failure
+    // from the previous apply cannot roll the selection back over the newer choice.
     const seq = ++applySeq.current;
-    applyPreset(wallpaperId, presetId)
-      .catch((err) => {
+    if (!presetId) return;
+    const task = applyChainRef.current
+      .then(async () => {
         if (seq !== applySeq.current) return;
+        await applyPreset(wallpaperId, presetId);
+      })
+      .catch((err) => {
+        // Roll back only if this apply is still the current choice and the selection
+        // hasn't changed since it started.
+        if (seq !== applySeq.current || selectedRef.current !== presetId) return;
         // Roll the selection back so picking the same preset again retries the apply
         // (the Dropdown suppresses same-value changes).
         setSelected(previous);
         toast.error(err, 'Could not apply the preset');
       });
+    applyChainRef.current = task;
   };
 
   return (
     <div className="preset-bar">
-      <Dropdown label="Preset" value={selected}
+      <Dropdown label="Preset" value={selected} disabled={saving}
         options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
         onChange={onApply}
       />
@@ -69,7 +82,7 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
           type="text"
           value={name}
           disabled={saving}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e) => setName([...e.target.value].slice(0, 128).join(''))}
           placeholder="Save current as preset…"
           aria-label="Preset name"
           className="button"

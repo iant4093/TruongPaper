@@ -25,14 +25,20 @@ export const SteamAuthModal: React.FC = () => {
   const twoFaInputRef = useRef<HTMLInputElement | null>(null);
   const firstRef = useRef<HTMLButtonElement | null>(null);
 
+  // Every close path also drops the local "verifying" latch, so reopening (or a new
+  // 2FA prompt) never starts stuck on Verifying… from an abandoned attempt. The
+  // in-flight submit still settles into the store; this only resets the local spinner.
+  const close = () => { setVerifying(false); closeSteamAuthModal(); };
+
   // Nothing starts on its own: the QR session begins when the user asks for it.
-  useModalFocus(authModalOpen, dialogRef, closeSteamAuthModal, firstRef);
+  useModalFocus(authModalOpen, dialogRef, close, firstRef);
 
   // Nothing typed here outlives the window: the component stays mounted after it closes.
   useEffect(() => {
-    if (!authModalOpen) { setUsername(''); setPassword(''); setTwoFaCode(''); }
+    if (!authModalOpen) { setUsername(''); setPassword(''); setTwoFaCode(''); setVerifying(false); }
   }, [authModalOpen]);
-  useEffect(() => { if (!need2Fa) setTwoFaCode(''); }, [need2Fa]);
+  // A new 2FA prompt (or its disappearance) is a new attempt: reset verifying with it.
+  useEffect(() => { setVerifying(false); if (!need2Fa) setTwoFaCode(''); }, [need2Fa]);
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;
@@ -69,12 +75,12 @@ export const SteamAuthModal: React.FC = () => {
 
   return (
     <div className="modal-backdrop" style={{ zIndex: 100 }}
-      onMouseDown={(event) => { if (event.target === event.currentTarget) closeSteamAuthModal(); }}>
+      onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
       <div className="panel" ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="steam-auth-title"
         style={{ width: 'min(420px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 32px)', overflowY: 'auto', padding: 24 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
           <h3 id="steam-auth-title" style={{ margin: 0, fontSize: 18 }}>Sign in to Steam</h3>
-          <button type="button" className="button" onClick={closeSteamAuthModal}>
+          <button type="button" className="button" onClick={close}>
             Close
           </button>
         </div>

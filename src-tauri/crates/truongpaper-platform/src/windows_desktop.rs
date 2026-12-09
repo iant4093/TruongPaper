@@ -319,6 +319,21 @@ pub(crate) unsafe fn raised_order_ok(defview: HWND, hwnd: HWND, worker_w: HWND) 
     false
 }
 
+/// Whether Progman carries `WS_EX_NOREDIRECTIONBITMAP` (Windows 11 24H2+ raised
+/// layered desktop). An OS-level property for the process lifetime, so it is
+/// detected once and cached.
+fn progman_is_raised_layered() -> bool {
+    static RAISED: OnceLock<bool> = OnceLock::new();
+    *RAISED.get_or_init(|| unsafe {
+        FindWindowW(w!("Progman"), PCWSTR::null())
+            .ok()
+            .is_some_and(|p| {
+                !p.0.is_null()
+                    && GetWindowLongPtrW(p, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0
+            })
+    })
+}
+
 /// Read-only check used by fast paths: is `hwnd` a child of a desktop parent
 /// (`Progman` on 24H2 with correct DefView/`WorkerW` sibling order, or a classic
 /// `WorkerW`)? Any other parent (including an owner reached past a top-level
@@ -331,7 +346,10 @@ pub(crate) unsafe fn desktop_parent_order_ok(hwnd: HWND) -> bool {
         return false;
     }
     if window_class_is(parent, "WorkerW") {
-        return true;
+        // On 24H2+ (Progman raised/layered) the required desktop parent is
+        // Progman itself and WorkerW is its child — a WorkerW parent there is
+        // a grandchild placement, not the desktop parent.
+        return !progman_is_raised_layered();
     }
     if !window_class_is(parent, "Progman") {
         return false;
@@ -381,15 +399,23 @@ pub unsafe fn attach_hwnd_to_desktop(
     let orig_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     let orig_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     let orig_parent = GetParent(hwnd).ok().filter(|p| !p.0.is_null());
+    // The window preceding `hwnd` in its original parent's (or the top-level)
+    // z-order, so rollback can restore the insert-after position, not just the
+    // parent/styles/rect.
+    let orig_prev_sibling = GetWindow(hwnd, GW_HWNDPREV).ok().filter(|h| !h.0.is_null());
     let mut orig_rect = RECT::default();
     let _ = GetWindowRect(hwnd, &mut orig_rect);
     let fail = |hwnd: HWND| -> bool {
         // Restore the original parent (or detach back to a top-level window when it
         // had none — leaving it parented to the desktop layer with top-level styles
         // restored would strand it invisibly), then the original styles and rect.
+        // A failed parent restore is logged: proceeding silently would leave the
+        // window somewhere neither the caller nor this rollback expects.
         let (pos_x, pos_y) = match orig_parent {
             Some(parent) => {
-                let _ = SetParent(hwnd, Some(parent));
+                if let Err(err) = SetParent(hwnd, Some(parent)) {
+                    tracing::warn!("attach rollback: restoring parent failed: {err}");
+                }
                 let mut pts = [POINT {
                     x: orig_rect.left,
                     y: orig_rect.top,
@@ -398,7 +424,9 @@ pub unsafe fn attach_hwnd_to_desktop(
                 (pts[0].x, pts[0].y)
             }
             None => {
-                let _ = SetParent(hwnd, None);
+                if let Err(err) = SetParent(hwnd, None) {
+                    tracing::warn!("attach rollback: detaching to top-level failed: {err}");
+                }
                 (orig_rect.left, orig_rect.top)
             }
         };
@@ -407,9 +435,10 @@ pub unsafe fn attach_hwnd_to_desktop(
         let w = orig_rect.right - orig_rect.left;
         let h = orig_rect.bottom - orig_rect.top;
         if w > 0 && h > 0 {
+            let insert_after = orig_prev_sibling.unwrap_or(HWND_TOP);
             let _ = SetWindowPos(
                 hwnd,
-                None,
+                Some(insert_after),
                 pos_x,
                 pos_y,
                 w,
@@ -455,9 +484,12 @@ pub unsafe fn attach_hwnd_to_desktop(
             return fail(hwnd);
         }
 
-        if SetParent(hwnd, Some(desktop.progman)).is_err() {
-            return fail(hwnd);
-        }
+        // `SetParent` returns the *previous* parent: for a top-level window that
+        // is NULL, which the windows crate surfaces as `Err` even on success.
+        // Parentage is verified explicitly below (`parent_ok`), so any real
+        // failure is caught there (and by the order/pos checks) — do not treat
+        // the raw `Err` as failure here.
+        let _ = SetParent(hwnd, Some(desktop.progman));
 
         // Order hwnd directly beneath SHELLDLL_DefView
         if SetWindowPos(
@@ -480,8 +512,13 @@ pub unsafe fn attach_hwnd_to_desktop(
         // Verify the result actually took — parent, layered style, and (by querying the
         // sibling order after the moves) WorkerW actually below hwnd under Progman.
         // The bottom move is async, so retry it briefly before declaring failure.
+        // Poll until a deadline (re-issuing the async bottom move each round),
+        // then take one final reading: checking immediately after an async move
+        // — and sleeping after the last failed check without rechecking — could
+        // declare failure for an order that settled during the last sleep.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
         let mut order_ok = false;
-        for _ in 0..3 {
+        loop {
             let _ = SetWindowPos(
                 desktop.worker_w,
                 Some(HWND_BOTTOM),
@@ -492,20 +529,22 @@ pub unsafe fn attach_hwnd_to_desktop(
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
             );
             order_ok = raised_order_ok(desktop.shell_dll_defview, hwnd, desktop.worker_w);
-            if order_ok {
+            if order_ok || std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        order_ok = raised_order_ok(desktop.shell_dll_defview, hwnd, desktop.worker_w);
         let parent_ok = GetParent(hwnd).is_ok_and(|p| p == desktop.progman);
         let ex_ok = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0;
         if !parent_ok || !ex_ok || !order_ok {
             return fail(hwnd);
         }
     } else {
-        if SetParent(hwnd, Some(desktop.worker_w)).is_err() {
-            return fail(hwnd);
-        }
+        // As on the raised branch: an `Err` here may only mean the previous
+        // parent was NULL (top-level window). The `GetParent` verification
+        // after the move below is the success criterion.
+        let _ = SetParent(hwnd, Some(desktop.worker_w));
         // Top of WorkerW's children, so a re-attached webview sits above a recreated renderer
         // surface. No SPI_SETDESKWALLPAPER here: with a NULL path it reset the user's Windows
         // wallpaper on every attach.
@@ -607,6 +646,36 @@ static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
 static LIFECYCLE_TX: parking_lot::Mutex<Option<Sender<DesktopLifecycleEvent>>> =
     parking_lot::const_mutex(None);
 
+/// Last complete topology fingerprint reported (by the poll loop or the
+/// wndproc), shared so a wndproc-reported change moves the poll baseline
+/// instead of being re-reported as a change by the next poll.
+type TopologyFingerprint = Vec<(String, i32, i32, i32, i32, u32)>;
+static TOPOLOGY_BASELINE: parking_lot::Mutex<Option<TopologyFingerprint>> =
+    parking_lot::const_mutex(None);
+
+/// A fingerprint is only trustworthy when the enumeration was complete: at
+/// least one monitor and a non-zero effective DPI for every entry (a failed
+/// enumeration/DPI query yields an empty list or a 0 DPI and must not be
+/// treated as a topology change).
+fn fingerprint_complete(fingerprint: &TopologyFingerprint) -> bool {
+    !fingerprint.is_empty() && fingerprint.iter().all(|e| e.5 != 0)
+}
+
+/// Sends one lifecycle event. On failure (receiver gone) the slot is cleared,
+/// so no further sends are attempted into a dead channel and a later spawn can
+/// install a fresh sender. Returns whether the event was delivered.
+fn lifecycle_send(event: DesktopLifecycleEvent) -> bool {
+    let tx = { LIFECYCLE_TX.lock().clone() };
+    let Some(tx) = tx else { return false };
+    match tx.send(event) {
+        Ok(()) => true,
+        Err(_) => {
+            *LIFECYCLE_TX.lock() = None;
+            false
+        }
+    }
+}
+
 unsafe extern "system" fn lifecycle_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -618,19 +687,21 @@ unsafe extern "system" fn lifecycle_wndproc(
     // unchanged; consumers diff geometry, so reporting it is harmless when nothing changed.
     const WM_DPICHANGED: u32 = 0x02E0;
     if taskbar_msg != 0 && msg == taskbar_msg {
-        if let Some(tx) = LIFECYCLE_TX.lock().clone() {
-            let _ = tx.send(DesktopLifecycleEvent::ExplorerRestarted);
-        }
+        lifecycle_send(DesktopLifecycleEvent::ExplorerRestarted);
     } else if msg == WM_DISPLAYCHANGE
         || msg == WM_DPICHANGED
         || (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize)
     {
         crate::display_identity::invalidate_display_identities();
-        if let Some(tx) = LIFECYCLE_TX.lock().clone() {
-            let _ = tx.send(DesktopLifecycleEvent::DisplayTopologyChanged(
-                enumerate_monitors_win32(),
-            ));
+        // Move the poll baseline to this (complete) fingerprint so the polling
+        // loop does not re-report the same change as a fresh topology change.
+        let fingerprint = monitor_topology_fingerprint();
+        if fingerprint_complete(&fingerprint) {
+            *TOPOLOGY_BASELINE.lock() = Some(fingerprint);
         }
+        lifecycle_send(DesktopLifecycleEvent::DisplayTopologyChanged(
+            enumerate_monitors_win32(),
+        ));
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -781,10 +852,26 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                         return;
                     }
                     let _ = ready_tx.send(Ok(()));
+                    // The caller may have timed out between the pre-send check
+                    // and this send (already reporting failure): recheck before
+                    // entering the loop, and if abandoned uninstall the sender
+                    // and tear the window down instead of looping as a watcher
+                    // the caller believes never started.
+                    if thread_abandoned.load(Ordering::Acquire) {
+                        *LIFECYCLE_TX.lock() = None;
+                        let _ = DestroyWindow(hwnd);
+                        return;
+                    }
                     // Pump with a timeout: periodically re-query per-monitor
                     // geometry/DPI, since WM_DPICHANGED on this 0x0 primary window
                     // never fires for other monitors' DPI changes.
-                    let mut last_fingerprint = monitor_topology_fingerprint();
+                    let initial_fingerprint = monitor_topology_fingerprint();
+                    let mut last_fingerprint = if fingerprint_complete(&initial_fingerprint) {
+                        *TOPOLOGY_BASELINE.lock() = Some(initial_fingerprint.clone());
+                        initial_fingerprint
+                    } else {
+                        Vec::new()
+                    };
                     let mut last_check = std::time::Instant::now();
                     loop {
                         let mut msg = MSG::default();
@@ -803,18 +890,34 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                         if last_check.elapsed() >= std::time::Duration::from_millis(500) {
                             last_check = std::time::Instant::now();
                             let fingerprint = monitor_topology_fingerprint();
-                            if fingerprint != last_fingerprint {
-                                last_fingerprint = fingerprint;
+                            // Incomplete enumerations (transient query failures)
+                            // keep the last good baseline instead of reporting a
+                            // spurious topology change; wndproc-reported changes
+                            // move the shared baseline, which this loop mirrors.
+                            let shared_baseline = TOPOLOGY_BASELINE.lock().clone();
+                            if let Some(shared) = &shared_baseline {
+                                if *shared != last_fingerprint && fingerprint_complete(shared) {
+                                    last_fingerprint = shared.clone();
+                                }
+                            }
+                            if fingerprint_complete(&fingerprint) && fingerprint != last_fingerprint
+                            {
+                                last_fingerprint = fingerprint.clone();
+                                *TOPOLOGY_BASELINE.lock() = Some(fingerprint);
                                 crate::display_identity::invalidate_display_identities();
-                                if let Some(tx) = LIFECYCLE_TX.lock().clone() {
-                                    let _ = tx.send(DesktopLifecycleEvent::DisplayTopologyChanged(
-                                        enumerate_monitors_win32(),
-                                    ));
+                                if !lifecycle_send(DesktopLifecycleEvent::DisplayTopologyChanged(
+                                    enumerate_monitors_win32(),
+                                )) {
+                                    break; // receiver gone/slot cleared: exit watcher
                                 }
                             }
                         }
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
+                    // Quit (or dead receiver): clear the slot so a later spawn
+                    // can install a fresh sender instead of seeing a stale one.
+                    *LIFECYCLE_TX.lock() = None;
+                    let _ = DestroyWindow(hwnd);
                 }
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   evaluatePropertyCondition,
   hexToWeColor,
+  propertyBoolValue,
   resolveLocalizedText,
   weColorToHex,
 } from '../src/components/PropertyInspector';
@@ -46,6 +47,35 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     expect(evaluatePropertyCondition('enable_rain.value', values)).toBe(true);
     expect(evaluatePropertyCondition('!disable_particles.value', values)).toBe(true);
     expect(evaluatePropertyCondition('!enable_rain.value', values)).toBe(false);
+  });
+
+  it('treats the mixed WE bool encodings consistently (evaluator and checkbox)', () => {
+    const enc = { s0: '0', sf: 'false', s1: '1', st: 'true', n0: 0, n1: 1, bt: true, bf: false };
+    // Bare truthiness: string '0'/'false' are OFF despite being non-empty strings.
+    expect(evaluatePropertyCondition('s0.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('!s0.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('sf.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('s1.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('st.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('n0.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('n1.value', enc)).toBe(true);
+    // Cross-encoding equality: 1 == true == '1' == 'true', and their falses match.
+    expect(evaluatePropertyCondition('n1.value == true', enc)).toBe(true);
+    expect(evaluatePropertyCondition('bt.value == 1', enc)).toBe(true);
+    expect(evaluatePropertyCondition("n1.value == '1'", enc)).toBe(true);
+    expect(evaluatePropertyCondition("s0.value == false", enc)).toBe(true);
+    expect(evaluatePropertyCondition("bf.value == '0'", enc)).toBe(true);
+    expect(evaluatePropertyCondition('n1.value == false', enc)).toBe(false);
+    // The checkbox encoding helper agrees on every form.
+    expect(propertyBoolValue('0')).toBe(false);
+    expect(propertyBoolValue('false')).toBe(false);
+    expect(propertyBoolValue(0)).toBe(false);
+    expect(propertyBoolValue(false)).toBe(false);
+    expect(propertyBoolValue('1')).toBe(true);
+    expect(propertyBoolValue('true')).toBe(true);
+    expect(propertyBoolValue(1)).toBe(true);
+    expect(propertyBoolValue(true)).toBe(true);
+    expect(propertyBoolValue(undefined)).toBe(false);
   });
 
   it('evaluates compound && and || numeric and string comparisons', () => {
@@ -92,6 +122,13 @@ describe('project.json Localization Lookup (resolveLocalizedText)', () => {
       'Rain Speed'
     );
   });
+
+  it('does not resolve prototype keys (constructor/toString) through Object.prototype', () => {
+    expect(resolveLocalizedText('constructor', sampleProject)).toBe('constructor');
+    expect(resolveLocalizedText('toString', sampleProject)).toBe('toString');
+    expect(resolveLocalizedText('hasOwnProperty', sampleProject)).toBe('hasOwnProperty');
+    expect(resolveLocalizedText('__proto__', sampleProject)).toBe('__proto__');
+  });
 });
 
 describe('Import URL and slug parser', () => {
@@ -116,5 +153,44 @@ describe('Import URL and slug parser', () => {
       kind: 'photo_album',
       albumSlug: 'cape-horn-11-7',
     });
+    // An uppercase slug is normalized to its lowercase canonical form.
+    expect(parseImportLink('https://iantruongphotography.com/album/Cape-Horn-11-7')).toEqual({
+      kind: 'photo_album',
+      albumSlug: 'cape-horn-11-7',
+    });
+  });
+
+  it('rejects lookalike hosts, wrong paths, short/trailing ids and extra segments', () => {
+    const negatives = [
+      // Lookalike hosts (suffix/prefix tricks) for both services.
+      'https://iantruongphotography.com.evil.example/album/bald-mountain-11-1',
+      'https://notiantruongphotography.com/album/bald-mountain-11-1',
+      'https://steamcommunity.com.evil.example/sharedfiles/filedetails/?id=2841928371',
+      // Wrong album path / extra path segment after the slug.
+      'https://iantruongphotography.com/albums/bald-mountain-11-1',
+      'https://iantruongphotography.com/album/bald-mountain-11-1/extra',
+      'https://iantruongphotography.com/bald-mountain-11-1',
+      // Short, trailing-junk and overlong Steam ids.
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=12345',
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=28419283712x',
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371234',
+      '28419283712x',
+      '12345',
+      // Steam link with an extra segment after the id.
+      'steam://url/CommunityFilePage/2841928371/extra',
+    ];
+    for (const input of negatives) {
+      expect(parseImportLink(input), input).toBeNull();
+    }
+  });
+
+  it('canonicalizes zero-padded Steam ids like the backend parser', () => {
+    expect(parseImportLink('0002841928371')).toEqual({ kind: 'steam_workshop', workshopId: '2841928371' });
+    expect(parseImportLink('https://steamcommunity.com/sharedfiles/filedetails/?id=0002841928371')).toEqual({
+      kind: 'steam_workshop',
+      workshopId: '2841928371',
+    });
+    expect(parseImportLink('000000')).toBeNull();
+    expect(parseImportLink('0000000000')).toBeNull();
   });
 });

@@ -452,8 +452,13 @@ fn skip_mdla_trailer(
 fn plausible_header(bytes: &[u8], pos: usize) -> bool {
     let mut r = Reader { bytes, pos };
     let check = |r: &mut Reader<'_>| -> Result<bool, PuppetError> {
+        // Limits mirror the real parser (`parse_mdla`), not tighter guesses: any
+        // positive id, any name length, any fps the sampler can use, any positive
+        // length, and bone counts bounded only by the remaining bytes
+        // (`check_count(b_num, 8)`). Mode is matched case-insensitively, like
+        // `PuppetAnimationMode::parse`.
         let id = r.i32("id")?;
-        if !(1..=100_000).contains(&id) {
+        if id <= 0 {
             return Ok(false);
         }
         let _ = r.i32("unk")?;
@@ -461,10 +466,14 @@ fn plausible_header(bytes: &[u8], pos: usize) -> bool {
         if name.is_empty() {
             name = r.cstr("name")?;
         }
-        if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+        if name.is_empty() || name.chars().any(char::is_control) {
             return Ok(false);
         }
-        if !matches!(r.cstr("mode")?.as_str(), "loop" | "single" | "mirror") {
+        let mode = r.cstr("mode")?;
+        if !matches!(
+            mode.trim().to_ascii_lowercase().as_str(),
+            "loop" | "single" | "mirror"
+        ) {
             return Ok(false);
         }
         let fps = r.f32("fps")?;
@@ -472,12 +481,7 @@ fn plausible_header(bytes: &[u8], pos: usize) -> bool {
         let _ = r.i32("unk2")?;
         let bones = r.u32("bones")? as usize;
         // Slow clips exist: 2477602742's FrontPole_puppet.mdl has a 0.48 fps "Animation 2".
-        Ok(fps.is_finite()
-            && fps > 0.0
-            && fps <= 240.0
-            && (1..=100_000).contains(&length)
-            && bones <= 4096
-            && bones * 8 <= r.remaining())
+        Ok(fps.is_finite() && fps > 0.0 && length >= 1 && bones.saturating_mul(8) <= r.remaining())
     };
     check(&mut r).unwrap_or(false)
 }
@@ -750,7 +754,34 @@ pub fn layered_bone_matrices(
 
     let mut world: Vec<Mat4> = Vec::with_capacity(skeleton.bones.len());
     for (index, bone) in skeleton.bones.iter().enumerate() {
-        let (scale, rotation, position) = bone.transform.to_scale_rotation_translation();
+        let (mut scale, mut rotation, mut position) =
+            bone.transform.to_scale_rotation_translation();
+        // A zero/non-finite basis column makes the decomposition meaningless
+        // (zero scale / NaN rotation poison every descendant). Fall back to the
+        // bind translation with unit scale and identity rotation for that bone.
+        let basis_ok = [
+            bone.transform.x_axis,
+            bone.transform.y_axis,
+            bone.transform.z_axis,
+        ]
+        .iter()
+        .all(|c| {
+            let len = c.truncate().length();
+            len.is_finite() && len > 0.0
+        });
+        if !basis_ok
+            || !scale.is_finite()
+            || !rotation.is_finite()
+            || scale.x == 0.0
+            || scale.y == 0.0
+            || scale.z == 0.0
+            || !position.is_finite()
+        {
+            scale = Vec3::ONE;
+            rotation = Quat::IDENTITY;
+            let w = bone.transform.w_axis.truncate();
+            position = if w.is_finite() { w } else { Vec3::ZERO };
+        }
         let rest = BonePose {
             scale,
             rotation,
@@ -862,23 +893,56 @@ impl PuppetDeformer {
                 }
                 let p = pre + delta;
                 let p = if p.is_finite() { p } else { pre };
-                let weight_sum: f32 = v.blend_weights.iter().sum();
+                // Finite weights only: a NaN/inf weight must not discard the
+                // finite bone terms along with it.
+                let weight_sum: f64 = v
+                    .blend_weights
+                    .iter()
+                    .filter(|w| w.is_finite())
+                    .map(|w| *w as f64)
+                    .sum();
                 if weight_sum == 0.0 || !weight_sum.is_finite() {
                     return p.to_array();
                 }
                 let p4 = Vec4::new(p.x, p.y, p.z, 1.0);
                 let mut acc = Vec4::ZERO;
+                let mut used_weight: f64 = 0.0;
+                let mut any_term = false;
                 for k in 0..4 {
                     let w = v.blend_weights[k];
-                    if w == 0.0 {
+                    if w == 0.0 || !w.is_finite() {
                         continue;
                     }
                     let m = bones
                         .get(v.blend_indices[k] as usize)
                         .copied()
                         .unwrap_or(Mat4::IDENTITY);
-                    acc += (m * p4) * w;
+                    // Skip a single overflowing bone term instead of letting it
+                    // poison the whole vertex back to the unskinned position.
+                    let term = (m * p4) * w;
+                    let next = acc + term;
+                    if term.is_finite() && next.is_finite() {
+                        acc = next;
+                        used_weight += w as f64;
+                        any_term = true;
+                    }
                 }
+                if !any_term || used_weight == 0.0 || !used_weight.is_finite() {
+                    return p.to_array();
+                }
+                // Renormalise the surviving terms to the full finite weight sum
+                // (a no-op when every term survived, the normal case).
+                let acc = if (used_weight - weight_sum).abs() > f64::EPSILON {
+                    let factor =
+                        (weight_sum / used_weight).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+                    if factor.is_finite() {
+                        acc * factor
+                    } else {
+                        acc
+                    }
+                } else {
+                    acc
+                };
                 let out = acc.truncate();
                 if out.is_finite() && p.is_finite() {
                     out.to_array()

@@ -9,7 +9,7 @@ import { PLAYLIST_MODE_LABEL, ROTATION_INTERVALS, plural } from '../../lib/forma
 import { confirmAction, toast } from '../../store/feedback';
 import type { Playlist, WallpaperPreset } from '../../types/ipc';
 import { SectionTitle, ViewHeader } from '../ui';
-import { PlaylistEditor, playlistIsValid } from '../PlaylistEditor';
+import { PlaylistEditor, playlistIsValid, type PlaylistModeStash } from '../PlaylistEditor';
 
 export interface PlaylistExportFile {
   format: 'truongpaper-playlists';
@@ -138,7 +138,7 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
   };
 }
 
-export interface PlaylistsDraftState { draft: Playlist | null; original: Playlist | null }
+export interface PlaylistsDraftState { draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null }
 
 export const PlaylistsView: React.FC<{
   /** Draft lifted into App, so leaving this tab does not discard a dirty draft. */
@@ -167,10 +167,11 @@ export const PlaylistsView: React.FC<{
   // stays mounted), so returning does not discard the user's edits.
   const [draft, setDraft] = useState<Playlist | null>(() => draftState?.draft ?? null);
   const [draftOriginal, setDraftOriginal] = useState<Playlist | null>(() => draftState?.original ?? null);
+  const [draftStash, setDraftStash] = useState<PlaylistModeStash | null>(() => draftState?.stash ?? null);
   const [savingDraft, setSavingDraft] = useState(false);
   React.useEffect(() => {
-    onDraftStateChange?.(draft ? { draft, original: draftOriginal } : null);
-  }, [draft, draftOriginal, onDraftStateChange]);
+    onDraftStateChange?.(draft ? { draft, original: draftOriginal, stash: draftStash } : null);
+  }, [draft, draftOriginal, draftStash, onDraftStateChange]);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const draftDirty = !!draft && !!draftOriginal && JSON.stringify(draft) !== JSON.stringify(draftOriginal);
@@ -179,8 +180,17 @@ export const PlaylistsView: React.FC<{
   const openDraft = (playlist: Playlist) => {
     setDraft(playlist);
     setDraftOriginal(JSON.parse(JSON.stringify(playlist)) as Playlist);
+    setDraftStash(null);
   };
-  const closeDraft = () => { setDraft(null); setDraftOriginal(null); };
+  // Clear through the App-level setter directly as well as local state: an async caller
+  // finishing after this view unmounted (tab switch) would otherwise no-op its local
+  // setState and the App-lifted draft would resurrect on return.
+  const closeDraft = () => {
+    setDraft(null);
+    setDraftOriginal(null);
+    setDraftStash(null);
+    onDraftStateChange?.(null);
+  };
 
   const startNewPlaylist = () =>
     openDraft({
@@ -203,6 +213,18 @@ export const PlaylistsView: React.FC<{
 
   const saveDraft = async () => {
     if (!draft || savingDraft) return;
+    // Reconcile with the store first: the same playlist may have been edited in the
+    // details drawer (or elsewhere) since this draft was opened. If the store copy no
+    // longer matches the draft's base, refresh the draft from the store and abort —
+    // saving the stale draft would silently overwrite those newer edits.
+    const storePlaylist = useAppStore.getState().playlists.find((p) => p.playlistId === draft.playlistId);
+    if (storePlaylist && draftOriginal && JSON.stringify(storePlaylist) !== JSON.stringify(draftOriginal)) {
+      setDraft(JSON.parse(JSON.stringify(storePlaylist)) as Playlist);
+      setDraftOriginal(JSON.parse(JSON.stringify(storePlaylist)) as Playlist);
+      setDraftStash(null);
+      toast.error(new Error('It was changed elsewhere, so this draft was refreshed to the saved version. Your unsaved edits were not saved — edit again and save to apply them.'), 'Playlist changed elsewhere');
+      return;
+    }
     setSavingDraft(true);
     try {
       const saved = await savePlaylist(draft);
@@ -256,15 +278,25 @@ export const PlaylistsView: React.FC<{
   /** Restore one preset: temporarily apply its values, save it, then put the wallpaper back.
    *  The rollback snapshot covers only the imported keys: previously-set keys get their old
    *  value back and newly-introduced keys get their project default (the backend has no
-   *  property-delete, so a default is the precise behavioural restore available). */
-  const restorePreset = async (preset: WallpaperPreset): Promise<boolean> => {
+   *  property-delete, so a default is the precise behavioural restore available).
+   *  Frontend-only limit: `savePreset` snapshots the wallpaper's whole live property row
+   *  on the backend — there is no subset-create IPC — so unrelated overrides already live
+   *  on the wallpaper at import time are unavoidably included in the saved preset. The
+   *  next-best ordering (already used) is: apply imported values, save, then roll back
+   *  only the imported keys.
+   *  Returns 'restored', 'skipped' (not installed / already saved), or 'rollback-failed'
+   *  (the preset WAS saved, but the live wallpaper could not be put back). */
+  const restorePreset = async (preset: WallpaperPreset): Promise<'restored' | 'skipped' | 'rollback-failed'> => {
     const state = useAppStore.getState();
     const wallpaper = state.wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
-    if (!wallpaper) return false;
-    if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return false;
-    const importedKeys = Object.keys(preset.properties);
+    if (!wallpaper) return 'skipped';
+    if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return 'skipped';
+    // Trim keys everywhere: lookups, writes and rollback all use the trimmed form the
+    // backend stores, so a padded key can't miss its prior value or default.
+    const importedProps: Record<string, string | number | boolean> = {};
+    for (const [rawKey, value] of Object.entries(preset.properties)) importedProps[rawKey.trim()] = value;
     const rollbackProps: Record<string, string | number | boolean> = {};
-    for (const key of importedKeys) {
+    for (const key of Object.keys(importedProps)) {
       const prior = wallpaper.userProperties[key];
       if (prior !== undefined) rollbackProps[key] = prior;
       else {
@@ -288,16 +320,16 @@ export const PlaylistsView: React.FC<{
       }
     };
     try {
-      await writeProps(preset.properties);
+      await writeProps(importedProps);
       await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: preset.adjustments });
       await savePreset(preset.wallpaperId, preset.name);
     } catch (err) {
       await rollback();
       throw err;
     }
-    // A failed rollback leaves the wallpaper showing the imported values: report the
-    // preset as not cleanly restored instead of claiming success.
-    return rollback();
+    // A failed rollback leaves the wallpaper showing the imported values: the preset
+    // exists, but it was not cleanly restored — reported distinctly by the caller.
+    return (await rollback()) ? 'restored' : 'rollback-failed';
   };
 
   const importPlaylists = async (fileList: FileList | null) => {
@@ -330,14 +362,18 @@ export const PlaylistsView: React.FC<{
       let savedCount = 0;
       let restoredPresets = 0;
       let skippedPresets = 0;
+      let rollbackFailedPresets = 0;
+      const savedPlaylistIds = new Set<string>();
       const failures: unknown[] = [];
       for (const p of parsed.playlists) {
-        try { await savePlaylist(p); savedCount += 1; }
+        try { await savePlaylist(p); savedCount += 1; savedPlaylistIds.add(p.playlistId.trim()); }
         catch (err) { failures.push(err); }
       }
       for (const preset of parsed.presets) {
         try {
-          if (await restorePreset(preset)) restoredPresets += 1;
+          const result = await restorePreset(preset);
+          if (result === 'restored') restoredPresets += 1;
+          else if (result === 'rollback-failed') rollbackFailedPresets += 1;
           else skippedPresets += 1;
         } catch (err) { failures.push(err); }
       }
@@ -349,13 +385,16 @@ export const PlaylistsView: React.FC<{
         try { await addAlbum(normalized); savedAlbumsCount += 1; }
         catch (err) { failures.push(err); }
       }
-      // An imported playlist that overwrites the one open as a draft invalidates that draft.
-      if (draftIdAtImport && parsed.playlists.some((p) => p.playlistId.trim() === draftIdAtImport)) closeDraft();
-      if (restoredPresets > 0) await refreshAll().catch(() => {});
+      // An imported playlist that overwrites the one open as a draft invalidates that
+      // draft — but only when that playlist's save actually succeeded; a failed save
+      // leaves the store copy untouched, so the draft must stay open.
+      if (draftIdAtImport && savedPlaylistIds.has(draftIdAtImport)) closeDraft();
+      if (restoredPresets > 0 || rollbackFailedPresets > 0) await refreshAll().catch(() => {});
       const problems: string[] = [];
       if (parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'invalid playlist')} skipped`);
       if (parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'invalid preset')} skipped`);
       if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
+      if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)`);
       if (problems.length > 0) toast.error(new Error(problems.join('; ')), 'Some entries were skipped');
       if (failures.length > 0) {
         toast.error(failures[0], `Could not load ${plural(failures.length, 'entry')} from the file`);
@@ -449,7 +488,7 @@ export const PlaylistsView: React.FC<{
 
       {draft && (
         <div className="card" style={{ padding: 16, marginTop: 12 }}>
-          <PlaylistEditor value={draft} onChange={setDraft} disabled={savingDraft} />
+          <PlaylistEditor value={draft} onChange={setDraft} disabled={savingDraft} stash={draftStash} onStashChange={setDraftStash} />
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <button
               type="button"

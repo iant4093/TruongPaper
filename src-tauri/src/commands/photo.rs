@@ -500,14 +500,42 @@ pub(crate) fn evict_undecodable_photo(
 
 /// [`evict_undecodable_photo`] plus the file removal (outside the SQLite mutex).
 async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
+    use rusqlite::OptionalExtension as _;
     // A favorite stays: the failure may be passing (file briefly locked, disk error), and a
-    // favorite would not come back on its own. It is only skipped for this rotation.
-    if item.is_favorite {
-        return;
-    }
+    // favorite would not come back on its own. It is only skipped for this rotation. The
+    // `item` snapshot's flag can be stale by now (the user may have favorited it during the
+    // decode), so re-check favorite/assigned under the DB lock — in the same critical
+    // section as the eviction — and evict only if it is still neither.
     let evicted = {
         let conn = state.db.lock();
-        evict_undecodable_photo(&conn, item)
+        let check: Result<(bool, bool), String> = (|| {
+            let favorite = conn
+                .query_row(
+                    "SELECT is_favorite FROM photos_cache WHERE id = ?1",
+                    rusqlite::params![item.id],
+                    |r| r.get::<_, i32>(0),
+                )
+                .optional()
+                .map_err(e)?
+                .is_some_and(|v| v != 0);
+            let assigned = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM monitor_assignments
+                     WHERE current_photo_id = ?1)",
+                    rusqlite::params![item.id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(e)?;
+            Ok((favorite, assigned))
+        })();
+        match check {
+            Ok((true, _)) | Ok((_, true)) => return,
+            Ok((false, false)) => evict_undecodable_photo(&conn, item),
+            Err(err) => {
+                tracing::warn!("could not re-check undecodable photo {}: {err}", item.id);
+                return;
+            }
+        }
     };
     match evicted {
         Ok(path) => {
@@ -842,39 +870,43 @@ async fn rotate_photo_targets(
                 }
             };
             {
-                // Revalidate after the decode window against the current filter (reloaded
-                // here, before taking the DB lock — `load_active_filter` locks it itself):
-                // the photo may also have been filtered out meanwhile.
-                let (_, mut post_filter, _, _) = state.load_active_filter(None)?;
-                post_filter.image_width = active_filter.image_width;
-                post_filter.required_orientation = active_filter.required_orientation.clone();
-                active_filter = post_filter;
-                // ...and under the DB lock: blacklisted, evicted, or assigned elsewhere.
-                let mut conn = state.db.lock();
-                let blacklisted: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
-                        rusqlite::params![chosen.id],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-                let eligible = get_cached_photo(&conn, &chosen.id)
-                    .map_err(e)?
-                    .is_some_and(|row| {
-                        row.file_present && cached_row_matches_filter(&row, &active_filter)
-                    })
-                    && !blacklisted
-                    && !current_photo_by_monitor(&conn, &state.app_data_dir)
+                // Revalidate after the decode window under ONE DB-lock scope: reload the
+                // current filter from the same locked connection used for the eligibility
+                // checks (blacklisted, evicted, assigned elsewhere), so the filter cannot
+                // change between the reload and the checks. Nothing is committed here yet:
+                // history/assignment are recorded only after the photo actually shows
+                // (below), so a failed show never enters history.
+                let eligible = {
+                    let conn = state.db.lock();
+                    let (_, mut post_filter, _) =
+                        truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
+                    post_filter.image_width = active_filter.image_width;
+                    post_filter.required_orientation = active_filter.required_orientation.clone();
+                    active_filter = post_filter;
+                    let blacklisted: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                            rusqlite::params![chosen.id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(false);
+                    get_cached_photo(&conn, &chosen.id)
                         .map_err(e)?
-                        .values()
-                        .flatten()
-                        .any(|shown| shown.id == chosen.id);
+                        .is_some_and(|row| {
+                            row.file_present && cached_row_matches_filter(&row, &active_filter)
+                        })
+                        && !blacklisted
+                        && !current_photo_by_monitor(&conn, &state.app_data_dir)
+                            .map_err(e)?
+                            .values()
+                            .flatten()
+                            .any(|shown| shown.id == chosen.id)
+                };
                 if !eligible {
                     tracing::warn!(
                         "{} became ineligible during decode; skipping for {mid}",
                         chosen.id
                     );
-                    drop(conn);
                     displayed_ids.push(chosen.id.clone());
                     attempts += 1;
                     if attempts < MAX_DECODE_ATTEMPTS {
@@ -882,11 +914,45 @@ async fn rotate_photo_targets(
                     }
                     continue;
                 }
-                mark_photo_shown(&mut conn, &chosen.id).map_err(e)?;
-                assign_photo_to_monitor(&conn, mid, &chosen.id).map_err(e)?;
+            }
+            // Show first; only a successful show is recorded as shown (history rule).
+            state.show_prepared(app, mid, &chosen, decoded)?;
+            {
+                // Record under one lock, re-checking eligibility at commit time (the show
+                // took time): a photo blacklisted/evicted/filtered out meanwhile is not
+                // marked shown or assigned.
+                let mut conn = state.db.lock();
+                let (_, mut now_filter, _) =
+                    truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
+                now_filter.image_width = active_filter.image_width;
+                now_filter.required_orientation = active_filter.required_orientation.clone();
+                let blacklisted: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                        rusqlite::params![chosen.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                let still_eligible = !blacklisted
+                    && get_cached_photo(&conn, &chosen.id)
+                        .map_err(e)?
+                        .is_some_and(|row| {
+                            row.file_present && cached_row_matches_filter(&row, &now_filter)
+                        });
+                if still_eligible {
+                    if let Err(err) = mark_photo_shown(&mut conn, &chosen.id) {
+                        tracing::warn!("photo {} shown but not recorded: {err}", chosen.id);
+                    } else if let Err(err) = assign_photo_to_monitor(&conn, mid, &chosen.id) {
+                        tracing::warn!("photo {} shown but assignment failed: {err}", chosen.id);
+                    }
+                } else {
+                    tracing::warn!(
+                        "photo {} became ineligible after showing; not recording it",
+                        chosen.id
+                    );
+                }
             }
             displayed_ids.push(chosen.id.clone());
-            state.show_prepared(app, mid, &chosen, decoded)?;
             last_applied_item = Some(chosen);
         }
         refill_needed |= needs_deck_refill(
@@ -1167,8 +1233,17 @@ pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
+    // RAII (mirrors `RefillingGuard`): reset the flag on drop too, so a panic or an aborted
+    // retry task cannot leave `RUNNING` stuck true and disable retries for the whole run.
+    struct RetryGuard;
+    impl Drop for RetryGuard {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::Release);
+        }
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _guard = RetryGuard;
         let mut wait = std::time::Duration::from_secs(20);
         for _ in 0..8 {
             tokio::time::sleep(wait).await;
@@ -1182,7 +1257,6 @@ pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
                 }
             }
         }
-        RUNNING.store(false, Ordering::Release);
     });
 }
 
@@ -1392,6 +1466,17 @@ pub async fn photo_set_favorite(
 ) -> Result<(), String> {
     {
         let conn = state.db.lock();
+        // Fail loudly on a stale id instead of silently updating zero rows: the photo must
+        // exist, and favoriting requires its file to actually be present (unfavoriting an
+        // evicted photo is always allowed).
+        let row = get_cached_photo(&conn, &photo_id)
+            .map_err(e)?
+            .ok_or_else(|| format!("Photo '{photo_id}' is not in the cache"))?;
+        if favorite && !row.file_present {
+            return Err(format!(
+                "Photo '{photo_id}' is not downloaded; cannot favorite it"
+            ));
+        }
         set_favorite(&conn, &photo_id, favorite).map_err(e)?;
     }
     state.emit_status(&app);
@@ -1445,11 +1530,26 @@ pub async fn photo_apply_favorite(
             ));
         }
         crate::db::set_monitor_source(&tx, &monitor_id, &WallpaperSource::PhotoApi)?;
-        mark_photo_shown_in_transaction(&tx, &photo_id).map_err(e)?;
-        assign_photo_to_monitor(&tx, &monitor_id, &photo_id).map_err(e)?;
         tx.commit().map_err(e)?;
     }
+    // Show first, record second (history rule): marking shown/assigning before a
+    // successful show would leave history claiming a photo that never reached the screen
+    // if `show_prepared` fails.
     state.show_prepared(&app, &monitor_id, &item, decoded)?;
+    {
+        let mut conn = state.db.lock();
+        let tx = conn.transaction().map_err(e)?;
+        let still_available = get_cached_photo(&tx, &photo_id)
+            .map_err(e)?
+            .is_some_and(|photo| photo.file_present && photo.is_favorite);
+        if still_available {
+            mark_photo_shown_in_transaction(&tx, &photo_id).map_err(e)?;
+            assign_photo_to_monitor(&tx, &monitor_id, &photo_id).map_err(e)?;
+            tx.commit().map_err(e)?;
+        } else {
+            tracing::warn!("favorite {photo_id} showed but became unavailable before recording");
+        }
+    }
     crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
     state.emit_status(&app);
     Ok(())
@@ -1499,12 +1599,16 @@ pub async fn photo_blacklist_and_skip(
                 let unchanged = generation_before.is_some()
                     && app_state.host.monitor(&mid).map(|rt| rt.generation) == generation_before;
                 if unchanged {
+                    // `Photo { path: None }`, not `None`: `empty_photo_displays` only finds
+                    // Photo-API displays still waiting for a photo, so an `ActiveRuntime::None`
+                    // clear would be invisible to the recovery refill forever.
                     app_state.host.set_runtime(
                         &mid,
-                        crate::host::ActiveRuntime::None,
+                        crate::host::ActiveRuntime::Photo { path: None },
                         crate::models::UniversalAdjustments::default(),
                         false,
                     );
+                    retry_empty_displays_later(&app);
                 }
             }
         }
@@ -1577,7 +1681,22 @@ pub async fn photo_clear_cache(
         if !claimed {
             continue;
         }
-        let _ = tokio::task::spawn_blocking(move || remove_cached_photo_files(&full_path)).await;
+        let path = full_path.clone();
+        let removed = tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
+        if removed.is_err() || full_path.exists() {
+            // Removal failed (locked file, permission, panic): restore the row like the
+            // camera-settings drop does, instead of orphaning the bytes on disk with the
+            // row permanently claiming the file is gone. The next clear retries it.
+            let conn = state.db.lock();
+            let _ = conn.execute(
+                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1",
+                rusqlite::params![id],
+            );
+            tracing::warn!(
+                "photo_clear_cache: could not remove {}; restored its cache row",
+                full_path.display()
+            );
+        }
     }
 
     state.emit_status(&app);

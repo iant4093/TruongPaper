@@ -19,7 +19,11 @@ export const PhotoTransitionControls: React.FC = () => {
   const typeOptions = (Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const);
   const seconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
   const updateSettings = useAppStore((s) => s.updateSettings);
-  const nearest = TRANSITION_LENGTHS.reduce((best, [s]) => (Math.abs(s - seconds) < Math.abs(best - seconds) ? s : best), 1);
+  // Show the exact current value (as a custom option) instead of snapping the picker
+  // to the nearest preset while the stored duration is something else (e.g. 1.2s).
+  const lengthOptions: ReadonlyArray<readonly [number, string]> = TRANSITION_LENGTHS.some(([s]) => s === seconds)
+    ? TRANSITION_LENGTHS
+    : [...TRANSITION_LENGTHS, [seconds, `${seconds} s (custom)`] as const];
   return (
     <div className="playlist-editor-row">
       <div className="settings-field">
@@ -30,7 +34,7 @@ export const PhotoTransitionControls: React.FC = () => {
       </div>
       <div className="settings-field">
         <span>Effect length</span>
-        <Dropdown<number> label="Photo effect length" value={nearest} options={TRANSITION_LENGTHS}
+        <Dropdown<number> label="Photo effect length" value={seconds} options={lengthOptions}
           onChange={(transitionDurationSeconds) => void saved(updateSettings({ transitionDurationSeconds }))} />
       </div>
     </div>
@@ -45,9 +49,15 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setPhotoFilter = useAppStore((s) => s.setPhotoFilter);
   // The derived status flag is forced in All/Featured modes; remember the albums-mode
-  // preference so switching modes does not overwrite it with the derived value.
+  // preference so switching modes does not overwrite it with the derived value. Only
+  // sync while already in albums mode: entering albums from All/Featured would
+  // otherwise overwrite the remembered preference with that mode's derived flag.
   const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState(featuredOnly);
-  useEffect(() => { if (mode === 'albums') setAlbumsFeaturedOnly(featuredOnly); }, [mode, featuredOnly]);
+  const prevModeRef = useRef(mode);
+  useEffect(() => {
+    if (mode === 'albums' && prevModeRef.current === 'albums') setAlbumsFeaturedOnly(featuredOnly);
+    prevModeRef.current = mode;
+  }, [mode, featuredOnly]);
   const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
   const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
@@ -98,10 +108,18 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const [draft, setDraft] = useState<Playlist>(playlist);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  const playlistRef = useRef(playlist);
+  playlistRef.current = playlist;
+  const pendingResetRef = useRef(false);
   // A different playlist, or a save from elsewhere, resets the form — but never while a
   // save is in flight: the store publishing the saved copy mid-flight would discard
-  // edits made after the save started. The saved draft wins; the reset applies after.
-  useEffect(() => { if (!savingRef.current) setDraft(playlist); }, [playlist]);
+  // edits made after the save started. Suppressing the reset outright would lose that
+  // publish entirely, so it is deferred and applied once the save settles.
+  useEffect(() => {
+    if (savingRef.current) { pendingResetRef.current = true; return; }
+    pendingResetRef.current = false;
+    setDraft(playlist);
+  }, [playlist]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(playlist);
 
   const save = async () => {
@@ -110,7 +128,11 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     setSaving(true);
     try { await savePlaylist(draft); toast.success(`Saved “${draft.name}”`); }
     catch (err) { toast.error(err, 'Could not save the playlist'); }
-    finally { savingRef.current = false; setSaving(false); }
+    finally {
+      savingRef.current = false;
+      setSaving(false);
+      if (pendingResetRef.current) { pendingResetRef.current = false; setDraft(playlistRef.current); }
+    }
   };
   const remove = async () => {
     if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
@@ -133,7 +155,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
         <button type="button" className="button button-primary" disabled={!dirty || saving || !playlistIsValid(draft)} onClick={() => void save()}>
           {saving ? 'Saving…' : 'Save changes'}
         </button>
-        {dirty && <button type="button" className="button" onClick={() => setDraft(playlist)}>Undo changes</button>}
+        {dirty && <button type="button" className="button" disabled={saving} onClick={() => setDraft(playlist)}>Undo changes</button>}
       </div>
       <button type="button" className="button" onClick={onMore}>All playlists…</button>
       <div className="inspector-danger">

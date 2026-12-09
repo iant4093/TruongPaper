@@ -16,6 +16,14 @@ import { readFileSync } from 'node:fs';
 export const DEPOTDOWNLOADER_VERSION = '3.4.0';
 
 /**
+ * SHA-256 of the GPLv2 LICENSE text at the pinned DepotDownloader tag
+ * (raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_3.4.0/LICENSE).
+ * The bundler verifies the bundled copy against this digest instead of
+ * accepting any non-empty file as the license.
+ */
+export const DEPOTDOWNLOADER_LICENSE_SHA256 = '8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643';
+
+/**
  * @typedef {object} DepotDownloaderPin
  * @property {string} zipName
  * @property {string} zipSha256
@@ -71,7 +79,9 @@ export function hostTargetTriple(platform = process.platform, arch = process.arc
  * @returns {DepotDownloaderPin}
  */
 export function pinForTarget(target) {
-  const pin = target ? ASSETS_BY_TARGET[target] : undefined;
+  // Object.hasOwn, not a truthiness read: 'constructor'/'__proto__'/'toString'
+  // would otherwise resolve through Object.prototype and pass as a pinned target.
+  const pin = target && Object.hasOwn(ASSETS_BY_TARGET, target) ? ASSETS_BY_TARGET[target] : undefined;
   if (!pin) {
     throw new Error(
       `DepotDownloader sidecar is not configured for target: ${target ?? '(unknown)'} ` +

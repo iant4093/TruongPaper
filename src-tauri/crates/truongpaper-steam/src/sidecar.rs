@@ -267,7 +267,7 @@ pub async fn pump_stdout<R, W>(
     mut stdout: R,
     event_tx: &mpsc::Sender<SidecarEvent>,
     password: Option<&str>,
-    stdin: &Mutex<W>,
+    stdin: &Mutex<Option<W>>,
 ) -> std::io::Result<Option<&'static str>>
 where
     R: AsyncRead + Unpin,
@@ -303,9 +303,11 @@ where
                 line.extend_from_slice(pw.as_bytes());
                 line.push(b'\n');
                 {
-                    let mut w = stdin.lock().await;
-                    let _ = w.write_all(&line).await;
-                    let _ = w.flush().await;
+                    let mut guard = stdin.lock().await;
+                    if let Some(w) = guard.as_mut() {
+                        let _ = w.write_all(&line).await;
+                        let _ = w.flush().await;
+                    }
                 }
                 line.fill(0);
                 password_sent = true;
@@ -332,10 +334,16 @@ where
 
 /// Closes the child's stdin so a child blocked reading a code/password gets EOF and can
 /// exit instead of holding the run open after the prompt can no longer be answered.
-async fn shutdown_stdin<W: AsyncWrite + Unpin>(stdin: &Mutex<W>) {
-    let mut w = stdin.lock().await;
-    let _ = w.flush().await;
-    let _ = w.shutdown().await;
+/// The handle is taken out and DROPPED: `AsyncWrite::shutdown` is a no-op for
+/// `ChildStdin` on some platforms, so only dropping the handle closes the FD and
+/// delivers EOF to the child.
+async fn shutdown_stdin<W: AsyncWrite + Unpin>(stdin: &Mutex<Option<W>>) {
+    let taken = stdin.lock().await.take();
+    if let Some(mut w) = taken {
+        let _ = w.flush().await;
+        let _ = w.shutdown().await;
+        drop(w);
+    }
 }
 
 /// Reads `stderr` in raw chunks. On a 2FA prompt, emits `Need2Fa`, waits for a code on
@@ -343,7 +351,7 @@ async fn shutdown_stdin<W: AsyncWrite + Unpin>(stdin: &Mutex<W>) {
 /// is never emitted (nobody can answer it); stdin is shut down so the child unblocks.
 pub async fn pump_stderr<R, W>(
     mut stderr: R,
-    stdin: &Mutex<W>,
+    stdin: &Mutex<Option<W>>,
     two_fa_rx: &mut mpsc::Receiver<String>,
     event_tx: &mpsc::Sender<SidecarEvent>,
     codes_enabled: bool,
@@ -355,6 +363,11 @@ where
     let mut scanner = StderrPromptScanner::new();
     let mut failure = None;
     let mut buf = [0u8; 1024];
+    // Once prompting is over (no codes channel, or the code channel closed), this pump
+    // keeps DRAINING stderr until EOF instead of returning early: `drive_streams` joins
+    // this pump with the stdout pump, so an early return would leave a chatty child
+    // blocked on a full stderr pipe (never finishing stdout) until the run timeout.
+    let mut drain_only = false;
     loop {
         let n = match stderr.read(&mut buf).await {
             Ok(0) | Err(_) => break,
@@ -368,20 +381,27 @@ where
             failure = download_failure(&String::from_utf8_lossy(&scanner.window));
         }
         let Some(mut prompt) = prompt else { continue };
+        if drain_only {
+            // Prompting is disabled for the rest of the run; the chunk above was only
+            // scanned for failure text. Keep draining until EOF.
+            continue;
+        }
         if !codes_enabled {
             // No codes channel: emitting Need2Fa would strand the UI prompt with nobody
             // able to answer, and the open stdin would block the child forever.
             shutdown_stdin(stdin).await;
-            break;
+            drain_only = true;
+            continue;
         }
         // A prompt detected in interim output while waiting for a code is handled next,
         // not discarded with the scanner window.
         let mut stop_all = false;
+        let mut interim_prompts: std::collections::VecDeque<TwoFaPrompt> =
+            std::collections::VecDeque::new();
         'prompt: loop {
             // Wait for a valid code from the UI. Invalid codes re-prompt instead of wedging the
             // pump (the child is blocked waiting for input and may print nothing more).
             let mut code = None;
-            let mut interim_prompt: Option<TwoFaPrompt> = None;
             loop {
                 let _ = event_tx
                     .send(SidecarEvent::Need2Fa {
@@ -403,7 +423,9 @@ where
                                         download_failure(&String::from_utf8_lossy(&buf[..n]))
                                     });
                                     if let Some(p) = scanner.push(&buf[..n]) {
-                                        interim_prompt = Some(p);
+                                        // Queue FIFO: a second interim prompt must not
+                                        // overwrite (and lose) the first unconsumed one.
+                                        interim_prompts.push_back(p);
                                     }
                                     if failure.is_none() {
                                         failure = download_failure(
@@ -427,11 +449,16 @@ where
             match code {
                 Some(code) => {
                     let line = format!("{code}\n");
-                    let mut w = stdin.lock().await;
-                    let _ = w.write_all(line.as_bytes()).await;
-                    let _ = w.flush().await;
-                    drop(w);
-                    if let Some(next) = interim_prompt.take() {
+                    {
+                        let mut guard = stdin.lock().await;
+                        if let Some(w) = guard.as_mut() {
+                            let _ = w.write_all(line.as_bytes()).await;
+                            let _ = w.flush().await;
+                        }
+                    }
+                    // Emit the oldest queued interim prompt next; each queued prompt is
+                    // popped exactly once, never re-emitted after consumption.
+                    if let Some(next) = interim_prompts.pop_front() {
                         prompt = next;
                         continue 'prompt;
                     }
@@ -445,36 +472,124 @@ where
             }
         }
         if stop_all {
-            break;
+            // The code channel closed (or stderr hit EOF while waiting): stop prompting
+            // but keep draining stderr until EOF so the stdout pump (joined with this
+            // one) is never starved by a full stderr pipe. At a real EOF the next read
+            // above returns 0 and ends the loop.
+            drain_only = true;
         }
     }
     failure
+}
+
+/// Descendant pids of `root` on Windows (CIM process list), snapshot while the leader
+/// is alive (or just after its exit, when orphans still carry its pid as parent):
+/// `taskkill /T` cannot walk the tree once the leader is gone, so the descendants are
+/// enumerated here and killed individually by the caller.
+#[cfg(windows)]
+fn sidecar_descendant_pids(root: u32) -> Vec<u32> {
+    let Ok(output) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Csv -NoTypeInformation",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for line in text.lines().skip(1) {
+        let mut parts = line.split(',');
+        let parse_num = |s: Option<&str>| -> Option<u32> {
+            s.and_then(|v| v.trim().trim_matches('"').trim().parse::<u32>().ok())
+        };
+        let (Some(child), Some(parent)) = (parse_num(parts.next()), parse_num(parts.next())) else {
+            continue;
+        };
+        children.entry(parent).or_default().push(child);
+    }
+    let mut descendants = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = children.get(&root).cloned().unwrap_or_default();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) || pid == root {
+            continue;
+        }
+        descendants.push(pid);
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    descendants
 }
 
 /// Kills a process group by the pgid captured right after spawn (on Unix the sidecar is
 /// spawned as a group leader, so pgid == pid; captured eagerly because `Child::id()` is
 /// `None` after the leader has been reaped). The kill result is checked and logged, not
 /// discarded. On Windows there is no process group, so the whole tree under the pid goes.
+///
+/// `pid` is the leader pid for the Unix fallback / the Windows tree root. Callers pass
+/// `Some` only while the leader is still our unreaped child (verified via `Child::id()`
+/// or the not-yet-reaped abort guard): after `wait()` reaps it the pid could have been
+/// reused by an unrelated process, so the post-reap drain path passes `None` and relies
+/// on the group kill (Unix) / descendant snapshot (Windows) instead.
 fn kill_process_group(pgid: Option<u32>, pid: Option<u32>) {
-    #[cfg(not(windows))]
-    let _ = pid;
     #[cfg(unix)]
-    if let Some(group) = pgid {
-        match std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{group}")])
-            .status()
-        {
-            Ok(status) if status.success() => return,
-            Ok(status) => {
-                tracing::warn!("sidecar process-group kill exited with {status}");
+    {
+        let mut group_killed = false;
+        if let Some(group) = pgid {
+            match std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{group}")])
+                .status()
+            {
+                Ok(status) if status.success() => group_killed = true,
+                Ok(status) => {
+                    tracing::warn!("sidecar process-group kill exited with {status}");
+                }
+                Err(err) => {
+                    tracing::warn!("could not run kill for sidecar process group: {err}");
+                }
             }
-            Err(err) => {
-                tracing::warn!("could not run kill for sidecar process group: {err}");
+        }
+        if !group_killed {
+            // Fallback: the group kill can miss when the child has not run its
+            // pre-exec `setpgid` yet (no such group), so SIGKILL the leader pid
+            // directly. Only attempted with a verified still-ours `pid` (see above).
+            if let Some(leader) = pid {
+                match std::process::Command::new("kill")
+                    .args(["-KILL", &leader.to_string()])
+                    .status()
+                {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        tracing::warn!("sidecar leader kill exited with {status}");
+                    }
+                    Err(err) => {
+                        tracing::warn!("could not run kill for sidecar leader: {err}");
+                    }
+                }
             }
         }
     }
     #[cfg(windows)]
     if let Some(target) = pid.or(pgid) {
+        // Snapshot descendants while they are still reachable through the leader pid,
+        // then kill each individually before the tree kill: a dead leader's
+        // `taskkill /T` alone cannot reach orphaned descendants.
+        for descendant in sidecar_descendant_pids(target) {
+            if let Err(err) = std::process::Command::new("taskkill")
+                .args(["/PID", &descendant.to_string(), "/F"])
+                .status()
+            {
+                tracing::warn!("could not run taskkill for sidecar descendant: {err}");
+            }
+        }
         match std::process::Command::new("taskkill")
             .args(["/PID", &target.to_string(), "/T", "/F"])
             .status()
@@ -488,6 +603,8 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>) {
             }
         }
     }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (pgid, pid);
 }
 
 /// Kills the child (and its whole spawned tree/group) so descendants holding inherited
@@ -535,7 +652,10 @@ where
     tokio::select! {
         res = &mut streams => (res, None),
         waited = child.wait() => {
-            kill_process_group(pgid, pgid);
+            // The leader is reaped now: do not SIGKILL its pid directly (it may have
+            // been reused). The group kill (Unix) / descendant snapshot (Windows,
+            // keyed by the same captured pid) reach any surviving descendants.
+            kill_process_group(pgid, None);
             let drained = (&mut streams).await;
             (drained, Some(waited))
         }
@@ -575,7 +695,7 @@ where
     E: AsyncRead + Unpin,
     I: AsyncWrite + Unpin,
 {
-    let stdin = Mutex::new(stdin);
+    let stdin = Mutex::new(Some(stdin));
     let (out, err) = tokio::join!(
         pump_stdout(stdout, event_tx, password, &stdin),
         pump_stderr(stderr, &stdin, two_fa_rx, event_tx, codes_enabled)
@@ -723,8 +843,8 @@ pub async fn run_depot_downloader_sidecar(
 mod tests {
     use super::*;
 
-    fn sink() -> Mutex<tokio::io::Sink> {
-        Mutex::new(tokio::io::sink())
+    fn sink() -> Mutex<Option<tokio::io::Sink>> {
+        Mutex::new(Some(tokio::io::sink()))
     }
 
     const TOTP: &str =
@@ -843,11 +963,11 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(8);
         let (code_tx, mut code_rx) = mpsc::channel(1);
         code_tx.send(" 123456 ".to_string()).await.unwrap();
-        let stdin = Mutex::new(Vec::<u8>::new());
+        let stdin = Mutex::new(Some(Vec::<u8>::new()));
 
         pump_stderr(TOTP.as_bytes(), &stdin, &mut code_rx, &event_tx, true).await;
 
-        assert_eq!(*stdin.lock().await, b"123456\n");
+        assert_eq!(stdin.lock().await.as_deref(), Some(b"123456\n".as_slice()));
         match event_rx.recv().await.unwrap() {
             SidecarEvent::Need2Fa { kind, .. } => assert_eq!(kind, "totp"),
             other => panic!("unexpected event {other:?}"),
@@ -858,9 +978,9 @@ mod tests {
     async fn pump_stderr_stops_when_stderr_closes_while_waiting_for_code() {
         let (event_tx, _event_rx) = mpsc::channel(8);
         let (_code_tx, mut code_rx) = mpsc::channel::<String>(1); // sender kept alive, never used
-        let stdin = Mutex::new(Vec::<u8>::new());
+        let stdin = Mutex::new(Some(Vec::<u8>::new()));
         pump_stderr(EMAIL.as_bytes(), &stdin, &mut code_rx, &event_tx, true).await;
-        assert!(stdin.lock().await.is_empty());
+        assert!(stdin.lock().await.as_ref().is_none_or(|v| v.is_empty()));
     }
 
     #[tokio::test]
@@ -937,7 +1057,7 @@ mod tests {
     async fn password_prompt_is_answered_on_stdin_across_split_chunks() {
         let (mut producer, reader) = tokio::io::duplex(64);
         let (events, _rx) = mpsc::channel(8);
-        let stdin = Mutex::new(Vec::<u8>::new());
+        let stdin = Mutex::new(Some(Vec::<u8>::new()));
         let pump = async { pump_stdout(reader, &events, Some("hunter2"), &stdin).await };
         let feed = async {
             producer
@@ -956,7 +1076,7 @@ mod tests {
         let (res, ()) = tokio::join!(pump, feed);
         // The prompt was consumed, so it is not misreported as a missing session.
         assert_eq!(res.unwrap(), None);
-        assert_eq!(*stdin.lock().await, b"hunter2\n");
+        assert_eq!(stdin.lock().await.as_deref(), Some(b"hunter2\n".as_slice()));
     }
 
     #[tokio::test]
@@ -970,12 +1090,12 @@ mod tests {
     #[tokio::test]
     async fn password_is_sent_only_once() {
         let (events, _rx) = mpsc::channel(8);
-        let stdin = Mutex::new(Vec::<u8>::new());
+        let stdin = Mutex::new(Some(Vec::<u8>::new()));
         let out = b"Enter account password for \"ian\": \nEnter account password for \"ian\": ";
         let failure = pump_stdout(&out[..], &events, Some("pw"), &stdin)
             .await
             .unwrap();
-        assert_eq!(*stdin.lock().await, b"pw\n");
+        assert_eq!(stdin.lock().await.as_deref(), Some(b"pw\n".as_slice()));
         assert!(failure.is_some());
     }
 

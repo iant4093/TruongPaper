@@ -37,7 +37,9 @@ export const ToggleRow: React.FC<{ label: string; description?: string; checked:
   useEffect(() => {
     const wasDisabled = wasDisabledRef.current;
     wasDisabledRef.current = disabled;
-    if (wasDisabled && !disabled && hadFocusRef.current) inputRef.current?.focus();
+    // Only reclaim focus when it was actually lost to the disabled state (focus on
+    // <body>): if the user has since moved focus elsewhere, stealing it back is wrong.
+    if (wasDisabled && !disabled && hadFocusRef.current && document.activeElement === document.body) inputRef.current?.focus();
   }, [disabled]);
   return (
     <label className="toggle-row">
@@ -59,6 +61,9 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
     if (!wasDisabled || disabled) return;
     const wanted = pendingRefocusRef.current;
     if (wanted === null) return;
+    // Same rule as ToggleRow: only reclaim focus lost to the disabled state. Focus that
+    // has moved elsewhere in the meantime stays where the user put it.
+    if (document.activeElement !== document.body) { pendingRefocusRef.current = null; return; }
     const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(wanted) : wanted.replace(/["\\]/g, '\\$&');
     containerRef.current?.querySelector<HTMLElement>(`[data-segment-value="${escaped}"]`)?.focus();
   }, [disabled]);

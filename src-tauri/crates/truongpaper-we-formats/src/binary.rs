@@ -95,6 +95,18 @@ pub struct PkgArchive {
     pub entries: HashMap<String, PkgEntry>,
 }
 
+/// Canonical `.pkg` index key: `/`-separated, lower-cased, with empty and `.`
+/// segments collapsed — the same normalization VFS lookups apply to the requested
+/// path, so `./a//b` in the archive and `a/b` from a caller meet at one key.
+pub(crate) fn normalize_pkg_key(path: &str) -> String {
+    path.replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_lowercase()
+}
+
 pub fn parse_pkg_index<R: Read + Seek>(reader: &mut R) -> IoResult<PkgArchive> {
     let magic = reader.read_string_i32_size(32)?;
     if !magic.starts_with("PKGV") {
@@ -145,7 +157,7 @@ pub fn parse_pkg_index<R: Read + Seek>(reader: &mut R) -> IoResult<PkgArchive> {
             )));
         }
         entries.insert(
-            full_path.to_lowercase(),
+            normalize_pkg_key(&full_path),
             PkgEntry {
                 full_path,
                 offset,
@@ -393,6 +405,21 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
             )));
         }
     }
+    // The image dims are the visible content inside the (padded) texture dims, so
+    // they can never legitimately exceed them: a larger image dim would make the
+    // UV scale > 1 and sample outside the texture.
+    if header.texture_width > 0 && header.image_width > header.texture_width {
+        return Err(invalid(format!(
+            "TEX image_width {} exceeds texture_width {}",
+            header.image_width, header.texture_width
+        )));
+    }
+    if header.texture_height > 0 && header.image_height > header.texture_height {
+        return Err(invalid(format!(
+            "TEX image_height {} exceeds texture_height {}",
+            header.image_height, header.texture_height
+        )));
+    }
 
     let container_magic = r.read_n_string(16)?;
     let image_count = read_count(&mut r, "image")?;
@@ -402,7 +429,7 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
         )));
     }
     let mut budget_left = total_budget;
-    let (container_version, free_image_format) = read_container(&mut r, &container_magic)?;
+    let (container_version, mut free_image_format) = read_container(&mut r, &container_magic)?;
 
     let mut images = Vec::with_capacity(image_count.min(1024));
     for _ in 0..image_count {
@@ -494,6 +521,20 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
         images.push(mipmaps);
     }
 
+    // TEXB0003 carries no video flag, and its raw format value 35 is overloaded
+    // (MP4 or WEBP, exactly like the flagged TEXB0004 case). Sniff the first
+    // payload: an ISO-BMFF `ftyp` box means MP4, anything else is a WEBP image —
+    // routing a WEBP to the video path would lose the picture.
+    if container_version == 3 && free_image_format == FIF_MP4 {
+        let ftyp = images
+            .first()
+            .and_then(|mips| mips.first())
+            .is_some_and(|m| m.raw_bytes.get(4..8) == Some(b"ftyp".as_slice()));
+        if !ftyp {
+            free_image_format = FIF_WEBP;
+        }
+    }
+
     // Animated sprite sheet frames when IsGif flag (4) is set.
     let sprite_frames = if (header.flags & tex_flags::IS_GIF) != 0 {
         let texs_magic = r.read_n_string(16)?;
@@ -583,15 +624,13 @@ pub fn decode_tex_mipmap_to_rgba8(
             "FIF_MP4 textures carry video and cannot be decoded to RGBA8",
         ));
     }
-    // Legacy TEXB0003 exports carry MP4 payloads with FIF_UNKNOWN; an ISO-BMFF `ftyp`
-    // box at the payload start identifies them here (the flag-aware check lives in
-    // `decode_parsed_tex_mipmap_to_rgba8`/`ParsedTex::is_mp4`).
-    if free_image_format == FIF_UNKNOWN && mipmap.raw_bytes.get(4..8) == Some(b"ftyp".as_slice()) {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            "MP4 textures carry video and cannot be decoded to RGBA8",
-        ));
-    }
+    // NOTE: no `ftyp` sniff here. The flag-aware MP4 check lives in
+    // `decode_parsed_tex_mipmap_to_rgba8`/`ParsedTex::is_mp4` (header video flag +
+    // `ftyp`); this bare entry point has no header/flag info, and sniffing `ftyp`
+    // alone would override that decision — an unflagged raw texture whose pixel
+    // data happens to contain `ftyp` at bytes 4..8 is not a video. Callers that
+    // bypass `decode_parsed_tex_mipmap_to_rgba8` must consult `ParsedTex::is_mp4`
+    // themselves (the renderer does).
 
     // 1. Embedded standard image container (PNG / JPEG / BMP / GIF / WEBP).
     if free_image_format != FIF_UNKNOWN {

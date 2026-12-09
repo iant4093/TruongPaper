@@ -31,16 +31,47 @@ pub const VIDEO_HOST_PAGE: &str = "__video_host__.html";
 /// [`VIDEO_HOST_PAGE`] at the root, for the protocol/VFS layer to serve from the
 /// built-in copy before any wallpaper file of the same name.
 pub fn is_reserved_video_host_path(request_path: &str) -> bool {
-    let path = request_path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .replace('\\', "/");
-    let segments: Vec<&str> = path
+    let raw = request_path.split(['?', '#']).next().unwrap_or("");
+    // Percent-decode before comparing: `%5f%5fvideo_host%5f%5f.html`, `%2e` dots
+    // and encoded separators must not slip a reserved-name request past the
+    // predicate (the protocol layer serving it may decode afterwards).
+    let decoded = percent_decode(raw).replace('\\', "/");
+    let segments: Vec<String> = decoded
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
+        // Strip an NTFS alternate-data-stream suffix (`name.html:$DATA`,
+        // `name.html:stream`): the base file is what would be served.
+        .map(|s| s.split(':').next().unwrap_or(s).to_string())
         .collect();
     segments.len() == 1 && segments[0].eq_ignore_ascii_case(VIDEO_HOST_PAGE)
+}
+
+/// Percent-decodes `%XX` sequences (invalid sequences stay literal); the result
+/// is lossy UTF-8.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() + 1 && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn sanitize_bin(v: f32) -> f32 {

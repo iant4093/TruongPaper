@@ -263,9 +263,16 @@ pub fn apply_backup(
             backup.playlists.len()
         );
     }
+    let mut applied_playlists: BTreeSet<String> = BTreeSet::new();
     for p in backup.playlists.iter().take(MAX_IMPORT_PLAYLISTS) {
         match db::save_playlist(conn, p.clone()) {
-            Ok(_) => summary.playlists += 1,
+            // Count distinct applied ids: a backup repeating one playlist id must not
+            // inflate the summary per save.
+            Ok(saved) => {
+                if applied_playlists.insert(saved.playlist_id) {
+                    summary.playlists += 1;
+                }
+            }
             Err(err) => tracing::warn!("backup import: playlist skipped: {err}"),
         }
     }
@@ -303,7 +310,8 @@ pub fn apply_backup(
                     }
                     ok
                 })
-                .map(|(k, v)| (k.clone(), v.clone()))
+                // Store trimmed keys: an untrimmed key would never match a live property.
+                .map(|(k, v)| (k.trim().to_string(), v.clone()))
                 .collect();
             if clean.is_empty() {
                 continue;
@@ -341,7 +349,8 @@ pub fn apply_backup(
                 .properties
                 .iter()
                 .filter(|(key, value)| crate::models::validate_property_update(key, value).is_ok())
-                .map(|(k, v)| (k.clone(), v.clone()))
+                // Store trimmed keys, as in the live property update above.
+                .map(|(k, v)| (k.trim().to_string(), v.clone()))
                 .collect();
             let inserted = conn
                 .execute(
@@ -380,6 +389,7 @@ pub fn apply_backup(
             backup.monitor_sources.len()
         );
     }
+    let mut seen_monitors: BTreeSet<String> = BTreeSet::new();
     for (monitor, source) in backup.monitor_sources.iter().take(MAX_IMPORT_SOURCES) {
         let ok = match source {
             WallpaperSource::PhotoApi | WallpaperSource::None => true,
@@ -387,8 +397,13 @@ pub fn apply_backup(
             WallpaperSource::Playlist { playlist_id } => known_playlists.contains(playlist_id),
         };
         // Store the trimmed id: an untrimmed key would never match a live monitor.
+        // Whitespace-colliding keys (" M1" / "M1 ") dedupe to the first one applied.
         let monitor_id = monitor.trim();
-        if ok && !monitor_id.is_empty() && monitor_id.len() <= 256 {
+        if ok
+            && !monitor_id.is_empty()
+            && monitor_id.len() <= 256
+            && seen_monitors.insert(monitor_id.to_string())
+        {
             db::set_monitor_source(conn, monitor_id, source)?;
             applied_sources.push((monitor_id.to_string(), source.clone()));
         }
@@ -442,9 +457,9 @@ pub fn apply_backup(
         .filter(|id| !id.trim().is_empty() && id.len() <= 256)
         .cloned()
         .collect();
-    truongpaper_core::restore_favorites(conn, &favorite_ids).map_err(s)?;
+    restore_photo_favorites(conn, &favorite_ids)?;
     if let Some(filter) = &backup.photo_filter {
-        truongpaper_core::save_photo_filter(conn, filter.mode, filter.featured_only).map_err(s)?;
+        save_photo_filter_in(conn, filter)?;
     }
 
     let missing: BTreeSet<String> = backup
@@ -456,6 +471,64 @@ pub fn apply_backup(
         .collect();
     summary.missing_workshop_ids = missing.into_iter().collect();
     Ok((summary, applied_sources))
+}
+
+/// [`truongpaper_core::restore_favorites`] that can join a caller's transaction.
+///
+/// The core helper opens its own transaction (`unchecked_transaction` → `BEGIN`), which
+/// fails with "cannot start a transaction within a transaction" when `apply_backup_atomic`
+/// already holds the outer transaction. In that case (detected via `is_autocommit`) the
+/// same writes are made on the passed connection so they participate in — and roll back
+/// with — the outer transaction; in autocommit the core helper is used as-is.
+fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result<(), String> {
+    if favorite_ids.is_empty() || conn.is_autocommit() {
+        return truongpaper_core::restore_favorites(conn, favorite_ids).map_err(s);
+    }
+    // Mirrors core `restore_favorites` (MAX_PENDING_FAVORITES = 10_000 there).
+    const MAX_PENDING_FAVORITES: usize = 10_000;
+    let mut pending: Vec<String> =
+        truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
+            .map_err(s)?
+            .unwrap_or_default();
+    let mut pending_dirty = false;
+    for photo_id in favorite_ids {
+        let updated = conn
+            .execute(
+                "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
+                params![photo_id],
+            )
+            .map_err(s)?;
+        if updated == 0
+            && !pending.iter().any(|id| id == photo_id)
+            && pending.len() < MAX_PENDING_FAVORITES
+        {
+            pending.push(photo_id.clone());
+            pending_dirty = true;
+        }
+    }
+    if pending_dirty {
+        truongpaper_core::set_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES, &pending)
+            .map_err(s)?;
+    }
+    Ok(())
+}
+
+/// [`truongpaper_core::save_photo_filter`] that can join a caller's transaction (see
+/// [`restore_photo_favorites`]): inside a transaction both setting writes go straight to
+/// the passed connection instead of opening a nested one.
+fn save_photo_filter_in(conn: &Connection, filter: &PhotoFilterBackup) -> Result<(), String> {
+    if conn.is_autocommit() {
+        return truongpaper_core::save_photo_filter(conn, filter.mode, filter.featured_only)
+            .map_err(s);
+    }
+    truongpaper_core::set_setting(conn, truongpaper_core::SETTING_FILTER_MODE, &filter.mode)
+        .map_err(s)?;
+    truongpaper_core::set_setting(
+        conn,
+        truongpaper_core::SETTING_FEATURED_ONLY,
+        &filter.featured_only,
+    )
+    .map_err(s)
 }
 
 /// Applies a backup inside one transaction; any error rolls everything back.
@@ -531,8 +604,18 @@ pub fn write_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
         };
         let write = (|| -> std::io::Result<()> {
             file.write_all(contents.as_bytes())?;
+            // Flush the temp file's bytes before the rename, and sync the parent directory
+            // after it (Unix), so a crash cannot leave an empty/renamed-but-lost file.
+            file.sync_all()?;
             drop(file);
-            std::fs::rename(&tmp, target)
+            std::fs::rename(&tmp, target)?;
+            #[cfg(unix)]
+            if let Some(parent) = target.parent() {
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+            }
+            Ok(())
         })();
         if write.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -736,6 +819,11 @@ pub async fn backup_import(
                 ];
                 let mut last_err = String::new();
                 for (label, value, dropped) in attempts {
+                    // A retry that dropped every effective key would send an empty object:
+                    // applying it is a no-op and must not claim `settings = true`.
+                    if value.as_object().is_some_and(|o| o.is_empty()) {
+                        continue;
+                    }
                     match crate::commands::settings::settings_update(
                         app.clone(),
                         app.state(),
@@ -1034,10 +1122,35 @@ mod tests {
         ];
         b.monitor_sources
             .insert("  M1  ".into(), WallpaperSource::PhotoApi);
+        // Whitespace-colliding twin key: must not be applied a second time.
+        b.monitor_sources.insert("M1".into(), WallpaperSource::None);
         let (summary, sources) = apply_backup(&dst, &b).unwrap();
         assert_eq!(summary.favorites, 1, "duplicates count once");
         assert_eq!(sources, vec![("M1".to_string(), WallpaperSource::PhotoApi)]);
         assert!(db::monitor_sources(&dst).unwrap().contains_key("M1"));
+    }
+
+    #[test]
+    fn atomic_import_applies_photo_favorites_and_filter_inside_the_transaction() {
+        // Regression: restore_favorites/save_photo_filter open their own transaction, which
+        // cannot nest inside apply_backup_atomic's — the import must join the outer one.
+        let dst = test_db();
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.photo_favorites = vec!["p1".into()];
+        b.photo_filter = Some(PhotoFilterBackup {
+            mode: truongpaper_core::FilterMode::Albums,
+            featured_only: true,
+        });
+        let (_, sources) = apply_backup_atomic(&dst, &b).unwrap();
+        assert!(sources.is_empty());
+        let restored = truongpaper_core::load_photo_settings(&dst).unwrap();
+        assert_eq!(restored.filter_mode, truongpaper_core::FilterMode::Albums);
+        assert!(restored.featured_only);
+        let pending: Vec<String> =
+            truongpaper_core::get_setting(&dst, truongpaper_core::SETTING_PENDING_FAVORITES)
+                .unwrap()
+                .unwrap_or_default();
+        assert_eq!(pending, vec!["p1".to_string()]);
     }
 
     #[test]

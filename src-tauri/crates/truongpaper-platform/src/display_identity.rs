@@ -8,17 +8,22 @@
 //!
 //! Instead, each active GDI source is mapped (through `QueryDisplayConfig`) to the monitor
 //! connected to it: its device interface path, which encodes the EDID product code and the
-//! connector, and its EDID friendly name ("DELL U2720Q"). Only the panel-identifying part of
-//! the path (`DISPLAY#<manufacturer+product>`, derived from the EDID PnP id already present
-//! in the path; no EDID serial is exposed by `DISPLAYCONFIG_TARGET_DEVICE_NAME`) becomes
-//! the monitor id: the trailing instance/UID segments encode the connector/port/dock the
-//! panel happens to be plugged into and change when it moves, so they are used only as a
-//! tiebreak between two identical panels connected at once.
+//! connector, and its EDID friendly name ("DELL U2720Q"). The monitor id is
+//! `DISPLAY#<manufacturer+product>` (derived from the EDID PnP id already present in the
+//! path; no EDID serial is exposed by `DISPLAYCONFIG_TARGET_DEVICE_NAME`) plus — whenever
+//! the path carries an instance tail — a short hash of that tail, for *every* panel.
+//! Giving identical panels a bare id for the first enumerated and a suffixed id for the
+//! second made both ids swap whenever enumeration reordered, and change the remaining
+//! panel's id when the first was unplugged; suffixing all panels by their own tail keeps
+//! each panel's id independent of enumeration order and of which other identical panel is
+//! connected. Tradeoff: the tail encodes the connector/port/dock, so moving a panel to a
+//! different port/dock changes its id (no serial is exposed to do better).
 //!
 //! Migration note: older builds keyed settings by the full device path
-//! (`DISPLAY#DEL41B8#5&...&UID4352`). Those stored ids no longer match the shortened
-//! base id, so each monitor's saved wallpaper/volume/playlist position is orphaned once
-//! after upgrading and then stays stable across ports/docks thereafter.
+//! (`DISPLAY#DEL41B8#5&...&UID4352`) and a later build by the bare `DISPLAY#DEL41B8` base.
+//! Neither matches the hashed-suffix id, so each monitor's saved
+//! wallpaper/volume/playlist position is orphaned once after upgrading and then stays
+//! stable across reboots, enumeration order and identical-panel (un)plugs.
 //!
 //! On other platforms the OS display name is already stable and is used as is.
 
@@ -63,7 +68,8 @@ pub fn stable_id_from_device_path(path: &str) -> Option<String> {
 }
 
 /// The port-volatile tail of a device path (`5&1d5ab3f3&0&UID4352` for the example in
-/// [`stable_id_from_device_path`]), used only to tell two identical panels apart.
+/// [`stable_id_from_device_path`]): the per-connection discriminator hashed into every
+/// panel's stable id (see [`panel_stable_id`]).
 /// `None` when the path has no such tail.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn volatile_device_path_suffix(path: &str) -> Option<String> {
@@ -79,6 +85,32 @@ fn volatile_device_path_suffix(path: &str) -> Option<String> {
     segments.next()?;
     let rest: Vec<&str> = segments.filter(|s| !s.is_empty()).collect();
     (!rest.is_empty()).then(|| rest.join("#"))
+}
+
+/// FNV-1a (32-bit) as 8 hex digits: a deterministic, dependency-free hash for the
+/// device-path tail (std's `DefaultHasher` would also work, but spelling the hash out
+/// keeps the ids obviously stable across Rust versions).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn tail_hash(tail: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in tail.as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
+/// Stable id for one panel: `base` plus a hash of its own device-path tail, applied
+/// consistently to every panel (identical or not, first enumerated or not) whenever a
+/// tail exists. A panel's id therefore does not depend on enumeration order or on
+/// whether an identical sibling is currently connected. Panels without a tail (or a
+/// fallback base, e.g. the GDI name) keep the bare base.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn panel_stable_id(base: &str, tail: Option<&str>) -> String {
+    match tail.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(tail) => format!("{base}-{}", tail_hash(tail)),
+        None => base.to_string(),
+    }
 }
 
 /// Builds the user-facing names for a list of displays: the friendly name, `Display <n>`
@@ -234,15 +266,24 @@ mod windows_impl {
                     wide(&target.monitorFriendlyDeviceName),
                 )
             };
-            let stable_id = stable_id_from_device_path(&device_path)?;
-            // Two identical panels share the panel base id; only then disambiguate
-            // with the port-volatile tail of the path (instance/UID), and only as a
-            // last resort the volatile GDI name, so ids stay unique in this session.
+            // Per-monitor fallback: one unparsable device path degrades only that
+            // monitor to its (volatile) GDI name instead of failing the whole
+            // identity query for every display.
+            let base_id =
+                stable_id_from_device_path(&device_path).unwrap_or_else(|| gdi_name.clone());
+            // Every panel is suffixed by a hash of its own path tail (when present),
+            // so identical panels never swap ids across enumeration reorders and
+            // unplugging one does not rename the other. Only a pathological tail
+            // collision falls back to the GDI name, keeping ids unique this session.
+            let stable_id = super::panel_stable_id(
+                &base_id,
+                super::volatile_device_path_suffix(&device_path).as_deref(),
+            );
             let stable_id = if out.iter().any(|d| d.stable_id == stable_id) {
-                let tiebreak = super::volatile_device_path_suffix(&device_path)
-                    .map(|suffix| format!("{stable_id}#{suffix}"))
-                    .filter(|c| !out.iter().any(|d| d.stable_id == *c));
-                tiebreak.unwrap_or_else(|| gdi_name.clone())
+                match stable_id_from_device_path(&device_path) {
+                    Some(_) => format!("{stable_id}#{gdi_name}"),
+                    None => stable_id,
+                }
             } else {
                 stable_id
             };
@@ -329,6 +370,30 @@ mod tests {
         );
         assert_eq!(stable_id_from_device_path(""), None);
         assert_eq!(stable_id_from_device_path(r"\\?\"), None);
+    }
+
+    #[test]
+    fn panel_ids_depend_only_on_the_panels_own_tail() {
+        let path_a =
+            r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let path_b = r"\\?\DISPLAY#DEL41B8#4&2&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let id_of = |p: &str| {
+            panel_stable_id(
+                &stable_id_from_device_path(p).unwrap(),
+                volatile_device_path_suffix(p).as_deref(),
+            )
+        };
+        let (a, b) = (id_of(path_a), id_of(path_b));
+        // Identical panels get distinct ids from their own tails alone — neither
+        // depends on enumeration order or on the sibling being connected, so
+        // reordering cannot swap them and unplugging one cannot rename the other.
+        assert_ne!(a, b);
+        assert_eq!(a, id_of(path_a));
+        assert!(a.starts_with("DISPLAY#DEL41B8-"), "{a}");
+        assert!(b.starts_with("DISPLAY#DEL41B8-"), "{b}");
+        // No tail (or a GDI-name fallback base): the bare base is kept.
+        assert_eq!(panel_stable_id("DISPLAY#DEL41B8", None), "DISPLAY#DEL41B8");
+        assert_eq!(panel_stable_id(r"\\.\DISPLAY3", Some("")), r"\\.\DISPLAY3");
     }
 
     #[test]

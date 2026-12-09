@@ -76,10 +76,16 @@ pub fn find_default_steam_roots() -> Vec<PathBuf> {
 const MAX_VDF_DEPTH: usize = 32;
 
 /// Lexical brace-depth scan (string/comment aware); `None` when nesting exceeds the cap.
+/// Conservative comment handling: `//` only starts a comment at a token boundary (start
+/// of input, after whitespace, or after a structural brace), matching where the VDF
+/// parser starts a comment. A `//` inside an unquoted token (e.g. an unquoted path
+/// `D://Steam`) is an ordinary character for this scan, so braces later on that token
+/// are still counted rather than skipped past the depth cap.
 fn vdf_within_depth_limit(vdf_text: &str) -> bool {
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
+    let mut at_token_boundary = true;
     let mut chars = vdf_text.chars().peekable();
     while let Some(c) = chars.next() {
         if in_string {
@@ -89,27 +95,37 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 escaped = true;
             } else if c == '"' {
                 in_string = false;
+                at_token_boundary = false;
             }
             continue;
         }
         match c {
-            '"' => in_string = true,
-            '/' if chars.peek() == Some(&'/') => {
+            c if c.is_whitespace() => at_token_boundary = true,
+            '"' => {
+                in_string = true;
+                at_token_boundary = false;
+            }
+            '/' if at_token_boundary && chars.peek() == Some(&'/') => {
                 // Line comment: skip to newline.
                 for c2 in chars.by_ref() {
                     if c2 == '\n' {
                         break;
                     }
                 }
+                at_token_boundary = true;
             }
             '{' => {
                 depth += 1;
                 if depth > MAX_VDF_DEPTH {
                     return false;
                 }
+                at_token_boundary = true;
             }
-            '}' => depth = depth.saturating_sub(1),
-            _ => {}
+            '}' => {
+                depth = depth.saturating_sub(1);
+                at_token_boundary = true;
+            }
+            _ => at_token_boundary = false,
         }
     }
     true
@@ -440,20 +456,49 @@ impl PathDebouncer {
 /// watched) at spawn, so libraries/content folders created later get watched too.
 const WATCH_RETRY_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Watches `roots` recursively and sends every changed `project.json` path on
-/// `changed_tx`, debounced by path. Roots missing at spawn are retried periodically
-/// by the watcher thread (a Steam library created after launch still gets watched).
-/// Keep the returned watcher alive to keep watching; dropping `changed_tx`'s receiver
-/// ends the thread (and the real watcher it owns).
-pub fn spawn_workshop_watcher(
-    roots: &[PathBuf],
+/// Keep-alive token for a workshop watcher thread. Dropping it (or calling
+/// [`WorkshopWatcherToken::close`]) signals the thread to exit and joins it, so a
+/// dropped token never leaks the watcher thread. The thread also exits when the
+/// `changed_tx` receiver is gone.
+pub struct WorkshopWatcherToken {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WorkshopWatcherToken {
+    /// Signals the watcher thread to exit and joins it.
+    pub fn close(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WorkshopWatcherToken {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            if std::thread::current().id() != handle.thread().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Re-scans roots on every retry tick: newly appeared content dirs (not just roots
+/// missing at spawn) get watched too.
+fn spawn_workshop_watcher_with_provider<P>(
+    roots_provider: P,
     changed_tx: mpsc::UnboundedSender<PathBuf>,
-) -> anyhow::Result<RecommendedWatcher> {
+) -> anyhow::Result<WorkshopWatcherToken>
+where
+    P: Fn() -> Vec<PathBuf> + Send + 'static,
+{
     let (raw_tx, raw_rx) = std::sync::mpsc::channel::<PathBuf>();
-    let roots = roots.to_vec();
     // The real watcher lives on the debounce thread: only that thread can call
     // `watch(&mut self)` for the periodic retry, and `RecommendedWatcher` cannot be
-    // shared back out. The returned watcher is a keep-alive token for callers.
+    // shared back out. The returned token owns the thread's stop flag + join handle.
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<Event, notify::Error>| {
             if let Ok(event) = res {
@@ -464,19 +509,33 @@ pub fn spawn_workshop_watcher(
         },
         Config::default(),
     )?;
-    std::thread::spawn(move || {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_thread = std::sync::Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
         let mut debouncer = PathDebouncer::default();
-        let mut unwatched: Vec<PathBuf> = roots;
+        let mut watched: HashSet<PathBuf> = HashSet::new();
+        let mut unwatched: Vec<PathBuf> = Vec::new();
         let mut next_retry = Instant::now();
         loop {
-            // Watch any root that has appeared since the last attempt.
+            if stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            // Watch any root that has appeared since the last attempt, re-scanning
+            // the provider so new libraries/content dirs are discovered too.
             if Instant::now() >= next_retry {
                 next_retry = Instant::now() + WATCH_RETRY_INTERVAL;
+                for dir in roots_provider() {
+                    if !watched.contains(&dir) && !unwatched.contains(&dir) {
+                        unwatched.push(dir);
+                    }
+                }
                 let mut still_unwatched = Vec::new();
                 for dir in unwatched.drain(..) {
                     if dir.is_dir() {
                         match watcher.watch(&dir, RecursiveMode::Recursive) {
-                            Ok(()) => {}
+                            Ok(()) => {
+                                watched.insert(dir);
+                            }
                             Err(err) => {
                                 tracing::warn!("failed to watch {}: {err}", dir.display());
                                 still_unwatched.push(dir);
@@ -509,15 +568,32 @@ pub fn spawn_workshop_watcher(
             }
         }
     });
-    // Keep-alive token: the working watcher is owned by the thread above.
-    Ok(RecommendedWatcher::new(|_| {}, Config::default())?)
+    Ok(WorkshopWatcherToken {
+        stop,
+        handle: Some(handle),
+    })
 }
 
-/// Watches every local `steamapps/workshop/content/431960` folder.
+/// Watches `roots` recursively and sends every changed `project.json` path on
+/// `changed_tx`, debounced by path. Roots missing at spawn are retried periodically
+/// by the watcher thread (a Steam library created after launch still gets watched).
+/// Keep the returned token alive to keep watching; dropping it signals the thread to
+/// exit and joins it (dropping `changed_tx`'s receiver also ends the thread).
+pub fn spawn_workshop_watcher(
+    roots: &[PathBuf],
+    changed_tx: mpsc::UnboundedSender<PathBuf>,
+) -> anyhow::Result<WorkshopWatcherToken> {
+    let roots = roots.to_vec();
+    spawn_workshop_watcher_with_provider(move || roots.clone(), changed_tx)
+}
+
+/// Watches every local `steamapps/workshop/content/431960` folder. The watcher thread
+/// re-scans library discovery on every retry, so libraries/content folders created
+/// after launch start being watched too (not just a snapshot of existing dirs).
 pub fn spawn_local_workshop_watcher(
     changed_tx: mpsc::UnboundedSender<PathBuf>,
-) -> anyhow::Result<RecommendedWatcher> {
-    spawn_workshop_watcher(&local_workshop_content_dirs(), changed_tx)
+) -> anyhow::Result<WorkshopWatcherToken> {
+    spawn_workshop_watcher_with_provider(local_workshop_content_dirs, changed_tx)
 }
 
 #[cfg(test)]

@@ -10,6 +10,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 import { GpuPicker } from '../src/components/views/SettingsView';
+import { Dropdown } from '../src/components/Dropdown';
 
 afterEach(() => { cleanup(); invokeMock.mockReset(); });
 
@@ -82,6 +83,68 @@ describe('GpuPicker', () => {
     await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes disabled through while saving: trigger inert and no change emitted', async () => {
+    invokeMock.mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    await act(async () => { render(<GpuPicker value="auto" onChange={onChange} disabled />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' }) as HTMLButtonElement;
+    expect(combo.disabled).toBe(true);
+    await act(async () => { fireEvent.click(combo); });
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('ArrowUp opens at the selected GPU and moves up; Home/End jump to the ends', async () => {
+    invokeMock.mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    await act(async () => { render(<GpuPicker value="auto" onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    combo.focus();
+    const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    // ArrowUp opens (active/enabled at selected = NVIDIA idx 1) then moves up.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
+    expect(highlighted()).toBe(1);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
+    expect(highlighted()).toBe(0);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'End' }); });
+    expect(highlighted()).toBe(1);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Home' }); });
+    expect(highlighted()).toBe(0);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('adapter:AMD Radeon(TM) Graphics');
+  });
+
+  it('type-ahead jumps to the matching GPU label', async () => {
+    invokeMock.mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    await act(async () => { render(<GpuPicker value="adapter:AMD Radeon(TM) Graphics" onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'n' }); });
+    expect(screen.getByRole('listbox', { name: 'Graphics card' })).toBeTruthy();
+    const highlighted = screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    expect(highlighted).toBe(1);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+    expect(onChange).toHaveBeenCalledWith('auto');
+  });
+
+  it('clamps the active option when the option list shrinks under it', async () => {
+    const onChange = vi.fn();
+    const three: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']];
+    const { rerender } = render(<Dropdown label="Test" value="a" options={three} onChange={onChange} />);
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    await act(async () => { fireEvent.keyDown(combo, { key: 'End' }); });
+    expect(screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'))).toBe(2);
+    // Shrink to two options: the active index must clamp instead of pointing past the end.
+    await act(async () => { rerender(<Dropdown label="Test" value="a" options={three.slice(0, 2)} onChange={onChange} />); });
+    expect(screen.getAllByRole('option')).toHaveLength(2);
+    await vi.waitFor(() => expect(screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'))).toBe(1));
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+    expect(onChange).toHaveBeenCalledWith('b');
   });
 
   it('says a one-GPU Mac always uses its GPU', async () => {

@@ -197,7 +197,19 @@ where
                 || obj.contains_key("script")
                 || obj.contains_key("value") =>
         {
-            Some(parse_bound(value, T::default))
+            // A binding whose `value` is missing, explicit null, or wrong-typed is
+            // the field default (`None` for an Option field), not `Some(default)`:
+            // callers apply their own defaults for absent fields (alpha 1.0, visible
+            // true, …), and `T::default()` (0.0/false/"") would silently replace them.
+            match obj.get("value") {
+                Some(v) if !v.is_null() => match serde_json::from_value::<T>(v.clone()) {
+                    Ok(converted) if !is_nonfinite_poison(&converted, v) => {
+                        Some(parse_bound(value, T::default))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
         }
         other => match serde_json::from_value::<T>(other.clone()) {
             Ok(v) if !is_nonfinite_poison(&v, &other) => Some(UserBoundValue::Plain(v)),
@@ -278,8 +290,17 @@ pub fn condition_matches(actual: &serde_json::Value, condition: &str) -> bool {
             }
         }
         serde_json::Value::Bool(b) => {
-            let truthy = matches!(cond, "1" | "true");
-            let falsy = matches!(cond, "0" | "false");
+            // Accept float-string forms too (`"1.0"`/`"0.0"` arrive via `de_condition`
+            // on numeric combo values), plus case-insensitive true/false words.
+            let lowered = cond.to_ascii_lowercase();
+            let truthy = lowered == "true"
+                || lowered
+                    .parse::<f64>()
+                    .is_ok_and(|v| v.is_finite() && v == 1.0);
+            let falsy = lowered == "false"
+                || lowered
+                    .parse::<f64>()
+                    .is_ok_and(|v| v.is_finite() && v == 0.0);
             (*b && truthy) || (!*b && falsy)
         }
         serde_json::Value::Number(n) => match (n.as_f64(), cond.parse::<f64>()) {
@@ -359,7 +380,12 @@ pub fn resolve_bound_bool(bound: &UserBoundValue<bool>, user_props: &UserPropert
                     .and_then(coerce_bool)
                     .unwrap_or(*value),
                 UserConditionSpec::Conditional { name, condition } => {
-                    let Some(actual) = user_prop_value(user_props, name) else {
+                    // Explicit null is "no value": fall back to the binding default,
+                    // aligned with `resolve_bound_value` (null fails conversion there).
+                    // Without this, `condition_matches(null, cond)` reads as false and
+                    // silently overrides a `true` default.
+                    let Some(actual) = user_prop_value(user_props, name).filter(|v| !v.is_null())
+                    else {
                         return *value;
                     };
                     if let Some(expected_cond) = condition {
@@ -401,7 +427,10 @@ pub fn resolve_bound_value<T: Clone + DeserializeOwned + Serialize>(
         } => (key, value),
         UserBoundValue::Bound { value, .. } => return value.clone(),
     };
-    let Some(actual) = user_prop_value(user_props, key) else {
+    // Explicit null user value = no value (binding default wins). Filtering here also
+    // covers `T = serde_json::Value`, where converting null would otherwise succeed
+    // and replace the default with `Value::Null`.
+    let Some(actual) = user_prop_value(user_props, key).filter(|v| !v.is_null()) else {
         return value.clone();
     };
     // Convert, then guard the RESULT: the overflow check is scoped to numeric
@@ -514,12 +543,21 @@ where
     Ok(serde_json::from_value(v).ok())
 }
 
+/// Whole-section tolerance: explicit `null` AND wrong-typed sections (a string where
+/// the `camera` object belongs, an object where `objects` belongs, …) take `T::default()`
+/// instead of aborting the whole scene parse. Fields inside a well-typed section use
+/// their own per-field helpers below (present-null orthogonal dimensions, camera
+/// strings, bound values) so one bad scalar does not discard the whole section.
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
+    T: Default + serde::de::DeserializeOwned,
 {
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+    let v = serde_json::Value::deserialize(deserializer)?;
+    if v.is_null() {
+        return Ok(T::default());
+    }
+    Ok(serde_json::from_value(v).unwrap_or_default())
 }
 
 /// Camera vector strings: null or wrong-typed values take the field default instead of
@@ -541,6 +579,34 @@ macro_rules! string_default_field {
 string_default_field!(de_camera_center, "0 0 0");
 string_default_field!(de_camera_eye, "0 0 1");
 string_default_field!(de_camera_up, "0 1 0");
+string_default_field!(de_empty_string, "");
+
+/// Numeric camera/projection fields: present-null or wrong-typed values take the
+/// field default instead of aborting the section.
+macro_rules! f32_default_field {
+    ($name:ident, $def:expr) => {
+        fn $name<'de, D>(deserializer: D) -> Result<f32, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let v = serde_json::Value::deserialize(deserializer)?;
+            Ok(match serde_json::from_value::<f32>(v.clone()) {
+                Ok(x) if !is_nonfinite_poison(&x, &v) => x,
+                _ => $def,
+            })
+        }
+    };
+}
+f32_default_field!(de_ortho_width, 1920.0);
+f32_default_field!(de_ortho_height, 1080.0);
+
+fn de_ortho_auto<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<bool>(v).unwrap_or(false))
+}
 
 /// Object `effects`: null/wrong-typed → empty; malformed entries are skipped
 /// individually instead of aborting the scene (like a missing effect file).
@@ -598,11 +664,11 @@ impl Default for SceneCamera {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrthogonalProjection {
-    #[serde(default = "default_width")]
+    #[serde(default = "default_width", deserialize_with = "de_ortho_width")]
     pub width: f32,
-    #[serde(default = "default_height")]
+    #[serde(default = "default_height", deserialize_with = "de_ortho_height")]
     pub height: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_ortho_auto")]
     pub auto: bool,
 }
 fn default_width() -> f32 {
@@ -680,7 +746,8 @@ pub struct SceneObject {
     pub id: Option<i32>,
     #[serde(default, deserialize_with = "unbound")]
     pub parent: Option<i32>,
-    #[serde(default)]
+    // Present-null/non-string name takes the empty default instead of aborting the scene.
+    #[serde(default, deserialize_with = "de_empty_string")]
     pub name: String,
     #[serde(default = "default_visible", deserialize_with = "de_bound_visible")]
     pub visible: UserBoundValue<bool>,
@@ -799,11 +866,12 @@ fn default_color() -> UserBoundValue<String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneEffectRef {
-    // A missing effect file no longer aborts the scene: the entry carries an empty
-    // file (and is skipped by tolerant `effects` parsing if malformed otherwise).
-    #[serde(default)]
+    // A missing (or present-null/non-string) effect file/name no longer aborts the
+    // scene or drops the whole effect: the entry carries the empty default, like a
+    // missing field (and is skipped by tolerant `effects` parsing if malformed otherwise).
+    #[serde(default, deserialize_with = "de_empty_string")]
     pub file: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_empty_string")]
     pub name: String,
     #[serde(default = "default_visible", deserialize_with = "de_bound_visible")]
     pub visible: UserBoundValue<bool>,

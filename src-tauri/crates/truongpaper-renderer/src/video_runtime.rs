@@ -270,29 +270,52 @@ pub fn extract_embedded_tex_mp4(
         return Ok(Some(path));
     }
 
-    let part = path.with_extension("mp4.part");
-    refuse_symlink(&part, "cache temp file")?;
-    let write_part = |part: &Path| -> io::Result<()> {
+    // Unique temp per writer (pid + a process-wide counter + a time mix): two
+    // concurrent extractors of the same texture must not share one `.part` file
+    // (one's rename/cleanup would clobber the other's in-flight write).
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let unique_part = |path: &Path| -> PathBuf {
+        let n = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64 ^ ((d.as_secs()) << 32))
+            .unwrap_or(0);
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        path.with_file_name(format!(
+            "{stem}.mp4.part-{}-{n}-{:x}",
+            std::process::id(),
+            mix ^ (n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        ))
+    };
+    let attempt = |part: &Path| -> io::Result<()> {
+        refuse_symlink(part, "cache temp file")?;
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(part)?;
         let result = file.write_all(bytes).and_then(|_| file.flush());
         drop(file);
-        result
+        result?;
+        // Revalidate the anchored paths at rename time: a symlinked cache dir or
+        // cache file swapped in after the first checks must not redirect the
+        // rename outside the cache (check-then-use window).
+        if let Some(parent) = path.parent() {
+            refuse_symlink(parent, "cache directory")?;
+        }
+        refuse_symlink(&path, "cache file")?;
+        fs::rename(part, &path)
     };
-    if let Err(err) = write_part(&part).and_then(|_| fs::rename(&part, &path)) {
-        // A stale regular `.part` from a crashed run blocks `create_new` once: clear it
-        // (only when it is a plain file, never a symlink) and retry.
-        let stale_regular =
-            fs::symlink_metadata(&part).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+    let part = unique_part(&path);
+    if attempt(&part).is_err() {
         let _ = fs::remove_file(&part);
-        if err.kind() == io::ErrorKind::AlreadyExists && stale_regular {
-            if let Err(err) = write_part(&part).and_then(|_| fs::rename(&part, &path)) {
-                let _ = fs::remove_file(&part);
-                return Err(err);
-            }
-        } else {
+        // One retry with a fresh unique name covers a freak collision/invalidation.
+        let part2 = unique_part(&path);
+        if let Err(err) = attempt(&part2) {
+            let _ = fs::remove_file(&part2);
             return Err(err);
         }
     }
@@ -315,6 +338,11 @@ fn refuse_symlink(path: &Path, what: &str) -> io::Result<()> {
 /// Compare in bounded chunks rather than allocating a second copy of a large MP4.
 fn cached_video_matches(path: &Path, bytes: &[u8]) -> bool {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    // Metadata (regular file, exact length) before opening: opening a FIFO or
+    // device path first could block or read unboundedly.
+    if !fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64) {
         return false;
     }
     let Ok(mut file) = fs::File::open(path) else {

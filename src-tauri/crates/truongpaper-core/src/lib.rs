@@ -444,14 +444,19 @@ pub fn open_and_initialize_db(db_path: &Path) -> rusqlite::Result<Connection> {
 /// its "never (manual only)" meaning; anything larger is clamped so a stored/IPC value
 /// cannot overflow the scheduler's `checked_add` and silently never rotate.
 pub const MAX_ROTATION_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
+/// Smallest accepted non-zero rotation interval (5 minutes — every rotation may
+/// download a new photo, so shorter intervals are raised rather than honoured).
+/// Mirrors `MIN_PHOTO_ROTATION_INTERVAL_SECONDS` in the app crate's `state.rs`.
+pub const MIN_ROTATION_INTERVAL_SECONDS: u64 = 5 * 60;
 
-/// Clamps a rotation interval: `0` preserved, everything else capped at
+/// Clamps a rotation interval: `0` preserved ("manual only"), non-zero values raised
+/// to [`MIN_ROTATION_INTERVAL_SECONDS`] and capped at
 /// [`MAX_ROTATION_INTERVAL_SECONDS`].
 pub fn clamp_rotation_interval_seconds(seconds: u64) -> u64 {
     if seconds == 0 {
         0
     } else {
-        seconds.min(MAX_ROTATION_INTERVAL_SECONDS)
+        seconds.clamp(MIN_ROTATION_INTERVAL_SECONDS, MAX_ROTATION_INTERVAL_SECONDS)
     }
 }
 
@@ -504,6 +509,12 @@ where
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a map of monitor id to caption parts")
         }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(std::collections::BTreeMap::new())
+        }
         fn visit_map<A: serde::de::MapAccess<'de>>(
             self,
             mut access: A,
@@ -521,7 +532,9 @@ where
             Ok(map)
         }
     }
-    deserializer.deserialize_map(CappedMap)
+    // `deserialize_any` so an explicit JSON `null` stored map reads as empty instead of
+    // rejecting the whole settings object.
+    deserializer.deserialize_any(CappedMap)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

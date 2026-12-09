@@ -76,9 +76,15 @@ export function wallpaperPreviewSrc(item: Pick<WallpaperItem, 'wallpaperId' | 'p
   if (!item?.previewPath) return undefined;
   // The browser demo and remote previews pass through unchanged.
   if (/^(https?:|data:|blob:)/i.test(item.previewPath)) return item.previewPath;
-  const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }).__TAURI_INTERNALS__;
-  if (!internals || typeof internals.convertFileSrc !== 'function') return item.previewPath;
-  return `${convertFileSrc(item.wallpaperId, 'wallpaper-preview')}?v=${item.bytes}`;
+  // Guarded like `photoPreviewSrc`/`toAssetUrl`: without the Tauri bridge,
+  // convertFileSrc throws instead of returning a usable URL.
+  try {
+    const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }).__TAURI_INTERNALS__;
+    if (!internals || typeof internals.convertFileSrc !== 'function') return item.previewPath;
+    return `${convertFileSrc(item.wallpaperId, 'wallpaper-preview')}?v=${item.bytes}`;
+  } catch {
+    return item.previewPath;
+  }
 }
 
 /**

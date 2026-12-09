@@ -141,7 +141,7 @@ export interface WallpaperItem {
 
 export interface BackupSummary {
   settings: boolean;
-  hotkeysSkipped?: boolean;
+  hotkeysSkipped: boolean;
   playlists: number;
   favorites: number;
   wallpapers: number;
@@ -345,6 +345,7 @@ export const IPC_COMMANDS = [
   'playback_next',
   'monitor_set_volume',
   'application_is_trusted',
+  'application_fingerprint',
   'application_set_trusted',
   // Playlists, Auto-Updater & Global Settings
   'playlist_list',
@@ -436,5 +437,5 @@ export interface WallpaperDiagnosticsPayload {
 
 export interface SystemPowerPayload {
   kind: 'pause' | 'resume';
-  reason: 'sleep' | 'display' | 'lock';
+  reason: 'sleep' | 'display' | 'lock' | 'console_disconnect' | 'remote_disconnect';
 }

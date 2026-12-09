@@ -2,7 +2,7 @@
 // Keyboard behaviour shared by modal dialogs: focus moves in, Tab stays inside,
 // Escape closes, and focus returns to the opener.
 import { useEffect, useRef, type RefObject } from 'react';
-import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './escapeStack';
+import { hasNewerEscapeLayer, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './escapeStack';
 
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])';
@@ -10,6 +10,12 @@ const FOCUSABLE =
 /** Actually tabbable right now: positive/zero tabIndex, not hidden, not inert. */
 function isTabbable(el: HTMLElement): boolean {
   if (el.tabIndex < 0) return false;
+  // The `[tabindex]` selector branch would otherwise admit disabled controls
+  // (e.g. a disabled button carrying a tabindex).
+  if ((el as HTMLButtonElement).disabled || el.hasAttribute('disabled')) return false;
+  try {
+    if (el.matches(':disabled')) return false;
+  } catch { /* selector unsupported: the checks above still apply */ }
   if (el.hasAttribute('hidden')) return false;
   if (el instanceof HTMLInputElement && el.type === 'hidden') return false;
   if (el.closest('[inert]')) return false;
@@ -48,7 +54,11 @@ export function useModalFocus(
     const previous = document.activeElement as HTMLElement | null;
     const layer = pushEscapeLayer();
     const focusable = () => (dialogRef.current ? tabbableIn(dialogRef.current) : []);
-    (initialFocusRef?.current ?? focusable()[0])?.focus();
+    const initial = initialFocusRef?.current;
+    const initialTarget = initial && dialogRef.current?.contains(initial) && isTabbable(initial)
+      ? initial
+      : undefined;
+    (initialTarget ?? focusable()[0])?.focus();
     const onKey = (event: KeyboardEvent) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {
@@ -72,8 +82,11 @@ export function useModalFocus(
     document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('keydown', onKey, true);
+      // A newer dialog is still open on top of this one: it owns focus, so restoring
+      // the pre-dialog element here would steal focus out from under it.
+      const newerOpen = hasNewerEscapeLayer(layer);
       popEscapeLayer(layer);
-      if (previous?.isConnected) previous.focus();
+      if (!newerOpen && previous?.isConnected) previous.focus();
     };
   }, [active, dialogRef, initialFocusRef]);
 }

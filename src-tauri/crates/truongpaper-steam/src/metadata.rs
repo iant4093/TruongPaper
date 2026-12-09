@@ -93,7 +93,15 @@ pub fn parse_published_file_details(
             .map(String::from)
             .or_else(|| v.as_u64().map(|n| n.to_string()))
     });
-    if returned_id.as_deref() != Some(workshop_id) {
+    // Normalize both sides (leading zeros differ between spellings of the same id).
+    let returned_normalized = returned_id
+        .as_deref()
+        .and_then(crate::workshop_id::normalize_workshop_id);
+    let requested_normalized = crate::workshop_id::normalize_workshop_id(workshop_id);
+    if returned_normalized.is_none()
+        || requested_normalized.is_none()
+        || returned_normalized != requested_normalized
+    {
         bail!("Steam returned details for a different Workshop item");
     }
 

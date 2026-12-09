@@ -25,7 +25,7 @@ pub use commands::{
 pub use local_sync::{
     discover_all_steam_libraries, find_default_steam_roots, find_local_we_core_assets_dir,
     parse_library_folders_vdf, scan_workshop_directories, spawn_local_workshop_watcher,
-    spawn_workshop_watcher, DiscoveredWorkshopWallpaper,
+    spawn_workshop_watcher, DiscoveredWorkshopWallpaper, WorkshopWatcherToken,
 };
 pub use metadata::{fetch_workshop_preview, parse_published_file_details, WorkshopPreview};
 pub use qr::parse_ascii_qr_to_matrix;

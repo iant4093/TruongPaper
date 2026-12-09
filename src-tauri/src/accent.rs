@@ -121,12 +121,28 @@ mod imp {
     /// Bumped for every photo color request, so a slow background decode does not set the
     /// color of a photo that is no longer on screen.
     static PHOTO_SEQ: AtomicU64 = AtomicU64::new(0);
+    /// Serializes the broadcast tail (sequence check + broadcast + `LAST` record): without
+    /// it a stale thread could broadcast *after* a newer one succeeded, leaving the OS with
+    /// the old color while `LAST` claimed the new one.
+    static APPLY_TAIL: Mutex<()> = Mutex::new(());
 
     fn enabled(state: &AppState) -> bool {
         state.settings.lock().adjust_windows_color
     }
 
     fn apply(rgb: [u8; 3]) {
+        apply_tracked(rgb, None);
+    }
+
+    /// [`apply`] with an expected photo sequence: the broadcast thread re-checks the photo
+    /// generation *inside* the serialized tail (atomically with the apply-sequence claim),
+    /// so a slow decode whose photo was superseded cannot land its color afterwards.
+    fn apply_tracked(rgb: [u8; 3], photo_seq: Option<u64>) {
+        if let Some(expected) = photo_seq {
+            if PHOTO_SEQ.load(Ordering::Acquire) != expected {
+                return;
+            }
+        }
         if *LAST.lock() == Some(rgb) {
             return;
         }
@@ -135,27 +151,37 @@ mod imp {
         let spawned = std::thread::Builder::new()
             .name("truongpaper-accent".into())
             .spawn(move || {
-                // A newer request superseded this one while the thread was starting:
-                // writing now would land a stale color after the newer one.
+                // Serialize the whole tail: check, broadcast and `LAST` record happen
+                // under one lock, so a stale thread can never broadcast after (or record
+                // over) a newer request that already landed.
+                let _tail = APPLY_TAIL.lock();
                 if APPLY_SEQ.load(Ordering::Acquire) != seq {
                     return;
+                }
+                if let Some(expected) = photo_seq {
+                    if PHOTO_SEQ.load(Ordering::Acquire) != expected {
+                        return;
+                    }
                 }
                 match truongpaper_platform::win_accent::set_accent_color(rgb) {
                     Ok(()) => {
                         // Record only while still the newest request: a newer request may
-                        // have succeeded meanwhile, and recording this older color would
-                        // make a later re-apply of it skip the broadcast wrongly.
+                        // have bumped the sequence during the broadcast (its own thread is
+                        // blocked on the tail and will broadcast after us), and recording
+                        // this older color would make a later re-apply skip wrongly.
                         if APPLY_SEQ.load(Ordering::Acquire) == seq {
                             *LAST.lock() = Some(rgb);
                         }
                     }
                     Err(err) => {
                         tracing::warn!("could not set the Windows accent color: {err}");
-                        // Clear only our own record: a newer request that already succeeded
-                        // must keep its `LAST`.
-                        let mut last = LAST.lock();
-                        if *last == Some(rgb) {
-                            *last = None;
+                        // Clear only our own record, and only while still current: a newer
+                        // request must keep its `LAST` even if it is the same color.
+                        if APPLY_SEQ.load(Ordering::Acquire) == seq {
+                            let mut last = LAST.lock();
+                            if *last == Some(rgb) {
+                                *last = None;
+                            }
                         }
                     }
                 }
@@ -210,11 +236,11 @@ mod imp {
         let choice = PhotoSchemeColor::parse(&state.settings.lock().photo_scheme_color);
         match choice {
             PhotoSchemeColor::Unchanged => {}
-            PhotoSchemeColor::Fixed(rgb) => apply(rgb),
+            PhotoSchemeColor::Fixed(rgb) => apply_tracked(rgb, Some(seq)),
             PhotoSchemeColor::Auto => {
                 if let Some(image) = decoded {
                     if let Some(rgb) = photo_accent(image.width, image.height, &image.pixels) {
-                        apply(rgb);
+                        apply_tracked(rgb, Some(seq));
                     }
                     return;
                 }
@@ -240,7 +266,7 @@ mod imp {
                         };
                         if let Some(rgb) = rgb {
                             if PHOTO_SEQ.load(Ordering::Acquire) == seq {
-                                apply(rgb);
+                                apply_tracked(rgb, Some(seq));
                             }
                         }
                     });
@@ -261,6 +287,9 @@ mod imp {
             return;
         };
         if !enabled(&state) {
+            // Invalidate any broadcast still in flight: bumping the sequence makes its
+            // tail check fail, so a color requested before the disable cannot land after.
+            APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
             *LAST.lock() = None;
             return;
         }

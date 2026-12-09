@@ -126,8 +126,12 @@ mod imp {
             }
         }
 
-        /// Ids of the processes currently in the job.
-        fn process_ids(&self) -> Vec<u32> {
+        /// Ids of the processes currently in the job, or `Err` when the query
+        /// failed or the job holds more than [`MAX_JOB_PIDS`] processes. An
+        /// empty-on-failure list must never be treated as authoritative (it
+        /// would make callers forget confirmed state for pids that are merely
+        /// unreported); callers that retain/forget by membership use this.
+        fn process_ids_result(&self) -> Result<Vec<u32>, String> {
             // Header (two u32) + the id array; `usize` keeps the array aligned.
             let mut buf = vec![0usize; MAX_JOB_PIDS + 2];
             let bytes = (buf.len() * std::mem::size_of::<usize>()) as u32;
@@ -135,21 +139,30 @@ mod imp {
             // SAFETY: `buf` is large enough for the header plus `MAX_JOB_PIDS` ids and is
             // suitably aligned; the kernel writes at most `bytes`.
             unsafe {
-                if QueryInformationJobObject(
+                QueryInformationJobObject(
                     Some(self.0),
                     JobObjectBasicProcessIdList,
                     list.cast(),
                     bytes,
                     None,
                 )
-                .is_err()
-                {
-                    return Vec::new();
+                .map_err(|e| format!("QueryInformationJobObject failed: {e}"))?;
+                let total = (*list).NumberOfProcessIdsInList as usize;
+                if total > MAX_JOB_PIDS {
+                    return Err(format!(
+                        "job holds {total} processes, over the {MAX_JOB_PIDS} list cap"
+                    ));
                 }
-                let n = ((*list).NumberOfProcessIdsInList as usize).min(MAX_JOB_PIDS);
                 let ids = std::ptr::addr_of!((*list).ProcessIdList).cast::<usize>();
-                (0..n).map(|i| *ids.add(i) as u32).collect()
+                Ok((0..total).map(|i| *ids.add(i) as u32).collect())
             }
+        }
+
+        /// Ids of the processes currently in the job (empty on query failure —
+        /// for best-effort callers only; authoritative callers use
+        /// [`Self::process_ids_result`]).
+        fn process_ids(&self) -> Vec<u32> {
+            self.process_ids_result().unwrap_or_default()
         }
 
         fn terminate(&self) -> bool {
@@ -202,7 +215,15 @@ mod imp {
         f.is_some_and(|f| unsafe { f(process) }.is_ok())
     }
 
-    fn suspend_pid(pid: u32, suspend: bool) -> bool {
+    fn suspend_pid(job: &Job, pid: u32, suspend: bool) -> bool {
+        // Identity check immediately before opening by pid: the pid must still
+        // be a member of this job. Without it, a pid that exited and was
+        // recycled by an unrelated process between snapshot and open would be
+        // suspended/resumed by mistake (and then marked confirmed here).
+        match job.process_ids_result() {
+            Ok(ids) if ids.contains(&pid) => {}
+            _ => return false,
+        }
         // SAFETY: the opened handle is closed before returning.
         unsafe {
             let Ok(process) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) else {
@@ -273,6 +294,13 @@ mod imp {
         rect: Mutex<MonitorRect>,
         stopped: AtomicBool,
         suspended: AtomicBool,
+        /// Latest suspended state requested via `set_suspended`. Distinct from
+        /// `suspended` (the confirmed/applied state): when the attach-lock
+        /// timeout defers a request, the desired state is recorded here and
+        /// applied on the next sync / attach completion instead of being lost
+        /// (the host only re-syncs on its own state changes, so a dropped
+        /// request would otherwise never be retried).
+        requested_suspended: AtomicBool,
         /// Pids confirmed suspended (NtSuspendProcess counts stackings: a pid already in
         /// here is never suspended again, and a failed pid is retried on the next sync).
         suspended_pids: Mutex<std::collections::HashSet<u32>>,
@@ -288,6 +316,105 @@ mod imp {
             // pid used to be reinserted unconditionally, which kept "owning" /
             // suspending a dead — possibly recycled — pid after the job exited.)
             self.job.process_ids()
+        }
+
+        /// Job membership with failure propagated (see
+        /// [`Job::process_ids_result`]); authoritative callers (suspend sync)
+        /// must use this so a failed query cannot forget confirmed pids.
+        fn pids_result(&self) -> Result<Vec<u32>, String> {
+            self.job.process_ids_result()
+        }
+
+        /// Applies `suspend` to every job process. The caller must hold
+        /// `attach_lock` (so no attach pass is touching the windows while this
+        /// suspends/resumes their owner). Returns
+        /// `(failed pid count, last snapshot, membership-stable)`. On a failed
+        /// membership query the pass aborts without touching the confirmed set
+        /// (no retain-forget), and the `suspended` flag is left mirroring the
+        /// confirmed set so the next sync retries.
+        fn apply_suspended_locked(&self, suspend: bool) -> (usize, Vec<u32>, bool) {
+            let mut pids: Vec<u32> = Vec::new();
+            let mut failed = 0usize;
+            let mut stable = false;
+            {
+                let mut confirmed = self.suspended_pids.lock();
+                // Re-snapshot until the job membership is stable (bounded): a child
+                // spawned while earlier pids were being suspended would otherwise
+                // escape unsuspended. Once its parents are suspended it can spawn
+                // no more, so a few passes converge.
+                for _pass in 0..8 {
+                    match self.pids_result() {
+                        Ok(ids) => pids = ids,
+                        Err(err) => {
+                            tracing::warn!(
+                                "application wallpaper: job membership query failed ({err}); \
+                                 skipping suspend sync without forgetting confirmed pids"
+                            );
+                            failed += 1;
+                            break;
+                        }
+                    }
+                    // Forget pids that left the job (or exited): id reuse must never inherit a
+                    // confirmed-suspended mark (or skip a needed resume).
+                    confirmed.retain(|pid| pids.contains(pid));
+                    failed = 0;
+                    if suspend {
+                        for pid in &pids {
+                            if confirmed.contains(pid) {
+                                continue;
+                            }
+                            if suspend_pid(&self.job, *pid, true) {
+                                confirmed.insert(*pid);
+                            } else {
+                                failed += 1;
+                            }
+                        }
+                    } else {
+                        for pid in &pids {
+                            if !confirmed.contains(pid) {
+                                continue;
+                            }
+                            if suspend_pid(&self.job, *pid, false) {
+                                confirmed.remove(pid);
+                            } else {
+                                failed += 1;
+                            }
+                        }
+                    }
+                    match self.pids_result() {
+                        Ok(now) if now == pids => {
+                            stable = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                "application wallpaper: job membership query failed ({err}); \
+                                 treating suspend sync as unstable"
+                            );
+                            failed += 1;
+                            break;
+                        }
+                    }
+                }
+                if suspend && !stable && failed == 0 {
+                    // Membership never settled: a newborn may have escaped this
+                    // call; report failure so the flag is not marked clean and the
+                    // next sync re-checks (and suspends it).
+                    failed = 1;
+                }
+                if failed == 0 && (stable || !suspend) {
+                    self.suspended.store(suspend, Ordering::Release);
+                } else {
+                    // Partial state: the flag must reflect reality — while any pid
+                    // remains confirmed-suspended the wallpaper *is* suspended
+                    // (attach passes defer instead of blocking on it), and the
+                    // confirmed set lets the next sync retry exactly the rest.
+                    self.suspended
+                        .store(!confirmed.is_empty(), Ordering::Release);
+                }
+            }
+            (failed, pids, stable)
         }
 
         /// Owning pid of `hwnd` (0 when the window is gone/invalid).
@@ -332,9 +459,19 @@ mod imp {
                 return false;
             }
             if self.suspended.load(Ordering::Acquire) {
-                // Window calls on a suspended process would block until it resumes.
-                self.reattach_pending.store(true, Ordering::Release);
-                return false;
+                // A resume deferred by the attach-lock timeout is recorded in
+                // `requested_suspended`: apply it here (under the lock this
+                // pass already holds) and fall through to the attach once the
+                // processes are actually resumed.
+                let requested = self.requested_suspended.load(Ordering::Acquire);
+                if requested != self.suspended.load(Ordering::Acquire) {
+                    let _ = self.apply_suspended_locked(requested);
+                }
+                if self.suspended.load(Ordering::Acquire) {
+                    // Window calls on a suspended process would block until it resumes.
+                    self.reattach_pending.store(true, Ordering::Release);
+                    return false;
+                }
             }
             let Some(hwnd) = self.current_window() else {
                 return false;
@@ -359,6 +496,18 @@ mod imp {
                     self.reattach_pending.store(true, Ordering::Release);
                     return false;
                 };
+                // The desktop lookup is slow (message + enumeration): re-verify
+                // ownership after it, before hiding/stripping/reparenting, so a
+                // window whose owner left the job meanwhile is never touched.
+                if !self.window_is_ours(hwnd) {
+                    let mut slot = self.hwnd.lock();
+                    if *slot == Some(hwnd.0 as isize) {
+                        *slot = None;
+                    }
+                    drop(slot);
+                    self.reattach_pending.store(true, Ordering::Release);
+                    return false;
+                }
                 // Hidden while the styles change so the taskbar drops its button.
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 strip_window_chrome(hwnd);
@@ -381,6 +530,14 @@ mod imp {
                     "application wallpaper window {:?} attached at {rect:?}",
                     hwnd.0
                 );
+            }
+            // A suspend/resume requested while this attach pass held the lock
+            // was deferred (recorded in `requested_suspended`); apply it now
+            // that the attach is complete, still under the lock, instead of
+            // waiting for a host sync that may never come.
+            let requested = self.requested_suspended.load(Ordering::Acquire);
+            if requested != self.suspended.load(Ordering::Acquire) {
+                let _ = self.apply_suspended_locked(requested);
             }
             attached
         }
@@ -439,6 +596,7 @@ mod imp {
                 rect: Mutex::new(monitor),
                 stopped: AtomicBool::new(false),
                 suspended: AtomicBool::new(false),
+                requested_suspended: AtomicBool::new(false),
                 suspended_pids: Mutex::new(std::collections::HashSet::new()),
                 reattach_pending: AtomicBool::new(false),
                 attach_lock: Mutex::new(()),
@@ -541,10 +699,24 @@ mod imp {
                     let hwnd = HWND(h as *mut _);
                     unsafe {
                         let mut current = RECT::default();
+                        // On the raised (24H2) desktop the parent is Progman and
+                        // the window must also be WS_EX_LAYERED (alpha 255) —
+                        // parent/order alone would accept an unlayered window
+                        // Explorer renders incorrectly there.
+                        let layered_ok = match GetParent(hwnd) {
+                            Ok(parent)
+                                if !parent.0.is_null()
+                                    && crate::win_desktop::window_class_is(parent, "Progman") =>
+                            {
+                                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0
+                            }
+                            _ => true,
+                        };
                         s.window_is_ours(hwnd)
                             && IsWindowVisible(hwnd).as_bool()
                             && GetWindowRect(hwnd, &mut current).is_ok()
                             && current == rect
+                            && layered_ok
                             && crate::win_desktop::desktop_parent_order_ok(hwnd)
                     }
                 }
@@ -602,6 +774,18 @@ mod imp {
                     // Fresh handles: drift repair needs current parent/order state, and this
                     // only runs on the rare drift path.
                     let desktop = unsafe { crate::win_desktop::setup_desktop_layer() };
+                    // The lookup above is slow: re-verify ownership after it,
+                    // before moving/reparenting the window.
+                    if desktop.is_some() && !s.window_is_ours(hwnd) {
+                        let mut slot = s.hwnd.lock();
+                        if *slot == current_stored {
+                            *slot = None;
+                        }
+                        drop(slot);
+                        drop(guard);
+                        s.attach();
+                        return;
+                    }
                     unsafe {
                         crate::win_desktop::keep_over_monitor(hwnd, desktop.as_ref(), current_rect)
                     };
@@ -621,10 +805,16 @@ mod imp {
             if s.stopped.load(Ordering::Acquire) {
                 return;
             }
+            // Record the requested state first: if the lock below times out,
+            // this is what the attach-completion hook in `Shared::attach`
+            // (and the next sync) applies — the host only re-syncs on its own
+            // state changes, so an unrecorded timeout deferral would be lost
+            // forever once this call returns.
+            s.requested_suspended.store(suspend, Ordering::Release);
             // Let a running attach pass finish first (its window calls would block on the
             // suspended process), but never stall the caller on a hung wallpaper window:
             // if the lock is not acquired in time, change nothing (flag and confirmed
-            // set untouched) so the periodic sync retries the whole operation.
+            // set untouched; only the requested-state record above is updated).
             let Some(guard) = s.attach_lock.try_lock_for(Duration::from_millis(200)) else {
                 tracing::warn!(
                     "application wallpaper: attach in progress; deferring {} to next sync",
@@ -632,65 +822,7 @@ mod imp {
                 );
                 return;
             };
-            let mut pids: Vec<u32> = Vec::new();
-            let mut failed = 0usize;
-            let mut stable = false;
-            {
-                let mut confirmed = s.suspended_pids.lock();
-                // Re-snapshot until the job membership is stable (bounded): a child
-                // spawned while earlier pids were being suspended would otherwise
-                // escape unsuspended. Once its parents are suspended it can spawn
-                // no more, so a few passes converge.
-                for _pass in 0..8 {
-                    pids = s.pids();
-                    // Forget pids that left the job (or exited): id reuse must never inherit a
-                    // confirmed-suspended mark (or skip a needed resume).
-                    confirmed.retain(|pid| pids.contains(pid));
-                    failed = 0;
-                    if suspend {
-                        for pid in &pids {
-                            if confirmed.contains(pid) {
-                                continue;
-                            }
-                            if suspend_pid(*pid, true) {
-                                confirmed.insert(*pid);
-                            } else {
-                                failed += 1;
-                            }
-                        }
-                    } else {
-                        for pid in &pids {
-                            if !confirmed.contains(pid) {
-                                continue;
-                            }
-                            if suspend_pid(*pid, false) {
-                                confirmed.remove(pid);
-                            } else {
-                                failed += 1;
-                            }
-                        }
-                    }
-                    if s.pids() == pids {
-                        stable = true;
-                        break;
-                    }
-                }
-                if suspend && !stable && failed == 0 {
-                    // Membership never settled: a newborn may have escaped this
-                    // call; report failure so the flag is not marked clean and the
-                    // next sync re-checks (and suspends it).
-                    failed = 1;
-                }
-                if failed == 0 && (stable || !suspend) {
-                    s.suspended.store(suspend, Ordering::Release);
-                } else {
-                    // Partial state: the flag must reflect reality — while any pid
-                    // remains confirmed-suspended the wallpaper *is* suspended
-                    // (attach passes defer instead of blocking on it), and the
-                    // confirmed set lets the next sync retry exactly the rest.
-                    s.suspended.store(!confirmed.is_empty(), Ordering::Release);
-                }
-            }
+            let (failed, pids, stable) = s.apply_suspended_locked(suspend);
             drop(guard);
             if failed > 0 {
                 tracing::warn!(
@@ -735,7 +867,22 @@ mod imp {
             // (and the job-kill test) rely on `process_ids()` being empty on return.
             let deadline = Instant::now() + STOP_WAIT;
             loop {
-                let remaining = self.shared.job.process_ids();
+                // A failed membership query is not "drained": keep waiting
+                // until the deadline instead of reporting an empty job.
+                let remaining = match self.shared.job.process_ids_result() {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        if Instant::now() >= deadline {
+                            tracing::warn!(
+                                "application wallpaper job membership query failed ({err}) \
+                                 after {STOP_WAIT:?}; cannot confirm the job drained"
+                            );
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                };
                 if remaining.is_empty() {
                     break;
                 }

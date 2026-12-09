@@ -11,20 +11,60 @@ use truongpaper_platform::handle_wpe_protocol_request;
 
 pub const WPE_SCHEME: &str = "wpe";
 
+/// `true` for the only request authorities this scheme is ever served under: `wpe://localhost`
+/// (WKWebView) and the `http(s)://wpe.localhost` workaround form WebView2 uses before Tauri
+/// rewrites it back. A path-only URI (no scheme/authority) is also accepted: Tauri only routes
+/// requests for this scheme here, and the platform handler plus the VFS still confine the path
+/// to the wallpaper roots. Anything else (`wpe://evil/…`, `wpe://localhost@evil/…`) is refused
+/// before a VFS is touched.
+fn request_origin_allowed(scheme: Option<&str>, host: Option<&str>) -> bool {
+    // `Uri::host` may carry a port; the intended hosts never do. Scheme/host matching is
+    // case-insensitive, as URL components are.
+    let host = host.map(|h| h.split(':').next().unwrap_or(h));
+    let scheme = scheme.map(|s| s.to_ascii_lowercase());
+    let host = host.map(|h| h.to_ascii_lowercase());
+    match (scheme.as_deref(), host.as_deref()) {
+        (None, None) => true,
+        (Some("wpe"), Some("localhost")) => true,
+        (Some("http" | "https"), Some("wpe.localhost")) => true,
+        _ => false,
+    }
+}
+
+/// `true` for the windows that may read a wallpaper VFS through `wpe://`: the per-monitor
+/// wallpaper windows (`wallpaper-<monitor>`, confined by the host to their own mount), Studio
+/// (`main`) and the tray popover. Unknown windows get nothing, even though the host keeps an
+/// active mount for non-wallpaper labels.
+fn webview_label_allowed(label: &str) -> bool {
+    label == "main" || label == "tray-popover" || label.starts_with("wallpaper-")
+}
+
+fn plain_response(status: StatusCode, body: &'static [u8]) -> Response<Cow<'static, [u8]>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Cow::Borrowed(body))
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+}
+
 /// Answers one request from webview `webview_label`; `404` when no wallpaper VFS is mounted.
 pub fn serve(
     host: Option<&WallpaperHost>,
     webview_label: &str,
     request: Request<Vec<u8>>,
 ) -> Response<Cow<'static, [u8]>> {
+    let uri = request.uri();
+    if !request_origin_allowed(uri.scheme_str(), uri.host()) {
+        return plain_response(StatusCode::FORBIDDEN, b"Forbidden");
+    }
+    if !webview_label_allowed(webview_label) {
+        return plain_response(StatusCode::NOT_FOUND, b"No active wallpaper");
+    }
+    // No `Access-Control-Allow-Origin: *` here (the platform handler only echoes our own
+    // origins): an error page must not tell arbitrary origins this scheme answered.
     match host.and_then(|h| h.vfs_for_webview(webview_label)) {
         Some(vfs) => handle_wpe_protocol_request(vfs.as_ref(), request),
-        None => Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(Cow::Borrowed(&b"No active wallpaper"[..]))
-            .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..]))),
+        None => plain_response(StatusCode::NOT_FOUND, b"No active wallpaper"),
     }
 }
 
@@ -101,6 +141,83 @@ mod tests {
             serve(Some(&host), "wallpaper-B", req("clip.mp4", None)).status(),
             StatusCode::NOT_FOUND
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_our_own_authorities_and_windows_are_served() {
+        for (scheme, host) in [
+            (Some("wpe"), Some("localhost")),
+            (Some("http"), Some("wpe.localhost")),
+            (Some("https"), Some("wpe.localhost")),
+            (Some("wpe"), Some("localhost:443")),
+            (None, None),
+        ] {
+            assert!(request_origin_allowed(scheme, host), "{scheme:?} {host:?}");
+        }
+        for (scheme, host) in [
+            (Some("wpe"), Some("evil")),
+            (Some("wpe"), Some("localhost.evil.example")),
+            (Some("wpe"), Some("wpe.localhost")),
+            (Some("http"), Some("localhost")),
+            (Some("https"), Some("example.com")),
+            (Some("file"), Some("localhost")),
+            (Some("wpe"), None),
+        ] {
+            assert!(!request_origin_allowed(scheme, host), "{scheme:?} {host:?}");
+        }
+        assert!(webview_label_allowed("main"));
+        assert!(webview_label_allowed("tray-popover"));
+        assert!(webview_label_allowed("wallpaper-DISPLAY1-3"));
+        assert!(!webview_label_allowed("other-window"));
+        assert!(!webview_label_allowed(""));
+    }
+
+    #[test]
+    fn foreign_authority_and_unknown_window_get_no_files() {
+        let dir =
+            std::env::temp_dir().join(format!("truongpaper-wpe-confine-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clip.mp4"), b"0123456789").unwrap();
+        let host = WallpaperHost::new();
+        host.set_active_vfs(
+            "workshop:1",
+            Arc::new(WeVirtualFileSystem::mount(dir.clone(), dir.join("core"))),
+        );
+        let req_uri = |uri: &str| Request::builder().uri(uri).body(Vec::new()).unwrap();
+        // Right scheme, wrong authority (including a userinfo trick): never reaches the VFS.
+        for uri in [
+            "wpe://evil/clip.mp4",
+            "wpe://localhost@evil/clip.mp4",
+            "wpe://localhost.evil.example/clip.mp4",
+        ] {
+            assert_eq!(
+                serve(Some(&host), "main", req_uri(uri)).status(),
+                StatusCode::FORBIDDEN,
+                "{uri}"
+            );
+        }
+        // The WebView2 workaround form is our own authority too.
+        assert_eq!(
+            serve(
+                Some(&host),
+                "main",
+                req_uri("http://wpe.localhost/clip.mp4")
+            )
+            .status(),
+            StatusCode::OK
+        );
+        // A window we do not know gets nothing even though the host has an active mount.
+        assert_eq!(
+            serve(Some(&host), "some-other-webview", req("clip.mp4", None)).status(),
+            StatusCode::NOT_FOUND
+        );
+        // The no-wallpaper answer carries no wildcard CORS grant.
+        let none = serve(None, "main", req("clip.mp4", None));
+        assert!(none
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

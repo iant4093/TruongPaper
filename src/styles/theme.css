@@ -102,6 +102,8 @@ input.button, textarea.button { background: var(--surface-input); font-weight: 4
 input.button { cursor: text; }
 .badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; color: #bdbdbd; background: #323232; font-size: 11px; line-height: 1.6; white-space: nowrap; }
 .badge-warn { color: #d0b881; background: #39352c; }
+.badge-cyan { color: #a9d8dd; background: #26393b; }
+.badge-muted { color: #8a8a8a; background: #2a2a2a; }
 .thumbnail { position: relative; overflow: hidden; border-radius: 5px; background: #2a2a2a; }
 .thumbnail img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .thumbnail-contain { display: flex; align-items: center; justify-content: center; background: transparent; }
@@ -113,6 +115,8 @@ input.button { cursor: text; }
 .toggle-switch::after { content: ''; width: 11px; height: 11px; border-radius: 50%; background: #aaa; position: absolute; top: 2px; left: 2px; transition: transform .12s; }
 .toggle-switch:checked { background: #d0d0d0; border-color: #d0d0d0; }
 .toggle-switch:checked::after { background: #252525; transform: translateX(12px); }
+.toggle-switch:disabled { cursor: not-allowed; opacity: .45; }
+.toggle-row:has(.toggle-switch:disabled) { opacity: .6; }
 .segmented-control { display: inline-flex; flex-wrap: wrap; gap: 3px; padding: 3px; border: 1px solid #363636; border-radius: 7px; background: #1e1e1e; }
 .segmented-control .button { border: 0; min-height: 28px; background: transparent; color: var(--text-secondary); box-shadow: none; padding: 5px 10px; }
 .segmented-control .button[aria-pressed='true'] { color: #fff; background: #4a4a4a; box-shadow: inset 0 0 0 1px #6a6a6a; }

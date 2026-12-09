@@ -315,51 +315,95 @@ unsafe fn is_ignored_desktop_window(
         && cloaked != 0
 }
 
-/// Windows: gathers the foreground window and all candidate top-level windows, then decides
-/// via [`decide_occlusion_win32`].
+/// One top-level window from a [`WindowSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapshotWindow {
+    pub rect: ScreenRect,
+    pub zoomed: bool,
+}
+
+/// One enumeration of the foreground + candidate windows, shared by every monitor's
+/// decision in a tick (collecting per monitor re-enumerated all windows per monitor and
+/// could see a different snapshot for each).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WindowSnapshot {
+    pub foreground: Option<ScreenRect>,
+    pub windows: Vec<SnapshotWindow>,
+}
+
+/// Snapshot decision: fullscreen counts the foreground window *and* any non-zoomed window
+/// covering the whole monitor (a borderless fullscreen window on a secondary monitor is
+/// rarely the foreground window); maximized uses the >=92% work-area rule as before.
+pub fn decide_occlusion_snapshot(
+    monitor_rect: ScreenRect,
+    work_area_rect: ScreenRect,
+    snapshot: &WindowSnapshot,
+    prefs: OcclusionPrefs,
+) -> MonitorPlaybackPolicy {
+    if prefs.pause_on_fullscreen {
+        if snapshot
+            .foreground
+            .is_some_and(|fg| fg.covers(&monitor_rect))
+        {
+            return MonitorPlaybackPolicy::PausedFullscreen;
+        }
+        if snapshot
+            .windows
+            .iter()
+            .any(|w| !w.zoomed && w.rect.covers(&monitor_rect))
+        {
+            return MonitorPlaybackPolicy::PausedFullscreen;
+        }
+    }
+    if prefs.pause_on_maximized {
+        let work_area = work_area_rect.area();
+        if work_area > 0.0
+            && snapshot.windows.iter().any(|w| {
+                w.rect.intersection_area(&work_area_rect) * 100.0
+                    >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
+            })
+        {
+            return MonitorPlaybackPolicy::PausedMaximized;
+        }
+    }
+    MonitorPlaybackPolicy::Playing
+}
+
+/// Gathers the foreground window and (optionally) all candidate top-level windows in one
+/// enumeration.
 ///
 /// # Safety
 /// Calls raw Win32 APIs; call from a thread with a Win32 message context, passing handles
 /// obtained from [`setup_desktop_layer`](crate::win_desktop::setup_desktop_layer).
 #[cfg(target_os = "windows")]
-pub unsafe fn evaluate_monitor_occlusion_win32(
-    monitor_rect: windows::Win32::Foundation::RECT,
-    work_area_rect: windows::Win32::Foundation::RECT,
-    pause_on_fullscreen: bool,
-    pause_on_maximized: bool,
+pub unsafe fn collect_window_snapshot_win32(
     desktop: &crate::win_desktop::DesktopHandles,
-) -> MonitorPlaybackPolicy {
+    collect_windows: bool,
+) -> WindowSnapshot {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
-    let prefs = OcclusionPrefs {
-        pause_on_fullscreen,
-        pause_on_maximized,
-    };
-
     let mut foreground = None;
-    if pause_on_fullscreen {
-        let fg = GetForegroundWindow();
-        // A maximized window is not fullscreen: with an auto-hidden taskbar its rect still covers
-        // the monitor. `pause_on_maximized` handles it instead.
-        if !fg.0.is_null() && !is_ignored_desktop_window(fg, desktop) && !IsZoomed(fg).as_bool() {
-            let mut fg_rect = RECT::default();
-            if GetWindowRect(fg, &mut fg_rect).is_ok() {
-                foreground = Some(rect_from_win32(&fg_rect));
-            }
+    let fg = GetForegroundWindow();
+    // A maximized window is not fullscreen: with an auto-hidden taskbar its rect still covers
+    // the monitor. `pause_on_maximized` handles it instead.
+    if !fg.0.is_null() && !is_ignored_desktop_window(fg, desktop) && !IsZoomed(fg).as_bool() {
+        let mut fg_rect = RECT::default();
+        if GetWindowRect(fg, &mut fg_rect).is_ok() {
+            foreground = Some(rect_from_win32(&fg_rect));
         }
     }
 
-    let mut normal_windows: Vec<ScreenRect> = Vec::new();
-    if pause_on_maximized {
+    let mut windows: Vec<SnapshotWindow> = Vec::new();
+    if collect_windows {
         struct OccCtx {
             desktop: crate::win_desktop::DesktopHandles,
-            rects: Vec<ScreenRect>,
+            windows: Vec<SnapshotWindow>,
         }
         let mut ctx = OccCtx {
             desktop: *desktop,
-            rects: Vec::new(),
+            windows: Vec::new(),
         };
 
         unsafe extern "system" fn collect_win(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -372,20 +416,49 @@ pub unsafe fn evaluate_monitor_occlusion_win32(
             }
             let mut w_rect = RECT::default();
             if GetWindowRect(hwnd, &mut w_rect).is_ok() {
-                ctx.rects.push(rect_from_win32(&w_rect));
+                ctx.windows.push(SnapshotWindow {
+                    rect: rect_from_win32(&w_rect),
+                    zoomed: IsZoomed(hwnd).as_bool(),
+                });
             }
             BOOL(1)
         }
 
         let _ = EnumWindows(Some(collect_win), LPARAM(&mut ctx as *mut OccCtx as isize));
-        normal_windows = ctx.rects;
+        windows = ctx.windows;
     }
 
-    decide_occlusion_win32(
+    WindowSnapshot {
+        foreground,
+        windows,
+    }
+}
+
+/// Windows: gathers the foreground window and all candidate top-level windows, then decides
+/// via [`decide_occlusion_snapshot`]. Prefer collecting one [`WindowSnapshot`] per tick and
+/// calling [`decide_occlusion_snapshot`] per monitor over this per-monitor convenience.
+///
+/// # Safety
+/// Calls raw Win32 APIs; call from a thread with a Win32 message context, passing handles
+/// obtained from [`setup_desktop_layer`](crate::win_desktop::setup_desktop_layer).
+#[cfg(target_os = "windows")]
+pub unsafe fn evaluate_monitor_occlusion_win32(
+    monitor_rect: windows::Win32::Foundation::RECT,
+    work_area_rect: windows::Win32::Foundation::RECT,
+    pause_on_fullscreen: bool,
+    pause_on_maximized: bool,
+    desktop: &crate::win_desktop::DesktopHandles,
+) -> MonitorPlaybackPolicy {
+    let prefs = OcclusionPrefs {
+        pause_on_fullscreen,
+        pause_on_maximized,
+    };
+    let snapshot =
+        collect_window_snapshot_win32(desktop, pause_on_fullscreen || pause_on_maximized);
+    decide_occlusion_snapshot(
         rect_from_win32(&monitor_rect),
         rect_from_win32(&work_area_rect),
-        foreground,
-        &normal_windows,
+        &snapshot,
         prefs,
     )
 }

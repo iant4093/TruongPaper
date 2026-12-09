@@ -50,11 +50,12 @@ pub async fn runtime_shutdown_for_update(
 /// by the exiting PID. On macOS we wait for this PID to exit first, refresh LaunchServices, and
 /// launch the `.app` bundle with plain `/usr/bin/open` (no `-n`) so the pinned Dock tile is reused.
 #[tauri::command]
-pub fn restart_app_after_update(app: tauri::AppHandle) {
+pub async fn restart_app_after_update(app: tauri::AppHandle) {
     use tauri::Manager;
 
     if let Some(state) = app.try_state::<crate::AppState>() {
-        state.shutdown_now();
+        // Awaited: sidecar tasks must have ended (children killed) before the process exits.
+        state.shutdown_all_wallpaper_hosts().await;
     }
     relaunch_after_update(&app);
 }

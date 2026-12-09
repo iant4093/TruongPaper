@@ -494,3 +494,75 @@ fn own_layer_composite_binds_the_current_source() {
         TextureBinding::Target(RenderTargetId::LayerOutput(13))
     );
 }
+
+#[test]
+fn copy_with_unknown_source_skips_the_effect() {
+    let t = TempDir::new("fx-copy-source");
+    setup(&t);
+    t.write(
+        "effects/badcopy/effect.json",
+        r#"{ "passes": [
+            { "material": "materials/fx/a1.json" },
+            { "command": "copy", "source": "_rt_NoSuchTarget", "target": "_rt_FullFrameBuffer" } ] }"#,
+    );
+    let p = plan(&t, r#"[ { "file": "effects/badcopy/effect.json" } ]"#, None);
+    assert!(p.passes().next().is_none(), "whole effect rolled back");
+    assert!(
+        p.warnings.iter().any(|w| w.contains("_rt_NoSuchTarget")),
+        "{:?}",
+        p.warnings
+    );
+}
+
+#[test]
+fn self_copy_is_a_noop_and_full_frame_copy_sets_the_flag() {
+    let t = TempDir::new("fx-copy-self");
+    setup(&t);
+    t.write(
+        "effects/selfcopy/effect.json",
+        r#"{ "passes": [
+            { "command": "copy", "source": "previous", "target": "previous" },
+            { "command": "copy", "source": "_rt_FullFrameBuffer", "target": "_rt_FullFrameBuffer" },
+            { "material": "materials/fx/a1.json" } ] }"#,
+    );
+    let p = plan(
+        &t,
+        r#"[ { "file": "effects/selfcopy/effect.json" } ]"#,
+        None,
+    );
+    assert!(
+        !p.steps.iter().any(|s| matches!(s, EffectStep::Copy { .. })),
+        "{:?}",
+        p.steps
+    );
+    assert_eq!(p.passes().count(), 1, "following pass still planned");
+
+    // Writing INTO the full-frame buffer also counts as using it.
+    let t = TempDir::new("fx-copy-ff-write");
+    setup(&t);
+    t.write(
+        "effects/ffwrite/effect.json",
+        r#"{ "passes": [ { "command": "copy", "source": "previous", "target": "_rt_FullFrameBuffer" },
+                          { "material": "materials/fx/a1.json" } ] }"#,
+    );
+    let p = plan(&t, r#"[ { "file": "effects/ffwrite/effect.json" } ]"#, None);
+    assert!(p.uses_full_frame_buffer);
+}
+
+#[test]
+fn bloom_non_finite_strength_and_threshold_fall_back() {
+    use truongpaper_we_formats::{SceneGeneral, UserBoundValue};
+    let general = SceneGeneral {
+        bloom: Some(UserBoundValue::Plain(true)),
+        bloomstrength: Some(UserBoundValue::Plain(f32::INFINITY)),
+        bloomthreshold: Some(UserBoundValue::Plain(f32::NAN)),
+        ..Default::default()
+    };
+    let plan = BloomPlan::from_general(
+        &general,
+        &truongpaper_we_formats::UserPropertyMap::new(),
+        Vec2::new(800.0, 600.0),
+    );
+    assert_eq!(plan.strength, 2.0);
+    assert_eq!(plan.threshold, 0.65);
+}

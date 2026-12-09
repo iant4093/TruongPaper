@@ -32,10 +32,7 @@ const PREAMBLE_NAMES: &[&str] = &[
 
 /// Applies every source-level fix to an include-expanded shader body.
 pub fn fixup_hlsl_source(body: &str) -> String {
-    let uniforms: HashSet<String> = re!(r"(?m)^\s*uniform\s+\w+\s+(\w+)")
-        .captures_iter(body)
-        .map(|c| c[1].to_string())
-        .collect();
+    let uniforms: HashSet<String> = uniform_names(body);
     let widths = vector_widths(body);
     let bools: HashSet<String> = re!(r"\bbool\s+(\w+)")
         .captures_iter(body)
@@ -178,30 +175,61 @@ fn prune_unused_blend_helpers(lines: &mut Vec<String>) {
     }
 }
 
+fn type_width(ty: &str) -> usize {
+    match ty {
+        "float" | "int" | "uint" | "bool" => 1,
+        t if t.ends_with(|c: char| c.is_ascii_digit()) => t[t.len() - 1..].parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// Width of every vector variable declared in the shader; names declared with two different
 /// widths (shadowing) are left out.
 fn vector_widths(body: &str) -> HashMap<String, usize> {
     let decl = re!(
-        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const)\s+)*(?:(?:highp|mediump|lowp)\s+)?(vec[234]|float[234]?|int|uint|bool|mat[234]|[ib]vec[234])\s+(\w+)\s*[;=,]"
+        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const)\s+)*(?:(?:highp|mediump|lowp)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool|mat[234])\s+(\w+)\s*[;=,]"
     );
     let mut widths: HashMap<String, Option<usize>> = HashMap::new();
-    for c in decl.captures_iter(body) {
-        // Scalars and matrices are recorded too so a shadowing declaration cancels the entry.
-        let width: usize = match &c[1] {
-            "float" | "int" | "uint" | "bool" => 1,
-            t if t.starts_with("vec") || t.starts_with("float") => {
-                t[t.len() - 1..].parse().unwrap_or(0)
-            }
-            _ => 0,
-        };
+    let record = |name: &str, width: usize, widths: &mut HashMap<String, Option<usize>>| {
         widths
-            .entry(c[2].to_string())
+            .entry(name.to_string())
             .and_modify(|w| {
                 if *w != Some(width) {
                     *w = None;
                 }
             })
             .or_insert(Some(width));
+    };
+    for c in decl.captures_iter(body) {
+        // Scalars and matrices are recorded too so a shadowing declaration cancels the entry.
+        // Every `*vecN`/`floatN` type takes its width from the trailing digit; the previous
+        // match only recognised float vectors, leaving ivec/bvec/uvec at width 0.
+        let width = type_width(&c[1]);
+        record(&c[2], width, &mut widths);
+    }
+    // Grouped declarators (`vec2 a = x, b = y;`): record every name, not just the first.
+    let grouped = re!(
+        r"(?m)^\s*(?:(?:varying|uniform|in|out|attribute|const)\s+)*(?:(?:highp|mediump|lowp)\s+)?(vec[234]|[ibu]vec[234]|float[234]?|int|uint|bool)\s+(.+?);\s*(?://.*)?$"
+    );
+    for c in grouped.captures_iter(body) {
+        let width = type_width(&c[1]);
+        for declarator in split_top_level(&c[2]) {
+            let declarator = declarator.trim();
+            // A `(` before any `=`/`[` is a function declarator, not a variable.
+            let cut = declarator.find(['=', '[', '(']).unwrap_or(declarator.len());
+            if declarator[..cut].contains('(') {
+                continue;
+            }
+            if let Some(name) = declarator[..cut].split_whitespace().next() {
+                if name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                    && !name.is_empty()
+                {
+                    record(name, width, &mut widths);
+                }
+            }
+        }
     }
     widths
         .into_iter()
@@ -209,10 +237,40 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
         .collect()
 }
 
+/// Every name declared by `uniform` lines (grouped declarators included).
+fn uniform_names(body: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for line in body.lines() {
+        let Some(rest) = line.trim().strip_prefix("uniform ") else {
+            continue;
+        };
+        let decl = rest
+            .split("//")
+            .next()
+            .unwrap_or(rest)
+            .trim()
+            .trim_end_matches(';');
+        let Some((_, declarators)) = decl.split_once(char::is_whitespace) else {
+            continue;
+        };
+        for declarator in split_top_level(declarators) {
+            let name = declarator.split(['=', '[']).next().unwrap_or("").trim();
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    names
+}
+
 /// `cond ? a : b` where `cond` is a bare identifier: HLSL accepts a float or int condition, GLSL
 /// needs a bool, so `outside ? a : b` becomes `bool(outside) ? a : b`.
 fn ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
-    let ternary = re!(r"(^\s*|[=(,:?]\s*|\breturn\s+)([A-Za-z_]\w*)(\s*\?)");
+    let ternary = re!(r"(^\s*|[=(,:?]\s*|\breturn\s+|&&\s*|\|\|\s*)([A-Za-z_]\w*)(\s*\?)");
     ternary
         .replace_all(line, |c: &regex::Captures| {
             let name = &c[2];
@@ -260,7 +318,10 @@ fn for_loop_int_bounds(line: &str) -> String {
 /// HLSL converts a float to bool for `!x`; GLSL requires a bool operand. In value positions
 /// (call arguments, ternary branches, arithmetic) the result is a float again, as in HLSL.
 fn negate_non_bool(line: &str) -> String {
-    let negation = re!(r"!\s*([A-Za-z_]\w*)\b(\s*[(.\[])?");
+    // Capture the whole run of `!`s: `!!x` is a double negation (bool(x) in a condition,
+    // float(bool(x)) in a value), not a single one — rewriting only the second `!` would
+    // invert the meaning.
+    let negation = re!(r"(!+)\s*([A-Za-z_]\w*)\b(\s*[(.\[])?");
     let bool_decl = line.trim_start().starts_with("bool ");
     let mut out = String::with_capacity(line.len() + 16);
     let mut last = 0;
@@ -268,7 +329,7 @@ fn negate_non_bool(line: &str) -> String {
         let whole = c.get(0).expect("match");
         out.push_str(&line[last..whole.start()]);
         last = whole.end();
-        if c.get(2).is_some() || matches!(&c[1], "true" | "false") {
+        if c.get(3).is_some() || matches!(&c[2], "true" | "false") {
             out.push_str(whole.as_str());
             continue;
         }
@@ -285,10 +346,12 @@ fn negate_non_bool(line: &str) -> String {
                         .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_')
                     && !before[..before.len() - 1].trim_end().ends_with("if")
                     && !before[..before.len() - 1].trim_end().ends_with("while")));
-        if value_context {
-            out.push_str(&format!("float(!bool({}))", &c[1]));
-        } else {
-            out.push_str(&format!("!bool({})", &c[1]));
+        let odd = c[1].len() % 2 == 1;
+        match (odd, value_context) {
+            (true, true) => out.push_str(&format!("float(!bool({}))", &c[2])),
+            (true, false) => out.push_str(&format!("!bool({})", &c[2])),
+            (false, true) => out.push_str(&format!("float(bool({}))", &c[2])),
+            (false, false) => out.push_str(&format!("bool({})", &c[2])),
         }
     }
     out.push_str(&line[last..]);
@@ -320,7 +383,7 @@ fn convert_vector_statement(line: &str, widths: &HashMap<String, usize>) -> Stri
     if let Some(c) = int_float.captures(line) {
         return format!("{}float{}", &c[1], &c[2]);
     }
-    let decl = re!(r"^(\s*)(?:const\s+)?(?:vec|float)([234])\s+(.+?)\s*;\s*(//.*)?$");
+    let decl = re!(r"^(\s*)(?:const\s+)?(?:vec|float|ivec|uvec)([234])\s+(.+?)\s*;\s*(//.*)?$");
     let assign =
         re!(r"^(\s*)(\w+)(\.[xyzwrgba]{2,4})?\s*(=|\+=|-=|\*=|/=)\s*([^=].*?)\s*;\s*(//.*)?$");
     if let Some(c) = decl.captures(line) {
@@ -334,7 +397,13 @@ fn convert_vector_statement(line: &str, widths: &HashMap<String, usize>) -> Stri
         } else {
             ty
         };
-        let vec_ty = format!("vec{n}");
+        let vec_ty = if ty.starts_with("ivec") {
+            format!("ivec{n}")
+        } else if ty.starts_with("uvec") {
+            format!("uvec{n}")
+        } else {
+            format!("vec{n}")
+        };
         let declarators: Vec<String> = split_top_level(&c[3])
             .into_iter()
             .map(|d| match d.split_once('=') {
@@ -509,7 +578,7 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     for c in decl.captures_iter(frag) {
         let (ty, name) = (&c[1], &c[2]);
         let written = Regex::new(&format!(
-            r"\b{name}\b(?:\s*\.\s*\w+)?\s*(?:=[^=]|\+=|-=|\*=|/=)"
+            r"\b{name}\b(?:\s*\.\s*\w+)?\s*(?:=[^=]|\+=|-=|\*=|/=|\+\+|--)|(?:\+\+|--)\s*{name}\b"
         ))
         .map(|r| r.is_match(frag))
         .unwrap_or(false);
@@ -553,14 +622,18 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     else {
         return frag.to_string();
     };
-    let entry_start = re!(r"\bvoid\s+main\s*\(")
-        .find(&result)
-        .map(|m| m.start())
-        .unwrap_or(at);
+    // The writable copies must be declared before every function that uses them, not
+    // just before `main`: helper functions above `main` reference the locals too.
+    // Insert them right after a leading `#version` line (which must stay first).
+    let globals_at = if result.starts_with("#version") {
+        result.find('\n').map(|i| i + 1).unwrap_or(0)
+    } else {
+        0
+    };
     format!(
-        "{}{globals}{}{init}{}",
-        &result[..entry_start],
-        &result[entry_start..at],
+        "{globals}{}{}{init}{}",
+        &result[..globals_at.min(at)],
+        &result[globals_at.min(at)..at],
         &result[at..]
     )
 }
@@ -586,8 +659,10 @@ fn is_constant_initializer(rhs: &str, uniforms: &HashSet<String>) -> bool {
 
 /// `(a < b) * x` / `x * (a < b)` -> `float(a < b) * x`; HLSL converts the bool implicitly.
 fn comparison_arithmetic(line: &str) -> String {
-    let before = re!(r"(^|[^\w])\(([^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)\)(\s*\*)");
-    let after = re!(r"(\*\s*)\(([^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)\)");
+    // Any arithmetic operator (not just `*`) converts the bool in HLSL.
+    let before =
+        re!(r"(^|[^\w])\(([^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)\)(\s*[*+\-/])");
+    let after = re!(r"([*+\-/]\s*)\(([^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)\)");
     let l = before.replace_all(line, "${1}float(${2})${3}");
     after.replace_all(&l, "${1}float(${2})").into_owned()
 }
@@ -853,6 +928,43 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("tex(tp_local_v_TexCoord)"), "{out}");
+    }
+
+    #[test]
+    fn double_negation_keeps_its_polarity() {
+        let out = fixup_hlsl_source("if (!!h) {}\nv = vec2(h, !!h);\nx = a != b;\n");
+        assert!(out.contains("if (bool(h)) {}"), "{out}");
+        assert!(out.contains("vec2(h, float(bool(h)))"), "{out}");
+        assert!(out.contains("a != b"), "{out}");
+    }
+
+    #[test]
+    fn comparison_results_convert_for_all_arithmetic_operators() {
+        let out =
+            fixup_hlsl_source("x = (a < b) + 1.0;\ny = 2.0 - (c >= d);\nz = (e == f) / 2.0;\n");
+        assert!(out.contains("float(a < b) + 1.0"), "{out}");
+        assert!(out.contains("2.0 - float(c >= d)"), "{out}");
+        assert!(out.contains("float(e == f) / 2.0"), "{out}");
+    }
+
+    #[test]
+    fn integer_vector_widths_are_recorded_and_truncated() {
+        let out =
+            fixup_hlsl_source("varying ivec4 v_P;\nivec2 k = v_P;\nivec2 m = 0;\nvec2 f = v_P;\n");
+        assert!(out.contains("ivec2 k = v_P.xy;"), "{out}");
+        assert!(out.contains("ivec2 m = ivec2(0);"), "{out}");
+        assert!(out.contains("vec2 f = v_P.xy;"), "{out}");
+    }
+
+    #[test]
+    fn localized_varying_globals_precede_helper_functions() {
+        let frag = "varying vec2 v_TexCoord;\nfloat shade() { return tp_local_v_TexCoord.x; }\nvoid main() {\n\tv_TexCoord.y = 1.0;\n}\n";
+        // The helper above only compiles if the global is declared before it; the local
+        // rename inside `shade` is produced by referencing the pre-renamed name here.
+        let out = localize_fragment_varyings("", frag);
+        let global_at = out.find("vec2 tp_local_v_TexCoord;").expect("global");
+        let helper_at = out.find("float shade()").expect("helper");
+        assert!(global_at < helper_at, "{out}");
     }
 
     #[test]

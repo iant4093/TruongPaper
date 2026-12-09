@@ -20,12 +20,18 @@ pub const BACKOFF_MAX_EXPONENT: u32 = 6;
 /// A server-provided `Retry-After` is honoured up to this long.
 pub const RETRY_AFTER_MAX: Duration = Duration::from_secs(3_600);
 
+/// All mutable limiter state behind one mutex, so a budget check (cooldown + timestamps) is
+/// atomic: a cooldown starting concurrently can never slip between the two checks.
+struct LimiterState {
+    timestamps: VecDeque<Instant>,
+    cooldown_until: Option<Instant>,
+}
+
 /// Sliding-window limiter shared by JSON calls and image downloads.
 pub struct SlidingRateLimiter {
     max_requests: usize,
     window: Duration,
-    timestamps: Mutex<VecDeque<Instant>>,
-    cooldown_until: Mutex<Option<Instant>>,
+    state: Mutex<LimiterState>,
     consecutive_failures: AtomicU32,
     /// Last API attempt failed with a network error and nothing has succeeded since.
     offline: AtomicBool,
@@ -48,8 +54,10 @@ impl SlidingRateLimiter {
         Self {
             max_requests,
             window,
-            timestamps: Mutex::new(VecDeque::with_capacity(max_requests + 4)),
-            cooldown_until: Mutex::new(None),
+            state: Mutex::new(LimiterState {
+                timestamps: VecDeque::with_capacity(max_requests + 4),
+                cooldown_until: None,
+            }),
             consecutive_failures: AtomicU32::new(0),
             offline: AtomicBool::new(false),
         }
@@ -70,18 +78,18 @@ impl SlidingRateLimiter {
         }
     }
 
-    fn cooling_down(&self, now: Instant) -> bool {
-        matches!(*self.cooldown_until.lock(), Some(until) if now < until)
+    fn cooling_down(state: &LimiterState, now: Instant) -> bool {
+        matches!(state.cooldown_until, Some(until) if now < until)
     }
 
     /// True when no cooldown is active and the window has room.
     pub fn can_make_request_at(&self, now: Instant) -> bool {
-        if self.cooling_down(now) {
+        let mut state = self.state.lock();
+        if Self::cooling_down(&state, now) {
             return false;
         }
-        let mut q = self.timestamps.lock();
-        self.prune(&mut q, now);
-        q.len() < self.max_requests
+        self.prune(&mut state.timestamps, now);
+        state.timestamps.len() < self.max_requests
     }
 
     /// [`Self::can_make_request_at`] with the current time.
@@ -91,7 +99,7 @@ impl SlidingRateLimiter {
 
     /// Records one request at `now` without checking the budget.
     pub fn record_request_at(&self, now: Instant) {
-        self.timestamps.lock().push_back(now);
+        self.state.lock().timestamps.push_back(now);
     }
 
     /// [`Self::record_request_at`] with the current time.
@@ -101,13 +109,13 @@ impl SlidingRateLimiter {
 
     /// Atomically checks the budget and, if allowed, records the request.
     pub fn try_acquire_at(&self, now: Instant) -> bool {
-        if self.cooling_down(now) {
+        let mut state = self.state.lock();
+        if Self::cooling_down(&state, now) {
             return false;
         }
-        let mut q = self.timestamps.lock();
-        self.prune(&mut q, now);
-        if q.len() < self.max_requests {
-            q.push_back(now);
+        self.prune(&mut state.timestamps, now);
+        if state.timestamps.len() < self.max_requests {
+            state.timestamps.push_back(now);
             true
         } else {
             false
@@ -121,12 +129,12 @@ impl SlidingRateLimiter {
 
     /// Requests still available inside the current window (0 while cooling down).
     pub fn remaining_at(&self, now: Instant) -> usize {
-        if self.cooling_down(now) {
+        let mut state = self.state.lock();
+        if Self::cooling_down(&state, now) {
             return 0;
         }
-        let mut q = self.timestamps.lock();
-        self.prune(&mut q, now);
-        self.max_requests.saturating_sub(q.len())
+        self.prune(&mut state.timestamps, now);
+        self.max_requests.saturating_sub(state.timestamps.len())
     }
 
     /// [`Self::remaining_at`] with the current time.
@@ -136,7 +144,7 @@ impl SlidingRateLimiter {
 
     /// Time left on the active cooldown, if any.
     pub fn cooldown_remaining_at(&self, now: Instant) -> Option<Duration> {
-        match *self.cooldown_until.lock() {
+        match self.state.lock().cooldown_until {
             Some(until) if now < until => Some(until - now),
             _ => None,
         }
@@ -175,13 +183,7 @@ impl SlidingRateLimiter {
         jitter_unit: f64,
     ) -> Duration {
         let dur = Self::backoff_delay(consecutive_failures, jitter_unit);
-        let mut guard = self.cooldown_until.lock();
-        let new_until = now + dur;
-        *guard = Some(match *guard {
-            Some(existing) if existing > new_until => existing,
-            _ => new_until,
-        });
-        dur
+        self.trigger_cooldown_at(now, dur)
     }
 
     /// Starts a randomly jittered cooldown from now.
@@ -191,13 +193,17 @@ impl SlidingRateLimiter {
     }
 
     /// Starts a cooldown of exactly `dur` from `now` (never shortens a running one).
-    pub fn trigger_cooldown_at(&self, now: Instant, dur: Duration) {
-        let mut guard = self.cooldown_until.lock();
+    /// Returns the effective remaining cooldown (the retained longer one when this call did
+    /// not extend it), so callers sleeping the result actually wait until admission.
+    pub fn trigger_cooldown_at(&self, now: Instant, dur: Duration) -> Duration {
+        let mut guard = self.state.lock();
         let new_until = now + dur;
-        *guard = Some(match *guard {
+        let effective = match guard.cooldown_until {
             Some(existing) if existing > new_until => existing,
             _ => new_until,
-        });
+        };
+        guard.cooldown_until = Some(effective);
+        effective.saturating_duration_since(now)
     }
 
     /// Cooldown for one failure: the exponential backoff, or the server's `Retry-After` when
@@ -208,8 +214,7 @@ impl SlidingRateLimiter {
         if let Some(ra) = retry_after {
             dur = dur.max(ra.min(RETRY_AFTER_MAX));
         }
-        self.trigger_cooldown_at(now, dur);
-        dur
+        self.trigger_cooldown_at(now, dur)
     }
 
     /// Registers a 403 / 429 / 503 and starts the next exponential cooldown. The failure
@@ -247,7 +252,7 @@ impl SlidingRateLimiter {
     /// request window is untouched, so the rate budget is still respected.
     pub fn clear_backoff(&self) {
         self.consecutive_failures.store(0, Ordering::SeqCst);
-        *self.cooldown_until.lock() = None;
+        self.state.lock().cooldown_until = None;
     }
 
     /// Consecutive throttled responses since the last success.

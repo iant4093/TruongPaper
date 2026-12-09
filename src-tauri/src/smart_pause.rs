@@ -53,6 +53,24 @@ pub fn evaluate_tick(
     changes
 }
 
+/// Splits one tick's transitions into the ones to announce to the frontend. A monitor's first
+/// sighting since it (re)appeared is seeded silently — recorded in `seeded` and applied to the
+/// host by the caller, but not emitted: the initial `Playing` (or an already-paused state at
+/// launch) is not a transition, and there is no frontend-ready event to replay it after. Later
+/// transitions of a seeded monitor are announced. Pure; unit tested.
+pub fn transitions_to_announce(
+    seeded: &mut std::collections::HashSet<String>,
+    changes: Vec<PolicyStatePayload>,
+    live: impl IntoIterator<Item = String>,
+) -> Vec<PolicyStatePayload> {
+    let live: std::collections::HashSet<String> = live.into_iter().collect();
+    seeded.retain(|id| live.contains(id));
+    changes
+        .into_iter()
+        .filter(|change| !seeded.insert(change.monitor_id.clone()))
+        .collect()
+}
+
 fn prefs_from(settings: &AppSettings) -> (OcclusionPrefs, BatteryPolicy) {
     (
         OcclusionPrefs {
@@ -146,20 +164,35 @@ impl OcclusionProbe {
     }
 
     fn evaluate(&mut self, prefs: OcclusionPrefs) -> Vec<(String, MonitorPlaybackPolicy)> {
+        // One window enumeration per tick, shared by every monitor's decision (previously
+        // EnumWindows ran once per monitor, at 4 Hz with fast polling).
+        // SAFETY: handles come from setup_desktop_layer on this thread.
+        let snapshot = self.desktop.as_ref().map(|handles| unsafe {
+            truongpaper_platform::policy::collect_window_snapshot_win32(
+                handles,
+                prefs.pause_on_fullscreen || prefs.pause_on_maximized,
+            )
+        });
         self.monitors
             .iter()
             .map(|m| {
-                let decision = match &self.desktop {
-                    // SAFETY: handles come from setup_desktop_layer on this thread.
-                    Some(handles) => unsafe {
-                        truongpaper_platform::policy::evaluate_monitor_occlusion_win32(
-                            m.monitor_rect,
-                            m.work_rect,
-                            prefs.pause_on_fullscreen,
-                            prefs.pause_on_maximized,
-                            handles,
-                        )
-                    },
+                let decision = match &snapshot {
+                    Some(snapshot) => truongpaper_platform::decide_occlusion_snapshot(
+                        truongpaper_platform::ScreenRect::from_ltrb(
+                            f64::from(m.monitor_rect.left),
+                            f64::from(m.monitor_rect.top),
+                            f64::from(m.monitor_rect.right),
+                            f64::from(m.monitor_rect.bottom),
+                        ),
+                        truongpaper_platform::ScreenRect::from_ltrb(
+                            f64::from(m.work_rect.left),
+                            f64::from(m.work_rect.top),
+                            f64::from(m.work_rect.right),
+                            f64::from(m.work_rect.bottom),
+                        ),
+                        snapshot,
+                        prefs,
+                    ),
                     None => MonitorPlaybackPolicy::Playing,
                 };
                 (m.monitor_id.clone(), decision)
@@ -202,6 +235,8 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
         .name("truongpaper-smart-pause".into())
         .spawn(move || {
             let mut pm = PolicyMonitor::new();
+            // Monitors whose initial policy was seeded silently (see `transitions_to_announce`).
+            let mut seeded: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut probe = OcclusionProbe::new();
             let mut on_battery = false;
             let mut refresh_at = std::time::Instant::now();
@@ -227,10 +262,19 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
                 } else {
                     0
                 };
-                for change in changes {
+                // Apply every transition to the host (including silently seeded first
+                // sightings); emit only the ones after a monitor's initial state.
+                let announce = transitions_to_announce(
+                    &mut seeded,
+                    changes.clone(),
+                    occlusion.iter().map(|(id, _)| id.clone()),
+                );
+                for change in &changes {
                     if let Some(policy) = pm.get(&change.monitor_id) {
                         host.set_policy(&change.monitor_id, policy);
                     }
+                }
+                for change in announce {
                     let _ = app.emit(EVENT_POLICY_STATE_CHANGED, change);
                 }
                 std::thread::sleep(next_poll_interval(stable_ticks));
@@ -275,6 +319,43 @@ mod tests {
         assert_eq!(changes[0].state, "paused_display_sleep");
         // Unplugged monitor B is forgotten and re-reported when it comes back.
         assert_eq!(pm.get("B"), None);
+    }
+
+    #[test]
+    fn first_sighting_is_seeded_silently_later_transitions_announce() {
+        let change = |id: &str, state: &'static str| PolicyStatePayload {
+            monitor_id: id.to_string(),
+            state,
+        };
+        let mut seeded = std::collections::HashSet::new();
+        // First sightings (initial Playing and already-paused alike) announce nothing.
+        let first = transitions_to_announce(
+            &mut seeded,
+            vec![change("A", "playing"), change("B", "paused_fullscreen")],
+            ["A".to_string(), "B".to_string()],
+        );
+        assert!(first.is_empty());
+        assert_eq!(seeded.len(), 2);
+        // A later transition announces; a steady state announces nothing (no change passed).
+        let second = transitions_to_announce(
+            &mut seeded,
+            vec![change("A", "paused_maximized")],
+            ["A".to_string(), "B".to_string()],
+        );
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].monitor_id, "A");
+        assert_eq!(second[0].state, "paused_maximized");
+        // B unplugged and replugged: forgotten, so its next first sighting seeds silently.
+        let third =
+            transitions_to_announce(&mut seeded, vec![change("A", "playing")], ["A".to_string()]);
+        assert_eq!(third.len(), 1, "A stayed seeded");
+        assert!(!seeded.contains("B"));
+        let fourth = transitions_to_announce(
+            &mut seeded,
+            vec![change("B", "paused_battery")],
+            ["A".to_string(), "B".to_string()],
+        );
+        assert!(fourth.is_empty(), "reappeared monitor seeds silently again");
     }
 
     #[test]

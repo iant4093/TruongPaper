@@ -9,6 +9,7 @@ import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import { confirmAction, toast } from '../store/feedback';
 import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, wallpaperPreviewSrc } from '../lib/format';
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
+import { ensureApplicationTrusted } from './applicationTrust';
 import type { WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
 
@@ -55,6 +56,10 @@ export const DetailsDrawer: React.FC<{
     if (!monitor.id || current || applying) return;
     setApplying(true);
     try {
+      if (selected?.type === 'application' && !await ensureApplicationTrusted(selected)) {
+        toast.info(`“${selected.title}” was not run — it needs your trust first.`);
+        return;
+      }
       await applyMonitorSource(monitor.id, source);
       toast.success(`Now showing ${title}`);
     } catch (err) { toast.error(err, `Could not set ${title}`); }
@@ -114,7 +119,7 @@ export const DetailsDrawer: React.FC<{
           <SceneReport messages={diagnostics} />
           <PresetBar key={`presets:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId} />
           <PropertyInspector key={`properties:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId}
-            project={selected.projectJson} values={selected.userProperties} adjustments={selected.adjustments}
+            project={selected.projectJson} installDir={selected.installDir} values={selected.userProperties} adjustments={selected.adjustments}
             onWriteError={(error) => void recoverFromWriteError(error)}
             onPropertyChange={(k, v) => setLocalWallpaperProperty(selected.wallpaperId, k, v)}
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />

@@ -26,12 +26,26 @@ describe('caption settings', () => {
     expect(hasOwnCaption(s, 'B')).toBe(true);
   });
 
+  it('treats missing caption fields as off', () => {
+    const bare = {} as AppSettings;
+    expect(captionFor(bare, 'A')).toEqual({ time: false, album: false, exif: false });
+    expect(captionFor(null, 'A')).toEqual({ time: false, album: false, exif: false });
+    expect(captionFor(undefined, '')).toEqual({ time: false, album: false, exif: false });
+    expect(hasOwnCaption(bare, 'A')).toBe(false);
+    // Only the fields actually set are on.
+    expect(captionFor({ photoShowExif: true } as AppSettings, 'B')).toEqual({ time: false, album: false, exif: true });
+    // The "All displays" scope never counts as its own caption.
+    expect(hasOwnCaption({ photoCaptionByMonitor: { '': { time: true, album: true, exif: true } } } as unknown as AppSettings, '')).toBe(false);
+  });
+
   it('a change for one display copies the default and leaves the others alone', () => {
     const s = settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });
     expect(captionPatch(s, 'A', 'exif', true)).toEqual({
       photoCaptionByMonitor: { A: { time: true, album: false, exif: true }, B: { time: false, album: true, exif: false } },
     });
     expect(captionPatch(s, ALL_DISPLAYS, 'album', true)).toEqual({ photoShowAlbum: true });
+    expect(captionPatch(s, ALL_DISPLAYS, 'time', false)).toEqual({ photoShowTime: false });
+    expect(captionPatch(s, ALL_DISPLAYS, 'exif', true)).toEqual({ photoShowExif: true });
     expect(followDefaultCaptionPatch(s, 'B')).toEqual({ photoCaptionByMonitor: {} });
   });
 });
@@ -41,6 +55,13 @@ describe('CaptionControls', () => {
     render(<CaptionControls settings={settings()} monitors={[two[0]]} onChange={vi.fn()} />);
     expect(screen.queryByRole('combobox', { name: 'Caption display' })).toBeNull();
     expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
+  });
+
+  it('starts with every part off when the settings carry no caption fields', () => {
+    render(<CaptionControls settings={{} as AppSettings} monitors={[two[0]]} onChange={vi.fn()} />);
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: /^Camera settings/ }) as HTMLInputElement).checked).toBe(false);
   });
 
   it('turns a part on for one display only', async () => {

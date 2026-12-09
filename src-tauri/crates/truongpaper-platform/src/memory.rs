@@ -32,7 +32,7 @@ pub fn resident_memory_bytes() -> anyhow::Result<u64> {
     // SAFETY: pseudo-handle refers to this process.
     let own = unsafe { working_set(GetCurrentProcess()) }?;
     let me = unsafe { GetCurrentProcessId() };
-    let children: u64 = descendant_pids(&process_parents(), me)
+    let children: u64 = descendant_pids(&process_parents()?, me)
         .into_iter()
         .filter_map(|pid| {
             use windows::Win32::Foundation::CloseHandle;
@@ -63,9 +63,11 @@ unsafe fn working_set(h: windows::Win32::Foundation::HANDLE) -> anyhow::Result<u
     Ok(counters.WorkingSetSize as u64)
 }
 
-/// `(pid, parent pid)` of every running process.
+/// `(pid, parent pid)` of every running process. A failed snapshot is an error, never an
+/// empty list: "no descendants found" and "could not look" must not be indistinguishable
+/// (the caller would silently under-report RAM).
 #[cfg(target_os = "windows")]
-fn process_parents() -> Vec<(u32, u32)> {
+fn process_parents() -> anyhow::Result<Vec<(u32, u32)>> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -74,14 +76,13 @@ fn process_parents() -> Vec<(u32, u32)> {
     let mut out = Vec::new();
     // SAFETY: snapshot handle closed below; the entry carries its own size.
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return out;
-        };
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
         let mut e = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        if Process32FirstW(snap, &mut e).is_ok() {
+        let first = Process32FirstW(snap, &mut e);
+        if first.is_ok() {
             loop {
                 out.push((e.th32ProcessID, e.th32ParentProcessID));
                 if Process32NextW(snap, &mut e).is_err() {
@@ -90,8 +91,9 @@ fn process_parents() -> Vec<(u32, u32)> {
             }
         }
         let _ = CloseHandle(snap);
+        first?;
     }
-    out
+    Ok(out)
 }
 
 /// Every pid below `root` in the `(pid, parent)` tree. Windows reuses pids, so a parent that

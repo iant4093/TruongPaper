@@ -34,8 +34,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [viewport, setViewport] = useState({ top: 0, height: 0 });
-  const [focusIndex, setFocusIndex] = useState(0);
-  const pendingFocus = useRef<number | null>(null);
+  // Focus is tracked by the item's stable key, not its index: filtering or reordering must
+  // not strand the roving tab stop on whatever now sits at the old index.
+  const [focusKey, setFocusKey] = useState<string | null>(null);
+  const pendingFocus = useRef<string | null>(null);
 
   const cols = Math.max(1, Math.floor((width + COL_GAP) / (minColumn + COL_GAP)));
   const colWidth = width > 0 ? (width - COL_GAP * (cols - 1)) / cols : 0;
@@ -86,23 +88,34 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   const visible = useMemo(() => items.slice(start, end), [items, start, end]);
 
   const lastIndex = Math.max(0, items.length - 1);
-  const current = Math.min(focusIndex, lastIndex);
+  const focusIndex = focusKey === null ? -1 : items.findIndex((item) => getKey(item) === focusKey);
+  const current = focusIndex >= 0 ? focusIndex : Math.min(lastIndex, start);
   const tabbableIndex = current >= start && current < end ? current : start;
+
+  const tileForKey = (key: string) => {
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(key) : key.replace(/["\\]/g, '\\$&');
+    return ref.current?.querySelector<HTMLElement>(`[data-grid-key="${escaped}"] [data-grid-select]`) ?? null;
+  };
 
   // After a keyboard jump into an unrendered row, focus the tile once it exists.
   useEffect(() => {
     const wanted = pendingFocus.current;
     if (wanted === null) return;
-    const target = ref.current?.querySelector<HTMLElement>(`[data-grid-index="${wanted}"] [data-grid-select]`);
+    const target = tileForKey(wanted);
     if (target) { pendingFocus.current = null; target.focus(); }
+    // tileForKey reads the live DOM; re-check whenever the rendered window changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [start, end, items]);
 
   const move = (to: number) => {
     const index = Math.min(lastIndex, Math.max(0, to));
-    setFocusIndex(index);
-    const target = ref.current?.querySelector<HTMLElement>(`[data-grid-index="${index}"] [data-grid-select]`);
+    const item = items[index];
+    if (!item) return;
+    const key = getKey(item);
+    setFocusKey(key);
+    const target = tileForKey(key);
     if (target) { target.focus(); target.scrollIntoView?.({ block: 'nearest' }); return; }
-    pendingFocus.current = index;
+    pendingFocus.current = key;
     const node = ref.current;
     const scroller = scrollParent(node);
     if (node && scroller && windowed) {
@@ -136,10 +149,13 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       onFocusCapture={(event) => {
         const target = event.target as HTMLElement;
         const cell = target.closest?.<HTMLElement>('[data-grid-index]');
-        if (target.matches?.('[data-grid-select]') && cell) setFocusIndex(Number(cell.dataset.gridIndex));
+        if (target.matches?.('[data-grid-select]') && cell) {
+          const item = items[Number(cell.dataset.gridIndex)];
+          if (item) setFocusKey(getKey(item));
+        }
       }}>
       {visible.map((item, i) => (
-        <div key={getKey(item)} data-grid-index={start + i} style={{ display: 'contents' }}>
+        <div key={getKey(item)} data-grid-index={start + i} data-grid-key={getKey(item)} style={{ display: 'contents' }}>
           {renderItem(item, { index: start + i, tabIndex: start + i === tabbableIndex ? 0 : -1 })}
         </div>
       ))}

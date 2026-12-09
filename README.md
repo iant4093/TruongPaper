@@ -93,7 +93,7 @@ The Workshop gallery below is the native macOS app using the public Steam catalo
 - Paste any Steam Workshop link (`https://steamcommunity.com/sharedfiles/filedetails/?id=...`) or Workshop ID into the Discover search box to inspect metadata and download the wallpaper directly inside TruongPaper. A running download has a **Cancel download** button in its preview dialog
 - **Import from computer…** copies a Wallpaper Engine item folder or a video file (`mp4`, `webm`, `mov`, `mkv`) from disk into the library
 - Library search (press `/` to focus it), sort by recent, name, size or type, a Favorites filter, and per-type filters
-- Built-in standalone Steam downloader powered by a bundled, checksum-verified `DepotDownloader` sidecar with Steam Mobile QR code and 2FA sign-in; TruongPaper keeps the account name in the OS credential store, while DepotDownloader manages remembered login data separately
+- Built-in standalone Steam downloader powered by a bundled, checksum-verified `DepotDownloader` sidecar with Steam Mobile QR code and 2FA sign-in; TruongPaper keeps the Steam account name in a plain `account-name.txt` file in its `steam-downloader` data folder (account names are not secret; an older OS-keychain copy is migrated once and cleared on sign-out), never stores passwords itself, and DepotDownloader manages its remembered login token separately in its own store
 - Automatic local Steam sync: discovers local Steam libraries (`libraryfolders.vdf`) and watches `steamapps/workshop/content/431960` in real time so subscriptions from the Steam client appear automatically
 - First-run core asset bootstrap: automatically fetches Wallpaper Engine's core shaders and materials (`Depot 431961`) on macOS or Windows machines where Wallpaper Engine isn't installed locally
 
@@ -132,7 +132,7 @@ The Workshop gallery below is the native macOS app using the public Steam catalo
 
 ## Install
 
-Download the latest installers from [GitHub Releases](https://github.com/iant4093/TruongPaper/releases/latest). Installed apps update themselves from there.
+Download the latest installers from [GitHub Releases](https://github.com/iant4093/TruongPaper/releases/latest). Installed apps can update themselves from there — manually, from **Settings › Updates** (see below).
 
 **macOS** (Apple Silicon, macOS 14.2 or later)
 
@@ -146,7 +146,7 @@ Download the latest installers from [GitHub Releases](https://github.com/iant409
 
 Ian's Photos API works without an account or API key. Steam sign-in is only needed for the built-in Workshop downloader; subscriptions from a local Steam install are picked up without it. The `DepotDownloader` sidecar is included, so no other software is required. The download buttons always point to the most recent successfully published release.
 
-Installed copies check for a new version once a day (or from **Settings › About**), show what changed, and install it when you choose after verifying its signature.
+Updates are manual only: TruongPaper does **not** check automatically on a daily schedule or at startup. Open **Settings › Updates** and choose **Check for Updates**; if a new version is available, its release notes are shown there and **Install \<version\> & Restart** downloads it, verifies its signature, and installs it when you choose. (If a check fails, the app retries once and then uses the backend `update_feed_status` diagnostic to explain, for example, that no update feed is available yet before the first release is published.)
 
 ## Tech stack
 
@@ -156,7 +156,7 @@ Installed copies check for a new version once a day (or from **Settings › Abou
 | Interface | React 19, TypeScript, Vite, Framer Motion, Zustand, lucide-react, custom cross-platform Apple neutral dark theme |
 | Desktop & GPU Engine | `wgpu` (Metal on macOS, DirectX 12 / Vulkan on Windows), `naga` (GLSL/WGSL shader translation), Win32 `Progman`/`WorkerW` (23H2 & 24H2) and macOS `NSWindow` (`kCGDesktopWindowLevel`) |
 | Wallpaper Engine Formats | Custom Rust `.pkg` memory-mapped VFS, `.tex` decoder (`lz4_flex`, BC1/BC2/BC3, RG88, R8, RGBA8, MP4 streams), `.mdl` puppet mesh deformer, `rquickjs` SceneScript sandbox |
-| Steam Workshop | Bundled checksum-verified `DepotDownloader` v3.4.0 sidecar, Steam Web API metadata client, `notify` local `431960` folder watcher, OS Keychain (`keyring`) |
+| Steam Workshop | Bundled checksum-verified `DepotDownloader` v3.4.0 sidecar, Steam Web API metadata client, `notify` local `431960` folder watcher, plain-file Steam account name (`account-name.txt`) |
 | Photo API & Storage | `reqwest` (rustls), `imagesize`, SQLite (`rusqlite` WAL mode) with a shuffled `photo_deck`, persistent `photos_history` and LRU disk cache eviction; caption text drawn with `ab_glyph` |
 | Audio DSP | `cpal` (WASAPI Loopback / macOS virtual loopback device), `rustfft` 2048-point Hann-windowed logarithmic 16/32/64-band stereo analyzer |
 | Delivery | GitHub Actions, macOS `.dmg`, Windows NSIS installer, signed auto-updates, SHA-256 checksums |
@@ -211,7 +211,7 @@ Pull requests and pushes to `main` run:
 2. macOS and Windows builds: `DepotDownloader` sidecar bundling, Rust tests and installer packaging.
 3. A Windows wallpaper smoke test that initializes a `wgpu` adapter, compiles the compositor shaders and locates the `Progman` desktop window, failing the build if either step breaks.
 
-Pushes to `main` produce test installers in the Actions artifacts. After desktop acceptance testing, manually run **CI** on `main` with **publish** enabled to publish a GitHub Release `v<major>.<minor>.<run number>` containing `TruongPaper-macOS.dmg`, `TruongPaper-Windows-Setup.exe`, the macOS updater archive (`TruongPaper-macOS.app.tar.gz`), `latest.json` (with the update signatures) and `SHA256SUMS`. The release notes are generated from the commit messages since the previous release, and the same list appears in the app's update prompt. Installed apps pick up the new version through `latest.json`. Pull requests and ordinary pushes never publish.
+Pushes to `main` produce test installers in the Actions artifacts. After desktop acceptance testing, manually run **CI** on `main` with **publish** enabled to publish a GitHub Release `v<major>.<minor>.<run number>` containing `TruongPaper-macOS.dmg`, `TruongPaper-Windows-Setup.exe`, the macOS updater archive (`TruongPaper-macOS.app.tar.gz`), `latest.json` (with the update signatures) and `SHA256SUMS`. The release notes are generated from the commit messages since the previous release, and the same list appears in **Settings › Updates** when a user checks for updates. Installed apps find the new version through `latest.json` only when the user chooses **Check for Updates** there — there is no automatic daily or startup check, and no **Settings › About** update section. Pull requests and ordinary pushes never publish, and pull-request builds are unsigned (code-signing secrets are gated to non-`pull_request` events).
 
 The updater signing key is stored as the `TAURI_SIGNING_PRIVATE_KEY` repository secret. Builds without it (such as fork pull requests) still produce installers, just without update signatures. GitHub Actions are pinned to commit SHAs, and Dependabot checks them weekly.
 

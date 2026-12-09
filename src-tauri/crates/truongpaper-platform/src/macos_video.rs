@@ -4,9 +4,13 @@
 //! Compiled as `crate::mac_video` (macOS only). The renderer extracts the MP4 to
 //! `<wallpaper_dir>/.cache/<name>.mp4`; this module plays that file with `AVPlayer` (hardware
 //! decode through VideoToolbox) and reads BGRA frames from an `AVPlayerItemVideoOutput`
-//! configured with `kCVPixelFormatType_32BGRA`. Looping seeks back to zero on
-//! `AVPlayerItemDidPlayToEndTimeNotification` with `actionAtItemEnd = None`, so playback never
-//! stops at the end of the item.
+//! configured with `kCVPixelFormatType_32BGRA`. `AVPlayer` is main-actor isolated in
+//! AVFoundation, so every player/item/output message is dispatched to the main queue
+//! (see [`on_main`]); the track's `preferredTransform` rotation is applied through a
+//! video composition so rotated clips render upright. Looping seeks back to zero on
+//! `AVPlayerItemDidPlayToEndTimeNotification` with `actionAtItemEnd = None` (a seek, not a
+//! sample-accurate gapless loop: polls may briefly miss frames at the seam), so playback
+//! never stops at the end of the item.
 //!
 //! Standalone `"type": "video"` wallpapers do not use this module; they are played by WKWebView
 //! through `wpe://localhost/__video_host__.html`.
@@ -18,6 +22,7 @@
 use std::ffi::c_void;
 use std::marker::{PhantomData, PhantomPinned};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use block2::RcBlock;
@@ -88,9 +93,23 @@ extern "C" {
     static AVPlayerItemDidPlayToEndTimeNotification: *const AnyObject;
 }
 
+/// CoreMedia `CMTimeRange` (`{start duration}`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CMTimeRange {
+    pub start: CMTime,
+    pub duration: CMTime,
+}
+
+// SAFETY: matches the CoreMedia definition field for field.
+unsafe impl Encode for CMTimeRange {
+    const ENCODING: Encoding = Encoding::Struct("?", &[CMTime::ENCODING, CMTime::ENCODING]);
+}
+
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
     static kCMTimeZero: CMTime;
+    fn CMTimeRangeMake(start: CMTime, duration: CMTime) -> CMTimeRange;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -142,6 +161,178 @@ pub enum MacVideoItemStatus {
     Failed,
 }
 
+/// Moves a retained ObjC object into an `on_main` closure. `Retained<AnyObject>` is not
+/// `Send`, but reference counting is atomic and the object is only *used* on the main queue
+/// inside the closure, so handing the pointer across is safe.
+struct SendRetained<T>(Retained<T>);
+
+// SAFETY: see above — the wrapped object is only messaged on the main queue.
+unsafe impl<T> Send for SendRetained<T> {}
+
+impl<T> SendRetained<T> {
+    fn into_inner(self) -> Retained<T> {
+        self.0
+    }
+}
+
+/// Runs `f` on the main queue (AVPlayer is `@MainActor`-isolated): inline when already on
+/// the main thread, otherwise dispatched there and awaited. A claimed-once timeout guards
+/// the pathological case where the main queue is not being serviced at all (e.g. unit
+/// tests, whose harness thread never spins a runloop): after a grace period the work runs
+/// inline on the caller thread instead of deadlocking, and the queued block becomes a no-op
+/// if it ever runs. In the app the main runloop services the queue immediately.
+fn on_main<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    let is_main: bool = unsafe { msg_send![class!(NSThread), isMainThread] };
+    if is_main {
+        return f();
+    }
+    // The work itself is the claim: whoever takes it out of the slot runs it, exactly once.
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
+    let (tx, rx) = std::sync::mpsc::channel::<R>();
+    let shared2 = std::sync::Arc::clone(&shared);
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        if let Some(work) = shared2.lock().unwrap().take() {
+            let _ = tx.send(work());
+        }
+    });
+    match rx.recv_timeout(Duration::from_millis(500)) {
+        Ok(value) => value,
+        Err(_) => match shared.lock().unwrap().take() {
+            // Not serviced yet: run inline here (the queued block will find the slot empty).
+            Some(work) => work(),
+            // The main queue took the work and is running it: wait for its result.
+            None => rx
+                .recv()
+                .expect("main-queue work was claimed but produced no result"),
+        },
+    }
+}
+
+/// `CGAffineTransform` (`{CGAffineTransform=dddddd}`) with objc2 encodings (the
+/// `core-graphics` types do not implement `objc2::Encode`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct AffineTransform {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    tx: f64,
+    ty: f64,
+}
+
+// SAFETY: matches the CoreGraphics definition field for field.
+unsafe impl Encode for AffineTransform {
+    const ENCODING: Encoding = Encoding::Struct(
+        "CGAffineTransform",
+        &[
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+            f64::ENCODING,
+        ],
+    );
+}
+
+/// `CGSize` (`{CGSize=dd}`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct VideoSize {
+    width: f64,
+    height: f64,
+}
+
+// SAFETY: matches the CoreGraphics definition field for field.
+unsafe impl Encode for VideoSize {
+    const ENCODING: Encoding = Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+}
+
+/// Applies the first video track's `preferredTransform` (rotation/flip metadata) through an
+/// `AVMutableVideoComposition`, so frames come out upright at the composition render size.
+/// Best-effort: any missing piece leaves the item uncomposed (coded orientation).
+fn apply_preferred_transform(item: &AnyObject) {
+    // SAFETY: every message targets live objects with documented signatures; all results are
+    // checked before use and failures simply skip the composition.
+    unsafe {
+        let tracks: Option<Retained<AnyObject>> = msg_send![item, tracks];
+        let Some(tracks) = tracks else { return };
+        let count: usize = msg_send![&*tracks, count];
+        let mut chosen: Option<Retained<AnyObject>> = None;
+        for i in 0..count {
+            let track: Option<Retained<AnyObject>> = msg_send![&*tracks, objectAtIndex: i];
+            let Some(track) = track else { continue };
+            let media_type: Option<Retained<NSString>> = msg_send![&*track, mediaType];
+            if media_type.is_some_and(|t| t.to_string() == "vide") {
+                chosen = Some(track);
+                break;
+            }
+        }
+        let Some(track) = chosen else { return };
+        let transform: AffineTransform = msg_send![&*track, preferredTransform];
+        let identity = transform.a == 1.0
+            && transform.b == 0.0
+            && transform.c == 0.0
+            && transform.d == 1.0
+            && transform.tx == 0.0
+            && transform.ty == 0.0;
+        if identity {
+            return;
+        }
+        let natural: VideoSize = msg_send![&*track, naturalSize];
+        let duration: CMTime = msg_send![item, duration];
+        let nil: *mut AnyObject = std::ptr::null_mut();
+        let composition: Option<Retained<AnyObject>> = msg_send![
+            class!(AVMutableVideoComposition),
+            videoCompositionWithAsset: item,
+            applyingCuts: nil
+        ];
+        let Some(composition) = composition else {
+            return;
+        };
+        let instruction_alloc: Allocated<AnyObject> =
+            msg_send![class!(AVMutableVideoCompositionInstruction), alloc];
+        let instruction: Option<Retained<AnyObject>> = msg_send![instruction_alloc, init];
+        let Some(instruction) = instruction else {
+            return;
+        };
+        let track_id: u32 = msg_send![&*track, trackID];
+        let layer_instruction: Option<Retained<AnyObject>> = msg_send![
+            class!(AVMutableVideoCompositionLayerInstruction),
+            layerInstructionWithAssetTrack: &*track
+        ];
+        let Some(layer_instruction) = layer_instruction else {
+            return;
+        };
+        let _: () = msg_send![&*layer_instruction, setTransform: transform, trackID: track_id];
+        let layer_array: Option<Retained<AnyObject>> =
+            msg_send![class!(NSArray), arrayWithObject: &*layer_instruction];
+        let Some(layer_array) = layer_array else {
+            return;
+        };
+        let _: () = msg_send![&*instruction, setTimeRange: CMTimeRangeMake(kCMTimeZero, duration)];
+        let _: () = msg_send![&*instruction, setLayerInstructions: &*layer_array];
+        let instructions: Option<Retained<AnyObject>> =
+            msg_send![class!(NSArray), arrayWithObject: &*instruction];
+        let Some(instructions) = instructions else {
+            return;
+        };
+        let _: () = msg_send![&*composition, setInstructions: &*instructions];
+        let swapped = transform.b.abs() > 0.5 || transform.c.abs() > 0.5;
+        let render_size = if swapped {
+            VideoSize {
+                width: natural.height,
+                height: natural.width,
+            }
+        } else {
+            natural
+        };
+        let _: () = msg_send![&*composition, setRenderSize: render_size];
+        let _: () = msg_send![item, setVideoComposition: &*composition];
+    }
+}
+
 /// Looping `AVPlayer` over a local MP4 file with a BGRA `AVPlayerItemVideoOutput`.
 ///
 /// Created paused at rate `1.0`; call [`MacVideoDecoder::play`] to start.
@@ -151,17 +342,18 @@ pub struct MacVideoDecoder {
     output: Retained<AnyObject>,
     end_observer: Option<Retained<AnyObject>>,
     rate: f32,
+    /// Rate shared with the DidPlayToEndTime observer block (re-asserted after each seek).
+    shared_rate: std::sync::Arc<std::sync::atomic::AtomicU32>,
     paused: bool,
     /// `true` once a frame was handed out: while paused afterwards the output has nothing new,
     /// so decoding is skipped entirely.
     delivered_frame: bool,
 }
 
-// SAFETY: AVPlayer, AVPlayerItem and AVPlayerItemVideoOutput are reference counted Objective-C
-// objects with atomic retain/release. The decoder only issues playback control messages
-// (`setRate:`, `pause`, `setVolume:`, `setMuted:`) and `AVPlayerItemVideoOutput` pixel-buffer
-// queries, which AVFoundation allows from any thread (frames are typically pulled from a render
-// or display-link thread). The struct is not `Sync`, so calls are never concurrent.
+// SAFETY: AVPlayer is `@MainActor`-isolated, so every player/item/output message this type
+// sends is dispatched to the main queue via `on_main` (which executes inline when already
+// there). The struct is not `Sync`, so calls are never concurrent; ownership moves between
+// threads only at quiescent boundaries, never while a message is in flight.
 unsafe impl Send for MacVideoDecoder {}
 
 impl MacVideoDecoder {
@@ -176,6 +368,13 @@ impl MacVideoDecoder {
         let path_str = path
             .to_str()
             .ok_or_else(|| anyhow!("video path is not valid UTF-8: {}", path.display()))?;
+        // AVPlayer creation is main-actor isolated: build the player on the main queue.
+        let owned_path = path.to_path_buf();
+        let owned_str = path_str.to_string();
+        return on_main(move || Self::open_on_main(&owned_path, &owned_str));
+    }
+
+    fn open_on_main(path: &Path, path_str: &str) -> Result<Self> {
         let ns_path = NSString::from_str(path_str);
 
         // SAFETY: every message below targets a non-nil object (checked), uses the documented
@@ -207,6 +406,7 @@ impl MacVideoDecoder {
             let output: Option<Retained<AnyObject>> =
                 msg_send![output_alloc, initWithPixelBufferAttributes: &*attributes];
             let output = output.ok_or_else(|| anyhow!("AVPlayerItemVideoOutput init failed"))?;
+            apply_preferred_transform(&item);
             let _: () = msg_send![&*item, addOutput: &*output];
 
             let player: Option<Retained<AnyObject>> =
@@ -217,7 +417,11 @@ impl MacVideoDecoder {
             let _: () = msg_send![&*player, setPreventsDisplaySleepDuringVideoPlayback: false];
             let _: () = msg_send![&*player, pause];
 
-            // Gapless loop: seek back to zero when the item reaches its end.
+            // Loop: seek back to zero when the item reaches its end, re-asserting the rate
+            // on seek completion (a plain seek is not sample-gapless: polls may briefly
+            // miss frames at the seam, which callers already tolerate).
+            let shared_rate =
+                std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
             let end_observer = {
                 let name = AVPlayerItemDidPlayToEndTimeNotification;
                 if name.is_null() {
@@ -226,8 +430,23 @@ impl MacVideoDecoder {
                     let center: Retained<AnyObject> =
                         msg_send![class!(NSNotificationCenter), defaultCenter];
                     let loop_player = player.clone();
+                    let rate_cell = std::sync::Arc::clone(&shared_rate);
+                    let completion_player = loop_player.clone();
+                    let completion_rate = std::sync::Arc::clone(&rate_cell);
                     let block = RcBlock::new(move |_note: *mut AnyObject| {
-                        let _: () = msg_send![&*loop_player, seekToTime: kCMTimeZero];
+                        let done_player = completion_player.clone();
+                        let done_rate = std::sync::Arc::clone(&completion_rate);
+                        let completion: RcBlock<dyn Fn(i8)> = RcBlock::new(move |_finished: i8| {
+                            let rate = f32::from_bits(
+                                done_rate.load(std::sync::atomic::Ordering::Relaxed),
+                            );
+                            let _: () = msg_send![&*done_player, setRate: rate];
+                        });
+                        let _: () = msg_send![
+                            &*loop_player,
+                            seekToTime: kCMTimeZero,
+                            completionHandler: &*completion
+                        ];
                     });
                     let no_queue: *mut AnyObject = std::ptr::null_mut();
                     let token: Option<Retained<AnyObject>> = msg_send![
@@ -248,6 +467,7 @@ impl MacVideoDecoder {
                 output,
                 end_observer,
                 rate: 1.0,
+                shared_rate,
                 paused: true,
                 delivered_frame: false,
             })
@@ -267,93 +487,136 @@ impl MacVideoDecoder {
     /// Returns `(width, height, stride)`. Returns `None` without touching AVFoundation while
     /// paused once a first frame was delivered.
     pub fn copy_latest_bgra_frame_into(&mut self, buf: &mut Vec<u8>) -> Option<(u32, u32, usize)> {
-        self.with_latest_bgra_frame(|width, height, stride, pixels| {
-            fill_pooled(buf, pixels);
-            (width, height, stride)
-        })
+        // The frame callback runs on the main queue (owned, 'static): hand it the pooled
+        // buffer by value and take it back with the result.
+        let mut owned = std::mem::take(buf);
+        let result = self.with_latest_bgra_frame(move |width, height, stride, pixels| {
+            fill_pooled(&mut owned, pixels);
+            (width, height, stride, owned)
+        });
+        match result {
+            Some((width, height, stride, owned)) => {
+                *buf = owned;
+                Some((width, height, stride))
+            }
+            None => None,
+        }
     }
 
     /// Runs `f(width, height, stride, pixels)` on the newest decoded frame without copying it:
     /// `pixels` borrows the locked (IOSurface-backed) `CVPixelBuffer`, so `f` can upload straight
     /// from it and must not keep the slice. Same `None` rules as
     /// [`Self::copy_latest_bgra_frame_into`].
-    pub fn with_latest_bgra_frame<R>(
+    pub fn with_latest_bgra_frame<R: Send + 'static>(
         &mut self,
-        f: impl FnOnce(u32, u32, usize, &[u8]) -> R,
+        f: impl FnOnce(u32, u32, usize, &[u8]) -> R + Send + 'static,
     ) -> Option<R> {
         if self.paused && self.delivered_frame {
             return None;
         }
-        // SAFETY: `output` is a live AVPlayerItemVideoOutput; the returned pixel buffer is +1
-        // (copy rule) and released below after its base address is unlocked.
-        unsafe {
+        let output = SendRetained(self.output.clone());
+        // SAFETY (inside on_main): `output` is a live AVPlayerItemVideoOutput; the returned
+        // pixel buffer is +1 (copy rule) and released below after its base address is unlocked
+        // (RAII guards in read_bgra_pixel_buffer + here cover panics in `f`).
+        let frame = on_main(move || unsafe {
+            let output = output.into_inner();
             let host_time = mach_absolute_time() as i64;
-            let item_time: CMTime =
-                msg_send![&*self.output, itemTimeForMachAbsoluteTime: host_time];
+            let item_time: CMTime = msg_send![&*output, itemTimeForMachAbsoluteTime: host_time];
             if !item_time.is_valid() {
                 return None;
             }
-            let has_new: bool = msg_send![&*self.output, hasNewPixelBufferForItemTime: item_time];
+            let has_new: bool = msg_send![&*output, hasNewPixelBufferForItemTime: item_time];
             if !has_new {
                 return None;
             }
             let no_display_time: *mut CMTime = std::ptr::null_mut();
             let buffer: *mut CVBuffer = msg_send![
-                &*self.output,
+                &*output,
                 copyPixelBufferForItemTime: item_time,
                 itemTimeForDisplay: no_display_time
             ];
             if buffer.is_null() {
                 return None;
             }
-            let frame = read_bgra_pixel_buffer(buffer, f);
-            CVBufferRelease(buffer);
-            if frame.is_some() {
-                self.delivered_frame = true;
+            struct ReleaseGuard(*mut CVBuffer);
+            impl Drop for ReleaseGuard {
+                fn drop(&mut self) {
+                    unsafe { CVBufferRelease(self.0) }
+                }
             }
-            frame
+            let _guard = ReleaseGuard(buffer);
+            read_bgra_pixel_buffer(buffer, f)
+        });
+        if frame.is_some() {
+            self.delivered_frame = true;
         }
+        frame
     }
 
     /// Sets the playback rate (clamped to `0.1..=2.0`). Applied immediately while playing.
     pub fn set_rate(&mut self, rate: f32) {
         self.rate = clamp_video_rate(rate);
+        self.shared_rate
+            .store(self.rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
         if !self.paused {
-            // SAFETY: `player` is a live AVPlayer; `setRate:` takes a `float`.
-            unsafe {
-                let _: () = msg_send![&*self.player, setRate: self.rate];
-            }
+            let player = SendRetained(self.player.clone());
+            let rate = self.rate;
+            on_main(move || {
+                let player = player.into_inner();
+                // SAFETY: `player` is a live AVPlayer; `setRate:` takes a `float`.
+                unsafe {
+                    let _: () = msg_send![&*player, setRate: rate];
+                }
+            });
         }
     }
 
     pub fn set_volume(&mut self, volume: f32) {
-        // SAFETY: `player` is a live AVPlayer; `setVolume:` takes a `float`.
-        unsafe {
-            let _: () = msg_send![&*self.player, setVolume: clamp_video_volume(volume)];
-        }
+        let player = SendRetained(self.player.clone());
+        let volume = clamp_video_volume(volume);
+        on_main(move || {
+            let player = player.into_inner();
+            // SAFETY: `player` is a live AVPlayer; `setVolume:` takes a `float`.
+            unsafe {
+                let _: () = msg_send![&*player, setVolume: volume];
+            }
+        });
     }
 
     pub fn set_muted(&mut self, muted: bool) {
-        // SAFETY: `player` is a live AVPlayer; `setMuted:` takes a `BOOL`.
-        unsafe {
-            let _: () = msg_send![&*self.player, setMuted: muted];
-        }
+        let player = SendRetained(self.player.clone());
+        on_main(move || {
+            let player = player.into_inner();
+            // SAFETY: `player` is a live AVPlayer; `setMuted:` takes a `BOOL`.
+            unsafe {
+                let _: () = msg_send![&*player, setMuted: muted];
+            }
+        });
     }
 
     pub fn play(&mut self) {
         self.paused = false;
-        // SAFETY: `player` is a live AVPlayer; a non-zero rate starts playback.
-        unsafe {
-            let _: () = msg_send![&*self.player, setRate: self.rate];
-        }
+        let player = SendRetained(self.player.clone());
+        let rate = self.rate;
+        on_main(move || {
+            let player = player.into_inner();
+            // SAFETY: `player` is a live AVPlayer; a non-zero rate starts playback.
+            unsafe {
+                let _: () = msg_send![&*player, setRate: rate];
+            }
+        });
     }
 
     pub fn pause(&mut self) {
         self.paused = true;
-        // SAFETY: `player` is a live AVPlayer.
-        unsafe {
-            let _: () = msg_send![&*self.player, pause];
-        }
+        let player = SendRetained(self.player.clone());
+        on_main(move || {
+            let player = player.into_inner();
+            // SAFETY: `player` is a live AVPlayer.
+            unsafe {
+                let _: () = msg_send![&*player, pause];
+            }
+        });
     }
 
     pub fn is_paused(&self) -> bool {
@@ -362,25 +625,33 @@ impl MacVideoDecoder {
 
     /// `AVPlayerItem.status`: lets callers detect files AVFoundation cannot decode.
     pub fn item_status(&self) -> MacVideoItemStatus {
-        // SAFETY: `item` is a live AVPlayerItem; `status` returns an NSInteger enum.
-        let raw: isize = unsafe { msg_send![&*self.item, status] };
-        match raw {
-            1 => MacVideoItemStatus::ReadyToPlay,
-            2 => MacVideoItemStatus::Failed,
-            _ => MacVideoItemStatus::Unknown,
-        }
+        let item = SendRetained(self.item.clone());
+        on_main(move || {
+            let item = item.into_inner();
+            // SAFETY: `item` is a live AVPlayerItem; `status` returns an NSInteger enum.
+            let raw: isize = unsafe { msg_send![&*item, status] };
+            match raw {
+                1 => MacVideoItemStatus::ReadyToPlay,
+                2 => MacVideoItemStatus::Failed,
+                _ => MacVideoItemStatus::Unknown,
+            }
+        })
     }
 
     /// `AVPlayerItem.error.localizedDescription` once the item has failed.
     pub fn item_error(&self) -> Option<String> {
-        // SAFETY: `item` is a live AVPlayerItem; `error` is a nullable NSError and
-        // `localizedDescription` a non-null NSString.
-        unsafe {
-            let error: Option<Retained<AnyObject>> = msg_send![&*self.item, error];
-            let error = error?;
-            let description: Option<Retained<NSString>> = msg_send![&*error, description];
-            description.map(|d| d.to_string())
-        }
+        let item = SendRetained(self.item.clone());
+        on_main(move || {
+            let item = item.into_inner();
+            // SAFETY: `item` is a live AVPlayerItem; `error` is a nullable NSError and
+            // `localizedDescription` a non-null NSString.
+            unsafe {
+                let error: Option<Retained<AnyObject>> = msg_send![&*item, error];
+                let error = error?;
+                let description: Option<Retained<NSString>> = msg_send![&*error, description];
+                description.map(|d| d.to_string())
+            }
+        })
     }
 
     pub fn rate(&self) -> f32 {
@@ -390,19 +661,29 @@ impl MacVideoDecoder {
 
 impl Drop for MacVideoDecoder {
     fn drop(&mut self) {
-        // SAFETY: plain messages to live objects; removing the observer releases the loop block
-        // (and its player reference) before the player itself is released.
-        unsafe {
-            if let Some(token) = self.end_observer.take() {
-                let center: Retained<AnyObject> =
-                    msg_send![class!(NSNotificationCenter), defaultCenter];
-                let _: () = msg_send![&*center, removeObserver: &*token];
+        let player = SendRetained(self.player.clone());
+        let item = SendRetained(self.item.clone());
+        let output = SendRetained(self.output.clone());
+        let token = self.end_observer.take().map(SendRetained);
+        on_main(move || {
+            let player = player.into_inner();
+            let item = item.into_inner();
+            let output = output.into_inner();
+            let token = token.map(|t| t.into_inner());
+            // SAFETY: plain messages to live objects, on the main queue; removing the observer
+            // releases the loop block (and its player reference) before the player itself.
+            unsafe {
+                if let Some(token) = token {
+                    let center: Retained<AnyObject> =
+                        msg_send![class!(NSNotificationCenter), defaultCenter];
+                    let _: () = msg_send![&*center, removeObserver: &*token];
+                }
+                let _: () = msg_send![&*player, pause];
+                let _: () = msg_send![&*item, removeOutput: &*output];
+                let no_item: *mut AnyObject = std::ptr::null_mut();
+                let _: () = msg_send![&*player, replaceCurrentItemWithPlayerItem: no_item];
             }
-            let _: () = msg_send![&*self.player, pause];
-            let _: () = msg_send![&*self.item, removeOutput: &*self.output];
-            let no_item: *mut AnyObject = std::ptr::null_mut();
-            let _: () = msg_send![&*self.player, replaceCurrentItemWithPlayerItem: no_item];
-        }
+        });
     }
 }
 
@@ -440,6 +721,17 @@ unsafe fn read_bgra_pixel_buffer<R>(
     {
         return None;
     }
+    // RAII unlock: a panic in `f` must not leak the lock (the caller's release guard covers
+    // the buffer reference itself).
+    struct UnlockGuard(*mut CVBuffer);
+    impl Drop for UnlockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CVPixelBufferUnlockBaseAddress(self.0, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
+            }
+        }
+    }
+    let _unlock = UnlockGuard(buffer);
     let width = CVPixelBufferGetWidth(buffer);
     let height = CVPixelBufferGetHeight(buffer);
     let stride = CVPixelBufferGetBytesPerRow(buffer);
@@ -453,7 +745,6 @@ unsafe fn read_bgra_pixel_buffer<R>(
         )),
         _ => None,
     };
-    CVPixelBufferUnlockBaseAddress(buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
     result
 }
 

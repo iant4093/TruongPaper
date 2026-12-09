@@ -62,15 +62,16 @@ fn set_binary(key: PCWSTR, name: PCWSTR, value: &[u8]) -> Result<(), String> {
 /// handle the broadcast; call it off the UI thread.
 pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
     let palette = accent_palette(rgb);
+    // Disable "pick accent from my background automatically" FIRST and propagate failure:
+    // if it stays on, Windows may overwrite the accent below from its own wallpaper, so a
+    // partial color write would be a lie about what is pinned.
+    set_dword(DESKTOP_KEY, w!("AutoColorization"), 0)?;
     set_binary(ACCENT_KEY, w!("AccentPalette"), &accent_palette_bytes(rgb))?;
     set_dword(ACCENT_KEY, w!("AccentColorMenu"), abgr(rgb))?;
-    set_dword(ACCENT_KEY, w!("StartColorMenu"), abgr(palette[5]))?;
+    set_dword(ACCENT_KEY, w!("StartColorMenu"), abgr(palette[4]))?;
     set_dword(DWM_KEY, w!("AccentColor"), abgr(rgb))?;
     set_dword(DWM_KEY, w!("ColorizationColor"), argb(rgb, 0xC4))?;
     set_dword(DWM_KEY, w!("ColorizationAfterglow"), argb(rgb, 0xC4))?;
-    if let Err(err) = set_dword(DESKTOP_KEY, w!("AutoColorization"), 0) {
-        tracing::debug!("AutoColorization: {err}");
-    }
     let topic = w!("ImmersiveColorSet");
     // SAFETY: broadcast with a static, NUL-terminated string; hung windows are skipped.
     unsafe {

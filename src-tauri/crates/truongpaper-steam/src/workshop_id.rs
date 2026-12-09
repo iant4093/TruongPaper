@@ -23,11 +23,12 @@ pub fn parse_workshop_id(input: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
 
-    // Tolerate a pasted link without a scheme.
+    // Tolerate a pasted link without a scheme (host matching is case-insensitive).
+    let lowered = trimmed.to_ascii_lowercase();
     let candidate = if trimmed.contains("://") {
         trimmed.to_string()
-    } else if trimmed.starts_with("steamcommunity.com/")
-        || trimmed.starts_with("www.steamcommunity.com/")
+    } else if lowered.starts_with("steamcommunity.com/")
+        || lowered.starts_with("www.steamcommunity.com/")
     {
         format!("https://{trimmed}")
     } else {
@@ -42,9 +43,15 @@ pub fn parse_workshop_id(input: &str) -> Option<String> {
                 return None;
             }
             let path = parsed.path().to_ascii_lowercase();
-            if !(path.starts_with("/sharedfiles/filedetails")
-                || path.starts_with("/workshop/filedetails"))
-            {
+            let path_ok = ["/sharedfiles/filedetails", "/workshop/filedetails"]
+                .iter()
+                .any(|prefix| {
+                    path == *prefix
+                        || path
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                });
+            if !path_ok {
                 return None;
             }
             parsed
@@ -61,12 +68,20 @@ pub fn parse_workshop_id(input: &str) -> Option<String> {
                         return None;
                     }
                     let id = segs.next()?;
+                    // No extra non-empty segments after the id (one trailing slash is fine).
+                    if segs.any(|seg| !seg.is_empty()) {
+                        return None;
+                    }
                     is_workshop_id(id).then(|| id.to_string())
                 }
                 "openurl" => {
-                    // steam://openurl/https://steamcommunity.com/...
-                    let rest = candidate.strip_prefix("steam://openurl/")?;
-                    if rest.starts_with("steam://") {
+                    // steam://openurl/https://steamcommunity.com/... (case-insensitive)
+                    let rest = candidate.get("steam://openurl/".len()..).filter(|_| {
+                        candidate.len() >= "steam://openurl/".len()
+                            && candidate[.."steam://openurl/".len()]
+                                .eq_ignore_ascii_case("steam://openurl/")
+                    })?;
+                    if rest.to_ascii_lowercase().starts_with("steam://") {
                         return None;
                     }
                     parse_workshop_id(rest)

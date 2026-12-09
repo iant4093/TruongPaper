@@ -31,6 +31,24 @@ describe('context menu', () => {
     expect(next?.disabled).toBe(true);
   });
 
+  it('enables Cut/Copy only with a selection and Select all really selects', () => {
+    const input = document.createElement('input');
+    input.value = 'hello';
+    document.body.appendChild(input);
+    input.focus();
+    input.setSelectionRange(0, 0);
+    const collapsed = contextMenuItems(input, actions());
+    expect(collapsed.find((i) => i.label === 'Cut')?.disabled).toBe(true);
+    expect(collapsed.find((i) => i.label === 'Copy')?.disabled).toBe(true);
+    input.setSelectionRange(1, 3);
+    const selected = contextMenuItems(input, actions());
+    expect(selected.find((i) => i.label === 'Cut')?.disabled).toBeFalsy();
+    expect(selected.find((i) => i.label === 'Copy')?.disabled).toBeFalsy();
+    selected.find((i) => i.label === 'Select all')!.run();
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, 5]);
+    input.remove();
+  });
+
   it('replaces the browser menu and runs the chosen entry', async () => {
     const openSettings = vi.fn();
     render(<ContextMenu onOpenSettings={openSettings} />);
@@ -39,6 +57,22 @@ describe('context menu', () => {
     expect(event.defaultPrevented).toBe(true);
     await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' })); });
     expect(openSettings).toHaveBeenCalled();
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('moves with the arrow keys (skipping disabled Next) and runs the highlighted entry with Enter', async () => {
+    const openSettings = vi.fn();
+    render(<ContextMenu onOpenSettings={openSettings} />);
+    await act(async () => { fireEvent.contextMenu(document.body); });
+    const menu = screen.getByRole('menu');
+    // No display in the store here, so Next is disabled and must be skipped.
+    await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('menuitem', { name: 'Pause all' }).className).toContain('is-highlighted');
+    expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).not.toContain('is-highlighted');
+    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'ArrowDown' }); });
+    expect(screen.getByRole('menuitem', { name: 'Settings' }).className).toContain('is-highlighted');
+    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Enter' }); });
+    expect(openSettings).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('menu')).toBeNull();
   });
 

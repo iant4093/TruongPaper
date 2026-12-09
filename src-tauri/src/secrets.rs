@@ -75,7 +75,17 @@ impl<S: Store> Vault<S> {
         match raw {
             None => Ok(BTreeMap::new()),
             Some(raw) if raw.trim().is_empty() => Ok(BTreeMap::new()),
-            Some(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
+            Some(raw) => {
+                let map: BTreeMap<String, String> =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                // Stored data is allowlist-filtered too: unknown/legacy keys are dropped
+                // here instead of being retained and re-serialized forever (they could
+                // never be removed individually through `put`).
+                Ok(map
+                    .into_iter()
+                    .filter(|(key, _)| ALLOWED_KEYS.contains(&key.as_str()))
+                    .collect())
+            }
         }
     }
 
@@ -200,6 +210,71 @@ mod tests {
             vault.store.reads.load(std::sync::atomic::Ordering::Relaxed),
             1
         );
+    }
+
+    struct FailingStore {
+        value: Mutex<Option<String>>,
+        fail_write: std::sync::atomic::AtomicBool,
+        fail_clear: std::sync::atomic::AtomicBool,
+    }
+
+    impl FailingStore {
+        fn new(value: Option<String>) -> Self {
+            Self {
+                value: Mutex::new(value),
+                fail_write: std::sync::atomic::AtomicBool::new(false),
+                fail_clear: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl Store for FailingStore {
+        fn read(&self) -> Result<Option<String>, String> {
+            Ok(self.value.lock().unwrap().clone())
+        }
+        fn write(&self, value: &str) -> Result<(), String> {
+            if self.fail_write.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("write failed".into());
+            }
+            *self.value.lock().unwrap() = Some(value.into());
+            Ok(())
+        }
+        fn clear(&self) -> Result<(), String> {
+            if self.fail_clear.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("clear failed".into());
+            }
+            *self.value.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_write_and_clear_leave_the_cache_unchanged() {
+        let vault = Vault::new(FailingStore::new(Some(
+            r#"{"steam_username":"ian","unknown_legacy":"x"}"#.into(),
+        )));
+        // Unknown stored keys are filtered at decode.
+        assert_eq!(vault.get("steam_username").unwrap().as_deref(), Some("ian"));
+        vault
+            .store
+            .fail_write
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(vault.put("steam_refresh_token", Some("t")).is_err());
+        // Cache unchanged: the failed write added nothing.
+        assert_eq!(vault.get("steam_refresh_token").unwrap(), None);
+        assert_eq!(vault.get("steam_username").unwrap().as_deref(), Some("ian"));
+        vault
+            .store
+            .fail_clear
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(vault.clear_all().is_err());
+        assert_eq!(vault.get("steam_username").unwrap().as_deref(), Some("ian"));
+        vault
+            .store
+            .fail_clear
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        vault.clear_all().unwrap();
+        assert_eq!(vault.get("steam_username").unwrap(), None);
     }
 
     #[test]

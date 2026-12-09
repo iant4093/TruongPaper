@@ -133,11 +133,24 @@ fn classify(reply: ProviderReply, id: &str) -> GuestAvailability {
     if reply.result == 10 {
         return GuestAvailability::Unavailable;
     }
-    if download_key(reply, id).is_ok() {
-        GuestAvailability::Available
-    } else {
+    if reply.result == 1 && reply.status.as_deref() == Some("1") {
+        // The provider says the item is ready: a malformed/mismatched reply is *unknown*
+        // (short cache), not a definitive "unavailable" (long cache).
+        if download_key(reply, id).is_ok() {
+            GuestAvailability::Available
+        } else {
+            GuestAvailability::Unknown
+        }
+    } else if reply.result == 1 {
         GuestAvailability::Unavailable
+    } else {
+        GuestAvailability::Unknown
     }
+}
+
+/// One shared guest-download id rule (matches the Workshop id parser: 6-12 digits).
+fn valid_guest_id(id: &str) -> bool {
+    (6..=12).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// One cheap lookup request (no download), 8 s timeout, 64 KiB body cap.
@@ -184,7 +197,7 @@ pub async fn guest_availability(ids: &[String]) -> Result<HashMap<String, GuestA
             if out.contains_key(id) || todo.contains(id) {
                 continue;
             }
-            if id.is_empty() || id.len() > 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
+            if !valid_guest_id(id) {
                 out.insert(id.clone(), GuestAvailability::Unknown);
             } else if let Some((at, value)) = cache.get(id) {
                 let ttl = if *value == GuestAvailability::Unknown {
@@ -225,16 +238,70 @@ pub async fn guest_availability(ids: &[String]) -> Result<HashMap<String, GuestA
     Ok(out)
 }
 
+/// One full CDN attempt: headers within [`CDN_ANSWER_TIMEOUT`], then the body streamed to
+/// `archive_path` (truncated first) with idle timeout and cancellation checks.
+async fn download_from_cdn<F: Fn(f32) + Sync>(
+    client: &reqwest::Client,
+    url: &Url,
+    archive_path: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+    on_progress: &F,
+) -> Result<()> {
+    let host = url.host_str().unwrap_or_default();
+    let request = client.get(url.clone()).timeout(CDN_BODY_TIMEOUT).send();
+    let mut response = match tokio::time::timeout(CDN_ANSWER_TIMEOUT, request).await {
+        Ok(Ok(resp)) if resp.status().is_success() => resp,
+        Ok(Ok(resp)) => bail!("GGNetwork server {host} answered {}", resp.status()),
+        Ok(Err(err)) => bail!("GGNetwork server {host}: {err}"),
+        Err(_) => bail!("GGNetwork server {host} did not answer in time"),
+    };
+    let expected = response.content_length();
+    ensure!(
+        expected.is_none_or(|size| size <= MAX_ARCHIVE_BYTES),
+        "This wallpaper exceeds the 2 GiB guest download limit."
+    );
+    let mut file = tokio::fs::File::create(archive_path).await?;
+    let mut received = 0u64;
+    let mut last_report = 0.0;
+    while let Some(chunk) = tokio::time::timeout(CDN_IDLE_TIMEOUT, response.chunk())
+        .await
+        .map_err(|_| anyhow::anyhow!("The GGNetwork download stopped responding."))?
+        .map_err(|_| anyhow::anyhow!("The GGNetwork download was interrupted."))?
+    {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Download cancelled.");
+        }
+        received += chunk.len() as u64;
+        ensure!(
+            received <= MAX_ARCHIVE_BYTES,
+            "This wallpaper exceeds the 2 GiB guest download limit."
+        );
+        file.write_all(&chunk).await?;
+        if let Some(total) = expected.filter(|size| *size > 0) {
+            let progress = 95.0 * (received as f64 / total as f64) as f32;
+            if progress >= last_report + 1.0 {
+                on_progress(progress.min(95.0));
+                last_report = progress;
+            }
+        }
+    }
+    file.flush().await?;
+    drop(file);
+    ensure!(
+        expected.is_none_or(|total| total == received),
+        "The GGNetwork download was incomplete."
+    );
+    Ok(())
+}
+
 /// Downloads into private staging and installs only a complete wallpaper project.
 pub async fn download_guest_workshop(
     id: &str,
     destination: &Path,
-    on_progress: impl Fn(f32),
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_progress: impl Fn(f32) + Sync,
 ) -> Result<()> {
-    ensure!(
-        !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()),
-        "Invalid Workshop ID"
-    );
+    ensure!(valid_guest_id(id), "Invalid Workshop ID");
     let client = guest_client(Duration::from_secs(30))?;
     let workshop_url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}");
     let mut lookup = client
@@ -272,63 +339,52 @@ pub async fn download_guest_workshop(
         .prefix(".guest-")
         .tempdir_in(root)?;
     let archive_path = staging.path().join("wallpaper.zip");
-    let mut response = None;
-    for url in urls {
-        let host = url.host_str().unwrap_or_default().to_string();
-        let request = client.get(url).timeout(CDN_BODY_TIMEOUT).send();
-        match tokio::time::timeout(CDN_ANSWER_TIMEOUT, request).await {
-            Ok(Ok(resp)) if resp.status().is_success() => {
-                response = Some(resp);
+    // Each CDN attempt is fully restartable: successful headers alone do not commit to that
+    // server — an idle/interrupted/incomplete body falls through to the next server with the
+    // archive truncated and progress state reset.
+    let mut downloaded = false;
+    let mut last_error = String::new();
+    for url in &urls {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Download cancelled.");
+        }
+        match download_from_cdn(&client, url, &archive_path, &cancelled, &on_progress).await {
+            Ok(()) => {
+                downloaded = true;
                 break;
             }
-            Ok(Ok(resp)) => tracing::warn!("GGNetwork server {host} answered {}", resp.status()),
-            Ok(Err(err)) => tracing::warn!("GGNetwork server {host}: {err}"),
-            Err(_) => tracing::warn!("GGNetwork server {host} did not answer in time"),
-        }
-    }
-    let mut response = response.context(
-        "None of GGNetwork's file servers could deliver this wallpaper. Try again later or use Steam.",
-    )?;
-    let expected = response.content_length();
-    ensure!(
-        expected.is_none_or(|size| size <= MAX_ARCHIVE_BYTES),
-        "This wallpaper exceeds the 2 GiB guest download limit."
-    );
-    let mut file = tokio::fs::File::create(&archive_path).await?;
-    let mut received = 0u64;
-    let mut last_report = 0.0;
-    while let Some(chunk) = tokio::time::timeout(CDN_IDLE_TIMEOUT, response.chunk())
-        .await
-        .map_err(|_| anyhow::anyhow!("The GGNetwork download stopped responding."))?
-        .map_err(|_| anyhow::anyhow!("The GGNetwork download was interrupted."))?
-    {
-        received += chunk.len() as u64;
-        ensure!(
-            received <= MAX_ARCHIVE_BYTES,
-            "This wallpaper exceeds the 2 GiB guest download limit."
-        );
-        file.write_all(&chunk).await?;
-        if let Some(total) = expected.filter(|size| *size > 0) {
-            let progress = 95.0 * (received as f64 / total as f64) as f32;
-            if progress >= last_report + 1.0 {
-                on_progress(progress.min(95.0));
-                last_report = progress;
+            Err(err) => {
+                last_error = err.to_string();
+                if last_error.contains("2 GiB") {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    "GGNetwork server {}: {err}; trying the next server",
+                    url.host_str().unwrap_or_default()
+                );
             }
         }
     }
-    file.flush().await?;
-    drop(file);
     ensure!(
-        expected.is_none_or(|total| total == received),
-        "The GGNetwork download was incomplete."
+        downloaded,
+        "None of GGNetwork's file servers could deliver this wallpaper. Try again later or use Steam. ({last_error})"
     );
     on_progress(95.0);
 
     let destination = destination.to_owned();
     tokio::task::spawn_blocking(move || {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Download cancelled.");
+        }
         let extracted = staging.path().join("unpacked");
-        unpack_archive(&archive_path, &extracted)?;
+        unpack_archive(&archive_path, &extracted, &cancelled)?;
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Download cancelled.");
+        }
         let project = find_project(&extracted)?;
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Download cancelled.");
+        }
         install_project(staging, &project, &destination)
     })
     .await?
@@ -358,7 +414,11 @@ fn safe_relative(path: &Path) -> bool {
         })
 }
 
-fn unpack_archive(archive_path: &Path, output: &Path) -> Result<()> {
+fn unpack_archive(
+    archive_path: &Path,
+    output: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
     let mut archive = ZipArchive::new(File::open(archive_path)?)
         .context("GGNetwork did not return a readable ZIP wallpaper.")?;
     ensure!(
@@ -368,6 +428,9 @@ fn unpack_archive(archive_path: &Path, output: &Path) -> Result<()> {
     fs::create_dir(output)?;
     let mut remaining = MAX_EXTRACTED_BYTES;
     for index in 0..archive.len() {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Download cancelled.");
+        }
         let entry = archive.by_index(index)?;
         let relative = entry
             .enclosed_name()
@@ -418,13 +481,14 @@ fn find_project(unpacked: &Path) -> Result<PathBuf> {
         "The archive must contain one Wallpaper Engine project."
     );
     let project = projects.remove(0);
-    let file = File::open(project.join("project.json"))?;
+    let project_path = project.join("project.json");
     ensure!(
-        file.metadata()?.len() <= MAX_PROJECT_BYTES,
+        std::fs::metadata(&project_path)?.len() <= MAX_PROJECT_BYTES,
         "The wallpaper project file is too large."
     );
-    let data: serde_json::Value =
-        serde_json::from_reader(file).context("The wallpaper project file is unreadable.")?;
+    let raw = fs::read_to_string(&project_path)?;
+    let data: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .context("The wallpaper project file is unreadable.")?;
     let kind = data["type"].as_str().unwrap_or("").to_ascii_lowercase();
     ensure!(
         matches!(kind.as_str(), "scene" | "video" | "web"),
@@ -438,15 +502,15 @@ fn find_project(unpacked: &Path) -> Result<PathBuf> {
             );
         }
     }
-    if kind == "video" || kind == "web" {
-        let file = data["file"]
-            .as_str()
-            .context("The wallpaper project does not specify its main file.")?;
-        ensure!(
-            project.join(file).is_file(),
-            "The archive is missing the wallpaper's main file."
-        );
-    }
+    // Every kind (scene included) must name a main file that is actually in the archive.
+    let file = data["file"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .context("The wallpaper project does not specify its main file.")?;
+    ensure!(
+        safe_relative(Path::new(file)) && project.join(file).is_file(),
+        "The archive is missing the wallpaper's main file."
+    );
     Ok(project)
 }
 
@@ -504,10 +568,9 @@ mod tests {
             classify(reply(10, "1"), "123456789"),
             GuestAvailability::Unavailable
         );
-        assert_eq!(
-            classify(reply(1, "1"), "999"),
-            GuestAvailability::Unavailable
-        );
+        // A ready reply for a *different* item is malformed for this id: unknown, not a
+        // definitive unavailable (and not cached for ten minutes).
+        assert_eq!(classify(reply(1, "1"), "999"), GuestAvailability::Unknown);
     }
 
     #[tokio::test]
@@ -577,7 +640,12 @@ mod tests {
         writer.write_all(b"test video bytes").unwrap();
         writer.finish().unwrap();
         let output = stage.path().join("unpacked");
-        unpack_archive(&archive, &output).unwrap();
+        unpack_archive(
+            &archive,
+            &output,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
         let project = find_project(&output).unwrap();
         let destination = tempfile::tempdir().unwrap();
         let installed = destination.path().join("123456789");
@@ -595,7 +663,12 @@ mod tests {
             .unwrap();
         writer.write_all(b"unexpected").unwrap();
         writer.finish().unwrap();
-        assert!(unpack_archive(&archive, &stage.path().join("unpacked")).is_err());
+        assert!(unpack_archive(
+            &archive,
+            &stage.path().join("unpacked"),
+            &std::sync::atomic::AtomicBool::new(false)
+        )
+        .is_err());
         assert!(!stage.path().join("outside").exists());
     }
 }

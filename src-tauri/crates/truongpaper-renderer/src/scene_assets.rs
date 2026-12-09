@@ -23,6 +23,35 @@ pub enum SceneAssetError {
     NotAnObject(&'static str),
     #[error("{0} entry is missing required field `{1}`")]
     MissingField(&'static str, &'static str),
+    #[error("{what} has {count} entries, more than the supported maximum of {max}")]
+    TooManyEntries {
+        what: &'static str,
+        count: usize,
+        max: usize,
+    },
+}
+
+/// Most FBOs one `effect.json` may declare (stock effects use at most a couple).
+pub const MAX_EFFECT_FBOS: usize = 32;
+/// Most passes one `effect.json` may declare.
+pub const MAX_EFFECT_PASSES: usize = 64;
+/// Most passes one material may declare.
+pub const MAX_MATERIAL_PASSES: usize = 64;
+/// Most texture binds one effect pass may declare.
+pub const MAX_EFFECT_BINDS: usize = 16;
+/// Texture slots a material may name (`g_Texture0` .. `g_Texture7`).
+pub const MAX_TEXTURE_SLOTS: usize = 8;
+
+fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), SceneAssetError> {
+    if len > max {
+        Err(SceneAssetError::TooManyEntries {
+            what,
+            count: len,
+            max,
+        })
+    } else {
+        Ok(())
+    }
 }
 
 fn get_str(v: &Value, key: &str) -> Option<String> {
@@ -38,10 +67,12 @@ fn get_bool(v: &Value, key: &str) -> Option<bool> {
 }
 
 /// Accepts JSON numbers and numeric strings (`"1920"`), like loosely typed WE files.
+/// Non-finite values (`"inf"`, `1e999` already rejected by the JSON parser) are treated as
+/// absent instead of saturating into absurd widths/scales downstream.
 fn get_number(v: &Value, key: &str) -> Option<f64> {
     match v.get(key)? {
-        Value::Number(n) => Some(*n),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::Number(n) => n.is_finite().then_some(*n),
+        Value::String(s) => s.trim().parse().ok().filter(|n: &f64| n.is_finite()),
         _ => None,
     }
 }
@@ -58,10 +89,12 @@ fn expect_object(v: &Value, what: &'static str) -> Result<(), SceneAssetError> {
     }
 }
 
-/// `textures: ["bg", null, ...]` -> `[Some("bg"), None, ...]`.
+/// `textures: ["bg", null, ...]` -> `[Some("bg"), None, ...]`. Slots past the eighth are
+/// dropped: WE shaders only have `g_Texture0`..`g_Texture7`, so nothing can bind them.
 fn parse_texture_slots(v: &Value) -> Vec<Option<String>> {
     get_array(v, "textures")
         .iter()
+        .take(MAX_TEXTURE_SLOTS)
         .map(|t| t.as_str().map(str::to_string))
         .collect()
 }
@@ -72,7 +105,7 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
     if let Some(Value::Object(entries)) = v.get("combos") {
         for (k, val) in entries {
             let n = match val {
-                Value::Number(n) => Some(*n as i32),
+                Value::Number(n) if n.is_finite() => Some(*n as i32),
                 Value::Bool(b) => Some(i32::from(*b)),
                 Value::String(s) => s.trim().parse::<i32>().ok(),
                 _ => None,
@@ -119,8 +152,12 @@ impl ModelJsonFile {
         Ok(Self {
             material: get_string_or(v, "material", ""),
             puppet: get_str(v, "puppet").filter(|s| !s.is_empty()),
-            width: get_number(v, "width").map(|n| n as i32),
-            height: get_number(v, "height").map(|n| n as i32),
+            width: get_number(v, "width")
+                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64)
+                .map(|n| n as i32),
+            height: get_number(v, "height")
+                .filter(|n| *n >= 0.0 && *n <= i32::MAX as f64)
+                .map(|n| n as i32),
             autosize: get_bool(v, "autosize"),
             fullscreen: get_bool(v, "fullscreen"),
             solidlayer: get_bool(v, "solidlayer"),
@@ -168,6 +205,12 @@ impl EffectFile {
 
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "effect")?;
+        check_len("effect fbos", get_array(v, "fbos").len(), MAX_EFFECT_FBOS)?;
+        check_len(
+            "effect passes",
+            get_array(v, "passes").len(),
+            MAX_EFFECT_PASSES,
+        )?;
         let fbos = get_array(v, "fbos")
             .iter()
             .map(EffectFboSpec::from_json)
@@ -200,6 +243,11 @@ impl EffectFboSpec {
 impl EffectPassSpec {
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "effect pass")?;
+        check_len(
+            "effect pass binds",
+            get_array(v, "bind").len(),
+            MAX_EFFECT_BINDS,
+        )?;
         let bind = get_array(v, "bind")
             .iter()
             .map(EffectBindSlot::from_json)
@@ -219,8 +267,10 @@ impl EffectBindSlot {
         expect_object(v, "effect bind")?;
         Ok(Self {
             name: get_str(v, "name").ok_or(SceneAssetError::MissingField("effect bind", "name"))?,
+            // Only `g_Texture0`..`g_Texture7` exist; a larger index would wrap when cast
+            // to a `u32` slot downstream and silently bind the wrong texture.
             index: get_number(v, "index")
-                .filter(|n| *n >= 0.0)
+                .filter(|n| *n >= 0.0 && *n < MAX_TEXTURE_SLOTS as f64)
                 .map(|n| n as usize)
                 .ok_or(SceneAssetError::MissingField("effect bind", "index"))?,
         })
@@ -252,10 +302,12 @@ impl MaterialFile {
 
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "material")?;
-        let passes = v
+        let pass_values = v
             .get("passes")
             .and_then(Value::as_array)
-            .ok_or(SceneAssetError::MissingField("material", "passes"))?
+            .ok_or(SceneAssetError::MissingField("material", "passes"))?;
+        check_len("material passes", pass_values.len(), MAX_MATERIAL_PASSES)?;
+        let passes = pass_values
             .iter()
             .map(MaterialPassSpec::from_json)
             .collect::<Result<_, _>>()?;
@@ -305,4 +357,50 @@ pub fn shader_stage_paths(shader: &str) -> (String, String) {
         format!("shaders/{base}.vert"),
         format!("shaders/{base}.frag"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_and_out_of_range_numbers_are_absent() {
+        let m = ModelJsonFile::from_json_str(r#"{ "width": "inf", "height": 1e30 }"#).unwrap();
+        assert_eq!((m.width, m.height), (None, None));
+        let m = ModelJsonFile::from_json_str(r#"{ "width": -5, "height": 480 }"#).unwrap();
+        assert_eq!((m.width, m.height), (None, Some(480)));
+        let f = EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": "inf" } ] }"#)
+            .unwrap();
+        assert_eq!(f.fbos[0].scale, 1);
+    }
+
+    #[test]
+    fn oversized_asset_tables_are_rejected() {
+        let passes = (0..=MAX_EFFECT_PASSES)
+            .map(|_| "{}")
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!(r#"{{ "passes": [{passes}] }}"#);
+        assert!(matches!(
+            EffectFile::from_json_str(&src),
+            Err(SceneAssetError::TooManyEntries { .. })
+        ));
+        let src = format!(
+            r#"{{ "passes": [{{ "shader": "s", "textures": [{}] }}] }}"#,
+            (0..20).map(|_| "null").collect::<Vec<_>>().join(",")
+        );
+        let m = MaterialFile::from_json_str(&src).unwrap();
+        assert_eq!(m.passes[0].textures.len(), MAX_TEXTURE_SLOTS);
+    }
+
+    #[test]
+    fn bind_index_outside_texture_slots_is_rejected() {
+        let src = r#"{ "passes": [ { "bind": [ { "name": "x", "index": 4294967297 } ] } ] }"#;
+        assert!(EffectFile::from_json_str(src).is_err());
+        let src = r#"{ "passes": [ { "bind": [ { "name": "x", "index": 7 } ] } ] }"#;
+        assert_eq!(
+            EffectFile::from_json_str(src).unwrap().passes[0].bind[0].index,
+            7
+        );
+    }
 }

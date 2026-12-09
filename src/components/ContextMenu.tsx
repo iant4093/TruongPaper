@@ -144,11 +144,16 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   };
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === 'Escape') { event.preventDefault(); close(); return; }
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
+      if (enabled.length === 0) return;
+      if (event.key === 'Home') { setHighlight(enabled[0]); return; }
+      if (event.key === 'End') { setHighlight(enabled[enabled.length - 1]); return; }
       const at = enabled.indexOf(highlight);
       const step = event.key === 'ArrowDown' ? 1 : -1;
-      setHighlight(enabled[(at + step + enabled.length) % enabled.length] ?? -1);
+      // From no highlight, Down starts at the first item and Up at the last.
+      setHighlight(at < 0 ? enabled[step === 1 ? 0 : enabled.length - 1]
+        : enabled[(at + step + enabled.length) % enabled.length]);
     }
     if ((event.key === 'Enter' || event.key === ' ') && highlight >= 0) {
       event.preventDefault();
@@ -157,12 +162,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   };
   return (
     <ul ref={listRef} role="menu" aria-label="Context menu" tabIndex={-1} className="dropdown-menu context-menu"
+      aria-activedescendant={highlight >= 0 ? `context-menu-item-${highlight}` : undefined}
       style={{ left: menu.x, top: menu.y }} onKeyDown={onKeyDown}>
       {menu.items.map((item, i) => (
         <React.Fragment key={item.label}>
           {/* Text editing above, wallpaper controls below. */}
           {item.label === 'Next wallpaper' && i > 0 && <li role="separator" className="context-menu-separator" />}
-          <li role="menuitem" aria-disabled={item.disabled || undefined}
+          <li id={`context-menu-item-${i}`} role="menuitem" aria-disabled={item.disabled || undefined}
             className={`${i === highlight ? 'is-highlighted' : ''}${item.disabled ? ' is-disabled' : ''}`}
             onMouseEnter={() => setHighlight(item.disabled ? -1 : i)}
             onClick={() => run(item)}>

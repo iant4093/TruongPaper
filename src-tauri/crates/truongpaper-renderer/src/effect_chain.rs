@@ -89,6 +89,8 @@ pub const RT_SCENE: &str = "_rt_Scene";
 
 pub const DEFAULT_BLOOM_STRENGTH: f32 = 2.0;
 pub const DEFAULT_BLOOM_THRESHOLD: f32 = 0.65;
+/// Most effects one layer may run (stock layers use a handful).
+pub const MAX_EFFECTS_PER_LAYER: usize = 32;
 
 /// Material `blending` modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -377,6 +379,17 @@ impl EffectChainPlan {
         let mut current = RenderTargetId::FboA;
 
         for (effect_index, effect_ref) in layer.effects.iter().enumerate() {
+            if effect_index >= MAX_EFFECTS_PER_LAYER {
+                plan.warn(format!(
+                    "layer {}: effects past the first {MAX_EFFECTS_PER_LAYER} skipped",
+                    layer.key()
+                ));
+                plan.diagnostics.push(format!(
+                    "Layer '{}': effects past the first {MAX_EFFECTS_PER_LAYER} skipped",
+                    layer.key()
+                ));
+                break;
+            }
             if !resolve_bound_bool(&effect_ref.visible, user_props) {
                 continue;
             }
@@ -429,11 +442,18 @@ impl EffectChainPlan {
                     .as_deref()
                     .is_some_and(|c| c.eq_ignore_ascii_case("copy"))
                 {
-                    let source = pass
-                        .source
-                        .as_deref()
-                        .and_then(|s| resolver.target(s, &current))
-                        .unwrap_or_else(|| current.clone());
+                    // An unknown source is as fatal as an unknown target: silently copying
+                    // the current buffer instead would corrupt the chain.
+                    let source = match pass.source.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(s) => match resolver.target(s, &current) {
+                            Some(id) => id,
+                            None => {
+                                bad_target = Some(s.to_string());
+                                break;
+                            }
+                        },
+                        None => current.clone(),
+                    };
                     let copy_target = pass.target.as_deref();
                     if let Some(t) = copy_target
                         .filter(|t| !t.trim().is_empty() && resolver.target(t, &current).is_none())
@@ -441,25 +461,25 @@ impl EffectChainPlan {
                         bad_target = Some(t.to_string());
                         break;
                     }
-                    match copy_target.and_then(|t| resolver.target(t, &current)) {
-                        Some(target) => plan.steps.push(EffectStep::Copy { source, target }),
-                        None => {
-                            let target = current.other_ping_pong();
-                            plan.steps.push(EffectStep::Copy {
-                                source,
-                                target: target.clone(),
-                            });
-                            current = target;
-                        }
+                    let (target, swaps) =
+                        match copy_target.and_then(|t| resolver.target(t, &current)) {
+                            Some(target) => (target, false),
+                            None => (current.other_ping_pong(), true),
+                        };
+                    // Copying a target onto itself is a no-op in WE; executing it would
+                    // clear the target and then sample it back (feedback).
+                    if target == source {
+                        continue;
                     }
-                    if matches!(
-                        plan.steps.last(),
-                        Some(EffectStep::Copy {
-                            source: RenderTargetId::FullFrame,
-                            ..
-                        })
-                    ) {
+                    if source == RenderTargetId::FullFrame || target == RenderTargetId::FullFrame {
                         plan.uses_full_frame_buffer = true;
+                    }
+                    plan.steps.push(EffectStep::Copy {
+                        source,
+                        target: target.clone(),
+                    });
+                    if swaps {
+                        current = target;
                     }
                     continue;
                 }
@@ -728,11 +748,13 @@ impl BloomPlan {
             .bloomstrength
             .as_ref()
             .map(|b| resolve_bound_value(b, user_props))
+            .filter(|v| v.is_finite())
             .unwrap_or(DEFAULT_BLOOM_STRENGTH);
         let threshold = general
             .bloomthreshold
             .as_ref()
             .map(|b| resolve_bound_value(b, user_props))
+            .filter(|v| v.is_finite())
             .unwrap_or(DEFAULT_BLOOM_THRESHOLD);
         let (w, h) = (size_px(scene_size.x), size_px(scene_size.y));
         let (w4, h4) = fbo_size(w, h, 4);

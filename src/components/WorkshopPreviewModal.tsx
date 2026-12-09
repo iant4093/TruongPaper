@@ -9,7 +9,18 @@ import { formatBytes, workshopTypeFromTags } from '../lib/format';
 import { Badge, Thumb } from './ui';
 import { useModalFocus } from '../lib/useModalFocus';
 import { toast } from '../store/feedback';
+import { ensureApplicationTrusted } from './applicationTrust';
 import type { WorkshopDownloadSource } from '../types/ipc';
+
+/**
+ * A Workshop preview is a remote image: only web-safe schemes may load. Anything else
+ * (local file paths, unknown schemes) becomes the neutral placeholder instead.
+ */
+export function safeWorkshopPreviewUrl(url: string | null | undefined): string | undefined {
+  if (!url) return undefined;
+  const trimmed = url.trim();
+  return /^(https?:|blob:)/i.test(trimmed) || /^data:image\//i.test(trimmed) ? trimmed : undefined;
+}
 
 export const WorkshopPreviewModal: React.FC = () => {
   const preview = useAppStore((s) => s.inspectedWorkshop);
@@ -105,7 +116,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                 <X size={14} />
               </button>
             </div>
-            <Thumb src={preview.previewUrl} alt={preview.title} height={200} />
+            <Thumb src={safeWorkshopPreviewUrl(preview.previewUrl)} alt={preview.title} height={200} />
             <h3 style={{ margin: '14px 0 4px', fontSize: 17 }}>{preview.title}</h3>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
               {formatBytes(preview.fileSizeBytes)}
@@ -129,7 +140,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                     {starting === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
                   </button>
                   {starting && (
-                    <button type="button" className="button" aria-disabled={cancelling} onClick={requestCancel}>
+                    <button type="button" className="button" disabled={cancelling} onClick={requestCancel}>
                       {cancelling ? 'Cancelling…' : 'Cancel'}
                     </button>
                   )}
@@ -148,7 +159,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                     {formatBytes(preview.fileSizeBytes)})
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
-                    <button type="button" className="button" aria-disabled={cancelling} onClick={requestCancel}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
+                    <button type="button" className="button" disabled={cancelling} onClick={requestCancel}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
                   </div>
                   <div style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)' }}>
                     <div
@@ -172,10 +183,14 @@ export const WorkshopPreviewModal: React.FC = () => {
                       className="button button-primary"
                       onClick={() => {
                         selectWallpaper(installed.wallpaperId);
-                        void applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: installed.wallpaperId }).then(
-                          closeWorkshopPreview,
-                          (err) => toast.error(err, 'Could not set the wallpaper'),
-                        );
+                        void (async () => {
+                          if (installed.type === 'application' && !await ensureApplicationTrusted(installed)) {
+                            toast.info(`“${installed.title}” was not run — it needs your trust first.`);
+                            return;
+                          }
+                          await applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: installed.wallpaperId });
+                          closeWorkshopPreview();
+                        })().catch((err) => toast.error(err, 'Could not set the wallpaper'));
                       }}
                     >
                       <MonitorSmartphone size={14} /> Apply Now

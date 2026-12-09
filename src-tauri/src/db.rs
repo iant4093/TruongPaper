@@ -83,10 +83,57 @@ impl WallpaperRow {
     }
 }
 
-/// Parses `project.json` (tolerating a UTF-8 BOM).
+/// Largest accepted `project.json` (the local importer enforces the same cap).
+pub const MAX_PROJECT_JSON_BYTES: u64 = 1024 * 1024;
+
+/// Parses `project.json` (tolerating a UTF-8 BOM). Oversized files are refused before reading,
+/// and a non-object document (e.g. JSON `null`) becomes an empty object so callers that index
+/// `general`/`file` never dereference null.
 pub fn read_project_json(install_dir: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(install_dir.join("project.json")).ok()?;
-    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+    let path = install_dir.join("project.json");
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_PROJECT_JSON_BYTES {
+        tracing::warn!(
+            "refusing oversized or non-file project.json at {} ({} bytes)",
+            path.display(),
+            meta.len()
+        );
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let value: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    Some(if value.is_object() {
+        value
+    } else {
+        Value::Object(Map::new())
+    })
+}
+
+/// App-owned wallpaper folders whose file deletion is still pending (crash/failure between the
+/// DB-row delete and the folder removal). Retried at startup; listed items are hidden from the
+/// library listing until their files are actually gone so they cannot resurrect via a sync.
+pub fn pending_delete_dirs(conn: &Connection) -> DbResult<Vec<String>> {
+    Ok(
+        truongpaper_core::get_setting::<Vec<String>>(conn, "pending_wallpaper_deletes")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+    )
+}
+
+pub fn add_pending_delete_dir(conn: &Connection, dir: &str) -> DbResult<()> {
+    let mut dirs = pending_delete_dirs(conn)?;
+    if !dirs.iter().any(|d| d == dir) {
+        dirs.push(dir.to_string());
+        truongpaper_core::set_setting(conn, "pending_wallpaper_deletes", &dirs).map_err(e)?;
+    }
+    Ok(())
+}
+
+pub fn remove_pending_delete_dir(conn: &Connection, dir: &str) -> DbResult<()> {
+    let mut dirs = pending_delete_dirs(conn)?;
+    dirs.retain(|d| d != dir);
+    truongpaper_core::set_setting(conn, "pending_wallpaper_deletes", &dirs).map_err(e)
 }
 
 const WALLPAPER_COLUMNS: &str = "wallpaper_id, workshop_id, title, wallpaper_type, install_dir,
@@ -205,19 +252,22 @@ pub fn set_adjustments(
 }
 
 /// Deletes the library row (presets cascade) and every monitor assignment pointing at it.
+/// All four deletes run in one transaction: a failure part-way must not leave a dangling
+/// monitor assignment (or a half-deleted row the caller cannot retry).
 pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Option<WallpaperRow>> {
     let row = get_wallpaper(conn, wallpaper_id)?;
-    conn.execute(
+    let tx = conn.unchecked_transaction().map_err(e)?;
+    tx.execute(
         "DELETE FROM wallpaper_presets WHERE wallpaper_id = ?1",
         params![wallpaper_id],
     )
     .map_err(e)?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM wallpaper_favorites WHERE wallpaper_id = ?1",
         params![wallpaper_id],
     )
     .map_err(e)?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM wallpaper_configs WHERE wallpaper_id = ?1",
         params![wallpaper_id],
     )
@@ -226,11 +276,12 @@ pub fn delete_wallpaper(conn: &Connection, wallpaper_id: &str) -> DbResult<Optio
         wallpaper_id: wallpaper_id.to_string(),
     })
     .map_err(e)?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM monitor_assignments WHERE source_json = ?1",
         params![source],
     )
     .map_err(e)?;
+    tx.commit().map_err(e)?;
     Ok(row)
 }
 
@@ -285,7 +336,7 @@ pub fn save_preset(
     default_fit: IpcFitMode,
 ) -> DbResult<WallpaperPreset> {
     let name = preset_name.trim();
-    if name.is_empty() || name.len() > 128 {
+    if name.is_empty() || name.chars().count() > 128 {
         return Err("Preset name must be 1-128 characters".into());
     }
     let row = require_wallpaper(conn, wallpaper_id)?;
@@ -341,6 +392,8 @@ pub fn apply_preset(conn: &Connection, wallpaper_id: &str, preset_id: &str) -> D
 // ---------------------------------------------------------------------------------------------
 
 pub const MIN_PLAYLIST_INTERVAL_SECONDS: u64 = 10;
+/// Largest playlist rotation interval (24 h, the UI's maximum preset).
+pub const MAX_PLAYLIST_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
 
 pub fn list_playlists(conn: &Connection) -> DbResult<Vec<Playlist>> {
     let mut stmt = conn
@@ -365,16 +418,52 @@ pub fn list_playlists(conn: &Connection) -> DbResult<Vec<Playlist>> {
         .map_err(e)?;
     Ok(rows
         .into_iter()
-        .map(
-            |(playlist_id, name, mode, interval, items, transition)| Playlist {
+        .map(|(playlist_id, name, mode, interval, items, transition)| {
+            // Corrupt rows are logged with their id instead of silently degrading: a
+            // re-save from the editor would otherwise permanently overwrite the original
+            // items/mode with the empty fallback.
+            let mode: crate::models::PlaylistMode =
+                match serde_json::from_value(Value::String(mode.clone())) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        tracing::warn!(
+                            playlist_id = %playlist_id,
+                            mode = %mode,
+                            "playlist has unreadable mode, treating as mixed: {err}"
+                        );
+                        Default::default()
+                    }
+                };
+            let items = match serde_json::from_str(&items) {
+                Ok(items) => items,
+                Err(err) => {
+                    tracing::warn!(
+                        playlist_id = %playlist_id,
+                        "playlist has unreadable items_json, treating as empty: {err}"
+                    );
+                    Vec::new()
+                }
+            };
+            let transition = match serde_json::from_str(&transition) {
+                Ok(t) => t,
+                Err(_) if transition.is_empty() => None,
+                Err(err) => {
+                    tracing::warn!(
+                        playlist_id = %playlist_id,
+                        "playlist has unreadable transition_json, treating as none: {err}"
+                    );
+                    None
+                }
+            };
+            Playlist {
                 playlist_id,
                 name,
-                mode: serde_json::from_value(Value::String(mode)).unwrap_or_default(),
+                mode,
                 interval_seconds: interval.max(0) as u64,
-                items: serde_json::from_str(&items).unwrap_or_default(),
-                transition: serde_json::from_str(&transition).ok(),
-            },
-        )
+                items,
+                transition,
+            }
+        })
         .collect())
 }
 
@@ -385,15 +474,43 @@ pub fn get_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Option<Pla
 }
 
 /// Upserts a playlist; assigns an id when empty and clamps the interval.
+///
+/// `interval_seconds == 0` is the "Never (manual only)" sentinel the scheduler honors; it is
+/// preserved (only non-zero values are clamped to the 10 s minimum and the 24 h maximum, on the
+/// returned struct as well as in storage). Playlists that can never play — no items, no item the
+/// mode allows, or a blank Workshop id — are rejected here so import paths cannot persist them.
 pub fn save_playlist(conn: &Connection, mut playlist: Playlist) -> DbResult<Playlist> {
     playlist.name = playlist.name.trim().to_string();
-    if playlist.name.is_empty() || playlist.name.len() > 128 {
+    if playlist.name.is_empty() || playlist.name.chars().count() > 128 {
         return Err("Playlist name must be 1-128 characters".into());
     }
-    if playlist.playlist_id.trim().is_empty() {
+    playlist.playlist_id = playlist.playlist_id.trim().to_string();
+    if playlist.playlist_id.is_empty() {
         playlist.playlist_id = new_id("playlist");
     }
-    playlist.interval_seconds = playlist.interval_seconds.max(MIN_PLAYLIST_INTERVAL_SECONDS);
+    if playlist.interval_seconds != 0 {
+        playlist.interval_seconds = playlist
+            .interval_seconds
+            .clamp(MIN_PLAYLIST_INTERVAL_SECONDS, MAX_PLAYLIST_INTERVAL_SECONDS);
+    }
+    if playlist.items.is_empty() {
+        return Err("Playlist must contain at least one item".into());
+    }
+    for item in &mut playlist.items {
+        if let crate::models::PlaylistItem::Workshop { wallpaper_id } = item {
+            *wallpaper_id = wallpaper_id.trim().to_string();
+            if wallpaper_id.is_empty() {
+                return Err("Playlist Workshop items need a wallpaper id".into());
+            }
+        }
+    }
+    if !playlist
+        .items
+        .iter()
+        .any(|item| crate::scheduler::playlist_item_allowed(playlist.mode, item))
+    {
+        return Err("Playlist has no items its mode allows".into());
+    }
     if let Some(t) = playlist.transition.as_mut() {
         t.transition_type = crate::models::IpcTransitionType::from_setting(&t.transition_type)
             .as_str()
@@ -433,6 +550,76 @@ pub fn save_playlist(conn: &Connection, mut playlist: Playlist) -> DbResult<Play
     Ok(playlist)
 }
 
+/// Removes a wallpaper from every playlist that contains it (used when the wallpaper is deleted
+/// from the library, so rotations never land on a missing item). Playlists left empty are deleted
+/// and their monitors fall back to the Photo API. Returns the ids of playlists that changed.
+pub fn scrub_wallpaper_from_playlists(
+    conn: &Connection,
+    wallpaper_id: &str,
+) -> DbResult<Vec<String>> {
+    let changed: Vec<Playlist> = list_playlists(conn)?
+        .into_iter()
+        .filter(|p| {
+            p.items.iter().any(|item| {
+                matches!(
+                    item,
+                    crate::models::PlaylistItem::Workshop { wallpaper_id: id }
+                    if id == wallpaper_id
+                )
+            })
+        })
+        .collect();
+    if changed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sources = monitor_sources(conn)?;
+    let tx = conn.unchecked_transaction().map_err(e)?;
+    let mut changed_ids = Vec::new();
+    for mut playlist in changed {
+        playlist.items.retain(|item| {
+            !matches!(
+                item,
+                crate::models::PlaylistItem::Workshop { wallpaper_id: id }
+                if id == wallpaper_id
+            )
+        });
+        changed_ids.push(playlist.playlist_id.clone());
+        if playlist.items.is_empty() {
+            for (monitor_id, source) in &sources {
+                if matches!(
+                    source,
+                    WallpaperSource::Playlist { playlist_id: id }
+                    if *id == playlist.playlist_id
+                ) {
+                    set_monitor_source(&tx, monitor_id, &WallpaperSource::PhotoApi)?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM playlist_positions WHERE playlist_id = ?1",
+                params![playlist.playlist_id],
+            )
+            .map_err(e)?;
+            tx.execute(
+                "DELETE FROM playlists WHERE playlist_id = ?1",
+                params![playlist.playlist_id],
+            )
+            .map_err(e)?;
+        } else {
+            tx.execute(
+                "UPDATE playlists SET items_json = ?1, updated_at = ?2 WHERE playlist_id = ?3",
+                params![
+                    serde_json::to_string(&playlist.items).map_err(e)?,
+                    now_ms(),
+                    playlist.playlist_id,
+                ],
+            )
+            .map_err(e)?;
+        }
+    }
+    tx.commit().map_err(e)?;
+    Ok(changed_ids)
+}
+
 /// Deletes a playlist. Monitors using it fall back to the Photo API (their persisted source is
 /// rewritten); returns their ids so the caller can refresh what they show.
 pub fn delete_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Vec<String>> {
@@ -443,19 +630,23 @@ pub fn delete_playlist(conn: &Connection, playlist_id: &str) -> DbResult<Vec<Str
         })
         .map(|(id, _)| id)
         .collect();
+    // Rewires + deletes commit together: a mid-loop failure must not leave some monitors
+    // persisted as PhotoApi while the playlist still exists.
+    let tx = conn.unchecked_transaction().map_err(e)?;
     for id in &affected {
-        set_monitor_source(conn, id, &WallpaperSource::PhotoApi)?;
+        set_monitor_source(&tx, id, &WallpaperSource::PhotoApi)?;
     }
-    conn.execute(
+    tx.execute(
         "DELETE FROM playlist_positions WHERE playlist_id = ?1",
         params![playlist_id],
     )
     .map_err(e)?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM playlists WHERE playlist_id = ?1",
         params![playlist_id],
     )
     .map_err(e)?;
+    tx.commit().map_err(e)?;
     Ok(affected)
 }
 
@@ -753,6 +944,77 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn playlist_interval_zero_means_manual_only_and_survives_round_trip() {
+        let conn = test_db();
+        let mk = |interval: u64| Playlist {
+            playlist_id: String::new(),
+            name: "Manual".into(),
+            mode: PlaylistMode::Mixed,
+            interval_seconds: interval,
+            items: vec![PlaylistItem::PhotoApiDraw],
+            transition: None,
+        };
+        let saved = save_playlist(&conn, mk(0)).unwrap();
+        assert_eq!(saved.interval_seconds, 0);
+        assert_eq!(
+            get_playlist(&conn, &saved.playlist_id)
+                .unwrap()
+                .unwrap()
+                .interval_seconds,
+            0
+        );
+        // Huge intervals clamp to the 24 h maximum on the returned struct too.
+        let saved = save_playlist(&conn, mk(u64::MAX)).unwrap();
+        assert_eq!(saved.interval_seconds, MAX_PLAYLIST_INTERVAL_SECONDS);
+        assert_eq!(
+            get_playlist(&conn, &saved.playlist_id)
+                .unwrap()
+                .unwrap()
+                .interval_seconds,
+            MAX_PLAYLIST_INTERVAL_SECONDS
+        );
+    }
+
+    #[test]
+    fn playlist_validation_rejects_unplayable_and_counts_characters() {
+        let conn = test_db();
+        // Empty items and mode-mismatched items can never play.
+        let mut p = Playlist {
+            playlist_id: String::new(),
+            name: "Empty".into(),
+            mode: PlaylistMode::Mixed,
+            interval_seconds: 60,
+            items: vec![],
+            transition: None,
+        };
+        assert!(save_playlist(&conn, p.clone()).is_err());
+        p.items = vec![PlaylistItem::Workshop {
+            wallpaper_id: "  ".into(),
+        }];
+        assert!(save_playlist(&conn, p.clone()).is_err());
+        p.mode = PlaylistMode::PhotosOnly;
+        p.items = vec![PlaylistItem::Workshop {
+            wallpaper_id: "workshop:1".into(),
+        }];
+        assert!(save_playlist(&conn, p).is_err());
+        // 65 CJK characters are 195 bytes but well under the 128-character limit.
+        let conn = test_db();
+        let saved = save_playlist(
+            &conn,
+            Playlist {
+                playlist_id: String::new(),
+                name: "界".repeat(65),
+                mode: PlaylistMode::Mixed,
+                interval_seconds: 60,
+                items: vec![PlaylistItem::PhotoApiDraw],
+                transition: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.name.chars().count(), 65);
     }
 
     #[test]

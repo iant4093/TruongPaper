@@ -12,6 +12,9 @@ pub fn is_qr_line(line: &str) -> bool {
 /// Converts Unicode half-block lines (`█`, `▀`, `▄`, `' '`) into a module matrix.
 /// Each text line yields two matrix rows (top half, bottom half). `true` = dark module.
 pub fn parse_ascii_qr_to_matrix(lines: &[String]) -> Vec<Vec<bool>> {
+    // Rectangular output: rows trimmed of trailing light modules are padded to the widest
+    // line, so consumers indexing [row][col] always see a complete grid.
+    let width = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0);
     let mut matrix = Vec::with_capacity(lines.len() * 2);
     for line in lines {
         let mut top_row = Vec::new();
@@ -35,6 +38,10 @@ pub fn parse_ascii_qr_to_matrix(lines: &[String]) -> Vec<Vec<bool>> {
                     bot_row.push(false);
                 }
             }
+        }
+        while top_row.len() < width {
+            top_row.push(false);
+            bot_row.push(false);
         }
         matrix.push(top_row);
         matrix.push(bot_row);

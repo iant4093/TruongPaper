@@ -115,6 +115,11 @@ pub fn rasterize_overlay(
     }
     let fonts = fonts()?;
     let layout = OverlayLayout::for_display(width, height);
+    // The strip is several full-width float/byte buffers; refuse absurd sizes instead
+    // of attempting a multi-gigabyte allocation (displays are far below this).
+    if u64::from(width) * u64::from(layout.band_height) > MAX_OVERLAY_PIXELS {
+        return None;
+    }
     let (w, h) = (width as usize, layout.band_height as usize);
     let mut cover = vec![0f32; w * h];
 
@@ -237,10 +242,19 @@ pub fn rasterize_overlay(
 
 /// Most lines an album name may take; longer names end with an ellipsis.
 const ALBUM_MAX_LINES: usize = 3;
+/// Most pixels in the caption strip (an 8K display strip is about 8M).
+const MAX_OVERLAY_PIXELS: u64 = 32_000_000;
 
 /// How wide an album line may be: about 40% of the display (at least as wide as the camera
 /// settings line under it), never wider than the `room` beside the clock.
 fn album_wrap_width(display_width: f32, exif_width: f32, room: f32) -> f32 {
+    let sane = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let (display_width, exif_width) = (sane(display_width), sane(exif_width));
+    let room = if room.is_finite() && room > 0.0 {
+        room
+    } else {
+        display_width
+    };
     let preferred = (display_width * 0.4).max(exif_width);
     // With almost no room beside the clock, keep a readable width rather than one word a line.
     preferred.min(room).max(display_width * 0.25)
@@ -274,7 +288,9 @@ fn wrap_words(
     let max_lines = max_lines.max(1);
     if lines.len() > max_lines {
         lines.truncate(max_lines);
-        let last = lines.last_mut().expect("at least one line");
+        let Some(last) = lines.last_mut() else {
+            return lines;
+        };
         loop {
             let with_ellipsis = format!("{}…", last.trim_end_matches([' ', ',', '-', '&']));
             if measure(&with_ellipsis) <= max_width || !last.contains(' ') {
@@ -352,6 +368,9 @@ fn draw_line(
 
 /// Separable box blur with the given radius.
 fn box_blur(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+    if w == 0 || h == 0 || src.len() < w.saturating_mul(h) {
+        return vec![0f32; w.saturating_mul(h)];
+    }
     let norm = 1.0 / (2 * r + 1) as f32;
     let mut tmp = vec![0f32; w * h];
     for y in 0..h {
@@ -654,6 +673,21 @@ mod tests {
             wrap_words("a verylongword b", 5.0, 3, chars),
             vec!["a", "verylongword", "b"]
         );
+    }
+
+    #[test]
+    fn album_width_survives_non_finite_inputs() {
+        for args in [
+            (f32::NAN, 300.0, 1500.0),
+            (2000.0, f32::INFINITY, 1500.0),
+            (2000.0, 300.0, f32::NAN),
+            (2000.0, 300.0, -10.0),
+        ] {
+            let w = album_wrap_width(args.0, args.1, args.2);
+            assert!(w.is_finite() && w >= 0.0, "{args:?} -> {w}");
+        }
+        assert!(box_blur(&[], 0, 5, 2).is_empty());
+        assert!(box_blur(&[1.0], 0, 0, 2).is_empty());
     }
 
     #[test]

@@ -215,7 +215,17 @@ export const PhotosApiView: React.FC = () => {
   const favoritesSection = useRef<HTMLElement>(null);
   const catalogSection = useRef<HTMLDivElement>(null);
 
-  const mode = photoStatus?.filterMode ?? 'all';
+  // Unknown/legacy enum values fall back to a choice that exists, so pickers never look empty.
+  const mode = PHOTO_POOL_OPTIONS.some(([key]) => key === photoStatus?.filterMode) ? photoStatus!.filterMode : 'all';
+  const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
+  const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
+    ? PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)
+    : [...PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const), [rotationSeconds, `${rotationSeconds}s`] as const];
+  const fitMode = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
+  const downloadsPerDay = settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+  const downloadsOptions = DOWNLOADS_PER_DAY.some(([value]) => value === downloadsPerDay)
+    ? DOWNLOADS_PER_DAY
+    : [...DOWNLOADS_PER_DAY, [downloadsPerDay, downloadsPerDay === 0 ? 'Unlimited' : `${downloadsPerDay} a day`] as const];
   const featuredOnly = photoStatus?.featuredOnly ?? false;
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
@@ -251,17 +261,21 @@ export const PhotosApiView: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [cacheDraft, setCacheLimit]);
 
+  const loadCatalog = async () => {
+    setCatalogError(null);
+    try {
+      await fetchPublicCatalog();
+    } catch (err) {
+      setCatalogError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const openCatalog = async () => {
     const next = !catalogOpen;
     setCatalogOpen(next);
     if (next) {
-      setCatalogError(null);
       requestAnimationFrame(() => catalogSection.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }));
-      try {
-        await fetchPublicCatalog();
-      } catch (err) {
-        setCatalogError(err instanceof Error ? err.message : String(err));
-      }
+      await loadCatalog();
     }
   };
 
@@ -299,7 +313,10 @@ export const PhotosApiView: React.FC = () => {
   };
 
   const savedSlugs = new Set(savedAlbums.map((a) => a.albumSlug));
-  const displayedCache = cacheDraft ?? maxCache;
+  const noSavedAlbums = savedAlbums.length === 0;
+  const noAlbumsEnabled = !noSavedAlbums && !savedAlbums.some((a) => a.isEnabled);
+  const displayedCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, cacheDraft ?? maxCache));
+  const storagePercent = maxCache > 0 ? Math.min(100, Math.max(0, (cached / maxCache) * 100)) : 0;
 
   return (
     <div>
@@ -388,20 +405,30 @@ export const PhotosApiView: React.FC = () => {
             />
           </div>
         )}
+        {mode === 'albums' && noSavedAlbums && (
+          <div role="status" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
+            <span>No saved albums yet. Add one below, or pick “All public photos” above.</span>
+          </div>
+        )}
+        {mode === 'albums' && noAlbumsEnabled && (
+          <div role="alert" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
+            <span>No albums are turned on, so “Selected saved albums” can’t pick any photos. Turn on at least one album below.</span>
+          </div>
+        )}
         <div className="settings-field" style={{ marginTop: 12 }}>
           <span>Change photo every</span>
-          <Dropdown<number> label="Change photo every" value={settings?.rotationIntervalSeconds ?? 1800}
-            options={PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
+          <Dropdown<number> label="Change photo every" value={rotationSeconds}
+            options={rotationOptions}
             onChange={(rotationIntervalSeconds) => void runPhotoAction(() => updateSettings({ rotationIntervalSeconds }), 'Saved')} />
           <span className="view-subtitle">At least every 5 minutes. Playlists keep their own timer.</span>
         </div>
         <PhotoTransitionControls />
         <div className="settings-field" style={{ marginTop: 12 }}>
           <span>Photo fit</span>
-          <Dropdown<FitMode> label="Photo fit" value={settings?.defaultFitMode ?? 'fill'}
+          <Dropdown<FitMode> label="Photo fit" value={fitMode}
             options={(Object.keys(FIT_MODE_LABEL) as FitMode[]).map((k) => [k, FIT_MODE_LABEL[k]] as const)}
             onChange={(defaultFitMode) => void runPhotoAction(() => updateSettings({ defaultFitMode }), 'Saved')} />
-          <span className="view-subtitle">{FIT_MODE_HINT[settings?.defaultFitMode ?? 'fill']}</span>
+          <span className="view-subtitle">{FIT_MODE_HINT[fitMode]}</span>
         </div>
         <div style={{ marginTop: 12 }}>
           <ToggleRow
@@ -435,7 +462,12 @@ export const PhotosApiView: React.FC = () => {
           >
             <div ref={catalogSection} />
             <SectionTitle>Album catalog</SectionTitle>
-            {catalogError && <div style={{ fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>{catalogError}</div>}
+            {catalogError && (
+              <div role="alert" style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>
+                <span>{catalogError}</span>
+                <button type="button" className="button" onClick={() => void loadCatalog()}>Retry</button>
+              </div>
+            )}
             <div style={cardGrid}>
               {publicCatalog.map((album) => (
                 <div key={album.albumId} className="card" style={{ padding: 12 }}>
@@ -449,7 +481,7 @@ export const PhotosApiView: React.FC = () => {
                     type="button"
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
-                    disabled={savedSlugs.has(album.slug)}
+                    disabled={savedSlugs.has(album.slug) || photoActionPending}
                     onClick={() => void runPhotoAction(async () => { await addAlbum(album.slug, album.title); }, 'Saved')}
                   >
                     {savedSlugs.has(album.slug) ? 'Saved' : 'Add album'}
@@ -479,15 +511,15 @@ export const PhotosApiView: React.FC = () => {
           <Plus size={14} /> Add
         </button>
       </form>
-      {albumMsg && <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>{albumMsg}</div>}
+      {albumMsg && <div role="alert" style={{ fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>{albumMsg}</div>}
       {savedAlbums.length ? <div style={cardGrid}>
         {savedAlbums.map((album) => (
           <div key={album.albumSlug} className="card" style={{ padding: 12 }}>
             <Thumb src={album.coverThumbnailUrl} alt={album.displayName} height={90} lazy />
             <div className="album-title">{album.displayName}</div>
-            {album.imageCount !== undefined && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
+            {album.imageCount != null && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
             <label className="album-switch">
-              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled}
+              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending}
                 onChange={(e) => void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked))} />
               <span>{album.isEnabled ? 'On' : 'Off'}</span>
             </label>
@@ -578,14 +610,15 @@ export const PhotosApiView: React.FC = () => {
         <div
           role="progressbar"
           aria-label="Photo storage used"
-          aria-valuenow={Math.round((cached / Math.max(maxCache, 1)) * 100)}
+          aria-valuenow={Math.round(storagePercent)}
           aria-valuemin={0}
           aria-valuemax={100}
+          aria-valuetext={`${formatBytes(cached)} of ${formatBytes(maxCache)} used`}
           style={{ height: 8, borderRadius: 999, background: 'rgba(255,255,255,0.12)', overflow: 'hidden' }}
         >
           <div
             style={{
-              width: `${Math.min(100, (cached / Math.max(maxCache, 1)) * 100)}%`,
+              width: `${storagePercent}%`,
               height: '100%',
               background: 'linear-gradient(90deg, var(--accent-blue), var(--accent-cyan))',
             }}
@@ -601,18 +634,23 @@ export const PhotosApiView: React.FC = () => {
             type="range"
             className="slider"
             aria-label="Storage limit"
+            aria-valuetext={formatBytes(displayedCache)}
             min={MIN_CACHE}
             max={MAX_CACHE}
             step={50 * MB}
             value={displayedCache}
             onChange={(e) => setCacheDraft(Number(e.target.value))}
           />
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--text-muted)' }} aria-hidden="true">
+            <span>{formatBytes(MIN_CACHE)}</span>
+            <span>{formatBytes(MAX_CACHE)}</span>
+          </div>
         </label>
 
         <div className="settings-field" style={{ marginTop: 14 }}>
           <span>New photos</span>
-          <Dropdown<number> label="New photos" value={settings?.photoDownloadsPerDay ?? DEFAULT_PHOTO_DOWNLOADS_PER_DAY}
-            options={DOWNLOADS_PER_DAY}
+          <Dropdown<number> label="New photos" value={downloadsPerDay}
+            options={downloadsOptions}
             onChange={(photoDownloadsPerDay) => void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')} />
           <span className="view-subtitle">
             {photoStatus?.downloadsPerDay

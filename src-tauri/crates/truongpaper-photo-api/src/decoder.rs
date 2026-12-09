@@ -17,6 +17,29 @@ use crate::error::{PhotoApiError, PhotoApiResult};
 pub const MAX_TEXTURE_DIMENSION: u32 = 8192;
 /// Floor for the clamp, so a bogus device limit cannot shrink photos to thumbnails.
 pub const MIN_TEXTURE_DIMENSION: u32 = 2048;
+/// Largest decoder edge accepted before any pixel allocation (crafted headers declaring
+/// gigapixel dimensions are rejected instead of forcing a multi-gigabyte allocation).
+pub const MAX_DECODE_DIMENSION: u32 = 16384;
+/// Largest total decoded byte size accepted before allocation.
+pub const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Rejects a decoder whose header declares absurd dimensions/total_bytes, before
+/// `from_decoder` allocates the full pixel buffer from those untrusted numbers.
+fn check_decoder_limits<D: ImageDecoder>(decoder: &D) -> PhotoApiResult<()> {
+    let (width, height) = decoder.dimensions();
+    if width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION {
+        return Err(PhotoApiError::Rejected(format!(
+            "image dimensions {width}x{height} exceed the {MAX_DECODE_DIMENSION}px decode limit"
+        )));
+    }
+    if decoder.total_bytes() > MAX_DECODE_BYTES {
+        return Err(PhotoApiError::Rejected(format!(
+            "image decodes to {} bytes, over the {MAX_DECODE_BYTES}-byte limit",
+            decoder.total_bytes()
+        )));
+    }
+    Ok(())
+}
 
 fn swaps_axes(orientation: Orientation) -> bool {
     matches!(
@@ -60,9 +83,15 @@ pub struct DecodedGpuPhoto {
     pub height: u32,
 }
 
-/// Effective edge limit for a device: `device_max.min(8192).max(2048)`.
+/// Effective edge limit for a device: a real device limit is respected (only capped at
+/// 8192); the 2048 floor applies only when the device limit is unknown (0), in which case
+/// clamping to a bogus tiny limit would shrink photos to thumbnails.
 pub fn effective_max_dimension(device_max_texture_dim_2d: u32) -> u32 {
-    device_max_texture_dim_2d.clamp(MIN_TEXTURE_DIMENSION, MAX_TEXTURE_DIMENSION)
+    if device_max_texture_dim_2d == 0 {
+        MIN_TEXTURE_DIMENSION
+    } else {
+        device_max_texture_dim_2d.min(MAX_TEXTURE_DIMENSION)
+    }
 }
 
 fn decode_oriented<R: BufRead + Seek>(reader: R) -> PhotoApiResult<DynamicImage> {
@@ -73,7 +102,7 @@ fn decode_oriented<R: BufRead + Seek>(reader: R) -> PhotoApiResult<DynamicImage>
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-
+    check_decoder_limits(&decoder)?;
     let mut dyn_img =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     dyn_img.apply_orientation(orientation);
@@ -115,19 +144,25 @@ pub fn decode_photo_for_wgpu_fitted(
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    check_decoder_limits(&decoder)?;
     let mut img =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     let swap = swaps_axes(orientation);
     let (w, h) = (img.width(), img.height());
     let shown = if swap { (h, w) } else { (w, h) };
     let (mut tw, mut th) = target(shown);
+    // Clamp each axis independently into [1, shown]: a target above the photo on one axis
+    // and below it on the other must still respect the device cap on the uncapped axis,
+    // and a zero target edge never reaches resize_exact.
+    tw = tw.max(1).min(shown.0.max(1));
+    th = th.max(1).min(shown.1.max(1));
     let max_dim = effective_max_dimension(device_max_texture_dim_2d) as f64;
     let longest = tw.max(th) as f64;
     if longest > max_dim {
         tw = ((tw as f64 * max_dim / longest).round() as u32).max(1);
         th = ((th as f64 * max_dim / longest).round() as u32).max(1);
     }
-    if (tw, th) != shown && tw <= shown.0 && th <= shown.1 {
+    if (tw, th) != shown {
         let (rw, rh) = if swap { (th, tw) } else { (tw, th) };
         img = img.resize_exact(rw, rh, image::imageops::FilterType::Triangle);
     }
@@ -150,6 +185,7 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    check_decoder_limits(&decoder)?;
     let mut image =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     // Shrunk first, rotated after: the 800 px box is square, so the order does not change the
@@ -161,7 +197,7 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
     let mut bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85)
         .encode_image(&image.into_rgb8())
-        .map_err(|err| PhotoApiError::Decode(err.to_string()))?;
+        .map_err(|err| PhotoApiError::Encode(err.to_string()))?;
     Ok(bytes)
 }
 
@@ -315,7 +351,8 @@ mod tests {
         assert_eq!(effective_max_dimension(16384), 8192);
         assert_eq!(effective_max_dimension(8192), 8192);
         assert_eq!(effective_max_dimension(4096), 4096);
-        assert_eq!(effective_max_dimension(512), 2048);
+        // A genuine small device limit is respected, not floored to 2048.
+        assert_eq!(effective_max_dimension(512), 512);
         assert_eq!(effective_max_dimension(0), 2048);
     }
 

@@ -121,10 +121,16 @@ fn without_account(store: &[u8], account: &str, remove: &[u64]) -> Option<Vec<u8
 
 fn inflate(compressed: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
+    // Read one byte past the cap: an oversized store is rejected outright instead of being
+    // silently truncated (a truncated prefix could parse and then be rewritten without the
+    // remainder of the file).
     flate2::read::DeflateDecoder::new(compressed)
-        .take(MAX_STORE_BYTES)
+        .take(MAX_STORE_BYTES + 1)
         .read_to_end(&mut out)
         .ok()?;
+    if out.len() as u64 > MAX_STORE_BYTES {
+        return None;
+    }
     Some(out)
 }
 
@@ -186,9 +192,41 @@ fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result
         return Ok(false);
     };
     let packed = deflate(&updated)?;
-    // Written next to the file and renamed over it, so a crash never leaves half a store.
-    let tmp = path.with_extension("config.truongpaper-tmp");
-    std::fs::write(&tmp, packed)?;
+    // Written next to the file and renamed over it, so a crash never leaves half a store. The
+    // temp name is unique per call and created without following symlinks, and the original
+    // file's permissions are carried over instead of the umask default.
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "config.truongpaper-tmp{}-{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&packed)?;
+        file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o777 != 0 {
+                let _ =
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode & 0o777));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -224,6 +262,45 @@ pub fn forget_account(account: &str) -> usize {
 /// code prompt), so DepotDownloader really checks the password instead of reusing the token.
 pub fn forget_login_token(account: &str) -> usize {
     forget(account, &[LOGIN_TOKENS])
+}
+
+/// Whether any DepotDownloader store still holds a login token for `account`. An unreadable or
+/// oversized store counts as present: [`forget_login_token`] cannot rewrite it either, and the
+/// caller must not proceed as if the token were gone.
+pub fn has_login_token(account: &str) -> bool {
+    let account = account.trim();
+    if account.is_empty() {
+        return false;
+    }
+    for root in isolated_storage_roots() {
+        for file in store_files(&root) {
+            let Ok(meta) = std::fs::metadata(&file) else {
+                continue;
+            };
+            if meta.len() > MAX_STORE_BYTES {
+                return true;
+            }
+            let Ok(compressed) = std::fs::read(&file) else {
+                continue;
+            };
+            let Some(raw) = inflate(&compressed) else {
+                continue;
+            };
+            let Some(parsed) = fields(&raw) else {
+                continue;
+            };
+            if parsed.iter().any(|f| {
+                f.number == LOGIN_TOKENS
+                    && f.body
+                        .clone()
+                        .and_then(|body| entry_key(&raw[body]))
+                        .is_some_and(|key| key.eq_ignore_ascii_case(account))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

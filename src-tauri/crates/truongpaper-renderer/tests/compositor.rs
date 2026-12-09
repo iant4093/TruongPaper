@@ -226,6 +226,53 @@ fn transition_duration_is_clamped_to_spec_range() {
     assert_eq!(transition_progress(2.0, 1.0), 1.0);
     // Duration below the minimum is clamped before dividing.
     assert!((transition_progress(0.15, 0.01) - 0.5).abs() < 1e-6);
+    assert_eq!(transition_progress(f32::NAN, 1.0), 0.0);
+    assert_eq!(transition_progress(f32::INFINITY, 1.0), 1.0);
+}
+
+#[test]
+fn blur_dissolve_needs_blurred_textures_in_any_fit_mode() {
+    let fill = CompositorUniforms {
+        transition_mode: TransitionMode::BlurDissolve as u32,
+        from_fit_mode: FitMode::Fill as u32,
+        to_fit_mode: FitMode::Stretch as u32,
+        ..Default::default()
+    };
+    assert!(truongpaper_renderer::compositor::uniforms_need_blur(&fill));
+    let crossfade_fill = CompositorUniforms {
+        transition_mode: TransitionMode::Crossfade as u32,
+        from_fit_mode: FitMode::Fill as u32,
+        to_fit_mode: FitMode::Fill as u32,
+        ..Default::default()
+    };
+    assert!(!truongpaper_renderer::compositor::uniforms_need_blur(
+        &crossfade_fill
+    ));
+    let fit_blur = CompositorUniforms {
+        from_fit_mode: FitMode::FitBlur as u32,
+        ..Default::default()
+    };
+    assert!(truongpaper_renderer::compositor::uniforms_need_blur(
+        &fit_blur
+    ));
+}
+
+#[test]
+fn fitted_sample_survives_non_finite_uniforms() {
+    let u = CompositorUniforms {
+        monitor_aspect: f32::NAN,
+        zoom: f32::INFINITY,
+        offset_x: f32::NAN,
+        ..Default::default()
+    };
+    for mode in [FitMode::Fill, FitMode::FitBlur, FitMode::FitBlack] {
+        match fitted_layer_sample([f32::NAN, 0.5], f32::NAN, mode, &u) {
+            FittedSample::Sharp(uv) | FittedSample::Blurred(uv) => {
+                assert!(uv.iter().all(|c| c.is_finite()), "{mode:?} {uv:?}");
+            }
+            FittedSample::Black => {}
+        }
+    }
 }
 
 fn approx(a: [f32; 2], b: [f32; 2]) -> bool {
@@ -446,6 +493,21 @@ fn load_rgba_image_downscales_and_rejects_bad_files() {
     std::fs::write(&garbage, b"not an image").unwrap();
     assert!(load_rgba_image(&garbage, 64).is_err());
     assert!(load_rgba_image(&dir.0.join("missing.png"), 64).is_err());
+}
+
+#[test]
+fn load_rgba_image_rejects_oversized_png_headers() {
+    let dir = PhotoDir::new("huge");
+    let path = dir.0.join("huge.png");
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend(13u32.to_be_bytes());
+    png.extend(b"IHDR");
+    png.extend(60000u32.to_be_bytes());
+    png.extend(60000u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0]);
+    png.extend([0, 0, 0]);
+    std::fs::write(&path, png).unwrap();
+    assert!(load_rgba_image(&path, MAX_PHOTO_TEXTURE_DIMENSION).is_err());
 }
 
 #[test]

@@ -14,6 +14,7 @@ import type {
   ProjectJsonSchema,
   PublicCatalogAlbum,
   SavedAlbum,
+  TransitionType,
   UniversalAdjustments,
   WallpaperItem,
   WallpaperPreset,
@@ -155,7 +156,7 @@ function initialWallpapers(): WallpaperItem[] {
     {
       wallpaperId: 'workshop:2841928371',
       workshopId: '2841928371',
-      title: scene.title,
+      title: scene.title ?? 'Neon Rain City',
       type: 'scene',
       previewPath: svgThumb('#7c3aed', '#0ea5e9', 'Neon Rain City'),
       installDir: '/Users/demo/Library/Application Support/Steam/steamapps/workshop/content/431960/2841928371',
@@ -344,6 +345,7 @@ export function createMockBackend(
   ];
 
   let wallpapers = initialWallpapers();
+  const trustedApplications = new Set<string>();
   let steamAccount: string | null = null;
   let cancelSteamLogin: (() => void) | null = null;
   let finishSteamLogin: (() => void) | null = null;
@@ -484,13 +486,19 @@ export function createMockBackend(
       return null;
     },
     photo_add_album: (args) => {
-      const raw = String(args.urlOrSlug ?? '').trim();
-      const slug = raw.replace(/^.*\/album\//, '').replace(/[/?#].*$/, '').toLowerCase();
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) throw new Error(`Invalid album slug: ${raw}`);
+      // Mirrors the backend's parse_album_slug: trailing slashes trimmed, slug taken after
+      // the last `/album/` (or last `/`), query/hash cut, lower-cased; then only ASCII
+      // letters, digits and `-` are accepted.
+      const raw = String(args.urlOrSlug ?? '').trim().replace(/\/+$/, '');
+      const afterAlbum = raw.lastIndexOf('/album/');
+      const tail = afterAlbum >= 0 ? raw.slice(afterAlbum + '/album/'.length) : raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
+      const slug = tail.split(/[?#]/)[0].trim().toLowerCase();
+      if (!slug || !/^[a-z0-9-]+$/.test(slug)) throw new Error('Invalid album URL or slug');
       const known = catalog.find((c) => c.slug === slug);
+      const wantedName = args.displayName ? String(args.displayName).trim() : '';
       const created: SavedAlbum = {
         albumSlug: slug,
-        displayName: args.displayName ? String(args.displayName) : known?.title ?? slug,
+        displayName: wantedName || known?.title || slug.replace(/-/g, ' '),
         albumUrl: `https://iantruongphotography.com/album/${slug}`,
         isEnabled: true,
         coverThumbnailUrl: known?.coverThumbnailUrl,
@@ -680,7 +688,22 @@ export function createMockBackend(
       return item;
     },
     library_delete_wallpaper: (args) => {
-      wallpapers = wallpapers.filter((w) => w.wallpaperId !== args.wallpaperId);
+      const wallpaperId = String(args.wallpaperId);
+      wallpapers = wallpapers.filter((w) => w.wallpaperId !== wallpaperId);
+      // Mirror the backend scrub: drop the item from every playlist, delete playlists it
+      // empties, and fall displays showing those (or the wallpaper directly) back to Photos.
+      const droppedPlaylists = new Set<string>();
+      playlists = playlists
+        .map((p) => ({ ...p, items: p.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId)) }))
+        .filter((p) => {
+          if (p.items.length === 0) droppedPlaylists.add(p.playlistId);
+          return p.items.length > 0;
+        });
+      monitors = monitors.map((m) => {
+        const direct = m.activeWallpaperId === wallpaperId;
+        const viaDropped = m.activeSource.kind === 'playlist' && droppedPlaylists.has(m.activeSource.playlistId);
+        return direct || viaDropped ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null } : m;
+      });
       return null;
     },
     // --- Monitor, Playback & Property Customization ---
@@ -689,6 +712,14 @@ export function createMockBackend(
       const source = args.source as WallpaperSource;
       const monitorId = String(args.monitorId);
       const wallpaperId = source.kind === 'workshop' ? source.wallpaperId : null;
+      // Mirror the backend choke point: an Application wallpaper's program refuses to run
+      // until the user trusted it via application_set_trusted.
+      if (wallpaperId) {
+        const target = wallpapers.find((w) => w.wallpaperId === wallpaperId);
+        if (target?.type === 'application' && !trustedApplications.has(wallpaperId)) {
+          throw new Error(`Application wallpaper '${target.title}' has not been trusted to run its program yet`);
+        }
+      }
       monitors = monitors.map((m) => m.monitorId === monitorId
         ? { ...m, activeSource: source, activeWallpaperId: wallpaperId } : m);
       const item = wallpaperId ? findWallpaper(wallpaperId) : currentByMonitor[monitorId] ?? null;
@@ -762,7 +793,44 @@ export function createMockBackend(
     // --- Playlists, Auto-Updater & Global Settings ---
     playlist_list: () => playlists,
     playlist_save: (args) => {
-      const playlist = args.playlist as Playlist;
+      // Mirror the backend's save_playlist validation/clamping so the preview rejects
+      // exactly what the real app would (and returns the normalized playlist).
+      const input = (args.playlist ?? {}) as Partial<Playlist>;
+      const name = String(input.name ?? '').trim();
+      if (!name || [...name].length > 128) throw new Error('Playlist name must be 1-128 characters');
+      const rawItems = Array.isArray(input.items) ? input.items : [];
+      const items = rawItems.map((item) => {
+        if (item.kind === 'workshop') {
+          const wallpaperId = String(item.wallpaperId ?? '').trim();
+          if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
+          return { kind: 'workshop' as const, wallpaperId };
+        }
+        return { kind: 'photo_api_draw' as const };
+      });
+      if (items.length === 0) throw new Error('Playlist must contain at least one item');
+      const mode = input.mode ?? 'mixed';
+      const allowed = items.some((item) =>
+        !(mode === 'photos_only' && item.kind === 'workshop') && !(mode === 'workshop_only' && item.kind === 'photo_api_draw'));
+      if (!allowed) throw new Error('Playlist has no items its mode allows');
+      const rawInterval = Number(input.intervalSeconds ?? 900);
+      const intervalSeconds = rawInterval === 0 ? 0 : Math.min(86400, Math.max(10, rawInterval));
+      let transition = input.transition;
+      if (transition) {
+        const types = ['crossfade', 'blur_dissolve', 'liquid_glass'];
+        const duration = Number(transition.durationSeconds);
+        transition = {
+          type: (types.includes(transition.type) ? transition.type : 'liquid_glass') as TransitionType,
+          durationSeconds: Number.isFinite(duration) ? Math.min(3, Math.max(0.3, duration)) : 1.2,
+        };
+      }
+      const playlist: Playlist = {
+        playlistId: String(input.playlistId ?? '').trim() || `playlist-${Date.now().toString(36)}-${playlists.length}`,
+        name,
+        mode,
+        intervalSeconds,
+        items,
+        ...(transition ? { transition } : {}),
+      };
       playlists = [...playlists.filter((p) => p.playlistId !== playlist.playlistId), playlist];
       return playlist;
     },
@@ -776,6 +844,17 @@ export function createMockBackend(
     runtime_shutdown_for_update: () => null,
     restart_app_after_update: () => null,
     runtime_get_memory_usage: () => ({ residentBytes: 164 * MB }),
+    application_is_trusted: (args) => {
+      const id = String(args.wallpaperId ?? '');
+      if (!id.trim()) throw new Error('Invalid wallpaper id');
+      return trustedApplications.has(id);
+    },
+    application_set_trusted: (args) => {
+      const id = String(args.wallpaperId ?? '');
+      if (!id.trim()) throw new Error('Invalid wallpaper id');
+      trustedApplications.add(id);
+      return null;
+    },
   };
 
   // --- Favorites, playlist delete, backup & restore, offline retry (browser-preview behaviour) ---

@@ -44,14 +44,18 @@ pub fn is_valid_guard_code(code: &str) -> bool {
 }
 
 /// Returns the byte offset just past a complete password prompt in `buf`, if present.
+/// Byte-based search: invalid UTF-8 elsewhere in the buffer (e.g. a mangled progress line)
+/// must not hide the ASCII prompt the child is now waiting on.
 pub fn find_password_prompt_end(buf: &[u8]) -> Option<usize> {
-    let text = String::from_utf8_lossy(buf);
-    // `from_utf8_lossy` can change lengths only around invalid bytes; the prompt is ASCII, so
-    // map back through the byte offsets of the original when the text is valid.
-    let start = text.find(PASSWORD_PROMPT_START)?;
-    let rel = text[start + PASSWORD_PROMPT_START.len()..].find(PASSWORD_PROMPT_END)?;
-    let end = start + PASSWORD_PROMPT_START.len() + rel + PASSWORD_PROMPT_END.len();
-    (std::str::from_utf8(buf).is_ok()).then_some(end)
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+    let start = find(buf, PASSWORD_PROMPT_START.as_bytes())?;
+    let rel = find(
+        &buf[start + PASSWORD_PROMPT_START.len()..],
+        PASSWORD_PROMPT_END.as_bytes(),
+    )?;
+    Some(start + PASSWORD_PROMPT_START.len() + rel + PASSWORD_PROMPT_END.len())
 }
 
 /// Max bytes of stderr retained between chunks for split-prompt detection.
@@ -258,6 +262,19 @@ where
             break;
         }
         pending.extend_from_slice(&buf[..n]);
+        // Complete lines first: lines preceding the prompt must be parsed, not discarded
+        // with the prompt drain below. The prompt has no newline, so it stays in `pending`.
+        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            let raw: Vec<u8> = pending.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&raw);
+            handle_stdout_line(
+                line.trim_end_matches('\n'),
+                &mut parser,
+                &mut failure,
+                event_tx,
+            )
+            .await;
+        }
         if !password_sent {
             if let (Some(pw), Some(end)) = (password, find_password_prompt_end(&pending)) {
                 let mut line = Vec::with_capacity(pw.len() + 1);
@@ -272,17 +289,6 @@ where
                 password_sent = true;
                 pending.drain(..end);
             }
-        }
-        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-            let raw: Vec<u8> = pending.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&raw);
-            handle_stdout_line(
-                line.trim_end_matches('\n'),
-                &mut parser,
-                &mut failure,
-                event_tx,
-            )
-            .await;
         }
         if pending.len() > MAX_PENDING_LINE {
             pending.clear();
@@ -321,31 +327,46 @@ where
         let prompt = scanner.push(&buf[..n]);
         failure = failure.or_else(|| download_failure(&String::from_utf8_lossy(&scanner.window)));
         let Some(prompt) = prompt else { continue };
-        let _ = event_tx
-            .send(SidecarEvent::Need2Fa {
-                kind: prompt.kind,
-                prompt: prompt.prompt,
-            })
-            .await;
-
-        // Wait for the code, but stop if the process closes stderr (exited) meanwhile.
-        let code = loop {
-            tokio::select! {
-                biased;
-                code = two_fa_rx.recv() => break code,
-                r = stderr.read(&mut buf) => {
-                    if matches!(r, Ok(0) | Err(_)) {
-                        break None;
+        // Wait for a valid code from the UI. Invalid codes re-prompt instead of wedging the
+        // pump (the child is blocked waiting for input and may print nothing more).
+        let mut code = None;
+        loop {
+            let _ = event_tx
+                .send(SidecarEvent::Need2Fa {
+                    kind: prompt.kind,
+                    prompt: prompt.prompt.clone(),
+                })
+                .await;
+            // Wait for the code, but stop if the process closes stderr (exited) meanwhile.
+            // Interim stderr is still scanned/recorded, not discarded.
+            let received = loop {
+                tokio::select! {
+                    biased;
+                    code = two_fa_rx.recv() => break code,
+                    r = stderr.read(&mut buf) => {
+                        match r {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => {
+                                let _ = scanner.push(&buf[..n]);
+                                failure = failure.or_else(|| {
+                                    download_failure(&String::from_utf8_lossy(&scanner.window))
+                                });
+                            }
+                        }
                     }
                 }
+            };
+            match received {
+                Some(text) if is_valid_guard_code(text.trim()) => {
+                    code = Some(text.trim().to_string());
+                    break;
+                }
+                Some(_) => continue,
+                None => break,
             }
-        };
+        }
         match code {
             Some(code) => {
-                let code = code.trim();
-                if !is_valid_guard_code(code) {
-                    continue;
-                }
                 let line = format!("{code}\n");
                 let mut w = stdin.lock().await;
                 let _ = w.write_all(line.as_bytes()).await;
@@ -355,6 +376,43 @@ where
         }
     }
     failure
+}
+
+/// Kills the child (and, on Unix, its whole process group: the sidecar is spawned as a group
+/// leader) so descendants holding inherited pipe FDs cannot outlive the run.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .status();
+    }
+    let _ = child.kill().await;
+}
+
+/// Races pipe draining against child exit: a child that exits while a descendant retains an
+/// inherited pipe FD would otherwise block EOF (and the kill path) forever. On exit the pipes
+/// get a short grace period to finish on their own.
+async fn race_child_exit<F>(
+    streams: F,
+    child: &mut tokio::process::Child,
+) -> (
+    anyhow::Result<Option<&'static str>>,
+    Option<std::io::Result<std::process::ExitStatus>>,
+)
+where
+    F: std::future::Future<Output = anyhow::Result<Option<&'static str>>>,
+{
+    tokio::pin!(streams);
+    tokio::select! {
+        res = &mut streams => (res, None),
+        waited = child.wait() => {
+            let drained = tokio::time::timeout(Duration::from_secs(2), &mut streams)
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("sidecar output did not close after the process exited")));
+            (drained, Some(waited))
+        }
+    }
 }
 
 /// Drives both pipes concurrently until both reach EOF.
@@ -397,7 +455,10 @@ pub async fn run_depot_downloader_sidecar(
     let mut cmd = Command::new(sidecar_bin);
     cmd.current_dir(working_dir)
         .args(args)
-        .stdin(if two_fa_rx.is_some() {
+        // Stdin is piped whenever something must be written to it — a 2FA code OR the
+        // account password. (Piping only for 2FA silently discarded passwords on runs
+        // without a 2FA receiver.)
+        .stdin(if two_fa_rx.is_some() || password.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -408,51 +469,82 @@ pub async fn run_depot_downloader_sidecar(
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
-    let streams = async {
-        let stdin = child.stdin.take();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("sidecar stdout was not piped"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("sidecar stderr was not piped"))?;
-        let pw = password.as_deref();
-        let driven = if let (Some(stdin), Some(mut codes)) = (stdin, two_fa_rx) {
-            drive_streams(stdout, stderr, stdin, pw, &mut codes, &event_tx).await
-        } else {
-            let (unused, mut codes) = mpsc::channel(1);
-            drop(unused);
-            drive_streams(stdout, stderr, tokio::io::sink(), pw, &mut codes, &event_tx).await
+    let stdin = child.stdin.take();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("sidecar stdout was not piped"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("sidecar stderr was not piped"))?;
+    let pw = password.as_deref();
+    let stream_tx = event_tx.clone();
+    let streams = async move {
+        let driven = match (stdin, two_fa_rx) {
+            (Some(stdin), Some(mut codes)) => {
+                drive_streams(stdout, stderr, stdin, pw, &mut codes, &stream_tx).await
+            }
+            (Some(stdin), None) => {
+                let (unused, mut codes) = mpsc::channel(1);
+                drop(unused);
+                drive_streams(stdout, stderr, stdin, pw, &mut codes, &stream_tx).await
+            }
+            (None, _) => {
+                let (unused, mut codes) = mpsc::channel(1);
+                drop(unused);
+                drive_streams(
+                    stdout,
+                    stderr,
+                    tokio::io::sink(),
+                    pw,
+                    &mut codes,
+                    &stream_tx,
+                )
+                .await
+            }
         };
         driven.map_err(anyhow::Error::from)
     };
-    let outcome = match timeout {
-        Some(limit) => tokio::time::timeout(limit, streams)
-            .await
-            .unwrap_or_else(|_| Err(anyhow::anyhow!("Steam sign-in timed out. Try again."))),
-        None => streams.await,
+    let (outcome, exit_status) = match timeout {
+        Some(limit) => {
+            match tokio::time::timeout(limit, race_child_exit(streams, &mut child)).await {
+                Ok(pair) => pair,
+                Err(_) => (
+                    Err(anyhow::anyhow!("Steam sign-in timed out. Try again.")),
+                    None,
+                ),
+            }
+        }
+        None => race_child_exit(streams, &mut child).await,
     };
     drop(password);
 
     let failure = match outcome {
         Ok(failure) => failure,
         Err(err) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_tree(&mut child).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             return Err(err);
         }
     };
     // Pipes are closed; give the process a moment to exit, then make sure it is gone.
-    let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-        Ok(status) => status?,
-        Err(_) => {
-            let _ = child.kill().await;
-            child.wait().await?
-        }
+    let status = match exit_status {
+        Some(waited) => waited?,
+        None => match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+            Ok(status) => status?,
+            Err(_) => {
+                kill_tree(&mut child).await;
+                match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                    Ok(status) => status?,
+                    Err(_) => anyhow::bail!("sidecar did not exit after being killed"),
+                }
+            }
+        },
     };
     let _ = child.kill().await;
     if let Some(failure) = failure {

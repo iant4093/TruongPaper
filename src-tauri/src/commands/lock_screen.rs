@@ -71,8 +71,9 @@ mod sync {
         let Some(monitor) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
             return Ok(());
         };
-        let Ok((generation, source)) = capture_source(state, &monitor.id).await else {
+        let Some((generation, source)) = capture_source(state, &monitor.id).await? else {
             // Some wallpapers have no local still. Leave the last usable image in place.
+            // (Unexpected failures — e.g. the DB read — propagate and are logged by the caller.)
             return Ok(());
         };
         let key = (monitor.id, generation);
@@ -115,7 +116,13 @@ fn is_generated_still(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("wallpaper-")?.strip_suffix(".jpg"))
-        .and_then(|name| name.split_once('-'))
+        .map(|name| {
+            let mut parts = name.split('-');
+            (
+                parts.next().unwrap_or_default(),
+                parts.next().unwrap_or_default(),
+            )
+        })
         .is_some_and(|(pid, millis)| pid.parse::<u32>().is_ok() && millis.parse::<u64>().is_ok())
 }
 
@@ -140,7 +147,8 @@ fn prepare_still(source: &Path, output: &Path) -> anyhow::Result<()> {
             )
         })?;
     let image = image::DynamicImage::ImageRgba8(decoded.rgba).into_rgb8();
-    let mut writer = BufWriter::new(fs::File::create_new(output)?);
+    // The caller claimed this filename with create_new, so truncating our own placeholder is safe.
+    let mut writer = BufWriter::new(fs::File::create(output)?);
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 90).encode_image(&image)?;
     writer.flush()?;
     Ok(())
@@ -154,63 +162,120 @@ pub async fn wallpaper_set_lock_screen(
 ) -> Result<(), String> {
     validate_monitor_id(&monitor_id)?;
     let _setting = SET_LOCK_SCREEN.lock().await;
-    let (_, source) = capture_source(&state, &monitor_id).await?;
-    let output = prepare_output(source, state.app_data_dir.join("lock-screen")).await?;
+    let Some((generation, source)) = capture_source(&state, &monitor_id).await? else {
+        return Err("This wallpaper has no preview image to use as a still".into());
+    };
+    let folder = state.app_data_dir.join("lock-screen");
+    let output = prepare_output(source, folder.clone()).await?;
+    // Encoding is slow: if the wallpaper changed meanwhile, this still is stale.
+    if state
+        .host
+        .monitor(&monitor_id)
+        .is_none_or(|rt| rt.generation != generation)
+    {
+        let _ = tokio::fs::remove_file(&output).await;
+        return Err("The wallpaper changed while the still was being prepared; try again".into());
+    }
     if let Err(error) = apply_still(app, output.clone()).await {
         let _ = tokio::fs::remove_file(&output).await;
         return Err(error);
     }
+    #[cfg(target_os = "windows")]
+    if let Ok(mut files) = tokio::fs::read_dir(&folder).await {
+        while let Ok(Some(file)) = files.next_entry().await {
+            let path = file.path();
+            if path != output && is_generated_still(&path) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+    }
     Ok(())
 }
 
-async fn capture_source(state: &AppState, monitor_id: &str) -> Result<(u64, PathBuf), String> {
+/// The still source for a monitor. `Ok(None)` = benign "no local still" (no active
+/// wallpaper, no preview, preview outside the install dir); unexpected failures (DB errors)
+/// propagate as `Err` so callers can log them instead of mistaking them for "no still".
+async fn capture_source(
+    state: &AppState,
+    monitor_id: &str,
+) -> Result<Option<(u64, PathBuf)>, String> {
     let _apply = lock_monitor_apply(monitor_id).await;
-    let runtime = state
-        .host
-        .monitor(monitor_id)
-        .ok_or("No wallpaper is active on this display")?;
+    let Some(runtime) = state.host.monitor(monitor_id) else {
+        return Ok(None);
+    };
     let path = match runtime.active {
         ActiveRuntime::Photo { path: Some(path) } => path,
-        ActiveRuntime::None | ActiveRuntime::Photo { path: None } => {
-            return Err("No wallpaper is active on this display".into());
-        }
+        ActiveRuntime::None | ActiveRuntime::Photo { path: None } => return Ok(None),
         _ => {
-            let id = runtime
-                .wallpaper_id
-                .ok_or("No wallpaper is active on this display")?;
-            let row = db::get_wallpaper(&state.db.lock(), &id)?
-                .ok_or("Wallpaper is no longer installed")?;
-            let path = row
-                .preview_path
-                .map(PathBuf::from)
-                .ok_or("This wallpaper has no preview image")?;
+            let Some(id) = runtime.wallpaper_id else {
+                return Ok(None);
+            };
+            let Some(row) = db::get_wallpaper(&state.db.lock(), &id)? else {
+                return Ok(None);
+            };
+            let Some(path) = row.preview_path.map(PathBuf::from) else {
+                return Ok(None);
+            };
             if !is_strictly_within(&path, Path::new(&row.install_dir)) {
-                return Err("This wallpaper has no local preview image".into());
+                return Ok(None);
             }
             path
         }
     };
-    Ok((runtime.generation, path))
+    Ok(Some((runtime.generation, path)))
 }
 
+static STILL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 async fn prepare_output(source: PathBuf, folder: PathBuf) -> Result<PathBuf, String> {
-    let output = folder.join(format!(
-        "wallpaper-{}-{}.jpg",
-        std::process::id(),
-        truongpaper_core::now_ms()
-    ));
-    let still = output.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
-        fs::create_dir_all(&folder)?;
-        prepare_still(&source, &still)
-    })
-    .await
-    .map_err(|err| err.to_string())?;
-    if let Err(error) = prepared {
-        let _ = tokio::fs::remove_file(&output).await;
-        return Err(format!("Could not prepare a wallpaper image: {error}"));
+    // Claim a unique filename first (create_new placeholder): only a file this call created
+    // may be removed on failure — a pre-existing file that happens to share the name is never
+    // touched. A counter suffix makes same-millisecond collisions practically impossible, and
+    // the retry loop covers the rest.
+    for _attempt in 0..16 {
+        let n = STILL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let output = folder.join(format!(
+            "wallpaper-{}-{}-{n}.jpg",
+            std::process::id(),
+            truongpaper_core::now_ms()
+        ));
+        let claimed = {
+            let (folder2, output2) = (folder.clone(), output.clone());
+            tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                fs::create_dir_all(&folder2)?;
+                fs::File::create_new(&output2)?;
+                Ok(())
+            })
+            .await
+        };
+        match claimed {
+            Ok(Ok(())) => {
+                let (still, src) = (output.clone(), source.clone());
+                let folder2 = folder.clone();
+                let join = tokio::task::spawn_blocking(move || {
+                    let _ = folder2;
+                    prepare_still(&src, &still)
+                })
+                .await;
+                match join {
+                    Ok(Ok(())) => return Ok(output),
+                    Ok(Err(error)) => {
+                        let _ = tokio::fs::remove_file(&output).await;
+                        return Err(format!("Could not prepare a wallpaper image: {error}"));
+                    }
+                    Err(err) => {
+                        // Panicking task: still remove the partial file this call created.
+                        let _ = tokio::fs::remove_file(&output).await;
+                        return Err(format!("Could not prepare a wallpaper image: {err}"));
+                    }
+                }
+            }
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Ok(Err(err)) => return Err(format!("Could not prepare a wallpaper image: {err}")),
+            Err(err) => return Err(format!("Could not prepare a wallpaper image: {err}")),
+        }
     }
-    Ok(output)
+    Err("Could not prepare a wallpaper image: could not allocate a filename".into())
 }
 
 #[cfg(target_os = "macos")]

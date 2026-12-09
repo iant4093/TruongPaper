@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "TruongPaper — dynamic desktop wallpaper engine & Ian Truong Photography API client"
 authors = ["Ian Truong"]
 edition = "2021"
+rust-version.workspace = true
 
 [lib]
 name = "truongpaper_lib"
@@ -90,7 +91,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 parking_lot = "0.12"
 arc-swap = "1.7"
-crossbeam-channel = "0.5"
 rand = "0.8"
 url = "2.5"
 http = "1.2"

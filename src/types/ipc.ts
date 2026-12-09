@@ -28,8 +28,9 @@ export interface SavedAlbum {
   displayName: string;
   albumUrl: string;
   isEnabled: boolean;
-  coverThumbnailUrl?: string;
-  imageCount?: number;
+  /** Backend sends `null` (not absent) when the album has no known cover/count. */
+  coverThumbnailUrl?: string | null;
+  imageCount?: number | null;
   addedAt: number;
 }
 
@@ -85,10 +86,15 @@ export interface ProjectJsonProperty {
   condition?: string;
 }
 
+/**
+ * The backend forwards the raw `project.json` document (`{}` when unreadable), so every
+ * field the file does not guarantee is optional and `type` is a plain string — the
+ * normalized `WallpaperItem.type` is the field views should branch on.
+ */
 export interface ProjectJsonSchema {
-  title: string;
-  type: 'scene' | 'video' | 'web' | 'application';
-  file: string;
+  title?: string;
+  type?: string;
+  file?: string;
   preview?: string;
   description?: string;
   tags?: string[];
@@ -134,6 +140,7 @@ export interface WallpaperItem {
 
 export interface BackupSummary {
   settings: boolean;
+  hotkeysSkipped?: boolean;
   playlists: number;
   favorites: number;
   wallpapers: number;
@@ -189,10 +196,13 @@ export interface MonitorInfo {
   width: number;
   height: number;
   scaleFactor: number;
+  /** Always sent by the backend; this is what the `display_native` fps cap resolves to. */
   refreshRateHz: number;
   isPrimary: boolean;
   isPortrait: boolean;
   userPaused: boolean;
+  /** Smart Pause state ('playing' | 'paused_fullscreen' | ...); seeds the policy badge at load. */
+  policyState?: string;
   activeSource: WallpaperSource;
   activeWallpaperId: string | null;
   /** Per-display output volume 0..1 (multiplies the wallpaper's own volume); omitted = 1. */
@@ -215,6 +225,7 @@ export interface Playlist {
   playlistId: string;
   name: string;
   mode: 'photos_only' | 'workshop_only' | 'mixed';
+  /** `0` = never (manual only), preserved by the backend; other values clamp to 10..86400. */
   intervalSeconds: number;
   items: Array<{ kind: 'photo_api_draw' } | { kind: 'workshop'; wallpaperId: string }>;
   /** Own photo transition; absent follows the Photography setting. */
@@ -332,6 +343,8 @@ export const IPC_COMMANDS = [
   'playback_set_paused',
   'playback_next',
   'monitor_set_volume',
+  'application_is_trusted',
+  'application_set_trusted',
   // Playlists, Auto-Updater & Global Settings
   'playlist_list',
   'playlist_save',
@@ -364,9 +377,19 @@ export const IPC_EVENTS = [
   'playback://pause-changed',
   'system-power',
   'wallpaper://loaded',
+  'wallpaper://span-unsupported',
+  'monitors://changed',
+  'ui://selected-monitor',
 ] as const;
 
 export type IpcEvent = (typeof IPC_EVENTS)[number];
+
+/** Payload of `wallpaper://span-unsupported`. */
+export interface SpanUnsupportedPayload {
+  monitorId: string;
+  wallpaperId: string | null;
+  message: string;
+}
 
 export type PolicyState =
   | 'playing'

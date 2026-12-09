@@ -23,14 +23,26 @@ const dot = (color: string): React.CSSProperties => ({
   cursor: 'pointer',
 });
 
-export const WindowControls: React.FC = () => (
-  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-    {/* Closing the studio only hides it; TruongPaper keeps running in the menu bar / system tray. */}
-    <button type="button" aria-label="Close window" style={dot('#ff5f57')} onClick={run((w) => w.hide())} />
-    <button type="button" aria-label="Minimize window" style={dot('#febc2e')} onClick={run((w) => w.minimize())} />
-    <button type="button" aria-label="Maximize window" style={dot('#28c840')} onClick={run((w) => w.toggleMaximize())} />
-  </div>
-);
+export const WindowControls: React.FC = () => {
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    const sync = () => { void getCurrentWindow().isMaximized().then((m) => { if (alive) setMaximized(m); }).catch(() => {}); };
+    sync();
+    getCurrentWindow().onResized(sync).then((fn) => { if (alive) unlisten = fn; else fn(); }).catch(() => {});
+    return () => { alive = false; unlisten?.(); };
+  }, []);
+  return (
+    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+      {/* Closing the studio only hides it; TruongPaper keeps running in the menu bar / system tray. */}
+      <button type="button" aria-label="Close window" title="Close" style={dot('#ff5f57')} onClick={run((w) => w.hide())} />
+      <button type="button" aria-label="Minimize window" title="Minimize" style={dot('#febc2e')} onClick={run((w) => w.minimize())} />
+      <button type="button" aria-label={maximized ? 'Restore window' : 'Maximize window'} title={maximized ? 'Restore Down' : 'Maximize'}
+        style={dot('#28c840')} onClick={run(async (w) => { await w.toggleMaximize(); setMaximized(await w.isMaximized()); })} />
+    </div>
+  );
+};
 
 /** 10x10 glyphs drawn like Windows 11's Segoe Fluent caption icons. */
 const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> = ({ kind }) => (

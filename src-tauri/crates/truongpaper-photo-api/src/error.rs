@@ -39,6 +39,9 @@ pub enum PhotoApiError {
     /// Image bytes could not be decoded.
     #[error("image decode error: {0}")]
     Decode(String),
+    /// A decoded image could not be encoded (e.g. preview JPEG).
+    #[error("image encode error: {0}")]
+    Encode(String),
     /// Downloaded payload violates a safety limit.
     #[error("rejected download: {0}")]
     Rejected(String),

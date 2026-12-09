@@ -156,12 +156,14 @@ fn json_f32(v: &Value, key: &str, default: f32) -> f32 {
     v.get(key)
         .and_then(Value::as_f64)
         .map(|n| n as f32)
+        .filter(|n| n.is_finite())
         .unwrap_or(default)
 }
 
 fn json_u32(v: &Value, key: &str, default: u32) -> u32 {
     v.get(key)
         .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
         .map(|n| n.max(0.0) as u32)
         .unwrap_or(default)
 }
@@ -477,7 +479,24 @@ impl ParticleSystemInstance {
     /// Replaces the instance overrides. Particles already alive keep their values; new ones use
     /// the new multipliers (so a property change shows as the old particles die off).
     pub fn set_overrides(&mut self, overrides: ParticleOverrides) {
-        self.overrides = overrides;
+        // A non-finite multiplier would poison every particle spawned from now on
+        // (and the retain check only kills the ones it can see in scalar fields).
+        let sane = |v: f32| if v.is_finite() { v } else { 1.0 };
+        let color = Vec3::new(
+            sane(overrides.color.x),
+            sane(overrides.color.y),
+            sane(overrides.color.z),
+        );
+        self.overrides = ParticleOverrides {
+            count: sane(overrides.count),
+            rate: sane(overrides.rate),
+            size: sane(overrides.size),
+            alpha: sane(overrides.alpha),
+            lifetime: sane(overrides.lifetime),
+            speed: sane(overrides.speed),
+            brightness: sane(overrides.brightness),
+            color,
+        };
     }
 
     /// Particle cap after the `count` override.
@@ -508,8 +527,18 @@ impl ParticleSystemInstance {
 
     /// Steps this system, then its child systems.
     pub fn step(&mut self, dt: f32, cursor_layer_pos: Vec3) {
-        if dt <= 0.0 {
+        // A NaN dt slips past `dt <= 0` and would poison the clock, the emit
+        // accumulators and every control point permanently.
+        if !dt.is_finite() || dt <= 0.0 {
             return;
+        }
+        let cursor_layer_pos = if cursor_layer_pos.is_finite() {
+            cursor_layer_pos
+        } else {
+            Vec3::ZERO
+        };
+        if !self.elapsed_time.is_finite() {
+            self.elapsed_time = 0.0;
         }
         self.step_self(dt, cursor_layer_pos);
         self.step_children(dt, cursor_layer_pos);
@@ -537,8 +566,15 @@ impl ParticleSystemInstance {
             if !self.spawned_instantaneous && emitter.instantaneous > 0 {
                 to_spawn += emitter.instantaneous as usize;
             }
-            self.emit_accumulators[e_idx] += emitter.rate * self.overrides.rate.max(0.0) * dt;
-            let periodic = self.emit_accumulators[e_idx].floor() as usize;
+            let add = emitter.rate * self.overrides.rate.max(0.0) * dt;
+            if add.is_finite() && add > 0.0 {
+                self.emit_accumulators[e_idx] += add;
+            }
+            if !self.emit_accumulators[e_idx].is_finite() {
+                self.emit_accumulators[e_idx] = 0.0;
+            }
+            let acc = self.emit_accumulators[e_idx];
+            let periodic = if acc > 0.0 { acc.floor() as usize } else { 0 };
             self.emit_accumulators[e_idx] -= periodic as f32;
             to_spawn += periodic;
 
@@ -594,6 +630,8 @@ impl ParticleSystemInstance {
                 && p.size.is_finite()
                 && p.alpha.is_finite()
                 && p.rotation.is_finite()
+                && p.angular_velocity.is_finite()
+                && p.color.is_finite()
         });
         self.death_events = deaths;
     }
@@ -710,13 +748,31 @@ impl ParticleSystemInstance {
 
         let ov = self.overrides;
         p.lifetime = (p.lifetime * ov.lifetime).max(0.05);
+        if !p.lifetime.is_finite() {
+            p.lifetime = 5.0;
+        }
         p.size *= ov.size;
         p.initial_size *= ov.size;
+        if !p.size.is_finite() {
+            p.size = 20.0;
+            p.initial_size = 20.0;
+        }
         p.alpha *= ov.alpha;
         p.initial_alpha *= ov.alpha;
+        if !p.alpha.is_finite() {
+            p.alpha = 1.0;
+            p.initial_alpha = 1.0;
+        }
         p.velocity *= ov.speed;
+        if !p.velocity.is_finite() {
+            p.velocity = Vec3::ZERO;
+        }
         p.color *= ov.color * ov.brightness;
         p.initial_color *= ov.color * ov.brightness;
+        if !p.color.is_finite() {
+            p.color = Vec3::ONE;
+            p.initial_color = Vec3::ONE;
+        }
         p
     }
 
@@ -881,7 +937,9 @@ impl Operator {
         let num = |key: &str, default: f32| {
             op.get(key)
                 .and_then(|v| v.as_f64())
-                .map_or(default, |n| n as f32)
+                .map(|n| n as f32)
+                .filter(|v| v.is_finite())
+                .unwrap_or(default)
         };
         let vec3 = |key: &str, default: Vec3| parse_vec3_json(op.get(key), default);
         let index = |key: &str| op.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -1057,7 +1115,9 @@ impl Operator {
 }
 
 pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
-    let mut it = s.split_whitespace().filter_map(|p| p.parse::<f32>().ok());
+    let mut it = s
+        .split_whitespace()
+        .filter_map(|p| p.parse::<f32>().ok().filter(|v| v.is_finite()));
     match (it.next(), it.next(), it.next()) {
         (Some(x), Some(y), Some(z)) => Vec3::new(x, y, z),
         (Some(x), Some(y), None) => Vec3::new(x, y, 0.0),
@@ -1069,7 +1129,14 @@ pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
 fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
     match val {
         Some(Value::String(s)) => parse_vec3_str(s, default),
-        Some(Value::Number(n)) => Vec3::splat(*n as f32),
+        Some(Value::Number(n)) => {
+            let v = *n as f32;
+            if v.is_finite() {
+                Vec3::splat(v)
+            } else {
+                default
+            }
+        }
         _ => default,
     }
 }
@@ -1143,6 +1210,43 @@ mod override_tests {
         slow.step(1.0, Vec3::ZERO);
         assert_eq!(slow.particles.len(), 10);
     }
+    #[test]
+    fn nan_dt_and_cursor_do_not_poison_the_system() {
+        let mut sys = system();
+        sys.step(f32::NAN, Vec3::splat(f32::INFINITY));
+        assert_eq!(sys.elapsed_time, 0.0);
+        assert!(sys.particles.is_empty());
+        sys.step(0.1, Vec3::splat(f32::NAN));
+        assert!(!sys.particles.is_empty(), "system still works afterwards");
+        assert!(sys
+            .particles
+            .iter()
+            .all(|p| p.position.is_finite() && p.color.is_finite()));
+        assert_eq!(
+            parse_vec3_str("inf 1 2", Vec3::ZERO),
+            Vec3::new(1.0, 2.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn non_finite_overrides_fall_back_to_one() {
+        let mut sys = system();
+        sys.set_overrides(ParticleOverrides {
+            size: f32::NAN,
+            alpha: f32::INFINITY,
+            color: Vec3::new(f32::NAN, 0.0, 1.0),
+            ..ParticleOverrides::default()
+        });
+        assert_eq!(sys.overrides.size, 1.0);
+        assert_eq!(sys.overrides.alpha, 1.0);
+        assert_eq!(sys.overrides.color, Vec3::new(1.0, 0.0, 1.0));
+        sys.step(0.1, Vec3::ZERO);
+        assert!(sys
+            .particles
+            .iter()
+            .all(|p| p.size.is_finite() && p.color.is_finite()));
+    }
+
     fn particle() -> SingleParticle {
         SingleParticle {
             position: Vec3::ZERO,

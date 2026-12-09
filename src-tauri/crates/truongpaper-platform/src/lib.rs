@@ -38,9 +38,10 @@ pub use application::{
 };
 pub use geometry::ScreenRect;
 pub use policy::{
-    apply_system_policy, decide_occlusion_by_coverage, decide_occlusion_win32,
-    is_on_battery_or_low_power, BatteryPolicy, MonitorPlaybackPolicy, OcclusionPrefs,
-    PolicyDecision, PolicyMonitor, SystemPowerState, POLICY_POLL_INTERVAL,
+    apply_system_policy, decide_occlusion_by_coverage, decide_occlusion_snapshot,
+    decide_occlusion_win32, is_on_battery_or_low_power, BatteryPolicy, MonitorPlaybackPolicy,
+    OcclusionPrefs, PolicyDecision, PolicyMonitor, SnapshotWindow, SystemPowerState,
+    WindowSnapshot, POLICY_POLL_INTERVAL,
 };
 pub use wpe_protocol::{guess_mime_type, handle_wpe_protocol_request, WpeAssetSource};
 

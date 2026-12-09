@@ -1,6 +1,7 @@
 // src/components/views/PlaylistsView.tsx
 // View 3: "Unified Playlists & Rotation" View
 import React, { useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
@@ -17,6 +18,9 @@ export interface PlaylistExportFile {
   playlists: Playlist[];
   presets: WallpaperPreset[];
   albumSlugs: string[];
+  /** Entries dropped by validation, so the import can tell the user instead of staying silent. */
+  droppedPlaylists?: number;
+  droppedPresets?: number;
 }
 
 const newPlaylistId = () =>
@@ -24,27 +28,47 @@ const newPlaylistId = () =>
     ? crypto.randomUUID()
     : `pl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+
+const isValidPlaylist = (p: unknown): p is Playlist =>
+  isPlainRecord(p) &&
+  typeof p.playlistId === 'string' && p.playlistId.trim() !== '' &&
+  typeof p.name === 'string' && p.name.trim() !== '' &&
+  ['photos_only', 'workshop_only', 'mixed'].includes(p.mode as string) &&
+  typeof p.intervalSeconds === 'number' && Number.isFinite(p.intervalSeconds) && p.intervalSeconds >= 0 &&
+  Array.isArray(p.items) && p.items.length > 0 &&
+  p.items.every((i) =>
+    isPlainRecord(i) &&
+    (i.kind === 'photo_api_draw' || (i.kind === 'workshop' && typeof i.wallpaperId === 'string' && (i.wallpaperId as string).trim() !== '')),
+  );
+
+const isValidPreset = (p: unknown): p is WallpaperPreset =>
+  isPlainRecord(p) &&
+  typeof p.presetId === 'string' && p.presetId.trim() !== '' &&
+  typeof p.wallpaperId === 'string' && p.wallpaperId.trim() !== '' &&
+  typeof p.name === 'string' && p.name.trim() !== '' &&
+  isPlainRecord(p.properties) &&
+  Object.values(p.properties).every((v) => ['string', 'number', 'boolean'].includes(typeof v)) &&
+  isPlainRecord(p.adjustments);
+
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
-  const data = JSON.parse(raw) as Partial<PlaylistExportFile>;
+  const data = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<PlaylistExportFile>;
   if (data.format !== 'truongpaper-playlists' || !Array.isArray(data.playlists)) {
     throw new Error('Not a TruongPaper playlist export file');
   }
-  const playlists = data.playlists.filter(
-    (p): p is Playlist =>
-      !!p &&
-      typeof p.playlistId === 'string' &&
-      typeof p.name === 'string' &&
-      ['photos_only', 'workshop_only', 'mixed'].includes(p.mode) &&
-      typeof p.intervalSeconds === 'number' &&
-      Array.isArray(p.items)
-  );
+  const playlists = data.playlists.filter(isValidPlaylist);
+  const rawPresets = Array.isArray(data.presets) ? data.presets : [];
+  const presets = rawPresets.filter(isValidPreset);
   return {
     format: 'truongpaper-playlists',
     version: 1,
     exportedAt: Number(data.exportedAt ?? Date.now()),
     playlists,
-    presets: Array.isArray(data.presets) ? data.presets : [],
+    presets,
     albumSlugs: Array.isArray(data.albumSlugs) ? data.albumSlugs.filter((s) => typeof s === 'string') : [],
+    droppedPlaylists: data.playlists.length - playlists.length,
+    droppedPresets: rawPresets.length - presets.length,
   };
 }
 
@@ -60,16 +84,28 @@ export const PlaylistsView: React.FC = () => {
   const exportPlaylistsFile = useAppStore((s) => s.exportPlaylists);
   const deletePlaylist = useAppStore((s) => s.deletePlaylist);
   const addAlbum = useAppStore((s) => s.addAlbum);
+  const savePreset = useAppStore((s) => s.savePreset);
+  const refreshAll = useAppStore((s) => s.refreshAll);
 
   /** Which displays currently play each playlist. */
   const usedBy = (playlistId: string) =>
     monitors.filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlistId).map((m) => m.name);
 
   const [draft, setDraft] = useState<Playlist | null>(null);
+  const [draftOriginal, setDraftOriginal] = useState<Playlist | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
+  const draftDirty = !!draft && !!draftOriginal && JSON.stringify(draft) !== JSON.stringify(draftOriginal);
+  const confirmDiscardDraft = () =>
+    confirmAction('Discard unsaved changes?', 'Discard changes', 'Your edits to this playlist will be lost.');
+  const openDraft = (playlist: Playlist) => {
+    setDraft(playlist);
+    setDraftOriginal(JSON.parse(JSON.stringify(playlist)) as Playlist);
+  };
+  const closeDraft = () => { setDraft(null); setDraftOriginal(null); };
+
   const startNewPlaylist = () =>
-    setDraft({
+    openDraft({
       playlistId: newPlaylistId(),
       name: 'New playlist',
       mode: 'mixed',
@@ -77,11 +113,21 @@ export const PlaylistsView: React.FC = () => {
       items: [{ kind: 'photo_api_draw' }],
     });
 
+  const editPlaylist = async (playlist: Playlist) => {
+    if (draftDirty && !(await confirmDiscardDraft())) return;
+    openDraft(JSON.parse(JSON.stringify(playlist)) as Playlist);
+  };
+
+  const cancelDraft = async () => {
+    if (draftDirty && !(await confirmDiscardDraft())) return;
+    closeDraft();
+  };
+
   const saveDraft = async () => {
     if (!draft) return;
     try {
       const saved = await savePlaylist(draft);
-      setDraft(null);
+      closeDraft();
       toast.success(`Saved playlist “${saved.name}”. Set it from Library.`);
     } catch (err) {
       toast.error(err);
@@ -95,7 +141,7 @@ export const PlaylistsView: React.FC = () => {
     if (!ok) return;
     try {
       await deletePlaylist(p.playlistId);
-      if (draft?.playlistId === p.playlistId) setDraft(null);
+      if (draft?.playlistId === p.playlistId) closeDraft();
       toast.info(`Deleted “${p.name}”`, async () => { await savePlaylist(p); });
     } catch (err) { toast.error(err, 'Could not delete'); }
   };
@@ -126,18 +172,89 @@ export const PlaylistsView: React.FC = () => {
     } catch (err) { toast.error(err, 'Could not save the playlists'); }
   };
 
+  /** Restore one preset: temporarily apply its values, save it, then put the wallpaper back. */
+  const restorePreset = async (preset: WallpaperPreset): Promise<boolean> => {
+    const state = useAppStore.getState();
+    const wallpaper = state.wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+    if (!wallpaper) return false;
+    if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return false;
+    const snapshotProps = { ...wallpaper.userProperties };
+    const snapshotAdjustments = { ...wallpaper.adjustments };
+    const writeProps = async (props: Record<string, string | number | boolean>) => {
+      for (const [propKey, propValue] of Object.entries(props)) {
+        await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue });
+      }
+    };
+    try {
+      await writeProps(preset.properties);
+      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: preset.adjustments });
+      await savePreset(preset.wallpaperId, preset.name);
+      await writeProps(snapshotProps).catch(() => {});
+      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: snapshotAdjustments }).catch(() => {});
+      return true;
+    } catch (err) {
+      await writeProps(snapshotProps).catch(() => {});
+      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: snapshotAdjustments }).catch(() => {});
+      throw err;
+    }
+  };
+
   const importPlaylists = async (fileList: FileList | null) => {
     const file = fileList?.[0];
     if (!file) return;
+    let parsed: PlaylistExportFile;
     try {
-      const parsed = parsePlaylistExport(await file.text());
-      for (const p of parsed.playlists) await savePlaylist(p);
-      for (const slug of parsed.albumSlugs) {
-        if (!savedAlbums.some((a) => a.albumSlug === slug)) await addAlbum(slug);
-      }
-      toast.success(`Loaded ${plural(parsed.playlists.length, 'playlist')} and ${plural(parsed.albumSlugs.length, 'album')}`);
+      parsed = parsePlaylistExport(await file.text());
     } catch (err) {
-      toast.error(err);
+      toast.error(err, 'Could not load the playlist file');
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
+    try {
+      const overwrites = parsed.playlists.filter((p) => playlists.some((existing) => existing.playlistId === p.playlistId));
+      if (overwrites.length > 0) {
+        const names = overwrites.map((p) => `“${p.name}”`).join(', ');
+        if (!await confirmAction(
+          `Overwrite ${plural(overwrites.length, 'existing playlist')}?`,
+          'Overwrite playlists',
+          `${names} ${overwrites.length === 1 ? 'is' : 'are'} already in your library and will be replaced by the file’s version.`,
+        )) return;
+      }
+      let savedCount = 0;
+      let restoredPresets = 0;
+      let skippedPresets = 0;
+      const failures: unknown[] = [];
+      for (const p of parsed.playlists) {
+        try { await savePlaylist(p); savedCount += 1; }
+        catch (err) { failures.push(err); }
+      }
+      for (const preset of parsed.presets) {
+        try {
+          if (await restorePreset(preset)) restoredPresets += 1;
+          else skippedPresets += 1;
+        } catch (err) { failures.push(err); }
+      }
+      let savedAlbumsCount = 0;
+      for (const slug of parsed.albumSlugs) {
+        if (savedAlbums.some((a) => a.albumSlug === slug)) continue;
+        try { await addAlbum(slug); savedAlbumsCount += 1; }
+        catch (err) { failures.push(err); }
+      }
+      if (restoredPresets > 0) await refreshAll().catch(() => {});
+      const problems: string[] = [];
+      if (parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'invalid playlist')} skipped`);
+      if (parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'invalid preset')} skipped`);
+      if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
+      if (problems.length > 0) toast.error(new Error(problems.join('; ')), 'Some entries were skipped');
+      if (failures.length > 0) {
+        toast.error(failures[0], `Could not load ${plural(failures.length, 'entry')} from the file`);
+      }
+      if (savedCount > 0 || savedAlbumsCount > 0 || restoredPresets > 0) {
+        const presetPart = restoredPresets > 0 ? ` and restored ${plural(restoredPresets, 'preset')}` : '';
+        toast.success(`Loaded ${plural(savedCount, 'playlist')} and ${plural(savedAlbumsCount, 'album')}${presetPart}`);
+      } else if (failures.length === 0 && problems.length === 0) {
+        toast.info('Nothing to load — the file has no playlists.');
+      }
     } finally {
       if (fileRef.current) fileRef.current.value = '';
     }
@@ -186,7 +303,7 @@ export const PlaylistsView: React.FC = () => {
                   {users.length ? `Playing on: ${users.join(', ')}` : 'Not used by any display'}
                 </div>
               </div>
-              <button type="button" className="button" aria-label={`Edit ${p.name}`} onClick={() => setDraft(JSON.parse(JSON.stringify(p)) as Playlist)}>
+              <button type="button" className="button" aria-label={`Edit ${p.name}`} onClick={() => void editPlaylist(p)}>
                 <Pencil size={13} /> Edit
               </button>
               <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} onClick={() => void removePlaylist(p)}>
@@ -196,7 +313,13 @@ export const PlaylistsView: React.FC = () => {
           );
         })}
         {playlists.length === 0 && !draft && !loaded && (
-          <div className="view-loading" role="status">{loadFailed ? 'Could not load your playlists. Use Retry above.' : 'Loading…'}</div>
+          <div className="view-loading" role="status">
+            {loadFailed ? 'Could not load your playlists.' : 'Loading…'}
+            {loadFailed && (
+              <button type="button" className="button" style={{ marginLeft: 10 }}
+                onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+            )}
+          </div>
         )}
         {playlists.length === 0 && !draft && loaded && (
           <div className="empty-state" role="status">
@@ -225,7 +348,7 @@ export const PlaylistsView: React.FC = () => {
             >
               <Save size={14} /> Save playlist
             </button>
-            <button type="button" className="button" onClick={() => setDraft(null)}>
+            <button type="button" className="button" onClick={() => void cancelDraft()}>
               Cancel
             </button>
           </div>

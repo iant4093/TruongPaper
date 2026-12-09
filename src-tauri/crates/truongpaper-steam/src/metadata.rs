@@ -47,11 +47,22 @@ pub fn parse_published_file_details(
         .pointer("/response/publishedfiledetails/0")
         .ok_or_else(|| anyhow!("Missing publishedfiledetails in Steam response"))?;
 
-    // Steam reports `result: 1` for success and e.g. `9` (file not found) otherwise.
-    if let Some(result) = u64_field(details, "result") {
-        if result != 1 {
-            bail!("Workshop item #{workshop_id} was not found (Steam result code {result})");
-        }
+    // Steam reports `result: 1` for success and e.g. `9` (file not found) otherwise. The
+    // field is always sent by the live API, so a missing/malformed value fails closed.
+    let result = u64_field(details, "result")
+        .ok_or_else(|| anyhow!("Steam response for #{workshop_id} has no result code"))?;
+    if result != 1 {
+        bail!("Workshop item #{workshop_id} was not found (Steam result code {result})");
+    }
+    // Banned items answer `result: 1` with `banned: 1`.
+    let banned = details.get("banned").and_then(|v| {
+        v.as_bool()
+            .map(|b| if b { 1 } else { 0 })
+            .or_else(|| v.as_u64())
+            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+    });
+    if banned.is_some_and(|b| b != 0) {
+        bail!("Workshop item #{workshop_id} is banned on Steam");
     }
 
     // The response must describe the item that was asked for.
@@ -64,10 +75,18 @@ pub fn parse_published_file_details(
         bail!("Steam returned details for a different Workshop item");
     }
 
-    let consumer_app_id = u64_field(details, "consumer_app_id").unwrap_or(0) as u32;
-    if consumer_app_id != WALLPAPER_ENGINE_APP_ID {
+    // Compare as u64 (no truncation aliasing), and require the item to be a Wallpaper Engine
+    // item proper: collections answer here with creator_app_id 766 and must be rejected.
+    let consumer_app_id = u64_field(details, "consumer_app_id").unwrap_or(0);
+    if consumer_app_id != u64::from(WALLPAPER_ENGINE_APP_ID) {
         bail!(
             "Workshop item #{workshop_id} belongs to AppID {consumer_app_id}, not Wallpaper Engine ({WALLPAPER_ENGINE_APP_ID})"
+        );
+    }
+    let creator_app_id = u64_field(details, "creator_app_id").unwrap_or(0);
+    if creator_app_id != u64::from(WALLPAPER_ENGINE_APP_ID) {
+        bail!(
+            "Workshop item #{workshop_id} is not a Wallpaper Engine item (creator AppID {creator_app_id}); it may be a collection"
         );
     }
 
@@ -142,6 +161,7 @@ mod tests {
             "publishedfileid": "2841928371",
             "result": 1,
             "consumer_app_id": consumer,
+            "creator_app_id": consumer,
             "title": "Neon City",
             "description": "A neon scene",
             "preview_url": "https://images.steamusercontent.com/x/",
@@ -182,6 +202,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_banned_collections_and_missing_result() {
+        let mut banned = sample(431960);
+        banned["response"]["publishedfiledetails"][0]["banned"] = json!(1);
+        assert!(parse_published_file_details("2841928371", &banned).is_err());
+        let mut collection = sample(431960);
+        collection["response"]["publishedfiledetails"][0]["creator_app_id"] = json!(766);
+        assert!(parse_published_file_details("2841928371", &collection).is_err());
+        let mut no_result = sample(431960);
+        no_result["response"]["publishedfiledetails"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("result");
+        assert!(parse_published_file_details("2841928371", &no_result).is_err());
+        // A consumer_app_id that only aliases 431960 after u32 truncation is rejected.
+        let mut alias = sample(431960);
+        alias["response"]["publishedfiledetails"][0]["consumer_app_id"] =
+            json!(u64::from(WALLPAPER_ENGINE_APP_ID) + (1u64 << 32));
+        assert!(parse_published_file_details("2841928371", &alias).is_err());
+    }
+
+    #[test]
     fn rejects_missing_item_and_bad_body() {
         let not_found = json!({"response": {"publishedfiledetails": [{"result": 9}]}});
         assert!(parse_published_file_details("1234567", &not_found).is_err());
@@ -191,7 +232,7 @@ mod tests {
     #[test]
     fn numeric_file_size_and_defaults() {
         let body = json!({"response": {"publishedfiledetails": [
-            {"publishedfileid": 1234567u64, "consumer_app_id": 431960, "file_size": 42}
+            {"publishedfileid": 1234567u64, "result": 1, "consumer_app_id": 431960, "creator_app_id": 431960, "banned": 0, "file_size": 42}
         ]}});
         let p = parse_published_file_details("1234567", &body).unwrap();
         assert_eq!(p.file_size_bytes, 42);

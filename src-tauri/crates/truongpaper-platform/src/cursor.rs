@@ -64,7 +64,7 @@ pub unsafe fn poll_desktop_cursor_win32(
     desktop: &crate::win_desktop::DesktopHandles,
 ) -> Option<(f32, f32, bool)> {
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, IsChild, WindowFromPoint};
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
 
     let mut pt = POINT::default();
     GetCursorPos(&mut pt).ok()?;
@@ -79,12 +79,35 @@ pub unsafe fn poll_desktop_cursor_win32(
 
     let hovered_hwnd = WindowFromPoint(pt);
     // `WindowFromPoint` returns the deepest child: over the desktop that is the icon list view
-    // (`SysListView32`) inside `SHELLDLL_DefView`, so descendants of DefView count as desktop.
-    let is_desktop_visible_under_cursor = hovered_hwnd == desktop.shell_dll_defview
-        || hovered_hwnd == desktop.worker_w
-        || hovered_hwnd == desktop.progman
-        || (!desktop.shell_dll_defview.0.is_null()
-            && IsChild(desktop.shell_dll_defview, hovered_hwnd).as_bool());
+    // (`SysListView32`) inside *that monitor's* `SHELLDLL_DefView` (each monitor has its own
+    // under its WorkerW), or our wallpaper surface child. Walking ancestors and matching by
+    // class (plus the cached handles) recognizes every monitor's desktop, not just the
+    // primary's cached DefView.
+    let is_desktop_visible_under_cursor = {
+        use windows::Win32::UI::WindowsAndMessaging::GetParent;
+        let mut cur = hovered_hwnd;
+        let mut found = false;
+        for _ in 0..32 {
+            if cur.0.is_null() {
+                break;
+            }
+            if cur == desktop.shell_dll_defview
+                || cur == desktop.worker_w
+                || cur == desktop.progman
+                || crate::win_desktop::window_class_is(cur, "SHELLDLL_DefView")
+                || crate::win_desktop::window_class_is(cur, "WorkerW")
+                || crate::win_desktop::window_class_is(cur, "Progman")
+            {
+                found = true;
+                break;
+            }
+            match GetParent(cur) {
+                Ok(parent) if !parent.0.is_null() && parent != cur => cur = parent,
+                _ => break,
+            }
+        }
+        found
+    };
 
     Some((norm_x, norm_y, is_desktop_visible_under_cursor))
 }
@@ -149,6 +172,7 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
     let arr: CFArray<CFDictionary<CFString, CFType>> =
         unsafe { CFArray::wrap_under_create_rule(arr_ptr as _) };
     let k_layer = CFString::from_static_string("kCGWindowLayer");
+    let k_alpha = CFString::from_static_string("kCGWindowAlpha");
     let k_bounds = CFString::from_static_string("kCGWindowBounds");
     let k_x = CFString::from_static_string("X");
     let k_y = CFString::from_static_string("Y");
@@ -164,6 +188,14 @@ pub fn query_normal_window_bounds_macos() -> Vec<ScreenRect> {
         };
         if layer_num.to_i32() != Some(0) {
             continue;
+        }
+        // Fully transparent windows (alpha 0 overlays) must not count as occluding covers.
+        if let Some(alpha_ref) = dict.find(&k_alpha) {
+            if let Some(alpha) = alpha_ref.downcast::<CFNumber>().and_then(|n| n.to_f64()) {
+                if alpha <= 0.0 {
+                    continue;
+                }
+            }
         }
         let Some(bounds_ref) = dict.find(&k_bounds) else {
             continue;

@@ -48,9 +48,23 @@ pub struct ModelMaterial {
 }
 
 fn floats(v: &Value) -> Option<Vec<f32>> {
+    // A non-finite component (an `"inf"` string token, or a huge JSON number that
+    // overflows f32) rejects the whole value so the caller falls back to its default
+    // instead of uploading inf/NaN material constants.
+    let finite = |v: Vec<f32>| {
+        if v.iter().all(|x| x.is_finite()) {
+            Some(v)
+        } else {
+            None
+        }
+    };
     match v {
-        Value::Number(n) => Some(vec![*n as f32]),
-        Value::String(s) => s.split_whitespace().map(|t| t.parse().ok()).collect(),
+        Value::Number(n) => finite(vec![*n as f32]),
+        Value::String(s) => finite(
+            s.split_whitespace()
+                .map(|t| t.parse().ok())
+                .collect::<Option<Vec<f32>>>()?,
+        ),
         // `{ "user": ..., "value": ... }` / `{ "script": ..., "value": ... }`: use the default.
         Value::Object(_) => floats(v.get("value")?),
         _ => None,
@@ -416,13 +430,24 @@ impl ModelResources {
         diffuse: &wgpu::TextureView,
         mask: &wgpu::TextureView,
     ) -> GpuModel {
+        let finite3 = |a: [f32; 3], fallback: [f32; 3]| {
+            if a.iter().all(|x| x.is_finite()) {
+                a
+            } else {
+                fallback
+            }
+        };
         let vertices: Vec<ModelVertex> = mesh
             .vertices
             .iter()
             .map(|v| ModelVertex {
-                position: v.position,
-                normal: v.normal,
-                uv: v.uv,
+                position: finite3(v.position, [0.0; 3]),
+                normal: finite3(v.normal, [0.0, 1.0, 0.0]),
+                uv: if v.uv.iter().all(|x| x.is_finite()) {
+                    v.uv
+                } else {
+                    [0.0; 2]
+                },
             })
             .collect();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -580,6 +605,24 @@ mod tests {
         assert!(!d.lit && !d.depth_test);
         assert_eq!(d.cull, ModelCull::None);
         assert_eq!(d.blend, ModelBlend::Alpha);
+    }
+
+    #[test]
+    fn non_finite_material_constants_fall_back_to_defaults() {
+        let m = ModelMaterial::from_pass(&pass(
+            r#"{
+            "shader": "generic4",
+            "constantshadervalues": {
+                "brightness": "inf",
+                "color": "nan 0.25 1.0",
+                "emissivebrightness": 2,
+                "emissivecolor": "1 inf 0"
+            } }"#,
+        ));
+        assert_eq!(m.brightness, 1.0);
+        assert_eq!(m.color, Vec3::ONE);
+        // The bad emissive colour falls back to white, scaled by the (finite) brightness.
+        assert_eq!(m.emissive, Vec3::splat(2.0));
     }
 
     #[test]

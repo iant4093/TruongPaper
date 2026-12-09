@@ -61,6 +61,29 @@ describe('GpuPicker', () => {
     expect(onChange).toHaveBeenCalledWith('auto');
   });
 
+  it('selects a GPU with the keyboard: arrows open and move, Enter chooses, Escape cancels', async () => {
+    invokeMock.mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    await act(async () => { render(<GpuPicker value="adapter:AMD Radeon(TM) Graphics" onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Graphics card' })).toBeTruthy();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+    // NVIDIA is the recommended GPU, so choosing it stores "auto".
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('auto');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(document.activeElement).toBe(combo);
+    // Reopen with the keyboard and cancel out: no further change.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
   it('says a one-GPU Mac always uses its GPU', async () => {
     invokeMock.mockResolvedValue([{ name: 'Apple M3 Max', kind: 'integrated', inUse: true, recommended: true }]);
     await act(async () => { render(<GpuPicker value="auto" onChange={vi.fn()} />); });

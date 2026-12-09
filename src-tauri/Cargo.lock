@@ -6409,6 +6409,7 @@ dependencies = [
  "block2",
  "core-foundation 0.10.1",
  "core-graphics",
+ "dispatch2",
  "http",
  "libc",
  "objc2",

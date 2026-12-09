@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-application-set-trusted"
+description = "Enables the application_set_trusted command without any pre-configured scope."
+commands.allow = ["application_set_trusted"]
+
+[[permission]]
+identifier = "deny-application-set-trusted"
+description = "Denies the application_set_trusted command without any pre-configured scope."
+commands.deny = ["application_set_trusted"]

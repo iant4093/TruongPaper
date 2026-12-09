@@ -95,9 +95,8 @@ describe('load', () => {
     const second = useAppStore.getState().refreshAll();
     await Promise.all([first, second]);
     release();
-    await new Promise((r) => setTimeout(r, 20));
-    const adds = invokeMock.mock.calls.filter((c) => c[0] === 'photo_add_album');
-    expect(adds).toHaveLength(2); // not 4
+    const adds = () => invokeMock.mock.calls.filter((c) => c[0] === 'photo_add_album');
+    await vi.waitFor(() => expect(adds()).toHaveLength(2)); // not 4: one migration only
     expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBe('true');
   });
 });

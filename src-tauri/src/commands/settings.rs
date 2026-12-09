@@ -26,7 +26,13 @@ pub async fn settings_update(
     let (before, after) = {
         let mut guard = state.settings.lock();
         let before = guard.clone();
-        let after = sanitize_settings(merge_settings_patch(&before, &settings)?);
+        let merged = merge_settings_patch(&before, &settings)?;
+        // Reject overlong accelerators outright: sanitizing would silently truncate them
+        // into different shortcuts than the ones shown.
+        if merged.next_hotkey.chars().count() > 64 || merged.pause_hotkey.chars().count() > 64 {
+            return Err("Shortcut is too long (64 characters maximum)".into());
+        }
+        let after = sanitize_settings(merged);
         let hotkeys_changed =
             before.next_hotkey != after.next_hotkey || before.pause_hotkey != after.pause_hotkey;
         // Registered first: a shortcut that is invalid or taken rejects the whole update.

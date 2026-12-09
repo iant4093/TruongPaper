@@ -381,7 +381,7 @@ impl CompositorPipeline {
     /// Runs a 4-pass Dual-Kawase blur chain (2 downsample + 2 upsample passes) from `src_view`
     /// into either `self.from_blurred_view` (`is_target_to == false`) or `self.to_blurred_view` (`is_target_to == true`).
     pub fn precompute_kawase_blur(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
@@ -443,6 +443,9 @@ impl CompositorPipeline {
             rpass.set_bind_group(0, bg, &[]);
             rpass.draw(0..3, 0..1);
         }
+        // The blurred pixels no longer correspond to any recorded content key; a later
+        // keyed call must not skip its blur just because its key matches an older one.
+        self.blur_keys[usize::from(is_target_to)] = None;
     }
 
     /// [`Self::precompute_kawase_blur`], skipped while `content_key` is the key last blurred
@@ -569,7 +572,7 @@ impl CompositorPipeline {
     /// Renders the fitted, transitioned, and color-graded wallpaper frame into `target_surface_view`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -583,6 +586,9 @@ impl CompositorPipeline {
             0,
             bytemuck::bytes_of(uniforms),
         );
+        // Keep the keyed cache honest: the buffer now holds these uniforms, whatever a
+        // previous keyed call left recorded.
+        self.written_uniforms = Some(*uniforms);
 
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("compositor_bg"),
@@ -699,8 +705,13 @@ pub fn downscale_for_display(
         Ok(d) => (d.width, d.height, d.pixels),
         Err(shared) => (shared.width, shared.height, shared.pixels.clone()),
     };
-    let Some(buf) = image::RgbaImage::from_raw(sw, sh, pixels) else {
-        unreachable!("pixel length was validated above");
+    let Some(buf) = image::RgbaImage::from_raw(sw, sh, pixels.clone()) else {
+        // Length was validated above, but never panic on the photo path.
+        return std::sync::Arc::new(RgbaImageData {
+            width: sw,
+            height: sh,
+            pixels,
+        });
     };
     let resized = image::imageops::resize(&buf, w, h, image::imageops::FilterType::Triangle);
     std::sync::Arc::new(RgbaImageData {
@@ -710,6 +721,11 @@ pub fn downscale_for_display(
     })
 }
 
+/// Largest decoded photo edge / allocation, so a crafted header cannot expand into
+/// gigabytes before the downscale below runs (mirrors the scene texture decoder).
+const MAX_PHOTO_DECODE_DIMENSION: u32 = 16384;
+const MAX_PHOTO_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+
 /// Decodes a cached photo (JPEG / PNG / WebP / GIF / BMP / TGA, sniffed from the content) to
 /// RGBA8. Images whose longer edge exceeds `max_dimension` are downscaled (aspect preserved) so
 /// they fit in a texture.
@@ -717,9 +733,13 @@ pub fn load_rgba_image(
     path: &std::path::Path,
     max_dimension: u32,
 ) -> anyhow::Result<RgbaImageData> {
-    let img = image::ImageReader::open(path)?
-        .with_guessed_format()?
-        .decode()?;
+    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PHOTO_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_PHOTO_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_PHOTO_DECODE_ALLOC);
+    reader.limits(limits);
+    let img = reader.decode()?;
     let max = max_dimension.max(1);
     let img = if img.width() > max || img.height() > max {
         img.resize(max, max, image::imageops::FilterType::Triangle)
@@ -838,8 +858,22 @@ pub fn clamp_transition_duration(secs: f32) -> f32 {
 /// Linear transition progress in `[0, 1]` for `elapsed` seconds into a (clamped) transition.
 /// The shader applies `smoothstep` on top of this value.
 pub fn transition_progress(elapsed_secs: f32, duration_secs: f32) -> f32 {
+    if elapsed_secs.is_nan() {
+        return 0.0;
+    }
     let d = clamp_transition_duration(duration_secs);
     (elapsed_secs / d).clamp(0.0, 1.0)
+}
+
+/// Whether drawing with `uniforms` samples either Kawase-blurred texture: a FitBlur
+/// layer needs its backdrop blur, and Blur-Dissolve samples both blurred textures
+/// directly even in Fill/Stretch modes. Hosts must precompute the blur in both cases;
+/// keying it on the fit mode alone leaves stale (or black) blurred textures under a
+/// blur-dissolve transition.
+pub fn uniforms_need_blur(uniforms: &CompositorUniforms) -> bool {
+    uniforms.transition_mode == TransitionMode::BlurDissolve as u32
+        || uniforms.from_fit_mode == FitMode::FitBlur as u32
+        || uniforms.to_fit_mode == FitMode::FitBlur as u32
 }
 
 /// What `sample_fitted_layer` in `compositor.wgsl` samples for a given screen UV.
@@ -860,18 +894,30 @@ pub fn fitted_layer_sample(
     fit_mode: FitMode,
     u: &CompositorUniforms,
 ) -> FittedSample {
-    let clamp01 = |v: f32| v.clamp(0.0, 1.0);
-    let zoom = u.zoom.max(0.05);
+    let finite_or = |v: f32, default: f32| if v.is_finite() { v } else { default };
+    let clamp01 = |v: f32| finite_or(v, 0.5).clamp(0.0, 1.0);
+    let zoom = finite_or(u.zoom, 1.0).max(0.05);
+    let screen_uv = [finite_or(screen_uv[0], 0.0), finite_or(screen_uv[1], 0.0)];
     let centered = [
-        (screen_uv[0] - 0.5) / zoom - u.offset_x * 0.5,
-        (screen_uv[1] - 0.5) / zoom - u.offset_y * 0.5,
+        (screen_uv[0] - 0.5) / zoom - finite_or(u.offset_x, 0.0) * 0.5,
+        (screen_uv[1] - 0.5) / zoom - finite_or(u.offset_y, 0.0) * 0.5,
     ];
 
     if fit_mode == FitMode::Stretch {
         return FittedSample::Sharp([clamp01(centered[0] + 0.5), clamp01(centered[1] + 0.5)]);
     }
 
-    let ratio = u.monitor_aspect / img_aspect.max(0.001);
+    let monitor_aspect = if u.monitor_aspect.is_finite() && u.monitor_aspect > 0.0 {
+        u.monitor_aspect
+    } else {
+        1.0
+    };
+    let img_aspect = if img_aspect.is_finite() && img_aspect > 0.0 {
+        img_aspect
+    } else {
+        1.0
+    };
+    let ratio = monitor_aspect / img_aspect.max(0.001);
     // Cover scale (Fill + backdrop) and contain scale (Fit) are reciprocal-per-axis choices.
     let cover_scale = if ratio > 1.0 {
         [1.0, 1.0 / ratio]

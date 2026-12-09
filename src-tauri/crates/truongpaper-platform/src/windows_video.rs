@@ -605,9 +605,17 @@ impl Engine {
                     ));
                 }
                 let (mut width, mut height) = (0u32, 0u32);
-                let _ = self
+                // A failed/zero size query is not Ready: stay Loading so a later
+                // format-change event can retry instead of reporting a bogus 0x0 frame.
+                if self
                     .engine
-                    .GetNativeVideoSize(Some(&mut width), Some(&mut height));
+                    .GetNativeVideoSize(Some(&mut width), Some(&mut height))
+                    .is_err()
+                    || width == 0
+                    || height == 0
+                {
+                    return None;
+                }
                 return Some(WinVideoStatus::Ready {
                     width,
                     height,

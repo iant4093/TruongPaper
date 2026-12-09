@@ -51,16 +51,19 @@ pub fn display_names(friendly: &[Option<String>]) -> Vec<String> {
                 .unwrap_or_else(|| format!("Display {}", i + 1))
         })
         .collect();
-    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
     base.iter()
         .map(|name| {
-            let n = seen.entry(name.as_str()).or_insert(0);
-            *n += 1;
-            if *n > 1 {
-                format!("{name} ({n})")
-            } else {
-                name.clone()
+            // Suffix until actually unused: a literal later name may equal an earlier
+            // suffixed one (`A`, `A`, `A (2)`).
+            let mut candidate = name.clone();
+            let mut n = 1;
+            while emitted.contains(&candidate) {
+                n += 1;
+                candidate = format!("{name} ({n})");
             }
+            emitted.insert(candidate.clone());
+            candidate
         })
         .collect()
 }

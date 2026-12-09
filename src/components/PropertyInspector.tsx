@@ -22,8 +22,9 @@ export function weColorToHex(weColor: string | undefined): string {
   if (!weColor) return '#ffffff';
   const trimmed = weColor.trim();
   if (trimmed.startsWith('#')) return normalizeHex(trimmed)?.toLowerCase() ?? '#ffffff';
-  const parts = trimmed.split(/\s+/).map(Number);
-  if (parts.length < 3 || parts.some(isNaN)) return '#ffffff';
+  // Space- or comma-separated floats; anything malformed falls back to white.
+  const parts = trimmed.split(/[\s,]+/).filter(Boolean).map(Number);
+  if (parts.length < 3 || parts.some((n) => !Number.isFinite(n))) return '#ffffff';
   const toByte = (n: number) => {
     // Some older wallpapers store 0..255 integers instead of 0..1 floats
     const normalized = parts.some((p) => p > 1.0) ? n / 255.0 : n;
@@ -38,12 +39,32 @@ export function weColorToHex(weColor: string | undefined): string {
  * Converts "#2673d9" back to Wallpaper Engine's "0.14902 0.45098 0.85098" string.
  */
 export function hexToWeColor(hex: string): string {
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return '1.00000 1.00000 1.00000';
+  const clean = hex.trim().replace(/^#/, '');
+  if (!/^[0-9a-f]{6}$/i.test(clean)) return '1.00000 1.00000 1.00000';
   const r = (parseInt(clean.slice(0, 2), 16) / 255).toFixed(5);
   const g = (parseInt(clean.slice(2, 4), 16) / 255).toFixed(5);
   const b = (parseInt(clean.slice(4, 6), 16) / 255).toFixed(5);
   return `${r} ${g} ${b}`;
+}
+
+/**
+ * Scene-texture (and directory) values are resolved by the backend relative to the
+ * wallpaper's install folder, so an absolute pick inside that folder is stored relative.
+ * Picks outside the folder are left as-is for the backend to accept or refuse.
+ */
+export function relativizeToInstallDir(selected: string, installDir: string | undefined): string {
+  if (!installDir) return selected;
+  const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+  const sel = norm(selected);
+  const base = norm(installDir);
+  if (sel.toLowerCase() === base.toLowerCase()) return '.';
+  if (sel.toLowerCase().startsWith(`${base.toLowerCase()}/`)) return sel.slice(base.length + 1);
+  return selected;
+}
+
+/** Wallpaper Engine bools arrive as boolean, 0/1 numbers, or 'true'/'false' strings. */
+export function propertyBoolValue(value: string | number | boolean | undefined): boolean {
+  return value === true || value === 1 || value === 'true' || value === '1';
 }
 
 /**
@@ -127,6 +148,8 @@ export function resolveLocalizedText(
   project: ProjectJsonSchema,
   locale = 'en-us'
 ): string {
+  if (rawText === undefined || rawText === null) return '';
+  if (typeof rawText !== 'string') return String(rawText).replace(/<[^>]+>/g, '').trim();
   if (!rawText) return '';
   const localization = project.general?.localization;
   const translated = localization?.[locale]?.[rawText] ?? localization?.['en-us']?.[rawText];
@@ -141,6 +164,8 @@ export function resolveLocalizedText(
 interface PropertyInspectorProps {
   wallpaperId: string;
   project: ProjectJsonSchema;
+  /** Wallpaper folder, used to relativize scene-texture/directory picks inside it. */
+  installDir?: string;
   values: Record<string, string | number | boolean>;
   adjustments: UniversalAdjustments;
   onPropertyChange: (key: string, value: string | number | boolean) => void;
@@ -152,6 +177,7 @@ interface PropertyInspectorProps {
 export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   wallpaperId,
   project,
+  installDir,
   values,
   adjustments,
   onPropertyChange,
@@ -164,6 +190,16 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       .map(([key, prop]) => ({ key, ...prop }))
       .sort((a, b) => (a.order ?? 999) - (b.order ?? 999));
   }, [project]);
+
+  // Conditions must see each property's default when the user has not set it yet: a property
+  // whose default satisfies the condition (e.g. `enable_rain` defaults true) must show.
+  const effectiveValues = useMemo(() => {
+    const out: Record<string, string | number | boolean> = { ...values };
+    for (const prop of sortedProperties) {
+      if (out[prop.key] === undefined && prop.value !== undefined) out[prop.key] = prop.value;
+    }
+    return out;
+  }, [sortedProperties, values]);
 
   const onWriteErrorRef = useRef(onWriteError);
   onWriteErrorRef.current = onWriteError;
@@ -257,7 +293,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       {sortedProperties.length > 0 && <section>
         <h4>Wallpaper properties</h4>
         {sortedProperties.map((prop) => {
-          const isVisible = evaluatePropertyCondition(prop.condition, values);
+          const isVisible = evaluatePropertyCondition(prop.condition, effectiveValues);
           if (!isVisible) return null;
 
           const label = resolveLocalizedText(prop.text, project) || prop.key;
@@ -272,15 +308,20 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'slider') {
-            const min = prop.min ?? 0;
-            const max = prop.max ?? 100;
-            const step = prop.step ?? (prop.fraction ? (max - min) / 100 : 1);
+            const num = (v: unknown, fallback: number) => { const n = Number(v); return Number.isFinite(n) ? n : fallback; };
+            const min = num(prop.min, 0);
+            const max = Math.max(min, num(prop.max, 100));
+            const range = max - min;
+            const stepRaw = Number(prop.step);
+            const step = Number.isFinite(stepRaw) && stepRaw > 0 ? stepRaw : (prop.fraction && range > 0 ? range / 100 : 1);
+            const rawValue = Number(currentVal);
+            const sliderValue = Math.min(max, Math.max(min, Number.isFinite(rawValue) ? rawValue : num(prop.value, min)));
             return (
               <label key={prop.key} className="property-field">
                 <span className="property-row">
                   <span>{label}</span>
                   <span className="property-value" aria-hidden="true">
-                    {Number(currentVal).toFixed(prop.fraction ? 2 : 0)}
+                    {sliderValue.toFixed(prop.fraction ? 2 : 0)}
                   </span>
                 </span>
                 <input
@@ -289,7 +330,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                   min={min}
                   max={max}
                   step={step}
-                  value={Number(currentVal)}
+                  value={sliderValue}
                   onChange={(e) => handleChange(prop.key, Number(e.target.value), false)}
                   {...flushHandlers}
                 />
@@ -298,7 +339,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'bool') {
-            const checked = Boolean(currentVal) && currentVal !== 'false';
+            const checked = propertyBoolValue(currentVal as string | number | boolean | undefined);
             return (
               <label key={prop.key} className="property-field property-row">
                 <span>{label}</span>
@@ -323,12 +364,18 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'combo') {
+            const comboOptions = (prop.options ?? []).filter((option) => option && option.value !== undefined && option.value !== null);
             return (
               <div key={prop.key} className="property-field">
                 <span>{label}</span>
-                <Dropdown label={label} value={String(currentVal)}
-                  options={(prop.options ?? []).map((option) => [String(option.value), resolveLocalizedText(option.label, project)])}
-                  onChange={(value) => handleChange(prop.key, value)} />
+                <Dropdown label={label} value={String(currentVal ?? '')}
+                  options={comboOptions.map((option) => [String(option.value), resolveLocalizedText(option.label, project) || String(option.value)])}
+                  onChange={(value) => {
+                    // Send the option's original (often numeric) value: the backend's
+                    // enum encoding is numeric for combos, not the picker's string form.
+                    const option = comboOptions.find((o) => String(o.value) === value);
+                    handleChange(prop.key, option ? option.value : value);
+                  }} />
               </div>
             );
           }
@@ -342,12 +389,19 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                   className="button"
                   aria-label={`Choose file for ${label}`}
                   onClick={async () => {
-                    const selected = await open({
-                      directory: prop.type === 'directory',
-                      multiple: false,
-                    });
-                    if (typeof selected === 'string') {
-                      handleChange(prop.key, selected);
+                    try {
+                      const selected = await open({
+                        directory: prop.type === 'directory',
+                        multiple: false,
+                      });
+                      if (typeof selected === 'string') {
+                        const value = prop.type === 'scenetexture' || prop.type === 'directory'
+                          ? relativizeToInstallDir(selected, installDir)
+                          : selected;
+                        handleChange(prop.key, value);
+                      }
+                    } catch (err) {
+                      onWriteErrorRef.current?.(err);
                     }
                   }}
                 >

@@ -44,7 +44,35 @@ it('previews a result and downloads only after the explicit button', async () =>
   expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_download_workshop_item')).toBe(false);
   invokeMock.mockImplementation(async (cmd) => { if (cmd === 'steam_download_workshop_item') throw new Error('Steam login required'); return item; });
   await act(async () => { fireEvent.click(screen.getByRole('button', {name:'Download with Steam'})); });
+  expect(invokeMock).toHaveBeenCalledWith('steam_download_workshop_item', { urlOrId: item.workshopId, source: 'steam' });
   expect(useAppStore.getState().authModalOpen).toBe(true);
+});
+it('offers Sign in (without opening it) when previewing needs a Steam login', async () => {
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') return page;
+    if (cmd === 'steam_guest_availability') return {};
+    if (cmd === 'steam_inspect_url') throw new Error('Steam login required');
+    return {};
+  });
+  render(<WorkshopBrowser />);
+  const result = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { fireEvent.click(result); });
+  expect(await screen.findByText('Steam login required')).toBeTruthy();
+  expect(useAppStore.getState().authModalOpen).toBe(false);
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign in' })); });
+  expect(useAppStore.getState().authModalOpen).toBe(true);
+});
+it('keeps the newest preview when an older inspect resolves late', async () => {
+  const resolvers: Array<(value: typeof item) => void> = [];
+  invokeMock.mockImplementation(() => new Promise((done) => { resolvers.push(done); }));
+  const first = useAppStore.getState().inspectWorkshopUrl('111');
+  const second = useAppStore.getState().inspectWorkshopUrl('222');
+  resolvers[1]({ ...item, workshopId: '222', title: 'Newer' });
+  await second;
+  expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: '222', title: 'Newer' });
+  resolvers[0]({ ...item, workshopId: '111', title: 'Stale' });
+  await first;
+  expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: '222', title: 'Newer' });
 });
 it('keeps a GGNetwork availability error in the preview', async () => {
   useAppStore.setState({ inspectedWorkshop: item });

@@ -556,6 +556,7 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
         .filter(|(_, path)| path.exists() && crate::photo_caption::read_exif_line(path).is_none())
         .collect();
     let mut dropped = 0;
+    let mut removal_failed = false;
     for (id, path) in stale {
         let claimed = {
             let conn = db.lock();
@@ -573,10 +574,29 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
         };
         if claimed {
             remove_cached_photo_files(&path);
+            if path.exists() {
+                // Removal failed (locked file, permissions): restore the row and leave the
+                // once-flag unset so the next launch retries instead of reusing the orphaned
+                // EXIF-less file forever.
+                removal_failed = true;
+                let conn = db.lock();
+                let _ = conn.execute(
+                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1",
+                    rusqlite::params![id],
+                );
+                tracing::warn!(
+                    "could not remove stale photo file {}; will retry next launch",
+                    path.display()
+                );
+                continue;
+            }
             dropped += 1;
         }
     }
-    truongpaper_core::set_setting(&db.lock(), CAMERA_SETTINGS_REFRESH_FLAG, &true).map_err(e)?;
+    if !removal_failed {
+        truongpaper_core::set_setting(&db.lock(), CAMERA_SETTINGS_REFRESH_FLAG, &true)
+            .map_err(e)?;
+    }
     Ok(dropped)
 }
 
@@ -786,7 +806,38 @@ async fn rotate_photo_targets(
                 }
             };
             {
+                // Revalidate under the lock after the decode window: the photo may have been
+                // blacklisted, evicted, or assigned to another display meanwhile.
                 let mut conn = state.db.lock();
+                let blacklisted: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                        rusqlite::params![chosen.id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                let eligible = get_cached_photo(&conn, &chosen.id)
+                    .map_err(e)?
+                    .is_some_and(|row| row.file_present)
+                    && !blacklisted
+                    && !current_photo_by_monitor(&conn, &state.app_data_dir)
+                        .map_err(e)?
+                        .values()
+                        .flatten()
+                        .any(|shown| shown.id == chosen.id);
+                if !eligible {
+                    tracing::warn!(
+                        "{} became ineligible during decode; skipping for {mid}",
+                        chosen.id
+                    );
+                    drop(conn);
+                    displayed_ids.push(chosen.id.clone());
+                    attempts += 1;
+                    if attempts < MAX_DECODE_ATTEMPTS {
+                        item = state.rotation_candidate(&base_filter, &displayed_ids, false)?;
+                    }
+                    continue;
+                }
                 mark_photo_shown(&mut conn, &chosen.id).map_err(e)?;
                 assign_photo_to_monitor(&conn, mid, &chosen.id).map_err(e)?;
             }
@@ -810,7 +861,7 @@ async fn rotate_photo_targets(
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             if let Some(state) = app.try_state::<PhotoServiceState>() {
-                let _ = trigger_refill(&app, &state, false).await;
+                let _ = trigger_refill(&app, &state, false, false).await;
             }
         });
     }
@@ -949,7 +1000,7 @@ pub async fn photo_trigger_refill(
 ) -> Result<(), String> {
     // Asked for by the user: try again even where the last refill found nothing new.
     state.quiet_filters.lock().clear();
-    trigger_refill(&app, &state, true).await
+    trigger_refill(&app, &state, true, true).await
 }
 
 /// `photo_retry_now`: ends the offline / throttling backoff and refills right away.
@@ -960,17 +1011,25 @@ pub async fn photo_retry_now(
 ) -> Result<(), String> {
     state.limiter.clear_backoff();
     state.quiet_filters.lock().clear();
-    trigger_refill(&app, &state, true).await
+    trigger_refill(&app, &state, true, true).await
 }
 
 /// Body of [`photo_trigger_refill`] (callable without a `State` guard).
+/// `wait` = explicit user request: queue behind a running refill instead of silently
+/// dropping the request (background callers coalesce with `try_lock`).
 pub(crate) async fn trigger_refill(
     app: &AppHandle,
     state: &PhotoServiceState,
     force_deck_refresh: bool,
+    wait: bool,
 ) -> Result<(), String> {
-    let Ok(_guard) = state.refill_mutex.try_lock() else {
-        return Ok(());
+    let _guard = if wait {
+        state.refill_mutex.lock().await
+    } else {
+        match state.refill_mutex.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return Ok(()),
+        }
     };
     state.is_refilling.store(true, Ordering::Relaxed);
     state.emit_status(app);
@@ -1061,7 +1120,7 @@ pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
                 break;
             }
             if let Some(photo) = app.try_state::<PhotoServiceState>() {
-                if let Err(err) = trigger_refill(&app, &photo, false).await {
+                if let Err(err) = trigger_refill(&app, &photo, false, false).await {
                     tracing::debug!("photo retry for empty displays: {err}");
                 }
             }
@@ -1085,19 +1144,34 @@ pub async fn photo_add_album(
         return Err("Photo API request budget reached; try again in a few minutes".into());
     }
     let client = PhotoApiClient::new(&state.http);
-    let sample = client
+    let sample = match client
         .fetch_random(&RandomPhotoQuery {
             album: Some(slug.clone()),
             // Metadata only (album URL, cover fallback): nothing is downloaded.
             ..Default::default()
         })
         .await
-        .map_err(|err| match err {
-            PhotoApiError::NoPhotos | PhotoApiError::InvalidParameters => {
-                format!("Album '{slug}' not found or has no public photos")
+    {
+        Ok(sample) => {
+            state.limiter.note_success();
+            sample
+        }
+        Err(err) => {
+            // Record the outcome like every queue path, so the offline/throttle state the
+            // status line shows reflects this attempt too.
+            if err.is_throttle() {
+                state.limiter.note_throttled_with(err.retry_after());
+            } else if err.is_network() {
+                state.limiter.note_network_error();
             }
-            other => other.to_string(),
-        })?;
+            return Err(match err {
+                PhotoApiError::NoPhotos | PhotoApiError::InvalidParameters => {
+                    format!("Album '{slug}' not found or has no public photos")
+                }
+                other => other.to_string(),
+            });
+        }
+    };
 
     let catalog_entry = client
         .fetch_full_catalog()
@@ -1113,7 +1187,11 @@ pub async fn photo_add_album(
     let cover_thumb = catalog_entry
         .as_ref()
         .map(|c| c.cover_thumbnail_url.clone())
+        .filter(|s| !s.is_empty())
         .or_else(|| Some(sample.image_url.clone()));
+    // The stored album URL is canonicalized to the slug: a server-supplied album_url is never
+    // trusted verbatim for a later shell-open.
+    let album_url = format!("https://iantruongphotography.com/album/{slug}");
     let image_count = catalog_entry.as_ref().map(|c| c.image_count);
     let added_at = now_ms();
 
@@ -1126,7 +1204,7 @@ pub async fn photo_add_album(
                 title: title.clone(),
                 description: catalog_entry.as_ref().map(|c| c.description.clone()),
                 category: catalog_entry.as_ref().map(|c| c.category.clone()),
-                album_url: sample.album_url.clone(),
+                album_url: album_url.clone(),
                 cover_thumbnail_url: cover_thumb.clone(),
                 cover_blurhash: catalog_entry.as_ref().map(|c| c.cover_blurhash.clone()),
                 image_count,
@@ -1141,7 +1219,7 @@ pub async fn photo_add_album(
     Ok(SavedAlbum {
         album_slug: slug,
         title,
-        album_url: sample.album_url,
+        album_url,
         is_enabled: true,
         cover_thumbnail_url: cover_thumb,
         image_count,
@@ -1272,6 +1350,13 @@ pub async fn photo_blacklist_and_skip(
         let conn = state.db.lock();
         let path = blacklist_photo(&conn, &state.app_data_dir, &photo_id).map_err(e)?;
         let mons = monitors_showing_photo(&conn, &photo_id).map_err(e)?;
+        // Clear the assignment in the same critical section: if no replacement photo is
+        // available, no monitor may keep pointing at (and status-showing) the deleted photo.
+        conn.execute(
+            "UPDATE monitor_assignments SET current_photo_id = NULL WHERE current_photo_id = ?1",
+            rusqlite::params![photo_id],
+        )
+        .map_err(e)?;
         (path, mons)
     };
 
@@ -1280,7 +1365,21 @@ pub async fn photo_blacklist_and_skip(
     }
 
     for mid in affected_monitors {
-        let _ = photo_rotate_next(app.clone(), state.clone(), Some(mid)).await;
+        if photo_rotate_next(app.clone(), state.clone(), Some(mid.clone()))
+            .await
+            .is_err()
+        {
+            // No replacement arrived: clear the host runtime so the blacklisted photo is
+            // not left on screen.
+            if let Some(app_state) = app.try_state::<AppState>() {
+                app_state.host.set_runtime(
+                    &mid,
+                    crate::host::ActiveRuntime::None,
+                    crate::models::UniversalAdjustments::default(),
+                    false,
+                );
+            }
+        }
     }
 
     state.emit_status(&app);

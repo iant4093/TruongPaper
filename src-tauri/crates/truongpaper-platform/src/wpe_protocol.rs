@@ -57,7 +57,35 @@ pub fn handle_wpe_protocol_request<V: WpeAssetSource + ?Sized>(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .and_then(allowed_origin);
-    let mut response = serve(vfs, &request);
+    // CORS preflight short-circuits before any file work; only GET/HEAD are served
+    // afterwards (a preflight falling through to `serve` would read a whole body and still
+    // fail for lack of Allow-Methods/Allow-Headers).
+    let mut response = match *request.method() {
+        http::Method::OPTIONS => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                header::HeaderValue::from_static("GET, HEAD"),
+            )
+            .header(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                header::HeaderValue::from_static("Range"),
+            )
+            .header(
+                header::ACCESS_CONTROL_MAX_AGE,
+                header::HeaderValue::from_static("600"),
+            )
+            .header(header::CONTENT_LENGTH, "0")
+            .body(Cow::Borrowed(&b""[..]))
+            .expect("static 204 response headers are valid"),
+        http::Method::GET => serve(vfs, &request),
+        http::Method::HEAD => {
+            let mut served = serve(vfs, &request);
+            *served.body_mut() = Cow::Borrowed(&b""[..]);
+            served
+        }
+        _ => error_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed"),
+    };
     if let Some(origin) = origin {
         let headers = response.headers_mut();
         headers.insert(

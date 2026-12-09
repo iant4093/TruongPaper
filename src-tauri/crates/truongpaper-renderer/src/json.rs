@@ -73,10 +73,14 @@ impl Value {
     }
 
     /// `Some` only for integral numbers within `i64` range (matches `serde_json` semantics).
+    /// Bounds are strict (`< 2^63`): `i64::MAX as f64` rounds to 2^63, so a `<=` check would
+    /// accept 2^63 and saturate to `i64::MAX` instead of returning `None`.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Number(n)
-                if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 =>
+                if n.fract() == 0.0
+                    && *n >= -9223372036854775808.0_f64
+                    && *n < 9223372036854775808.0_f64 =>
             {
                 Some(*n as i64)
             }
@@ -84,10 +88,12 @@ impl Value {
         }
     }
 
-    /// `Some` only for non-negative integral numbers.
+    /// `Some` only for non-negative integral numbers within `u64` range (strict `< 2^64`).
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Value::Number(n) if n.fract() == 0.0 && *n >= 0.0 && *n <= u64::MAX as f64 => {
+            Value::Number(n)
+                if n.fract() == 0.0 && *n >= 0.0 && *n < 18446744073709551616.0_f64 =>
+            {
                 Some(*n as u64)
             }
             _ => None,
@@ -169,6 +175,9 @@ fn write_number(out: &mut String, n: f64) {
     const MAX_EXACT_INT: f64 = 9_007_199_254_740_992.0;
     if !n.is_finite() {
         out.push_str("null");
+    } else if n == 0.0 && n.is_sign_negative() {
+        // Preserve the sign bit: JS observes -0 via Object.is / reciprocals.
+        out.push_str("-0");
     } else if n.fract() == 0.0 && n.abs() <= MAX_EXACT_INT {
         let _ = write!(out, "{}", n as i64);
     } else {
@@ -366,9 +375,19 @@ impl Parser<'_> {
                             let cp = if (0xD800..0xDC00).contains(&hi)
                                 && self.bytes[self.pos..].starts_with(b"\\u")
                             {
+                                // Only an actual low surrogate (DC00..DFFF) pairs: anything
+                                // else emits U+FFFD for the high half and the following
+                                // escape is reprocessed on its own (never masked into a
+                                // bogus astral code point).
+                                let save = self.pos;
                                 self.pos += 2;
                                 let lo = self.parse_hex4()?;
-                                0x10000 + ((hi - 0xD800) << 10) + (lo.wrapping_sub(0xDC00) & 0x3FF)
+                                if (0xDC00..0xE000).contains(&lo) {
+                                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                                } else {
+                                    self.pos = save;
+                                    0xFFFD
+                                }
                             } else {
                                 hi
                             };
@@ -392,10 +411,16 @@ impl Parser<'_> {
             self.pos += 1;
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
-        s.parse::<f64>().map(Value::Number).map_err(|_| JsonError {
-            message: format!("invalid number '{s}'"),
-            offset: start,
-        })
+        let parsed: Result<f64, _> = s.parse();
+        match parsed {
+            Ok(v) if v.is_finite() => Ok(Value::Number(v)),
+            // Overflow (1e999) parses to ±inf: reject at the boundary instead of letting a
+            // non-finite value flow into every numeric consumer downstream.
+            _ => Err(JsonError {
+                message: format!("invalid number '{s}'"),
+                offset: start,
+            }),
+        }
     }
 }
 

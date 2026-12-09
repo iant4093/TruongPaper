@@ -16,6 +16,11 @@ use std::time::{Duration, Instant};
 
 /// Memory ceiling for one script runtime.
 pub const MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+/// Largest single property script retained for re-enable.
+pub const MAX_SCRIPT_SOURCE_BYTES: usize = 256 * 1024;
+/// Total retained script source across slots (outside the QuickJS memory ceiling, so it is
+/// budgeted explicitly); registrations beyond it are refused.
+pub const MAX_RETAINED_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 /// Wall-clock budget for one `init`/event/`applyUserProperties` host call.
 pub const INIT_BUDGET: Duration = Duration::from_secs(2);
 /// Hard wall-clock limit for one per-frame step (all slots together). Only a runaway script
@@ -39,6 +44,8 @@ pub const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub const LOAD_BUDGET: Duration = Duration::from_secs(3);
 /// Consecutive frames in which one slot may hit the hard [`FRAME_BUDGET`] before it is disabled.
 pub const OVERRUN_STRIKES: u32 = 3;
+/// Consecutive throwing cursor/`applyUserProperties` handler calls before the slot is disabled.
+pub const HANDLER_ERROR_STRIKES: u32 = 10;
 /// QuickJS native stack ceiling. Well below the render thread's own stack.
 pub const MAX_STACK_BYTES: usize = 512 * 1024;
 /// Allocation volume between QuickJS garbage collections (the library default is 256 KiB).
@@ -158,6 +165,9 @@ globalThis.__audioBuffers = {
     32: { left: new Float32Array(32), right: new Float32Array(32), average: new Float32Array(32) },
     64: { left: new Float32Array(64), right: new Float32Array(64), average: new Float32Array(64) },
 };
+// Freeze the descriptor objects (typed-array contents stay writable, the slots cannot be
+// swapped for proxies): the per-frame audio write path must never invoke script accessors.
+for (const r of [16, 32, 64]) Object.freeze(globalThis.__audioBuffers[r]);
 
 globalThis.engine = {
     frametime: 0.0166,
@@ -191,11 +201,18 @@ globalThis.thisScene = {
     enumerateLayers() { return Object.values(globalThis.__layers).filter((l) => !l.__group); },
 };
 
+// Safe stringification for host-side logging: never invokes a script-controlled
+// toString/Symbol.toPrimitive unguarded, and never throws into a host catch block.
+const __tpSafeStr = (v) => {
+    try { return typeof v === 'string' ? v : String(v); }
+    catch { return '<unprintable>'; }
+};
+
 globalThis.console = {
-    log(...a) { __log('info', a.map(String).join(' ')); },
-    info(...a) { __log('info', a.map(String).join(' ')); },
-    warn(...a) { __log('warn', a.map(String).join(' ')); },
-    error(...a) { __log('error', a.map(String).join(' ')); },
+    log(...a) { __log('info', a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096)); },
+    info(...a) { __log('info', a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096)); },
+    warn(...a) { __log('warn', a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096)); },
+    error(...a) { __log('error', a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096)); },
 };
 
 
@@ -272,13 +289,32 @@ globalThis.__WEColor = {
     globalThis.engine.openUserShortcut = function () {};
     // Timers run on engine.runtime and fire from `__fireTimers` each frame.
     const timers = new Map();
+    const timersOff = new Set();
+    // The currently-running slot, kept closure-private: scripts can read it through the
+    // getter below but writes are ignored, so a script cannot spoof overrun blame onto
+    // another slot (or a fake one) by assigning `__curSlot`.
+    let curSlot = undefined;
+    Object.defineProperty(globalThis, '__curSlot', {
+        get() { return curSlot; },
+        set() {},
+        configurable: false,
+        enumerable: true,
+    });
+    const setCurSlot = (v) => { curSlot = v; };
+    Object.defineProperty(globalThis, '__setCurSlot', {
+        value: setCurSlot, writable: false, configurable: false, enumerable: true,
+    });
+    Object.defineProperty(globalThis, '__timersOffAdd', {
+        value: (k) => { timersOff.add(k); }, writable: false, configurable: false, enumerable: true,
+    });
+    const safeStr = __tpSafeStr;
     let nextTimer = 1;
     const addTimer = (fn, ms, repeat) => {
         if (typeof fn !== 'function') return -1;
         const delay = Math.max(0, Number(ms) || 0) / 1000;
         const id = nextTimer++;
         // The owning script is blamed (and disabled) when its timer overruns the frame budget.
-        timers.set(id, { fn, delay, repeat, due: globalThis.engine.runtime + delay, slot: globalThis.__curSlot });
+        timers.set(id, { fn, delay, repeat, due: globalThis.engine.runtime + delay, slot: curSlot });
         return id;
     };
     // Like Wallpaper Engine, the returned handle is a function that cancels the timer.
@@ -288,19 +324,47 @@ globalThis.__WEColor = {
     const clear = (h) => { if (typeof h === 'function') h(); else timers.delete(h); };
     globalThis.engine.clearTimeout = clear;
     globalThis.engine.clearInterval = clear;
-    globalThis.__timersOff = new Set();
+    // Returns [slowSlots, failedSlots] so the host breaker can count timer misbehavior
+    // against the owning slot instead of letting it stall every frame unattributed.
     globalThis.__fireTimers = function () {
+        const slow = [], failed = [];
         const now = globalThis.engine.runtime;
         for (const [id, t] of [...timers]) {
             if (!timers.has(id) || t.due > now) continue;
             // The script that set it was disabled for hanging or being slow: its timers stop
             // too. (A script disabled for throwing keeps them: they may still drive its layer.)
-            if (t.slot !== undefined && globalThis.__timersOff.has(t.slot)) { timers.delete(id); continue; }
+            if (t.slot !== undefined && timersOff.has(t.slot)) { timers.delete(id); continue; }
             if (t.repeat) t.due = now + Math.max(t.delay, 0.001); else timers.delete(id);
-            globalThis.__curSlot = t.slot;
-            try { t.fn(); } catch (e) { __log('error', `[timer] ${e}`); }
-            finally { globalThis.__curSlot = undefined; }
+            curSlot = t.slot;
+            const started = __now();
+            try { t.fn(); } catch (e) { failed.push(t.slot); __log('error', `[timer] ${safeStr(e)}`); }
+            finally { curSlot = undefined; }
+            if (t.slot !== undefined && __now() - started > (globalThis.__slowMs ?? 100)) slow.push(t.slot);
         }
+        return [slow, failed];
+    };
+    // Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
+    // must not take down the others. Returns [slowSlots, failedSlots] (see __fireTimers).
+    globalThis.__callAll = function (fname, arg) {
+        const outer = curSlot;
+        const slow = [], failed = [];
+        for (const [k, slot] of Object.entries(globalThis.__scripts)) {
+            if (slot.disabled) continue;
+            curSlot = k;
+            const started = __now();
+            try {
+                const f = slot.exports?.[fname];
+                if (typeof f !== 'function') continue;
+                f(arg);
+            } catch (e) {
+                failed.push(k);
+                __log('error', `[${k}] ${fname}: ${safeStr(e)}`);
+            } finally {
+                curSlot = outer;
+            }
+            if (__now() - started > (globalThis.__slowMs ?? 100)) slow.push(k);
+        }
+        return [slow, failed];
     };
     globalThis.engine.isScreensaver = function () { return false; };
     globalThis.engine.isRunningInEditor = function () { return false; };
@@ -420,24 +484,7 @@ globalThis.__layerStubs = function () {
     globalThis.thisScene.bloom = {}; globalThis.thisScene.camera = {};
     globalThis.thisScene.clearColor = new Vec3(0, 0, 0);
 }
-// Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
-// must not take down the others.
-globalThis.__callAll = function (fname, arg) {
-    const outer = globalThis.__curSlot;
-    for (const [k, slot] of Object.entries(globalThis.__scripts)) {
-        const f = slot.exports[fname];
-        if (typeof f !== 'function') continue;
-        // So a handler that runs out of time is blamed on its own script.
-        globalThis.__curSlot = k;
-        try {
-            f(arg);
-        } catch (e) {
-            __log('error', `[${k}] ${fname}: ${e}`);
-        } finally {
-            globalThis.__curSlot = outer;
-        }
-    }
-};
+// (`__callAll` is defined in the timers IIFE above, next to the private slot state it owns.)
 "#;
 
 /// Host entry points compiled once after [`SCENESCRIPT_BOOTSTRAP_JS`]: the per-frame step, the
@@ -447,6 +494,10 @@ globalThis.__callAll = function (fname, arg) {
 pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
 (function () {
     const g = globalThis;
+    // Canonical host objects captured at init: a script replacing `globalThis.engine` /
+    // `input` / `__audioBuffers` afterwards cannot redirect the per-frame writes below.
+    const engineObj = g.engine, inputObj = g.input, audioBuffersObj = g.__audioBuffers;
+    const safeStr = __tpSafeStr;
     // Layer state is read between scripts, when no script is "running" to blame. So only own
     // data properties and plain values are read: a getter, or an object with valueOf/toString,
     // set by a script would otherwise run here and could stall every frame unpunished.
@@ -489,7 +540,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const collect = (nums, strs) => {
         for (const k in g.__layers) {
             const l = g.__layers[k];
-            const name = String(l.name);
+            // Name from the enumeration key (own string `name` override only): reading
+            // `l.name` directly could invoke a script getter/toString after the slot loop.
+            const rawName = own(l, 'name');
+            const name = typeof rawName === 'string' ? rawName : k;
             readLayer(l, tmp);
             const text = textOf(l);
             let sn = snaps.get(name);
@@ -505,20 +559,24 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         }
     };
     g.__collectLayers = function () { const nums = [], strs = []; collect(nums, strs); return [nums, strs]; };
-    // Host -> script: writes packed layer states into the existing layer objects.
+    // Host -> script: writes packed layer states into the existing layer objects. Fields are
+    // replaced as own data properties (defineProperty), never by assignment, so a setter a
+    // script installed on its layer object is bypassed instead of invoked by the host sync.
+    const setField = (l, key, value) =>
+        Object.defineProperty(l, key, { value, writable: true, configurable: true, enumerable: true });
     g.__sync = function (nums, strs) {
         for (let i = 0, n = strs.length / 2; i < n; i++) {
             const l = g.__layers[strs[2 * i]];
             if (!l) continue;
             const b = i * 16;
-            l.origin = new Vec3(nums[b], nums[b + 1], nums[b + 2]);
-            l.scale = new Vec3(nums[b + 3], nums[b + 4], nums[b + 5]);
-            l.angles = new Vec3(nums[b + 6], nums[b + 7], nums[b + 8]);
-            l.color = new Vec3(nums[b + 11], nums[b + 12], nums[b + 13]);
-            l.size = new Vec2(nums[b + 9], nums[b + 10]);
-            l.alpha = nums[b + 14];
-            l.visible = nums[b + 15] !== 0;
-            l.text = strs[2 * i + 1];
+            setField(l, 'origin', new Vec3(nums[b], nums[b + 1], nums[b + 2]));
+            setField(l, 'scale', new Vec3(nums[b + 3], nums[b + 4], nums[b + 5]));
+            setField(l, 'angles', new Vec3(nums[b + 6], nums[b + 7], nums[b + 8]));
+            setField(l, 'color', new Vec3(nums[b + 11], nums[b + 12], nums[b + 13]));
+            setField(l, 'size', new Vec2(nums[b + 9], nums[b + 10]));
+            setField(l, 'alpha', nums[b + 14]);
+            setField(l, 'visible', nums[b + 15] !== 0);
+            setField(l, 'text', strs[2 * i + 1]);
             remember(strs[2 * i], l);
         }
     };
@@ -548,35 +606,71 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     //      timeOfDay (<0: local clock), ...left64, ...right64]
     g.__step = function (p) {
         PENDING.length = 0;
-        const e = g.engine, inp = g.input;
+        const e = engineObj, inp = inputObj;
         const dt = Math.min(Math.max(p[0] || 0, 0), 0.1);
-        e.frametime = p[0]; e.runtime = p[1];
-        if (p[4] !== 0) {
-            const sp = inp.cursorScreenPosition; sp.x = p[5]; sp.y = p[6];
-            inp.cursorLeftDown = p[7] !== 0;
-            let t = p[8];
-            if (t < 0) {
-                const d = new Date();
-                t = (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
-            }
-            e.timeOfDay = t;
-        }
-        g.__fireTimers();
-        const w = inp.cursorWorldPosition; w.x = p[2]; w.y = p[3];
-        for (const res of RES) {
-            const stride = 64 / res, buf = g.__audioBuffers[res];
-            for (let i = 0; i < res; i++) {
-                const l = p[9 + i * stride] || 0, r = p[73 + i * stride] || 0;
-                buf.left[i] = l; buf.right[i] = r; buf.average[i] = (l + r) * 0.5;
-            }
-        }
         const out = [], slow = [], failed = [];
+        const noteErr = (k, err) => {
+            const now = __now();
+            let s = ERR.get(k);
+            if (!s) { s = { frames: 0, stepped: 0, logAt: now, n: 0 }; ERR.set(k, s); __log('error', `[${k}] update: ${safeStr(err)}`); }
+            else if (now - s.logAt >= g.__errLogMs) {
+                s.logAt = now;
+                __log('error', `[${k}] update: ${safeStr(err)} (${s.n} more failures since the last report)`);
+                s.n = 0;
+            }
+            s.n++;
+            // Consecutive throwing frames and stepped time, not wall time: a pause, a
+            // sleep or a render-thread stall must not count towards the limit.
+            s.frames++;
+            s.stepped += dt;
+            if (s.frames >= g.__errFrames && s.stepped * 1000 >= g.__errDisableMs) failed.push(k);
+        };
+        // Pre-slot setup uses the captured canonical objects; a script that replaced
+        // `engine`/`input`/audio buffers or broke a field (null cursor position, proxy
+        // buffer) is repaired here instead of aborting every frame unattributed.
+        try {
+            e.frametime = p[0]; e.runtime = p[1];
+            if (p[4] !== 0) {
+                const sp = inp.cursorScreenPosition; sp.x = p[5]; sp.y = p[6];
+                inp.cursorLeftDown = p[7] !== 0;
+                let t = p[8];
+                if (t < 0) {
+                    const d = new Date();
+                    t = (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
+                }
+                e.timeOfDay = t;
+            }
+            const timerResult = g.__fireTimers() || [[], []];
+            for (const k of timerResult[0]) slow.push(k);
+            for (const k of timerResult[1]) if (k !== undefined) noteErr(k, 'timer threw');
+            let w = inp.cursorWorldPosition;
+            if (!w || typeof w !== 'object') {
+                w = new Vec3(0, 0, 0);
+                Object.defineProperty(inp, 'cursorWorldPosition', { value: w, writable: true, configurable: true, enumerable: true });
+            }
+            w.x = p[2]; w.y = p[3];
+            for (const res of RES) {
+                const stride = 64 / res, buf = audioBuffersObj[res];
+                if (!buf || !buf.left || !buf.right || !buf.average) continue;
+                for (let i = 0; i < res; i++) {
+                    const l = p[9 + i * stride] || 0, r = p[73 + i * stride] || 0;
+                    buf.left[i] = l; buf.right[i] = r; buf.average[i] = (l + r) * 0.5;
+                }
+            }
+        } catch (err) {
+            __log('error', `[host] input setup failed: ${safeStr(err)}`);
+        }
         let t = __now();
         for (const k in g.__scripts) {
             const slot = g.__scripts[k];
-            g.__curSlot = k;
-            if (typeof slot.exports.update === 'function') {
-                try {
+            if (slot.disabled) continue;
+            g.__setCurSlot(k);
+            // Everything a script can influence (exports lookup, update call, result
+            // stringification) is inside the per-slot try: a throwing toString/getter on
+            // the returned value counts against THIS slot and never aborts the frame.
+            let str = LAST.get(k) || '';
+            try {
+                if (typeof slot.exports.update === 'function') {
                     const next = slot.exports.update(slot.currentValue);
                     if (next !== undefined) slot.currentValue = next;
                     // A text script may write `thisLayer.text` and return nothing (common clock
@@ -584,31 +678,22 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                     // value would put the placeholder ("clock") back over the time.
                     else if (k.endsWith('/text') && typeof slot.thisLayer?.text === 'string') slot.currentValue = slot.thisLayer.text;
                     ERR.delete(k);
-                } catch (err) {
-                    const now = __now();
-                    let s = ERR.get(k);
-                    if (!s) { s = { frames: 0, stepped: 0, logAt: now, n: 0 }; ERR.set(k, s); __log('error', `[${k}] update: ${err}`); }
-                    else if (now - s.logAt >= g.__errLogMs) {
-                        s.logAt = now;
-                        __log('error', `[${k}] update: ${err} (${s.n} more failures since the last report)`);
-                        s.n = 0;
-                    }
-                    s.n++;
-                    // Consecutive throwing frames and stepped time, not wall time: a pause, a
-                    // sleep or a render-thread stall must not count towards the limit.
-                    s.frames++;
-                    s.stepped += dt;
-                    if (s.frames >= g.__errFrames && s.stepped * 1000 >= g.__errDisableMs) failed.push(k);
                 }
+                str = String(slot.currentValue);
+            } catch (err) {
+                noteErr(k, err);
+                // Keep the slot's last committed value visible (a throwing update does not
+                // retract it); if even that cannot be stringified, keep the last sent text.
+                try { str = String(slot.currentValue); }
+                catch { str = LAST.get(k) || ''; }
             }
-            const str = String(slot.currentValue);
             // Committed at the end of the frame: see __resetDiff.
             if (LAST.get(k) !== str) { PENDING.push(k, str); out.push(k, str); }
             const n = __now();
             if (n - t > g.__slowMs) slow.push(k);
             t = n;
         }
-        g.__curSlot = undefined;
+        g.__setCurSlot(undefined);
         const nums = [], strs = [];
         collect(nums, strs);
         for (let i = 0; i < PENDING.length; i += 2) LAST.set(PENDING[i], PENDING[i + 1]);
@@ -620,25 +705,35 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     g.__resetDiff = function () { LAST.clear(); PENDING.length = 0; };
     g.__errLogMs = 60000; g.__errDisableMs = 3000; g.__errFrames = 60; g.__slowMs = 100;
     g.__disable = function (k, stopTimers) {
-        delete g.__scripts[k]; LAST.delete(k); ERR.delete(k);
-        if (stopTimers) g.__timersOff.add(k);
+        // Tombstone in place (the registry entry is non-configurable once created, so it
+        // cannot be deleted/replaced): the slot keeps its identity, runs no more handlers,
+        // and Rust verifies `disabled` actually stuck.
+        const s = g.__scripts[k];
+        if (s) { s.exports = {}; s.disabled = true; }
+        LAST.delete(k); ERR.delete(k);
+        if (stopTimers) g.__timersOffAdd(k);
     };
     g.__hasHandler = function (name) {
-        for (const k in g.__scripts) if (typeof g.__scripts[k].exports[name] === 'function') return true;
+        for (const k in g.__scripts) {
+            const slot = g.__scripts[k];
+            if (!slot.disabled && typeof slot.exports[name] === 'function') return true;
+        }
         return false;
     };
     // mode: 0 keep the button state, 1 pressed, 2 released.
+    // Returns __callAll's [slow, failed] when handlers ran, else [[], []].
     g.__cursor = function (cb, x, y, mode, call) {
-        const w = g.input.cursorWorldPosition; w.x = x; w.y = y;
-        if (mode === 1) g.input.cursorLeftDown = true; else if (mode === 2) g.input.cursorLeftDown = false;
-        if (call) g.__callAll(cb, { x, y, worldPosition: new Vec3(x, y, 0) });
+        const w = inputObj.cursorWorldPosition; w.x = x; w.y = y;
+        if (mode === 1) inputObj.cursorLeftDown = true; else if (mode === 2) inputObj.cursorLeftDown = false;
+        if (call) return g.__callAll(cb, { x, y, worldPosition: new Vec3(x, y, 0) });
+        return [[], []];
     };
     // Lock the host internals (`__*`) only. Public globals (`shared`, `console`, `engine`,
     // `Vec3`, ...) stay writable: real Workshop scripts reassign them at module top level
     // (`shared = shared || {}`, `console = {...}`), which Wallpaper Engine allows.
     for (const n of [
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
-        '__disable', '__timersOff', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
+        '__disable', '__timersOffAdd', '__setCurSlot', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
         const d = Object.getOwnPropertyDescriptor(g, n);
         if (d) Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: d.enumerable });
@@ -683,13 +778,16 @@ impl LogLimiter {
 /// Makes an untrusted script log message safe to write: control characters (newlines
 /// especially) are escaped and the text is cut to [`LOG_MAX_CHARS`] characters.
 pub fn sanitize_log_message(msg: &str) -> String {
-    let mut out = String::with_capacity(msg.len().min(LOG_MAX_CHARS + 32));
-    for (chars, c) in msg.chars().enumerate() {
-        if chars >= LOG_MAX_CHARS {
-            let rest = msg.chars().count() - LOG_MAX_CHARS;
-            out.push_str(&format!("...[{rest} more chars]"));
+    // O(kept output): stop at the cap instead of counting the whole (possibly multi-MB,
+    // script-controlled) message first.
+    let mut out = String::with_capacity(LOG_MAX_CHARS + 32);
+    let mut taken = 0usize;
+    for c in msg.chars() {
+        if taken >= LOG_MAX_CHARS {
+            out.push_str("...[truncated]");
             break;
         }
+        taken += 1;
         match c {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
@@ -711,6 +809,8 @@ struct Breaker {
     /// Slots that already got a cursor strike since the last frame: Move, Up and Click of one
     /// click count once.
     cursor_struck: std::collections::HashSet<String>,
+    /// Consecutive cursor/`applyUserProperties` handler failures per slot.
+    handler_error_strikes: HashMap<String, u32>,
     slow_strikes: HashMap<String, u32>,
     disabled: Vec<String>,
     /// Slots disabled for throwing on every frame.
@@ -777,6 +877,24 @@ impl Breaker {
     fn cursor_ok(&mut self) {
         if !self.cursor_strikes.is_empty() {
             self.cursor_strikes.clear();
+        }
+        self.handler_error_strikes.clear();
+    }
+
+    /// Records a throwing cursor/`applyUserProperties` handler by `slot`; returns `true` when
+    /// it just reached [`HANDLER_ERROR_STRIKES`].
+    fn handler_failed(&mut self, slot: &str) -> bool {
+        let n = self
+            .handler_error_strikes
+            .entry(slot.to_string())
+            .or_insert(0);
+        *n += 1;
+        if *n >= HANDLER_ERROR_STRIKES {
+            self.handler_error_strikes.remove(slot);
+            self.disabled.push(slot.to_string());
+            true
+        } else {
+            false
         }
     }
 }
@@ -1122,6 +1240,8 @@ pub struct SceneScriptEngine {
     /// Every successful property-script registration, so slots the breaker disabled can be
     /// brought back ([`Self::reenable_disabled_slots`]).
     registrations: RefCell<HashMap<String, Registration>>,
+    /// Total bytes retained in `registrations` (sources live outside the QuickJS ceiling).
+    retained_bytes: Cell<usize>,
     /// Slots disabled by the breaker since the last re-enable.
     off_slots: RefCell<Vec<String>>,
     /// Slots disabled for being too slow (overruns, slow strikes). A property change does not
@@ -1196,6 +1316,7 @@ impl SceneScriptEngine {
             frame_budget: Cell::new(FRAME_BUDGET),
             error_disable_after: Cell::new(ERROR_DISABLE_AFTER),
             registrations: RefCell::new(HashMap::new()),
+            retained_bytes: Cell::new(0),
             off_slots: RefCell::new(Vec::new()),
             slow_off: RefCell::new(std::collections::HashSet::new()),
             load_deadline: Cell::new(None),
@@ -1281,15 +1402,31 @@ impl SceneScriptEngine {
     }
 
     /// Runs `f` inside the context with a wall-clock budget enforced by the interrupt handler.
+    /// Pending promise jobs are drained afterwards under the same deadline, at every host entry
+    /// point, so async script work runs promptly instead of surfacing later under an unrelated
+    /// slot's registration (QuickJS otherwise only drains them at its own checkpoints).
     fn guarded<T>(
         &self,
         budget: Duration,
         f: impl FnOnce(&Ctx<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        *self.deadline.lock() = Some(Instant::now() + budget);
-        let out = self.context.with(|ctx| f(&ctx));
+        let until = Instant::now() + budget;
+        *self.deadline.lock() = Some(until);
+        let out = self.context.with(|ctx| {
+            let out = f(&ctx);
+            if out.is_ok() {
+                Self::drain_jobs(&ctx, until);
+            }
+            out
+        });
         *self.deadline.lock() = None;
         out
+    }
+
+    fn drain_jobs(ctx: &Ctx<'_>, until: Instant) {
+        // The interrupt handler (deadline set by `guarded`) bounds a hanging job; a throwing
+        // job is consumed and dropped, like an unhandled rejection in WE.
+        while Instant::now() < until && ctx.execute_pending_job() {}
     }
 
     /// Records the layer hierarchy (`(child key, parent key)`) for `getParent()/getChildren()`.
@@ -1408,16 +1545,28 @@ impl SceneScriptEngine {
                 "(function() {{
                     const l = globalThis.__layers[{name}];
                     if (!l) return 'null';
-                    const v3 = (v) => [v.x, v.y, v.z];
+                    // Own data properties only (like the runtime's readLayer): a script
+                    // getter/toString on the layer must never run in this host read, and
+                    // JSON.stringify only ever sees the primitives built below.
+                    const own = (o, k) => {{
+                        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
+                        const d = Object.getOwnPropertyDescriptor(o, k);
+                        return d !== undefined && 'value' in d ? d.value : undefined;
+                    }};
+                    const num = (v) => {{ const n = Number(v); return Number.isFinite(n) ? n : 0; }};
+                    const v3 = (v) => [num(own(v, 'x')), num(own(v, 'y')), num(own(v, 'z'))];
+                    const nm = own(l, 'name');
+                    const tx = own(l, 'text');
                     return JSON.stringify({{
-                        name: l.name,
-                        origin: v3(l.origin), scale: v3(l.scale), angles: v3(l.angles),
-                        size: [l.size.x, l.size.y], color: v3(l.color),
-                        alpha: Number(l.alpha), visible: !!l.visible,
-                        text: l.text == null ? '' : String(l.text),
+                        name: typeof nm === 'string' ? nm : {fallback},
+                        origin: v3(own(l, 'origin')), scale: v3(own(l, 'scale')), angles: v3(own(l, 'angles')),
+                        size: [num(own(own(l, 'size'), 'x')), num(own(own(l, 'size'), 'y'))], color: v3(own(l, 'color')),
+                        alpha: num(own(l, 'alpha')), visible: !!own(l, 'visible'),
+                        text: typeof tx === 'string' ? tx : (typeof tx === 'number' || typeof tx === 'boolean' ? String(tx) : ''),
                     }});
                 }})()",
-                name = js_str(layer_name)
+                name = js_str(layer_name),
+                fallback = js_str(layer_name)
             );
             let json: String = eval_js(ctx, js)?;
             Ok(serde_json::from_str::<Option<LayerState>>(&json)?)
@@ -1446,15 +1595,24 @@ impl SceneScriptEngine {
             let json: String = eval_js(
                 ctx,
                 "(function() {
+                    const own = (o, k) => {
+                        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
+                        const d = Object.getOwnPropertyDescriptor(o, k);
+                        return d !== undefined && 'value' in d ? d.value : undefined;
+                    };
                     const f = (n) => { n = Number(n); return Number.isFinite(n) ? n : 0; };
-                    const v3 = (v) => [f(v?.x), f(v?.y), f(v?.z)];
-                    return JSON.stringify(Object.values(globalThis.__layers).map((l) => ({
-                        name: String(l.name),
-                        origin: v3(l.origin), scale: v3(l.scale), angles: v3(l.angles),
-                        size: [f(l.size?.x), f(l.size?.y)], color: v3(l.color),
-                        alpha: f(l.alpha), visible: !!l.visible,
-                        text: l.text == null ? '' : String(l.text),
-                    })));
+                    const v3 = (v) => [f(own(v, 'x')), f(own(v, 'y')), f(own(v, 'z'))];
+                    return JSON.stringify(Object.entries(globalThis.__layers).map(([key, l]) => {
+                        const nm = own(l, 'name');
+                        const tx = own(l, 'text');
+                        return {
+                            name: typeof nm === 'string' ? nm : key,
+                            origin: v3(own(l, 'origin')), scale: v3(own(l, 'scale')), angles: v3(own(l, 'angles')),
+                            size: [f(own(own(l, 'size'), 'x')), f(own(own(l, 'size'), 'y'))], color: v3(own(l, 'color')),
+                            alpha: f(own(l, 'alpha')), visible: !!own(l, 'visible'),
+                            text: typeof tx === 'string' ? tx : (typeof tx === 'number' || typeof tx === 'boolean' ? String(tx) : ''),
+                        };
+                    }));
                 })()",
             )?;
             Ok(serde_json::from_str::<Vec<LayerState>>(&json)?)
@@ -1506,6 +1664,15 @@ impl SceneScriptEngine {
     ) -> anyhow::Result<String> {
         let script_props: serde_json::Value = serde_json::from_str(script_props_json)?;
         let script_props = serde_json::to_string(&script_props)?;
+        if raw_es_script.len() > MAX_SCRIPT_SOURCE_BYTES {
+            anyhow::bail!("script is too large to register");
+        }
+        let new_bytes = raw_es_script.len() + initial_value_expr.len() + script_props_json.len();
+        if self.retained_bytes.get() + new_bytes > MAX_RETAINED_SCRIPT_BYTES
+            && !self.registrations.borrow().contains_key(slot_key)
+        {
+            anyhow::bail!("too much retained script source to register another script");
+        }
         static NEXT_MODULE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let unique = NEXT_MODULE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -1539,7 +1706,7 @@ impl SceneScriptEngine {
                             addFile(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
                             finish() {{ return __spStore; }}
                         }};
-                        globalThis.__curSlot = {slot_key};
+                        globalThis.__setCurSlot({slot_key});
                         globalThis.__cur = {{
                             thisLayer: globalThis.__layers[{layer_name}] || {{}},
                             createScriptProperties() {{ return builder; }},
@@ -1565,8 +1732,18 @@ impl SceneScriptEngine {
                             const r = exports.init(val);
                             if (r !== undefined) val = r;
                         }}
-                        globalThis.__scripts[{slot_key}] = {{ exports, thisLayer: cur.thisLayer, currentValue: val, scriptProperties: cur.store }};
-                        globalThis.__curSlot = undefined;
+                        const __slotObj = {{ exports, thisLayer: cur.thisLayer, currentValue: val, scriptProperties: cur.store }};
+                        const __existing = globalThis.__scripts[{slot_key}];
+                        if (__existing) {{
+                            __existing.exports = exports;
+                            __existing.thisLayer = cur.thisLayer;
+                            __existing.currentValue = val;
+                            __existing.scriptProperties = cur.store;
+                            __existing.disabled = false;
+                        }} else {{
+                            Object.defineProperty(globalThis.__scripts, {slot_key}, {{ value: __slotObj, writable: false, configurable: false, enumerable: true }});
+                        }}
+                        globalThis.__setCurSlot(undefined);
                         return String(val);
                     }})()",
                     slot_key = js_str(slot_key),
@@ -1574,7 +1751,8 @@ impl SceneScriptEngine {
             )
         });
         if res.is_ok() {
-            self.registrations.borrow_mut().insert(
+            let mut regs = self.registrations.borrow_mut();
+            if let Some(old) = regs.insert(
                 slot_key.to_string(),
                 Registration {
                     layer: layer_name.to_string(),
@@ -1582,7 +1760,15 @@ impl SceneScriptEngine {
                     initial: initial_value_expr.to_string(),
                     props: script_props.clone(),
                 },
-            );
+            ) {
+                self.retained_bytes.set(
+                    self.retained_bytes
+                        .get()
+                        .saturating_sub(old.source.len() + old.initial.len() + old.props.len()),
+                );
+            }
+            self.retained_bytes
+                .set(self.retained_bytes.get() + new_bytes);
             self.off_slots.borrow_mut().retain(|s| s != slot_key);
         }
         res
@@ -1708,15 +1894,47 @@ impl SceneScriptEngine {
         let started = Instant::now();
         let res = self.guarded(budget, |ctx| {
             let f: Function = ctx.globals().get("__cursor").map_err(|e| js_err(ctx, e))?;
-            f.call::<_, ()>((kind.callback(), num(world_x), num(world_y), mode, call))
-                .map_err(|e| js_err(ctx, e))
+            let arr: rquickjs::Array = f
+                .call((kind.callback(), num(world_x), num(world_y), mode, call))
+                .map_err(|e| js_err(ctx, e))?;
+            let slow: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let failed: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+            Ok((slow, failed))
         });
-        if res.is_err() && started.elapsed() >= budget {
-            self.record_cursor_overrun();
-        } else if call && res.is_ok() {
-            self.breaker.borrow_mut().cursor_ok();
+        match &res {
+            Ok((slow, failed)) => {
+                // Per-handler timing/outcome now reaches the breaker: slow handlers count
+                // cursor strikes, throwing ones count handler-error strikes.
+                for slot in slow {
+                    if self.breaker.borrow_mut().cursor_overrun(slot) {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' cursor handler was slow {OVERRUN_STRIKES} events in a row; disabled"
+                        );
+                        self.disable_slot(slot, true);
+                        self.slow_off.borrow_mut().insert(slot.clone());
+                    }
+                }
+                for slot in failed {
+                    if self.breaker.borrow_mut().handler_failed(slot) {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' cursor handler threw {HANDLER_ERROR_STRIKES} events in a row; disabled"
+                        );
+                        self.disable_slot(slot, true);
+                        self.slow_off.borrow_mut().insert(slot.clone());
+                    }
+                }
+                if call && slow.is_empty() && failed.is_empty() {
+                    self.breaker.borrow_mut().cursor_ok();
+                }
+            }
+            Err(_) if started.elapsed() >= budget => {
+                self.record_cursor_overrun();
+            }
+            _ => {}
         }
-        res
+        res.map(|_| ())
     }
 
     /// Tells every script that no media is playing, as Wallpaper Engine does at load when
@@ -1751,18 +1969,44 @@ impl SceneScriptEngine {
     pub fn apply_user_properties(&self, changed_props_json: &str) -> anyhow::Result<()> {
         let parsed: serde_json::Value = serde_json::from_str(changed_props_json)?;
         let canonical = serde_json::to_string(&parsed)?;
-        self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
+        let res = self.guarded(INIT_BUDGET, |ctx| {
+            let arr: rquickjs::Array = eval_js(
                 ctx,
                 format!(
                     "(function() {{
                         const props = {canonical};
                         Object.assign(engine.userProperties, props);
-                        __callAll('applyUserProperties', props);
+                        return __callAll('applyUserProperties', props);
                     }})()"
                 ),
-            )
-        })
+            )?;
+            let slow: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let failed: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+            Ok((slow, failed))
+        });
+        if let Ok((slow, failed)) = &res {
+            // Same breaker as frames/cursor: a handler burning ~2 s per property change (or
+            // throwing on every change) is disabled instead of stalling indefinitely.
+            let tripped = self.breaker.borrow_mut().slow_frame(slow);
+            for slot in tripped {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot}' applyUserProperties was slow {SLOW_STRIKES} calls in a row; disabled"
+                );
+                self.disable_slot(&slot, true);
+                self.slow_off.borrow_mut().insert(slot);
+            }
+            for slot in failed {
+                if self.breaker.borrow_mut().handler_failed(slot) {
+                    tracing::warn!(
+                        target: "scenescript",
+                        "script '{slot}' applyUserProperties threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                    );
+                    self.disable_slot(slot, false);
+                }
+            }
+        }
+        res.map(|_| ())
     }
 
     /// One script frame: sets the inputs, fires timers, runs every slot's `update` and returns
@@ -1912,6 +2156,26 @@ impl SceneScriptEngine {
             f.call::<_, ()>((slot, stop_timers))
                 .map_err(|e| js_err(ctx, e))
         });
+        // Verify the tombstone stuck: a script that froze its slot object can defeat the
+        // mutation in sloppy mode. The breaker will keep tripping on it either way, but the
+        // discrepancy is worth a loud log.
+        let disabled = self
+            .guarded(INIT_BUDGET, |ctx| {
+                eval_js::<bool>(
+                    ctx,
+                    format!(
+                        "globalThis.__scripts[{slot}]?.disabled === true",
+                        slot = js_str(slot)
+                    ),
+                )
+            })
+            .unwrap_or(false);
+        if !disabled {
+            tracing::warn!(
+                target: "scenescript",
+                "script '{slot}' could not be disabled (its slot object resisted the tombstone)"
+            );
+        }
         self.slot_values.borrow_mut().remove(slot);
         self.handlers.set([None; 4]);
         let mut off = self.off_slots.borrow_mut();
@@ -3034,7 +3298,7 @@ export function update(v) { return v; }",
         let long = "x".repeat(LOG_MAX_CHARS + 40);
         let out = sanitize_log_message(&long);
         assert!(out.starts_with(&"x".repeat(LOG_MAX_CHARS)));
-        assert!(out.ends_with("...[40 more chars]"));
+        assert!(out.ends_with("...[truncated]"));
         assert_eq!(sanitize_log_message("héllo"), "héllo");
     }
 

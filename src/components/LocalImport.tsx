@@ -13,11 +13,14 @@ export const LocalImport: React.FC<{ onStatus?: (message: string | null) => void
   const [choosing, setChoosing] = useState(false);
   const [busy, setBusy] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!choosing) return;
     const away = (event: Event) => { if (!root.current?.contains(event.target as Node)) setChoosing(false); };
-    const key = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.stopPropagation(); setChoosing(false); } };
+    const key = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.stopPropagation(); setChoosing(false); triggerRef.current?.focus(); }
+    };
     document.addEventListener('pointerdown', away);
     document.addEventListener('keydown', key, true);
     return () => { document.removeEventListener('pointerdown', away); document.removeEventListener('keydown', key, true); };
@@ -32,10 +35,11 @@ export const LocalImport: React.FC<{ onStatus?: (message: string | null) => void
         : await open({ directory: false, multiple: false, filters: VIDEO_FILTER, title: 'Choose a video' });
     } catch (err) {
       onStatus?.(err instanceof Error ? err.message : String(err));
+      triggerRef.current?.focus();
       return;
     }
     const path = Array.isArray(selected) ? selected[0] : selected;
-    if (!path) return;
+    if (!path) { triggerRef.current?.focus(); return; }
     setBusy(true);
     onStatus?.('Copying into your library…');
     try {
@@ -45,12 +49,13 @@ export const LocalImport: React.FC<{ onStatus?: (message: string | null) => void
       onStatus?.(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      triggerRef.current?.focus();
     }
   };
 
   return (
     <span className="local-import" ref={root}>
-      <button type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy} onClick={() => setChoosing((v) => !v)}>
+      <button ref={triggerRef} type="button" className="button" aria-haspopup="menu" aria-expanded={choosing} disabled={busy} onClick={() => setChoosing((v) => !v)}>
         <FolderInput size={14} />{busy ? 'Importing…' : label}
       </button>
       {choosing && (

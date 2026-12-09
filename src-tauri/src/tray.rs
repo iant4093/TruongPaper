@@ -29,6 +29,93 @@ static LAST_SHOW: parking_lot::Mutex<Option<(std::time::Instant, u32)>> =
 const SHOW_FOCUS_GRACE: std::time::Duration = std::time::Duration::from_millis(700);
 const SHOW_FOCUS_RETRIES: u32 = 3;
 
+/// A left `Down` and its `Up` must land within this window to count as one tray click.
+const CLICK_PAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Down/Up pairing for tray clicks: a release only toggles when it completes a press that
+/// started on the icon, so dragging in from elsewhere and letting go over the tray (or a
+/// stray release event) cannot open/close the popover. Platforms whose tray backend only
+/// ever sends `Up` (Linux/ksni) have no `Down` to pair with: until the first `Down` has been
+/// seen, a bare `Up` is accepted.
+#[derive(Default)]
+struct TrayClickPairing {
+    pending: Option<(std::time::Instant, IRect)>,
+    seen_down: bool,
+}
+
+impl TrayClickPairing {
+    fn on_down(&mut self, now: std::time::Instant, rect: IRect) {
+        self.pending = Some((now, rect));
+        self.seen_down = true;
+    }
+
+    /// `true` when this `Up` completes the pending `Down` (consuming it either way).
+    fn on_up(&mut self, now: std::time::Instant, rect: IRect) -> bool {
+        let Some((at, down_rect)) = self.pending.take() else {
+            return !self.seen_down;
+        };
+        now.duration_since(at) <= CLICK_PAIR_TIMEOUT && tray_rects_close(down_rect, rect)
+    }
+}
+
+static CLICK_PAIRING: parking_lot::Mutex<TrayClickPairing> =
+    parking_lot::Mutex::new(TrayClickPairing {
+        pending: None,
+        seen_down: false,
+    });
+
+/// `true` when two tray-icon rects describe the same icon (overlap allowing a few px of
+/// DPI rounding between the press and release reports).
+fn tray_rects_close(a: IRect, b: IRect) -> bool {
+    let slack = 4.0;
+    a.x - slack <= b.right()
+        && b.x - slack <= a.right()
+        && a.y - slack <= b.bottom()
+        && b.y - slack <= a.bottom()
+}
+
+/// The tray rect as raw numbers (physical or logical, whichever the platform reported).
+/// Both halves of a click come from the same backend, so unit consistency within a pair is
+/// all the pairing check needs.
+fn tray_rect_raw(rect: &Rect) -> IRect {
+    let (x, y) = match rect.position {
+        Position::Physical(p) => (p.x as f64, p.y as f64),
+        Position::Logical(l) => (l.x, l.y),
+    };
+    let (w, h) = match rect.size {
+        tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
+        tauri::Size::Logical(l) => (l.width, l.height),
+    };
+    IRect::new(x, y, w, h)
+}
+
+/// One connected display in physical pixels, for locating the tray icon.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PhysicalMonitor {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    scale: f64,
+}
+
+impl PhysicalMonitor {
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+/// Converts a logical point into physical pixels by trying each display's scale and keeping
+/// the conversion that lands inside that display. (Scaling by the popover's own factor — the
+/// old fallback — picks the wrong point whenever the popover was last shown on a display
+/// with a different scaling.)
+fn logical_point_to_physical(lx: f64, ly: f64, monitors: &[PhysicalMonitor]) -> Option<(f64, f64)> {
+    monitors.iter().find_map(|m| {
+        let (x, y) = (lx * m.scale, ly * m.scale);
+        m.contains(x, y).then_some((x, y))
+    })
+}
+
 /// Whether a focus loss right now should take the focus back instead of hiding the popover.
 fn reclaim_focus_after_show() -> bool {
     if !cfg!(windows) {
@@ -138,21 +225,48 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button,
+                button_state: MouseButtonState::Down,
+                rect,
+                ..
+            } => {
+                // A press is when the menu/popover is about to be used: refresh the pause
+                // label now so it cannot show a state stale by a missed event.
+                refresh_pause_label(tray.app_handle());
+                if button == MouseButton::Left {
+                    CLICK_PAIRING
+                        .lock()
+                        .on_down(std::time::Instant::now(), tray_rect_raw(&rect));
+                }
+            }
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 rect,
                 ..
-            } = event
-            {
-                toggle_tray_popover(tray.app_handle(), rect);
+            } => {
+                // Only a release that pairs with a press on the icon toggles the popover.
+                if CLICK_PAIRING
+                    .lock()
+                    .on_up(std::time::Instant::now(), tray_rect_raw(&rect))
+                {
+                    toggle_tray_popover(tray.app_handle(), rect);
+                }
             }
+            _ => {}
         })
         .build(app)?;
 
     let handle = app.clone();
     app.listen(crate::models::EVENT_PLAYBACK_PAUSE_CHANGED, move |_| {
+        refresh_pause_label(&handle);
+    });
+    // The label depends on the set of live displays (all-paused is over that set), so a
+    // hotplug must refresh it too, not just pause changes.
+    let handle = app.clone();
+    app.listen(crate::desktop_host::EVENT_MONITORS_CHANGED, move |_| {
         refresh_pause_label(&handle);
     });
     refresh_pause_label(app);
@@ -194,14 +308,24 @@ fn popover_window(app: &AppHandle) -> Option<WebviewWindow> {
 }
 
 /// Hides the popover and closes it once it has stayed hidden for [`POPOVER_IDLE_CLOSE`].
+/// The close runs on the main thread (window teardown there, never from the timer task's
+/// thread), and the shown/visible re-check happens again there: a show between the timer
+/// firing and the main thread running must win.
 fn hide_popover(popover: &WebviewWindow) {
     let _ = popover.hide();
     let shown = POPOVER_SHOWN.load(Ordering::Acquire);
     let popover = popover.clone();
+    let app = popover.app_handle().clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(POPOVER_IDLE_CLOSE).await;
         if POPOVER_SHOWN.load(Ordering::Acquire) == shown && !popover.is_visible().unwrap_or(true) {
-            let _ = popover.close();
+            let _ = app.run_on_main_thread(move || {
+                if POPOVER_SHOWN.load(Ordering::Acquire) == shown
+                    && !popover.is_visible().unwrap_or(true)
+                {
+                    let _ = popover.close();
+                }
+            });
         }
     });
 }
@@ -228,21 +352,73 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
         return;
     };
 
-    // The hidden popover's own monitor and scale say nothing about where the tray is: use the
-    // monitor under the icon (its DPI, bounds and work area).
-    let fallback_scale = popover.scale_factor().unwrap_or(1.0);
+    // The hidden popover's own monitor and scale say nothing about where the tray is: locate
+    // the icon in physical pixels (the space `monitor_from_point` and the monitors' bounds
+    // use), converting a logical rect through the scale of the display it actually sits on —
+    // never the popover's scale, which breaks on scaled multi-monitor setups.
+    let monitors: Vec<PhysicalMonitor> = app
+        .available_monitors()
+        .map(|list| {
+            list.iter()
+                .map(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    PhysicalMonitor {
+                        x: p.x as f64,
+                        y: p.y as f64,
+                        w: s.width as f64,
+                        h: s.height as f64,
+                        scale: m.scale_factor(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let fallback_scale = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| popover.scale_factor().unwrap_or(1.0));
     let (icon_x, icon_y) = match tray_rect.position {
         Position::Physical(p) => (p.x as f64, p.y as f64),
-        Position::Logical(l) => (l.x * fallback_scale, l.y * fallback_scale),
+        Position::Logical(l) => logical_point_to_physical(l.x, l.y, &monitors)
+            .unwrap_or((l.x * fallback_scale, l.y * fallback_scale)),
     };
     let (icon_w, icon_h) = match tray_rect.size {
         tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
-        tauri::Size::Logical(l) => (l.width * fallback_scale, l.height * fallback_scale),
+        tauri::Size::Logical(l) => {
+            // Convert with the scale of the display the (physical) icon center is on, if
+            // any; the monitor lookup below then selects that same display.
+            let center_scale = monitors
+                .iter()
+                .find(|m| m.contains(icon_x, icon_y))
+                .map(|m| m.scale)
+                .unwrap_or(fallback_scale);
+            (l.width * center_scale, l.height * center_scale)
+        }
     };
     let monitor = app
         .monitor_from_point(icon_x + icon_w / 2.0, icon_y + icon_h / 2.0)
         .ok()
         .flatten()
+        .or_else(|| {
+            monitors
+                .iter()
+                .find(|m| m.contains(icon_x + icon_w / 2.0, icon_y + icon_h / 2.0))
+                .and_then(|target| {
+                    app.available_monitors().ok().and_then(|list| {
+                        list.into_iter().find(|m| {
+                            let p = m.position();
+                            let s = m.size();
+                            p.x as f64 == target.x
+                                && p.y as f64 == target.y
+                                && s.width as f64 == target.w
+                                && s.height as f64 == target.h
+                        })
+                    })
+                })
+        })
         .or_else(|| popover.current_monitor().ok().flatten());
     let scale = monitor
         .as_ref()
@@ -440,5 +616,72 @@ mod tests {
     fn pause_item_says_all_displays() {
         assert_eq!(pause_label(false), "Pause All Displays");
         assert_eq!(pause_label(true), "Resume All Displays");
+    }
+
+    #[test]
+    fn tray_release_only_toggles_with_its_press() {
+        let rect = IRect::new(100.0, 200.0, 24.0, 24.0);
+        let now = std::time::Instant::now();
+        let mut pairing = TrayClickPairing::default();
+        // No press ever seen (Up-only backends): accepted.
+        assert!(pairing.on_up(now, rect));
+        pairing.on_down(now, rect);
+        // Paired release: toggles, and consumes the press.
+        assert!(pairing.on_up(now + std::time::Duration::from_millis(120), rect));
+        // A second stray release after a real press was seen: ignored.
+        assert!(!pairing.on_up(now + std::time::Duration::from_millis(200), rect));
+        // A release far from the press (dragged away and back off-icon): ignored.
+        pairing.on_down(now, rect);
+        assert!(!pairing.on_up(
+            now + std::time::Duration::from_millis(50),
+            IRect::new(900.0, 200.0, 24.0, 24.0)
+        ));
+        // An expired press does not pair with a much later release.
+        pairing.on_down(now, rect);
+        assert!(!pairing.on_up(
+            now + CLICK_PAIR_TIMEOUT + std::time::Duration::from_secs(1),
+            rect
+        ));
+        // A few px of rounding between press/release reports still pair.
+        pairing.on_down(now, rect);
+        assert!(pairing.on_up(
+            now + std::time::Duration::from_millis(80),
+            IRect::new(102.0, 198.0, 24.0, 24.0)
+        ));
+    }
+
+    #[test]
+    fn logical_tray_points_convert_through_the_owning_display() {
+        // 1x primary 1920x1080 physical, 2x secondary at physical x=1920, 3840x2160.
+        let monitors = [
+            PhysicalMonitor {
+                x: 0.0,
+                y: 0.0,
+                w: 1920.0,
+                h: 1080.0,
+                scale: 1.0,
+            },
+            PhysicalMonitor {
+                x: 1920.0,
+                y: 0.0,
+                w: 3840.0,
+                h: 2160.0,
+                scale: 2.0,
+            },
+        ];
+        // Logical point on the 1x display stays put.
+        assert_eq!(
+            logical_point_to_physical(100.0, 50.0, &monitors),
+            Some((100.0, 50.0))
+        );
+        // Logical point that only lands on the 2x display at its scale converts with 2x
+        // (scaling by the first/primary display would put it at x=2500, mid-first-display…).
+        assert_eq!(
+            logical_point_to_physical(2500.0, 100.0, &monitors),
+            Some((5000.0, 200.0))
+        );
+        assert_eq!(logical_point_to_physical(9000.0, 9000.0, &monitors), None);
+        assert!(monitors[1].contains(5000.0, 200.0));
+        assert!(!monitors[0].contains(5000.0, 200.0));
     }
 }

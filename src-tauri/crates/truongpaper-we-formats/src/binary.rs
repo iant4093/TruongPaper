@@ -5,7 +5,7 @@
 //! ([`WeBinaryExt::read_n_string`]).
 
 use std::collections::HashMap;
-use std::io::{Cursor, Error, ErrorKind, Read, Result as IoResult, Seek};
+use std::io::{Cursor, Error, ErrorKind, Read, Result as IoResult, Seek, SeekFrom};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
@@ -102,19 +102,36 @@ pub fn parse_pkg_index<R: Read + Seek>(reader: &mut R) -> IoResult<PkgArchive> {
     }
 
     let entry_count = reader.read_u32_le()? as usize;
-    // Each entry needs at least 12 bytes; cap the pre-allocation so a hostile count cannot OOM.
-    let mut raw_entries = Vec::with_capacity(entry_count.min(65_536));
-
+    // Each entry needs at least 12 bytes (empty path + offset + length); reject counts the
+    // remaining input cannot possibly hold, before iterating or allocating anything.
+    let entries_start = reader.stream_position()?;
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    let remaining = file_len.saturating_sub(entries_start);
+    if entry_count as u64 > remaining / 12 {
+        return Err(invalid(format!(
+            "PKG entry count {entry_count} exceeds the remaining input ({remaining} bytes)"
+        )));
+    }
+    // Pass 1: skip the directory to find where entry data starts (no per-entry retention).
+    reader.seek(SeekFrom::Start(entries_start))?;
+    for _ in 0..entry_count {
+        let name_len = reader.read_i32_le()?;
+        if name_len < 0 || name_len as usize > 512 {
+            return Err(invalid(format!(
+                "Invalid PKG entry name length: {name_len}"
+            )));
+        }
+        reader.seek(SeekFrom::Current(name_len as i64 + 8))?;
+    }
+    let data_start = reader.stream_position()? as usize;
+    // Pass 2: read and insert incrementally (the map grows amortized from a capped reserve,
+    // so a sparse archive full of duplicate zero entries cannot amplify memory up front).
+    reader.seek(SeekFrom::Start(entries_start))?;
+    let mut entries = HashMap::with_capacity(entry_count.min(65_536));
     for _ in 0..entry_count {
         let full_path = reader.read_string_i32_size(512)?.replace('\\', "/");
         let rel_offset = reader.read_u32_le()? as usize;
         let length = reader.read_u32_le()? as usize;
-        raw_entries.push((full_path, rel_offset, length));
-    }
-
-    let data_start = reader.stream_position()? as usize;
-    let mut entries = HashMap::with_capacity(raw_entries.len());
-    for (full_path, rel_offset, length) in raw_entries {
         let offset = data_start
             .checked_add(rel_offset)
             .ok_or_else(|| invalid("PKG entry offset overflow"))?;

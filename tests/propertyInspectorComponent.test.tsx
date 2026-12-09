@@ -73,6 +73,20 @@ describe('<PropertyInspector />', () => {
     expect(screen.getByText('#FF0000')).toBeTruthy();
   });
 
+  it('falls back to the project.json defaults for values not stored yet', () => {
+    renderInspector({});
+    // Displayed values fall back to each property's project.json default.
+    expect((screen.getByRole('checkbox', { name: 'Enable Rain' }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByRole('combobox', { name: 'Mode' }).textContent).toContain('Clear');
+    expect(screen.getByText('#FF0000')).toBeTruthy();
+    expect(screen.queryByText('Caption')).toBeNull();
+    cleanup();
+    // With the controlling bool stored on, the slider itself falls back to its default 1.
+    renderInspector({ enable_rain: true });
+    expect(screen.getByText('Rain Speed')).toBeTruthy();
+    expect(screen.getByText('1.00')).toBeTruthy();
+  });
+
   it('hides dependent controls when the controlling bool is off', () => {
     renderInspector({ enable_rain: false, mode: 2 });
     expect(screen.queryByText('Rain Speed')).toBeNull();
@@ -140,7 +154,11 @@ describe('color conversion edge cases', () => {
     expect(weColorToHex('2 0 0')).toBe('#020000'); // >1 → treated as 0..255 bytes
     expect(weColorToHex('a b c')).toBe('#ffffff');
     expect(weColorToHex('0.5 0.5')).toBe('#ffffff');
+    expect(weColorToHex('')).toBe('#ffffff');
+    expect(weColorToHex('#zzz')).toBe('#ffffff');
+    expect(weColorToHex('  0.14902   0.45098 0.85098 ')).toBe('#2673d9');
     expect(hexToWeColor('#fff')).toBe('1.00000 1.00000 1.00000');
     expect(hexToWeColor('000000')).toBe('0.00000 0.00000 0.00000');
+    expect(hexToWeColor('#38BDF8')).toBe('0.21961 0.74118 0.97255');
   });
 });

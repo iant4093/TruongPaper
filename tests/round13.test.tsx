@@ -34,9 +34,21 @@ const Dialog: React.FC<{ onClose: () => void; busy?: boolean }> = ({ onClose, bu
 describe('useModalFocus', () => {
   it('skips disabled buttons when wrapping Tab', () => {
     const { getByText } = render(<Dialog onClose={() => {}} busy />);
-    expect(document.activeElement).toBe(getByText('middle'));
+    const middle = getByText('middle');
+    expect(document.activeElement).toBe(middle);
+    // With only one enabled control, wrapping is a no-op for focus, so pin the
+    // handler itself: it must claim (preventDefault) both Tab directions.
+    // fireEvent returns false from dispatchEvent when the default was prevented.
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(false);
+    expect(document.activeElement).toBe(middle);
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(middle);
+    // Focus dropped to <body>: Tab pulls it back to the only enabled control,
+    // skipping the disabled first/last buttons (focus would stay on <body> if
+    // the handler were gone).
+    (document.activeElement as HTMLElement).blur();
     fireEvent.keyDown(document, { key: 'Tab' });
-    expect(document.activeElement).toBe(getByText('middle'));
+    expect(document.activeElement).toBe(middle);
   });
 
   it('pulls focus back in when it was dropped to the body', () => {

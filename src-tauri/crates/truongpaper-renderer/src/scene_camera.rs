@@ -50,7 +50,14 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
 /// Eye, look-at point and up vector for a camera at `origin` rotated by `angles`.
 pub fn camera_basis(origin: Vec3, angles: Vec3) -> (Vec3, Vec3, Vec3) {
     let rot = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
-    (origin, origin + rot * Vec3::NEG_Z, rot * Vec3::Y)
+    let forward = rot * Vec3::NEG_Z;
+    let mut up = rot * Vec3::Y;
+    // Pitching a full 90 degrees makes the up vector parallel to the view direction, which
+    // look-at matrices cannot orthonormalise (NaN). Fall back to the camera's local X axis.
+    if up.dot(forward).abs() > 0.999 {
+        up = rot * Vec3::X;
+    }
+    (origin, origin + forward, up)
 }
 
 fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
@@ -149,6 +156,15 @@ mod tests {
         // Yaw +90 deg about Y turns -Z into -X.
         assert!((center - Vec3::NEG_X).length() < 1e-5);
         assert!((up - Vec3::Y).length() < 1e-5);
+    }
+
+    #[test]
+    fn fully_pitched_camera_still_has_a_finite_up_vector() {
+        let (eye, center, up) =
+            camera_basis(Vec3::ZERO, Vec3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0));
+        assert!(eye.is_finite() && center.is_finite() && up.is_finite());
+        let forward = (center - eye).normalize();
+        assert!(up.dot(forward).abs() < 0.01, "up {up} vs forward {forward}");
     }
 
     #[test]

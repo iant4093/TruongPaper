@@ -102,7 +102,21 @@ pub struct PhotoFilter {
     pub image_width: Option<u32>,
 }
 
+/// Sentinel slug for "Albums mode with no enabled albums": matches nothing, unlike the empty
+/// list which means "all public photos". Deliberately not a valid album slug.
+pub const NO_ALBUMS_SENTINEL: &str = "\u{1}truongpaper-no-albums";
+
 impl PhotoFilter {
+    /// Whether this filter can never match a photo (slugs were supplied but none is valid,
+    /// including the [`NO_ALBUMS_SENTINEL`] for Albums-with-none-enabled).
+    pub fn matches_nothing(&self) -> bool {
+        !self.album_slugs.is_empty()
+            && self
+                .album_slugs
+                .iter()
+                .all(|s| parse_album_slug(s).is_none())
+    }
+
     /// Typed view of [`PhotoFilter::required_orientation`]. Any value other than
     /// `"portrait"` is treated as landscape (matches the reference SQL).
     pub fn orientation(&self) -> Option<Orientation> {
@@ -116,6 +130,8 @@ impl PhotoFilter {
     }
 
     /// Key of the API photo pool (albums and featured flag), shared by every width tier.
+    /// Supplied-but-all-invalid slugs (Albums with none enabled) get their own `!none` pool so
+    /// they never share the all-photos deck.
     pub fn pool_key(&self) -> String {
         let mut slugs: Vec<String> = self
             .album_slugs
@@ -124,6 +140,9 @@ impl PhotoFilter {
             .collect();
         slugs.sort();
         slugs.dedup();
+        if slugs.is_empty() && self.matches_nothing() {
+            return format!("f={};a=!none", u8::from(self.featured_only));
+        }
         format!("f={};a={}", u8::from(self.featured_only), slugs.join(","))
     }
 

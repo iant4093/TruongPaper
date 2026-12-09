@@ -103,6 +103,10 @@ impl StereoRingBuffer {
         }
         // Only the newest `FFT_SIZE` frames can survive, so skip the older ones outright.
         let frames = data.len() / channels;
+        if frames == 0 {
+            // An empty push carries no samples: it must not refresh the silence watchdog.
+            return;
+        }
         let keep = frames.min(FFT_SIZE);
         let data = &data[(frames - keep) * channels..frames * channels];
         let overflow = (self.left.len() + keep).saturating_sub(FFT_SIZE);
@@ -193,6 +197,12 @@ pub struct SpectrumAnalyzer {
 
 impl SpectrumAnalyzer {
     pub fn new(sample_rate: f32) -> Self {
+        // Non-finite/non-positive rates would collapse every band edge: fall back to 48 kHz.
+        let sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
+            sample_rate
+        } else {
+            48_000.0
+        };
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(FFT_SIZE);
         let hann_window = (0..FFT_SIZE)
@@ -429,6 +439,11 @@ impl AudioWorkerHandle {
         self.shared.tick_hz.store(hz.to_bits(), Ordering::Relaxed);
     }
 
+    /// Wakes a paused worker immediately (clears the 250 ms poll delay on resume).
+    pub fn resume(&self) {
+        self.shared.waker.unpark();
+    }
+
     /// Asks the ticker thread to exit (the capture backend is stopped with it).
     pub fn stop(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -502,7 +517,7 @@ where
                                 running = true;
                                 warned = false;
                                 health_at = now + HEALTH_CHECK_PERIOD;
-                                if sr > 0.0 {
+                                if sr.is_finite() && sr > 0.0 {
                                     if (sr - sample_rate).abs() > f32::EPSILON {
                                         sample_rate = sr;
                                         ticker = AudioTicker::new(

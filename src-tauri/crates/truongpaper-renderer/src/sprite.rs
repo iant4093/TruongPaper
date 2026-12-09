@@ -33,12 +33,13 @@ impl SpriteSheet {
         if frames.len() < 2 || texture_width == 0 || texture_height == 0 {
             return None;
         }
+        let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
         let frames: Vec<SpriteFrame> = frames
             .iter()
             .map(|f| SpriteFrame {
-                origin: Vec2::new(f.x, f.y),
-                u_axis: Vec2::new(f.width, f.width_y),
-                v_axis: Vec2::new(f.height_x, f.height),
+                origin: Vec2::new(finite(f.x), finite(f.y)),
+                u_axis: Vec2::new(finite(f.width), finite(f.width_y)),
+                v_axis: Vec2::new(finite(f.height_x), finite(f.height)),
                 duration: if f.frametime.is_finite() {
                     f.frametime.max(0.0)
                 } else {
@@ -160,13 +161,20 @@ impl AtlasPacker {
             if sw == 0 || sh == 0 {
                 return None;
             }
+            // u64 math: with huge atlas dims the u32 products wrap and would pass the
+            // limits with a bogus layout (then panic indexing the tiny buffer in `add`).
             let best = (1..=n)
                 .map(|cols| (cols, n.div_ceil(cols)))
-                .filter(|(c, r)| c * sw <= MAX_PACKED_DIMENSION && r * sh <= MAX_PACKED_DIMENSION)
-                .min_by_key(|(c, r)| (c * sw).max(r * sh));
+                .filter(|(c, r)| {
+                    u64::from(*c) * u64::from(sw) <= u64::from(MAX_PACKED_DIMENSION)
+                        && u64::from(*r) * u64::from(sh) <= u64::from(MAX_PACKED_DIMENSION)
+                })
+                .min_by_key(|(c, r)| {
+                    (u64::from(*c) * u64::from(sw)).max(u64::from(*r) * u64::from(sh))
+                });
             if let Some((c, r)) = best {
-                let bytes = (c * sw) as usize * (r * sh) as usize * 4;
-                if bytes <= MAX_PACKED_BYTES {
+                let bytes = u64::from(c * sw) * u64::from(r * sh) * 4;
+                if bytes <= MAX_PACKED_BYTES as u64 {
                     break (c, r, sw, sh);
                 }
             }
@@ -199,7 +207,7 @@ impl AtlasPacker {
         let step = 1usize << self.shift;
         let (col, row) = (i as u32 % self.cols, i as u32 / self.cols);
         let (dw, dh) = (pw as usize / step, ph as usize / step);
-        let area = (step * step) as u32;
+        let area = (step as u64) * (step as u64);
         if step == 1 {
             // No downscale: copy whole rows.
             for y in 0..dh {
@@ -213,12 +221,12 @@ impl AtlasPacker {
         }
         for y in 0..dh {
             for x in 0..dw {
-                let mut acc = [0u32; 4];
+                let mut acc = [0u64; 4];
                 for sy in 0..step {
                     let base = ((y * step + sy) * pw as usize + x * step) * 4;
                     for sx in 0..step {
                         for (c, a) in acc.iter_mut().enumerate() {
-                            *a += src[base + sx * 4 + c] as u32;
+                            *a += src[base + sx * 4 + c] as u64;
                         }
                     }
                 }
@@ -237,14 +245,15 @@ impl AtlasPacker {
     /// Moves the frame rectangles into their slots and returns the packed texture.
     pub fn finish(self, frames: &mut [TexFrameInfo]) -> PackedAtlas {
         let scale = 1.0 / (1usize << self.shift) as f32;
+        let scaled = |v: f32| if v.is_finite() { v * scale } else { 0.0 };
         for f in frames.iter_mut() {
             let id = f.image_id.clamp(0, self.n as i32 - 1) as u32;
-            f.x = f.x * scale + (id % self.cols * self.sw) as f32;
-            f.y = f.y * scale + (id / self.cols * self.sh) as f32;
-            f.width *= scale;
-            f.width_y *= scale;
-            f.height_x *= scale;
-            f.height *= scale;
+            f.x = scaled(f.x) + (id % self.cols * self.sw) as f32;
+            f.y = scaled(f.y) + (id / self.cols * self.sh) as f32;
+            f.width = scaled(f.width);
+            f.width_y = scaled(f.width_y);
+            f.height_x = scaled(f.height_x);
+            f.height = scaled(f.height);
         }
         PackedAtlas {
             width: self.out_w,
@@ -416,6 +425,24 @@ mod tests {
         assert!(AtlasPacker::new(4, 4, MAX_ATLAS_IMAGES + 1).is_none());
         assert!(AtlasPacker::new(4, 4, 0).is_none());
         assert!(AtlasPacker::new(0, 4, 2).is_none());
+        // Huge dims must not wrap the u32 layout math into a bogus tiny layout.
+        assert!(AtlasPacker::new(u32::MAX, 1, MAX_ATLAS_IMAGES).is_none());
+    }
+
+    #[test]
+    fn non_finite_frame_geometry_becomes_zero() {
+        let s = SpriteSheet::new(
+            &[
+                frame(f32::NAN, 0.0, f32::INFINITY, 8.0, 1.0),
+                frame(8.0, 0.0, 8.0, 8.0, 1.0),
+            ],
+            16,
+            16,
+        )
+        .unwrap();
+        let (rot, tr) = s.uniforms(0.0);
+        assert!(rot.to_array().iter().all(|v| v.is_finite()));
+        assert!(tr.to_array().iter().all(|v| v.is_finite()));
     }
 
     #[test]

@@ -68,7 +68,8 @@ export const SteamAuthModal: React.FC = () => {
   if (!authModalOpen) return null;
 
   return (
-    <div className="modal-backdrop" style={{ zIndex: 100 }}>
+    <div className="modal-backdrop" style={{ zIndex: 100 }}
+      onMouseDown={(event) => { if (event.target === event.currentTarget) closeSteamAuthModal(); }}>
       <div className="panel" ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="steam-auth-title"
         style={{ width: 'min(420px, calc(100vw - 32px))', maxHeight: 'calc(100vh - 32px)', overflowY: 'auto', padding: 24 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
@@ -203,8 +204,8 @@ export const SteamAuthModal: React.FC = () => {
                   readOnly={verifying}
                   aria-busy={verifying}
                 />
-                <button type="submit" className="button button-primary" aria-disabled={verifying}>
-                  Verify code
+                <button type="submit" className="button button-primary" disabled={verifying}>
+                  {verifying ? 'Verifying…' : 'Verify code'}
                 </button>
               </form>
             )}

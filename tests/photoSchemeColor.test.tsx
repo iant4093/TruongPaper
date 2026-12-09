@@ -23,6 +23,21 @@ describe('PhotoSchemeColorControls', () => {
     expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: 'auto' });
   });
 
+  it('shows the stored auto and malformed values as their modes', async () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: 'auto' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
+    expect(screen.queryByRole('button', { name: 'Color' })).toBeNull();
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#not-a-color' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+    expect(screen.queryByRole('button', { name: 'Color' })).toBeNull();
+    // Picking Custom from a malformed stored value starts at the Windows blue.
+    await pick('Custom color');
+    expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '#0078D4' });
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+  });
+
   it('starts a custom color from the Windows blue and shows the picker', async () => {
     const onChange = vi.fn();
     const { rerender } = render(<PhotoSchemeColorControls settings={settings()} onChange={onChange} />);

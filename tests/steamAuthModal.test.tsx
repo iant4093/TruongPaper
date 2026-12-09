@@ -3,14 +3,35 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
-const invokeMock = vi.fn(async (cmd: string, _args?: unknown): Promise<unknown> =>
-  // Real sign-ins wait for the phone or a Steam Guard code, so keep them pending.
-  cmd.startsWith('steam_login') ? new Promise(() => {}) : null);
+// Real sign-ins wait for the phone or a Steam Guard code, so keep them pending.
+const defaultInvoke = async (cmd: string, _args?: unknown): Promise<unknown> =>
+  cmd.startsWith('steam_login') ? new Promise(() => {}) : null;
+const invokeMock = vi.fn(defaultInvoke);
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
   convertFileSrc: (p: string) => p,
 }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
+const listeners = new Map<string, (e: { payload: never }) => void>();
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (event: string, cb: (e: { payload: never }) => void) => { listeners.set(event, cb); return () => {}; }),
+  emit: vi.fn(async () => undefined),
+}));
+
+/** Wire the real store listeners, serving just enough canned refreshAll data for initAppListeners. */
+async function initStoreListeners() {
+  listeners.clear();
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'photo_get_status') return { filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [], currentPhotoByMonitor: {}, cachedBytes: 0, maxCacheBytes: 1, historyCount: 0, blacklistCount: 0, isRefilling: false, rateLimitRemaining: 100 };
+    if (cmd === 'monitors_list') return [{ monitorId: 'M1', userPaused: false }];
+    if (cmd === 'library_list_wallpapers' || cmd === 'playlist_list' || cmd === 'photo_list_albums') return [];
+    if (cmd === 'settings_get') return {};
+    if (cmd === 'steam_account') return null;
+    if (cmd === 'wallpaper_list_presets') return {};
+    return defaultInvoke(cmd);
+  });
+  const unlisten = await useAppStore.getState().initAppListeners();
+  return () => { unlisten(); invokeMock.mockImplementation(defaultInvoke); };
+}
 
 import { SteamAuthModal } from '../src/components/SteamAuthModal';
 import { useAppStore } from '../src/store/useAppStore';
@@ -27,6 +48,8 @@ const initial = useAppStore.getState();
 
 beforeEach(() => {
   invokeMock.mockClear();
+  invokeMock.mockImplementation(defaultInvoke);
+  listeners.clear();
   useAppStore.setState(initial, true);
   ctx = {
     fillStyle: '',
@@ -113,28 +136,65 @@ describe('<SteamAuthModal />', () => {
   });
 
   it('submits credentials, then the Steam Guard code', async () => {
-    await act(async () => {
-      useAppStore.setState({ authModalOpen: true, qrMatrix: [[true]] });
-      render(<SteamAuthModal />);
-    });
-    fireEvent.click(screen.getByText('Username and code'));
-    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
-    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
-    await act(async () => {
-      fireEvent.click(screen.getByText('Sign In'));
-    });
-    expect(invokeMock).toHaveBeenCalledWith('steam_login_credentials', { username: 'ian', password: 'pw' });
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true, qrMatrix: [[true]] });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      // A 2FA prompt from a finished/replaced sign-in must not hijack this form.
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'email', prompt: 'Too early' } } as never);
+      });
+      expect(screen.queryByText('Too early')).toBeNull();
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => {
+        fireEvent.click(screen.getByText('Sign In'));
+      });
+      expect(invokeMock).toHaveBeenCalledWith('steam_login_credentials', { username: 'ian', password: 'pw' });
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
 
-    await act(async () => {
-      useAppStore.setState({ need2Fa: { kind: 'email', prompt: 'Check your email' } });
-    });
-    expect(screen.getByText('Check your email')).toBeTruthy();
-    fireEvent.change(screen.getByPlaceholderText('Email Steam Guard Code'), { target: { value: 'AB12C' } });
-    await act(async () => {
-      fireEvent.click(screen.getByText('Verify code'));
-    });
-    expect(invokeMock).toHaveBeenCalledWith('steam_submit_2fa_code', { code: 'AB12C' });
-    expect(useAppStore.getState().need2Fa).toBeNull();
+      // The backend asks for a Guard code on the running sign-in; the store listener shows it.
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'email', prompt: 'Check your email' } } as never);
+      });
+      expect(screen.getByText('Check your email')).toBeTruthy();
+      fireEvent.change(screen.getByPlaceholderText('Email Steam Guard Code'), { target: { value: 'AB12C' } });
+      await act(async () => {
+        fireEvent.click(screen.getByText('Verify code'));
+      });
+      expect(invokeMock).toHaveBeenCalledWith('steam_submit_2fa_code', { code: 'AB12C' });
+      expect(useAppStore.getState().need2Fa).toBeNull();
+      expect(screen.queryByText('Check your email')).toBeNull();
+    } finally {
+      unlisten();
+    }
+  });
+
+  it('shows a QR matrix only from the running sign-in event', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      await act(async () => {
+        listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true, false], [false, true]] } } as never);
+      });
+      expect(document.querySelector('canvas')).toBeNull();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
+      await act(async () => {
+        listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true, false], [false, true]] } } as never);
+      });
+      expect(document.querySelector('canvas')).toBeTruthy();
+      // Background plus the two dark modules of the matrix just dispatched.
+      expect(ctx.rects).toHaveLength(3);
+    } finally {
+      unlisten();
+    }
   });
 
   it('Close resets QR/2FA state', async () => {

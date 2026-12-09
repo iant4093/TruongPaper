@@ -27,22 +27,25 @@ function hexToHsl(hex: string): Hsl {
   };
 }
 
-function hslToHex({ hue, saturation, lightness }: Hsl): string {
-  const light = lightness / 100;
-  const chroma = (1 - Math.abs(2 * light - 1)) * saturation / 100;
-  const sector = hue / 60;
+export function hslToHex({ hue, saturation, lightness }: Hsl): string {
+  const h = ((Number.isFinite(hue) ? hue : 0) % 360 + 360) % 360;
+  const s = Math.min(100, Math.max(0, Number.isFinite(saturation) ? saturation : 0)) / 100;
+  const light = Math.min(100, Math.max(0, Number.isFinite(lightness) ? lightness : 0)) / 100;
+  const chroma = (1 - Math.abs(2 * light - 1)) * s;
+  // CSS HSL->RGB via f(n): n + h/30 rotates each channel through the hue wheel.
   const channel = (offset: number) => {
-    const position = (offset + sector) % 12;
-    const value = light - chroma / 2 * Math.max(-1, Math.min(position - 3, 9 - position, 1));
-    return Math.round(value * 255).toString(16).padStart(2, '0');
+    const k = (offset + h / 30) % 12;
+    const value = light - chroma * Math.max(-1, Math.min(k - 3, Math.min(9 - k, 1))) / 2;
+    return Math.round(Math.min(1, Math.max(0, value)) * 255).toString(16).padStart(2, '0');
   };
   return `#${channel(0)}${channel(8)}${channel(4)}`.toUpperCase();
 }
 
-export function ColorPicker({ label, value, onChange }: {
+export function ColorPicker({ label, value, onChange, disabled = false }: {
   label: string;
   value: string;
   onChange: (hex: string) => void;
+  disabled?: boolean;
 }) {
   const id = useId();
   const current = normalizeHex(value) ?? '#FFFFFF';
@@ -80,6 +83,7 @@ export function ColorPicker({ label, value, onChange }: {
         aria-labelledby={`${id}-label`}
         aria-expanded={open}
         aria-controls={`${id}-picker`}
+        disabled={disabled}
         onClick={() => {
           if (open) close();
           else {

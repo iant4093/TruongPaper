@@ -42,6 +42,8 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
   monitor_set_volume: { monitorId: 'DISPLAY-1', volume: 0.5 },
   playlist_save: { playlist: { playlistId: 'x', name: 'X', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] } },
   settings_update: { settings: { fpsCap: 120 } },
+  application_is_trusted: { wallpaperId: 'workshop:2841928371' },
+  application_set_trusted: { wallpaperId: 'workshop:2841928371' },
 };
 
 describe('createMockBackend (browser preview)', () => {
@@ -106,6 +108,17 @@ describe('createMockBackend (browser preview)', () => {
     expect(qr.matrix.length).toBe(29);
     expect(events.some(([e]) => e === 'steam-auth://need-2fa')).toBe(true);
     expect(() => backend.handle('steam_submit_2fa_code', { code: '1' })).toThrow(/Invalid/);
+  });
+
+  it('tracks application trust per wallpaper id', () => {
+    const backend = createMockBackend();
+    const id = 'workshop:2841928371';
+    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+    expect(backend.handle('application_set_trusted', { wallpaperId: id })).toBeNull();
+    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
+    expect(backend.handle('application_is_trusted', { wallpaperId: 'workshop:other' })).toBe(false);
+    expect(() => backend.handle('application_is_trusted', { wallpaperId: '' })).toThrow(/Invalid wallpaper id/);
+    expect(() => backend.handle('application_set_trusted', {})).toThrow(/Invalid wallpaper id/);
   });
 
   it('validates album slugs like the backend', () => {

@@ -346,6 +346,26 @@ const EXPECTED_COLUMNS: &[(&str, &str, &str)] = &[
         "INTEGER NOT NULL DEFAULT 0",
     ),
     ("settings", "value_json", "TEXT NOT NULL DEFAULT 'null'"),
+    (
+        "wallpaper_favorites",
+        "added_at",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "playlist_positions",
+        "playlist_id",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
+    (
+        "playlist_positions",
+        "item_index",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "playlist_positions",
+        "updated_at",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
 ];
 
 fn user_version(conn: &Connection) -> rusqlite::Result<i64> {

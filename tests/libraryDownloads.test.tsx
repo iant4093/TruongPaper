@@ -57,6 +57,10 @@ describe('Library downloads', () => {
       useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } } });
     });
     expect(await screen.findByText('Aurora Peaks')).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Videos' })); });
+    await vi.waitFor(() => expect(screen.queryByText('Aurora Peaks')).toBeNull());
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'All' })); });
+    expect(await screen.findByText('Aurora Peaks')).toBeTruthy();
     await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'neon' } }); });
     await vi.waitFor(() => expect(screen.queryByText('Aurora Peaks')).toBeNull());
     await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'auro' } }); });
@@ -65,15 +69,28 @@ describe('Library downloads', () => {
 
   it('a failed download offers Retry and Dismiss', async () => {
     await openApp();
+    const attempts: string[] = [];
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    useAppStore.setState({
+      downloadWorkshopItem: async (id) => { attempts.push(id); return realDownload(id); },
+    });
     act(() => {
       useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } } });
     });
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
     expect(card.className).toContain('is-failed');
     expect(within(card).getByText('No space left')).toBeTruthy();
-    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Dismiss' })); });
-    expect(screen.queryByText('Aurora Peaks')).toBeNull();
-    expect(useAppStore.getState().downloadsById['123']).toBeUndefined();
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Retry' })); });
+    expect(attempts).toEqual(['123']);
+    // The retry restarts the download in the mock backend, whose progress steps
+    // arrive on timers; re-seed the failure so Dismiss is what removes it below.
+    await act(async () => {
+      useAppStore.setState({ downloadsById: { '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 30, state: 'error', error: 'No space left' } } });
+    });
+    const failed = (await screen.findByText('Broken Peaks')).closest('article')!;
+    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: 'Dismiss' })); });
+    expect(screen.queryByText('Broken Peaks')).toBeNull();
+    expect(useAppStore.getState().downloadsById['456']).toBeUndefined();
   });
 });
 
@@ -89,6 +106,20 @@ describe('DownloadCard', () => {
     const button = screen.getByRole('button', { name: 'Cancel download: T' }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
     expect(button.textContent).toBe('Cancelling…');
+  });
+
+  it('calls onRetry and onDismiss from a failed card', () => {
+    const onRetry = vi.fn();
+    const onDismiss = vi.fn();
+    render(<DownloadCard workshopId="9" title="T" preview={null} percent={10} failed error="Boom"
+      onCancel={vi.fn()} onRetry={onRetry} onDismiss={onDismiss} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(onRetry).toHaveBeenCalledWith('9');
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenCalledWith('9');
+    expect(screen.queryByRole('button', { name: 'Cancel download: T' })).toBeNull();
   });
 });
 

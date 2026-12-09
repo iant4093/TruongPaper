@@ -30,6 +30,38 @@ const SettingsView = lazyView(loaders.settings, 'SettingsView');
 const SteamAuthModal = lazyView(() => import('./components/SteamAuthModal'), 'SteamAuthModal');
 const WorkshopPreviewModal = lazyView(() => import('./components/WorkshopPreviewModal'), 'WorkshopPreviewModal');
 
+/**
+ * Recoverable fallback for render/boot errors (including lazy view chunks that fail to
+ * load): shows the failure with a reload instead of a white screen. `main.tsx` wraps the
+ * whole app in it; the app also wraps the current view so switching tabs retries.
+ */
+export class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error): { error: Error } {
+    return { error };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.error('TruongPaper hit a render error', error);
+  }
+
+  private reload = (): void => {
+    window.location.reload();
+  };
+
+  render(): React.ReactNode {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div role="alert" style={{ maxWidth: 480, margin: '12vh auto', padding: 24, textAlign: 'center' }}>
+        <h1 style={{ fontSize: 20 }}>TruongPaper ran into a problem</h1>
+        <p>{this.state.error.message}</p>
+        <button type="button" className="button button-primary" onClick={this.reload}>Reload TruongPaper</button>
+      </div>
+    );
+  }
+}
+
 export type StudioTab = 'all' | 'photos' | 'workshop' | 'playlists' | 'monitors' | 'settings';
 export const STUDIO_TABS = [
   ['all', 'Library', LayoutGrid],
@@ -231,7 +263,9 @@ export const App: React.FC = () => {
               </div>
             )}
             <div key={activeTab} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>
-              <Suspense fallback={<div className="view-loading" role="status">Loading…</div>}>{dormant ? null : view}</Suspense>
+              <ErrorBoundary>
+                <Suspense fallback={<div className="view-loading" role="status">Loading…</div>}>{dormant ? null : view}</Suspense>
+              </ErrorBoundary>
             </div>
           </main>
           {showInspector && <div className="inspector-scrim" aria-hidden="true" onClick={closeDetails} />}

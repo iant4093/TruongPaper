@@ -12,11 +12,13 @@
 //! 4. apply each slot's returned value (`apply_script_output`; slot results win),
 //! 5. step the camera (parallax / shake) and particles.
 //!
-//! [`SceneScriptEngine`] wraps a QuickJS runtime and is not `Send`: keep a `SceneRuntime` on the
-//! thread that created it (the monitor's render thread).
+//! [`SceneScriptEngine`] wraps a QuickJS runtime: it is `Send`, but not safe for simultaneous
+//! use from multiple threads. Ownership transfers between threads (scene-load worker → render
+//! thread, and drop on the reaper thread) only at quiescent boundaries where no script is
+//! running — never concurrent use.
 
 use std::collections::{HashMap, HashSet};
-use truongpaper_audio::{effective_volume, SoundLayerPlan, SoundPlaybackMode};
+use truongpaper_audio::SoundLayerPlan;
 use truongpaper_renderer::{
     CameraState, DiagnosticsLog, SceneGraph, SceneLayer, SceneLayerKind, ScriptProperty,
 };
@@ -24,7 +26,6 @@ use truongpaper_scenescript::{
     CursorEventKind, FrameInput, InputState, LayerState, SceneLayers, SceneScriptEngine,
     LOAD_BUDGET,
 };
-use truongpaper_we_formats::scene_schema::{resolve_bound_bool, resolve_bound_value};
 use truongpaper_we_formats::WeVirtualFileSystem;
 
 /// `input.cursorWorldPosition` for a cursor in `[0,1]` with a top-left origin:
@@ -93,9 +94,9 @@ fn initial_value_expr(prop: Option<ScriptProperty>, raw: &str) -> String {
     }
 }
 
-/// Small deterministic RNG (SplitMix64) for `playbackmode: "random"` sound selection. The root
-/// package has no `rand` dependency and `truongpaper-audio` does not re-export it, so
-/// [`SceneRuntime::sound_plans`] mirrors `truongpaper_audio::plan_scene_sounds` with this RNG.
+/// Small deterministic RNG (SplitMix64) for `playbackmode: "random"` sound selection,
+/// implementing `rand::RngCore` so [`SceneRuntime::sound_plans`] can delegate to
+/// `truongpaper_audio::plan_scene_sounds` directly.
 #[derive(Debug, Clone)]
 pub struct SoundRng(u64);
 
@@ -126,6 +127,30 @@ impl SoundRng {
         (self.next_u64() % len.max(1) as u64) as usize
     }
 }
+
+impl rand::RngCore for SoundRng {
+    fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.next_u64()
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        for chunk in dest.chunks_mut(8) {
+            let bytes = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
+// `rand::Rng` is blanket-implemented for every `RngCore` in rand 0.8.
 
 /// Normalizes a user-property JSON object to `{ key: value }`: `project.json`-style property
 /// objects (`{ "type": .., "value": v }`) are unwrapped to `v`. Invalid JSON is returned as is
@@ -633,41 +658,13 @@ impl SceneRuntime {
         master_volume: f32,
         rng: &mut SoundRng,
     ) -> Vec<SoundLayerPlan> {
-        let user_props = &self.graph.user_props;
-        let mut plans = Vec::new();
-        for obj in &self.graph.scene.objects {
-            let Some(paths) = obj.sound.as_ref().filter(|p| !p.is_empty()) else {
-                continue;
-            };
-            if !resolve_bound_bool(&obj.visible, user_props) {
-                continue;
-            }
-            let mode = SoundPlaybackMode::parse(obj.playbackmode.as_deref());
-            let rel = match mode {
-                SoundPlaybackMode::Random => &paths[rng.index(paths.len())],
-                SoundPlaybackMode::Loop | SoundPlaybackMode::Single => &paths[0],
-            };
-            let bytes = match vfs.read_bytes(rel) {
-                Ok(b) => b,
-                Err(err) => {
-                    tracing::warn!("Sound layer '{}': cannot read {rel}: {err}", obj.name);
-                    continue;
-                }
-            };
-            let layer_volume = obj
-                .volume
-                .as_ref()
-                .map(|v| resolve_bound_value(v, user_props))
-                .unwrap_or(1.0);
-            plans.push(SoundLayerPlan {
-                object_name: obj.name.clone(),
-                path: rel.clone(),
-                bytes,
-                mode,
-                volume: effective_volume(layer_volume, master_volume),
-            });
-        }
-        plans
+        truongpaper_audio::plan_scene_sounds(
+            vfs,
+            &self.graph.scene.objects,
+            &self.graph.user_props,
+            master_volume,
+            rng,
+        )
     }
 
     fn scene_size(&self) -> [f32; 2] {
@@ -1414,8 +1411,8 @@ mod tests {
         let names: Vec<&str> = plans.iter().map(|p| p.object_name.as_str()).collect();
         assert_eq!(names, ["Ambience", "Rain"]);
         assert!((plans[0].volume - 0.4).abs() < 1e-6);
-        assert_eq!(plans[0].mode, SoundPlaybackMode::Loop);
-        assert_eq!(plans[1].mode, SoundPlaybackMode::Random);
+        assert_eq!(plans[0].mode, truongpaper_audio::SoundPlaybackMode::Loop);
+        assert_eq!(plans[1].mode, truongpaper_audio::SoundPlaybackMode::Random);
         assert!(plans[1].path.starts_with("sounds/r"));
 
         let pick = |seed| {

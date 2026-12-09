@@ -26,17 +26,11 @@ const FPS_OPTIONS = [
   ['display_native', 'Match display'],
 ] as const;
 
-const QUALITY_OPTIONS = [
-  ['low', 'Low'],
-  ['medium', 'Medium'],
-  ['high', 'High'],
-  ['ultra', 'Ultra'],
-] as const satisfies ReadonlyArray<readonly [AppSettings['qualityPreset'], string]>;
-
+// No "Picture quality" control: the preset was never wired to the renderers, so Settings
+// does not offer it (the backend field remains for compatibility).
 const BATTERY_OPTIONS = [
   ['continue', 'Keep playing'],
   ['pause_animations', 'Freeze the picture'],
-  ['switch_to_photo', 'Switch to a photo'],
 ] as const satisfies ReadonlyArray<readonly [AppSettings['batteryPolicy'], string]>;
 
 const parseFps = (v: string): AppSettings['fpsCap'] =>
@@ -51,13 +45,16 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string }> = (
   const [next, setNext] = useState(nextHotkey);
   const [pause, setPause] = useState(pauseHotkey);
   const [status, setStatus] = useState<{ error: boolean; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
   const dirty = next !== nextHotkey || pause !== pauseHotkey;
   /** True once the user typed; a settings event then must not overwrite the draft. */
   const editedRef = useRef(false);
   useEffect(() => { if (!editedRef.current) { setNext(nextHotkey); setPause(pauseHotkey); } }, [nextHotkey, pauseHotkey]);
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (saving) return;
     setStatus(null);
+    setSaving(true);
     try {
       await updateSettings({ nextHotkey: next.trim(), pauseHotkey: pause.trim() });
       editedRef.current = false;
@@ -65,6 +62,8 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string }> = (
       toast.success('Shortcuts saved');
     } catch (err) {
       setStatus({ error: true, text: errorMessage(err) });
+    } finally {
+      setSaving(false);
     }
   };
   return (
@@ -73,17 +72,17 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string }> = (
       <form className="card" style={{ padding: 16 }} onSubmit={(e) => void save(e)}>
         <label className="settings-field">
           <span>Next wallpaper</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} onChange={(e) => { editedRef.current = true; setNext(e.target.value); }} />
+          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} disabled={saving} onChange={(e) => { editedRef.current = true; setNext(e.target.value); }} />
         </label>
         <label className="settings-field">
           <span>Pause / resume</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} onChange={(e) => { editedRef.current = true; setPause(e.target.value); }} />
+          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} disabled={saving} onChange={(e) => { editedRef.current = true; setPause(e.target.value); }} />
         </label>
         <div className="view-subtitle" style={{ marginBottom: 10 }}>
           For example CmdOrCtrl+Alt+{HOTKEY_SHIFT}Right. Leave empty to turn off.
         </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-          <button type="submit" className="button" disabled={!dirty}>Save shortcuts</button>
+          <button type="submit" className="button" disabled={!dirty || saving}>{saving ? 'Saving…' : 'Save shortcuts'}</button>
           {status && <span role={status.error ? 'alert' : 'status'} style={{ fontSize: 12, color: status.error ? '#e3b1b1' : 'var(--text-secondary)' }}>{status.text}</span>}
         </div>
       </form>
@@ -98,7 +97,7 @@ const GPU_KIND_LABEL: Record<GpuAdapterInfo['kind'], string> = { integrated: 'in
  * is recommended and stored as `auto`, so it follows the monitors; any other GPU is picked by
  * name. Older `integrated` / `dedicated` values show as the GPU they land on.
  */
-export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => void }> = ({ value, onChange }) => {
+export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => void; disabled?: boolean }> = ({ value, onChange, disabled = false }) => {
   const [adapters, setAdapters] = useState<GpuAdapterInfo[] | null>(null);
   useEffect(() => {
     let alive = true;
@@ -136,7 +135,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
         The recommended GPU drives your displays.
         {list.length === 1 && ' This computer has one GPU.'}
       </div>
-      <Dropdown<string> label="Graphics card" value={selected} options={options} onChange={(next) => { if (next !== selected) onChange(next); }} />
+      <Dropdown<string> label="Graphics card" value={selected} options={options} disabled={disabled} onChange={(next) => { if (next !== selected) onChange(next); }} />
       {inUse && <div className="view-subtitle" role="status" style={{ marginTop: 6 }}>In use: {inUse.name}</div>}
     </>
   );
@@ -149,22 +148,23 @@ const BackupSection: React.FC = () => {
   const exportBackup = useAppStore((s) => s.exportBackup);
   const importBackup = useAppStore((s) => s.importBackup);
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<'export' | 'import' | null>(null);
+  const busy = busyAction !== null;
   const [downloadingMissing, setDownloadingMissing] = useState(false);
   const [summary, setSummary] = useState<BackupImportSummary | null>(null);
 
   const doExport = async () => {
-    setBusy(true);
+    setBusyAction('export');
     try {
       const path = await saveDialog({ defaultPath: 'truongpaper-backup.json', filters: BACKUP_FILTER, title: 'Save backup' });
       if (!path) return;
       await exportBackup(path);
       toast.success('Backup saved');
     } catch (err) { toast.error(err, 'Could not save the backup'); }
-    finally { setBusy(false); }
+    finally { setBusyAction(null); }
   };
   const doImport = async () => {
-    setBusy(true);
+    setBusyAction('import');
     try {
       const picked = await openDialog({ multiple: false, directory: false, filters: BACKUP_FILTER, title: 'Restore from backup' });
       const path = Array.isArray(picked) ? picked[0] : picked;
@@ -173,7 +173,7 @@ const BackupSection: React.FC = () => {
       setSummary(await importBackup(path));
       toast.success('Backup restored');
     } catch (err) { toast.error(err, 'Could not restore the backup'); }
-    finally { setBusy(false); }
+    finally { setBusyAction(null); }
   };
   const downloadMissing = async () => {
     if (!summary || downloadingMissing) return;
@@ -200,8 +200,8 @@ const BackupSection: React.FC = () => {
           Settings, playlists and favorites in one file. Wallpaper files are not included.
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="button" disabled={busy} onClick={() => void doExport()}><Download size={14} /> Save backup…</button>
-          <button type="button" className="button" disabled={busy} onClick={() => void doImport()}><Upload size={14} /> Restore from backup…</button>
+          <button type="button" className="button" disabled={busy} aria-busy={busyAction === 'export'} onClick={() => void doExport()}><Download size={14} /> {busyAction === 'export' ? 'Saving backup…' : 'Save backup…'}</button>
+          <button type="button" className="button" disabled={busy} aria-busy={busyAction === 'import'} onClick={() => void doImport()}><Upload size={14} /> {busyAction === 'import' ? 'Restoring…' : 'Restore from backup…'}</button>
         </div>
         {summary && (
           <div className="backup-summary" role="status">
@@ -224,9 +224,15 @@ const BackupSection: React.FC = () => {
 export const SettingsView: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
   const store = useAppStore((s) => s.updateSettings);
-  /** Every change says it was saved, or why it was not. */
-  const updateSettings = (partial: Partial<AppSettings>) =>
-    store(partial).then(() => toast.success('Saved'), (err) => toast.error(err, 'Could not save'));
+  const [savingCount, setSavingCount] = useState(0);
+  const saving = savingCount > 0;
+  /** Every change says it was saved, or why it was not. Controls stay disabled while it saves. */
+  const updateSettings = (partial: Partial<AppSettings>) => {
+    setSavingCount((n) => n + 1);
+    return store(partial)
+      .then(() => toast.success('Saved'), (err) => toast.error(err, 'Could not save'))
+      .finally(() => setSavingCount((n) => Math.max(0, n - 1)));
+  };
   const openSteamAuthModal = useAppStore((s) => s.openSteamAuthModal);
   const steamLogout = useAppStore((s) => s.steamLogout);
   const steamAccount = useAppStore((s) => s.steamAccount);
@@ -292,16 +298,10 @@ export const SettingsView: React.FC = () => {
         <SegmentedControl
           value={String(settings.fpsCap)}
           options={FPS_OPTIONS}
+          disabled={saving}
           onChange={(next) => void updateSettings({ fpsCap: parseFps(next) })}
         />
-        <div style={{ fontSize: 13, margin: '14px 0 2px' }}>Picture quality</div>
-        <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>Lower it if wallpapers stutter.</div>
-        <SegmentedControl
-          value={settings.qualityPreset}
-          options={QUALITY_OPTIONS}
-          onChange={(next) => void updateSettings({ qualityPreset: next })}
-        />
-        <GpuPicker value={settings.renderGpu ?? 'auto'} onChange={(next) => void updateSettings({ renderGpu: next })} />
+        <GpuPicker value={settings.renderGpu ?? 'auto'} disabled={saving} onChange={(next) => void updateSettings({ renderGpu: next })} />
       </div>
 
       <SectionTitle>Smart pause</SectionTitle>
@@ -309,18 +309,23 @@ export const SettingsView: React.FC = () => {
         <ToggleRow
           label="Pause when a fullscreen app or game is active"
           checked={settings.pauseOnFullscreen}
+          disabled={saving}
           onChange={(next) => void updateSettings({ pauseOnFullscreen: next })}
         />
         <ToggleRow
           label="Pause when a window is maximized"
           checked={settings.pauseOnMaximized}
+          disabled={saving}
           onChange={(next) => void updateSettings({ pauseOnMaximized: next })}
         />
         <div style={{ fontSize: 13, marginBottom: 2 }}>When on battery or in Low Power Mode</div>
 
         <SegmentedControl
-          value={settings.batteryPolicy}
+          // Older settings may still carry the removed "switch_to_photo" value; show the
+          // closest remaining choice instead of leaving nothing selected.
+          value={BATTERY_OPTIONS.some(([key]) => key === settings.batteryPolicy) ? settings.batteryPolicy : 'continue'}
           options={BATTERY_OPTIONS}
+          disabled={saving}
           onChange={(next) => void updateSettings({ batteryPolicy: next })}
         />
       </div>
@@ -331,6 +336,7 @@ export const SettingsView: React.FC = () => {
           <ToggleRow
             label="Match the accent color to the wallpaper"
             checked={settings.adjustWindowsColor ?? true}
+            disabled={saving}
             onChange={(next) => void updateSettings({ adjustWindowsColor: next })}
           />
         </div>
@@ -341,6 +347,7 @@ export const SettingsView: React.FC = () => {
         <ToggleRow
           label="Launch TruongPaper at login"
           checked={settings.launchAtLogin}
+          disabled={saving}
           onChange={(next) => void updateSettings({ launchAtLogin: next })}
         />
       </div>

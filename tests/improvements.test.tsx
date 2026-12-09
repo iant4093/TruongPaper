@@ -274,5 +274,11 @@ describe('settings and displays additions', () => {
     fireEvent.change(volume, { target: { value: '0.25' } });
     expect(useAppStore.getState().monitors[0].volume).toBe(0.25);
     await act(async () => { fireEvent.pointerUp(volume); });
+    // Pointer-up flushed the debounced write: the backend (not just local state) has both changes.
+    const { invoke } = await import('@tauri-apps/api/core');
+    const savedSettings = await invoke<{ multiMonitorMode: string }>('settings_get');
+    expect(savedSettings.multiMonitorMode).toBe('span');
+    const savedMonitors = await invoke<Array<{ monitorId: string; volume: number }>>('monitors_list');
+    expect(savedMonitors.find((m) => m.monitorId === useAppStore.getState().monitors[0].monitorId)?.volume).toBe(0.25);
   });
 });

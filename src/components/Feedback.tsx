@@ -1,11 +1,14 @@
 // Toast stack and confirm dialog. Mount <FeedbackHost /> once per window.
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
-import { TOAST_ERROR_MS, TOAST_MS, useFeedback, type Toast } from '../store/feedback';
+import { useModalFocus } from '../lib/useModalFocus';
+import { TOAST_ERROR_MS, TOAST_MS, toast, useFeedback, type Toast } from '../store/feedback';
+import { useAppStore } from '../store/useAppStore';
 
-const ToastItem: React.FC<{ toast: Toast }> = ({ toast }) => {
-  const dismiss = useFeedback((s) => s.dismiss);
+/** At most this many toasts on screen; the rest wait their turn in the queue below. */
+const MAX_VISIBLE_TOASTS = 3;
+
+const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = ({ toast, onDismiss: dismiss }) => {
   const hovered = useRef(false);
   useEffect(() => {
     let timer: number;
@@ -37,21 +40,13 @@ const ConfirmDialog: React.FC = () => {
   const request = useFeedback((s) => s.confirm);
   const answer = useFeedback((s) => s.answer);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!request) return;
-    const previous = document.activeElement as HTMLElement | null;
-    const layer = pushEscapeLayer();
-    cancelRef.current?.focus();
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTopEscapeLayer(layer)) { event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); answer(false); }
-    };
-    document.addEventListener('keydown', onKey, true);
-    return () => { document.removeEventListener('keydown', onKey, true); popEscapeLayer(layer); if (previous?.isConnected) previous.focus(); };
-  }, [request, answer]);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // Shared modal behaviour: focus moves to Cancel, Tab stays inside, Escape cancels, focus returns.
+  useModalFocus(!!request, dialogRef, () => answer(false), cancelRef);
   if (!request) return null;
   return (
     <div className="modal-backdrop" onClick={() => answer(false)}>
-      <div className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
+      <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
         aria-describedby={request.message ? 'confirm-message' : undefined} onClick={(e) => e.stopPropagation()}>
         <h3 id="confirm-title">{request.title}</h3>
         {request.message && <p id="confirm-message">{request.message}</p>}
@@ -64,16 +59,86 @@ const ConfirmDialog: React.FC = () => {
   );
 };
 
+/**
+ * Consent prompt for an Application wallpaper the store parked in
+ * `pendingUntrustedApplication` (a direct apply the backend refused until trusted).
+ * "Trust and run" records trust through the store and replays the apply; Cancel drops it.
+ */
+export const UntrustedApplicationPrompt: React.FC = () => {
+  const pending = useAppStore((s) => s.pendingUntrustedApplication);
+  const confirmTrust = useAppStore((s) => s.confirmApplicationTrust);
+  const dismiss = useAppStore((s) => s.dismissUntrustedApplication);
+  const title = useAppStore((s) => {
+    const p = s.pendingUntrustedApplication;
+    return p ? s.wallpapers.find((w) => w.wallpaperId === p.wallpaperId)?.title : undefined;
+  });
+  const [confirming, setConfirming] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => { setConfirming(false); }, [pending?.wallpaperId]);
+  useModalFocus(!!pending && !confirming, dialogRef, () => { if (!confirming) dismiss(); }, cancelRef);
+  if (!pending) return null;
+  const name = title ?? 'Application wallpaper';
+  const run = () => {
+    if (confirming) return;
+    setConfirming(true);
+    void confirmTrust(pending.wallpaperId)
+      .then(() => toast.success(`Now showing ${name}`))
+      .catch((err) => toast.error(err, `Could not run ${name}`))
+      .finally(() => setConfirming(false));
+  };
+  return (
+    <div className="modal-backdrop" onClick={() => { if (!confirming) dismiss(); }}>
+      <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="trust-title"
+        aria-describedby="trust-message" onClick={(e) => e.stopPropagation()}>
+        <h3 id="trust-title">Run “{name}”?</h3>
+        <p id="trust-message">
+          This Application wallpaper is a program and runs with your account’s access to your files.
+          Only trust it if you got it from a source you trust. You’ll be asked again if the program changes.
+        </p>
+        <div className="confirm-actions">
+          <button type="button" ref={cancelRef} className="button" disabled={confirming} onClick={() => dismiss()}>Cancel</button>
+          <button type="button" className="button button-primary" disabled={confirming} onClick={run}>
+            {confirming ? 'Running…' : 'Trust and run'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingToasts = true }) => {
-  const toasts = useFeedback((s) => s.toasts);
+  // The store keeps only the newest few toasts, so a burst would lose the older ones before
+  // they are seen. The host therefore keeps its own queue: it subscribes to the store and
+  // remembers every toast it has seen, showing at most MAX_VISIBLE_TOASTS at a time. A toast
+  // leaves the queue (and the store) only when it is dismissed on screen.
+  const [initialToasts] = useState(() => useFeedback.getState().toasts.slice());
+  const [queued, setQueued] = useState<Toast[]>(initialToasts);
+  const seenRef = useRef(new Set(initialToasts.map((t) => t.id)));
+  const dismissToast = useCallback((id: number) => {
+    useFeedback.getState().dismiss(id);
+    setQueued((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+  useEffect(() => {
+    if (!floatingToasts) return;
+    const sync = (state: { toasts: Toast[] }) => {
+      const fresh = state.toasts.filter((t) => !seenRef.current.has(t.id));
+      if (fresh.length === 0) return;
+      fresh.forEach((t) => seenRef.current.add(t.id));
+      setQueued((prev) => [...prev, ...fresh]);
+    };
+    sync(useFeedback.getState());
+    return useFeedback.subscribe(sync);
+  }, [floatingToasts]);
   return (
     <>
       {floatingToasts && (
         <div className="toast-stack" aria-live="polite">
-          {toasts.map((t) => <ToastItem key={t.id} toast={t} />)}
+          {queued.slice(0, MAX_VISIBLE_TOASTS).map((t) => <ToastItem key={t.id} toast={t} onDismiss={dismissToast} />)}
         </div>
       )}
       <ConfirmDialog />
+      <UntrustedApplicationPrompt />
     </>
   );
 };

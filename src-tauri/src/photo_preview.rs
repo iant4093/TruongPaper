@@ -52,6 +52,13 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<Vec<u8>>
     let root = tokio::fs::canonicalize(root).await?;
     let original = tokio::fs::canonicalize(source).await?;
     anyhow::ensure!(original.starts_with(root), "photo is outside its cache");
+    // Mirror the download ingest cap: a cached file larger than any legitimate download is
+    // refused before the decoder sees it (the decoder also caps dimensions/total bytes).
+    let source_len = tokio::fs::metadata(&original).await?.len();
+    anyhow::ensure!(
+        source_len <= truongpaper_photo_api::queue::MAX_IMAGE_BYTES as u64,
+        "photo file exceeds the preview size limit"
+    );
     let preview = photo_preview_path(&original);
     let modified = tokio::fs::metadata(&original).await?.modified()?;
     if let Some(bytes) = cached_preview(&preview, modified).await {

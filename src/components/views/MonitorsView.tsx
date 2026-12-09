@@ -10,6 +10,13 @@ import { Dropdown } from '../Dropdown';
 import type { MonitorInfo, WallpaperSource } from '../../types/ipc';
 import { wallpaperWrites } from '../../lib/writeQueue';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
+import { ensureApplicationTrusted, isApplicationTrusted } from '../applicationTrust';
+
+/** Display name with a stable fallback when the backend sends an empty one. */
+export const monitorLabel = (m: MonitorInfo) => m.name?.trim() || m.monitorId || 'Display';
+/** Real panel refresh rate (“165 Hz”), or null when the backend does not report one. */
+export const refreshRateLabel = (m: MonitorInfo) =>
+  Number.isFinite(m.refreshRateHz) && m.refreshRateHz > 0 ? `${Math.round(m.refreshRateHz)} Hz` : null;
 
 export function describeSource(
   source: WallpaperSource,
@@ -52,7 +59,7 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
         <span>Volume</span><span aria-hidden="true">{Math.round(value * 100)}%</span>
       </div>
-      <input type="range" className="slider" aria-label={`Volume for ${monitor.name}`} min={0} max={1} step={0.01}
+      <input type="range" className="slider" aria-label={`Volume for ${monitorLabel(monitor)}`} min={0} max={1} step={0.01}
         value={value} onChange={(e) => change(Number(e.target.value))} onPointerUp={flush} onBlur={flush} onKeyUp={flush} />
     </label>
   );
@@ -70,26 +77,62 @@ export const MonitorsView: React.FC = () => {
   const selectMonitor = useAppStore((s) => s.selectMonitor);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
+  const refreshAll = useAppStore((s) => s.refreshAll);
   const [msg, setMsg] = useState<string | null>(null);
+  // Application wallpapers the backend has not trusted yet (current executable fingerprint).
+  const [untrustedApps, setUntrustedApps] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => {
+    let alive = true;
+    const apps = wallpapers.filter((w) => w.type === 'application');
+    if (apps.length === 0) { setUntrustedApps(new Set()); return; }
+    void Promise.allSettled(apps.map((w) => isApplicationTrusted(w.wallpaperId))).then((results) => {
+      if (!alive) return;
+      setUntrustedApps(new Set(apps.filter((_, i) => { const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false; }).map((w) => w.wallpaperId)));
+    });
+    return () => { alive = false; };
+  }, [wallpapers]);
   const showsOptions = useMemo(() => [
     ['photo_api', 'Photos'] as const,
-    ...wallpapers.filter((w) => w.type !== 'photo').map((w) => [`w:${w.wallpaperId}`, w.title] as const),
+    ...wallpapers.filter((w) => w.type !== 'photo').map((w) =>
+      [`w:${w.wallpaperId}`, w.type === 'application' && untrustedApps.has(w.wallpaperId) ? `${w.title} (Application — not trusted)` : w.title] as const),
     ...playlists.map((p) => [`p:${p.playlistId}`, `Playlist: ${p.name}`] as const),
     ['none', 'No wallpaper (system wallpaper)'] as const,
-  ], [wallpapers, playlists]);
-  const setShows = (monitor: MonitorInfo, key: string) => {
+  ], [wallpapers, playlists, untrustedApps]);
+  const setShows = async (monitor: MonitorInfo, key: string) => {
     const source = sourceFromKey(key);
     const label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
-    applyMonitorSource(monitor.monitorId, source).then(
-      () => toast.success(`${monitor.name} now shows ${label}`),
-      (err) => toast.error(err, `Could not change ${monitor.name}`),
-    );
+    const name = monitorLabel(monitor);
+    if (source.kind === 'workshop') {
+      const wallpaper = wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
+      if (wallpaper?.type === 'application') {
+        try {
+          if (!await ensureApplicationTrusted(wallpaper)) {
+            toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+            return;
+          }
+          setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaper.wallpaperId); return next; });
+        } catch (err) {
+          toast.error(err, `Could not check trust for ${wallpaper.title}`);
+          return;
+        }
+      }
+    }
+    try {
+      await applyMonitorSource(monitor.monitorId, source);
+      toast.success(`${name} now shows ${label}`);
+    } catch (err) {
+      toast.error(err, `Could not change ${name}`);
+    }
   };
   const [lockScreenPending, setLockScreenPending] = useState(false);
   const [lockScreenStatus, setLockScreenStatus] = useState<string | null>(null);
 
   const active = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0] ?? null;
   const { wallpaper, photo } = currentWallpaperForMonitor(active ?? undefined, wallpapers, photoStatus);
+  // Span only stretches photos and scenes; the backend runs video/web/application per display
+  // and reports it once per load. Keep that visible here while span is on.
+  const spanUnsupported = settings?.multiMonitorMode === 'span' && monitors.length > 1 && !!active
+    && !!wallpaper && (wallpaper.type === 'video' || wallpaper.type === 'web' || wallpaper.type === 'application');
   const mac = /Mac/.test(navigator.platform);
   const windows = /Win/.test(navigator.platform);
   const lookup = {
@@ -106,6 +149,17 @@ export const MonitorsView: React.FC = () => {
 
   const cloneToAll = async () => {
     if (!active) return;
+    const activeSource = active.activeSource;
+    if (activeSource.kind === 'workshop') {
+      const wallpaper = wallpapers.find((w) => w.wallpaperId === activeSource.wallpaperId);
+      if (wallpaper?.type === 'application') {
+        let trusted = false;
+        try { trusted = await ensureApplicationTrusted(wallpaper); }
+        catch (err) { toast.error(err, `Could not check trust for ${wallpaper.title}`); return; }
+        if (!trusted) { toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`); return; }
+        setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaper.wallpaperId); return next; });
+      }
+    }
     try {
       for (const m of monitors) {
         if (m.monitorId !== active.monitorId) await applyMonitorSource(m.monitorId, active.activeSource);
@@ -168,9 +222,9 @@ export const MonitorsView: React.FC = () => {
                 outline: selected ? '2px solid var(--accent-cyan)' : 'none',
               }}
             >
-              <strong style={{ fontSize: 12 }}>{m.name}</strong>
+              <strong style={{ fontSize: 12 }}>{monitorLabel(m)}</strong>
               <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                {m.width}×{m.height}
+                {m.width}×{m.height}{refreshRateLabel(m) ? ` · ${refreshRateLabel(m)}` : ''}
               </span>
               {m.isPrimary && <Badge>Primary</Badge>}
             </button>
@@ -178,7 +232,11 @@ export const MonitorsView: React.FC = () => {
         })}
         {monitors.length === 0 && (
           <div role="status" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-            {loaded ? 'No displays detected.' : loadFailed ? 'Could not load your displays. Use Retry above.' : 'Loading…'}
+            {loaded ? 'No displays detected.' : loadFailed ? 'Could not load your displays.' : 'Loading…'}
+            {loadFailed && (
+              <button type="button" className="button" style={{ marginLeft: 10 }}
+                onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+            )}
           </div>
         )}
       </div>
@@ -190,11 +248,14 @@ export const MonitorsView: React.FC = () => {
             {monitors.map((m) => (
               <div key={m.monitorId} className="shows-row">
                 <div className="shows-name">
-                  <strong>{m.name}</strong>
-                  <span className="view-subtitle">{m.width} × {m.height}</span>
+                  <strong>{monitorLabel(m)}</strong>
+                  <span className="view-subtitle">{m.width} × {m.height}{refreshRateLabel(m) ? ` · ${refreshRateLabel(m)}` : ''}</span>
+                  {m.activeSource.kind === 'workshop' && untrustedApps.has(m.activeSource.wallpaperId) && (
+                    <span><Badge tone="warn">Untrusted application</Badge></span>
+                  )}
                 </div>
-                <Dropdown label={`Shows on ${m.name}`} className="shows-picker" value={sourceKey(m.activeSource)}
-                  options={showsOptions} placeholder="Choose what to show" onChange={(key) => setShows(m, key)} />
+                <Dropdown label={`Shows on ${monitorLabel(m)}`} className="shows-picker" value={sourceKey(m.activeSource)}
+                  options={showsOptions} placeholder="Choose what to show" onChange={(key) => void setShows(m, key)} />
               </div>
             ))}
           </div>
@@ -203,7 +264,7 @@ export const MonitorsView: React.FC = () => {
 
       {active && active.volume !== undefined && (
         <>
-          <SectionTitle>{active.name}</SectionTitle>
+          <SectionTitle>{monitorLabel(active)}</SectionTitle>
           <div className="card" style={{ padding: 16 }}>
             <VolumeSlider key={active.monitorId} monitor={active} onError={setMsg} />
           </div>
@@ -248,6 +309,14 @@ export const MonitorsView: React.FC = () => {
               onChange={(span) => report(updateSettings({ multiMonitorMode: span ? 'span' : 'independent' }))}
             />
             <div className="view-subtitle" style={{ marginTop: -6 }}>Works for photos and scenes. Videos and web wallpapers show on each display.</div>
+          </div>
+        )}
+        {spanUnsupported && wallpaper && (
+          <div role="alert" className="offline-notice" style={{ marginTop: 4 }}>
+            <span>
+              Span is on, but “{wallpaper.title}” can’t span displays — {monitorLabel(active!)} keeps showing it on its own.
+              Turn off Span above to stretch photos and scenes across every display.
+            </span>
           </div>
         )}
         <button

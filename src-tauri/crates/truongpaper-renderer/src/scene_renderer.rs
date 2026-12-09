@@ -183,8 +183,25 @@ pub fn vertex_wants_pixel_positions(vert: &str) -> bool {
 
 /// Orthographic projection mapping a layer-local quad of `size` onto a whole FBO.
 pub fn layer_local_projection(size: Vec2) -> Mat4 {
-    let (hw, hh) = (size.x.max(1.0) * 0.5, size.y.max(1.0) * 0.5);
+    let half = |v: f32| {
+        if v.is_finite() {
+            v.max(1.0) * 0.5
+        } else {
+            0.5
+        }
+    };
+    let (hw, hh) = (half(size.x), half(size.y));
     Mat4::orthographic_rh(-hw, hw, -hh, hh, -1.0, 1.0)
+}
+
+/// `m.inverse()` when finite, else identity.
+fn finite_inverse(m: &Mat4) -> Mat4 {
+    let inv = m.inverse();
+    if inv.is_finite() {
+        inv
+    } else {
+        Mat4::IDENTITY
+    }
 }
 
 /// `colorBlendMode` values composited with the backdrop-reading blend shader (Wallpaper
@@ -207,16 +224,24 @@ pub fn composition_capture_matrix(fullscreen: bool, local: Mat4, layer_mvp: Mat4
     if fullscreen {
         return Mat4::IDENTITY;
     }
+    if !(local.is_finite() && layer_mvp.is_finite()) {
+        return Mat4::IDENTITY;
+    }
     // Layers are flat (input z = 0) and may have a zero z scale, so invert the xy/w part only.
     let mut flat = layer_mvp;
     flat.z_axis = glam::Vec4::Z;
     let mut rows = flat.transpose();
     rows.z_axis = glam::Vec4::Z;
     let flat = rows.transpose();
-    if flat.determinant().abs() <= f32::EPSILON * f32::EPSILON {
+    // NaN comparisons are false, so a non-finite determinant must be rejected explicitly.
+    if !flat.determinant().is_finite() || flat.determinant().abs() <= f32::EPSILON * f32::EPSILON {
         return Mat4::IDENTITY;
     }
-    let mut rows = (local * flat.inverse()).transpose();
+    let captured = local * finite_inverse(&flat);
+    if !captured.is_finite() {
+        return Mat4::IDENTITY;
+    }
+    let mut rows = captured.transpose();
     rows.z_axis = glam::Vec4::ZERO;
     rows.transpose()
 }
@@ -467,9 +492,14 @@ pub fn builtin_uniform_into(name: &str, v: &UniformValues, out: &mut Vec<f32>) -
 }
 
 /// Number to floats: numbers, booleans, `"x y z"` strings, numeric arrays and `{ "value": .. }`.
+/// A value that overflows f32 to a non-finite component is rejected instead of being
+/// packed into the uniform block.
 pub fn json_value_floats(v: &Value) -> Option<Vec<f32>> {
     match v {
-        Value::Number(n) => Some(vec![*n as f32]),
+        Value::Number(n) => {
+            let f = *n as f32;
+            f.is_finite().then_some(vec![f])
+        }
         Value::Bool(b) => Some(vec![if *b { 1.0 } else { 0.0 }]),
         Value::String(s) => {
             let c = parse_vec_components(s);
@@ -481,7 +511,11 @@ pub fn json_value_floats(v: &Value) -> Option<Vec<f32>> {
                 .filter_map(Value::as_f64)
                 .map(|n| n as f32)
                 .collect();
-            (!c.is_empty()).then_some(c)
+            if c.is_empty() || c.iter().any(|v| !v.is_finite()) {
+                None
+            } else {
+                Some(c)
+            }
         }
         Value::Object(_) => v.get("value").and_then(json_value_floats),
         Value::Null => None,
@@ -1066,7 +1100,9 @@ fn refract_amount(constants: &HashMap<String, Value>) -> f32 {
     constants
         .get("ui_editor_properties_refract_amount")
         .and_then(Value::as_f64)
-        .map_or(0.05, |v| v as f32)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.05)
 }
 
 struct GpuParticles {
@@ -1508,9 +1544,11 @@ fn tint_is_driven<T: Clone>(v: &truongpaper_we_formats::UserBoundValue<T>) -> bo
 /// writes into an HDR target, so a script or property that pushes colour, brightness or alpha
 /// above 1 after load must be clamped here.
 fn direct_tint(color: Vec3, brightness: f32, alpha: f32) -> Vec4 {
-    (color * brightness)
+    let finite_or0 = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let c = color * brightness;
+    Vec3::new(finite_or0(c.x), finite_or0(c.y), finite_or0(c.z))
         .clamp(Vec3::ZERO, Vec3::ONE)
-        .extend(alpha.clamp(0.0, 1.0))
+        .extend(finite_or0(alpha).clamp(0.0, 1.0))
 }
 
 /// Copy size between two targets of possibly different extent (a budget-shrunk source).
@@ -2676,25 +2714,35 @@ impl SceneRenderer {
                         }
                     }
                 }
-                SceneLayerKind::Image { .. } | SceneLayerKind::Composition { .. } => self
-                    .load_effect_layer(
-                        device,
-                        queue,
-                        vfs,
-                        layer,
-                        plan.expect("image effect plan"),
-                        graph
-                            .scene
-                            .objects
-                            .get(layer.object_index)
-                            .is_some_and(|o| {
-                                tint_is_driven(&o.alpha)
-                                    || tint_is_driven(&o.brightness)
-                                    || tint_is_driven(&o.color)
-                            }),
-                        &mut warnings,
-                    )
-                    .map(|l| GpuLayer::Effects(Box::new(l))),
+                SceneLayerKind::Image { .. } | SceneLayerKind::Composition { .. } => match plan {
+                    Some(plan) => self
+                        .load_effect_layer(
+                            device,
+                            queue,
+                            vfs,
+                            layer,
+                            plan,
+                            graph
+                                .scene
+                                .objects
+                                .get(layer.object_index)
+                                .is_some_and(|o| {
+                                    tint_is_driven(&o.alpha)
+                                        || tint_is_driven(&o.brightness)
+                                        || tint_is_driven(&o.color)
+                                }),
+                            &mut warnings,
+                        )
+                        .map(|l| GpuLayer::Effects(Box::new(l))),
+                    // A missing plan for an image/composition layer is a programming
+                    // error upstream, but never a panic on the render thread.
+                    None => {
+                        let msg = format!("image layer '{}' skipped: no effect plan", layer.key());
+                        tracing::warn!("{msg}");
+                        warnings.push(msg);
+                        None
+                    }
+                },
                 SceneLayerKind::Solid { .. } => {
                     let size = layer.transform.size;
                     Some(GpuLayer::Solid(Box::new(GpuSolid {
@@ -3664,10 +3712,12 @@ impl SceneRenderer {
                     cache: None,
                 })
             });
-            let source = if p.source == RT_SCENE {
-                &self.scene
+            let Some(source) = (if p.source == RT_SCENE {
+                Some(&self.scene)
             } else {
-                &targets[p.source]
+                targets.get(p.source)
+            }) else {
+                continue;
             };
             let uniforms = BloomUniforms {
                 texel_size: [1.0 / source.width as f32, 1.0 / source.height as f32],
@@ -3801,23 +3851,36 @@ impl SceneRenderer {
         // The scene is cleared below, so `full_frame` is out of date at the start of a frame.
         self.full_frame_stale
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let pointer_last = self.last_pointer;
-        self.last_pointer = frame.pointer;
+        // A non-finite frame input must not poison `last_pointer` (or the puppet pose
+        // hash / clock) for every following frame.
+        let finite_or = |v: f32, default: f32| if v.is_finite() { v } else { default };
+        let frame_time = finite_or(frame.time, 0.0);
+        let pointer = Vec2::new(
+            finite_or(frame.pointer.x, 0.5),
+            finite_or(frame.pointer.y, 0.5),
+        );
+        let pointer_last = Vec2::new(
+            finite_or(self.last_pointer.x, 0.5),
+            finite_or(self.last_pointer.y, 0.5),
+        );
+        self.last_pointer = pointer;
         let daytime = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| (d.as_secs() % 86_400) as f32 / 86_400.0)
             .unwrap_or(0.5);
         let general = &graph.scene.general;
         let base_values = UniformValues {
-            time: frame.time,
+            time: frame_time,
             daytime,
-            pointer: frame.pointer,
+            pointer,
             pointer_last,
             parallax_position: {
                 let cam = &graph.camera;
                 if cam.parallax_enabled {
-                    Vec2::splat(0.5)
-                        + (frame.pointer - Vec2::splat(0.5)) * cam.parallax_mouse_influence
+                    let p = Vec2::splat(0.5)
+                        + (pointer - Vec2::splat(0.5))
+                            * finite_or(cam.parallax_mouse_influence, 0.0);
+                    Vec2::new(finite_or(p.x, 0.5), finite_or(p.y, 0.5))
                 } else {
                     Vec2::splat(0.5)
                 }
@@ -3836,8 +3899,8 @@ impl SceneRenderer {
                 .as_deref()
                 .map(|s| truongpaper_we_formats::parse_vec3_or(s, Vec3::splat(0.3)))
                 .unwrap_or(Vec3::splat(0.3)),
-            audio_left: frame.audio_64[0],
-            audio_right: frame.audio_64[1],
+            audio_left: frame.audio_64[0].map(|v| finite_or(v, 0.0)),
+            audio_right: frame.audio_64[1].map(|v| finite_or(v, 0.0)),
             ..UniformValues::default()
         };
 
@@ -3914,7 +3977,7 @@ impl SceneRenderer {
                         let pose_hash = {
                             use std::hash::{Hash, Hasher};
                             let mut h = std::collections::hash_map::DefaultHasher::new();
-                            frame.time.to_bits().hash(&mut h);
+                            frame_time.to_bits().hash(&mut h);
                             for c in &clips {
                                 c.animation.hash(&mut h);
                                 c.blend.to_bits().hash(&mut h);
@@ -3926,7 +3989,7 @@ impl SceneRenderer {
                         // A paused scene (same time, same clips) keeps the uploaded pose.
                         if p.pose_hash != Some(pose_hash) {
                             p.pose_hash = Some(pose_hash);
-                            let bones = layered_bone_matrices(&p.skeleton, &clips, frame.time);
+                            let bones = layered_bone_matrices(&p.skeleton, &clips, frame_time);
                             let positions = PuppetDeformer::deform(&p.vertices, &bones, &[]);
                             p.scratch.clear();
                             p.scratch
@@ -4008,13 +4071,17 @@ impl SceneRenderer {
 
         if let Some(bloom) = &self.bloom {
             for (p, _buffer, bind_group) in &bloom.passes {
-                let view = if p.target == RT_SCENE {
-                    &self.scene.view
+                let Some(view) = (if p.target == RT_SCENE {
+                    Some(&self.scene.view)
                 } else {
-                    &bloom.targets[p.target].view
+                    bloom.targets.get(p.target).map(|t| &t.view)
+                }) else {
+                    continue;
                 };
                 let clear = (p.target != RT_SCENE).then_some(wgpu::Color::BLACK);
-                let pipeline = &bloom.pipelines[&p.stage];
+                let Some(pipeline) = bloom.pipelines.get(&p.stage) else {
+                    continue;
+                };
                 run_pass(encoder, p.stage.fragment_entry_point(), view, clear, |rp| {
                     rp.set_pipeline(pipeline);
                     rp.set_bind_group(0, bind_group, &[]);
@@ -4065,7 +4132,8 @@ impl SceneRenderer {
         let mut matrices = graph.layer_pass_matrices(li, camera);
         if pre != Mat4::IDENTITY {
             matrices.model_view_projection = pre * matrices.model_view_projection;
-            matrices.model_view_projection_inverse = matrices.model_view_projection.inverse();
+            matrices.model_view_projection_inverse =
+                finite_inverse(&matrices.model_view_projection);
             matrices.view_projection = pre * matrices.view_projection;
         }
         let Some(gpu) = self.layers[li].as_ref() else {
@@ -4954,6 +5022,35 @@ mod round13_tests {
         assert_eq!(t, Vec4::new(1.0, 1.0, 0.0, 1.0));
         let t = direct_tint(Vec3::new(0.5, 0.25, 1.0), 0.5, 0.5);
         assert_eq!(t, Vec4::new(0.25, 0.125, 0.5, 0.5));
+        let t = direct_tint(Vec3::splat(f32::NAN), f32::INFINITY, f32::NAN);
+        assert_eq!(t, Vec4::ZERO);
+    }
+
+    #[test]
+    fn non_finite_helpers_fall_back() {
+        assert_eq!(
+            composition_capture_matrix(
+                false,
+                Mat4::IDENTITY,
+                Mat4::from_scale(Vec3::splat(f32::NAN))
+            ),
+            Mat4::IDENTITY
+        );
+        assert!(layer_local_projection(Vec2::splat(f32::INFINITY)).is_finite());
+        assert_eq!(json_value_floats(&Value::Number(1e300)), None);
+        assert_eq!(
+            json_value_floats(&Value::Array(vec![
+                Value::Number(1.0),
+                Value::Number(1e300)
+            ])),
+            None
+        );
+        let mut c: HashMap<String, Value> = HashMap::new();
+        c.insert(
+            "ui_editor_properties_refract_amount".into(),
+            Value::Number(f64::INFINITY),
+        );
+        assert!((refract_amount(&c) - 0.05).abs() < 1e-6);
     }
 
     #[test]

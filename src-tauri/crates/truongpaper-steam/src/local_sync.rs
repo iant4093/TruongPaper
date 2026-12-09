@@ -126,7 +126,12 @@ pub fn discover_all_steam_libraries() -> Vec<PathBuf> {
             libraries.push(root.clone());
         }
         let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
-        if let Ok(vdf_text) = std::fs::read_to_string(&vdf_path) {
+        // Bounded read: a planted/huge VDF must not consume unbounded memory per discovery.
+        let vdf_text = std::fs::metadata(&vdf_path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= 5 * 1024 * 1024)
+            .and_then(|_| std::fs::read_to_string(&vdf_path).ok());
+        if let Some(vdf_text) = vdf_text {
             for lib_path in parse_library_folders_vdf(&vdf_text) {
                 if lib_path.is_dir() && seen.insert(library_key(&lib_path)) {
                     libraries.push(lib_path);
@@ -206,7 +211,12 @@ pub fn scan_workshop_roots(roots: &[PathBuf]) -> Vec<DiscoveredWorkshopWallpaper
 
 /// Reads `<dir>/project.json` into a discovered wallpaper whose id is `workshop:<folder_name>`.
 pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWorkshopWallpaper> {
-    let Ok(raw_json) = std::fs::read_to_string(dir_path.join("project.json")) else {
+    let project_path = dir_path.join("project.json");
+    let meta = std::fs::metadata(&project_path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let Ok(raw_json) = std::fs::read_to_string(&project_path) else {
         return None;
     };
     // Workshop files may start with a UTF-8 BOM.
@@ -215,6 +225,9 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
     else {
         return None;
     };
+    if !project_json.is_object() {
+        return None;
+    }
 
     let title = project_json
         .get("title")
@@ -226,6 +239,12 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
         .and_then(|v| v.as_str())
         .unwrap_or("scene")
         .to_ascii_lowercase();
+    // Unknown types are normalized to "scene" at scan time (the frontend type union is
+    // closed; an arbitrary string breaks its label/search records).
+    let raw_type = match raw_type.as_str() {
+        "scene" | "video" | "web" | "application" => raw_type,
+        _ => "scene".to_string(),
+    };
     // `preview` comes from downloaded content, so keep it inside the item folder.
     let preview_rel = project_json
         .get("preview")
@@ -245,13 +264,24 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
 
     let bytes = compute_dir_size(dir_path);
     let windows_only = raw_type == "application";
+    // Canonical containment for an existing preview file (a symlinked component must not be
+    // able to point the preview outside the item folder); a missing preview keeps the
+    // lexical path, which the display layer already tolerates.
+    let preview_candidate = dir_path.join(preview_rel);
+    let preview_path = match preview_candidate.canonicalize() {
+        Ok(real) => match dir_path.canonicalize() {
+            Ok(real_dir) if real.starts_with(&real_dir) => real.to_string_lossy().into_owned(),
+            _ => dir_path.join("preview.jpg").to_string_lossy().into_owned(),
+        },
+        Err(_) => preview_candidate.to_string_lossy().into_owned(),
+    };
 
     Some(DiscoveredWorkshopWallpaper {
         wallpaper_id: format!("workshop:{folder_name}"),
         workshop_id: folder_name.to_string(),
         title,
         r#type: raw_type,
-        preview_path: dir_path.join(preview_rel).to_string_lossy().into_owned(),
+        preview_path,
         install_dir: dir_path.to_string_lossy().into_owned(),
         bytes,
         audio_reactive,
@@ -261,19 +291,39 @@ pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWor
 }
 
 fn compute_dir_size(dir: &Path) -> u64 {
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(dir) {
+    // Symlink-safe bounded walk (like every other walker in this codebase): decide via
+    // DirEntry::file_type (never follows links), skip links, cap entries and depth so a
+    // cyclic link or huge outside tree cannot hang the scan.
+    fn walk(dir: &Path, depth: usize, seen: &mut usize) -> u64 {
+        if depth > 32 {
+            return 0;
+        }
+        let mut total = 0u64;
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
         for e in entries.flatten() {
-            if let Ok(meta) = e.metadata() {
-                if meta.is_file() {
-                    total += meta.len();
-                } else if meta.is_dir() {
-                    total += compute_dir_size(&e.path());
+            *seen += 1;
+            if *seen > 20_000 {
+                return total;
+            }
+            let Ok(kind) = e.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_file() {
+                if let Ok(meta) = e.metadata() {
+                    total = total.saturating_add(meta.len());
                 }
+            } else if kind.is_dir() {
+                total = total.saturating_add(walk(&e.path(), depth + 1, seen));
             }
         }
+        total
     }
-    total
+    walk(dir, 0, &mut 0)
 }
 
 /// Returns the `project.json` paths affected by a filesystem event (create, modify, remove).
@@ -281,12 +331,18 @@ pub fn workshop_event_paths(event: &Event) -> Vec<PathBuf> {
     if matches!(event.kind, EventKind::Access(_)) {
         return Vec::new();
     }
-    event
-        .paths
-        .iter()
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("project.json"))
-        .cloned()
-        .collect()
+    let mut out = Vec::new();
+    for p in &event.paths {
+        if p.file_name().and_then(|n| n.to_str()) == Some("project.json") {
+            out.push(p.clone());
+        } else if p.extension().is_none() {
+            // A directory event (item folder renamed/removed/created) carries the folder
+            // path, not its child: expand to the folder's project.json candidate (the
+            // caller re-syncs whether or not it still exists).
+            out.push(p.join("project.json"));
+        }
+    }
+    out
 }
 
 /// Quiet period after the last event on a path before it is reported.

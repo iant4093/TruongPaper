@@ -175,11 +175,41 @@ impl UniversalAdjustments {
     pub fn from_stored_json(raw: &str, default_fit: IpcFitMode) -> Self {
         let mut value: Value = serde_json::from_str(raw).unwrap_or(Value::Object(Map::new()));
         if let Some(obj) = value.as_object_mut() {
-            if !obj.contains_key("fitMode") {
+            let fit_ok = obj.get("fitMode").is_some_and(|v| {
+                v.as_str()
+                    .is_some_and(|s| FitMode::from_setting_str(s).is_some())
+            });
+            if !fit_ok {
                 obj.insert(
                     "fitMode".into(),
                     serde_json::to_value(default_fit).unwrap_or(Value::Null),
                 );
+            }
+            // One mistyped field must not discard every other stored adjustment: drop
+            // non-number/non-finite numeric fields and non-bool `muted` individually so their
+            // serde defaults fill in.
+            for key in [
+                "volume",
+                "audioSensitivity",
+                "playbackSpeed",
+                "zoom",
+                "offsetX",
+                "offsetY",
+                "brightness",
+                "contrast",
+                "saturation",
+                "hueShift",
+            ] {
+                let bad = obj.get(key).is_some_and(|v| {
+                    !v.as_f64()
+                        .is_some_and(|n| n.is_finite() && n.abs() <= f32::MAX as f64)
+                });
+                if bad {
+                    obj.remove(key);
+                }
+            }
+            if obj.get("muted").is_some_and(|v| !v.is_boolean()) {
+                obj.remove("muted");
             }
         }
         serde_json::from_value::<Self>(value)
@@ -283,6 +313,13 @@ pub struct MonitorInfo {
     pub is_primary: bool,
     pub is_portrait: bool,
     pub user_paused: bool,
+    /// Smart Pause policy state (`'playing' | 'paused_fullscreen' | 'paused_maximized' |
+    /// 'paused_battery' | 'paused_display_sleep'` — the same strings as
+    /// `policy://state-changed`), so the frontend can seed its initial policy badge from
+    /// `monitors_list` instead of waiting for the first transition event (events emitted
+    /// before the frontend subscribes are lost, and a monitor's first sighting is seeded
+    /// silently on the backend).
+    pub policy_state: String,
     pub active_source: WallpaperSource,
     pub active_wallpaper_id: Option<String>,
     /// Per-display output volume `0..=1` (multiplies the wallpaper's own volume).
@@ -400,14 +437,21 @@ pub struct PolicyStatePayload {
 /// Accepts only the scalar property value types allowed by `monitor_update_property`.
 pub fn validate_property_update(prop_key: &str, prop_value: &Value) -> Result<(), String> {
     let key = prop_key.trim();
-    if key.is_empty() || key.len() > 128 {
+    if key.is_empty() || key.chars().count() > 128 {
         return Err("Property key must be 1-128 characters".into());
     }
     match prop_value {
-        Value::String(s) if s.len() <= 4096 => Ok(()),
+        Value::String(s) if s.chars().count() <= 4096 => Ok(()),
         Value::String(_) => Err("Property value is too long".into()),
         Value::Bool(_) => Ok(()),
-        Value::Number(n) if n.as_f64().is_some_and(f64::is_finite) => Ok(()),
+        // Bound scene values are deserialized as f32 downstream, so a finite f64 beyond
+        // f32::MAX (which would become ±inf there) is rejected too.
+        Value::Number(n)
+            if n.as_f64()
+                .is_some_and(|v| v.is_finite() && v.abs() <= f32::MAX as f64) =>
+        {
+            Ok(())
+        }
         _ => Err("Property value must be a string, number or boolean".into()),
     }
 }

@@ -8,6 +8,8 @@ import { OFFLINE_NOTICE, formatBytes, photoAlbumTitle, photoPreviewSrc, safeAlbu
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
 import type { WallpaperSource } from '../types/ipc';
 import { LoadErrorCard } from '../components/LoadErrorCard';
+import { UntrustedApplicationPrompt } from '../components/Feedback';
+import { CancelledError } from '../store/feedback';
 
 export const TrayApp: React.FC = () => {
   const initAppListeners = useAppStore((s) => s.initAppListeners);
@@ -30,7 +32,11 @@ export const TrayApp: React.FC = () => {
   const [actionError, setActionError] = useState<string | null>(null);
   const run = (action: () => Promise<unknown>) => {
     setActionError(null);
-    action().catch((error) => setActionError(String(error)));
+    action().catch((error) => {
+      // A parked untrusted-Application prompt (rendered below) owns that outcome;
+      // showing "CancelledError" here would be noise next to the dialog.
+      if (!(error instanceof CancelledError)) setActionError(String(error));
+    });
   };
 
   useEffect(() => {
@@ -246,6 +252,10 @@ export const TrayApp: React.FC = () => {
           )}
         </div>
       )}
+
+      {/* A tray-initiated apply of an untrusted Application wallpaper parks in the
+          store; without this prompt surface it would silently do nothing. */}
+      <UntrustedApplicationPrompt />
     </div>
   );
 };

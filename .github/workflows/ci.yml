@@ -104,7 +104,12 @@ jobs:
           TRUONGPAPER_SMOKE_PROBE: "1"
         run: cargo run --example wallpaper_smoke
 
-      - name: Build installers
+      # Signing secrets are never exposed to pull_request runs (including forks,
+      # where GitHub withholds them, and same-repo PRs). PRs build unsigned
+      # installers; pushes to main and manual workflow_dispatch (tag-style
+      # releases) keep the signed path below.
+      - name: Build installers (signed updater archives)
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -112,10 +117,20 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           BUNDLES: ${{ matrix.bundles }}
         run: |
-          # Signed updater archives need the private key (absent on fork PRs).
+          # Signed updater archives need the private key (absent on fork pushes).
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then updater=true; else updater=false; fi
           npx tauri build --bundles "$BUNDLES" \
             --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":$updater}}"
+
+      - name: Build installers (unsigned, pull request)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          npx tauri build --bundles "$BUNDLES" \
+            --config "{\"version\":\"$VERSION\",\"bundle\":{\"createUpdaterArtifacts\":false}}"
 
       - name: Verify bundled Steam downloader starts
         run: node scripts/verify-depotdownloader.mjs

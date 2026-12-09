@@ -96,6 +96,79 @@ fn wallpaper_navigation_allowed(url: &tauri::Url, subframes_possible: bool) -> b
     }
 }
 
+/// `true` only for our own wallpaper origins — the strict form of
+/// [`wallpaper_navigation_allowed`] with no subframe widening. This is the gate for running
+/// backend scripts in a window: a top-level navigation to any other origin (possible on
+/// WKWebView, whose navigation callback cannot tell embedded frames from the main frame)
+/// must never receive property/audio dispatches meant for the wallpaper page.
+fn wallpaper_origin_allowed(url: &tauri::Url) -> bool {
+    match url.scheme() {
+        "wpe" => url.host_str() == Some("localhost"),
+        "http" | "https" => url.host_str() == Some("wpe.localhost"),
+        _ => false,
+    }
+}
+
+/// JS condition mirroring [`wallpaper_origin_allowed`] at the page itself. Checked via
+/// `location.protocol`/`host` rather than `location.origin`, which is opaque (`null`) for
+/// custom schemes in some engines.
+const WALLPAPER_ORIGIN_JS: &str = "((location.protocol === 'wpe:' && location.host === 'localhost') || ((location.protocol === 'http:' || location.protocol === 'https:') && location.host === 'wpe.localhost'))";
+
+/// Wraps a backend script so it executes only on a wallpaper origin. This is the
+/// enforcement point that travels with the script itself: even if a stale/foreign document
+/// is current when the script arrives, it evaluates to a no-op there. All scripts sent to
+/// wallpaper windows are plain statements, so block-wrapping is safe.
+pub fn guarded_script(js: &str) -> String {
+    format!("if ({WALLPAPER_ORIGIN_JS}) {{ {js} }}")
+}
+
+static NEXT_READY_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A fresh, unguessable-enough token for one window's page-load handshake (hex only, so it
+/// can be embedded in JS/URL text verbatim).
+fn next_ready_token() -> String {
+    let n = NEXT_READY_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{:x}{:x}{:x}",
+        std::process::id(),
+        nanos,
+        n.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    )
+}
+
+/// Initialization script (macOS) replacing the stage script's `__truongpaper_signal_ready`
+/// with a token-carrying version of the same double-animation-frame signal. The stage file
+/// itself is shared and tokenless; wrapping it here keeps the ready navigation tied to this
+/// window's build, so a stale document's leftover signal cannot complete a later load.
+fn ready_token_script(token: &str) -> String {
+    format!(
+        "(() => {{ let scheduled = false; window.__truongpaper_signal_ready = () => {{ \
+         if (scheduled) return; scheduled = true; \
+         const send = () => {{ window.location.href = 'wpe://localhost/__truongpaper_ready__?t={token}'; }}; \
+         requestAnimationFrame(() => requestAnimationFrame(send)); setTimeout(send, 200); }}; }})();"
+    )
+}
+
+/// `true` for the ready-signal path on our origin, with or without a valid token. Such
+/// navigations are always cancelled (they are a handshake, not a page); only
+/// [`is_ready_signal`] additionally completes the handshake.
+fn is_ready_path(url: &tauri::Url) -> bool {
+    url.scheme() == "wpe"
+        && url.host_str() == Some("localhost")
+        && url.path() == "/__truongpaper_ready__"
+}
+
+/// `true` when `url` is this build's ready signal: our ready path carrying `token`.
+fn is_ready_signal(url: &tauri::Url, token: &str) -> bool {
+    url.scheme() == "wpe"
+        && url.host_str() == Some("localhost")
+        && url.path() == "/__truongpaper_ready__"
+        && url.query_pairs().any(|(k, v)| k == "t" && v == token)
+}
+
 pub fn web_volume_script(volume: f32, muted: bool) -> String {
     let level = if muted || !volume.is_finite() {
         0.0
@@ -462,11 +535,28 @@ pub fn bridge_wait(live_pages: bool, has_windows: bool) -> Duration {
 static WINDOWS: LazyLock<Mutex<HashMap<String, WebWindow>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Runs `js` in `window` only when the window is on a wallpaper origin: the Rust-side
+/// check drops the common stale-page case outright, and [`guarded_script`] re-checks at
+/// the page itself (covering the race between the check and execution, and any platform
+/// whose `url()` lookup fails — a failed lookup falls through to the in-page guard only).
+fn eval_window(window: &tauri::WebviewWindow, js: &str) {
+    if let Ok(url) = window.url() {
+        if !wallpaper_origin_allowed(&url) {
+            tracing::debug!(
+                "not evaluating on {}: not a wallpaper origin ({url})",
+                window.label()
+            );
+            return;
+        }
+    }
+    if let Err(err) = window.eval(guarded_script(js)) {
+        tracing::debug!("eval on {} failed: {err}", window.label());
+    }
+}
+
 fn eval(app: &AppHandle, label: &str, js: &str) {
     if let Some(window) = app.get_webview_window(label) {
-        if let Err(err) = window.eval(js) {
-            tracing::debug!("eval on {label} failed: {err}");
-        }
+        eval_window(&window, js);
     }
 }
 
@@ -563,9 +653,20 @@ pub async fn show(
     let page_loaded = loaded.clone();
     #[cfg(target_os = "macos")]
     let kind = spec.kind;
+    #[cfg(target_os = "macos")]
+    let ready_token = next_ready_token();
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::CustomProtocol(url))
         // Wallpaper pages are untrusted: no popups or extra windows.
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        // Deny every permission prompt (camera/mic/geolocation/notifications/…) instead of
+        // letting the platform ask the user or use a persisted grant silently. Note the
+        // documented limit: a permission the user already allowed persistently in this
+        // webview's data directory bypasses the handler — the handler is still the deny
+        // path for every new request.
+        .on_permission_request(|_, _| tauri::webview::PermissionResponse::Deny)
+        // No downloads: a wallpaper page must never escape into a download manager or a
+        // file of its choosing on disk (`false` cancels the download on Requested).
+        .on_download(|_, _| false)
         .title("TruongPaper Wallpaper")
         .decorations(false)
         .skip_taskbar(true)
@@ -579,22 +680,32 @@ pub async fn show(
             if payload.event() != tauri::webview::PageLoadEvent::Finished {
                 return;
             }
+            // A finished load on a foreign origin is not our wallpaper page (top-level
+            // navigation away, stale document): it gets no load scripts, no ready signal,
+            // and the bridge never marks the window loaded for it.
+            if !wallpaper_origin_allowed(payload.url()) {
+                tracing::debug!(
+                    "page load on {} finished off-origin ({}); not dispatching",
+                    window.label(),
+                    payload.url()
+                );
+                return;
+            }
             page_loaded.store(true, Ordering::Release);
             if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
                 w.loaded = true;
-                // The bridge re-sends the pause state for the fresh page.
+                // The bridge re-sends the pause and audio state for the fresh page.
                 w.paused_sent = None;
+                w.audio_sent = None;
                 w.os_suspended = false;
             }
             wake_bridge();
             for js in &load_scripts {
-                if let Err(err) = window.eval(js) {
-                    tracing::debug!("initial script on {}: {err}", window.label());
-                }
+                eval_window(&window, js);
             }
             #[cfg(target_os = "macos")]
             if kind == WebviewKind::Web {
-                let _ = window.eval("window.__truongpaper_signal_ready?.()");
+                eval_window(&window, "window.__truongpaper_signal_ready?.()");
             }
         });
     #[cfg(target_os = "macos")]
@@ -602,16 +713,21 @@ pub async fn show(
     #[cfg(target_os = "macos")]
     {
         let ready_sender = Mutex::new(Some(ready_sender));
+        let nav_token = ready_token.clone();
         builder = builder
             .transparent(true)
             .initialization_script(STAGE_SCRIPT)
+            // After the stage script: swaps its tokenless ready signal for this build's
+            // token-carrying one (see `ready_token_script`).
+            .initialization_script(ready_token_script(&ready_token))
             .on_navigation(move |url| {
-                if url.scheme() == "wpe"
-                    && url.host_str() == Some("localhost")
-                    && url.path() == "/__truongpaper_ready__"
-                {
-                    if let Some(sender) = ready_sender.lock().take() {
-                        let _ = sender.send(());
+                if is_ready_path(url) {
+                    // Always cancel the handshake navigation; only this build's token
+                    // completes it, so a stale page's signal cannot ready a later load.
+                    if is_ready_signal(url, &nav_token) {
+                        if let Some(sender) = ready_sender.lock().take() {
+                            let _ = sender.send(());
+                        }
                     }
                     return false;
                 }
@@ -624,9 +740,12 @@ pub async fn show(
         builder = builder.on_navigation(|url| wallpaper_navigation_allowed(url, false));
     }
     if spec.kind == WebviewKind::Web {
-        builder = builder
-            .initialization_script(WEB_PLAYBACK_PRELOAD_JS)
-            .initialization_script(truongpaper_platform::WEB_WALLPAPER_PRELOAD_JS);
+        // One combined, origin-guarded initialization script: the preload hooks must never
+        // install on a foreign page the window navigated to (see `guarded_script`).
+        builder = builder.initialization_script(guarded_script(&format!(
+            "{WEB_PLAYBACK_PRELOAD_JS}\n{}",
+            truongpaper_platform::WEB_WALLPAPER_PRELOAD_JS
+        )));
     }
     #[cfg(target_os = "windows")]
     {
@@ -987,7 +1106,13 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
                 continue;
             }
             // SAFETY: as above.
-            if unsafe { truongpaper_platform::win_desktop::keep_over_monitor(hwnd, rect) } {
+            if unsafe {
+                truongpaper_platform::win_desktop::keep_over_monitor(
+                    hwnd,
+                    desktop.as_ref().map(|d| &d.0),
+                    rect,
+                )
+            } {
                 tracing::info!("wallpaper window {label} had moved off its display; moved back");
             }
         }
@@ -1334,6 +1459,57 @@ mod tests {
         ] {
             assert!(!wallpaper_navigation_allowed(&url(bad), true), "{bad}");
         }
+    }
+
+    #[test]
+    fn eval_origin_is_strict_and_scripts_are_guarded() {
+        let url = |s: &str| tauri::Url::parse(s).unwrap();
+        for ok in [
+            "wpe://localhost/index.html",
+            "http://wpe.localhost/index.html",
+            "https://wpe.localhost/a/b.html",
+        ] {
+            assert!(wallpaper_origin_allowed(&url(ok)), "{ok}");
+        }
+        for bad in [
+            "https://example.com/",
+            "http://wpe.localhost.evil.example/",
+            "wpe://evil/index.html",
+            "wpe://localhost@evil/x",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+            "about:blank",
+        ] {
+            assert!(!wallpaper_origin_allowed(&url(bad)), "{bad}");
+        }
+        // Ready handshake needs this build's token on our origin.
+        let token = next_ready_token();
+        assert!(is_ready_path(&url("wpe://localhost/__truongpaper_ready__")));
+        assert!(is_ready_signal(
+            &url(&format!("wpe://localhost/__truongpaper_ready__?t={token}")),
+            &token
+        ));
+        assert!(!is_ready_signal(
+            &url("wpe://localhost/__truongpaper_ready__"),
+            &token
+        ));
+        assert!(!is_ready_signal(
+            &url("wpe://localhost/__truongpaper_ready__?t=stale-token"),
+            &token
+        ));
+        assert!(!is_ready_path(&url(
+            "https://example.com/__truongpaper_ready__"
+        )));
+        // Tokens are unique per call and JS/URL-safe.
+        let other = next_ready_token();
+        assert_ne!(token, other);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        // Guarded scripts keep the payload verbatim inside the origin block.
+        let guarded = guarded_script("window.__x?.(1);");
+        assert!(guarded.starts_with("if (((location.protocol === 'wpe:'"));
+        assert!(guarded.contains("window.__x?.(1);"));
+        assert!(guarded.trim_end().ends_with('}'));
+        assert!(ready_token_script(&token).contains(&format!("?t={token}")));
     }
 
     #[test]

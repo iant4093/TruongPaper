@@ -39,6 +39,14 @@ pub(crate) fn new_budget() -> Arc<AtomicUsize> {
     Arc::new(AtomicUsize::new(MAX_TREE_INSTANCES))
 }
 
+fn finite_or_zero(v: Vec3) -> Vec3 {
+    if v.is_finite() {
+        v
+    } else {
+        Vec3::ZERO
+    }
+}
+
 /// One taken slot of the tree budget; the slot is returned when the instance is dropped.
 struct BudgetSlot(Arc<AtomicUsize>);
 
@@ -106,8 +114,13 @@ impl ParticleSystemInstance {
         let mut inst = ParticleSystemInstance::new_unwarmed(Arc::clone(file));
         static NEXT_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         inst.instance_seed = NEXT_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        inst.anchor = anchor;
-        inst.draw_scale = self.draw_scale * spec.scale.x;
+        inst.anchor = finite_or_zero(anchor);
+        let scale = self.draw_scale * spec.scale.x;
+        inst.draw_scale = if scale.is_finite() {
+            scale
+        } else {
+            self.draw_scale
+        };
         inst.overrides = self.overrides;
         inst.budget = self.budget.clone();
         if burst {
@@ -150,7 +163,7 @@ impl ParticleSystemInstance {
                         }
                     }
                     if let Some(first) = g.instances.first_mut() {
-                        first.inst.anchor = self.anchor + spec.origin;
+                        first.inst.anchor = finite_or_zero(self.anchor + spec.origin);
                     }
                 }
                 ParticleChildKind::EventFollow => {
@@ -169,7 +182,7 @@ impl ParticleSystemInstance {
                                 } else {
                                     self.anchor + p.position
                                 };
-                                ci.inst.anchor = pos + spec.origin;
+                                ci.inst.anchor = finite_or_zero(pos + spec.origin);
                             }
                             None => {
                                 ci.orphan = true;
@@ -289,7 +302,12 @@ impl ParticleSystemInstance {
                         s,
                     )
                 } else {
-                    let t = (norm_age * self.spec.sequence_multiplier).rem_euclid(1.0);
+                    let seq = if self.spec.sequence_multiplier.is_finite() {
+                        self.spec.sequence_multiplier
+                    } else {
+                        1.0
+                    };
+                    let t = (norm_age * seq).rem_euclid(1.0);
                     (((t * n as f32) as usize).min(n - 1), s)
                 }
             });
@@ -800,6 +818,24 @@ mod tests {
         sys.step(0.01, Vec3::ZERO);
         assert!(sys.particles.iter().all(|p| p.position.is_finite()));
     }
+    #[test]
+    fn non_finite_child_scale_keeps_parent_draw_scale() {
+        let mut root = parse(
+            r#"{"maxcount":1,"children":[{"name":"s.json","type":"static","scale":"2 2 2"}]}"#,
+        );
+        root.resolve_children(&|p| {
+            (p == "s.json")
+                .then(|| r#"{"maxcount":1,"operator":[{"name":"movement"}]}"#.to_string())
+        });
+        root.children[0].scale.x = f32::NAN;
+        root.children[0].origin = Vec3::splat(f32::INFINITY);
+        let mut sys = ParticleSystemInstance::new(root);
+        sys.step(0.05, Vec3::ZERO);
+        let child = &sys.groups[0].instances[0].inst;
+        assert_eq!(child.draw_scale, 1.0);
+        assert_eq!(child.anchor, Vec3::ZERO);
+    }
+
     #[test]
     fn child_instances_share_the_parsed_file() {
         let mut root = parse(r#"{"maxcount":1,"children":[{"name":"s.json","type":"static"}]}"#);

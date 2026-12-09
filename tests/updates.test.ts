@@ -153,11 +153,77 @@ describe('services/updates', () => {
     const update = fakeUpdate();
     checkMock.mockResolvedValue(update);
     await m.checkForUpdate();
-    invokeMock.mockResolvedValue(undefined);
+    const order: string[] = [];
+    messageMock.mockImplementationOnce(async () => { order.push('message'); });
+    invokeMock.mockImplementation(async (cmd: string) => { order.push(cmd); });
     update.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
     await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
     expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
+    // Relaunching exits this process, so the dialog must be shown first.
+    expect(order.indexOf('message')).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf('message')).toBeLessThan(order.indexOf('restart_app_after_update'));
+  });
+
+  it('shares a single in-flight check instead of racing two checks', async () => {
+    const m = await freshModule();
+    const seen: Array<{ version: string } | null> = [];
+    m.onUpdateChange((u) => seen.push(u));
+    let resolveCheck!: (u: unknown) => void;
+    checkMock.mockImplementationOnce(() => new Promise((resolve) => { resolveCheck = resolve; }));
+    const first = m.checkForUpdate();
+    const second = m.checkForUpdate();
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    const update = fakeUpdate();
+    update.version = '1.2.0';
+    resolveCheck(update);
+    await expect(first).resolves.toMatchObject({ version: '1.2.0' });
+    await expect(second).resolves.toMatchObject({ version: '1.2.0' });
+    expect(m.availableUpdate()).toMatchObject({ version: '1.2.0' });
+    expect(seen).toEqual([expect.objectContaining({ version: '1.2.0' })]);
+    // Once settled, the next call checks again (single-flight does not stick).
+    checkMock.mockResolvedValueOnce(null);
+    await expect(m.checkForUpdate()).resolves.toBeNull();
+    expect(checkMock).toHaveBeenCalledTimes(2);
+    expect(m.availableUpdate()).toBeNull();
+  });
+
+  it('installs the update it downloaded even if a newer check replaces the pending one', async () => {
+    const m = await freshModule();
+    const downloaded = fakeUpdate();
+    checkMock.mockResolvedValueOnce(downloaded);
+    await m.checkForUpdate();
+    let releaseDownload!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+    downloaded.download.mockImplementation(() => gate);
+    const installing = m.installUpdate(() => {});
+    const newer = fakeUpdate();
+    newer.version = '1.2.0';
+    checkMock.mockResolvedValueOnce(newer);
+    await m.checkForUpdate();
+    expect(m.availableUpdate()?.version).toBe('1.2.0');
+    releaseDownload();
+    await installing;
+    expect(downloaded.install).toHaveBeenCalledTimes(1);
+    expect(newer.install).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
+  });
+
+  it('does not install or restart twice when install is started while one is in flight', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    let releaseDownload!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+    update.download.mockImplementation(() => gate);
+    const first = m.installUpdate(() => {});
+    const second = m.installUpdate(() => {});
+    releaseDownload();
+    await Promise.allSettled([first, second]);
+    expect(update.download).toHaveBeenCalledTimes(1);
+    expect(update.install).toHaveBeenCalledTimes(1);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
   });
 
   it('does not relaunch when macOS could not put the previous app back', async () => {

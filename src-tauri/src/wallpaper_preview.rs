@@ -17,6 +17,13 @@ pub const SCHEME: &str = "wallpaper-preview";
 const PREVIEW_EDGE: u32 = 512;
 /// Larger sources are refused rather than decoded.
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+/// Ceiling for one generated preview (a 512 px JPEG at quality 82 is far below this; anything
+/// larger is not one of ours or is corrupt, and is regenerated/refused instead of served).
+const MAX_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
+/// On-disk cache bounds: oldest previews are evicted past these limits, so the cache folder
+/// cannot grow without bound as wallpapers come and go (deleted ids included).
+const MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CACHE_FILES: usize = 2048;
 static GENERATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// What `serve` needs from the app state.
@@ -44,16 +51,46 @@ pub async fn serve(ctx: Option<PreviewContext>, request: Request<Vec<u8>>) -> Re
         return empty(StatusCode::NOT_FOUND);
     };
     match load(&ctx.cache_dir, &id, &install_dir, &preview).await {
-        Ok(bytes) => Response::builder()
-            .header(header::CONTENT_TYPE, "image/jpeg")
-            .header(header::CACHE_CONTROL, "private, max-age=3600")
-            .body(bytes)
-            .expect("valid preview response"),
+        Ok(loaded) => {
+            // `no-cache` + ETag: the fingerprint changes with the source, so after a
+            // wallpaper update the client revalidates (a cheap 304 when nothing changed)
+            // instead of showing a stale tile from `max-age` until it expires.
+            let if_none_match = request
+                .headers()
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok());
+            if if_none_match_matches(if_none_match, &loaded.etag) {
+                return Response::builder()
+                    .status(StatusCode::NOT_MODIFIED)
+                    .header(header::ETAG, loaded.etag.as_str())
+                    .header(header::CACHE_CONTROL, "private, no-cache")
+                    .body(Vec::new())
+                    .expect("valid preview response");
+            }
+            Response::builder()
+                .header(header::CONTENT_TYPE, "image/jpeg")
+                .header(header::CACHE_CONTROL, "private, no-cache")
+                .header(header::ETAG, loaded.etag.as_str())
+                .body(loaded.bytes)
+                .expect("valid preview response")
+        }
         Err(error) => {
             tracing::debug!("wallpaper preview unavailable for {id}: {error}");
             empty(StatusCode::NOT_FOUND)
         }
     }
+}
+
+/// `true` when an `If-None-Match` value (single tag, weak tag, list, or `*`) covers `etag`.
+fn if_none_match_matches(header_value: Option<&str>, etag: &str) -> bool {
+    let Some(value) = header_value else {
+        return false;
+    };
+    value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate);
+        candidate == "*" || candidate == etag
+    })
 }
 
 fn empty(status: StatusCode) -> Response<Vec<u8>> {
@@ -80,14 +117,39 @@ fn percent_decode(raw: &str) -> Result<String, ()> {
     String::from_utf8(out).map_err(|_| ())
 }
 
-/// Stable cache file name for a wallpaper id (FNV-1a, so ids never reach the file system).
-fn cache_file(cache_dir: &Path, id: &str) -> PathBuf {
+fn fnv1a(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in id.bytes() {
+    for byte in text.bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    cache_dir.join(format!("{hash:016x}.jpg"))
+    hash
+}
+
+/// Stable cache file name for a key (FNV-1a, so ids and paths never reach the file system).
+fn cache_file(cache_dir: &Path, key: &str) -> PathBuf {
+    cache_dir.join(format!("{:016x}.jpg", fnv1a(key)))
+}
+
+/// What identifies one version of a wallpaper's preview source: its canonical path, size and
+/// modification time. A replaced, resized or relocated preview yields a different
+/// fingerprint — and therefore a different cache file and ETag — even when the replacement
+/// kept the old file's mtime (as a timestamp-preserving copy would).
+fn preview_fingerprint(source: &Path, len: u64, modified: SystemTime) -> String {
+    let nanos = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{}|{len}|{nanos}", source.display())
+}
+
+/// Strong ETag for a fingerprint.
+fn etag_for(fingerprint: &str) -> String {
+    format!("\"{:016x}\"", fnv1a(fingerprint))
+}
+
+struct LoadedPreview {
+    bytes: Vec<u8>,
+    etag: String,
 }
 
 async fn load(
@@ -95,7 +157,7 @@ async fn load(
     id: &str,
     install_dir: &Path,
     preview: &Path,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<LoadedPreview> {
     let root = tokio::fs::canonicalize(install_dir).await?;
     let source = tokio::fs::canonicalize(preview).await?;
     anyhow::ensure!(
@@ -105,37 +167,106 @@ async fn load(
     let meta = tokio::fs::metadata(&source).await?;
     anyhow::ensure!(meta.len() <= MAX_SOURCE_BYTES, "preview file is too large");
     let modified = meta.modified()?;
-    let cached = cache_file(cache_dir, id);
+    let fingerprint = preview_fingerprint(&source, meta.len(), modified);
+    let etag = etag_for(&fingerprint);
+    // Keyed by id + fingerprint: an updated source misses this file and regenerates, instead
+    // of the old `cached_mtime >= source_modified` guess serving the stale JPEG forever
+    // when the update preserved timestamps.
+    let cached = cache_file(cache_dir, &format!("{id}\0{fingerprint}"));
     if let Some(bytes) = fresh(&cached, modified).await {
-        return Ok(bytes);
+        return Ok(LoadedPreview { bytes, etag });
     }
     // One decode at a time keeps a burst of new tiles from spiking memory.
     let _one = GENERATE.lock().await;
     if let Some(bytes) = fresh(&cached, modified).await {
-        return Ok(bytes);
+        return Ok(LoadedPreview { bytes, etag });
     }
     let cache_dir = cache_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    let written = cached.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
         let bytes = encode(&source)?;
         std::fs::create_dir_all(&cache_dir)?;
-        let temp = cached.with_extension("part");
+        let temp = written.with_extension("part");
         if std::fs::write(&temp, &bytes)
-            .and_then(|()| std::fs::rename(&temp, &cached))
-            .is_err()
+            .and_then(|()| std::fs::rename(&temp, &written))
+            .is_ok()
         {
+            evict_cache_dir(&cache_dir, &written);
+        } else {
             let _ = std::fs::remove_file(&temp);
         }
         Ok(bytes)
     })
-    .await?
+    .await??;
+    Ok(LoadedPreview { bytes, etag })
 }
 
 async fn fresh(path: &Path, source_modified: SystemTime) -> Option<Vec<u8>> {
     let meta = tokio::fs::symlink_metadata(path).await.ok()?;
-    if meta.is_file() && meta.modified().ok()? >= source_modified {
+    if !meta.is_file() || meta.len() > MAX_PREVIEW_BYTES {
+        return None;
+    }
+    if meta.modified().ok()? >= source_modified {
         return tokio::fs::read(path).await.ok();
     }
     None
+}
+
+/// Oldest-first eviction plan for `(path, size, modified)` entries over both bounds.
+/// `keep` (the preview just written) is never evicted.
+fn plan_evictions(
+    entries: &[(PathBuf, u64, SystemTime)],
+    max_bytes: u64,
+    max_files: usize,
+    keep: &Path,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<&(PathBuf, u64, SystemTime)> =
+        entries.iter().filter(|(p, _, _)| p != keep).collect();
+    candidates.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut total: u64 = entries.iter().map(|(_, size, _)| size).sum();
+    let mut count = entries.len();
+    let mut evict = Vec::new();
+    for (path, size, _) in candidates {
+        if total <= max_bytes && count <= max_files {
+            break;
+        }
+        evict.push(path.clone());
+        total = total.saturating_sub(*size);
+        count -= 1;
+    }
+    evict
+}
+
+/// Bounds the on-disk cache: serves the eviction plan for everything in `cache_dir` and
+/// removes any stale `.part` temp files a crashed generation left behind. Runs under the
+/// caller's generation lock, so no writer is active when `.part` files are swept.
+fn evict_cache_dir(cache_dir: &Path, keep: &Path) {
+    evict_cache_dir_with_limits(cache_dir, keep, MAX_CACHE_BYTES, MAX_CACHE_FILES);
+}
+
+fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, max_files: usize) {
+    let mut entries = Vec::new();
+    let Ok(read_dir) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "part") && path != keep {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if path.extension().is_some_and(|e| e == "jpg") {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if meta.is_file() {
+                    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    entries.push((path, meta.len(), modified));
+                }
+            }
+        }
+    }
+    for path in plan_evictions(&entries, max_bytes, max_files, keep) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// First frame, scaled to fit `PREVIEW_EDGE`, as a JPEG.
@@ -155,6 +286,10 @@ fn encode(source: &Path) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 82)
         .encode_image(&image.into_rgb8())?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_PREVIEW_BYTES,
+        "generated preview is too large"
+    );
     Ok(bytes)
 }
 
@@ -179,6 +314,91 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_changes_when_the_source_changes() {
+        let source = Path::new("/wallpapers/1/preview.gif");
+        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let a = preview_fingerprint(source, 1000, at);
+        // Same path, same mtime, different size (a same-timestamp replacement): new key+ETag.
+        let b = preview_fingerprint(source, 2000, at);
+        assert_ne!(a, b);
+        assert_ne!(etag_for(&a), etag_for(&b));
+        assert_ne!(
+            cache_file(Path::new("/c"), &format!("id\0{a}")),
+            cache_file(Path::new("/c"), &format!("id\0{b}"))
+        );
+        // Same fingerprint is stable, and a relocated source differs too.
+        assert_eq!(a, preview_fingerprint(source, 1000, at));
+        assert_ne!(
+            a,
+            preview_fingerprint(Path::new("/wallpapers/2/preview.gif"), 1000, at)
+        );
+    }
+
+    #[test]
+    fn if_none_match_covers_weak_list_and_star_forms() {
+        let etag = etag_for("fp");
+        assert!(if_none_match_matches(Some(&etag), &etag));
+        assert!(if_none_match_matches(Some(&format!("W/{etag}")), &etag));
+        assert!(if_none_match_matches(
+            Some(&format!("\"other\", {etag}")),
+            &etag
+        ));
+        assert!(if_none_match_matches(Some("*"), &etag));
+        assert!(!if_none_match_matches(Some("\"other\""), &etag));
+        assert!(!if_none_match_matches(None, &etag));
+    }
+
+    #[test]
+    fn eviction_takes_oldest_first_and_never_the_kept_file() {
+        let dir = Path::new("/c");
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let entries = vec![
+            (dir.join("newest.jpg"), 100, at(30)),
+            (dir.join("oldest.jpg"), 100, at(10)),
+            (dir.join("middle.jpg"), 100, at(20)),
+        ];
+        // Byte bound: 300 > 250 keeps evicting oldest until under it (newest is `keep`).
+        assert_eq!(
+            plan_evictions(&entries, 250, 100, dir.join("newest.jpg").as_path()),
+            vec![dir.join("oldest.jpg")]
+        );
+        assert_eq!(
+            plan_evictions(&entries, 150, 100, dir.join("newest.jpg").as_path()),
+            vec![dir.join("oldest.jpg"), dir.join("middle.jpg")]
+        );
+        // File-count bound behaves the same.
+        assert_eq!(
+            plan_evictions(&entries, u64::MAX, 2, dir.join("newest.jpg").as_path()),
+            vec![dir.join("oldest.jpg")]
+        );
+        // Within both bounds nothing goes.
+        assert!(plan_evictions(&entries, 300, 3, dir.join("newest.jpg").as_path()).is_empty());
+    }
+
+    #[test]
+    fn eviction_removes_oldest_previews_and_stale_parts_on_disk() {
+        let dir =
+            std::env::temp_dir().join(format!("tp-wallpaper-preview-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            std::fs::write(dir.join(name), vec![0u8; 100]).unwrap();
+        }
+        std::fs::write(dir.join("a.part"), b"stale").unwrap();
+        // Keep c.jpg (newest by name here; mtimes may tie, so make the intent robust by
+        // keeping the file the byte bound would otherwise reach last).
+        evict_cache_dir_with_limits(&dir, &dir.join("c.jpg"), 150, 100);
+        assert!(dir.join("c.jpg").is_file(), "kept preview survives");
+        assert!(!dir.join("a.part").exists(), "stale temp swept");
+        let remaining = std::fs::read_dir(&dir).unwrap().count();
+        assert!(
+            remaining <= 2,
+            "bounded to the byte limit, got {remaining} files"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn encodes_a_small_still_from_a_large_image() {
         let dir = std::env::temp_dir().join(format!("tp-wallpaper-preview-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -187,6 +407,7 @@ mod tests {
             .save(&source)
             .unwrap();
         let bytes = encode(&source).unwrap();
+        assert!(bytes.len() as u64 <= MAX_PREVIEW_BYTES);
         let out = image::load_from_memory(&bytes).unwrap();
         assert_eq!((out.width(), out.height()), (512, 256));
         let _ = std::fs::remove_dir_all(&dir);

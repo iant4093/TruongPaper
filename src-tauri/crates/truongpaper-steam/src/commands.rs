@@ -20,14 +20,35 @@ fn s(v: impl Into<String>) -> String {
 
 fn validate_username(user: &str) -> Result<&str> {
     let user = user.trim();
-    if user.is_empty() || user.starts_with('-') || user.chars().any(char::is_whitespace) {
+    // Control/format characters (ESC, NUL, bidi overrides U+202A-202E, zero-width chars) can
+    // spoof DepotDownloader's prompt/log display or fail argv construction: reject them too.
+    let bad_char = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+            )
+    };
+    if user.is_empty()
+        || user.starts_with('-')
+        || user.chars().any(|c| c.is_whitespace() || bad_char(c))
+    {
         bail!("Invalid Steam account name");
     }
     Ok(user)
 }
 
-fn path_arg(p: &Path) -> String {
-    p.to_string_lossy().into_owned()
+fn path_arg(p: &Path) -> Result<String> {
+    // Lossy conversion would silently point DepotDownloader at a mangled directory; an empty
+    // or leading-dash value would be parsed as a flag by its argv scan. Reject both.
+    let text = p
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("path contains invalid UTF-8: {}", p.display()))?;
+    if text.is_empty() || text.starts_with('-') {
+        bail!("Invalid path argument: {text}");
+    }
+    Ok(text.to_string())
 }
 
 /// `-app 431960 -qr -remember-password -manifest-only`
@@ -94,7 +115,7 @@ pub fn pubfile_download_args(
         s(username),
         s("-remember-password"),
         s("-dir"),
-        path_arg(out_dir),
+        path_arg(out_dir)?,
         s("-max-downloads"),
         s(max_downloads.max(1).to_string()),
     ])
@@ -114,12 +135,12 @@ pub fn core_assets_bootstrap_args(
         s("-depot"),
         s(WALLPAPER_ENGINE_CORE_DEPOT_ID.to_string()),
         s("-filelist"),
-        path_arg(filelist_path),
+        path_arg(filelist_path)?,
         s("-username"),
         s(username),
         s("-remember-password"),
         s("-dir"),
-        path_arg(out_dir),
+        path_arg(out_dir)?,
     ])
 }
 

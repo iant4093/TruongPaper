@@ -66,13 +66,67 @@ fn emit(kind: &'static str, reason: &'static str) {
 
 pub fn start(app: &AppHandle) {
     if APP.set(app.clone()).is_ok() {
+        // Seed the flags from the current OS state first: events only fire on *changes*, so
+        // starting while the display is asleep, the session is locked or remote would
+        // otherwise leave the flags at their defaults until the next transition. Silent: no
+        // `system-power` event and no wake.
+        platform::seed_initial_state();
         platform::start();
     }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::emit;
+    use super::{emit, DISPLAY_ASLEEP, SESSION_LOCKED};
+    use std::ffi::{c_char, c_void};
+    use std::sync::atomic::Ordering;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> *mut c_void;
+        fn CGDisplayIsAsleep(display: u32) -> u8;
+        fn CGMainDisplayID() -> u32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            cstr: *const c_char,
+            encoding: u32,
+        ) -> *mut c_void;
+        fn CFBooleanGetValue(value: *const c_void) -> u8;
+        fn CFRelease(value: *const c_void);
+    }
+
+    /// Seeds the locked/display flags from the current session state (see [`super::start`]).
+    pub fn seed_initial_state() {
+        // SAFETY: plain CoreGraphics/CoreFoundation queries. The dictionary and key are owned
+        // (+1, Copy/create rules) and released here; the value is borrowed (Get rule).
+        unsafe {
+            if CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
+                DISPLAY_ASLEEP.store(true, Ordering::Relaxed);
+            }
+            let dict = CGSessionCopyCurrentDictionary();
+            if !dict.is_null() {
+                // kCFStringEncodingUTF8
+                let key = CFStringCreateWithCString(
+                    std::ptr::null(),
+                    b"CGSSessionScreenIsLocked\0".as_ptr() as *const c_char,
+                    0x0800_0100,
+                );
+                if !key.is_null() {
+                    let value = CFDictionaryGetValue(dict, key);
+                    if !value.is_null() && CFBooleanGetValue(value) != 0 {
+                        SESSION_LOCKED.store(true, Ordering::Relaxed);
+                    }
+                    CFRelease(key);
+                }
+                CFRelease(dict);
+            }
+        }
+    }
     use block2::RcBlock;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
@@ -132,7 +186,8 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::emit;
+    use super::{emit, SESSION_LOCKED};
+    use std::sync::atomic::Ordering;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -159,6 +214,12 @@ mod platform {
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_CONSOLE_CONNECT => {
                 emit("resume", "lock")
             }
+            // A Remote Desktop client connecting hides the console desktop the same way;
+            // disconnecting returns the session to the console.
+            WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_REMOTE_CONNECT => emit("pause", "lock"),
+            WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_REMOTE_DISCONNECT => {
+                emit("resume", "lock")
+            }
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => emit("pause", "sleep"),
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
                 emit("resume", "sleep")
@@ -177,6 +238,16 @@ mod platform {
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    /// Seeds the locked flag when this session already runs over Remote Desktop at startup
+    /// (see [`super::start`]); the console desktop is hidden then, exactly as after a
+    /// console disconnect.
+    pub fn seed_initial_state() {
+        // SAFETY: read-only system metric.
+        if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+            SESSION_LOCKED.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn start() {
@@ -235,6 +306,8 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
+    pub fn seed_initial_state() {}
+
     pub fn start() {}
 }
 

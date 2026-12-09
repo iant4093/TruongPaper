@@ -28,20 +28,54 @@ pub fn bundled_assets_dir() -> Option<&'static Path> {
     BUNDLED_ASSETS_DIR.get().map(PathBuf::as_path)
 }
 
-/// A memory-mapped `.pkg` plus its parsed index. Entry reads are zero-copy slices of the mapping.
+/// Packages up to this size are copied into owned memory at mount: an externally truncated
+/// mmap-backed file would SIGBUS on access, while an owned buffer cannot fault that way.
+/// Larger packages keep the zero-copy mmap (their size essentially excludes casual truncation
+/// mid-session, and copying a multi-gigabyte archive into RAM would be worse).
+const OWNED_PKG_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+enum PkgBacking {
+    Mmap(Mmap),
+    Owned(Vec<u8>),
+}
+
+impl PkgBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            PkgBacking::Mmap(mmap) => &mmap[..],
+            PkgBacking::Owned(bytes) => bytes,
+        }
+    }
+}
+
+/// A `.pkg` plus its parsed index. Small packages are owned in memory; large ones are mapped.
+/// Entry reads are zero-copy slices of the backing.
 pub struct MappedPkg {
-    pub mmap: Mmap,
+    backing: PkgBacking,
     pub index: PkgArchive,
 }
 
 impl MappedPkg {
     pub fn open(path: &Path) -> IoResult<Self> {
-        let file = File::open(path)?;
-        // SAFETY: the mapping is read-only and wallpaper packages are not modified while mounted.
-        let mmap = unsafe { Mmap::map(&file)? };
-        let mut cursor = Cursor::new(&mmap[..]);
+        let file = open_regular_file(path)?;
+        Self::from_file(file)
+    }
+
+    /// Builds from an already-open regular file (e.g. obtained through the contained open).
+    fn from_file(mut file: File) -> IoResult<Self> {
+        let len = file.metadata()?.len();
+        let backing = if len <= OWNED_PKG_MAX_BYTES {
+            let mut bytes = Vec::with_capacity(len as usize);
+            file.read_to_end(&mut bytes)?;
+            PkgBacking::Owned(bytes)
+        } else {
+            // SAFETY: the mapping is read-only; the file handle is consumed by the mapping
+            // wrapper on Windows and may be dropped on Unix without unmapping.
+            PkgBacking::Mmap(unsafe { Mmap::map(&file)? })
+        };
+        let mut cursor = Cursor::new(backing.as_slice());
         let index = parse_pkg_index(&mut cursor)?;
-        Ok(Self { mmap, index })
+        Ok(Self { backing, index })
     }
 
     /// Zero-copy slice of the entry body. `virtual_path` must already be `/`-separated; lookup is
@@ -49,8 +83,28 @@ impl MappedPkg {
     pub fn read_entry(&self, virtual_path: &str) -> Option<&[u8]> {
         let entry = self.index.entries.get(&virtual_path.to_lowercase())?;
         let end = entry.offset.checked_add(entry.length)?;
-        self.mmap.get(entry.offset..end)
+        self.backing.as_slice().get(entry.offset..end)
     }
+}
+
+/// Opens a regular file without ever blocking on a FIFO/device: the type is checked before
+/// opening (stat never blocks) and re-verified on the opened handle.
+fn open_regular_file(path: &Path) -> IoResult<File> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(file)
 }
 
 pub struct WeVirtualFileSystem {
@@ -102,7 +156,7 @@ impl VfsAsset<'_> {
 }
 
 fn open_file_asset(path: &Path) -> IoResult<VfsAsset<'static>> {
-    let file = File::open(path)?;
+    let file = open_regular_file(path)?;
     let size = usize::try_from(file.metadata()?.len())
         .map_err(|err| Error::new(ErrorKind::InvalidData, err))?;
     Ok(VfsAsset::File(file, size))
@@ -183,9 +237,18 @@ fn open_contained(
 }
 
 impl WeVirtualFileSystem {
+    /// Opens a package inside the wallpaper dir through the same contained, regular-file
+    /// checked path as loose files (a symlinked `scene.pkg` escaping the dir is refused).
+    fn open_contained_pkg(wallpaper_dir: &Path, name: &str) -> Option<MappedPkg> {
+        match open_contained(wallpaper_dir, None, name) {
+            Ok(Some(VfsAsset::File(file, _))) => MappedPkg::from_file(file).ok(),
+            _ => None,
+        }
+    }
+
     pub fn mount(wallpaper_dir: PathBuf, core_assets_dir: PathBuf) -> Self {
-        let scene_pkg = MappedPkg::open(&wallpaper_dir.join("scene.pkg")).ok();
-        let gifscene_pkg = MappedPkg::open(&wallpaper_dir.join("gifscene.pkg")).ok();
+        let scene_pkg = Self::open_contained_pkg(&wallpaper_dir, "scene.pkg");
+        let gifscene_pkg = Self::open_contained_pkg(&wallpaper_dir, "gifscene.pkg");
 
         let mut builtin_virtual_files: HashMap<&'static str, &'static [u8]> = HashMap::new();
         builtin_virtual_files.insert(
@@ -269,6 +332,18 @@ impl WeVirtualFileSystem {
                     format!("Rejected path traversal in VFS: {raw}"),
                 ));
             }
+            // Windows DOS normalization strips trailing spaces/dots per segment, so a
+            // segment like `.. ` or `.. .` would become `..` at open time: reject any
+            // segment ending in a space or dot (other than "." itself) on every platform.
+            if let Component::Normal(seg) = comp {
+                let seg = seg.to_string_lossy();
+                if seg.len() > 1 && (seg.ends_with(' ') || seg.ends_with('.')) {
+                    return Err(Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("Rejected path traversal in VFS: {raw}"),
+                    ));
+                }
+            }
         }
         Ok(normalized)
     }
@@ -339,9 +414,10 @@ impl WeVirtualFileSystem {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// `true` when `virtual_path` resolves in any layer.
+    /// `true` when `virtual_path` resolves in any layer. Probing only opens the asset (or
+    /// checks an in-memory slice); probing a multi-gigabyte loose file never copies it.
     pub fn exists(&self, virtual_path: &str) -> bool {
-        self.read_bytes(virtual_path).is_ok()
+        self.open_asset(virtual_path).is_ok()
     }
 }
 

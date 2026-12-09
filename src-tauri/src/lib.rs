@@ -83,6 +83,28 @@ fn data_dir(
 /// Argument the login item starts TruongPaper with: wallpapers start, Studio stays hidden.
 const AUTOSTART_ARG: &str = "--autostart";
 
+/// A critical startup step failed: log it, show it to the user (release GUI builds have no
+/// console to print to), and propagate so setup aborts with context instead of a bare panic.
+fn startup_fail(
+    app: &tauri::App,
+    what: &str,
+    err: impl std::fmt::Display,
+) -> Box<dyn std::error::Error> {
+    tracing::error!("startup failed while {what}: {err}");
+    eprintln!("TruongPaper could not start ({what}): {err}");
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let _ = app
+            .dialog()
+            .message(format!(
+                "TruongPaper could not start because it could not {what}:\n\n{err}\n\nPlease free up space / check permissions for its data folder, then try again."
+            ))
+            .title("TruongPaper")
+            .blocking_show();
+    }
+    format!("{what}: {err}").into()
+}
+
 fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let clock = StartupClock(std::time::Instant::now());
     // Studio is created hidden (tauri.conf.json), so a login start never flashes it.
@@ -103,9 +125,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     register_bundled_core_assets(app);
-    let (app_data_dir, moved_from) = data_dir(app)?;
-    std::fs::create_dir_all(&app_data_dir)?;
-    let conn = truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME))?;
+    let (app_data_dir, moved_from) =
+        data_dir(app).map_err(|e| startup_fail(app, "find its data folder", e))?;
+    std::fs::create_dir_all(&app_data_dir)
+        .map_err(|e| startup_fail(app, "create its data folder", e))?;
+    let conn = truongpaper_core::open_and_initialize_db(&app_data_dir.join(DB_FILE_NAME))
+        .map_err(|e| startup_fail(app, "open its database", e))?;
     if let Some(old) = &moved_from {
         match data_dir::rewrite_moved_paths(&conn, old, &app_data_dir) {
             Ok(n) => tracing::info!(
@@ -116,6 +141,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             Err(err) => tracing::warn!("could not update library paths after the move: {err}"),
         }
     }
+    commands::library::sweep_pending_deletes(&conn, &app_data_dir);
     clock.mark("database ready");
     let http = reqwest::Client::builder()
         .user_agent(concat!("TruongPaper/", env!("CARGO_PKG_VERSION")))
@@ -126,7 +152,31 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         // few hundred KB of JSON per refresh, a fraction of that compressed).
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(30))
-        .build()?;
+        // Redirects stay on HTTPS and on known hosts (the origin host, the photography
+        // domain, or Steam CDN suffixes): no https→http downgrade, no third-party bounce.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let host_ok = |url: &reqwest::Url| {
+                url.host_str().is_some_and(|h| {
+                    let h = h.to_ascii_lowercase();
+                    let initial = attempt.previous().first().and_then(|u| u.host_str());
+                    Some(h.as_str()) == initial.map(str::to_ascii_lowercase).as_deref()
+                        || h == "iantruongphotography.com"
+                        || h.ends_with(".iantruongphotography.com")
+                        || h.ends_with(".steamusercontent.com")
+                        || h.ends_with(".steamstatic.com")
+                        || h.ends_with(".akamaihd.net")
+                })
+            };
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if attempt.url().scheme() == "https" && host_ok(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()
+        .map_err(|e| startup_fail(app, "build its HTTP client", e))?;
     clock.mark("http client ready");
 
     let state = AppState::new(conn, app_data_dir.clone(), http.clone());
@@ -210,7 +260,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // is already setting up wgpu and decoding the first photo. Library scans, Steam sync,
     // catalog fetches and cache eviction are not started here at all: they only run when the
     // UI asks for them.
-    tray::setup_system_tray(app.handle())?;
+    // Non-critical: a tray that cannot be created (e.g. no StatusNotifier on some Linux/macOS
+    // setups) must not abort the whole app after the render threads have already started.
+    if let Err(err) = tray::setup_system_tray(app.handle()) {
+        tracing::warn!("system tray unavailable, continuing without it: {err}");
+    }
     controls::register_startup_hotkeys(app.handle(), &hotkeys.0, &hotkeys.1);
     power::start(app.handle());
     smart_pause::spawn(app.handle().clone(), settings, host);
@@ -366,6 +420,8 @@ pub fn run() {
             commands::monitor::playback_set_paused,
             controls::playback_next,
             commands::monitor::monitor_set_volume,
+            commands::monitor::application_is_trusted,
+            commands::monitor::application_set_trusted,
             // --- Playlists, Auto-Updater & Global Settings ---
             commands::playlist::playlist_list,
             commands::playlist::playlist_save,
@@ -382,7 +438,11 @@ pub fn run() {
             commands::backup::playlist_export,
         ])
         .build(context)
-        .expect("error while building TruongPaper Tauri application");
+        .unwrap_or_else(|err| {
+            tracing::error!("error while building TruongPaper Tauri application: {err}");
+            eprintln!("TruongPaper could not build its application ({err})");
+            std::process::exit(1);
+        });
 
     app.run(|handle, event| match event {
         #[cfg(target_os = "macos")]
@@ -445,8 +505,10 @@ mod tests {
 
     #[test]
     fn event_names_match_the_frontend_registry() {
+        // Exact set equality in both directions: every Rust EVENT_* constant (models +
+        // desktop_host + controls) and nothing else.
         let listed = ipc_ts_list("IPC_EVENTS");
-        for name in [
+        let expected: BTreeSet<String> = [
             crate::models::EVENT_WALLPAPER_CHANGED,
             crate::models::EVENT_PHOTO_QUEUE_UPDATED,
             crate::models::EVENT_SETTINGS_CHANGED,
@@ -456,9 +518,17 @@ mod tests {
             crate::models::EVENT_POLICY_STATE_CHANGED,
             crate::models::EVENT_PLAYBACK_PAUSE_CHANGED,
             crate::models::EVENT_SYSTEM_POWER,
-        ] {
-            assert!(listed.contains(name), "{name} not in IPC_EVENTS");
-        }
+            crate::desktop_host::EVENT_WALLPAPER_ERROR,
+            crate::desktop_host::EVENT_WALLPAPER_DIAGNOSTICS,
+            crate::desktop_host::EVENT_WALLPAPER_LOADED,
+            crate::desktop_host::EVENT_SPAN_UNSUPPORTED,
+            crate::desktop_host::EVENT_MONITORS_CHANGED,
+            crate::controls::EVENT_SELECTED_MONITOR,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(listed, expected);
     }
 
     #[test]
@@ -471,7 +541,10 @@ mod tests {
             .map(str::trim)
             .find(|d| d.starts_with("img-src"))
             .unwrap();
-        assert!(img_src.contains("https://*.cloudfront.net"));
+        assert!(
+            !img_src.contains("cloudfront"),
+            "no wildcard CDN tenant in img-src"
+        );
         assert!(img_src.contains("https://*.steamusercontent.com"));
         let labels: Vec<&str> = conf["app"]["windows"]
             .as_array()
@@ -551,15 +624,14 @@ mod tests {
             "photo_retry_now",
             "photo_set_favorite",
             "photo_blacklist_and_skip",
-            "steam_account",
             "library_list_wallpapers",
             "monitors_list",
             "monitor_apply_wallpaper",
             "playback_set_paused",
             "playback_next",
-            "playlist_list",
+            "application_is_trusted",
+            "application_set_trusted",
             "settings_get",
-            "settings_update",
         ]
         .iter()
         .map(|c| format!("allow-{}", c.replace('_', "-")))

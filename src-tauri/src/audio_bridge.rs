@@ -26,13 +26,29 @@ pub fn analyzer_hz(fps: u32) -> f32 {
     (fps as f32).clamp(5.0, 60.0)
 }
 
+/// Sanitized analyzer rate: finite values clamp to `5..=60` Hz, non-finite resets to 60 Hz
+/// (the same rule as the audio crate's `tick_period_for_hz`).
+fn sanitized_tick_hz(hz: f32) -> f32 {
+    if hz.is_finite() {
+        hz.clamp(5.0, 60.0)
+    } else {
+        60.0
+    }
+}
+
 /// Aligns the analyzer tick with the render frame rate (no-op when unchanged).
+///
+/// The stored rate is swapped *while holding* `BRIDGE`: publishing a freshly started bridge
+/// re-reads it under the same lock (see [`set_demand`]), so a tick change can neither be lost
+/// between a worker start and its publish nor overwritten by a stale swap that lost the race.
 pub fn set_tick_hz(hz: f32) {
+    let hz = sanitized_tick_hz(hz);
     let bits = hz.to_bits();
+    let bridge = BRIDGE.lock();
     if TICK_HZ.swap(bits, Ordering::Relaxed) == bits {
         return;
     }
-    if let Some(bridge) = BRIDGE.lock().as_ref() {
+    if let Some(bridge) = bridge.as_ref() {
         bridge._worker.set_tick_hz(hz);
     }
 }
@@ -97,6 +113,12 @@ pub fn set_demand(demand: Option<f32>) {
             let loser = {
                 let mut current = BRIDGE.lock();
                 if current.is_none() {
+                    // Re-apply the requested tick under the lock: `start` read it before this
+                    // point, and `set_tick_hz` only swaps it while holding `BRIDGE`, so this
+                    // read is the latest one (no lost tick update).
+                    bridge
+                        ._worker
+                        .set_tick_hz(f32::from_bits(TICK_HZ.load(Ordering::Relaxed)));
                     *current = Some(bridge);
                     None
                 } else {
@@ -144,6 +166,23 @@ mod tests {
             truongpaper_audio::tick_period_for_hz(30.0),
             std::time::Duration::from_secs_f64(1.0 / 30.0)
         );
+    }
+
+    #[test]
+    fn tick_hz_is_sanitized_and_stored_without_a_worker() {
+        assert_eq!(sanitized_tick_hz(30.0), 30.0);
+        assert_eq!(sanitized_tick_hz(240.0), 60.0);
+        assert_eq!(sanitized_tick_hz(1.0), 5.0);
+        assert_eq!(sanitized_tick_hz(f32::NAN), 60.0);
+        assert_eq!(sanitized_tick_hz(f32::INFINITY), 60.0);
+        // With no bridge running the rate is only stored (applied on the next start); the
+        // publish path re-reads it under the lock. Restore the default for other tests.
+        set_tick_hz(30.0);
+        assert_eq!(f32::from_bits(TICK_HZ.load(Ordering::Relaxed)), 30.0);
+        set_tick_hz(30.0);
+        assert_eq!(f32::from_bits(TICK_HZ.load(Ordering::Relaxed)), 30.0);
+        set_tick_hz(60.0);
+        assert_eq!(f32::from_bits(TICK_HZ.load(Ordering::Relaxed)), 60.0);
     }
 
     #[test]

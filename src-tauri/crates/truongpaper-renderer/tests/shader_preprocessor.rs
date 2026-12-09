@@ -690,3 +690,26 @@ fn scalar_uniform_arrays_use_a_16_byte_stride_and_stay_indexable() {
         t.vertex_wgsl
     );
 }
+
+#[test]
+fn grouped_uniform_and_sampler_declarators_are_all_reflected() {
+    let tmp = TempDir::new("grouped");
+    let vert = "uniform float g_A, g_B;\nattribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nvoid main() {\n gl_Position = vec4(a_Position, 1.0);\n v_TexCoord = a_TexCoord;\n}\n";
+    let frag = "varying vec2 v_TexCoord;\nuniform sampler2D g_Texture0, g_Texture1;\nvoid main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) + texSample2D(g_Texture1, v_TexCoord); }\n";
+    let t = translate_pair(&tmp, vert, frag).unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<&str> = t.uniform_fields.iter().map(|f| f.name.as_str()).collect();
+    assert!(
+        names.contains(&"g_A") && names.contains(&"g_B"),
+        "{names:?}"
+    );
+    assert!(
+        t.fragment_glsl450.contains("g_Texture1_WeTex"),
+        "{}",
+        t.fragment_glsl450
+    );
+    assert!(
+        t.fragment_glsl450.contains("binding = 1"),
+        "{}",
+        t.fragment_glsl450
+    );
+}

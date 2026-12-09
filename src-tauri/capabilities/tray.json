@@ -1,12 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "tray",
-  "description": "Minimum capabilities of the menu bar popover: quick controls, no library, Steam or update access",
+  "description": "Minimum capabilities of the menu bar popover: photo status/rotation, display switching, pause and Application-wallpaper trust prompts only — no Steam account, playlist editing, settings changes or updates",
   "windows": [
     "tray-popover"
   ],
   "permissions": [
-    "core:default",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:event:allow-emit",
+    "core:window:allow-get-all-windows",
     "core:window:allow-unminimize",
     "core:window:allow-hide",
     "core:window:allow-show",
@@ -17,14 +20,13 @@
     "allow-photo-retry-now",
     "allow-photo-set-favorite",
     "allow-photo-blacklist-and-skip",
-    "allow-steam-account",
     "allow-library-list-wallpapers",
     "allow-monitors-list",
     "allow-monitor-apply-wallpaper",
     "allow-playback-set-paused",
     "allow-playback-next",
-    "allow-playlist-list",
-    "allow-settings-get",
-    "allow-settings-update"
+    "allow-application-is-trusted",
+    "allow-application-set-trusted",
+    "allow-settings-get"
   ]
 }

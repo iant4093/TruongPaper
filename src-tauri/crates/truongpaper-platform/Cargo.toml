@@ -3,6 +3,7 @@ name = "truongpaper-platform"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 truongpaper-core = { path = "../truongpaper-core" }
@@ -27,5 +28,6 @@ block2.workspace = true
 objc2-foundation.workspace = true
 objc2-app-kit.workspace = true
 objc2-core-graphics.workspace = true
+dispatch2 = "0.3"
 core-graphics.workspace = true
 core-foundation.workspace = true

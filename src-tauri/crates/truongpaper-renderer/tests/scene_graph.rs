@@ -806,3 +806,91 @@ fn model_objects_and_scripted_groups_become_layers() {
     let p = g.layers[1].world_matrix.transform_point3(Vec3::ZERO);
     assert!(p.abs_diff_eq(Vec3::new(2.0, 0.0, 0.0), 1e-5), "{p:?}");
 }
+
+#[test]
+fn non_finite_camera_parameters_fall_back_to_defaults() {
+    let t = TempDir::new("sg-nonfinite-cam");
+    // 1e300 overflows f32 to inf when the schema deserializes the bound values.
+    let g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": null, "fov": 1e300, "nearz": -1, "farz": 0,
+                "zoom": 1e300, "cameraparallaxamount": 1e300, "camerashakeamplitude": 1e300 },
+            "objects": [] }"#,
+        None,
+    );
+    match g.camera.projection {
+        SceneProjection::Perspective {
+            fov_degrees,
+            nearz,
+            farz,
+            ..
+        } => assert_eq!((fov_degrees, nearz, farz), (50.0, 0.01, 10000.0)),
+        other => panic!("expected perspective, got {other:?}"),
+    }
+    assert_eq!(g.camera.zoom, 1.0);
+    assert_eq!(g.camera.parallax_amount, 0.5);
+    assert_eq!(g.camera.shake_amplitude, 0.5);
+    assert!(g.camera.projection.matrix().is_finite());
+    assert!(g.view_projection(Vec2::splat(f32::NAN)).is_finite());
+    assert_eq!(
+        camera_shake_offset(f32::NAN, f32::INFINITY, f32::NAN, f32::INFINITY),
+        Vec2::ZERO
+    );
+    let mut cam = CameraState::new();
+    cam.step(f32::NAN, Vec2::splat(f32::NAN), &g.camera);
+    assert_eq!((cam.time, cam.parallax_offset), (0.0, Vec2::ZERO));
+}
+
+#[test]
+fn scripted_color_and_animated_groups_are_promoted_so_children_move() {
+    let t = TempDir::new("sg-group-promotion");
+    t.write("core/models/util/solidlayer.json", r#"{ }"#);
+    let scene = r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+        "objects": [
+          { "id": 1, "name": "Tinted",
+            "color": { "script": "export function update(v) { return v; }", "value": "1 1 1" } },
+          { "id": 2, "name": "Mover", "origin": { "value": "0 0 0", "animation": {
+              "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 100 } ],
+              "options": { "fps": 10, "length": 10, "mode": "loop" } } } },
+          { "id": 3, "name": "Child", "image": "models/util/solidlayer.json", "parent": 2,
+            "origin": "5 0 0", "size": "10 10" } ] }"#;
+    let mut g = load(&t, scene, None);
+    let kinds: Vec<&str> = g.layers.iter().map(|l| l.kind.name()).collect();
+    assert_eq!(kinds, ["group", "group", "solid"]);
+    assert!(g
+        .property_scripts()
+        .iter()
+        .any(|s| s.slot_key == "Tinted/color"));
+    g.step_animations(0.5);
+    let child = &g.layers[g.find_layer("Child").unwrap()];
+    assert!(
+        (child.world_matrix.w_axis.x - 55.0).abs() < 1e-3,
+        "animated parent origin must reach the child: {:?}",
+        child.world_matrix.w_axis
+    );
+}
+
+#[test]
+fn deep_parent_chain_world_matrices_match_manual_composition() {
+    let t = TempDir::new("sg-deep-chain");
+    t.write("core/models/util/solidlayer.json", r#"{ }"#);
+    let scene = r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+        "objects": [
+          { "id": 1, "name": "GP", "image": "models/util/solidlayer.json",
+            "origin": "100 0 0", "scale": "2 2 1", "size": "10 10" },
+          { "id": 2, "name": "P", "image": "models/util/solidlayer.json", "parent": 1,
+            "origin": "10 0 0", "size": "10 10", "alignment": "top-left" },
+          { "id": 3, "name": "C", "image": "models/util/solidlayer.json", "parent": 2,
+            "origin": "1 0 0", "size": "20 10", "alignment": "center" } ] }"#;
+    let g = load(&t, scene, None);
+    let child = &g.layers[g.find_layer("C").unwrap()];
+    // GP pivot T(100)*S(2) -> P pivot T(10) (alignment ignored for children) ->
+    // C anchored local T(1). Origin lands at 100 + 2*(10+1) = 122.
+    let p = child.world_matrix.transform_point3(Vec3::ZERO);
+    assert!(p.abs_diff_eq(Vec3::new(122.0, 0.0, 0.0), 1e-4), "{p}");
+    // A non-finite script component keeps the current component.
+    let mut g = g;
+    assert!(g.apply_script_output("C/origin", "[1e300, 7, 0]"));
+    let c = &g.layers[g.find_layer("C").unwrap()];
+    assert_eq!(c.transform.origin, Vec3::new(1.0, 7.0, 0.0));
+}

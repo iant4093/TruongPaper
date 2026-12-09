@@ -17,11 +17,29 @@ pub const VIDEO_EXTENSIONS: [&str; 4] = ["mp4", "webm", "mov", "mkv"];
 /// Wallpaper id prefix of imported items.
 pub const LOCAL_ID_PREFIX: &str = "local:";
 
-/// FNV-1a, enough to make slugs of different sources distinct yet stable across runs.
+/// FNV-1a (32-bit), still used for test temp-dir names.
+#[cfg(test)]
 fn fnv1a(text: &str) -> u32 {
     text.bytes().fold(0x811c_9dc5u32, |hash, b| {
         (hash ^ u32::from(b)).wrapping_mul(0x0100_0193)
     })
+}
+
+/// 128-bit import identity: two domain-separated FNV-1a-64 hashes of the canonical source
+/// path, hex-encoded. Distinct sources colliding into the same folder (and silently
+/// replacing each other) needed a 32-bit birthday collision; 128 bits puts it out of reach.
+fn import_hash128(canonical_source: &str) -> String {
+    fn fnv1a64(bytes: &[u8], seed: u64) -> u64 {
+        bytes.iter().fold(seed, |hash, &b| {
+            (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+    let h1 = fnv1a64(canonical_source.as_bytes(), 0xcbf2_9ce4_8422_2325);
+    let mut suffixed = canonical_source.as_bytes().to_vec();
+    suffixed.push(0xff);
+    suffixed.extend_from_slice(b"truongpaper-local-import");
+    let h2 = fnv1a64(&suffixed, 0x8422_2325_cbf2_9ce4);
+    format!("{h1:016x}{h2:016x}")
 }
 
 fn slugify(name: &str) -> String {
@@ -47,10 +65,33 @@ fn slugify(name: &str) -> String {
 /// `<slug>-<hash of the canonical source path>`: the same source always maps to the same item.
 fn folder_name_for(name: &str, canonical_source: &Path) -> String {
     format!(
-        "{}-{:08x}",
+        "{}-{}",
         slugify(name),
-        fnv1a(&canonical_source.to_string_lossy())
+        import_hash128(&canonical_source.to_string_lossy())
     )
+}
+
+fn folder_for_source(canonical: &Path) -> String {
+    let name = canonical
+        .file_stem()
+        .or_else(|| canonical.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    folder_name_for(&name, canonical)
+}
+
+/// The `local:<folder>` id `import_local(source)` would produce, without importing: callers
+/// (the app layer) can release the currently-showing copy's files before the copy starts.
+pub fn planned_local_import_id(source: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(source).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let canonical = source.canonicalize().ok()?;
+    Some(format!(
+        "{LOCAL_ID_PREFIX}{}",
+        folder_for_source(&canonical)
+    ))
 }
 
 fn is_video(path: &Path) -> bool {
@@ -84,18 +125,26 @@ fn measure(dir: &Path, depth: usize, entries: &mut usize) -> Result<u64> {
     Ok(total)
 }
 
-fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+fn copy_tree(from: &Path, to: &Path, total: &mut u64, entries: &mut usize) -> Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
+        *entries += 1;
+        ensure!(*entries <= MAX_ENTRIES, "That folder has too many files.");
         let kind = entry.file_type()?;
         let target = to.join(entry.file_name());
         if kind.is_symlink() {
             bail!("The folder contains a symbolic link, which cannot be imported.");
         } else if kind.is_dir() {
-            copy_tree(&entry.path(), &target)?;
+            copy_tree(&entry.path(), &target, total, entries)?;
         } else if kind.is_file() {
-            fs::copy(entry.path(), &target)?;
+            // Count bytes actually copied (not the earlier measure): a file swapped or
+            // grown between measure and copy cannot blow past the total cap.
+            *total += fs::copy(entry.path(), &target)?;
+            ensure!(
+                *total <= MAX_IMPORT_BYTES,
+                "That folder is larger than 4 GB."
+            );
         }
     }
     Ok(())
@@ -123,7 +172,14 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
         return Err(err).context("Could not finish the import");
     }
     if let Some(aside) = previous {
-        let _ = fs::remove_dir_all(aside);
+        // The new copy is in place; a failed cleanup leaves a hidden `.previous` folder
+        // that the next scan retries (and restores from if the destination ever vanishes).
+        if let Err(err) = fs::remove_dir_all(&aside) {
+            tracing::warn!(
+                "import installed but removing the previous copy {} failed: {err}",
+                aside.display()
+            );
+        }
     }
     Ok(dest)
 }
@@ -154,7 +210,7 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         .or_else(|| canonical.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let folder = folder_name_for(&name, &canonical);
+    let folder = folder_for_source(&canonical);
     let staging = tempfile::Builder::new()
         .prefix(".import-")
         .tempdir_in(&root)?;
@@ -172,7 +228,7 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
             .context("project.json is not valid JSON.")?;
         measure(&canonical, 0, &mut 0)?;
-        copy_tree(&canonical, &staged)?;
+        copy_tree(&canonical, &staged, &mut 0, &mut 0)?;
     } else if meta.is_file() {
         ensure!(
             is_video(&canonical),
@@ -206,6 +262,35 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
 
 /// Lists the imported items under `local_root` (ids `local:<folder>`).
 pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
+    // Recover a stranded `.previous`: if an install crashed after moving the old folder
+    // aside but before the new one landed, put the old copy back; if the new copy is in
+    // place, finish removing the aside folder.
+    if let Ok(entries) = fs::read_dir(local_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(folder) = name
+                .strip_prefix('.')
+                .and_then(|n| n.strip_suffix(".previous"))
+            else {
+                continue;
+            };
+            let aside = entry.path();
+            let dest = local_root.join(folder);
+            if dest.exists() {
+                if let Err(err) = fs::remove_dir_all(&aside) {
+                    tracing::warn!(
+                        "could not remove stranded previous import {}: {err}",
+                        aside.display()
+                    );
+                }
+            } else if let Err(err) = fs::rename(&aside, &dest) {
+                tracing::warn!(
+                    "could not restore stranded previous import {}: {err}",
+                    aside.display()
+                );
+            }
+        }
+    }
     let Ok(entries) = fs::read_dir(local_root) else {
         return Vec::new();
     };

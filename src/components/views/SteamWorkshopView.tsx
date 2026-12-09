@@ -12,6 +12,7 @@ import { WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
 import type { WallpaperItem } from '../../types/ipc';
 import { SectionTitle, SegmentedControl, ViewHeader } from '../ui';
+import { ensureApplicationTrusted } from '../applicationTrust';
 
 export type WorkshopFilter =
   | 'all'
@@ -105,6 +106,17 @@ const DownloadsList: React.FC = () => {
     });
   }, [downloadsById]);
   const active = Object.values(downloadsById).filter((d) => d.state !== 'completed');
+  const cancel = (workshopId: string) => {
+    setCancelling((set) => new Set(set).add(workshopId));
+    const clear = () => setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
+    cancelWorkshopDownload(workshopId)
+      .then((found) => {
+        if (found) return;
+        clear();
+        toast.info('That download is not running yet. Try again in a moment.');
+      })
+      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); });
+  };
   if (active.length === 0) return null;
   return (
     <>
@@ -130,10 +142,7 @@ const DownloadsList: React.FC = () => {
             <>
               <div className="progress"><div style={{ width: `${Math.min(100, d.progressPercent)}%` }} /></div>
               <div className="download-actions">
-                <button type="button" className="button" disabled={cancelling.has(d.workshopId)} onClick={() => {
-                  setCancelling((set) => new Set(set).add(d.workshopId));
-                  cancelWorkshopDownload(d.workshopId).catch((e) => toast.error(e, 'Could not cancel the download'));
-                }}>{cancelling.has(d.workshopId) ? 'Cancelling…' : 'Cancel'}</button>
+                <button type="button" className="button" disabled={cancelling.has(d.workshopId)} onClick={() => cancel(d.workshopId)}>{cancelling.has(d.workshopId) ? 'Cancelling…' : 'Cancel'}</button>
               </div>
             </>
           )}
@@ -175,11 +184,16 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   };
   const apply = useCallback((id: string) => {
     if (!activeMonitorId) return;
-    const title = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id)?.title ?? 'Wallpaper';
-    applyMonitorSource(activeMonitorId, { kind: 'workshop', wallpaperId: id }).then(
-      () => toast.success(`Now showing ${title}`),
-      (err) => toast.error(err, `Could not set ${title}`),
-    );
+    const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id);
+    const title = wallpaper?.title ?? 'Wallpaper';
+    void (async () => {
+      if (wallpaper?.type === 'application' && !await ensureApplicationTrusted(wallpaper)) {
+        toast.info(`“${title}” was not run — it needs your trust first.`);
+        return;
+      }
+      await applyMonitorSource(activeMonitorId, { kind: 'workshop', wallpaperId: id });
+      toast.success(`Now showing ${title}`);
+    })().catch((err) => toast.error(err, `Could not set ${title}`));
   }, [activeMonitorId, applyMonitorSource]);
   const details = useCallback((id: string) => { selectWallpaper(id); onOpenDetails(); }, [selectWallpaper, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
@@ -225,8 +239,20 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   );
 };
 
+const WORKSHOP_TAB_KEY = 'truongpaper.workshopTab';
+
+function loadWorkshopTab(): 'discover' | 'installed' {
+  try { return localStorage.getItem(WORKSHOP_TAB_KEY) === 'installed' ? 'installed' : 'discover'; }
+  catch { return 'discover'; }
+}
+
 export const SteamWorkshopView: React.FC<{ onOpenDetails?: () => void }> = ({ onOpenDetails = () => {} }) => {
-  const [tab, setTab] = useState<'discover' | 'installed'>('discover');
+  // Remembered like the Library filters: leaving and coming back keeps the tab you were on.
+  const [tab, setTabState] = useState<'discover' | 'installed'>(loadWorkshopTab);
+  const setTab = (next: 'discover' | 'installed') => {
+    setTabState(next);
+    try { localStorage.setItem(WORKSHOP_TAB_KEY, next); } catch { /* preferences just reset next launch */ }
+  };
   return <div>
     <ViewHeader title="Workshop" subtitle="Find your next wallpaper." actions={<WorkshopImport />} />
     <SteamStatusLine />

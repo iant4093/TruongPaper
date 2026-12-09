@@ -17,9 +17,10 @@
 //! the `playlist_positions` table and restored at launch. The runtime loop does cheap atomic
 //! checks each second and only reads the database when something is due or changed.
 
+#[cfg(test)]
+use crate::commands::monitor::first_playlist_index;
 use crate::commands::monitor::{
-    apply_source, first_playlist_index, live_monitors, lock_monitor_apply, show_photo,
-    show_playlist_item,
+    apply_source, live_monitors, lock_monitor_apply, show_photo, show_playlist_item,
 };
 use crate::commands::photo::{rotate_photo_next, PhotoServiceState};
 use crate::models::{Playlist, PlaylistItem, PlaylistMode, WallpaperSource};
@@ -233,8 +234,16 @@ pub struct RotationScheduler {
     positions: HashMap<String, (String, usize)>,
     /// Positions that changed since [`Self::take_position_changes`].
     position_changes: Vec<(String, String, usize)>,
+    /// Playlist position before the latest unconfirmed advance, per monitor. Restored (in memory
+    /// and in the DB) when the rotation that advanced it exhausts its retries, so the persisted
+    /// position never permanently desyncs from the displayed item.
+    position_prev: HashMap<String, (String, usize)>,
     /// Earliest instant at which [`Self::plan`] could have work again (`None` = nothing timed).
     next_wake: Option<Instant>,
+    /// Workshop ids that can actually be shown right now (installed, readable, OS-supported,
+    /// trusted when Application). `None` until the runtime loop supplies it (unit tests then
+    /// treat every mode-allowed item as playable).
+    playable_workshop_ids: Option<std::collections::HashSet<String>>,
     /// Rotations that failed or timed out, planned again once due.
     retries: Vec<(PlannedRotation, Instant)>,
     /// Consecutive failures per monitor.
@@ -252,7 +261,9 @@ impl RotationScheduler {
             forced: Vec::new(),
             positions: HashMap::new(),
             position_changes: Vec::new(),
+            position_prev: HashMap::new(),
             next_wake: None,
+            playable_workshop_ids: None,
             retries: Vec::new(),
             failures: HashMap::new(),
         }
@@ -267,6 +278,26 @@ impl RotationScheduler {
             .retain(|(p, _)| p.monitor_id != plan.monitor_id);
         if *count > MAX_RETRIES {
             self.failures.remove(&plan.monitor_id);
+            // The rotation that advanced this monitor's playlist position never landed:
+            // roll the in-memory and persisted positions back to the pre-advance item.
+            if let Some(prev) = self.position_prev.remove(&plan.monitor_id) {
+                let still_on_playlist = self.monitors.get(&plan.monitor_id).is_some_and(|s| {
+                    matches!(
+                        &s.source,
+                        WallpaperSource::Playlist { playlist_id }
+                        if *playlist_id == prev.0
+                    )
+                });
+                if still_on_playlist {
+                    if let Some(s) = self.monitors.get_mut(&plan.monitor_id) {
+                        s.playlist_index = prev.1;
+                    }
+                    self.positions.insert(plan.monitor_id.clone(), prev.clone());
+                    self.position_changes
+                        .push((plan.monitor_id.clone(), prev.0, prev.1));
+                    request_replan();
+                }
+            }
             return;
         }
         let due = now + RETRY_DELAY;
@@ -277,11 +308,40 @@ impl RotationScheduler {
     /// A rotation of `monitor_id` went through: clears its failure count.
     pub fn note_succeeded(&mut self, monitor_id: &str) {
         self.failures.remove(monitor_id);
+        // The advance that produced the current position has been shown; it is no longer
+        // eligible for rollback on a later, unrelated failure.
+        self.position_prev.remove(monitor_id);
+    }
+
+    /// Re-queues a position change whose database write failed, so the next tick retries it
+    /// instead of silently dropping it.
+    pub fn queue_position_change(&mut self, monitor_id: String, playlist_id: String, index: usize) {
+        let entry = (monitor_id, playlist_id, index);
+        if !self.position_changes.contains(&entry) {
+            self.position_changes.push(entry);
+        }
+        request_replan();
     }
 
     /// Loads persisted per-display playlist positions (call before the first [`Self::plan`]).
     pub fn restore_positions(&mut self, positions: HashMap<String, (String, usize)>) {
         self.positions = positions;
+    }
+
+    /// Workshop ids shippable right now; rotation resolution skips playlist items outside
+    /// this set (deleted, unreadable, OS-unsupported or untrusted Application wallpapers).
+    pub fn set_playable_workshop_ids(&mut self, ids: std::collections::HashSet<String>) {
+        self.playable_workshop_ids = Some(ids);
+    }
+
+    fn item_playable(&self, item: &PlaylistItem) -> bool {
+        match item {
+            PlaylistItem::PhotoApiDraw => true,
+            PlaylistItem::Workshop { wallpaper_id } => self
+                .playable_workshop_ids
+                .as_ref()
+                .is_none_or(|set| set.contains(wallpaper_id)),
+        }
     }
 
     /// Positions to persist: `(monitor_id, playlist_id, index)`.
@@ -345,7 +405,11 @@ impl RotationScheduler {
             let first_index = m
                 .playlist
                 .as_ref()
-                .and_then(first_playlist_index)
+                .and_then(|p| {
+                    p.items.iter().position(|item| {
+                        playlist_item_allowed(p.mode, item) && self.item_playable(item)
+                    })
+                })
                 .unwrap_or(0);
             let is_new = !self.monitors.contains_key(&m.monitor_id);
             let saved_index = match (&m.source, &m.playlist, self.positions.get(&m.monitor_id)) {
@@ -354,16 +418,35 @@ impl RotationScheduler {
                     Some(playlist),
                     Some((saved_id, idx)),
                 ) if saved_id == playlist_id
-                    && playlist
-                        .items
-                        .get(*idx)
-                        .is_some_and(|i| playlist_item_allowed(playlist.mode, i)) =>
+                    && playlist.items.get(*idx).is_some_and(|i| {
+                        playlist_item_allowed(playlist.mode, i) && self.item_playable(i)
+                    }) =>
                 {
                     Some(*idx)
                 }
                 _ => None,
             };
             let seeded = is_new && saved_index.is_some();
+            let notes: Vec<&ManualNote> = manual
+                .iter()
+                .filter(|n| match &n.monitor_id {
+                    Some(id) => id == &m.monitor_id,
+                    None => m.source == WallpaperSource::PhotoApi,
+                })
+                .collect();
+            // A manual rotation/apply supersedes any queued retry for this monitor: the retry
+            // was planned against the pre-manual state and would overwrite the user's action
+            // when it fires (its source re-check passes whenever the source is unchanged).
+            let source_changed = self
+                .monitors
+                .get(&m.monitor_id)
+                .is_some_and(|s| s.source != m.source);
+            if source_changed || !notes.is_empty() {
+                let id = &m.monitor_id;
+                self.retries.retain(|(p, _)| &p.monitor_id != id);
+                self.failures.remove(id);
+            }
+            let playable_ids = self.playable_workshop_ids.as_ref();
             let s = self
                 .monitors
                 .entry(m.monitor_id.clone())
@@ -374,14 +457,6 @@ impl RotationScheduler {
                     wake_pending: false,
                     restore_pending: false,
                 });
-
-            let notes: Vec<&ManualNote> = manual
-                .iter()
-                .filter(|n| match &n.monitor_id {
-                    Some(id) => id == &m.monitor_id,
-                    None => m.source == WallpaperSource::PhotoApi,
-                })
-                .collect();
             if s.source != m.source {
                 // Someone (monitor_apply_wallpaper) already showed the new source.
                 s.source = m.source.clone();
@@ -408,14 +483,14 @@ impl RotationScheduler {
 
             if launch || is_new || s.restore_pending {
                 let restore = if s.restore_pending || seeded {
-                    restored_playlist_action(s, m).unwrap_or(RotationAction::Restore)
+                    restored_playlist_action(s, m, playable_ids).unwrap_or(RotationAction::Restore)
                 } else {
                     RotationAction::Restore
                 };
                 s.restore_pending = false;
                 let rotate = launch && m.interval_secs > 0 && m.renderable;
                 let action = rotate
-                    .then(|| rotation_action(s, m, true))
+                    .then(|| rotation_action(s, m, true, playable_ids))
                     .flatten()
                     .unwrap_or(restore);
                 s.last_rotation = now;
@@ -430,9 +505,19 @@ impl RotationScheduler {
             }
             if forced.contains(&m.monitor_id) {
                 // User-requested "next": advance now, even while paused or set to "Never".
+                // Repeated presses within one tick each count: advance that many steps and
+                // show the final item (the Photo API branch draws once per request).
                 s.last_rotation = now;
                 s.wake_pending = false;
-                if let Some(action) = rotation_action(s, m, false) {
+                let presses = forced.iter().filter(|id| *id == &m.monitor_id).count();
+                let mut action = None;
+                for _ in 0..presses {
+                    match rotation_action(s, m, false, playable_ids) {
+                        Some(next) => action = Some(next),
+                        None => break,
+                    }
+                }
+                if let Some(action) = action {
                     out.push(PlannedRotation {
                         monitor_id: m.monitor_id.clone(),
                         source: m.source.clone(),
@@ -458,7 +543,7 @@ impl RotationScheduler {
             };
             s.last_rotation = now;
             s.wake_pending = false;
-            if let Some(action) = rotation_action(s, m, false) {
+            if let Some(action) = rotation_action(s, m, false, playable_ids) {
                 out.push(PlannedRotation {
                     monitor_id: m.monitor_id.clone(),
                     source: m.source.clone(),
@@ -515,6 +600,10 @@ impl RotationScheduler {
             if let WallpaperSource::Playlist { playlist_id } = &m.source {
                 let current = (playlist_id.clone(), s.playlist_index);
                 if m.playlist.is_some() && self.positions.get(&m.monitor_id) != Some(&current) {
+                    if let Some(prev) = self.positions.get(&m.monitor_id) {
+                        self.position_prev
+                            .insert(m.monitor_id.clone(), prev.clone());
+                    }
                     self.position_changes.push((
                         m.monitor_id.clone(),
                         current.0.clone(),
@@ -529,7 +618,12 @@ impl RotationScheduler {
             let due = if !m.renderable || s.wake_pending {
                 now + NOT_RENDERABLE_RECHECK
             } else {
-                s.last_rotation + Duration::from_secs(m.interval_secs)
+                // A huge interval must never panic here (the supervisor would restart into the
+                // same panic): overflow simply means "not due within any useful horizon", and
+                // the idle safety tick still runs.
+                s.last_rotation
+                    .checked_add(Duration::from_secs(m.interval_secs))
+                    .unwrap_or(now + NOT_RENDERABLE_RECHECK)
             };
             next = Some(next.map_or(due, |n| n.min(due)));
         }
@@ -538,20 +632,37 @@ impl RotationScheduler {
     }
 }
 
+/// Whether a playlist item can be shown (`playable_ids = None` = not configured, all allowed).
+fn item_playable_in(
+    item: &PlaylistItem,
+    playable_ids: Option<&std::collections::HashSet<String>>,
+) -> bool {
+    match item {
+        PlaylistItem::PhotoApiDraw => true,
+        PlaylistItem::Workshop { wallpaper_id } => {
+            playable_ids.is_none_or(|set| set.contains(wallpaper_id.as_str()))
+        }
+    }
+}
+
 /// Reconnects resume the current playlist item without consuming another draw/position.
-fn restored_playlist_action(s: &MonitorSchedule, m: &MonitorTick) -> Option<RotationAction> {
+fn restored_playlist_action(
+    s: &MonitorSchedule,
+    m: &MonitorTick,
+    playable_ids: Option<&std::collections::HashSet<String>>,
+) -> Option<RotationAction> {
     let WallpaperSource::Playlist { playlist_id } = &m.source else {
         return None;
     };
     let playlist = m.playlist.as_ref()?;
-    let index = if playlist
-        .items
-        .get(s.playlist_index)
-        .is_some_and(|item| playlist_item_allowed(playlist.mode, item))
-    {
+    let index = if playlist.items.get(s.playlist_index).is_some_and(|item| {
+        playlist_item_allowed(playlist.mode, item) && item_playable_in(item, playable_ids)
+    }) {
         s.playlist_index
     } else {
-        first_playlist_index(playlist)?
+        playlist.items.iter().position(|item| {
+            playlist_item_allowed(playlist.mode, item) && item_playable_in(item, playable_ids)
+        })?
     };
     Some(RotationAction::ShowPlaylistItem {
         playlist_id: playlist_id.clone(),
@@ -565,15 +676,30 @@ fn rotation_action(
     s: &mut MonitorSchedule,
     m: &MonitorTick,
     launch: bool,
+    playable_ids: Option<&std::collections::HashSet<String>>,
 ) -> Option<RotationAction> {
     match &m.source {
         WallpaperSource::PhotoApi => Some(RotationAction::NextPhoto),
         WallpaperSource::Workshop { .. } | WallpaperSource::None => None,
         WallpaperSource::Playlist { playlist_id } => {
             let playlist = m.playlist.as_ref()?;
-            let index = next_playlist_index(playlist, s.playlist_index);
+            // Next mode-allowed *and playable* item, wrapping; falls back to current.
+            let len = playlist.items.len();
+            if len == 0 {
+                return None;
+            }
+            let current = s.playlist_index % len;
+            let index = (1..=len)
+                .map(|step| (current + step) % len)
+                .find(|&idx| {
+                    let item = &playlist.items[idx];
+                    playlist_item_allowed(playlist.mode, item)
+                        && item_playable_in(item, playable_ids)
+                })
+                .unwrap_or(current);
             let item = playlist.items.get(index)?;
-            if !playlist_item_allowed(playlist.mode, item) {
+            if !playlist_item_allowed(playlist.mode, item) || !item_playable_in(item, playable_ids)
+            {
                 return None;
             }
             let unchanged = index == s.playlist_index;
@@ -684,10 +810,14 @@ pub fn planned_source_is_current(
 /// rotation setting or monitor list, the planned next due time, or the idle safety net.
 pub fn spawn(app: AppHandle) {
     // Supervisor: a panic inside a tick ends the inner task, not rotation for the session.
+    // The launched flag is carried across restarts so a recovered scheduler restores instead
+    // of replaying the launch rotation (and advancing playlist positions) a second time.
     tauri::async_runtime::spawn(async move {
         let mut first = true;
+        let launched = std::sync::Arc::new(AtomicBool::new(false));
         loop {
-            let handle = tauri::async_runtime::spawn(run_loop(app.clone(), first));
+            let handle =
+                tauri::async_runtime::spawn(run_loop(app.clone(), first, launched.clone()));
             first = false;
             match handle.await {
                 Ok(()) => break,
@@ -701,12 +831,15 @@ pub fn spawn(app: AppHandle) {
     });
 }
 
-async fn run_loop(app: AppHandle, first_start: bool) {
+async fn run_loop(app: AppHandle, first_start: bool, launched: std::sync::Arc<AtomicBool>) {
     {
         if first_start {
             tokio::time::sleep(LAUNCH_DELAY).await;
         }
         let mut scheduler = RotationScheduler::new(crate::power::wake_generation());
+        if launched.swap(true, Ordering::Relaxed) {
+            scheduler.launched = true;
+        }
         if let Some(state) = app.try_state::<AppState>() {
             match crate::db::load_playlist_positions(&state.db.lock()) {
                 Ok(p) => scheduler.restore_positions(p),
@@ -779,6 +912,18 @@ async fn run_tick(app: &AppHandle, scheduler: &mut RotationScheduler, live: &[St
         }
     };
     let suspended = crate::power::rendering_suspended();
+    // Playable Workshop items for playlist resolution: installed, readable, OS-supported and
+    // (for Application wallpapers) trusted. Unplayable items are skipped, never shown.
+    let playable: std::collections::HashSet<String> = playlists
+        .iter()
+        .flat_map(|p| p.items.iter())
+        .filter_map(|item| match item {
+            PlaylistItem::Workshop { wallpaper_id } => Some(wallpaper_id.clone()),
+            PlaylistItem::PhotoApiDraw => None,
+        })
+        .filter(|id| crate::commands::monitor::workshop_playable(&state, id))
+        .collect();
+    scheduler.set_playable_workshop_ids(playable);
     let monitors = build_monitor_ticks(live, &assigned, &playlists, settings_interval, |id| {
         !suspended && state.host.monitor_should_render(id)
     });
@@ -803,6 +948,8 @@ async fn run_tick(app: &AppHandle, scheduler: &mut RotationScheduler, live: &[St
         for (monitor, playlist, index) in changes {
             if let Err(err) = crate::db::save_playlist_position(&conn, &monitor, &playlist, index) {
                 tracing::warn!("rotation scheduler: cannot save position of {monitor}: {err}");
+                // Not dropped: queue the same change again for the next tick.
+                scheduler.queue_position_change(monitor, playlist, index);
             }
         }
     }
@@ -880,15 +1027,44 @@ async fn execute(
         }
     }
     if cloned_photo_draw {
-        let Some(photo) = app.try_state::<PhotoServiceState>() else {
-            return results;
-        };
-        match tokio::time::timeout(PLAN_TIMEOUT, rotate_photo_next(app, &photo, None)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(err)) => {
-                tracing::warn!("rotation scheduler: cloned photo rotation failed: {err}")
+        // The shared draw runs as a detached task (never cancelled mid-draw, like every
+        // per-monitor plan); its failure is fed back to the clone plans so they retry
+        // instead of being recorded as successes with their timers already reset.
+        let app2 = app.clone();
+        let task = tokio::spawn(async move {
+            let Some(photo) = app2.try_state::<PhotoServiceState>() else {
+                return Err("photo service unavailable".to_string());
+            };
+            rotate_photo_next(&app2, &photo, None).await
+        });
+        let draw_failed;
+        let draw_still_running;
+        match wait_bounded("cloned-photo", PLAN_TIMEOUT, task).await {
+            Bounded::Done(Ok(_)) => {
+                draw_failed = false;
+                draw_still_running = false;
             }
-            Err(_) => tracing::warn!("rotation scheduler: cloned photo rotation timed out"),
+            Bounded::Done(Err(err)) => {
+                tracing::warn!("rotation scheduler: cloned photo rotation failed: {err}");
+                draw_failed = true;
+                draw_still_running = false;
+            }
+            Bounded::Failed => {
+                draw_failed = true;
+                draw_still_running = false;
+            }
+            Bounded::StillRunning => {
+                draw_failed = false;
+                draw_still_running = true;
+            }
+        }
+        if draw_failed || draw_still_running {
+            for (_, outcome) in &mut results {
+                if outcome.cloned_draw {
+                    outcome.failed = draw_failed;
+                    outcome.still_running = draw_still_running;
+                }
+            }
         }
     }
     results

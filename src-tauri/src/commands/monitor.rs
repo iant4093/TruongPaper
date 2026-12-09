@@ -64,7 +64,7 @@ impl LiveMonitor {
 /// on Windows): `DISPLAY-<n>` when unnamed, and a `#<k>` suffix for duplicates (two identical
 /// external panels on macOS).
 pub fn assign_monitor_ids(names: &[Option<String>]) -> Vec<String> {
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
     names
         .iter()
         .enumerate()
@@ -75,13 +75,16 @@ pub fn assign_monitor_ids(names: &[Option<String>]) -> Vec<String> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("DISPLAY-{}", i + 1));
-            let n = seen.entry(base.clone()).or_insert(0);
-            *n += 1;
-            if *n > 1 {
-                format!("{base} #{n}")
-            } else {
-                base
+            // Keep incrementing until the candidate is actually unused: a literal base that
+            // collides with an earlier suffixed id (`A`, `A`, `A #2`) must not merge displays.
+            let mut candidate = base.clone();
+            let mut n = 1;
+            while emitted.contains(&candidate) {
+                n += 1;
+                candidate = format!("{base} #{n}");
             }
+            emitted.insert(candidate.clone());
+            candidate
         })
         .collect()
 }
@@ -116,12 +119,9 @@ fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, V
             .collect();
         (ids, display_names(&friendly))
     } else {
-        let names = os_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| n.clone().unwrap_or_else(|| format!("Display {}", i + 1)))
-            .collect();
-        (os_names.to_vec(), names)
+        // Same trimmed/deduplicated naming as Windows: two identical panels must not share
+        // one user-facing (and screen-reader) name.
+        (os_names.to_vec(), display_names(os_names))
     }
 }
 
@@ -296,6 +296,154 @@ pub(crate) fn application_exe_path(
     Ok(exe)
 }
 
+/// Settings-table key under which the user's trust for an Application wallpaper's executable
+/// is recorded. The value is a fingerprint of the executable (resolved path, size, mtime), so
+/// replacing/updating the program invalidates earlier consent.
+fn application_trust_key(wallpaper_id: &str) -> String {
+    format!("trusted_application:{wallpaper_id}")
+}
+
+/// Fingerprint of the executable an Application wallpaper would run, from its library row and
+/// `project.json` file entry.
+fn application_exe_fingerprint(state: &AppState, wallpaper_id: &str) -> Result<String, String> {
+    let row = db::get_wallpaper(&state.db.lock(), wallpaper_id)?
+        .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+    if row.wallpaper_type != "application" {
+        return Err(format!(
+            "Wallpaper '{wallpaper_id}' is not an Application wallpaper"
+        ));
+    }
+    let install_dir = PathBuf::from(&row.install_dir);
+    let project = db::read_project_json(&install_dir)
+        .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' has no readable project.json"))?;
+    let file = project
+        .get("file")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let exe = application_exe_path(&install_dir, file)?;
+    let meta = std::fs::metadata(&exe).map_err(|e| e.to_string())?;
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    Ok(format!("{}|{}|{modified_ms}", exe.display(), meta.len()))
+}
+
+/// Whether the user has trusted the current executable of an Application wallpaper.
+pub(crate) fn application_trust_current(state: &AppState, wallpaper_id: &str) -> bool {
+    let Ok(fingerprint) = application_exe_fingerprint(state, wallpaper_id) else {
+        return false;
+    };
+    let stored = truongpaper_core::get_setting::<String>(
+        &state.db.lock(),
+        &application_trust_key(wallpaper_id),
+    )
+    .ok()
+    .flatten();
+    stored.as_deref() == Some(fingerprint.as_str())
+}
+
+/// `application_is_trusted` for the Studio (drives the consent prompt before a direct apply).
+#[tauri::command]
+pub async fn application_is_trusted(
+    state: State<'_, AppState>,
+    wallpaper_id: String,
+) -> Result<bool, String> {
+    if wallpaper_id.trim().is_empty() {
+        return Err("Invalid wallpaper id".into());
+    }
+    Ok(application_trust_current(&state, &wallpaper_id))
+}
+
+/// Records trust for the Application wallpaper's current executable. Called by the Studio only
+/// after the user confirms the prompt; every other path (playlist, scheduler, backup import,
+/// startup restore) reaches the spawn point without this and is refused there.
+#[tauri::command]
+pub async fn application_set_trusted(
+    state: State<'_, AppState>,
+    wallpaper_id: String,
+) -> Result<(), String> {
+    if wallpaper_id.trim().is_empty() {
+        return Err("Invalid wallpaper id".into());
+    }
+    let fingerprint = application_exe_fingerprint(&state, &wallpaper_id)?;
+    truongpaper_core::set_setting(
+        &state.db.lock(),
+        &application_trust_key(&wallpaper_id),
+        &fingerprint,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Whether a Workshop playlist item can actually be shown right now: installed, readable
+/// `project.json`, supported on this OS, and — for Application wallpapers — trusted.
+pub(crate) fn workshop_playable(state: &AppState, wallpaper_id: &str) -> bool {
+    let fit = IpcFitMode::from_setting(&state.settings.lock().default_fit_mode);
+    let row = match db::get_wallpaper(&state.db.lock(), wallpaper_id) {
+        Ok(Some(row)) => row,
+        _ => return false,
+    };
+    if !is_wallpaper_type_supported_on_this_os(&row.wallpaper_type) {
+        return false;
+    }
+    if row.to_item(fit).is_none() {
+        return false;
+    }
+    row.wallpaper_type != "application" || application_trust_current(state, wallpaper_id)
+}
+
+/// `window.__truongpaper_files_by_prop = {...};` for Web wallpapers: for every
+/// `directory`-typed user property, the files inside its (relative, contained) folder, so
+/// `wallpaperRequestRandomFileForProperty` can answer. `None` when there are none.
+fn directory_files_js(
+    item: &WallpaperItem,
+    install_dir: &Path,
+    props: &Map<String, Value>,
+) -> Option<String> {
+    let general_props = item
+        .project_json
+        .pointer("/general/properties")
+        .and_then(Value::as_object)?;
+    let mut map = Map::new();
+    for (key, prop) in general_props {
+        if prop.get("type").and_then(Value::as_str) != Some("directory") {
+            continue;
+        }
+        let Some(rel) = props.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let rel_path = Path::new(rel);
+        if !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(install_dir.join(rel_path)) else {
+            continue;
+        };
+        let base = rel.trim_end_matches('/');
+        let files: Vec<Value> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| Value::String(format!("{base}/{}", e.file_name().to_string_lossy())))
+            .collect();
+        if !files.is_empty() {
+            map.insert(key.clone(), Value::Array(files));
+        }
+    }
+    if map.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "window.__truongpaper_files_by_prop = {};",
+            Value::Object(map)
+        ))
+    }
+}
+
 /// Starts the live runtime for a library wallpaper on `monitor_id` (scene descriptor for the
 /// render thread, desktop webview window, or Windows Application process).
 #[allow(clippy::too_many_arguments)]
@@ -334,12 +482,9 @@ async fn start_wallpaper_runtime(
         host.set_transition_secs(monitor_id, secs);
         Ok(())
     };
-    if !matches!(
-        kind,
-        Ok(WallpaperRuntimeKind::Web | WallpaperRuntimeKind::Video)
-    ) {
-        activate()?;
-    }
+    // Scene/Application activate only after their fallible startup steps succeed (below),
+    // so a failure never leaves the monitor marked as showing a wallpaper that is not running.
+    // Web/Video activate inside their `show` callback, once the window exists.
     match kind {
         Ok(WallpaperRuntimeKind::Scene) => {
             let scene_file = if project_file.is_empty() {
@@ -353,6 +498,7 @@ async fn start_wallpaper_runtime(
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
+            activate()?;
             host.set_runtime(
                 monitor_id,
                 ActiveRuntime::Scene(SceneDescriptor {
@@ -398,6 +544,12 @@ async fn start_wallpaper_runtime(
             let url = url.ok_or_else(|| {
                 format!("'{}' has no valid entry file in project.json", item.title)
             })?;
+            let mut on_load_scripts = vec![on_load];
+            if k == WallpaperRuntimeKind::Web {
+                if let Some(files_js) = directory_files_js(item, install_dir, &props) {
+                    on_load_scripts.insert(0, files_js);
+                }
+            }
             let preview_path = PathBuf::from(&item.preview_path);
             let preview_path = (cfg!(target_os = "macos")
                 && preview_path.is_file()
@@ -414,7 +566,7 @@ async fn start_wallpaper_runtime(
                     wallpaper_id: wallpaper_id.to_string(),
                     url,
                     audio_reactive,
-                    on_load_scripts: vec![on_load],
+                    on_load_scripts,
                 },
                 |label| {
                     activate()?;
@@ -453,6 +605,7 @@ async fn start_wallpaper_runtime(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("Could not start '{}': {e}", item.title))?;
+            activate()?;
             host.set_runtime(
                 monitor_id,
                 ActiveRuntime::Application { exe_path: exe },
@@ -469,6 +622,7 @@ async fn start_wallpaper_runtime(
         )),
         Err(err) => {
             tracing::warn!("{}: {err}; nothing is rendered", item.title);
+            activate()?;
             host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
             Ok(())
         }
@@ -496,7 +650,7 @@ pub(crate) async fn show_library_wallpaper(
         ));
     }
     let kind = crate::host::runtime_kind_for(&row.wallpaper_type);
-    let (default_fit, transition) = settings_modes(state);
+    let (default_fit, _) = settings_modes(state);
     let core_fallback = state.core_assets_root().join("assets");
     let install_dir = PathBuf::from(&row.install_dir);
     let mount_dir = install_dir.clone();
@@ -520,6 +674,16 @@ pub(crate) async fn show_library_wallpaper(
             .unwrap_or_default();
         application_exe_path(&install_dir, file)?;
     }
+    // Consent is enforced here, at the one choke point every path (direct apply, playlist,
+    // scheduler, backup import, startup restore) passes through before spawning a program.
+    if kind == Ok(WallpaperRuntimeKind::Application)
+        && !application_trust_current(state, wallpaper_id)
+    {
+        return Err(format!(
+            "Application wallpaper '{}' has not been trusted to run its program yet",
+            item.title
+        ));
+    }
 
     start_wallpaper_runtime(
         app,
@@ -541,7 +705,8 @@ pub(crate) async fn show_library_wallpaper(
             monitor_id,
             source: &source,
             current_item: Some(&item),
-            transition_used: transition.as_str(),
+            // The transition the host actually uses (a playlist's own effect when it has one).
+            transition_used: transition_for(state, &source).0.as_str(),
         },
     );
     Ok(())
@@ -725,6 +890,21 @@ pub(crate) async fn show_photo(
     Ok(())
 }
 
+/// Index of the first playlist item that can actually be shown right now (mode-allowed and
+/// playable: installed, readable, OS-supported, and trusted when it is an Application).
+pub(crate) fn first_playable_playlist_index(
+    state: &AppState,
+    playlist: &Playlist,
+) -> Option<usize> {
+    playlist.items.iter().position(|item| {
+        crate::scheduler::playlist_item_allowed(playlist.mode, item)
+            && match item {
+                PlaylistItem::PhotoApiDraw => true,
+                PlaylistItem::Workshop { wallpaper_id } => workshop_playable(state, wallpaper_id),
+            }
+    })
+}
+
 /// Index of the playlist item `monitor_apply_wallpaper` shows first (the first item allowed by
 /// the playlist mode).
 pub fn first_playlist_index(playlist: &Playlist) -> Option<usize> {
@@ -831,11 +1011,15 @@ pub(crate) async fn apply_source(
             if playlist.items.is_empty() {
                 return Err(format!("Playlist '{}' has no items", playlist.name));
             }
-            let index = first_playlist_index(&playlist).ok_or_else(|| {
-                format!(
-                    "Playlist '{}' has no items allowed by its mode",
-                    playlist.name
-                )
+            let index = first_playable_playlist_index(state, &playlist).ok_or_else(|| {
+                if first_playlist_index(&playlist).is_some() {
+                    format!("Playlist '{}' has no playable items", playlist.name)
+                } else {
+                    format!(
+                        "Playlist '{}' has no items allowed by its mode",
+                        playlist.name
+                    )
+                }
             })?;
             show_playlist_item(
                 app,
@@ -860,11 +1044,31 @@ pub async fn monitors_list(
         let conn = state.db.lock();
         db::monitor_sources(&conn)?
     };
+    // Tauri's monitor API has no refresh rate; report the primary display's measured OS
+    // rate (queried off-thread — the macOS path hops to the main thread) for every
+    // display, falling back to the default when the OS does not report one.
+    let geoms = crate::desktop_host::monitor_geometries(&app);
+    let queried = {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::desktop_host::primary_refresh_hz(&app, &geoms)
+        })
+        .await
+    };
+    let refresh_rate_hz = queried
+        .ok()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(DEFAULT_REFRESH_RATE_HZ);
     Ok(live_monitors(&app)
         .into_iter()
         .map(|m| {
             let runtime = state.host.monitor(&m.id).filter(|rt| rt.generation != 0);
             let volume = state.host.monitor_volume(&m.id);
+            let policy_state = runtime
+                .as_ref()
+                .map_or("playing", |rt| rt.policy.as_str())
+                .to_string();
             MonitorInfo {
                 active_source: runtime
                     .as_ref()
@@ -874,12 +1078,13 @@ pub async fn monitors_list(
                 active_wallpaper_id: runtime.and_then(|rt| rt.wallpaper_id),
                 is_portrait: m.is_portrait(),
                 user_paused: state.host.user_paused(&m.id),
+                policy_state,
                 monitor_id: m.id,
                 name: m.name,
                 width: m.width,
                 height: m.height,
                 scale_factor: m.scale_factor,
-                refresh_rate_hz: DEFAULT_REFRESH_RATE_HZ,
+                refresh_rate_hz,
                 is_primary: m.is_primary,
                 volume: Some(volume),
             }
@@ -896,6 +1101,7 @@ pub async fn monitor_apply_wallpaper(
     source: WallpaperSource,
 ) -> Result<(), String> {
     validate_monitor_id(&monitor_id)?;
+    ensure_live_monitor(&app, &monitor_id)?;
     let ticket = take_apply_ticket(&monitor_id);
     {
         let _apply = lock_monitor_apply(&monitor_id).await;
@@ -919,6 +1125,16 @@ pub async fn monitor_update_property(
     prop_value: Value,
 ) -> Result<(), String> {
     validate_property_update(&prop_key, &prop_value)?;
+    // Serialize with in-flight applies of this wallpaper: an apply snapshots the row/project
+    // before installing its runtime, and would otherwise overwrite this update with stale
+    // values (or forward the pre-update snapshot after it).
+    let showing: Vec<String> = state
+        .host
+        .monitors_showing(&wallpaper_id)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let _locks = lock_monitor_applies(showing.iter().map(|s| s.as_str())).await;
     {
         let conn = state.db.lock();
         db::set_user_property(&conn, &wallpaper_id, &prop_key, &prop_value)?;
@@ -941,6 +1157,15 @@ pub async fn monitor_update_adjustments(
     adjustments: UniversalAdjustments,
 ) -> Result<(), String> {
     let adjustments = adjustments.sanitized();
+    // Same serialization as property updates: never let an in-flight apply's stale snapshot
+    // overwrite this write (or forward pre-write adjustments after it).
+    let showing: Vec<String> = state
+        .host
+        .monitors_showing(&wallpaper_id)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let _locks = lock_monitor_applies(showing.iter().map(|s| s.as_str())).await;
     {
         let conn = state.db.lock();
         db::set_adjustments(&conn, &wallpaper_id, &adjustments)?;
@@ -1005,8 +1230,11 @@ pub async fn monitor_set_volume(
     validate_monitor_id(&monitor_id)?;
     let volume = crate::controls::validate_volume(volume)?;
     ensure_live_monitor(&app, &monitor_id)?;
+    // Persist first: if the write fails the host keeps the old volume instead of diverging
+    // from the database until restart.
+    crate::controls::persist_monitor_volume(&state.db.lock(), &monitor_id, volume)?;
     state.host.set_monitor_volume(&monitor_id, volume);
-    crate::controls::persist_monitor_volume(&state.db.lock(), &monitor_id, volume)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -39,9 +39,16 @@ pub struct SteamSession {
     working_dir: PathBuf,
     downloads: Mutex<HashMap<String, Arc<Notify>>>,
     two_fa_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
-    tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    tasks: Mutex<HashMap<u64, tokio::task::JoinHandle<Result<(), String>>>>,
     /// Task ids of sign-in runs, so a closed sign-in window can stop its QR session.
     logins: Mutex<HashSet<u64>>,
+    /// Serializes sign-in supersede/cancel with registration, so a concurrent cancel cannot
+    /// be lost between cancelling the old login and registering the new one.
+    login_gate: tokio::sync::Mutex<()>,
+    /// Bumped on sign-out: a sign-in completing concurrently must not resurrect the account.
+    account_generation: AtomicU64,
+    /// Core-assets bootstrap single-flight flag.
+    core_assets_bootstrapping: std::sync::atomic::AtomicBool,
     /// Whether the old keychain copy of the account name has been looked up this launch.
     legacy_checked: std::sync::atomic::AtomicBool,
     next_id: AtomicU64,
@@ -161,7 +168,7 @@ impl SteamSession {
 
     fn register(
         &self,
-        handle: tokio::task::AbortHandle,
+        handle: tokio::task::JoinHandle<Result<(), String>>,
         two_fa: Option<mpsc::Sender<String>>,
     ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -173,16 +180,32 @@ impl SteamSession {
         id
     }
 
-    /// Stops every running sign-in. Downloads keep running.
-    pub fn cancel_logins(&self) {
+    /// Stops every running sign-in and waits (bounded) for the sidecars to actually die, so an
+    /// immediate retry or a logout token wipe cannot overlap a still-exiting DepotDownloader
+    /// writing the shared account store. Downloads keep running.
+    pub async fn cancel_logins(&self) {
+        let _gate = self.login_gate.lock().await;
+        self.cancel_logins_inner().await;
+    }
+
+    async fn cancel_logins_inner(&self) {
         let ids: Vec<u64> = self.logins.lock().drain().collect();
-        let mut tasks = self.tasks.lock();
-        for id in ids {
-            if let Some(handle) = tasks.remove(&id) {
-                handle.abort();
-            }
+        let handles: Vec<_> = {
+            let mut tasks = self.tasks.lock();
+            ids.into_iter().filter_map(|id| tasks.remove(&id)).collect()
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
         }
         *self.two_fa_tx.lock() = None;
+    }
+
+    /// Removes and returns the task handle (the owner awaits/aborts it itself).
+    fn take_task(&self, id: u64) -> Option<tokio::task::JoinHandle<Result<(), String>>> {
+        self.tasks.lock().remove(&id)
     }
 
     fn unregister(&self, id: u64) {
@@ -209,6 +232,21 @@ impl SteamSession {
         }
         self.logins.lock().clear();
         *self.two_fa_tx.lock() = None;
+    }
+
+    /// Aborts every sidecar and waits (bounded) until the tasks have actually ended, so no
+    /// DepotDownloader child (kill_on_drop runs on task teardown) outlives the caller — the
+    /// updater relies on this before the binary is overwritten / the process exits.
+    pub async fn abort_all_and_wait(&self) {
+        let handles: Vec<_> = self.tasks.lock().drain().map(|(_, h)| h).collect();
+        for handle in &handles {
+            handle.abort();
+        }
+        self.logins.lock().clear();
+        *self.two_fa_tx.lock() = None;
+        for handle in handles {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        }
     }
 }
 
@@ -291,13 +329,20 @@ async fn run_sidecar(
     mut on_event: impl FnMut(SidecarEvent) + Send,
 ) -> Result<(), String> {
     let bin = resolve_sidecar()?;
-    if signing_in {
-        // Only one sign-in at a time, so an old QR session cannot reopen the window later.
-        session.cancel_logins();
-    }
     let working_dir = session.working_dir.clone();
     let (two_fa_tx, two_fa_rx) = mpsc::channel::<String>(4);
     let (event_tx, mut event_rx) = mpsc::channel::<SidecarEvent>(64);
+    // Sign-in registration is atomic with superseding the previous sign-in: the gate is held
+    // across cancel → spawn → register, so a concurrent cancel/login can neither be lost nor
+    // leave two sign-ins running with only the newest able to receive 2FA codes.
+    let _login_gate = if signing_in {
+        let gate = session.login_gate.lock().await;
+        // Only one sign-in at a time, so an old QR session cannot reopen the window later.
+        session.cancel_logins_inner().await;
+        Some(gate)
+    } else {
+        None
+    };
     let task = tokio::spawn(async move {
         run_depot_downloader_sidecar(
             &bin,
@@ -311,14 +356,17 @@ async fn run_sidecar(
         .await
         .map_err(|e| e.to_string())
     });
-    let id = session.register(task.abort_handle(), signing_in.then_some(two_fa_tx));
+    let id = session.register(task, signing_in.then_some(two_fa_tx));
+    drop(_login_gate);
     let mut activity = watch_activity(limits.watch_dir.as_deref()).await;
     loop {
         let next = tokio::select! {
             next = recv_within(&mut event_rx, limits.inactivity) => next,
             () = wait_cancel(limits.cancel.as_deref()) => {
-                task.abort();
-                let _ = task.await;
+                if let Some(handle) = session.take_task(id) {
+                    handle.abort();
+                    let _ = handle.await;
+                }
                 session.unregister(id);
                 return Err(DOWNLOAD_CANCELLED.into());
             }
@@ -333,8 +381,10 @@ async fn run_sidecar(
                     activity = now;
                     continue;
                 }
-                task.abort();
-                let _ = task.await;
+                if let Some(handle) = session.take_task(id) {
+                    handle.abort();
+                    let _ = handle.await;
+                }
                 session.unregister(id);
                 return Err("The download stopped responding. Try again.".into());
             }
@@ -342,14 +392,28 @@ async fn run_sidecar(
         if signing_in && ev == SidecarEvent::Authenticated {
             // The token is saved before Steam confirms the session. End the
             // manifest probe here so sign-in does not depend on a depot license.
-            task.abort();
-            let _ = task.await;
+            if let Some(handle) = session.take_task(id) {
+                handle.abort();
+                let _ = handle.await;
+            }
             session.unregister(id);
             return Ok(());
         }
         on_event(ev);
     }
-    let res = task.await;
+    let res = match session.take_task(id) {
+        Some(handle) => handle.await,
+        None => {
+            // Taken by abort_all/cancel_logins concurrently: the task was cancelled.
+            session.unregister(id);
+            return Err(if signing_in {
+                SIGN_IN_CANCELLED
+            } else {
+                "Steam task was cancelled"
+            }
+            .into());
+        }
+    };
     session.unregister(id);
     match res {
         Ok(Ok(())) if signing_in => {
@@ -492,6 +556,11 @@ fn recover_install_leftovers(workshop_root: &Path, active: &[String]) {
             .collect::<Vec<_>>()
     };
     for entry in entries(sibling_dir(workshop_root, "workshop-backup")) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // A backup of a download still running is mid-swap, not a leftover: never touch it.
+        if active.contains(&name) {
+            continue;
+        }
         let target = workshop_root.join(entry.file_name());
         if target.exists() {
             let _ = std::fs::remove_dir_all(entry.path());
@@ -572,6 +641,14 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
     if !needed {
         return;
     }
+    // Single-flight: two downloads finishing together must not race DepotDownloader into the
+    // same destination folder (the check above is check-then-run with no lock).
+    if session
+        .core_assets_bootstrapping
+        .swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
     let args = match write_core_assets_filelist(&root)
         .map_err(|e| e.to_string())
         .and_then(|list| core_assets_bootstrap_args(&user, &list, &root).map_err(|e| e.to_string()))
@@ -579,19 +656,29 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
         Ok(a) => a,
         Err(err) => {
             tracing::warn!("core assets bootstrap skipped: {err}");
+            session
+                .core_assets_bootstrapping
+                .store(false, Ordering::SeqCst);
             return;
         }
     };
-    if let Err(err) = run_sidecar(
+    let result = run_sidecar(
         &session,
         args,
         false,
         None,
-        SidecarLimits::default(),
+        SidecarLimits {
+            inactivity: Some(DOWNLOAD_INACTIVITY),
+            watch_dir: Some(root.clone()),
+            cancel: None,
+        },
         |_| {},
     )
-    .await
-    {
+    .await;
+    session
+        .core_assets_bootstrapping
+        .store(false, Ordering::SeqCst);
+    if let Err(err) = result {
         tracing::warn!("core assets bootstrap failed: {err}");
     }
 }
@@ -645,7 +732,12 @@ pub async fn steam_download_workshop_item(
     let _ = tokio::task::spawn_blocking(move || recover_install_leftovers(&root, &active)).await;
     let existed = out_dir.exists();
     let staging = staging_dir.clone();
-    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging)).await;
+    // A staging folder that cannot be cleared (locked files) must fail the download instead
+    // of mixing leftovers into the new install.
+    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Could not clear the download staging folder: {e}"))?;
     emit_progress(&app, &workshop_id, &title, 0.0, "downloading", None);
 
     let download = async {
@@ -669,16 +761,23 @@ pub async fn steam_download_workshop_item(
             })
             .await?;
         } else {
+            // The blocking unpack/install phase polls this flag between entries and before
+            // the final rename, so cancelling stops it instead of racing the cleanup below.
+            let guest_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let guest = truongpaper_steam::guest_download::download_guest_workshop(
                 &workshop_id,
                 &staging_dir,
+                Arc::clone(&guest_cancelled),
                 |pct| {
                     emit_progress(&app, &workshop_id, &title, pct, "downloading", None);
                 },
             );
             tokio::select! {
                 res = guest => res.map_err(|e| e.to_string())?,
-                () = download_guard.cancel.notified() => return Err(DOWNLOAD_CANCELLED.to_string()),
+                () = download_guard.cancel.notified() => {
+                    guest_cancelled.store(true, Ordering::SeqCst);
+                    return Err(DOWNLOAD_CANCELLED.to_string());
+                }
             }
         }
 
@@ -770,7 +869,7 @@ pub async fn steam_login_qr(app: AppHandle, state: State<'_, AppState>) -> Resul
     let result = match tokio::time::timeout(SIGN_IN_TIMEOUT, run).await {
         Ok(result) => result,
         Err(_) => {
-            state.steam.cancel_logins();
+            state.steam.cancel_logins().await;
             return Err(
                 "The QR code expired. Close this window and sign in again for a new code.".into(),
             );
@@ -785,7 +884,7 @@ pub async fn steam_login_qr(app: AppHandle, state: State<'_, AppState>) -> Resul
 /// Stops a QR or password sign-in that the user closed.
 #[tauri::command]
 pub async fn steam_cancel_login(state: State<'_, AppState>) -> Result<(), String> {
-    state.steam.cancel_logins();
+    state.steam.cancel_logins().await;
     Ok(())
 }
 
@@ -814,10 +913,18 @@ pub async fn steam_login_credentials(
         .account()
         .is_some_and(|current| current.eq_ignore_ascii_case(&account));
     if !signed_in {
-        let _ = tokio::task::spawn_blocking(move || {
-            truongpaper_steam::account_store::forget_login_token(&account)
+        let acc = account.clone();
+        let still_present = tokio::task::spawn_blocking(move || {
+            truongpaper_steam::account_store::forget_login_token(&acc);
+            truongpaper_steam::account_store::has_login_token(&acc)
         })
-        .await;
+        .await
+        .map_err(|e| e.to_string())?;
+        if still_present {
+            return Err(format!(
+                "Could not clear the saved Steam login for '{account}'; refusing to check the password against a remembered token"
+            ));
+        }
     }
     let run = run_sidecar(
         &state.steam,
@@ -830,7 +937,7 @@ pub async fn steam_login_credentials(
     match tokio::time::timeout(SIGN_IN_TIMEOUT, run).await {
         Ok(result) => result?,
         Err(_) => {
-            state.steam.cancel_logins();
+            state.steam.cancel_logins().await;
             return Err("Steam sign-in timed out. Try again.".into());
         }
     }
@@ -857,6 +964,7 @@ pub async fn steam_submit_2fa_code(state: State<'_, AppState>, code: String) -> 
 /// Saves `account` as the signed-in account. Switching from another account forgets that
 /// one's saved DepotDownloader login, as signing out would.
 async fn save_signed_in_account(state: &AppState, account: &str) -> Result<(), String> {
+    let generation = state.steam.account_generation.load(Ordering::SeqCst);
     if let Some(previous) = state
         .steam
         .account()
@@ -867,12 +975,27 @@ async fn save_signed_in_account(state: &AppState, account: &str) -> Result<(), S
         })
         .await;
     }
+    if state.steam.account_generation.load(Ordering::SeqCst) != generation {
+        return Err(
+            "Steam sign-in was superseded by signing out; please sign in again".to_string(),
+        );
+    }
     state.steam.set_account(Some(account))
 }
 
 #[tauri::command]
 pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
-    state.steam.abort_all();
+    // Any sign-in completing from here on must not resurrect the account being cleared.
+    state
+        .steam
+        .account_generation
+        .fetch_add(1, Ordering::SeqCst);
+    state.steam.abort_all_and_wait().await;
+    // Remove a copy left by older builds without reading it first (a read can prompt).
+    // Propagated: if the keychain copy survives, the next launch's legacy migration would
+    // silently sign the user back in — report failure instead and leave state untouched.
+    VAULT.clear_all()?;
+    state.steam.legacy_checked.store(true, Ordering::SeqCst);
     // DepotDownloader keeps its own remembered login outside TruongPaper's data: without
     // removing it, the account stayed usable (any password worked) after signing out.
     if let Some(account) = state.steam.account() {
@@ -884,8 +1007,6 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
         tracing::info!("signed out of Steam; removed the saved login from {removed} store(s)");
     }
     state.steam.set_account(None)?;
-    // Remove a copy left by older builds without reading it first (a read can prompt).
-    let _ = VAULT.clear_all();
     Ok(())
 }
 
@@ -1085,9 +1206,10 @@ mod tests {
         let session = SteamSession::default();
         let task = tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok::<(), String>(())
         });
         let (tx, mut rx) = mpsc::channel(1);
-        let id = session.register(task.abort_handle(), Some(tx));
+        let id = session.register(task, Some(tx));
         assert_eq!(session.running_count(), 1);
         session
             .two_fa_sender()
@@ -1096,8 +1218,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rx.recv().await.as_deref(), Some("123"));
-        session.abort_all();
-        assert!(task.await.unwrap_err().is_cancelled());
+        session.abort_all_and_wait().await;
         assert!(session.two_fa_sender().is_none());
         session.unregister(id);
         assert_eq!(session.running_count(), 0);
@@ -1109,17 +1230,22 @@ mod tests {
         let sleep = || {
             tokio::spawn(async {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                Ok::<(), String>(())
             })
         };
         let (download, login) = (sleep(), sleep());
-        session.register(download.abort_handle(), None);
+        let (download_h, login_h) = (download.abort_handle(), login.abort_handle());
+        session.register(download, None);
         let (tx, _rx) = mpsc::channel(1);
-        session.register(login.abort_handle(), Some(tx));
-        session.cancel_logins();
-        assert!(login.await.unwrap_err().is_cancelled());
+        session.register(login, Some(tx));
+        session.cancel_logins().await;
+        assert!(
+            login_h.is_finished(),
+            "sign-in task ended before cancel returned"
+        );
         assert!(session.two_fa_sender().is_none());
         assert_eq!(session.running_count(), 1);
-        assert!(!download.is_finished());
+        assert!(!download_h.is_finished());
         session.abort_all();
     }
 }

@@ -33,6 +33,14 @@ impl LibraryCache {
     pub fn project_json(&self, install_dir: &Path) -> Option<Value> {
         let path = install_dir.join("project.json");
         let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > db::MAX_PROJECT_JSON_BYTES {
+            tracing::warn!(
+                "refusing oversized or non-file project.json at {} ({} bytes)",
+                path.display(),
+                meta.len()
+            );
+            return None;
+        }
         let (modified, len) = (meta.modified().ok(), meta.len());
         if let Some(hit) = self.projects.lock().get(install_dir) {
             if hit.modified == modified && hit.len == len {
@@ -106,9 +114,14 @@ fn default_fit(state: &AppState) -> IpcFitMode {
 
 /// Lists library rows whose folder still has a readable `project.json`.
 pub async fn list_items(state: &AppState) -> Result<Vec<WallpaperItem>, String> {
-    let rows = {
+    let rows: Vec<db::WallpaperRow> = {
         let conn = state.db.lock();
+        let pending = db::pending_delete_dirs(&conn)?;
         db::list_wallpapers(&conn)?
+            .into_iter()
+            // A folder whose deletion is still pending must not resurrect via a sync.
+            .filter(|r| !pending.iter().any(|d| d == &r.install_dir))
+            .collect()
     };
     let fit = default_fit(state);
     let cache = state.library.clone();
@@ -167,16 +180,21 @@ pub async fn library_list_wallpapers(
         let preview = Path::new(&item.preview_path);
         // Local Steam installs live outside app data. Grant only a real preview image
         // within its wallpaper directory, never the whole Steam library or a symlink escape.
-        if state.library.mark_preview_allowed(preview)
-            && preview.is_file()
-            && is_strictly_within(preview, Path::new(&item.install_dir))
+        // Validate first and mark only on success, so a missing/invalid preview (or a failed
+        // grant) is retried on the next listing instead of being remembered as done.
+        if preview.as_os_str().is_empty()
+            || !preview.is_file()
+            || !is_strictly_within(preview, Path::new(&item.install_dir))
+            || !state.library.mark_preview_allowed(preview)
         {
-            if let Err(err) = scope.allow_file(preview) {
-                tracing::warn!(
-                    "cannot allow wallpaper preview {}: {err}",
-                    preview.display()
-                );
-            }
+            continue;
+        }
+        if let Err(err) = scope.allow_file(preview) {
+            state.library.forget_preview(preview);
+            tracing::warn!(
+                "cannot allow wallpaper preview {}: {err}",
+                preview.display()
+            );
         }
     }
     Ok(items)
@@ -186,17 +204,26 @@ pub async fn library_list_wallpapers(
 /// (.mp4/.webm/.mov/.mkv) into the app's local library and returns the new item (`local:<slug>`).
 #[tauri::command]
 pub async fn library_import_local(
+    app: AppHandle,
     state: State<'_, AppState>,
     path: String,
 ) -> Result<WallpaperItem, String> {
     let root = local_dir(&state);
     let source = PathBuf::from(path);
+    // Re-importing the item currently on screen replaces its folder: release (and later
+    // restore) its files first, like the Workshop download path — Windows cannot rename a
+    // folder with open/memory-mapped files.
+    let showing = match truongpaper_steam::local_import::planned_local_import_id(&source) {
+        Some(id) => release_wallpaper_files(&app, &state, &id).await,
+        None => Vec::new(),
+    };
     let found = tokio::task::spawn_blocking(move || {
         truongpaper_steam::local_import::import_local(&source, &root)
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+    reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
     let fit = default_fit(&state);
     let row = {
         let conn = state.db.lock();
@@ -217,7 +244,23 @@ pub async fn library_delete_wallpaper(
     state: State<'_, AppState>,
     wallpaper_id: String,
 ) -> Result<(), String> {
-    let switched = switch_monitors_off(&app, &state, &wallpaper_id).await;
+    let switched = switch_monitors_off(&app, &state, &wallpaper_id, true).await;
+    // Record the pending folder deletion before the DB row goes: if file removal then fails
+    // (or the app exits), the startup sweep retries it and the folder cannot resurrect.
+    let pending_dir = {
+        let conn = state.db.lock();
+        let row = db::get_wallpaper(&conn, &wallpaper_id)?;
+        match &row {
+            Some(row)
+                if is_strictly_within(Path::new(&row.install_dir), &state.workshop_dir())
+                    || is_direct_child(Path::new(&row.install_dir), &local_dir(&state)) =>
+            {
+                let _ = db::add_pending_delete_dir(&conn, &row.install_dir);
+                Some(row.install_dir.clone())
+            }
+            _ => None,
+        }
+    };
     let row = {
         let conn = state.db.lock();
         db::delete_wallpaper(&conn, &wallpaper_id)?
@@ -239,7 +282,7 @@ pub async fn library_delete_wallpaper(
     } else {
         Duration::ZERO
     };
-    tokio::task::spawn_blocking(move || {
+    let removed = tokio::task::spawn_blocking(move || {
         if is_strictly_within(&install_dir, &workshop_root)
             || is_direct_child(&install_dir, &local_root)
         {
@@ -253,7 +296,43 @@ pub async fn library_delete_wallpaper(
         }
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if removed.is_ok() {
+        if let Some(dir) = &pending_dir {
+            let _ = db::remove_pending_delete_dir(&state.db.lock(), dir);
+        }
+    }
+    removed
+}
+
+/// Startup sweep for [`db::pending_delete_dirs`]: retries folder removals that a crash or a
+/// failed delete left behind, for app-owned folders only. Clears entries whose folder is gone.
+pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
+    let dirs = db::pending_delete_dirs(conn).unwrap_or_default();
+    if dirs.is_empty() {
+        return;
+    }
+    let workshop_root = crate::state::workshop_dir(app_data_dir);
+    let local_root = app_data_dir.join("wallpapers").join("local");
+    for dir in dirs {
+        let path = PathBuf::from(&dir);
+        let owned =
+            is_strictly_within(&path, &workshop_root) || is_direct_child(&path, &local_root);
+        if !owned {
+            tracing::warn!("pending delete '{dir}' is not app-owned; dropping the record");
+            let _ = db::remove_pending_delete_dir(conn, &dir);
+            continue;
+        }
+        match remove_dir_all_with_retry(&path, DELETE_RETRY_DELAYS, |p| std::fs::remove_dir_all(p))
+        {
+            Ok(()) => {
+                let _ = db::remove_pending_delete_dir(conn, &dir);
+            }
+            Err(err) => {
+                tracing::warn!("startup sweep could not finish deleting '{dir}': {err}");
+            }
+        }
+    }
 }
 
 /// Time the render thread gets to drop a scene after its monitor switched away.
@@ -292,7 +371,7 @@ pub(crate) async fn release_wallpaper_files(
             (id, source)
         })
         .collect();
-    let switched = switch_monitors_off(app, state, wallpaper_id).await;
+    let switched = switch_monitors_off(app, state, wallpaper_id, false).await;
     state.host.unmount_if(wallpaper_id);
     if switched {
         tokio::time::sleep(DELETE_SETTLE).await;
@@ -312,6 +391,15 @@ pub(crate) async fn reapply_wallpaper(
     };
     for (monitor_id, source) in monitors {
         let _apply = crate::commands::monitor::lock_monitor_apply(monitor_id).await;
+        // Only restore monitors still in the Photo API state the release left them in: a
+        // manual change made during the (possibly long) reinstall must not be clobbered.
+        let still_released = state
+            .host
+            .monitor(monitor_id)
+            .is_none_or(|rt| rt.source == crate::models::WallpaperSource::PhotoApi);
+        if !still_released {
+            continue;
+        }
         if let Err(err) =
             crate::commands::monitor::apply_source(app, state, &photo, monitor_id, source).await
         {
@@ -356,29 +444,71 @@ where
     }
 }
 
-/// Moves every monitor showing `wallpaper_id` back to the Photo API so nothing holds the
-/// wallpaper's files open. Returns whether any monitor was switched. Failures are logged: the
-/// delete still goes ahead.
-async fn switch_monitors_off(app: &AppHandle, state: &AppState, wallpaper_id: &str) -> bool {
+/// Moves every monitor showing `wallpaper_id` so nothing holds its files open. Returns whether
+/// any monitor was switched. Failures are logged: the delete still goes ahead.
+///
+/// With `scrub_playlists` (a real delete, not a reinstall release), the wallpaper is first
+/// removed from every playlist in the DB; monitors showing it *via a playlist* keep their
+/// playlist source and are advanced to the next remaining playable item instead of being
+/// permanently reassigned to the Photo API. Directly-showing monitors go to the Photo API.
+/// Each monitor is re-checked under its apply lock, so a concurrent user apply is not clobbered.
+async fn switch_monitors_off(
+    app: &AppHandle,
+    state: &AppState,
+    wallpaper_id: &str,
+    scrub_playlists: bool,
+) -> bool {
     let showing = state.host.monitors_showing(wallpaper_id);
     let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
         return false;
     };
+    if scrub_playlists {
+        match db::scrub_wallpaper_from_playlists(&state.db.lock(), wallpaper_id) {
+            Ok(changed) if !changed.is_empty() => {
+                crate::scheduler::invalidate_playlist_cache();
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!("could not scrub {wallpaper_id} from playlists: {err}"),
+        }
+    }
+    let saved_sources = db::monitor_sources(&state.db.lock()).unwrap_or_default();
     let mut switched = false;
     for (monitor_id, _) in showing {
         let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-        match crate::commands::monitor::apply_source(
-            app,
-            state,
-            &photo,
-            &monitor_id,
-            &crate::models::WallpaperSource::PhotoApi,
-        )
-        .await
+        // Re-check under the lock: a newer user apply may have moved this monitor already.
+        let still_showing = state
+            .host
+            .monitor(&monitor_id)
+            .is_some_and(|rt| rt.wallpaper_id.as_deref() == Some(wallpaper_id));
+        if !still_showing {
+            continue;
+        }
+        let playlist_source = match saved_sources.get(&monitor_id) {
+            Some(src @ crate::models::WallpaperSource::Playlist { .. }) if scrub_playlists => {
+                Some(src.clone())
+            }
+            _ => None,
+        };
+        let target = playlist_source
+            .clone()
+            .unwrap_or(crate::models::WallpaperSource::PhotoApi);
+        match crate::commands::monitor::apply_source(app, state, &photo, &monitor_id, &target).await
         {
             Ok(()) => switched = true,
             Err(err) => {
-                tracing::warn!("could not switch {monitor_id} off a deleted wallpaper: {err}");
+                tracing::warn!("could not switch {monitor_id} off {wallpaper_id}: {err}");
+                if playlist_source.is_some() {
+                    // Nothing playable remains in the playlist: fall back to photos so the
+                    // files can be released.
+                    let _ = crate::commands::monitor::apply_source(
+                        app,
+                        state,
+                        &photo,
+                        &monitor_id,
+                        &crate::models::WallpaperSource::PhotoApi,
+                    )
+                    .await;
+                }
             }
         }
     }

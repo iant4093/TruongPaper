@@ -30,7 +30,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost photo-preview: http://photo-preview.localhost wallpaper-preview: http://wallpaper-preview.localhost https://*.iantruongphotography.com https://*.cloudfront.net https://*.steamusercontent.com https://*.steamstatic.com https://*.akamaihd.net data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://photos-api.iantruongphotography.com https://iantruongphotography.com https://api.steampowered.com",
+      "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' asset: http://asset.localhost photo-preview: http://photo-preview.localhost wallpaper-preview: http://wallpaper-preview.localhost https://*.iantruongphotography.com https://*.steamusercontent.com https://*.steamstatic.com https://*.akamaihd.net data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost",
       "assetProtocol": {
         "enable": true,
         "scope": [
@@ -69,7 +69,7 @@
   },
   "plugins": {
     "shell": {
-      "open": "https://\\w+.*"
+      "open": "https://([a-z0-9-]+\\.)?iantruongphotography\\.com/.*"
     },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU4NTMyRDQ1NTdDOTYxMTcKUldRWFljbFhSUzFUNkZ5Wm43anhwUmdYWUgvYTdsR3ZWUWU4Y3c4aDNpUmx0TFBjUkZuTHFJZ1QK",

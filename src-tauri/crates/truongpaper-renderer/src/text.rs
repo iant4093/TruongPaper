@@ -121,16 +121,36 @@ fn lines_of(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// A usable padding value: finite and non-negative, else none. (An infinite padding
+/// would otherwise inflate every measured box and push text out of its layer.)
+fn sane_padding(padding: f32) -> f32 {
+    if padding.is_finite() && padding > 0.0 {
+        padding
+    } else {
+        0.0
+    }
+}
+
+fn finite_or(v: f32, default: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        default
+    }
+}
+
 /// Natural `(width, height)` of `text` including `padding` on every side.
 pub fn measure_text(metrics: &impl TextMetrics, text: &str, padding: f32) -> (f32, f32) {
+    let padding = sane_padding(padding);
     let lines = lines_of(text);
     let w = lines
         .iter()
-        .map(|l| metrics.line_width(l))
+        .map(|l| finite_or(metrics.line_width(l), 0.0))
         .fold(0.0f32, f32::max);
+    let line_h = finite_or(metrics.line_height(), 0.0).max(0.0);
     (
-        w + 2.0 * padding.max(0.0),
-        lines.len() as f32 * metrics.line_height() + 2.0 * padding.max(0.0),
+        w + 2.0 * padding,
+        lines.len() as f32 * line_h + 2.0 * padding,
     )
 }
 
@@ -148,11 +168,15 @@ pub fn layout_text(
     size: (f32, f32),
     style: &TextStyle,
 ) -> Vec<LaidOutLine> {
+    let size = (
+        finite_or(size.0, 0.0).max(0.0),
+        finite_or(size.1, 0.0).max(0.0),
+    );
     let lines = lines_of(text);
-    let line_h = metrics.line_height();
+    let line_h = finite_or(metrics.line_height(), 0.0).max(0.0);
     let block_h = lines.len() as f32 * line_h;
     let max_pad = if style.inset_padding {
-        style.padding.max(0.0)
+        sane_padding(style.padding)
     } else {
         0.0
     };
@@ -168,7 +192,7 @@ pub fn layout_text(
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            let width = metrics.line_width(line);
+            let width = finite_or(metrics.line_width(line), 0.0);
             let pad_x = pad.min(((size.0 - width) / 2.0).max(0.0));
             let x = match style.halign {
                 HAlign::Left => pad_x,
@@ -178,7 +202,7 @@ pub fn layout_text(
             LaidOutLine {
                 text: (*line).to_string(),
                 x,
-                baseline: top + i as f32 * line_h + metrics.ascent(),
+                baseline: top + i as f32 * line_h + finite_or(metrics.ascent(), 0.0),
                 width,
             }
         })
@@ -209,6 +233,11 @@ impl<'a> FontMetrics<'a> {
 
 /// `ab_glyph` scale (ascent-to-descent height in units) for `pointsize`.
 pub fn text_px_scale(font: &FontVec, pointsize: f32) -> f32 {
+    let pointsize = if pointsize.is_finite() && pointsize > 0.0 {
+        pointsize
+    } else {
+        DEFAULT_POINT_SIZE
+    };
     let em = pointsize * TEXT_UNITS_PER_POINT;
     let ratio = font
         .units_per_em()
@@ -258,7 +287,10 @@ pub struct TextBitmap {
 
 impl TextBitmap {
     pub fn blank(width: u32, height: u32) -> Self {
-        let mut rgba = vec![255u8; (width * height * 4) as usize];
+        let len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        let mut rgba = vec![255u8; len];
         for px in rgba.chunks_exact_mut(4) {
             px[3] = 0;
         }
@@ -280,6 +312,10 @@ pub fn grow_text_box(
     style: &TextStyle,
     size: (f32, f32),
 ) -> ((f32, f32), (f32, f32)) {
+    let size = (
+        finite_or(size.0, 0.0).max(0.0),
+        finite_or(size.1, 0.0).max(0.0),
+    );
     let (mw, mh) = measure_text(metrics, text, 0.0);
     let (w, h) = (size.0.max(mw.ceil()), size.1.max(mh.ceil()));
     let (gw, gh) = (w - size.0, h - size.1);
@@ -619,6 +655,36 @@ mod tests {
     fn measure_includes_padding_and_longest_line() {
         assert_eq!(measure_text(&Fixed, "ab\nabcd", 5.0), (50.0, 30.0));
         assert_eq!(measure_text(&Fixed, "", 0.0), (0.0, 10.0));
+    }
+
+    #[test]
+    fn padding_and_box_edges_survive_non_finite_values() {
+        // Infinite/NaN/negative padding behaves as no padding, not as an infinite box.
+        for pad in [f32::INFINITY, f32::NAN, -4.0] {
+            assert_eq!(measure_text(&Fixed, "ab", pad), (20.0, 10.0), "pad {pad}");
+            let l = layout_text(
+                &Fixed,
+                "abc",
+                (100.0, 40.0),
+                &style(HAlign::Left, VAlign::Top, pad),
+            );
+            assert_eq!((l[0].x, l[0].baseline), (0.0, 8.0), "pad {pad}");
+        }
+        // A non-finite box falls back to the measured size instead of NaN offsets.
+        let ((w, h), (dx, dy)) = grow_text_box(
+            &Fixed,
+            "abc",
+            &style(HAlign::Left, VAlign::Top, 0.0),
+            (f32::INFINITY, f32::NAN),
+        );
+        assert_eq!(((w, h), (dx, dy)), ((30.0, 10.0), (15.0, -5.0)));
+        let l = layout_text(
+            &Fixed,
+            "abc",
+            (f32::NAN, f32::INFINITY),
+            &style(HAlign::Right, VAlign::Bottom, 0.0),
+        );
+        assert!(l[0].x.is_finite() && l[0].baseline.is_finite());
     }
 
     #[test]

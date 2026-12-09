@@ -18,6 +18,11 @@ use url::Url;
 
 /// Safety cap on catalog pagination (100 albums per page).
 pub const MAX_CATALOG_PAGES: usize = 50;
+/// Largest response body buffered by `fetch` (JSON pages are a few hundred KB; this only
+/// guards against a huge/trickling body exhausting memory before any parsing).
+pub const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Largest in-memory image download (`download_image`); streamed downloads use their own cap.
+pub const MAX_IMAGE_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 /// Status code and body of a completed HTTP exchange.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +52,64 @@ pub struct DownloadOutcome {
     pub bytes_written: u64,
 }
 
-/// Parses the delta-seconds form of `Retry-After` (`"120"`). HTTP-date values are ignored.
+/// Parses a `Retry-After` header: delta-seconds (`"120"`) or IMF-fixdate
+/// (`"Wed, 21 Oct 2026 07:28:00 GMT"`, computed against the current time).
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
-    value.trim().parse::<u64>().ok().map(Duration::from_secs)
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let epoch_secs = parse_http_date_epoch_secs(value)?;
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    Some(Duration::from_secs((epoch_secs - now_secs).max(0) as u64))
+}
+
+/// Parses an IMF-fixdate into Unix epoch seconds (days-from-civil algorithm).
+fn parse_http_date_epoch_secs(value: &str) -> Option<i64> {
+    // "Wed, 21 Oct 2026 07:28:00 GMT"
+    let (_, rest) = value.split_once(", ")?;
+    let mut parts = rest.split(' ');
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month: i64 = match month_name {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    if parts.next() != Some("GMT") {
+        return None;
+    }
+    let mut time_parts = time.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let second: i64 = time_parts.next()?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm), epoch 1970-01-01.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86400 + hour * 3600 + minute * 60 + second)
 }
 
 /// Host suffix every `imageUrl` must belong to.
@@ -103,7 +163,11 @@ pub trait PhotoTransport: Send + Sync {
                     "image larger than {max_bytes} bytes"
                 )));
             }
-            tokio::fs::write(dest, &resp.body).await?;
+            if let Err(err) = tokio::fs::write(dest, &resp.body).await {
+                // On error no file is left at `dest` (e.g. ENOSPC mid-write).
+                let _ = tokio::fs::remove_file(dest).await;
+                return Err(err.into());
+            }
             Ok(DownloadOutcome {
                 bytes_written: resp.body.len() as u64,
                 ..outcome
@@ -129,10 +193,26 @@ impl PhotoTransport for reqwest::Client {
         if !query.is_empty() {
             req = req.query(query);
         }
-        let resp = req.send().await.map_err(transport_err)?;
+        let mut resp = req.send().await.map_err(transport_err)?;
         let status = resp.status().as_u16();
         let retry_after = retry_after_header(resp.headers());
-        let body = resp.bytes().await.map_err(transport_err)?.to_vec();
+        if resp
+            .content_length()
+            .is_some_and(|len| len as usize > MAX_JSON_BODY_BYTES)
+        {
+            return Err(PhotoApiError::Rejected(format!(
+                "response larger than {MAX_JSON_BODY_BYTES} bytes"
+            )));
+        }
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(transport_err)? {
+            if body.len() + chunk.len() > MAX_JSON_BODY_BYTES {
+                return Err(PhotoApiError::Rejected(format!(
+                    "response larger than {MAX_JSON_BODY_BYTES} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
         Ok(HttpResponse {
             status,
             body,
@@ -159,8 +239,10 @@ impl PhotoTransport for reqwest::Client {
         if !resp.status().is_success() {
             return Ok(outcome);
         }
-        if resp.url().scheme() != "https" {
-            return Err(PhotoApiError::Rejected("redirected to non-https".into()));
+        if !is_allowed_image_url(resp.url().as_str()) {
+            return Err(PhotoApiError::Rejected(
+                "redirected to a non-photo-API host".into(),
+            ));
         }
         if resp.content_length().is_some_and(|len| len > max_bytes) {
             return Err(PhotoApiError::Rejected(format!(
@@ -253,17 +335,22 @@ impl RandomPhotoQuery {
             pairs.push(("featured", "true".to_string()));
         }
         if let Some(width) = self.width {
+            if !crate::PHOTO_WIDTH_TIERS.contains(&width) {
+                return Err(PhotoApiError::InvalidParameters);
+            }
             pairs.push(("width", width.to_string()));
         }
         Ok(pairs)
     }
 }
 
-/// Maps an HTTP status to the documented API error classes.
+/// Maps an HTTP status to the documented API error classes. Transient gateway/server
+/// statuses (500/502/504) are retryable throttles, not hard failures: a proxy in front of a
+/// down origin must back off instead of aborting the sync.
 pub fn check_status(status: u16, retry_after: Option<Duration>) -> PhotoApiResult<()> {
     match status {
         200..=299 => Ok(()),
-        403 | 429 | 503 => Err(PhotoApiError::RateLimited {
+        403 | 429 | 500 | 502 | 503 | 504 => Err(PhotoApiError::RateLimited {
             status,
             retry_after,
         }),
@@ -358,16 +445,30 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
             return Ok(resp);
         }
         tracing::info!("photo API does not accept a width tier yet; asking without it");
-        self.width_unsupported.store(true, Ordering::Relaxed);
-        send(false).await
+        // Only a successful width-less retry proves the width parameter is unsupported; a 400
+        // from an invalid cursor/slug must stay an error instead of poisoning width for good.
+        let retry = send(false).await?;
+        if (200..=299).contains(&retry.status) {
+            self.width_unsupported.store(true, Ordering::Relaxed);
+        }
+        Ok(retry)
     }
 
     /// `GET /v1/photos/random` with optional `album` / `featured` parameters.
     pub async fn fetch_random(&self, query: &RandomPhotoQuery) -> PhotoApiResult<ApiPhotoResponse> {
         let pairs = query.to_pairs()?;
         let resp = self.fetch_query(&self.random_url, &pairs).await?;
+        if resp.status == 404 && is_route_not_found(&resp.body) {
+            return Err(PhotoApiError::EndpointNotFound);
+        }
         check_status(resp.status, resp.retry_after)?;
-        Ok(serde_json::from_slice(&resp.body)?)
+        let item: ApiPhotoResponse = serde_json::from_slice(&resp.body)?;
+        if !crate::queue::is_safe_photo_id(&item.id) || !is_allowed_image_url(&item.image_url) {
+            return Err(PhotoApiError::Rejected(
+                "photo API returned an unsafe photo id or image URL".into(),
+            ));
+        }
+        Ok(item)
     }
 
     /// One page of `GET /v1/photos` with optional `album`, `featured`, `width` and `cursor`
@@ -386,7 +487,12 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
             return Err(PhotoApiError::EndpointNotFound);
         }
         check_status(resp.status, resp.retry_after)?;
-        Ok(serde_json::from_slice(&resp.body)?)
+        let mut page: PhotoListPage = serde_json::from_slice(&resp.body)?;
+        // Returned URLs are validated here, at the client boundary, not only in queue paths.
+        page.items.retain(|item| {
+            crate::queue::is_safe_photo_id(&item.id) && is_allowed_image_url(&item.image_url)
+        });
+        Ok(page)
     }
 
     /// Follows `nextCursor` on `GET /v1/photos` until exhausted (at most [`MAX_PHOTO_LIST_PAGES`]).
@@ -400,11 +506,20 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
             let page = self.fetch_photo_list_page(query, cursor.as_deref()).await?;
             all.extend(page.items);
             match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
+                Some(next) if !next.is_empty() => {
+                    if cursor.as_deref() == Some(next.as_str()) {
+                        return Err(PhotoApiError::Rejected(
+                            "photo list pagination did not progress".into(),
+                        ));
+                    }
+                    cursor = Some(next);
+                }
                 _ => return Ok(all),
             }
         }
-        Ok(all)
+        Err(PhotoApiError::Rejected(
+            "photo list pagination truncated".into(),
+        ))
     }
 
     /// Downloads `imageUrl` bytes into memory. Counts against the same rate limit as
@@ -412,7 +527,14 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
     pub async fn download_image(&self, image_url: &str) -> PhotoApiResult<Vec<u8>> {
         let resp = self.transport.fetch(image_url, &[]).await?;
         match resp.status {
-            200..=299 => Ok(resp.body),
+            200..=299 => {
+                if resp.body.len() > MAX_IMAGE_DOWNLOAD_BYTES {
+                    return Err(PhotoApiError::Rejected(format!(
+                        "image larger than {MAX_IMAGE_DOWNLOAD_BYTES} bytes"
+                    )));
+                }
+                Ok(resp.body)
+            }
             429 | 503 => Err(PhotoApiError::RateLimited {
                 status: resp.status,
                 retry_after: resp.retry_after,
@@ -455,8 +577,19 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
             url.query_pairs_mut().append_pair("cursor", c);
         }
         let resp = self.transport.fetch(url.as_str(), &[]).await?;
+        if resp.status == 404 && is_route_not_found(&resp.body) {
+            return Err(PhotoApiError::EndpointNotFound);
+        }
         check_status(resp.status, resp.retry_after)?;
-        Ok(serde_json::from_slice(&resp.body)?)
+        let mut page: CatalogPage = serde_json::from_slice(&resp.body)?;
+        for item in &mut page.items {
+            if !item.cover_thumbnail_url.is_empty()
+                && !is_allowed_image_url(&item.cover_thumbnail_url)
+            {
+                item.cover_thumbnail_url = String::new();
+            }
+        }
+        Ok(page)
     }
 
     /// Follows `nextCursor` until exhausted (at most [`MAX_CATALOG_PAGES`] pages).
@@ -467,11 +600,20 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
             let page = self.fetch_catalog_page(cursor.as_deref()).await?;
             all.extend(page.items);
             match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
+                Some(next) if !next.is_empty() => {
+                    if cursor.as_deref() == Some(next.as_str()) {
+                        return Err(PhotoApiError::Rejected(
+                            "catalog pagination did not progress".into(),
+                        ));
+                    }
+                    cursor = Some(next);
+                }
                 _ => return Ok(all),
             }
         }
-        Ok(all)
+        Err(PhotoApiError::Rejected(
+            "catalog pagination truncated".into(),
+        ))
     }
 }
 
@@ -591,7 +733,7 @@ mod tests {
             (403, "", 2),
             (429, "", 2),
             (503, "", 2),
-            (500, "", 3),
+            (500, "", 2),
         ] {
             let client = PhotoApiClient::new(FnTransport(move |_: &str, _: &[(&str, &str)]| {
                 Ok(HttpResponse::json(status, body))
@@ -739,10 +881,21 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_parses_delta_seconds_only() {
+    fn retry_after_parses_delta_and_http_date() {
         assert_eq!(parse_retry_after(" 120 "), Some(Duration::from_secs(120)));
-        assert_eq!(parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"), None);
+        // HTTP-date form: epoch math is exact, and a past date clamps to zero wait.
+        assert_eq!(
+            parse_http_date_epoch_secs("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        assert!(parse_http_date_epoch_secs("Wed, 21 Oct 2026 07:28:00 GMT").is_some_and(|s| s > 0));
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2026 07:28:00 GMT"),
+            Some(Duration::from_secs(0)),
+            "a past date means retry now, not no Retry-After at all"
+        );
         assert_eq!(parse_retry_after("-5"), None);
+        assert_eq!(parse_retry_after("garbage"), None);
     }
 
     #[tokio::test]

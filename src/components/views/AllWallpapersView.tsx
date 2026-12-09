@@ -10,6 +10,7 @@ import { LocalImport } from '../LocalImport';
 import { ViewHeader, SegmentedControl } from '../ui';
 import { VirtualGrid } from '../VirtualGrid';
 import { DownloadCard, WallpaperCard } from '../WallpaperCard';
+import { ensureApplicationTrusted } from '../applicationTrust';
 
 type LibraryFilter = 'all' | 'favorites' | 'playlists' | WallpaperType;
 
@@ -41,8 +42,9 @@ function loadPrefs(): LibraryPrefs {
   try {
     const raw = JSON.parse(localStorage.getItem(LIBRARY_PREFS_KEY) ?? 'null') as Partial<LibraryPrefs> | null;
     if (!raw) return defaults;
+    const FILTERS: LibraryFilter[] = ['all', 'favorites', 'playlists', 'photo', 'scene', 'video', 'web', 'application'];
     return {
-      filter: typeof raw.filter === 'string' ? (raw.filter as LibraryFilter) : defaults.filter,
+      filter: FILTERS.includes(raw.filter as LibraryFilter) ? (raw.filter as LibraryFilter) : defaults.filter,
       sort: SORT_OPTIONS.some(([key]) => key === raw.sort) ? (raw.sort as LibrarySort) : defaults.sort,
     };
   } catch {
@@ -53,7 +55,7 @@ function loadPrefs(): LibraryPrefs {
 /** Match against title, type (id and label) and Workshop id. */
 export function matchesLibrarySearch(w: WallpaperItem, search: string): boolean {
   if (!search) return true;
-  return [w.title, w.type, WALLPAPER_TYPE_LABEL[w.type], w.workshopId ?? '']
+  return [w.title, w.type, WALLPAPER_TYPE_LABEL[w.type], w.workshopId ?? '', w.wallpaperId]
     .some((field) => field.toLowerCase().includes(search));
 }
 
@@ -94,6 +96,7 @@ export const AllWallpapersView: React.FC<{
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
   const cancelWorkshopDownload = useAppStore((s) => s.cancelWorkshopDownload);
   const dismissDownload = useAppStore((s) => s.dismissDownload);
+  const refreshAll = useAppStore((s) => s.refreshAll);
   const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
   const [prefs] = useState(loadPrefs);
   const [selectedFilter, setFilter] = useState<LibraryFilter>(prefs.filter);
@@ -117,13 +120,17 @@ export const AllWallpapersView: React.FC<{
     [currentPhoto, photoStatus, activeMonitor, matchOrientation],
   );
   /** A playlist tile shows its first wallpaper, or the current photo for photo-only lists. */
-  const playlistPreview = (playlist: Playlist) => {
-    const first = playlist.items.find((i) => i.kind === 'workshop');
-    const item = first && first.kind === 'workshop' ? wallpapers.find((w) => w.wallpaperId === first.wallpaperId) : undefined;
-    return wallpaperPreviewSrc(item) ?? photoPreview;
-  };
+  const playlistPreviews = useMemo(() => {
+    const map = new Map<string, string | undefined>();
+    for (const playlist of playlists) {
+      const first = playlist.items.find((i) => i.kind === 'workshop');
+      const item = first && first.kind === 'workshop' ? wallpapers.find((w) => w.wallpaperId === first.wallpaperId) : undefined;
+      map.set(playlist.playlistId, wallpaperPreviewSrc(item) ?? photoPreview);
+    }
+    return map;
+  }, [playlists, wallpapers, photoPreview]);
   const installedTypes = useMemo(() => new Set(wallpapers.map((w) => w.type)), [wallpapers]);
-  const filters = TYPE_FILTERS.filter(([type]) => installedTypes.has(type));
+  const filters = useMemo(() => TYPE_FILTERS.filter(([type]) => installedTypes.has(type)), [installedTypes]);
   const filter = selectedFilter === 'all' || selectedFilter === 'favorites' || (selectedFilter === 'playlists' && playlists.length > 0) || installedTypes.has(selectedFilter as WallpaperType) ? selectedFilter : 'all';
   const search = deferredQuery.trim().toLowerCase();
   const favoriteCount = useMemo(() => wallpapers.filter((w) => w.isFavorite).length, [wallpapers]);
@@ -188,6 +195,11 @@ export const AllWallpapersView: React.FC<{
     const source: WallpaperSource = id === PHOTOS_ID ? { kind: 'photo_api' }
       : playlistId ? { kind: 'playlist', playlistId } : { kind: 'workshop', wallpaperId: id };
     try {
+      const wallpaper = st.wallpapers.find((w) => w.wallpaperId === id);
+      if (wallpaper?.type === 'application' && !await ensureApplicationTrusted(wallpaper)) {
+        if (seq === applySeq.current) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
+        return;
+      }
       await applyMonitorSource(activeMonitorId, source);
       if (seq === applySeq.current) toast.success(`Now showing ${title}`);
     } catch (err) { if (seq === applySeq.current) toast.error(err, `Could not set ${title}`); }
@@ -211,6 +223,32 @@ export const AllWallpapersView: React.FC<{
   const loadFailed = useAppStore((s) => s.loadFailed);
   const emptyLibrary = loaded && wallpapers.length === 0
     && !Object.values(downloadsById).some((d) => d.state !== 'completed');
+
+  // Stable across renders that don't change what a tile shows, so memoized cards can skip.
+  const renderEntry = useCallback((entry: Entry, cell: { index: number; tabIndex: 0 | -1 }) => entry.kind === 'download' ? (
+    <DownloadCard workshopId={entry.download.workshopId} title={entry.download.title || `Workshop item ${entry.download.workshopId}`}
+      preview={entry.download.previewUrl} percent={entry.download.progressPercent}
+      failed={entry.download.state === 'error'} error={entry.download.error}
+      cancelling={cancelling.has(entry.download.workshopId)} tabIndex={cell.tabIndex}
+      onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownload} />
+  ) : entry.kind === 'playlist' ? (
+    <WallpaperCard id={entry.id} title={entry.playlist.name} preview={playlistPreviews.get(entry.playlist.playlistId)}
+      kind={`Playlist · ${plural(entry.playlist.items.length, 'item')}`}
+      active={activeSource?.kind === 'playlist' && activeSource.playlistId === entry.playlist.playlistId}
+      canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
+  ) : entry.kind === 'photos' ? (
+    <WallpaperCard id={PHOTOS_ID} title="Ian Truong Photography" preview={photoPreview}
+      kind="Photography · rotating photos"
+      active={activeSource?.kind === 'photo_api'} canApply={canApply} applying={applying === PHOTOS_ID}
+      tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
+  ) : (
+    <WallpaperCard id={entry.id} title={entry.item.title} preview={wallpaperPreviewSrc(entry.item)}
+      kind={WALLPAPER_TYPE_LABEL[entry.item.type]} badge={entry.item.windowsOnly ? 'Windows only' : undefined}
+      audioReactive={entry.item.audioReactive} favorite={!!entry.item.isFavorite}
+      active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
+      canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}
+      onApply={apply} onDetails={details} onFavorite={favorite} />
+  ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownload, favorite, apply, photoPreview, playlistPreviews, retryDownload]);
 
   return (
     <div>
@@ -248,33 +286,15 @@ export const AllWallpapersView: React.FC<{
         </div>
       )}
       {!loaded && (loadFailed
-        ? <div className="view-loading" role="status">Could not load your library. Use Retry above.</div>
+        ? (
+          <div className="view-loading" role="status">
+            Could not load your library.
+            <button type="button" className="button" style={{ marginLeft: 10 }}
+              onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+          </div>
+        )
         : <div className="view-loading" role="status">Loading…</div>)}
-      <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers"
-        renderItem={(entry, cell) => entry.kind === 'download' ? (
-          <DownloadCard workshopId={entry.download.workshopId} title={entry.download.title || `Workshop item ${entry.download.workshopId}`}
-            preview={entry.download.previewUrl} percent={entry.download.progressPercent}
-            failed={entry.download.state === 'error'} error={entry.download.error}
-            cancelling={cancelling.has(entry.download.workshopId)} tabIndex={cell.tabIndex}
-            onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownload} />
-        ) : entry.kind === 'playlist' ? (
-          <WallpaperCard id={entry.id} title={entry.playlist.name} preview={playlistPreview(entry.playlist)}
-            kind={`Playlist · ${plural(entry.playlist.items.length, 'item')}`}
-            active={activeSource?.kind === 'playlist' && activeSource.playlistId === entry.playlist.playlistId}
-            canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
-        ) : entry.kind === 'photos' ? (
-          <WallpaperCard id={PHOTOS_ID} title="Ian Truong Photography" preview={photoPreview}
-            kind="Photography · rotating photos"
-            active={activeSource?.kind === 'photo_api'} canApply={canApply} applying={applying === PHOTOS_ID}
-            tabIndex={cell.tabIndex} onApply={apply} onDetails={details} />
-        ) : (
-          <WallpaperCard id={entry.id} title={entry.item.title} preview={wallpaperPreviewSrc(entry.item)}
-            kind={WALLPAPER_TYPE_LABEL[entry.item.type]} badge={entry.item.windowsOnly ? 'Windows only' : undefined}
-            audioReactive={entry.item.audioReactive} favorite={!!entry.item.isFavorite}
-            active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
-            canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}
-            onApply={apply} onDetails={details} onFavorite={favorite} />
-        )} />
+      <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers" renderItem={renderEntry} />
       {!emptyLibrary && !entries.some((e) => e.kind === 'wallpaper') && entries.length <= 1 && (search || filter !== 'all') && (
         <div className="empty-state" role="status">
           {filter === 'favorites' && !search

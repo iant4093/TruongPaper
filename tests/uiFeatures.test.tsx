@@ -452,13 +452,16 @@ describe('Photography page', () => {
     await goto('Photography', /^Ian Truong Photography$/);
     expect(screen.getByRole('button', { name: /Show all photos again/ })).toBeTruthy();
     expect(screen.queryByText(/API requests/)).toBeNull();
+    const bytesBefore = useAppStore.getState().photoStatus!.cachedBytes;
+    expect(bytesBefore).toBeGreaterThan(0);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
-    const bytes = useAppStore.getState().photoStatus!.cachedBytes;
-    expect(bytes).toBeGreaterThan(0);
+    expect(useAppStore.getState().photoStatus!.cachedBytes).toBe(bytesBefore);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear cache' })); });
     expect(await screen.findByText('Cache cleared')).toBeTruthy();
+    // Only favorites and the photos on screen stay cached.
+    expect(useAppStore.getState().photoStatus!.cachedBytes).toBeLessThan(bytesBefore);
   });
 
   it('confirms before removing a saved album', async () => {
@@ -469,6 +472,10 @@ describe('Photography page', () => {
     expect(screen.getByRole('alertdialog')).toBeTruthy();
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
     expect(useAppStore.getState().savedAlbums.length).toBe(1);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Cape Horn' })); });
+    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove album' })); });
+    await waitFor(() => expect(useAppStore.getState().savedAlbums).toEqual([]));
+    expect(await screen.findByText('Removed Cape Horn')).toBeTruthy();
   });
 });
 
@@ -506,11 +513,16 @@ describe('Workshop page', () => {
     await openApp();
     await goto('Workshop', /^Workshop$/);
     await screen.findAllByRole('button', { name: /^Preview / });
+    expect(screen.getByText(/wallpapers · Page 1/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Next Workshop page' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'First' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Last' })).toBeNull();
     expect(screen.queryByRole('spinbutton')).toBeNull();
     expect(screen.queryByText('Public catalog')).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
+    expect(await screen.findByText(/wallpapers · Page 2/)).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Previous Workshop page' })); });
+    expect(await screen.findByText(/wallpapers · Page 1/)).toBeTruthy();
   });
 
   it('shows an empty Installed tab with a way to browse', async () => {
@@ -527,11 +539,23 @@ describe('Workshop page', () => {
     await openApp();
     await goto('Workshop', /^Workshop$/);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Installed' })); });
+    const attempts: string[] = [];
+    const realDownload = useAppStore.getState().downloadWorkshopItem;
+    useAppStore.setState({
+      downloadWorkshopItem: async (id) => { attempts.push(id); return realDownload(id); },
+    });
     await act(async () => { useAppStore.setState({ downloadsById: { '77': { workshopId: '77', title: 'Broken', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     expect(screen.getByText('Disk full')).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Dismiss' })); });
-    // Mock downloads started by earlier tests can still report progress, so check only this one.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+    expect(attempts).toEqual(['77']);
+    // Retry clears the failed card first (the mock's progress steps arrive later, on timers).
     expect(useAppStore.getState().downloadsById['77']).toBeUndefined();
+    useAppStore.setState({ downloadWorkshopItem: realDownload });
+    await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
+    const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;
+    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: 'Dismiss' })); });
+    // Mock downloads started by earlier tests can still report progress, so check only this one.
+    expect(useAppStore.getState().downloadsById['78']).toBeUndefined();
   });
 });
 

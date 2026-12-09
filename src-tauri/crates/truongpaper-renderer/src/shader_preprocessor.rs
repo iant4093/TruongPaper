@@ -295,15 +295,22 @@ fn expand_includes_recursive(
 /// whenever the fragment shader declares `varying vec4 <name>;`, and wraps bare assignments
 /// `<name> = <rhs>;` into `<name> = vec4(<rhs>, 0.0, 1.0);`.
 pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> String {
-    let mut frag_vec4_varyings = Vec::new();
+    // Fragment varyings declared vec4, grouped declarators included; comments ignored.
+    let mut frag_vec4_varyings: Vec<String> = Vec::new();
     for line in frag_src.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed
+        let core = trimmed.split("//").next().unwrap_or(trimmed).trim();
+        if let Some(rest) = core
             .strip_prefix("varying vec4 ")
-            .or_else(|| trimmed.strip_prefix("in vec4 "))
+            .or_else(|| core.strip_prefix("in vec4 "))
         {
-            if let Some(name) = rest.trim_end_matches(';').split_whitespace().next() {
-                frag_vec4_varyings.push(name.to_string());
+            for segment in split_top_level_commas(rest.trim().trim_end_matches(';')) {
+                if let Some(token) = segment.split_whitespace().next() {
+                    let base = token.split('[').next().unwrap_or(token).trim();
+                    if is_ident(base) && !frag_vec4_varyings.iter().any(|n| n == base) {
+                        frag_vec4_varyings.push(base.to_string());
+                    }
+                }
             }
         }
     }
@@ -312,41 +319,118 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         return vert_src.to_string();
     }
 
-    let mut upgraded_names = Vec::new();
+    let mut upgraded_names: Vec<String> = Vec::new();
     let mut out_lines = Vec::new();
 
     for line in vert_src.lines() {
         let trimmed = line.trim();
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let core = trimmed.split("//").next().unwrap_or(trimmed).trim();
+
+        // Declaration upgrade. Grouped declarations are split into one line per
+        // declarator so only the linked names change width (a grouped `vec2` type is
+        // shared by every declarator in GLSL).
         let mut replaced_decl = false;
-        for var_name in &frag_vec4_varyings {
-            let decl_varying = format!("varying vec2 {var_name};");
-            let decl_out = format!("out vec2 {var_name};");
-            if trimmed == decl_varying {
-                out_lines.push(line.replace(&decl_varying, &format!("varying vec4 {var_name};")));
-                upgraded_names.push(var_name.clone());
-                replaced_decl = true;
-                break;
-            } else if trimmed == decl_out {
-                out_lines.push(line.replace(&decl_out, &format!("out vec4 {var_name};")));
-                upgraded_names.push(var_name.clone());
-                replaced_decl = true;
+        for (prefix, kind) in [("varying vec2 ", "varying"), ("out vec2 ", "out")] {
+            let Some(rest) = core.strip_prefix(prefix) else {
+                continue;
+            };
+            let segments: Vec<&str> = split_top_level_commas(rest.trim().trim_end_matches(';'))
+                .into_iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let base_of = |seg: &str| {
+                seg.split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .split('[')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            let upgraded_here: Vec<String> = segments
+                .iter()
+                .map(|s| base_of(s))
+                .filter(|b| !b.is_empty() && frag_vec4_varyings.contains(b))
+                .collect();
+            if upgraded_here.is_empty() {
                 break;
             }
+            let comment = match line.split_once("//") {
+                Some((_, c)) => format!(" //{c}"),
+                None => String::new(),
+            };
+            let last = segments.len().saturating_sub(1);
+            for (idx, seg) in segments.iter().enumerate() {
+                let ty = if upgraded_here.contains(&base_of(seg)) {
+                    "vec4"
+                } else {
+                    "vec2"
+                };
+                out_lines.push(format!(
+                    "{indent}{kind} {ty} {seg};{}",
+                    if idx == last {
+                        comment.clone()
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            for name in upgraded_here {
+                if !upgraded_names.contains(&name) {
+                    upgraded_names.push(name);
+                }
+            }
+            replaced_decl = true;
+            break;
         }
         if replaced_decl {
             continue;
         }
 
+        // Bare (compound) assignments to an upgraded varying. The operator is parsed
+        // properly: a comparison (`v_TexCoord == x;`) must never be rewritten as an
+        // assignment, and `+=`/`*=` with a vec2 operand need the same widening.
         let mut modified_line = line.to_string();
         for var_name in &upgraded_names {
-            if let Some(eq_idx) = trimmed.find('=') {
-                let lhs = trimmed[..eq_idx].trim();
-                let rhs = trimmed[eq_idx + 1..].trim().trim_end_matches(';').trim();
-                if lhs == var_name && !rhs.starts_with("vec4(") && !rhs.starts_with("CAST4(") {
-                    modified_line = format!("    {var_name} = vec4({rhs}, 0.0, 1.0);");
-                    break;
-                }
+            let Some(rest) = trimmed.strip_prefix(var_name.as_str()) else {
+                continue;
+            };
+            // The name must end here: a longer identifier or a swizzle/index is a
+            // different target that GLSL handles natively.
+            if rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '[')
+            {
+                continue;
             }
+            let rest = rest.trim_start();
+            let (op, rhs_raw, suffix) = if let Some(r) = rest.strip_prefix("+=") {
+                ("+=", r, ", 0.0, 0.0")
+            } else if let Some(r) = rest.strip_prefix("-=") {
+                ("-=", r, ", 0.0, 0.0")
+            } else if let Some(r) = rest.strip_prefix("*=") {
+                ("*=", r, ", 1.0, 1.0")
+            } else if let Some(r) = rest.strip_prefix("/=") {
+                ("/=", r, ", 1.0, 1.0")
+            } else if let Some(r) = rest.strip_prefix('=').filter(|r| !r.starts_with('=')) {
+                ("=", r, ", 0.0, 1.0")
+            } else {
+                continue;
+            };
+            let (rhs_core, comment) = match rhs_raw.split_once("//") {
+                Some((a, b)) => (a, format!(" //{b}")),
+                None => (rhs_raw, String::new()),
+            };
+            let rhs = rhs_core.trim().trim_end_matches(';').trim();
+            if rhs.is_empty() || rhs.starts_with("vec4(") || rhs.starts_with("CAST4(") {
+                continue;
+            }
+            modified_line = format!("{indent}{var_name} {op} vec4({rhs}{suffix});{comment}");
+            break;
         }
         out_lines.push(modified_line);
     }
@@ -493,104 +577,307 @@ pub fn apply_scalar_conversion_compatibility(src: &str) -> String {
     out
 }
 
-fn convert_scalar_decl(line: &str) -> Option<String> {
-    let indent_len = line.len() - line.trim_start().len();
-    let t = line.trim();
-    let (ty, rest) = [
-        "uint ", "int ", "float ", "vec2 ", "vec3 ", "vec4 ", "float2 ", "float3 ", "float4 ",
-    ]
-    .iter()
-    .find_map(|p| t.strip_prefix(p).map(|r| (p.trim(), r)))?;
-    let (name, init) = rest.split_once('=')?;
-    let name = name.trim();
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return None;
-    }
-    if init.starts_with('=') {
-        return None;
-    }
-    let init = init.trim().strip_suffix(';')?.trim();
-    // Several statements on one line (`float d = f(x); d = pow(d, .1);`).
-    if init.contains(';') {
-        return None;
-    }
-    if init.split("//").nth(1).is_some() || init.is_empty() {
-        return None;
-    }
-    let mut depth = 0i32;
-    for c in init.chars() {
+/// Splits on commas that are not nested in `()`, `[]` or `{}`.
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    for (i, c) in s.char_indices() {
         match c {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            ',' if depth == 0 => return None,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
             _ => {}
         }
     }
-    if depth != 0 {
+    parts.push(&s[start..]);
+    parts
+}
+
+fn is_ident(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `init` is exactly one `ty(...)` conversion call.
+fn init_is_wrapped(init: &str, ty: &str) -> bool {
+    if !init.starts_with(&format!("{ty}(")) {
+        return false;
+    }
+    let mut d = 0i32;
+    for (i, c) in init.char_indices() {
+        match c {
+            '(' => d += 1,
+            ')' => {
+                d -= 1;
+                if d == 0 {
+                    return i + 1 == init.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn convert_scalar_decl(line: &str) -> Option<String> {
+    let indent_len = line.len() - line.trim_start().len();
+    let t = line.trim();
+    let ty = [
+        "uint ", "int ", "float ", "vec2 ", "vec3 ", "vec4 ", "float2 ", "float3 ", "float4 ",
+    ]
+    .iter()
+    .find_map(|p| t.strip_prefix(p).map(|_| p.trim()))?;
+    // The whole statement must be a single declaration ending in `;` with no comment:
+    // several statements on one line (`float d = f(x); d = pow(d, .1);`) stay untouched.
+    let body = t.strip_suffix(';')?;
+    if body.contains(';') || body.contains("//") {
         return None;
     }
-    // Already an explicit conversion of the whole initializer.
-    let already = init.starts_with(&format!("{ty}(")) && {
-        let mut d = 0i32;
-        let mut whole = true;
-        for (i, c) in init.char_indices() {
-            match c {
-                '(' => d += 1,
-                ')' => {
-                    d -= 1;
-                    if d == 0 && i + 1 != init.len() {
-                        whole = false;
+    let after_ty = body.strip_prefix(ty)?.trim_start();
+    let declarators = split_top_level_commas(after_ty);
+    if declarators.len() == 1 && !declarators[0].contains('=') {
+        return None;
+    }
+    let mut out_declarators: Vec<String> = Vec::with_capacity(declarators.len());
+    for part in declarators {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        match part.split_once('=') {
+            Some((name_raw, init_raw)) => {
+                if init_raw.trim_start().starts_with('=') {
+                    return None;
+                }
+                let name = name_raw.trim();
+                if !is_ident(name) {
+                    return None;
+                }
+                let init = init_raw.trim();
+                // Braced initialisers (`vec3 c = {1.0, 2.0, 3.0};`) are not constructor calls.
+                if init.is_empty() || init.contains(['{', '}']) {
+                    return None;
+                }
+                let (mut depth, mut balanced) = (0i32, true);
+                for c in init.chars() {
+                    match c {
+                        '(' | '[' => depth += 1,
+                        ')' | ']' => {
+                            depth -= 1;
+                            if depth < 0 {
+                                balanced = false;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+                if !balanced || depth != 0 {
+                    return None;
+                }
+                let rewritten = rewrite_modulo(init);
+                if init_is_wrapped(init, ty) {
+                    out_declarators.push(format!("{name} = {rewritten}"));
+                } else {
+                    out_declarators.push(format!("{name} = {ty}({rewritten})"));
+                }
+            }
+            None => {
+                // Uninitialised declarator in a group (`int a, b = step(x, y);`): keep it,
+                // wrapping only the initialised siblings.
+                let base = part.split('[').next().unwrap_or(part).trim();
+                if !is_ident(base) || part.contains('(') {
+                    return None;
+                }
+                out_declarators.push(part.to_string());
             }
         }
-        whole
-    };
-    if already {
-        return None;
     }
-    let init = rewrite_modulo(init);
     Some(format!(
-        "{}{ty} {name} = {ty}({init});",
-        &line[..indent_len]
+        "{}{ty} {};",
+        &line[..indent_len],
+        out_declarators.join(", ")
     ))
 }
 
-/// `a % b` (simple operands) -> `mod(float(a), float(b))`.
+fn matching_open_before(bytes: &[u8], close_idx: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0i32;
+    for i in (0..=close_idx).rev() {
+        match bytes[i] {
+            b if b == close => depth += 1,
+            b if b == open => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn matching_close_after(bytes: &[u8], open_idx: usize, open: u8, close: u8) -> Option<usize> {
+    let mut depth = 0i32;
+    for i in open_idx..bytes.len() {
+        match bytes[i] {
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+}
+
+/// Byte index where the operand ending at the end of `s` starts. Handles calls
+/// (`f(x)`), grouping (`(g + 1)`), indexing (`a[0]`), member chains (`a.b[0]`,
+/// `get().x`) and plain identifiers/numbers.
+fn left_operand_start(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut end = s.len();
+    loop {
+        if end == 0 {
+            return 0;
+        }
+        let last = bytes[end - 1];
+        if last == b')' || last == b']' {
+            let (open, close) = if last == b')' {
+                (b'(', b')')
+            } else {
+                (b'[', b']')
+            };
+            let Some(open_idx) = matching_open_before(bytes, end - 1, open, close) else {
+                return 0;
+            };
+            let mut start = open_idx;
+            while start > 0 && is_ident_byte(bytes[start - 1]) {
+                start -= 1;
+            }
+            if start > 0 && (bytes[start - 1] == b')' || bytes[start - 1] == b']') {
+                end = start;
+                continue;
+            }
+            return start;
+        }
+        if is_ident_byte(last) {
+            let mut start = end;
+            while start > 0 && is_ident_byte(bytes[start - 1]) {
+                start -= 1;
+            }
+            if start > 0 && (bytes[start - 1] == b')' || bytes[start - 1] == b']') {
+                end = start;
+                continue;
+            }
+            return start;
+        }
+        return end;
+    }
+}
+
+/// Byte length of the operand at the start of `s` (see [`left_operand_start`]), or 0 when
+/// `s` does not start with an operand.
+fn right_operand_end(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut pos = 0usize;
+    // A unary sign belongs to the operand (`% -b`).
+    if (bytes[0] == b'-' || bytes[0] == b'+')
+        && bytes.len() > 1
+        && (bytes[1].is_ascii_alphanumeric() || bytes[1] == b'_' || bytes[1] == b'(')
+    {
+        pos = 1;
+    }
+    let first = bytes[pos];
+    let mut end: usize;
+    if first == b'(' || first == b'[' {
+        let (open, close) = if first == b'(' {
+            (b'(', b')')
+        } else {
+            (b'[', b']')
+        };
+        let Some(close_idx) = matching_close_after(bytes, pos, open, close) else {
+            return 0;
+        };
+        end = close_idx + 1;
+    } else if first.is_ascii_alphabetic() || first == b'_' {
+        end = pos;
+        while end < bytes.len() && is_ident_byte(bytes[end]) {
+            end += 1;
+        }
+    } else if first.is_ascii_digit() {
+        end = pos;
+        while end < bytes.len() {
+            let b = bytes[end];
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+                end += 1;
+            } else if (b == b'-' || b == b'+')
+                && end > pos
+                && (bytes[end - 1] == b'e' || bytes[end - 1] == b'E')
+            {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+    } else {
+        return 0;
+    }
+    // Suffixes: call arguments, indexing and member access (`f(x)[0].y`).
+    loop {
+        if end >= bytes.len() {
+            break;
+        }
+        match bytes[end] {
+            b'[' => match matching_close_after(bytes, end, b'[', b']') {
+                Some(close_idx) => end = close_idx + 1,
+                None => break,
+            },
+            b'(' => match matching_close_after(bytes, end, b'(', b')') {
+                Some(close_idx) => end = close_idx + 1,
+                None => break,
+            },
+            b'.' => {
+                let mut j = end + 1;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j == end + 1 {
+                    break;
+                }
+                end = j;
+            }
+            _ => break,
+        }
+    }
+    end
+}
+
+/// `a % b` -> `mod(float(a), float(b))` for the leftmost `%`, repeated for chains. Both
+/// operands may be calls, parenthesised expressions, index/member chains or literals:
+/// the previous version truncated a call operand to its argument list (`f(x) % 32`
+/// became `mod(float((x)), ...)`), which miscompiled every function-call left operand.
 fn rewrite_modulo(expr: &str) -> String {
     let mut s = expr.to_string();
-    // A few passes cover chained uses; each pass rewrites the leftmost `%`.
-    for _ in 0..4 {
+    for _ in 0..8 {
         let Some(pos) = s.find('%') else { break };
         let (left, right) = (&s[..pos], &s[pos + 1..]);
         let l = left.trim_end();
-        let lstart = if l.ends_with(')') {
-            let mut d = 0i32;
-            let mut start = 0;
-            for (i, c) in l.char_indices().rev() {
-                match c {
-                    ')' => d += 1,
-                    '(' => {
-                        d -= 1;
-                        if d == 0 {
-                            start = i;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            start
-        } else {
-            l.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-                .map_or(0, |i| i + 1)
-        };
+        let lstart = left_operand_start(l);
         let r = right.trim_start();
-        let rlen = r
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-            .unwrap_or(r.len());
-        if rlen == 0 {
+        let rlen = right_operand_end(r);
+        if rlen == 0 || lstart >= l.len() {
             break;
         }
         s = format!(
@@ -929,21 +1216,33 @@ fn upgrade_to_naga_glsl450(
                     .next()
                     .unwrap_or(rest)
                     .trim()
-                    .trim_end_matches(';');
-                let parts: Vec<&str> = decl.split_whitespace().collect();
-                if parts.len() >= 2 && parts[0] != "sampler2D" {
-                    let ty = parts[0].to_string();
-                    let raw_name = parts[1].split('=').next().unwrap().trim().to_string();
-                    let clean_name = raw_name.split('[').next().unwrap().to_string();
-                    if !uniform_fields
-                        .iter()
-                        .any(|f| f.name.split('[').next() == Some(clean_name.as_str()))
+                    .trim_end_matches(';')
+                    .trim();
+                let Some((ty, names)) = decl.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                if ty == "sampler2D" {
+                    continue;
+                }
+                // Grouped declarators (`uniform float g_A, g_B, g_C[4];`) each get their
+                // own UBO field; previously only the first name was reflected and the
+                // rest were silently dropped from the block.
+                for segment in split_top_level_commas(names) {
+                    let raw_name = segment.split('=').next().unwrap_or("").trim().to_string();
+                    let clean_name = raw_name.split('[').next().unwrap_or("").trim();
+                    if clean_name.is_empty()
+                        || !uniform_fields
+                            .iter()
+                            .any(|f| f.name.split('[').next() == Some(clean_name))
                     {
-                        let (align, size) = std140_align_and_size(&ty, &raw_name);
+                        if clean_name.is_empty() {
+                            continue;
+                        }
+                        let (align, size) = std140_align_and_size(ty, &raw_name);
                         current_offset = (current_offset + align - 1) & !(align - 1);
                         uniform_fields.push(ReflectedUniformField {
                             name: raw_name,
-                            glsl_type: ty,
+                            glsl_type: ty.to_string(),
                             byte_offset: current_offset,
                             byte_size: size,
                         });
@@ -1046,39 +1345,60 @@ fn upgrade_to_naga_glsl450(
                 }
             }
             if let Some(rest) = t.strip_prefix("varying ") {
-                let decl = rest.split(';').next().unwrap_or(rest);
-                let var_name = decl.split_whitespace().last().unwrap_or("").to_string();
-                // `varying vec2 v_TexCoord[4];` occupies one location per element.
-                let slots = var_name
-                    .split_once('[')
-                    .and_then(|(_, n)| n.trim_end_matches(']').trim().parse::<u32>().ok())
-                    .unwrap_or(1)
-                    .max(1);
-                let loc = *varying_locs.entry(var_name).or_insert_with(|| {
-                    let l = *next_loc;
-                    *next_loc += slots;
-                    l
-                });
+                let decl = rest.split(';').next().unwrap_or(rest).trim();
                 let qualifier = if is_vert { "out" } else { "in" };
-                out.push_str(&format!("layout(location = {loc}) {qualifier} {rest}\n"));
+                // One layout line per declarator (grouped `varying vec2 a, b;` works too),
+                // keyed by the base name so `v_X[4]` in one stage links with `v_X` (or
+                // `v_X[4]`) in the other. `varying vec2 v_TexCoord[4];` occupies one
+                // location per element.
+                let mut parts = decl.splitn(2, char::is_whitespace);
+                if let (Some(ty), Some(names)) = (parts.next(), parts.next()) {
+                    for segment in split_top_level_commas(names) {
+                        let segment = segment.trim();
+                        if segment.is_empty() {
+                            continue;
+                        }
+                        let base = segment.split('[').next().unwrap_or(segment).trim();
+                        let slots = segment
+                            .split_once('[')
+                            .and_then(|(_, n)| n.trim_end_matches(']').trim().parse::<u32>().ok())
+                            .unwrap_or(1)
+                            .max(1);
+                        let loc = *varying_locs.entry(base.to_string()).or_insert_with(|| {
+                            let l = *next_loc;
+                            *next_loc += slots;
+                            l
+                        });
+                        out.push_str(&format!(
+                            "layout(location = {loc}) {qualifier} {ty} {segment};\n"
+                        ));
+                    }
+                }
                 continue;
             }
             if let Some(rest) = t.strip_prefix("uniform ") {
                 let decl = rest.split("//").next().unwrap_or(rest).trim();
                 if let Some(sampler_decl) = decl.strip_prefix("sampler2D ") {
-                    let slot = (0..8)
-                        .find(|s| decl.contains(&format!("g_Texture{s}")))
-                        .unwrap_or(0);
                     // `naga::front::glsl` has no combined `sampler2D` uniform type, so each WE
                     // sampler is split into a `texture2D` at (set 1, binding N) and a `sampler`
                     // at (set 1, binding N + 8); a macro re-combines them at every use site.
-                    let name = sampler_decl.trim().trim_end_matches(';').trim();
-                    out.push_str(&format!(
-                        "layout(set = 1, binding = {slot}) uniform texture2D {name}{WE_TEXTURE_SUFFIX};\n\
-                         layout(set = 1, binding = {}) uniform sampler {name}{WE_SAMPLER_SUFFIX};\n\
-                         #define {name} sampler2D({name}{WE_TEXTURE_SUFFIX}, {name}{WE_SAMPLER_SUFFIX})\n",
-                        slot + WE_SAMPLER_BINDING_OFFSET,
-                    ));
+                    // Grouped declarators emit one pair per name, and the slot is matched on
+                    // the exact name (`g_Texture10` must not alias slot 1 via substring).
+                    for segment in split_top_level_commas(sampler_decl) {
+                        let name = segment.trim().trim_end_matches(';').trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let slot = (0..8)
+                            .find(|s| name == format!("g_Texture{s}"))
+                            .unwrap_or(0);
+                        out.push_str(&format!(
+                            "layout(set = 1, binding = {slot}) uniform texture2D {name}{WE_TEXTURE_SUFFIX};\n\
+                             layout(set = 1, binding = {}) uniform sampler {name}{WE_SAMPLER_SUFFIX};\n\
+                             #define {name} sampler2D({name}{WE_TEXTURE_SUFFIX}, {name}{WE_SAMPLER_SUFFIX})\n",
+                            slot + WE_SAMPLER_BINDING_OFFSET,
+                        ));
+                    }
                 }
                 continue;
             }
@@ -1114,8 +1434,9 @@ fn std140_align_and_size(glsl_type: &str, raw_name: &str) -> (usize, usize) {
         "vec2" | "ivec2" | "float2" => (8, 8),
         "vec3" | "ivec3" | "float3" => (16, 12),
         "vec4" | "ivec4" | "float4" => (16, 16),
-        "mat3" => (16, 48),
-        "mat4" => (16, 64),
+        "mat2" | "mat2x2" => (16, 32),
+        "mat3" | "mat3x3" => (16, 48),
+        "mat4" | "mat4x4" => (16, 64),
         _ => (16, 16),
     }
 }
@@ -1415,7 +1736,38 @@ mod compat_tests {
         );
         assert!(out.contains("float x = float(max(p, q));"), "{out}");
         assert!(out.contains("float y = float(z);\n"), "{out}");
-        assert!(out.contains("int a = 1, b = 2;"), "{out}");
+        // Grouped declarators: every initialiser is wrapped, uninitialised ones kept.
+        assert!(out.contains("int a = int(1), b = int(2);"), "{out}");
+    }
+
+    #[test]
+    fn modulo_operands_keep_calls_parens_and_indices() {
+        assert_eq!(rewrite_modulo("f(x) % 32"), "mod(float(f(x)), float(32))");
+        assert_eq!(
+            rewrite_modulo("(g + 1) % modf(y)"),
+            "mod(float((g + 1)), float(modf(y)))"
+        );
+        assert_eq!(
+            rewrite_modulo("a[bit] % b.c"),
+            "mod(float(a[bit]), float(b.c))"
+        );
+        assert_eq!(
+            rewrite_modulo("get().x % 2"),
+            "mod(float(get().x), float(2))"
+        );
+        assert_eq!(
+            rewrite_modulo("a % b % c"),
+            "mod(float(mod(float(a), float(b))), float(c))"
+        );
+        let out = apply_scalar_conversion_compatibility(
+            "uint f = hash(x) % 32;\nint a = step(p, q), b;\nvec3 c = {1.0, 2.0, 3.0};\n",
+        );
+        assert!(
+            out.contains("uint f = uint(mod(float(hash(x)), float(32)));"),
+            "{out}"
+        );
+        assert!(out.contains("int a = int(step(p, q)), b;"), "{out}");
+        assert!(out.contains("vec3 c = {1.0, 2.0, 3.0};"), "{out}");
     }
 
     #[test]

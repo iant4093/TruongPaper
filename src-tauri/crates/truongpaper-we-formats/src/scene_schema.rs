@@ -31,7 +31,7 @@ pub enum UserConditionSpec {
 /// A vector-shaped field (like `padding`) that some scenes store as `"X Y"` and others as a
 /// single scalar number applied to every component. Always deserializes to its `"X Y..."`
 /// string form so callers can use [`parse_vec2_or`]/[`parse_vec3_or`] on it either way.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct FlexibleVecString(pub String);
 
@@ -45,12 +45,15 @@ impl<'de> Deserialize<'de> for FlexibleVecString {
         }
         Ok(Self(match Repr::deserialize(deserializer)? {
             Repr::Text(s) => s,
-            Repr::Number(n) => n.to_string(),
+            // Non-finite numbers become an empty string (defaults apply downstream) instead
+            // of the literal `"inf"`/`"NaN"` that later parses back to non-finite floats.
+            Repr::Number(n) if n.is_finite() => n.to_string(),
+            Repr::Number(_) => String::new(),
         }))
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum UserBoundValue<T> {
     Bound {
@@ -63,6 +66,44 @@ pub enum UserBoundValue<T> {
         value: T,
     },
     Plain(T),
+}
+
+/// Tolerant deserialization: one malformed bound field (explicit `null`, a binding without
+/// `value`, a wrong-typed `value`) falls back to `T::default()` instead of failing the whole
+/// scene/effect/material parse. Well-formed bindings parse exactly as before.
+impl<'de, T> Deserialize<'de> for UserBoundValue<T>
+where
+    T: DeserializeOwned + Default,
+{
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let plain_or_default = |v: &serde_json::Value| {
+            serde_json::from_value::<T>(v.clone()).unwrap_or_else(|_| T::default())
+        };
+        Ok(match value {
+            serde_json::Value::Null => Self::Plain(T::default()),
+            serde_json::Value::Object(obj)
+                if obj.contains_key("user")
+                    || obj.contains_key("script")
+                    || obj.contains_key("value") =>
+            {
+                Self::Bound {
+                    user: obj
+                        .get("user")
+                        .and_then(|u| serde_json::from_value(u.clone()).ok()),
+                    script: obj
+                        .get("script")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    scriptproperties: obj
+                        .get("scriptproperties")
+                        .and_then(|p| serde_json::from_value(p.clone()).ok()),
+                    value: obj.get("value").map_or_else(T::default, plain_or_default),
+                }
+            }
+            other => Self::Plain(plain_or_default(&other)),
+        })
+    }
 }
 
 impl<T: Clone> UserBoundValue<T> {
@@ -171,6 +212,22 @@ pub fn resolve_json_binding(
     }
 }
 
+/// Shared bool coercion for bound values: booleans as-is, `"true"`/`"1"`/`"false"`/`"0"`
+/// strings, and numbers by zero/non-zero. Used by every bool resolution branch so encodings
+/// are interpreted consistently.
+pub fn coerce_bool(value: &serde_json::Value) -> Option<bool> {
+    match value {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        serde_json::Value::Number(n) => n.as_f64().map(|v| v != 0.0),
+        _ => None,
+    }
+}
+
 /// Evaluates a UserBoundValue<bool> (such as layer or effect `visible`) against current project.json values
 pub fn resolve_bound_bool(bound: &UserBoundValue<bool>, user_props: &UserPropertyMap) -> bool {
     match bound {
@@ -181,7 +238,7 @@ pub fn resolve_bound_bool(bound: &UserBoundValue<bool>, user_props: &UserPropert
             };
             match user_spec {
                 UserConditionSpec::PropertyName(prop_key) => user_prop_value(user_props, prop_key)
-                    .and_then(|v| v.as_bool())
+                    .and_then(coerce_bool)
                     .unwrap_or(*value),
                 UserConditionSpec::Conditional { name, condition } => {
                     let Some(actual) = user_prop_value(user_props, name) else {
@@ -190,7 +247,7 @@ pub fn resolve_bound_bool(bound: &UserBoundValue<bool>, user_props: &UserPropert
                     if let Some(expected_cond) = condition {
                         condition_matches(actual, expected_cond)
                     } else {
-                        actual.as_bool().unwrap_or(*value)
+                        coerce_bool(actual).unwrap_or(*value)
                     }
                 }
             }
@@ -229,30 +286,59 @@ pub fn resolve_bound_value<T: Clone + DeserializeOwned>(
     let Some(actual) = user_prop_value(user_props, key) else {
         return value.clone();
     };
-    if let Ok(v) = serde_json::from_value::<T>(actual.clone()) {
-        return v;
-    }
-    if let serde_json::Value::String(s) = actual {
-        if let Ok(v) = serde_json::from_str::<T>(s.trim()) {
+    // A finite f64 beyond f32 range (or a string like "1e400") must fall back to the scene
+    // default instead of deserializing to ±inf as f32 and poisoning downstream math.
+    let numeric_overflow = match actual {
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .is_some_and(|v| !v.is_finite() || v.abs() > f32::MAX as f64),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|v| !v.is_finite() || v.abs() > f32::MAX as f64),
+        _ => false,
+    };
+    if !numeric_overflow {
+        if let Ok(v) = serde_json::from_value::<T>(actual.clone()) {
             return v;
+        }
+        if let serde_json::Value::String(s) = actual {
+            if let Ok(v) = serde_json::from_str::<T>(s.trim()) {
+                return v;
+            }
         }
     }
     value.clone()
 }
 
 /// Splits a Wallpaper Engine vector string (`"0.5 1.0 0"`) into components. Commas are treated
-/// as separators; unparsable components are skipped.
+/// as separators; unparsable and non-finite components are dropped from the returned list.
 pub fn parse_vec_components(raw: &str) -> Vec<f32> {
     raw.split(|c: char| c.is_whitespace() || c == ',')
         .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<f32>().ok())
+        .filter_map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()))
         .collect()
 }
 
+/// Per-slot parsing: each token advances exactly one slot, and an unparsable or non-finite
+/// token keeps that slot's default instead of shifting later components into wrong slots
+/// (`"960 bogus 0"` -> `(960, default_y, 0)`, not `(960, 0, default_z)`).
 fn fill_components<const N: usize>(raw: &str, default: [f32; N]) -> [f32; N] {
     let mut out = default;
-    for (slot, v) in out.iter_mut().zip(parse_vec_components(raw)) {
-        *slot = v;
+    let mut slot = 0usize;
+    for token in raw
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+    {
+        if slot >= N {
+            break;
+        }
+        if let Ok(v) = token.parse::<f32>() {
+            if v.is_finite() {
+                out[slot] = v;
+            }
+        }
+        slot += 1;
     }
     out
 }
@@ -298,9 +384,8 @@ where
     if v.is_null() {
         return Ok(None);
     }
-    serde_json::from_value(v)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
+    // One mistyped known field must not abort the whole scene parse: treat it as missing.
+    Ok(serde_json::from_value(v).ok())
 }
 
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -315,6 +400,7 @@ where
 pub struct SceneFile {
     #[serde(default)]
     pub camera: SceneCamera,
+    #[serde(default)]
     pub general: SceneGeneral,
     #[serde(default)]
     pub objects: Vec<SceneObject>,
@@ -402,6 +488,25 @@ pub struct SceneGeneral {
 }
 fn default_clear_color() -> UserBoundValue<String> {
     UserBoundValue::Plain("0 0 0".into())
+}
+
+impl Default for SceneGeneral {
+    fn default() -> Self {
+        Self {
+            orthogonalprojection: OrthogonalProjection::default(),
+            clearcolor: default_clear_color(),
+            clearenabled: None,
+            cameraparallax: None,
+            cameraparallaxamount: None,
+            cameraparallaxdelay: None,
+            cameraparallaxmouseinfluence: None,
+            bloom: None,
+            bloomstrength: None,
+            bloomthreshold: None,
+            ambientcolor: None,
+            skylightcolor: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

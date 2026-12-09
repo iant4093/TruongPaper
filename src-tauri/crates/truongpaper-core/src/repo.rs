@@ -517,7 +517,11 @@ pub fn mark_photo_shown_in_transaction(
             "INSERT INTO photos_history
                 (photo_id, album_slug, featured, orientation, first_shown_at, last_shown_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-             ON CONFLICT(photo_id) DO UPDATE SET last_shown_at = excluded.last_shown_at",
+             ON CONFLICT(photo_id) DO UPDATE SET
+                last_shown_at = excluded.last_shown_at,
+                album_slug = excluded.album_slug,
+                featured = excluded.featured,
+                orientation = excluded.orientation",
             params![photo_id, album_slug, featured, orientation, ts],
         )?;
     }
@@ -692,14 +696,16 @@ pub fn prune_other_width_decks(conn: &Connection, filter: &PhotoFilter) -> CoreR
     // Pool keys hold only `f=`, `a=`, digits, lower-case letters, `-`, `,` and `;`, so `LIKE`
     // has no wildcard to escape.
     let pattern = format!("{pool};w=%");
-    let removed = conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let removed = tx.execute(
         "DELETE FROM photo_deck WHERE (filter_key = ?1 OR filter_key LIKE ?2) AND filter_key <> ?3",
         params![pool, pattern, keep],
     )?;
-    conn.execute(
+    tx.execute(
         "DELETE FROM photo_deck_meta WHERE (filter_key = ?1 OR filter_key LIKE ?2) AND filter_key <> ?3",
         params![pool, pattern, keep],
     )?;
+    tx.commit()?;
     Ok(removed)
 }
 
@@ -1212,7 +1218,9 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
             } else {
                 conn.execute(
                     "UPDATE photos_cache SET file_present = 0
-                     WHERE id = ?1 AND file_present = 1 AND is_favorite = 0",
+                     WHERE id = ?1 AND file_present = 1 AND is_favorite = 0
+                       AND last_shown_at IS NOT NULL
+                       AND id IN (SELECT photo_id FROM photos_history)",
                     params![id],
                 )? > 0
             }
@@ -1275,16 +1283,18 @@ pub fn blacklist_photo(
         Some((slug, rel)) => (Some(slug), Some(app_data_dir.join(rel))),
         None => (None, None),
     };
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO photos_blacklist (photo_id, album_slug, hidden_at)
          VALUES (?1, ?2, ?3)
          ON CONFLICT(photo_id) DO NOTHING",
         params![photo_id, album_slug, now_ms()],
     )?;
-    conn.execute(
+    tx.execute(
         "UPDATE photos_cache SET file_present = 0, is_favorite = 0 WHERE id = ?1",
         params![photo_id],
     )?;
+    tx.commit()?;
     Ok(abs_path)
 }
 
@@ -1427,7 +1437,14 @@ pub fn upsert_saved_album(conn: &Connection, album: &SavedAlbumUpsert) -> CoreRe
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)
         ON CONFLICT(album_slug) DO UPDATE SET
             title = excluded.title,
+            description = excluded.description,
+            category = excluded.category,
+            album_url = excluded.album_url,
             cover_thumbnail_url = COALESCE(excluded.cover_thumbnail_url, saved_albums.cover_thumbnail_url),
+            cover_blurhash = CASE
+                WHEN excluded.cover_thumbnail_url IS NOT NULL THEN excluded.cover_blurhash
+                ELSE saved_albums.cover_blurhash
+            END,
             image_count = COALESCE(excluded.image_count, saved_albums.image_count),
             is_enabled = 1",
         params![
@@ -1562,7 +1579,13 @@ pub fn load_active_filter(
 ) -> CoreResult<(PhotoSettings, PhotoFilter, Vec<String>)> {
     let settings = load_photo_settings(conn)?;
     let album_slugs = if settings.filter_mode == FilterMode::Albums {
-        list_enabled_album_slugs(conn)?
+        let enabled = list_enabled_album_slugs(conn)?;
+        if enabled.is_empty() {
+            // Albums mode with nothing enabled must match nothing, not widen to all photos.
+            vec![crate::NO_ALBUMS_SENTINEL.to_string()]
+        } else {
+            enabled
+        }
     } else {
         Vec::new()
     };

@@ -111,6 +111,12 @@ impl ActiveRuntime {
         matches!(self, ActiveRuntime::Scene(_))
     }
 
+    /// Photos and scenes render through the shared desktop renderer and can span displays;
+    /// Web / Video / Application wallpapers run in their own per-display window and stay put.
+    pub fn span_eligible(&self) -> bool {
+        matches!(self, ActiveRuntime::Photo { .. } | ActiveRuntime::Scene(_))
+    }
+
     /// Web pages and scenes consume the system-audio spectrum.
     pub fn consumes_audio(&self) -> bool {
         matches!(
@@ -217,6 +223,20 @@ pub struct WallpaperHost {
     wake_cv: Condvar,
     /// Span mode source monitor while the renderer spans (`None` otherwise); see [`span_route`].
     span_source: Mutex<Option<String>>,
+    /// Source fields of a span source monitor overwritten by a routed [`Self::set_source`],
+    /// keyed by the routed monitor and paired with the values that write installed. Restored
+    /// when the paired runtime lands on its own monitor (Web / Video / Application / none);
+    /// see [`Self::set_source`].
+    clobbered_span_source: Mutex<
+        HashMap<
+            String,
+            (
+                Option<(WallpaperSource, Option<String>, CompositorUniforms)>,
+                WallpaperSource,
+                Option<String>,
+            ),
+        >,
+    >,
     /// Album name and camera settings of photos that were shown, by file.
     photo_captions: Mutex<HashMap<PathBuf, crate::photo_caption::PhotoCaption>>,
     /// Which parts of the photo caption each display draws.
@@ -354,6 +374,44 @@ impl WallpaperHost {
             .unwrap_or_else(|| target.to_string())
     }
 
+    /// Undoes a routed [`Self::set_source`] clobber of the span source monitor: the apply for
+    /// `monitor_id` turned out to be per-display (its runtime just landed there), so the span
+    /// source gets its previous source fields back. Skipped when the span source's fields no
+    /// longer match what the routed write installed (a concurrent apply to the span source
+    /// itself has since replaced them).
+    fn restore_clobbered_span_source(&self, monitor_id: &str) {
+        let Some(source_id) = self.span_source.lock().clone() else {
+            return;
+        };
+        if source_id == monitor_id {
+            return;
+        }
+        let Some((previous, written_source, written_id)) =
+            self.clobbered_span_source.lock().remove(&source_id)
+        else {
+            return;
+        };
+        let mut monitors = self.monitors.lock();
+        let still_written = monitors
+            .get(&source_id)
+            .is_some_and(|rt| rt.source == written_source && rt.wallpaper_id == written_id);
+        if !still_written {
+            return;
+        }
+        match previous {
+            Some((source, wallpaper_id, uniforms)) => {
+                if let Some(rt) = monitors.get_mut(&source_id) {
+                    rt.source = source;
+                    rt.wallpaper_id = wallpaper_id;
+                    rt.uniforms = uniforms;
+                }
+            }
+            None => {
+                monitors.remove(&source_id);
+            }
+        }
+    }
+
     /// Records that `generation` of `monitor_id` reached the screen. `true` the first time it is
     /// recorded for that generation (the caller emits `wallpaper://loaded` then).
     pub fn note_presented(&self, monitor_id: &str, generation: u64) -> bool {
@@ -460,11 +518,17 @@ impl WallpaperHost {
         audio_reactive: bool,
         decoded: Option<Arc<RgbaImageData>>,
     ) -> (ActiveRuntime, u64) {
-        let gpu = matches!(
-            active,
-            ActiveRuntime::Photo { .. } | ActiveRuntime::Scene(_)
-        );
-        let routed = self.route_apply(monitor_id, gpu);
+        // Only span-eligible runtimes (photos / scenes) are routed to the span source; every
+        // other runtime lands on the monitor it was applied to.
+        let routed = self.route_apply(monitor_id, active.span_eligible());
+        if routed == monitor_id {
+            // The paired `set_source` may have routed this apply's source fields to the span
+            // source before the runtime kind was known; undo that clobber.
+            self.restore_clobbered_span_source(monitor_id);
+        } else {
+            // The routed source fields stand; the stash is drained.
+            self.clobbered_span_source.lock().remove(&routed);
+        }
         let monitor_id = routed.as_str();
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
         {
@@ -580,6 +644,9 @@ impl WallpaperHost {
             }
         }
         self.pending_photos
+            .lock()
+            .retain(|id, _| connected.contains(id));
+        self.clobbered_span_source
             .lock()
             .retain(|id, _| connected.contains(id));
         self.bump();
@@ -774,7 +841,22 @@ impl WallpaperHost {
         wallpaper_id: Option<String>,
         uniforms: CompositorUniforms,
     ) {
+        // The incoming runtime kind is not known here (callers pair this with the `set_runtime`
+        // that installs it), so routing assumes a span-eligible apply. When the paired runtime
+        // lands per-display instead, `replace_runtime` restores the span source's previous
+        // fields from the stash taken here.
         let routed = self.route_apply(monitor_id, true);
+        if routed != monitor_id {
+            let previous = self
+                .monitors
+                .lock()
+                .get(&routed)
+                .map(|rt| (rt.source.clone(), rt.wallpaper_id.clone(), rt.uniforms));
+            self.clobbered_span_source
+                .lock()
+                .entry(routed.clone())
+                .or_insert_with(|| (previous, source.clone(), wallpaper_id.clone()));
+        }
         let monitor_id = routed.as_str();
         let global = *self.global_paused.lock();
         {
@@ -944,6 +1026,7 @@ impl WallpaperHost {
         *self.active_vfs.write() = None;
         self.webview_vfs.write().clear();
         self.monitors.lock().clear();
+        self.clobbered_span_source.lock().clear();
         self.pending_photos.lock().clear();
         self.render_events.lock().clear();
         #[cfg(target_os = "windows")]
@@ -1109,6 +1192,124 @@ mod tests {
         host.set_span_source(None);
         host.set_photo("B", PathBuf::from("/tmp/p.jpg"), None);
         assert!(host.monitor("B").is_some());
+    }
+
+    #[test]
+    fn web_and_none_applies_restore_the_span_source_they_clobbered() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        // The span source shows a scene applied to itself.
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "scene".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // A Web wallpaper applied to B: `set_source` cannot know the kind and routes first...
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "web".into(),
+            },
+            Some("web".into()),
+            CompositorUniforms {
+                zoom: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web"),
+            "routed write (kind not yet known)"
+        );
+        // ...but the paired runtime lands on B, so A's scene fields are restored.
+        host.set_runtime(
+            "B",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-B".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.source, scene_source);
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.25);
+        assert!(a.active.is_scene());
+        assert!(matches!(
+            host.monitor("B").unwrap().active,
+            ActiveRuntime::Webview { .. }
+        ));
+        // Clearing C ("no wallpaper") must not clear the span source either.
+        host.set_source(
+            "C",
+            WallpaperSource::None,
+            None,
+            CompositorUniforms::default(),
+        );
+        host.set_runtime(
+            "C",
+            ActiveRuntime::None,
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.source, scene_source, "still the scene");
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+    }
+
+    #[test]
+    fn photo_and_scene_applies_keep_the_routed_span_source_fields() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into(),
+            },
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.5,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(
+            a.source,
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into()
+            }
+        );
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.5);
+        assert!(a.active.is_scene());
+        assert!(
+            host.monitor("B").is_none(),
+            "the scene landed on the span source only"
+        );
+    }
+
+    #[test]
+    fn span_eligibility_is_photo_and_scene_only() {
+        assert!(ActiveRuntime::Photo { path: None }.span_eligible());
+        assert!(scene().span_eligible());
+        assert!(!ActiveRuntime::None.span_eligible());
+        assert!(!webview(WebviewKind::Web, "A").span_eligible());
+        assert!(!webview(WebviewKind::Video, "A").span_eligible());
+        assert!(!ActiveRuntime::Application {
+            exe_path: PathBuf::from("a.exe")
+        }
+        .span_eligible());
     }
 
     #[test]

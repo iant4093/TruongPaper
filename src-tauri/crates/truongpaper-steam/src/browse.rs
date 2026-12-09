@@ -152,6 +152,25 @@ fn number(value: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// Strict u64 for fields whose absence must fail visibly instead of defaulting to 0:
+/// accepts unsigned ints, integer strings, and integer-valued floats.
+fn required_u64(value: &Value, field: &str) -> Result<u64> {
+    if let Some(n) = value.as_u64() {
+        return Ok(n);
+    }
+    if let Some(s) = value.as_str() {
+        if let Ok(n) = s.trim().parse::<u64>() {
+            return Ok(n);
+        }
+    }
+    if let Some(f) = value.as_f64() {
+        if f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 {
+            return Ok(f as u64);
+        }
+    }
+    bail!("Steam returned an invalid {field}")
+}
+
 fn string(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
 }
@@ -184,14 +203,37 @@ pub(crate) fn trusted_image_url(raw: &str) -> String {
 }
 
 fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
-    let marker = html.find("id=\"valve-ssr-data\"").context(
-        "Steam changed its Workshop page format. Try again later or import a direct link.",
-    )?;
-    let start = html[marker..]
-        .find('>')
-        .map(|n| marker + n + 1)
-        .context("Missing Workshop data")?;
-    let end = html[start..]
+    // Tolerant extraction: id attribute with either quote style /name case, start-tag end
+    // found while skipping quoted attribute values, case-insensitive close tag.
+    let lower = html.to_ascii_lowercase();
+    let marker = lower
+        .match_indices("valve-ssr-data")
+        .map(|(at, _)| at)
+        .find(|&at| {
+            let before = &lower[at.saturating_sub(24)..at];
+            before.contains("id")
+        })
+        .context(
+            "Steam changed its Workshop page format. Try again later or import a direct link.",
+        )?;
+    // Scan from the tag's `<` (not from inside the id value) so quote tracking starts even.
+    let tag_start = lower[..marker].rfind('<').unwrap_or(marker);
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut start = None;
+    for (i, c) in html[tag_start..].char_indices() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '>' if !in_single && !in_double => {
+                start = Some(tag_start + i + 1);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let start = start.context("Missing Workshop data")?;
+    let end = lower[start..]
         .find("</script>")
         .map(|n| start + n)
         .context("Incomplete Workshop data")?;
@@ -297,16 +339,27 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
         }
     }
-    let page = number(&data["current_page"]) as u32;
-    let total_pages = number(&data["total_pages"]).min(1000) as u32;
+    ensure!(
+        !tag_groups.is_empty(),
+        "Steam changed its Workshop page format. Try again later or import a direct link."
+    );
+    let page = required_u64(&data["current_page"], "current page")? as u32;
+    let total_pages_raw = required_u64(&data["total_pages"], "total pages")?;
+    let total_count = required_u64(&data["total_count"], "total count")?;
     if !(1..=1000).contains(&page) {
         bail!("Steam returned an invalid page");
+    }
+    if total_count > 0 && total_pages_raw == 0 {
+        bail!("Steam returned an invalid page count");
+    }
+    if total_pages_raw > 0 && u64::from(page) > total_pages_raw {
+        bail!("Steam returned a page beyond the last page");
     }
     Ok(WorkshopBrowsePage {
         items,
         page,
-        total_pages: total_pages.max(1),
-        total_items: number(&data["total_count"]),
+        total_pages: (total_pages_raw.min(1000) as u32).max(1),
+        total_items: total_count,
         tag_groups,
     })
 }

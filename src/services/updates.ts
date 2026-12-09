@@ -12,6 +12,10 @@ export interface AvailableUpdate {
 }
 
 let pending: Update | null = null;
+/** The one in-flight check, if any; concurrent callers share it instead of racing. */
+let checking: Promise<AvailableUpdate | null> | null = null;
+/** The one in-flight install, if any; concurrent callers share it instead of racing. */
+let installing: Promise<void> | null = null;
 const listeners = new Set<(u: AvailableUpdate | null) => void>();
 
 const summarize = (u: Update): AvailableUpdate => ({
@@ -32,6 +36,17 @@ export function onUpdateChange(fn: (u: AvailableUpdate | null) => void) {
   return () => listeners.delete(fn);
 }
 
+/** Notify a snapshot of the listeners with the one summary object the check returned. */
+function notify(info: AvailableUpdate | null): void {
+  for (const fn of [...listeners]) {
+    try {
+      fn(info);
+    } catch {
+      // One broken listener must not break the check or the other listeners.
+    }
+  }
+}
+
 async function checkWithDiagnosis(): Promise<Update | null> {
   try {
     return await check({ timeout: 20000 });
@@ -50,19 +65,40 @@ async function checkWithDiagnosis(): Promise<Update | null> {
   }
 }
 
-export async function checkForUpdate(): Promise<AvailableUpdate | null> {
-  pending = await checkWithDiagnosis();
-  const info = availableUpdate();
-  listeners.forEach((fn) => fn(info));
-  return info;
+/** Single in-flight: overlapping calls await the same check rather than racing `pending`. */
+export function checkForUpdate(): Promise<AvailableUpdate | null> {
+  if (checking) return checking;
+  const run = (async () => {
+    pending = await checkWithDiagnosis();
+    const info = availableUpdate();
+    notify(info);
+    return info;
+  })();
+  checking = run;
+  const clear = () => { if (checking === run) checking = null; };
+  run.then(clear, clear);
+  return run;
 }
 
-export async function installUpdate(onProgress: (downloaded: number, total: number | null) => void) {
-  if (!pending) throw new Error('No update available');
+/** Single in-flight: overlapping calls share the first install (and its progress callback). */
+export function installUpdate(onProgress: (downloaded: number, total: number | null) => void): Promise<void> {
+  if (installing) return installing;
+  const run = installSnapshot(onProgress);
+  installing = run;
+  const clear = () => { if (installing === run) installing = null; };
+  run.then(clear, clear);
+  return run;
+}
+
+async function installSnapshot(onProgress: (downloaded: number, total: number | null) => void) {
+  // Snapshot the Update now: a check landing mid-install must not swap the object whose
+  // download/install/restart sequence is running (its plugin events belong to the old one).
+  const update = pending;
+  if (!update) throw new Error('No update available');
   let downloaded = 0;
   let total: number | null = null;
   // Download (and verify) first: a failed download must not leave the desktop without wallpapers.
-  await pending.download((event) => {
+  await update.download((event) => {
     if (event.event === 'Started') total = event.data.contentLength ?? null;
     else if (event.event === 'Progress') downloaded += event.data.chunkLength;
     onProgress(downloaded, total);
@@ -70,7 +106,7 @@ export async function installUpdate(onProgress: (downloaded: number, total: numb
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
   await invoke('runtime_shutdown_for_update').catch(() => {});
   try {
-    await pending.install();
+    await update.install();
   } catch (error) {
     const text = error instanceof Error ? error.message : String(error);
     // macOS moved the old app away and could not put it back: there is nothing to relaunch,

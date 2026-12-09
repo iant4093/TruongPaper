@@ -244,7 +244,36 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             crate::scheduler::note_manual_rotation(Some(monitor_id), false);
             Ok(())
         }
-        WallpaperSource::Playlist { .. } => {
+        WallpaperSource::Playlist { playlist_id } => {
+            // Validate first: the scheduler silently drops a next-request it cannot advance
+            // (missing/empty playlist, no allowed item, single unchanged Workshop item), so
+            // report that here instead of success.
+            let conn = state.db.lock();
+            let playlist = crate::db::get_playlist(&conn, playlist_id.as_str())?;
+            let current = crate::db::load_playlist_positions(&conn)?
+                .get(monitor_id)
+                .filter(|(id, _)| id.as_str() == playlist_id.as_str())
+                .map(|(_, index)| *index);
+            drop(conn);
+            let Some(playlist) = playlist else {
+                return Err("This playlist has nothing to advance".into());
+            };
+            let current = current
+                .filter(|index| playlist.items.get(*index).is_some())
+                .or_else(|| crate::commands::monitor::first_playlist_index(&playlist))
+                .unwrap_or(0);
+            let next = crate::scheduler::next_playlist_index(&playlist, current);
+            let can_advance =
+                playlist.items.get(next).is_some_and(|item| {
+                    crate::scheduler::playlist_item_allowed(playlist.mode, item)
+                }) && !(next == current
+                    && matches!(
+                        playlist.items.get(next),
+                        Some(crate::models::PlaylistItem::Workshop { .. })
+                    ));
+            if !can_advance {
+                return Err("This playlist has nothing to advance".into());
+            }
             crate::scheduler::request_next(monitor_id);
             Ok(())
         }
@@ -310,14 +339,43 @@ static REGISTERED: Mutex<Registered> = parking_lot::const_mutex(Registered {
 static APPLYING: Mutex<()> = parking_lot::const_mutex(());
 
 /// Empty = disabled (`None`); otherwise a valid Tauri accelerator such as `CmdOrCtrl+Alt+P`.
+///
+/// Modifier-less (and Shift-only) shortcuts are rejected for ordinary keys: a global `P` or
+/// `Shift+P` would swallow normal typing system-wide. Bare F-keys and media/volume keys are
+/// exempt (they have no typing role). On Windows `Ctrl+Alt` alone is also rejected for
+/// printable keys: AltGr is Ctrl+Alt there, so it would swallow AltGr characters.
 pub fn parse_accelerator(raw: &str) -> Result<Option<Shortcut>, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(None);
     }
-    raw.parse::<Shortcut>()
-        .map(Some)
-        .map_err(|e| format!("'{raw}' is not a valid shortcut: {e}"))
+    if raw.chars().count() > 64 {
+        return Err(format!("'{raw}' is not a valid shortcut: too long"));
+    }
+    let shortcut: Shortcut = raw
+        .parse()
+        .map_err(|e| format!("'{raw}' is not a valid shortcut: {e}"))?;
+    let bare_ok = {
+        let name = format!("{:?}", shortcut.key);
+        let f_key = name
+            .strip_prefix('F')
+            .is_some_and(|rest| rest.parse::<u32>().is_ok_and(|n| (1..=35).contains(&n)));
+        f_key || name.starts_with("Media") || name.starts_with("Audio")
+    };
+    let mods = shortcut.mods;
+    use tauri_plugin_global_shortcut::Modifiers;
+    let only_shift_or_none = mods.is_empty() || mods == Modifiers::SHIFT;
+    if only_shift_or_none && !bare_ok {
+        return Err(format!(
+            "'{raw}' is not a valid shortcut: it needs a Ctrl, Alt or Cmd modifier (a bare or Shift-only key would swallow normal typing everywhere; add e.g. Ctrl+)"
+        ));
+    }
+    if cfg!(target_os = "windows") && mods == (Modifiers::CONTROL | Modifiers::ALT) && !bare_ok {
+        return Err(format!(
+            "'{raw}' is not a valid shortcut: Ctrl+Alt conflicts with AltGr on Windows (add Shift to make it Ctrl+Alt+Shift+…)"
+        ));
+    }
+    Ok(Some(shortcut))
 }
 
 /// Plugin callback: runs the action of a pressed registered shortcut.
@@ -354,6 +412,10 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
     let _applying = APPLYING.lock();
     let manager = app.global_shortcut();
     let previous = REGISTERED.lock().clone();
+    // Publish the wanted mapping first: a press delivered during the swap is then either
+    // ignored (still physically on the old shortcut) or routed to the new action, never
+    // misrouted through the stale mapping.
+    *REGISTERED.lock() = wanted.clone();
     for shortcut in [previous.next, previous.pause].into_iter().flatten() {
         let _ = manager.unregister(shortcut);
     }
@@ -369,17 +431,30 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 for s in done {
                     let _ = manager.unregister(s);
                 }
-                for s in [previous.next, previous.pause].into_iter().flatten() {
-                    let _ = manager.register(s);
-                }
-                return Err(format!(
+                let original = format!(
                     "Cannot use '{}' for {label}: it is already taken by another shortcut or application ({err})",
                     raw.trim()
+                );
+                // Roll back to the previous hotkeys and only claim they are active again
+                // when every one actually re-registered.
+                let mut rollback_errors = Vec::new();
+                for s in [previous.next, previous.pause].into_iter().flatten() {
+                    if let Err(e) = manager.register(s) {
+                        rollback_errors.push(e.to_string());
+                    }
+                }
+                if rollback_errors.is_empty() {
+                    *REGISTERED.lock() = previous;
+                    return Err(original);
+                }
+                *REGISTERED.lock() = Registered::default();
+                return Err(format!(
+                    "{original}; additionally the previous hotkeys could not be restored ({}), so no global hotkeys are active now",
+                    rollback_errors.join("; ")
                 ));
             }
         }
     }
-    *REGISTERED.lock() = wanted;
     Ok(())
 }
 
@@ -414,6 +489,27 @@ mod tests {
         assert_eq!(parse_accelerator("").unwrap(), None);
         let err = parse_accelerator("Banana+Nope").unwrap_err();
         assert!(err.contains("Banana+Nope"), "{err}");
+    }
+
+    #[test]
+    fn bare_and_shift_only_shortcuts_are_rejected() {
+        // Ordinary typing must never be swallowed system-wide.
+        for raw in ["P", "Escape", "Shift+P", "a"] {
+            assert!(parse_accelerator(raw).is_err(), "{raw} must be rejected");
+        }
+        // Bare F-keys / media keys have no typing role and stay usable.
+        assert!(parse_accelerator("F9").unwrap().is_some());
+        assert!(parse_accelerator("MediaPlayPause").unwrap().is_some());
+        assert!(parse_accelerator(&("Ctrl+".to_string() + &"A".repeat(70))).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn ctrl_alt_without_shift_is_rejected_on_windows() {
+        assert!(parse_accelerator("CmdOrCtrl+Alt+P").is_err());
+        assert!(parse_accelerator("CmdOrCtrl+Alt+Shift+P")
+            .unwrap()
+            .is_some());
     }
 
     #[test]

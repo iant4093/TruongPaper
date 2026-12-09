@@ -43,6 +43,23 @@ pub async fn playlist_delete(
     for monitor_id in affected {
         let res = {
             let _apply = lock_monitor_apply(&monitor_id).await;
+            // Re-check under the lock: a user apply that landed after the DB rewrite (while
+            // this delete waited on the lock) must not be clobbered with the Photo API.
+            let current = {
+                let conn = state.db.lock();
+                db::monitor_sources(&conn).map(|mut s| s.remove(&monitor_id))
+            };
+            let still_fallback = matches!(
+                current,
+                Ok(ref cur)
+                    if crate::scheduler::planned_source_is_current(
+                        cur.as_ref(),
+                        &WallpaperSource::PhotoApi,
+                    )
+            );
+            if !still_fallback {
+                continue;
+            }
             apply_source(
                 &app,
                 &state,

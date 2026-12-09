@@ -152,7 +152,13 @@ impl<'a> Reader<'a> {
     }
 
     fn vec3(&mut self, what: &'static str) -> Result<Vec3, PuppetError> {
-        Ok(Vec3::new(self.f32(what)?, self.f32(what)?, self.f32(what)?))
+        // Frame data with NaN/inf components would poison every pose built from it.
+        let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
+        Ok(Vec3::new(
+            sane(self.f32(what)?),
+            sane(self.f32(what)?),
+            sane(self.f32(what)?),
+        ))
     }
 
     fn mat4(&mut self, what: &'static str) -> Result<Mat4, PuppetError> {
@@ -160,7 +166,11 @@ impl<'a> Reader<'a> {
         for v in &mut m {
             *v = self.f32(what)?;
         }
-        Ok(Mat4::from_cols_array(&m))
+        if m.iter().all(|v| v.is_finite()) {
+            Ok(Mat4::from_cols_array(&m))
+        } else {
+            Ok(Mat4::IDENTITY)
+        }
     }
 
     /// NUL-terminated string.
@@ -525,7 +535,8 @@ fn bind_offsets(bones: &[PuppetBone]) -> Vec<Mat4> {
 
 /// `Rz(angle.z) * Ry(angle.y) * Rx(angle.x)`.
 pub fn euler_to_quat(angle: Vec3) -> Quat {
-    Quat::from_euler(EulerRot::ZYX, angle.z, angle.y, angle.x)
+    let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
+    Quat::from_euler(EulerRot::ZYX, sane(angle.z), sane(angle.y), sane(angle.x))
 }
 
 /// Maps a frame index of the doubled mirror timeline back onto `0..length`.
@@ -546,7 +557,7 @@ pub fn animation_frame_pair(
     fps: f32,
     length: u32,
 ) -> Option<(usize, usize, f32)> {
-    if fps.is_nan() || fps <= 0.0 || length == 0 || !t.is_finite() {
+    if !fps.is_finite() || fps <= 0.0 || length == 0 || !t.is_finite() {
         return None;
     }
     let len = length as usize;
@@ -561,6 +572,9 @@ pub fn animation_frame_pair(
         PuppetAnimationMode::Mirror => (2 * len, 2.0 * length as f32 / fps),
         _ => (len, length as f32 / fps),
     };
+    if !max_time.is_finite() || max_time <= 0.0 {
+        return None;
+    }
     let tt = t.rem_euclid(max_time);
     let r = tt / frame_time;
     let a = (r.floor() as usize) % frames;
@@ -628,12 +642,24 @@ impl PuppetAnimator {
                 .parent
                 .and_then(|p| world.get(p).copied())
                 .unwrap_or(Mat4::IDENTITY);
+            let local = if local.is_finite() {
+                local
+            } else {
+                Mat4::IDENTITY
+            };
             world.push(parent * local);
         }
         world
             .iter()
             .zip(&skeleton.offsets)
-            .map(|(w, o)| *w * *o)
+            .map(|(w, o)| {
+                let m = *w * *o;
+                if m.is_finite() {
+                    m
+                } else {
+                    Mat4::IDENTITY
+                }
+            })
             .collect()
     }
 }
@@ -753,15 +779,25 @@ pub fn layered_bone_matrices(
             .parent
             .and_then(|p| world.get(p).copied())
             .unwrap_or(Mat4::IDENTITY);
-        world.push(
-            parent
-                * Mat4::from_scale_rotation_translation(pose.scale, pose.rotation, pose.position),
-        );
+        let local = Mat4::from_scale_rotation_translation(pose.scale, pose.rotation, pose.position);
+        let local = if local.is_finite() {
+            local
+        } else {
+            Mat4::IDENTITY
+        };
+        world.push(parent * local);
     }
     world
         .iter()
         .zip(&skeleton.offsets)
-        .map(|(world, offset)| *world * *offset)
+        .map(|(world, offset)| {
+            let m = *world * *offset;
+            if m.is_finite() {
+                m
+            } else {
+                Mat4::IDENTITY
+            }
+        })
         .collect()
 }
 
@@ -783,13 +819,23 @@ impl PuppetDeformer {
             .map(|(vi, v)| {
                 let mut p = Vec3::from_array(v.position);
                 for (w, deltas) in morphs {
+                    if !w.is_finite() {
+                        continue;
+                    }
                     if let Some(d) = deltas.get(vi) {
-                        p += Vec3::from_array(*d) * *w;
+                        let d = Vec3::from_array(*d);
+                        if d.is_finite() {
+                            p += d * *w;
+                        }
                     }
                 }
                 let weight_sum: f32 = v.blend_weights.iter().sum();
                 if weight_sum == 0.0 || !weight_sum.is_finite() {
-                    return p.to_array();
+                    return if p.is_finite() {
+                        p.to_array()
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
                 }
                 let p4 = Vec4::new(p.x, p.y, p.z, 1.0);
                 let mut acc = Vec4::ZERO;
@@ -804,7 +850,14 @@ impl PuppetDeformer {
                         .unwrap_or(Mat4::IDENTITY);
                     acc += (m * p4) * w;
                 }
-                acc.truncate().to_array()
+                let out = acc.truncate();
+                if out.is_finite() && p.is_finite() {
+                    out.to_array()
+                } else if p.is_finite() {
+                    p.to_array()
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
             })
             .collect()
     }
@@ -904,6 +957,35 @@ mod tests {
     fn regular_bone_keeps_its_inverse() {
         let m = Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0));
         assert!(safe_inverse(&m).abs_diff_eq(m.inverse(), 1e-6));
+    }
+
+    #[test]
+    fn non_finite_pose_inputs_do_not_reach_vertices() {
+        assert_eq!(
+            euler_to_quat(Vec3::new(f32::NAN, f32::INFINITY, 0.0)),
+            Quat::IDENTITY
+        );
+        assert_eq!(
+            animation_frame_pair(PuppetAnimationMode::Loop, 1.0, f32::INFINITY, 30),
+            None
+        );
+        assert_eq!(
+            animation_frame_pair(PuppetAnimationMode::Loop, 1.0, 1e-30, 4_000_000_000),
+            None
+        );
+        let v = MdlPuppetVertex {
+            position: [1.0, 2.0, 3.0],
+            blend_indices: [0, 0, 0, 0],
+            blend_weights: [1.0, 0.0, 0.0, 0.0],
+            uv: [0.0, 0.0],
+        };
+        let bones = [Mat4::from_scale(Vec3::splat(f32::NAN))];
+        assert_eq!(
+            PuppetDeformer::deform(&[v], &bones, &[]),
+            vec![[1.0, 2.0, 3.0]]
+        );
+        let out = PuppetDeformer::deform(&[v], &bones, &[(f32::NAN, &[[f32::INFINITY; 3]])]);
+        assert_eq!(out, vec![[1.0, 2.0, 3.0]]);
     }
 
     #[test]

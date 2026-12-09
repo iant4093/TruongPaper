@@ -34,6 +34,23 @@ it('imports a chosen video and selects it', async () => {
   expect(status).toHaveBeenLastCalledWith('Imported “clip”.');
 });
 
+it('imports a chosen folder and selects it', async () => {
+  const status = vi.fn();
+  const folderItem = { wallpaperId: 'local:folder-9', title: 'My Wallpaper', type: 'scene' } as unknown as WallpaperItem;
+  openMock.mockResolvedValue('/Users/me/MyWallpaper');
+  invokeMock.mockResolvedValue(folderItem);
+  render(<LocalImport onStatus={status} />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
+  expect(openMock).toHaveBeenCalledWith(expect.objectContaining({ directory: true, multiple: false }));
+  expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/MyWallpaper' });
+  const state = useAppStore.getState();
+  expect(state.selectedWallpaperId).toBe('local:folder-9');
+  expect(state.wallpapers.map((w) => w.wallpaperId)).toContain('local:folder-9');
+  expect(status).toHaveBeenLastCalledWith('Imported “My Wallpaper”.');
+  expect(screen.queryByRole('menu')).toBeNull();
+});
+
 it('opens a directory picker for folders and does nothing when cancelled', async () => {
   openMock.mockResolvedValue(null);
   render(<LocalImport />);

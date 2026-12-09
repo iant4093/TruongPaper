@@ -69,7 +69,12 @@ impl Timeline {
                         back: handle_y(k.get("back")),
                     })
                 })
-                .filter(|k| k.frame.is_finite() && k.value.is_finite())
+                .filter(|k| {
+                    k.frame.is_finite()
+                        && k.value.is_finite()
+                        && k.front.is_finite()
+                        && k.back.is_finite()
+                })
                 .collect();
             if keys.is_empty() {
                 break;
@@ -221,6 +226,22 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert!((v[0] - 0.5).abs() < 1e-3);
         assert!(v[1] > 5.0, "front handle lifts the curve: {}", v[1]);
+    }
+
+    #[test]
+    fn overflowing_bezier_handle_drops_the_key() {
+        // 1e39 is a finite f64 but overflows f32 in the handle cast: the key must be
+        // dropped instead of poisoning every later sample with infinity.
+        let t = Timeline::parse(
+            &Value::parse(
+                r#"{ "c0": [ { "frame": 0, "value": 0, "front": { "enabled": true, "y": 1e39 } },
+                            { "frame": 10, "value": 1 } ],
+                     "options": { "fps": 10, "length": 10, "mode": "single" } }"#,
+            )
+            .unwrap(),
+        )
+        .expect("second key remains");
+        assert!(t.sample(0.5).iter().all(|v| v.is_finite()));
     }
 
     #[test]

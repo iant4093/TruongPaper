@@ -175,6 +175,10 @@ describe('store → invoke() contract', () => {
     await useAppStore.getState().addAlbum('cape-horn-11-7');
     expect(useAppStore.getState().savedAlbums).toHaveLength(1);
     expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull();
+    await useAppStore.getState().removeAlbum('cape-horn-11-7');
+    expect(invokeMock).toHaveBeenCalledWith('photo_remove_album', { albumSlug: 'cape-horn-11-7' });
+    expect(useAppStore.getState().savedAlbums).toEqual([]);
+    expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull();
     await useAppStore.getState().savePreset('workshop:1', 'Night');
     expect(useAppStore.getState().presetsByWallpaper['workshop:1'][0].presetId).toBe('p1');
   });
@@ -186,21 +190,26 @@ describe('store → invoke() contract', () => {
 
   it('only the newest settings write publishes its result', async () => {
     useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    let updates = 0;
     let reads = 0;
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === 'settings_update') { await gate; return null; }
-      if (cmd === 'settings_get') { reads += 1; return { fpsCap: reads === 1 ? 30 : 60, qualityPreset: 'high' }; }
+      if (cmd === 'settings_update') { updates += 1; if (updates === 1) await firstGate; return null; }
+      // The second write finishes first, so its read is the first one; the older
+      // write then re-reads and would publish the stale { fpsCap: 30 } last.
+      if (cmd === 'settings_get') { reads += 1; return reads === 1 ? { fpsCap: 60, qualityPreset: 'high' } : { fpsCap: 30, qualityPreset: 'low' }; }
       return null;
     });
     const first = useAppStore.getState().updateSettings({ fpsCap: 30 });
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 30 });
     const second = useAppStore.getState().updateSettings({ fpsCap: 60 });
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60 });
-    release();
-    await Promise.all([first, second]);
-    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60 });
+    await second;
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
+    releaseFirst();
+    await first;
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
   });
 
   it('a failed settings write puts back what the backend has', async () => {
@@ -409,12 +418,40 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     expect(useAppStore.getState().wallpapers[0].isFavorite).toBe(false);
   });
 
-  it('deletePlaylist calls playlist_delete, drops the playlist and reloads the displays', async () => {
+  it('deletePlaylist calls playlist_delete, drops the playlist, clears its selection and reloads the displays', async () => {
     useAppStore.setState({ playlists: [{ playlistId: 'a', name: 'A' } as never, { playlistId: 'b', name: 'B' } as never] });
+    useAppStore.getState().selectPlaylist('a');
+    expect(useAppStore.getState().selectedPlaylistId).toBe('a');
     await useAppStore.getState().deletePlaylist('a');
     expect(invokeMock).toHaveBeenCalledWith('playlist_delete', { playlistId: 'a' });
     expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['b']);
+    expect(useAppStore.getState().selectedPlaylistId).toBeNull();
     expect(invokeMock).toHaveBeenCalledWith('monitors_list', undefined);
+  });
+
+  it('selectPlaylist is exclusive, and deleting another playlist keeps the selection', async () => {
+    useAppStore.setState({
+      playlists: [{ playlistId: 'a', name: 'A' } as never, { playlistId: 'b', name: 'B' } as never],
+      wallpapers: [{ wallpaperId: 'w1', userProperties: {}, adjustments: {} } as never],
+    });
+    useAppStore.getState().selectWallpaper('w1');
+    useAppStore.getState().selectPlaylist('a');
+    expect(useAppStore.getState()).toMatchObject({ selectedPlaylistId: 'a', selectedWallpaperId: null, selectedPhotoSource: false });
+    await useAppStore.getState().deletePlaylist('b');
+    expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['a']);
+    expect(useAppStore.getState().selectedPlaylistId).toBe('a');
+  });
+
+  it('refreshAll drops a playlist selection whose playlist is gone', async () => {
+    useAppStore.setState({ playlists: [{ playlistId: 'gone', name: 'Gone' } as never], selectedPlaylistId: 'gone' });
+    responses.playlist_list = [];
+    try {
+      await useAppStore.getState().refreshAll();
+      expect(useAppStore.getState().playlists).toEqual([]);
+      expect(useAppStore.getState().selectedPlaylistId).toBeNull();
+    } finally {
+      responses.playlist_list = [];
+    }
   });
 
   it('exportBackup and importBackup use the chosen path; import refreshes everything', async () => {

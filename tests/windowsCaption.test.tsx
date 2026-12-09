@@ -24,6 +24,16 @@ describe('WindowsCaptionButtons', () => {
     expect(labels).toEqual(['Minimize window', 'Maximize window', 'Close window']);
   });
 
+  it('starts as Restore when the window is already maximized', async () => {
+    win.max = true;
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    expect(screen.getByRole('button', { name: 'Restore window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Maximize window' })).toBeNull();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Restore window' })); });
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole('button', { name: 'Maximize window' })).toBeTruthy();
+  });
+
   it('minimizes, toggles maximize to restore, and close hides to the tray', async () => {
     await act(async () => { render(<WindowsCaptionButtons />); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Minimize window' })); });

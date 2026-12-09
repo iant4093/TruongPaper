@@ -273,6 +273,9 @@ mod imp {
         rect: Mutex<MonitorRect>,
         stopped: AtomicBool,
         suspended: AtomicBool,
+        /// Pids confirmed suspended (NtSuspendProcess counts stackings: a pid already in
+        /// here is never suspended again, and a failed pid is retried on the next sync).
+        suspended_pids: Mutex<std::collections::HashSet<u32>>,
         /// A re-attach was requested while suspended (or Explorer was not ready); done on resume.
         reattach_pending: AtomicBool,
         /// Serializes attach passes.
@@ -406,6 +409,7 @@ mod imp {
                 rect: Mutex::new(monitor),
                 stopped: AtomicBool::new(false),
                 suspended: AtomicBool::new(false),
+                suspended_pids: Mutex::new(std::collections::HashSet::new()),
                 reattach_pending: AtomicBool::new(false),
                 attach_lock: Mutex::new(()),
             });
@@ -493,22 +497,35 @@ mod imp {
             if s.stopped.load(Ordering::Acquire) || s.suspended.load(Ordering::Acquire) {
                 return;
             }
-            let Some(h) = *s.hwnd.lock() else {
-                return;
-            };
-            let hwnd = HWND(h as *mut _);
+            // No window yet (slow starter whose one-shot search timed out) or a stale HWND
+            // (the app replaced its splash window): both are attach-needed, not terminal —
+            // the helper thread below re-searches via `attach()` instead of giving up.
+            let stored = *s.hwnd.lock();
             let rect = s.rect.lock().to_rect();
             // SAFETY: read-only queries; they accept any handle value.
-            let (exists, attached, placed) = unsafe {
-                let mut current = RECT::default();
-                (
-                    IsWindow(Some(hwnd)).as_bool(),
-                    GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()),
-                    GetWindowRect(hwnd, &mut current).is_ok() && current == rect,
-                )
+            let (exists, attached, placed) = match stored {
+                Some(h) => {
+                    let hwnd = HWND(h as *mut _);
+                    unsafe {
+                        let mut current = RECT::default();
+                        (
+                            IsWindow(Some(hwnd)).as_bool(),
+                            GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()),
+                            GetWindowRect(hwnd, &mut current).is_ok() && current == rect,
+                        )
+                    }
+                }
+                None => (false, false, false),
             };
-            if !exists || (attached && placed) {
+            if exists && attached && placed {
                 return;
+            }
+            let h = stored.unwrap_or(0);
+            if !exists && stored.is_some() {
+                let mut slot = s.hwnd.lock();
+                if *slot == stored {
+                    *slot = None;
+                }
             }
             on_helper_thread(&self.shared, move |s| {
                 // An attach (or an earlier pass stuck on a hung window) is running: leave it
@@ -524,11 +541,14 @@ mod imp {
                 // Checked again under the lock: an attach may have finished meanwhile.
                 // SAFETY: read-only queries.
                 let attached_now =
-                    unsafe { GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()) };
+                    exists && unsafe { GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()) };
                 if attached_now {
                     // SAFETY: a window of the wallpaper's process; may block, hence the
                     // helper thread (the lock keeps later passes from waiting behind it).
-                    unsafe { crate::win_desktop::keep_over_monitor(hwnd, rect) };
+                    // Fresh handles: drift repair needs current parent/order state, and this
+                    // only runs on the rare drift path.
+                    let desktop = unsafe { crate::win_desktop::setup_desktop_layer() };
+                    unsafe { crate::win_desktop::keep_over_monitor(hwnd, desktop.as_ref(), rect) };
                 } else {
                     drop(guard);
                     s.attach();
@@ -536,30 +556,61 @@ mod imp {
             });
         }
 
-        /// Suspends (`true`) or resumes every process of the job. Repeated calls with the same
-        /// state are no-ops (suspend counts would stack otherwise).
+        /// Suspends (`true`) or resumes every process of the job. Confirmed pids are tracked
+        /// so suspend never stacks twice on one process, and a call that failed for some pids
+        /// leaves the state flag unset so the caller's periodic sync retries exactly those.
         pub fn set_suspended(&self, suspend: bool) {
             let s = &self.shared;
-            if s.stopped.load(Ordering::Acquire)
-                || s.suspended.swap(suspend, Ordering::AcqRel) == suspend
-            {
+            if s.stopped.load(Ordering::Acquire) {
                 return;
             }
             // Let a running attach pass finish first (its window calls would block on the
             // suspended process), but never stall the caller on a hung wallpaper window.
             let guard = s.attach_lock.try_lock_for(Duration::from_millis(200));
             let pids = s.pids();
-            let failed = pids
-                .iter()
-                .filter(|&&pid| !suspend_pid(pid, suspend))
-                .count();
+            let mut failed = 0usize;
+            {
+                let mut confirmed = s.suspended_pids.lock();
+                // Forget pids that left the job (or exited): id reuse must never inherit a
+                // confirmed-suspended mark (or skip a needed resume).
+                confirmed.retain(|pid| pids.contains(pid));
+                if suspend {
+                    for pid in &pids {
+                        if confirmed.contains(pid) {
+                            continue;
+                        }
+                        if suspend_pid(*pid, true) {
+                            confirmed.insert(*pid);
+                        } else {
+                            failed += 1;
+                        }
+                    }
+                } else {
+                    for pid in &pids {
+                        if !confirmed.contains(pid) {
+                            continue;
+                        }
+                        if suspend_pid(*pid, false) {
+                            confirmed.remove(pid);
+                        } else {
+                            failed += 1;
+                        }
+                    }
+                }
+                if failed == 0 {
+                    s.suspended.store(suspend, Ordering::Release);
+                }
+            }
             drop(guard);
-            tracing::debug!(
-                "application wallpaper {} {} process(es) ({failed} failed)",
-                if suspend { "suspended" } else { "resumed" },
-                pids.len()
-            );
-            if !suspend && s.reattach_pending.load(Ordering::Acquire) {
+            if failed > 0 {
+                tracing::warn!(
+                    "application wallpaper: {} {} process(es) failed to {} (will retry on next sync)",
+                    failed,
+                    pids.len(),
+                    if suspend { "suspend" } else { "resume" }
+                );
+            }
+            if !suspend && failed == 0 && s.reattach_pending.load(Ordering::Acquire) {
                 on_helper_thread(s, |s| {
                     s.attach();
                 });

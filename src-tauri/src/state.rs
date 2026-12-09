@@ -66,9 +66,14 @@ impl AppState {
     }
 
     /// Terminates DepotDownloader sidecars and releases every wallpaper host resource so the
-    /// updater can overwrite the binary.
+    /// updater can overwrite the binary. Awaits the sidecar tasks: aborting them without
+    /// waiting can leave a DepotDownloader child alive (its `kill_on_drop` runs at task
+    /// teardown) holding the binary being replaced.
     pub async fn shutdown_all_wallpaper_hosts(&self) {
-        self.shutdown_now();
+        self.steam.abort_all_and_wait().await;
+        crate::wallpaper_webview::close_all();
+        self.host.shutdown();
+        self.checkpoint_db();
     }
 
     /// Stops DepotDownloader, closes the Web / Video wallpaper windows, and shuts the host down
@@ -78,6 +83,16 @@ impl AppState {
         self.steam.abort_all();
         crate::wallpaper_webview::close_all();
         self.host.shutdown();
+        self.checkpoint_db();
+    }
+
+    /// Folds the WAL into the main database file so a clean exit (or an updater restart)
+    /// never leaves committed frames only in `-wal`. SQLite would fold them on last-close
+    /// anyway; this is belt-and-braces and logs instead of failing shutdown.
+    fn checkpoint_db(&self) {
+        if let Err(err) = crate::data_dir::wal_checkpoint(&self.db.lock()) {
+            tracing::warn!("shutdown WAL checkpoint failed: {err}");
+        }
     }
 }
 
@@ -126,6 +141,24 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     }
     s.next_hotkey = s.next_hotkey.trim().chars().take(MAX_HOTKEY_LEN).collect();
     s.pause_hotkey = s.pause_hotkey.trim().chars().take(MAX_HOTKEY_LEN).collect();
+    if !matches!(
+        s.quality_preset.as_str(),
+        "low" | "medium" | "high" | "ultra"
+    ) {
+        s.quality_preset = "high".into();
+    }
+    if !matches!(
+        s.battery_policy.as_str(),
+        "continue_playing" | "pause_animations" | "switch_to_photo"
+    ) {
+        s.battery_policy = "pause_animations".into();
+    }
+    if !matches!(
+        s.multi_monitor_mode.as_str(),
+        "independent" | "span" | "clone"
+    ) {
+        s.multi_monitor_mode = "independent".into();
+    }
     // 0 means unlimited new photo downloads per day; positive values are capped.
     if s.photo_downloads_per_day > 0 {
         s.photo_downloads_per_day = s
@@ -153,19 +186,26 @@ pub fn migrate_legacy_hotkeys(conn: &Connection, s: &mut AppSettings) -> bool {
         return false;
     }
     let (old_next, old_pause) = truongpaper_core::LEGACY_HOTKEYS;
+    let mut candidate = s.clone();
     let mut changed = false;
-    if s.next_hotkey == old_next && old_next != truongpaper_core::DEFAULT_NEXT_HOTKEY {
-        s.next_hotkey = truongpaper_core::DEFAULT_NEXT_HOTKEY.into();
+    if candidate.next_hotkey == old_next && old_next != truongpaper_core::DEFAULT_NEXT_HOTKEY {
+        candidate.next_hotkey = truongpaper_core::DEFAULT_NEXT_HOTKEY.into();
         changed = true;
     }
-    if s.pause_hotkey == old_pause && old_pause != truongpaper_core::DEFAULT_PAUSE_HOTKEY {
-        s.pause_hotkey = truongpaper_core::DEFAULT_PAUSE_HOTKEY.into();
+    if candidate.pause_hotkey == old_pause && old_pause != truongpaper_core::DEFAULT_PAUSE_HOTKEY {
+        candidate.pause_hotkey = truongpaper_core::DEFAULT_PAUSE_HOTKEY.into();
         changed = true;
     }
-    if changed && persist_settings(conn, s).is_err() {
-        return false;
+    if changed {
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!("hotkey migration could not be saved, will retry next launch: {err}");
+            return false;
+        }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!("hotkey migration flag could not be saved, will rerun next launch: {err}");
+    }
     changed
 }
 
@@ -183,12 +223,17 @@ pub fn migrate_render_gpu_auto(conn: &Connection, s: &mut AppSettings) -> bool {
     }
     let changed = s.render_gpu == "integrated";
     if changed {
-        s.render_gpu = truongpaper_core::DEFAULT_RENDER_GPU.into();
-        if persist_settings(conn, s).is_err() {
+        let mut candidate = s.clone();
+        candidate.render_gpu = truongpaper_core::DEFAULT_RENDER_GPU.into();
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!("GPU migration could not be saved, will retry next launch: {err}");
             return false;
         }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!("GPU migration flag could not be saved, will rerun next launch: {err}");
+    }
     changed
 }
 
@@ -206,12 +251,21 @@ pub fn migrate_photo_downloads_unlimited(conn: &Connection, s: &mut AppSettings)
     }
     let changed = s.photo_downloads_per_day == 1;
     if changed {
-        s.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
-        if persist_settings(conn, s).is_err() {
+        let mut candidate = s.clone();
+        candidate.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!(
+                "download-limit migration could not be saved, will retry next launch: {err}"
+            );
             return false;
         }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!(
+            "download-limit migration flag could not be saved, will rerun next launch: {err}"
+        );
+    }
     changed
 }
 
@@ -230,12 +284,21 @@ pub fn migrate_photo_downloads_budget(conn: &Connection, s: &mut AppSettings) ->
     }
     let changed = s.photo_downloads_per_day == 0;
     if changed {
-        s.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
-        if persist_settings(conn, s).is_err() {
+        let mut candidate = s.clone();
+        candidate.photo_downloads_per_day = truongpaper_core::DEFAULT_PHOTO_DOWNLOADS_PER_DAY;
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!(
+                "download-budget migration could not be saved, will retry next launch: {err}"
+            );
             return false;
         }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!(
+            "download-budget migration flag could not be saved, will rerun next launch: {err}"
+        );
+    }
     changed
 }
 
@@ -254,12 +317,21 @@ pub fn migrate_photo_cache_default(conn: &Connection, s: &mut AppSettings) -> bo
     }
     let changed = s.max_photo_cache_bytes == truongpaper_core::LEGACY_DEFAULT_MAX_CACHE_BYTES;
     if changed {
-        s.max_photo_cache_bytes = truongpaper_core::DEFAULT_MAX_CACHE_BYTES;
-        if persist_settings(conn, s).is_err() {
+        let mut candidate = s.clone();
+        candidate.max_photo_cache_bytes = truongpaper_core::DEFAULT_MAX_CACHE_BYTES;
+        if let Err(err) = persist_settings(conn, &candidate) {
+            tracing::warn!(
+                "photo-cache migration could not be saved, will retry next launch: {err}"
+            );
             return false;
         }
+        *s = candidate;
     }
-    let _ = truongpaper_core::set_setting(conn, FLAG, &true);
+    if let Err(err) = truongpaper_core::set_setting(conn, FLAG, &true) {
+        tracing::warn!(
+            "photo-cache migration flag could not be saved, will rerun next launch: {err}"
+        );
+    }
     changed
 }
 
@@ -271,7 +343,29 @@ const MAX_HOTKEY_LEN: usize = 64;
 pub fn load_settings(conn: &Connection) -> AppSettings {
     let defaults = AppSettings::default();
     let mut s = match get_setting::<Value>(conn, SETTING_APP_SETTINGS) {
-        Ok(Some(stored)) => merge_settings_patch(&defaults, &stored).unwrap_or(defaults),
+        Ok(Some(stored)) => match merge_settings_patch(&defaults, &stored) {
+            Ok(merged) => merged,
+            Err(err) => {
+                // One wrongly-typed field must not discard every other stored setting:
+                // re-apply the blob key by key, keeping each field that parses on its own.
+                tracing::warn!(
+                    "stored settings blob does not merge cleanly ({err}); applying per-field"
+                );
+                let mut fallback = defaults.clone();
+                if let Some(obj) = stored.as_object() {
+                    for (key, value) in obj {
+                        let single = serde_json::json!({ key: value });
+                        match merge_settings_patch(&fallback, &single) {
+                            Ok(next) => fallback = next,
+                            Err(err) => {
+                                tracing::warn!("ignoring stored setting {key}: {err}");
+                            }
+                        }
+                    }
+                }
+                fallback
+            }
+        },
         _ => defaults,
     };
     overlay_photo_keys(conn, &mut s);
@@ -290,26 +384,35 @@ pub fn overlay_photo_keys(conn: &Connection, s: &mut AppSettings) {
     if let Ok(Some(v)) = get_setting::<bool>(conn, SETTING_SKIP_MISMATCHED_ORIENTATION) {
         s.skip_mismatched_orientation = v;
     }
+    if let Ok(Some(v)) = get_setting::<String>(conn, SETTING_MULTI_MONITOR_MODE) {
+        s.multi_monitor_mode = v;
+    }
 }
 
-/// Persists the settings blob and mirrors the keys read by the photo pipeline.
+/// Persists the settings blob and mirrors the keys read by the photo pipeline. All writes run in
+/// one transaction: callers treat a persist error as "nothing was stored" and roll back, so a
+/// half-written blob/mirror set must never commit.
 pub fn persist_settings(conn: &Connection, s: &AppSettings) -> CoreResult<()> {
-    set_setting(conn, SETTING_APP_SETTINGS, s)?;
+    let tx = conn.unchecked_transaction()?;
+    set_setting(&tx, SETTING_APP_SETTINGS, s)?;
     set_setting(
-        conn,
+        &tx,
         truongpaper_core::SETTING_MAX_CACHE_BYTES,
         &s.max_photo_cache_bytes,
     )?;
     set_setting(
-        conn,
+        &tx,
         truongpaper_core::SETTING_EXHAUSTION_AUTO_RESET,
         &s.exhaustion_auto_reset,
     )?;
     set_setting(
-        conn,
+        &tx,
         SETTING_SKIP_MISMATCHED_ORIENTATION,
         &s.skip_mismatched_orientation,
-    )
+    )?;
+    set_setting(&tx, SETTING_MULTI_MONITOR_MODE, &s.multi_monitor_mode)?;
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]

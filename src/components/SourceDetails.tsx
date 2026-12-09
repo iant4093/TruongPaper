@@ -14,7 +14,8 @@ const saved = (action: Promise<unknown>) => action.then(() => toast.success('Sav
 
 /** The Photography transition (playlists can pick their own). */
 export const PhotoTransitionControls: React.FC = () => {
-  const type = useAppStore((s) => s.settings?.transitionType ?? 'liquid_glass');
+  const rawType = useAppStore((s) => s.settings?.transitionType ?? 'liquid_glass');
+  const type = (Object.keys(TRANSITION_LABEL) as TransitionType[]).includes(rawType) ? rawType : 'liquid_glass';
   const seconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const nearest = TRANSITION_LENGTHS.reduce((best, [s]) => (Math.abs(s - seconds) < Math.abs(best - seconds) ? s : best), 1);
@@ -42,7 +43,11 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   const albumCount = useAppStore((s) => s.savedAlbums.filter((a) => a.isEnabled).length);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setPhotoFilter = useAppStore((s) => s.setPhotoFilter);
-  const fit = settings?.defaultFitMode ?? 'fill';
+  const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
+  const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
+  const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
+    ? PHOTO_ROTATION_INTERVALS
+    : [...PHOTO_ROTATION_INTERVALS, { seconds: rotationSeconds, label: `${rotationSeconds}s` }];
   return (
     <div className="source-settings">
       <div className="settings-field">
@@ -56,8 +61,8 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
       </div>
       <div className="settings-field">
         <span>Change photo every</span>
-        <Dropdown<number> label="Change photo every" value={settings?.rotationIntervalSeconds ?? 1800}
-          options={PHOTO_ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
+        <Dropdown<number> label="Change photo every" value={rotationSeconds}
+          options={rotationOptions.map((r) => [r.seconds, r.label] as const)}
           onChange={(rotationIntervalSeconds) => void saved(updateSettings({ rotationIntervalSeconds }))} />
       </div>
       <div className="settings-field">

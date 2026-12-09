@@ -43,9 +43,18 @@ use truongpaper_renderer::{
 use truongpaper_scenescript::CursorEventKind;
 use truongpaper_we_formats::WeVirtualFileSystem;
 
-/// Frame interval used for `fps_cap = "display_native"` (Tauri reports no refresh rate) and
+/// Fallback frame rate for `fps_cap = "display_native"` when the display rate is unknown and
 /// for invalid values.
 pub const DEFAULT_FPS: u32 = 60;
+/// Sane range for a display-native rate: below 24 Hz is not a display mode worth pacing to,
+/// above 480 Hz no panel reports one.
+pub const MIN_NATIVE_FPS: u32 = 24;
+pub const MAX_NATIVE_FPS: u32 = 480;
+/// Stack for the render thread and the scene-load worker: scene loading and SceneScript run
+/// deep recursion there, and the default 8 MiB (2 MiB on Windows) stack overflows on scenes
+/// whose scripts recurse, killing the process. The photo decode worker runs no scripts and
+/// keeps the default.
+pub const SCRIPT_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// Longest sleep while nothing animates. The render thread blocks on the host's change signal
 /// ([`WallpaperHost::wait_for_change`]); this timeout only covers state that has no signal
 /// (display sleep, platform window notifications).
@@ -120,6 +129,35 @@ pub fn span_unsupported(active: &ActiveRuntime) -> bool {
         active,
         ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
     )
+}
+
+/// The runtime one display renders in span mode: the span source's runtime when span mode is
+/// on, the source runtime is span-eligible (photo / scene) and this display's own runtime does
+/// not keep it per-display (Web / Video / Application stay on their own display); otherwise
+/// the display's own runtime.
+pub fn spanned_runtime<'a>(
+    span_on: bool,
+    own: Option<&'a MonitorRuntime>,
+    span_rt: Option<&'a MonitorRuntime>,
+) -> Option<&'a MonitorRuntime> {
+    if display_is_spanned(span_on, own, span_rt) {
+        span_rt
+    } else {
+        own
+    }
+}
+
+/// `true` when `own`'s display draws the span source's runtime (see [`spanned_runtime`]): span
+/// mode on, the span source eligible, and this display not pinned to its own window. A display
+/// with no runtime yet spans once the source is eligible.
+pub fn display_is_spanned(
+    span_on: bool,
+    own: Option<&MonitorRuntime>,
+    span_rt: Option<&MonitorRuntime>,
+) -> bool {
+    span_on
+        && span_rt.is_some_and(|rt| rt.active.span_eligible())
+        && !own.is_some_and(|rt| span_unsupported(&rt.active))
 }
 
 /// Emits [`EVENT_WALLPAPER_LOADED`] (also used by the webview manager once a page is up).
@@ -491,17 +529,47 @@ pub fn is_span_mode(mode: &str) -> bool {
 // Pure helpers (unit tested)
 // ---------------------------------------------------------------------------------------------
 
-/// Frames per second for `AppSettings::fps_cap` (`30 | 60 | 120 | "display_native"`).
-pub fn fps_for_cap(fps_cap: &serde_json::Value) -> u32 {
-    match fps_cap.as_u64() {
-        Some(v @ (30 | 60 | 120)) => v as u32,
+/// Display-native frame rate for a measured refresh rate: rounded and clamped to
+/// [`MIN_NATIVE_FPS`]..=[`MAX_NATIVE_FPS`]. Unknown or invalid rates fall back to
+/// [`DEFAULT_FPS`].
+pub fn native_fps(refresh_rate_hz: Option<f64>) -> u32 {
+    match refresh_rate_hz {
+        Some(rate) if rate.is_finite() && rate > 0.0 => {
+            (rate.round() as u32).clamp(MIN_NATIVE_FPS, MAX_NATIVE_FPS)
+        }
         _ => DEFAULT_FPS,
     }
 }
 
+/// Frames per second for `AppSettings::fps_cap` (`30 | 60 | 120 | "display_native"`), with an
+/// optional measured display refresh rate for the native cap. Tauri's monitor API reports no
+/// refresh rate, so the render loop passes the OS-reported rate of the primary display;
+/// explicit numeric caps always win over it.
+pub fn fps_for_cap_with_rate(fps_cap: &serde_json::Value, refresh_rate_hz: Option<f64>) -> u32 {
+    match fps_cap.as_u64() {
+        Some(v @ (30 | 60 | 120)) => v as u32,
+        _ if fps_cap.as_str() == Some("display_native") => native_fps(refresh_rate_hz),
+        _ => DEFAULT_FPS,
+    }
+}
+
+/// Frames per second for `AppSettings::fps_cap` without a display rate (native falls back to
+/// [`DEFAULT_FPS`]).
+pub fn fps_for_cap(fps_cap: &serde_json::Value) -> u32 {
+    fps_for_cap_with_rate(fps_cap, None)
+}
+
+/// Frame interval for `AppSettings::fps_cap` with an optional display refresh rate.
+pub fn frame_interval_with_rate(
+    fps_cap: &serde_json::Value,
+    refresh_rate_hz: Option<f64>,
+) -> Duration {
+    Duration::from_secs_f64(1.0 / f64::from(fps_for_cap_with_rate(fps_cap, refresh_rate_hz)))
+}
+
 /// Frame interval for `AppSettings::fps_cap`.
 pub fn frame_interval(fps_cap: &serde_json::Value) -> Duration {
-    Duration::from_secs_f64(1.0 / f64::from(fps_for_cap(fps_cap)))
+    frame_interval_with_rate(fps_cap, None)
 }
 
 /// A connected monitor in the coordinate spaces the desktop host needs.
@@ -556,6 +624,15 @@ pub fn monitor_geometries(app: &AppHandle) -> Vec<MonitorGeometry> {
             }
         })
         .collect()
+}
+
+/// The primary display's measured refresh rate in Hz, when the OS reports one
+/// (`NSScreen::maximumFramesPerSecond` on macOS, `EnumDisplaySettingsW` on Windows).
+/// Tauri's monitor API carries no refresh rate, so `monitors_list` uses this for its
+/// `refresh_rate_hz` field instead of a hardcoded guess. Blocks briefly (the macOS query
+/// hops to the main thread) — callers on async threads should use `spawn_blocking`.
+pub fn primary_refresh_hz(app: &AppHandle, geoms: &[MonitorGeometry]) -> Option<f64> {
+    platform::DesktopSurfaces::primary_refresh_hz(app, geoms)
 }
 
 /// Height of the primary display in logical points (the monitor at the Quartz origin), needed
@@ -1050,16 +1127,24 @@ mod platform {
                     let height = (f.size.height * scale).round().max(1.0) as u32;
                     let keep_id = monitor_id.clone();
                     match surface_for_window(&instance, &window) {
-                        Ok(surface) => out.push(SurfaceTarget {
-                            monitor_id,
-                            surface,
-                            width,
-                            height,
-                            scale_factor: scale as f32,
-                        }),
-                        Err(err) => tracing::warn!("desktop surface for {monitor_id}: {err}"),
+                        Ok(surface) => {
+                            out.push(SurfaceTarget {
+                                monitor_id,
+                                surface,
+                                width,
+                                height,
+                                scale_factor: scale as f32,
+                            });
+                            keep.push((keep_id, window));
+                        }
+                        Err(err) => {
+                            // No surface, no renderer: close the window instead of keeping an
+                            // orphaned blank desktop window with no owner.
+                            tracing::warn!("desktop surface for {monitor_id}: {err}");
+                            window.orderOut(None);
+                            window.close();
+                        }
                     }
-                    keep.push((keep_id, window));
                 }
                 WINDOWS.with(|w| w.borrow_mut().extend(keep));
                 let _ = tx.send(out);
@@ -1120,6 +1205,59 @@ mod platform {
         pub fn teardown(&mut self, app: &AppHandle) {
             let _ = app.run_on_main_thread(close_all_windows);
         }
+
+        /// Releases the desktop window of one display (call after dropping its surface, e.g.
+        /// when its renderer setup failed: no orphan blank window may survive).
+        pub fn teardown_monitor(&mut self, app: &AppHandle, monitor_id: &str) {
+            let monitor_id = monitor_id.to_string();
+            let _ = app.run_on_main_thread(move || {
+                WINDOWS.with(|w| {
+                    let mut w = w.borrow_mut();
+                    if let Some(pos) = w.iter().position(|(id, _)| *id == monitor_id) {
+                        let (_, window) = w.remove(pos);
+                        window.orderOut(None);
+                        window.close();
+                    }
+                });
+            });
+        }
+
+        /// The primary display's maximum frame rate (`NSScreen::maximumFramesPerSecond`),
+        /// matched by rect when possible. Queried on the main thread, like `create`.
+        pub fn primary_refresh_hz(app: &AppHandle, geoms: &[MonitorGeometry]) -> Option<f64> {
+            let (tx, rx) = mpsc::channel();
+            let target = geoms
+                .iter()
+                .find(|g| g.logical.x.abs() < 0.5 && g.logical.y.abs() < 0.5)
+                .or_else(|| geoms.first())
+                .map(|g| g.logical);
+            let dispatched = app.run_on_main_thread(move || {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                let screens = NSScreen::screens(mtm);
+                let picked = target
+                    .and_then(|t| {
+                        screens.iter().find(|s| {
+                            let f = s.frame();
+                            (f.origin.x - t.x).abs() <= 2.0
+                                && (f.size.width - t.width).abs() <= 2.0
+                                && (f.size.height - t.height).abs() <= 2.0
+                        })
+                    })
+                    .or_else(|| screens.iter().next());
+                let hz = picked.and_then(|s| {
+                    let hz = s.maximumFramesPerSecond() as f64;
+                    (hz > 0.0).then_some(hz)
+                });
+                let _ = tx.send(hz);
+            });
+            if dispatched.is_err() {
+                return None;
+            }
+            rx.recv_timeout(Duration::from_secs(10)).ok().flatten()
+        }
     }
 }
 
@@ -1150,6 +1288,9 @@ mod platform {
         /// A surface window was found destroyed or detached by the periodic check: report a
         /// change so the render loop rebuilds (see [`Self::take_rebuild_required`]).
         lost_found: bool,
+        /// Handles from the last successful `setup_desktop_layer`, for drift repair in `pump`
+        /// (parent/layered/order checks need them; a fresh lookup costs a window message).
+        desktop: Option<win_desktop::DesktopHandles>,
     }
 
     unsafe extern "system" fn surface_wndproc(
@@ -1173,6 +1314,7 @@ mod platform {
                 explorer_restarted: false,
                 last_position_check: Instant::now(),
                 lost_found: false,
+                desktop: None,
             }
         }
 
@@ -1240,6 +1382,7 @@ mod platform {
                     tracing::warn!("Progman/WorkerW not found; desktop renderer not attached");
                     return out;
                 };
+                self.desktop = Some(desktop);
                 let hinstance = GetModuleHandleW(PCWSTR::null()).unwrap_or_default();
                 let class_name = w!("TruongPaperWallpaperSurface");
                 let wc = WNDCLASSEXW {
@@ -1284,8 +1427,8 @@ mod platform {
                         let _ = DestroyWindow(hwnd);
                         continue;
                     }
-                    self.hwnds.push((m.monitor_id.clone(), hwnd, r));
                     let Some(raw) = NonZeroIsize::new(hwnd.0 as isize) else {
+                        let _ = DestroyWindow(hwnd);
                         continue;
                     };
                     let mut handle = wgpu::rwh::Win32WindowHandle::new(raw);
@@ -1314,15 +1457,21 @@ mod platform {
                         }
                     };
                     match instance.create_surface_unsafe(target) {
-                        Ok(surface) => out.push(SurfaceTarget {
-                            monitor_id: m.monitor_id.clone(),
-                            surface,
-                            width: width as u32,
-                            height: height as u32,
-                            scale_factor,
-                        }),
+                        Ok(surface) => {
+                            // Only windows with a live surface are retained: an orphaned
+                            // visible desktop window with no owner must never survive.
+                            self.hwnds.push((m.monitor_id.clone(), hwnd, r));
+                            out.push(SurfaceTarget {
+                                monitor_id: m.monitor_id.clone(),
+                                surface,
+                                width: width as u32,
+                                height: height as u32,
+                                scale_factor,
+                            });
+                        }
                         Err(err) => {
-                            tracing::warn!("desktop surface for {}: {err}", m.device_name)
+                            tracing::warn!("desktop surface for {}: {err}", m.device_name);
+                            let _ = DestroyWindow(hwnd);
                         }
                     }
                 }
@@ -1380,7 +1529,7 @@ mod platform {
             }
             for (id, hwnd, rect) in &self.hwnds {
                 // SAFETY: windows created by this thread in `create`.
-                if unsafe { win_desktop::keep_over_monitor(*hwnd, *rect) } {
+                if unsafe { win_desktop::keep_over_monitor(*hwnd, self.desktop.as_ref(), *rect) } {
                     tracing::info!(
                         "wallpaper window of {id} had moved off its display; moved back"
                     );
@@ -1422,6 +1571,50 @@ mod platform {
                     let _ = DestroyWindow(hwnd);
                 }
             }
+        }
+
+        /// Destroys the surface window of one display (call after dropping its surface, e.g.
+        /// when its renderer setup failed: no orphan blank window may survive).
+        pub fn teardown_monitor(&mut self, _app: &AppHandle, monitor_id: &str) {
+            self.hwnds.retain(|(id, hwnd, _)| {
+                if id != monitor_id {
+                    return true;
+                }
+                // SAFETY: windows created by this thread in `create`.
+                unsafe {
+                    let _ = DestroyWindow(*hwnd);
+                }
+                false
+            });
+        }
+
+        /// The primary display's current refresh rate (`EnumDisplaySettingsW`).
+        pub fn primary_refresh_hz(_app: &AppHandle, _geoms: &[MonitorGeometry]) -> Option<f64> {
+            use windows::Win32::Graphics::Gdi::{
+                EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+            };
+            let monitors = win_desktop::enumerate_monitors_win32();
+            let monitor = monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| monitors.first())?;
+            let wide: Vec<u16> = monitor
+                .device_name
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut devmode = DEVMODEW::default();
+            // SAFETY: `wide` is a NUL-terminated GDI device name from `enumerate_monitors_win32`
+            // and `devmode` is a valid output struct.
+            let ok = unsafe {
+                EnumDisplaySettingsW(
+                    windows::core::PCWSTR::from_raw(wide.as_ptr()),
+                    ENUM_CURRENT_SETTINGS,
+                    &mut devmode,
+                )
+            }
+            .as_bool();
+            (ok && devmode.dmDisplayFrequency > 0).then_some(f64::from(devmode.dmDisplayFrequency))
         }
     }
 }
@@ -1475,6 +1668,12 @@ mod platform {
         pub fn set_visible(&mut self, _app: &AppHandle, _monitor_id: &str, _visible: bool) {}
 
         pub fn teardown(&mut self, _app: &AppHandle) {}
+
+        pub fn teardown_monitor(&mut self, _app: &AppHandle, _monitor_id: &str) {}
+
+        pub fn primary_refresh_hz(_app: &AppHandle, _geoms: &[MonitorGeometry]) -> Option<f64> {
+            None
+        }
     }
 }
 
@@ -1973,6 +2172,7 @@ impl SceneLoadWorker {
         let worker_latest = latest.clone();
         std::thread::Builder::new()
             .name("truongpaper-scene-load".into())
+            .stack_size(SCRIPT_STACK_SIZE)
             .spawn(move || {
                 let mut pending: Vec<SceneJob> = Vec::new();
                 loop {
@@ -2882,8 +3082,8 @@ impl MonitorRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("desktop_photo"),
         });
-        let blur = uniforms.from_fit_mode == FitMode::FitBlur as u32
-            || uniforms.to_fit_mode == FitMode::FitBlur as u32;
+        // Blur-Dissolve samples the blurred textures in any fit mode, not just FitBlur.
+        let blur = truongpaper_renderer::uniforms_need_blur(uniforms);
         // The backdrop is blurred once per source texture; without a transition source
         // (`from` is `to`) one blur serves both slots.
         let shared_blur = self.from.is_none();
@@ -3003,8 +3203,8 @@ impl MonitorRenderer {
             scene.content_serial = next_view_id();
         }
         // `from` and `to` are the same scene texture: blur it once, and only when the scene
-        // actually drew new pixels this frame.
-        if uniforms.to_fit_mode == FitMode::FitBlur as u32 {
+        // actually drew new pixels this frame. Blur-Dissolve needs the blur in any fit mode.
+        if truongpaper_renderer::uniforms_need_blur(&uniforms) {
             self.compositor.precompute_kawase_blur_keyed(
                 device,
                 &mut encoder,
@@ -3187,6 +3387,7 @@ fn finish_scene_gpu(
 pub fn start(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<AppSettings>>) {
     let spawned = std::thread::Builder::new()
         .name("truongpaper-render".into())
+        .stack_size(SCRIPT_STACK_SIZE)
         .spawn(move || render_main(app, host, settings));
     if let Err(err) = spawned {
         tracing::error!("failed to start the desktop render thread: {err}");
@@ -3392,6 +3593,9 @@ fn run_renderer(
 ) -> RunEnd {
     let mut geoms = monitor_geometries(app);
     let mut geoms_at = Instant::now();
+    // Actual primary-display refresh rate for the `display_native` fps cap (refreshed with the
+    // geometry; `None` falls back to `DEFAULT_FPS`).
+    let mut refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
     let mut surface_geoms = geoms.clone();
     let mut targets = desktop.create(app, instance, &geoms);
     let Some(first) = targets.first() else {
@@ -3420,10 +3624,15 @@ fn run_renderer(
         });
     }
     let multi_display = targets.len() > 1;
-    let mut monitors: Vec<MonitorRenderer> = targets
-        .drain(..)
-        .filter_map(|t| MonitorRenderer::new(&gpu.adapter, &gpu.device, t, multi_display))
-        .collect();
+    let mut monitors: Vec<MonitorRenderer> = Vec::new();
+    for target in targets.drain(..) {
+        let monitor_id = target.monitor_id.clone();
+        match MonitorRenderer::new(&gpu.adapter, &gpu.device, target, multi_display) {
+            Some(renderer) => monitors.push(renderer),
+            // The surface is already dropped; take its desktop window with it.
+            None => desktop.teardown_monitor(app, &monitor_id),
+        }
+    }
     if monitors.is_empty() {
         drop(monitors);
         return RunEnd::SetupFailed;
@@ -3525,19 +3734,20 @@ fn run_renderer(
                 };
                 let multi_display = targets.len() + kept.len() > 1;
                 monitors = kept;
-                monitors.extend(
-                    targets
-                        .into_iter()
-                        .filter_map(|t| {
-                            MonitorRenderer::new(&gpu.adapter, &gpu.device, t, multi_display)
-                        })
-                        .map(|mut m| {
-                            if let Some(carry) = carried.remove(&m.monitor_id) {
+                for target in targets {
+                    let monitor_id = target.monitor_id.clone();
+                    match MonitorRenderer::new(&gpu.adapter, &gpu.device, target, multi_display) {
+                        Some(mut m) => {
+                            if let Some(carry) = carried.remove(&monitor_id) {
                                 m.restore(carry);
                             }
-                            m
-                        }),
-                );
+                            monitors.push(m);
+                        }
+                        // The surface is already dropped; take its desktop window with it.
+                        None => desktop.teardown_monitor(app, &monitor_id),
+                    }
+                }
+                refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
                 // The order the system lists displays in (kept windows would come first).
                 monitors.sort_by_key(|m| {
                     geoms
@@ -3581,6 +3791,7 @@ fn run_renderer(
             invalidate_live_monitors();
             geoms = monitor_geometries(app);
             geoms_at = Instant::now();
+            refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
         }
 
         // Decoded photos delivered by the worker.
@@ -3612,7 +3823,7 @@ fn run_renderer(
         let (interval, transition_secs, span_mode) = {
             let s = settings.lock();
             (
-                frame_interval(&s.fps_cap),
+                frame_interval_with_rate(&s.fps_cap, refresh_hz),
                 s.transition_duration_seconds,
                 is_span_mode(&s.multi_monitor_mode),
             )
@@ -3675,12 +3886,14 @@ fn run_renderer(
             .then(|| span_source_monitor(&geoms))
             .flatten()
             .and_then(|id| snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt));
+        // Per display: Web / Video / Application runtimes (and a span source that cannot span)
+        // stay on their own display; eligible displays draw the span source's runtime.
         let rt_of = |id: &str| {
-            if span_on {
-                span_rt
-            } else {
-                snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt)
-            }
+            spanned_runtime(
+                span_on,
+                snapshot.iter().find(|(m, _)| m == id).map(|(_, rt)| rt),
+                span_rt,
+            )
         };
         let playing = |id: &str| !suspended && host.monitor_should_render(id);
         let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
@@ -3742,12 +3955,17 @@ fn run_renderer(
                 continue;
             }
             let should_render = playing(&m.monitor_id);
-            let span = span_on
+            let own_rt = snapshot
+                .iter()
+                .find(|(id, _)| id == &m.monitor_id)
+                .map(|(_, rt)| rt);
+            let spanned = display_is_spanned(span_on, own_rt, span_rt);
+            let span = spanned
                 .then(|| span_transform(&geoms, &m.monitor_id))
                 .flatten();
             m.mark_current();
             // A spanned photo gets one caption, on the display the span is drawn from.
-            let caption_here = !span_on || span_source_id.as_deref() == Some(m.monitor_id.as_str());
+            let caption_here = !spanned || span_source_id.as_deref() == Some(m.monitor_id.as_str());
             let overlay = caption_here
                 .then(|| {
                     photo_overlay_text(
@@ -4008,6 +4226,31 @@ mod tests {
         assert!((i60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-9);
         assert!(frame_interval(&json!(120)) < frame_interval(&json!(30)));
         assert!(IDLE_WAIT >= RETRY_WAIT);
+    }
+
+    #[test]
+    fn display_native_fps_follows_the_measured_refresh_rate() {
+        let native = json!("display_native");
+        assert_eq!(fps_for_cap_with_rate(&native, Some(144.0)), 144);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(59.94)), 60);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(240.4)), 240);
+        // Clamped to the sane native range; unknown/invalid rates fall back to 60.
+        assert_eq!(fps_for_cap_with_rate(&native, Some(1000.0)), MAX_NATIVE_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(10.0)), MIN_NATIVE_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, None), DEFAULT_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(f64::NAN)), DEFAULT_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(0.0)), DEFAULT_FPS);
+        assert_eq!(fps_for_cap_with_rate(&native, Some(-75.0)), DEFAULT_FPS);
+        // Explicit caps and invalid values ignore the measured rate.
+        assert_eq!(fps_for_cap_with_rate(&json!(30), Some(144.0)), 30);
+        assert_eq!(
+            fps_for_cap_with_rate(&json!("bogus"), Some(144.0)),
+            DEFAULT_FPS
+        );
+        assert_eq!(native_fps(Some(165.0)), 165);
+        let i120 = frame_interval_with_rate(&native, Some(120.0));
+        assert!((i120.as_secs_f64() - 1.0 / 120.0).abs() < 1e-9);
+        assert!(frame_interval_with_rate(&native, Some(144.0)) < frame_interval(&native));
     }
 
     #[test]
@@ -4618,9 +4861,68 @@ mod tests {
     fn only_web_video_and_application_wallpapers_cannot_span() {
         assert!(!span_unsupported(&ActiveRuntime::Photo { path: None }));
         assert!(!span_unsupported(&ActiveRuntime::None));
+        assert!(span_unsupported(&ActiveRuntime::Webview {
+            kind: crate::host::WebviewKind::Web,
+            label: "wallpaper-A".into(),
+            preview_path: None,
+        }));
+        assert!(span_unsupported(&ActiveRuntime::Webview {
+            kind: crate::host::WebviewKind::Video,
+            label: "wallpaper-A".into(),
+            preview_path: None,
+        }));
         assert!(span_unsupported(&ActiveRuntime::Application {
             exe_path: PathBuf::from("a.exe")
         }));
+    }
+
+    #[test]
+    fn span_resolution_keeps_native_wallpapers_per_display() {
+        use crate::host::{MonitorRuntime, WebviewKind};
+        let rt = |active: ActiveRuntime| MonitorRuntime {
+            active,
+            ..MonitorRuntime::default()
+        };
+        let web = rt(ActiveRuntime::Webview {
+            kind: WebviewKind::Video,
+            label: "wallpaper-B".into(),
+            preview_path: None,
+        });
+        let span_photo = rt(ActiveRuntime::Photo {
+            path: Some("/p.jpg".into()),
+        });
+        let own_photo = rt(ActiveRuntime::Photo { path: None });
+        // A Web/Video display draws its own runtime in span mode; others draw the source's.
+        assert!(std::ptr::eq(
+            spanned_runtime(true, Some(&web), Some(&span_photo)).unwrap(),
+            &web
+        ));
+        assert!(!display_is_spanned(true, Some(&web), Some(&span_photo)));
+        assert!(std::ptr::eq(
+            spanned_runtime(true, Some(&own_photo), Some(&span_photo)).unwrap(),
+            &span_photo
+        ));
+        assert!(display_is_spanned(
+            true,
+            Some(&own_photo),
+            Some(&span_photo)
+        ));
+        // A runtime-less display follows the (eligible) span source.
+        assert!(std::ptr::eq(
+            spanned_runtime(true, None, Some(&span_photo)).unwrap(),
+            &span_photo
+        ));
+        // Span off, or a span source that cannot span: every display keeps its own runtime.
+        assert!(std::ptr::eq(
+            spanned_runtime(false, Some(&own_photo), Some(&span_photo)).unwrap(),
+            &own_photo
+        ));
+        assert!(std::ptr::eq(
+            spanned_runtime(true, Some(&own_photo), Some(&web)).unwrap(),
+            &own_photo
+        ));
+        assert!(spanned_runtime(true, Some(&own_photo), None)
+            .is_some_and(|r| std::ptr::eq(r, &own_photo)));
     }
 
     #[test]

@@ -34,6 +34,24 @@ fn rejection_key(app_data_dir: &Path, id: &str) -> String {
 }
 
 /// Ids (in `app_data_dir`) rejected at least twice within [`REJECTED_HOLD`].
+/// Removes leftover `*.jpg.part` files from cancelled/failed downloads. Runs at refill start;
+/// refills are serialized by the caller, so no live download can own one of these files.
+async fn sweep_stale_parts(photos_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(photos_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".jpg.part"))
+        {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
 fn held_rejections(app_data_dir: &Path) -> Vec<String> {
     let prefix = rejection_key(app_data_dir, "");
     let mut list = REJECTED.lock();
@@ -290,31 +308,43 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     max_downloads: usize,
     force_deck_refresh: bool,
 ) -> PhotoApiResult<RefillOutcome> {
+    // Albums mode with no enabled albums (sentinel slugs) matches nothing: never fetch the
+    // whole portfolio and never burn the daily budget on arbitrary albums.
+    if filter.matches_nothing() {
+        return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+    }
     let slugs: Vec<String> = filter
         .album_slugs
         .iter()
         .filter_map(|s| parse_album_slug(s))
         .collect();
-    if !filter.album_slugs.is_empty() && slugs.is_empty() {
-        return Err(PhotoApiError::InvalidFilter(
-            "no valid album slug in filter".into(),
-        ));
-    }
 
     let photos_dir = app_data_dir.join("wallpapers").join("photos");
     tokio::fs::create_dir_all(&photos_dir).await?;
+    sweep_stale_parts(&photos_dir).await;
 
     let deck_key = filter.deck_key();
-    let needs_refresh = {
+    let (deck_count, needs_refresh) = {
         let conn = db.lock();
         let count = photo_deck_count(&conn, &deck_key)?;
         let refreshed_at = photo_deck_refreshed_at(&conn, &deck_key)?;
-        force_deck_refresh
-            || count == 0
-            || refreshed_at.is_none_or(|ts| now_ms().saturating_sub(ts) >= DECK_REFRESH_INTERVAL_MS)
+        (
+            count,
+            force_deck_refresh
+                || count == 0
+                || refreshed_at
+                    .is_none_or(|ts| now_ms().saturating_sub(ts) >= DECK_REFRESH_INTERVAL_MS),
+        )
     };
+    // A spent daily budget must not be burned on list pages: reuse the existing deck, and
+    // report the limit at once when there is no deck to reuse.
+    if max_downloads == 0 && deck_count == 0 {
+        return Ok(RefillOutcome::DailyLimitReached {
+            unused_count: unused_count(db, filter)?,
+        });
+    }
 
-    if needs_refresh {
+    if needs_refresh && max_downloads > 0 {
         match fetch_deck_entries(
             client,
             limiter,
@@ -377,7 +407,9 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
             }
             let eligible = {
                 let conn = db.lock();
-                count_eligible_in_deck(&conn, filter, currently_displayed_ids)?
+                // Held/rejected photos are excluded too: they are not exhaustion, and resetting
+                // history for them only reshuffles the same broken links.
+                count_eligible_in_deck(&conn, filter, &excluded)?
             };
             if eligible == 0 {
                 return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
@@ -391,7 +423,8 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 });
             }
             reset_history(db, filter, currently_displayed_ids)?;
-            skipped_ids = held_rejections(app_data_dir).into_iter().collect();
+            // Union, don't replace: photos rejected during this same call stay skipped.
+            skipped_ids.extend(held_rejections(app_data_dir));
             did_reset = true;
             continue;
         }
@@ -545,7 +578,8 @@ async fn fetch_deck_entries<T: PhotoTransport>(
     let mut entries = Vec::new();
     for query in &queries {
         let mut cursor: Option<String> = None;
-        for _ in 0..MAX_PHOTO_LIST_PAGES {
+        let mut finished = false;
+        for _page in 0..MAX_PHOTO_LIST_PAGES {
             if !limiter.try_acquire() {
                 return Ok(DeckFetch::RateLimited);
             }
@@ -569,12 +603,25 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                         });
                     }
                     match page.next_cursor {
-                        Some(next) if !next.is_empty() => cursor = Some(next),
-                        _ => break,
+                        Some(next) if !next.is_empty() => {
+                            if cursor.as_deref() == Some(next.as_str()) {
+                                return Err(PhotoApiError::Rejected(
+                                    "photo list pagination did not progress".into(),
+                                ));
+                            }
+                            cursor = Some(next);
+                        }
+                        _ => {
+                            finished = true;
+                            break;
+                        }
                     }
                 }
                 Err(PhotoApiError::EndpointNotFound) => return Ok(DeckFetch::Unsupported),
-                Err(PhotoApiError::NoPhotos) => break,
+                Err(PhotoApiError::NoPhotos) => {
+                    finished = true;
+                    break;
+                }
                 Err(e) if e.is_throttle() => {
                     limiter.note_throttled_with(e.retry_after());
                     return Ok(DeckFetch::RateLimited);
@@ -586,6 +633,13 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                 }
                 Err(e) => return Err(e),
             }
+        }
+        // The page cap was exhausted with a cursor still pending: the list is truncated, and
+        // syncing it as complete would permanently drop the un-fetched tail.
+        if !finished {
+            return Err(PhotoApiError::Rejected(
+                "photo list pagination truncated".into(),
+            ));
         }
     }
     Ok(DeckFetch::Entries(entries))
@@ -612,9 +666,34 @@ async fn download_and_cache_photo<T: PhotoTransport>(
 ) -> PhotoApiResult<DownloadStep> {
     let rel_path = format!("wallpapers/photos/{}.jpg", meta.id);
     let final_path = app_data_dir.join(&rel_path);
-    let part_path = photos_dir.join(format!("{}.jpg.part", meta.id));
+    static PART_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let part_path = photos_dir.join(format!(
+        "{}-{}-{}.jpg.part",
+        meta.id,
+        std::process::id(),
+        PART_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    // Drop guard: cancelling this future mid-download (timeout/shutdown) must not leak the
+    // .part file. After a successful rename the path no longer exists, so removal is a no-op.
+    struct PartGuard(std::path::PathBuf);
+    impl Drop for PartGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _part_guard = PartGuard(part_path.clone());
 
-    if !final_path.exists() {
+    // Reuse an existing final file only when it looks intact; a zero-byte or oversized
+    // leftover (interrupted earlier attempt) is discarded and downloaded again.
+    let reusable = match tokio::fs::metadata(&final_path).await {
+        Ok(m) => m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64,
+        Err(_) => false,
+    };
+    if final_path.exists() && !reusable {
+        let _ = tokio::fs::remove_file(&final_path).await;
+    }
+    let mut did_download = false;
+    if !reusable {
         // Take the token right before the request.
         if !limiter.try_acquire() {
             return Ok(DownloadStep::RateLimited);
@@ -622,13 +701,10 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         let downloaded = client
             .download_image_to(&meta.image_url, &part_path, MAX_IMAGE_BYTES as u64)
             .await;
-        let downloaded_bytes = match downloaded {
+        let _downloaded_bytes = match downloaded {
             Ok(bytes) => {
                 limiter.note_success();
-                *downloads += 1;
-                if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
-                    tracing::warn!("could not count the photo download: {err}");
-                }
+                did_download = true;
                 bytes
             }
             Err(e) if e.is_throttle() => {
@@ -661,18 +737,9 @@ async fn download_and_cache_photo<T: PhotoTransport>(
             }
         };
 
-        // Evict only now that the download succeeded, so a failed download never costs
-        // the user cached photos.
-        if let Err(e) = evict_old_cached_files_preserving_history_unlocked(
-            db,
-            app_data_dir,
-            downloaded_bytes,
-            max_cache_bytes,
-            currently_displayed_ids,
-        ) {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(e.into());
-        }
+        // Commit order: rename into place first, insert the DB row next, and only then evict
+        // and charge the budgets — a failed rename/insert must neither burn a daily download
+        // slot nor cost the user already-cached photos.
         if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(e.into());
@@ -703,7 +770,7 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         .map(|m| m.len())
         .unwrap_or(meta.bytes);
 
-    insert_cached(
+    if let Err(err) = insert_cached(
         db,
         &NewCachedPhoto {
             id: meta.id.clone(),
@@ -717,7 +784,31 @@ async fn download_and_cache_photo<T: PhotoTransport>(
             bytes: on_disk_bytes,
             downloaded_at: now_ms(),
         },
-    )?;
+    ) {
+        if did_download {
+            // Not committed: remove the orphaned file so the daily budget stays unspent and
+            // the next attempt downloads afresh.
+            let _ = tokio::fs::remove_file(&final_path).await;
+        }
+        return Err(err);
+    }
+    if did_download {
+        *downloads += 1;
+        if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
+            tracing::warn!("could not count the photo download: {err}");
+        }
+    }
+    // Evict after the commit: the new row is in place (and not itself evictable), and a
+    // failed eviction only leaves the cache temporarily over its limit.
+    if let Err(e) = evict_old_cached_files_preserving_history_unlocked(
+        db,
+        app_data_dir,
+        on_disk_bytes,
+        max_cache_bytes,
+        currently_displayed_ids,
+    ) {
+        tracing::warn!("photo cache eviction failed: {e}");
+    }
 
     Ok(DownloadStep::Cached { width, height })
 }
@@ -733,19 +824,18 @@ async fn refill_queue_limited<T: PhotoTransport>(
     currently_displayed_ids: &[String],
     max_downloads: usize,
 ) -> PhotoApiResult<RefillOutcome> {
+    if filter.matches_nothing() {
+        return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
+    }
     let slugs: Vec<String> = filter
         .album_slugs
         .iter()
         .filter_map(|s| parse_album_slug(s))
         .collect();
-    if !filter.album_slugs.is_empty() && slugs.is_empty() {
-        return Err(PhotoApiError::InvalidFilter(
-            "no valid album slug in filter".into(),
-        ));
-    }
 
     let photos_dir = app_data_dir.join("wallpapers").join("photos");
     tokio::fs::create_dir_all(&photos_dir).await?;
+    sweep_stale_parts(&photos_dir).await;
 
     let mut attempts = 0_usize;
     let mut consecutive_queue_dups = 0_usize;
@@ -826,8 +916,11 @@ async fn refill_queue_limited<T: PhotoTransport>(
                 PhotoApiError::NoPhotos
                 | PhotoApiError::InvalidParameters
                 | PhotoApiError::UnexpectedStatus(_)
-                | PhotoApiError::Json(_),
+                | PhotoApiError::Json(_)
+                | PhotoApiError::Rejected(_),
             ) => {
+                // A rejected photo/URL (including unsafe id/URL validation at the client
+                // boundary): this photo is unusable, the API itself is fine.
                 api_rejections += 1;
                 continue;
             }
@@ -1644,11 +1737,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_filter_slugs_are_an_error() {
+    async fn invalid_filter_slugs_match_nothing_without_fetching() {
         let dir = TempDir::new();
         let db = new_db();
         let (t, counters) = fake(|_| HttpResponse::json(500, ""), vec![]);
-        let err = refill_queue(
+        // Supplied-but-invalid slugs (incl. the Albums-with-none-enabled sentinel) match
+        // nothing: no fetch, no widening to all photos, no error.
+        let out = refill_queue(
             &t,
             &SlidingRateLimiter::new(),
             &db,
@@ -1658,8 +1753,8 @@ mod tests {
             &[],
         )
         .await
-        .unwrap_err();
-        assert!(matches!(err, PhotoApiError::InvalidFilter(_)));
+        .unwrap();
+        assert_eq!(out, RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
         assert_eq!(counters.json.load(Ordering::SeqCst), 0);
     }
 

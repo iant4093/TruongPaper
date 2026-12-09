@@ -18,12 +18,20 @@ pub fn uses_24_hour_clock() -> bool {
     let cached = *CACHE.lock();
     let stale = cached.is_none_or(|(at, _)| at.elapsed() >= CACHE_FOR);
     if stale && !REFRESHING.swap(true, Ordering::AcqRel) {
+        // Drop guard: even a panic inside the refresh clears the flag, so one bad read can
+        // never wedge clock-format refreshes for the rest of the process.
+        struct RefreshGuard;
+        impl Drop for RefreshGuard {
+            fn drop(&mut self) {
+                REFRESHING.store(false, Ordering::Release);
+            }
+        }
         let spawned = std::thread::Builder::new()
             .name("clock-format".into())
             .spawn(|| {
+                let _guard = RefreshGuard;
                 let value = read_system_setting();
                 *CACHE.lock() = Some((Instant::now(), value));
-                REFRESHING.store(false, Ordering::Release);
             });
         if spawned.is_err() {
             REFRESHING.store(false, Ordering::Release);
@@ -32,9 +40,23 @@ pub fn uses_24_hour_clock() -> bool {
     cached.is_some_and(|(_, value)| value)
 }
 
-/// A Windows short-time pattern uses 24-hour time when its hours are `H` / `HH`.
+/// A Windows short-time pattern uses 24-hour time when its hours are `H` / `HH` outside
+/// single-quoted literal text (`''` inside a literal is an escaped quote, not its end).
 pub fn pattern_is_24_hour(pattern: &str) -> bool {
-    pattern.contains('H')
+    let mut chars = pattern.chars().peekable();
+    let mut in_literal = false;
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            if in_literal && chars.peek() == Some(&'\'') {
+                chars.next();
+            } else {
+                in_literal = !in_literal;
+            }
+        } else if !in_literal && c == 'H' {
+            return true;
+        }
+    }
+    false
 }
 
 /// Regions whose default clock is 12-hour (used on macOS when the user has not forced either).
@@ -75,15 +97,34 @@ fn read_system_setting() -> bool {
 
 #[cfg(target_os = "macos")]
 fn read_system_setting() -> bool {
-    let read = |key: &str| -> Option<String> {
-        let out = std::process::Command::new("/usr/bin/defaults")
+    // Bounded `defaults` invocations: a hung child must not wedge the refresh thread (or
+    // the REFRESHING flag) forever.
+    fn read(key: &str) -> Option<String> {
+        let mut child = std::process::Command::new("/usr/bin/defaults")
             .args(["read", "-g", key])
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .ok()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let out = child.wait_with_output().ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-    };
+    }
     if read("AppleICUForce24HourTime").as_deref() == Some("1") {
         return true;
     }
@@ -91,9 +132,16 @@ fn read_system_setting() -> bool {
         return false;
     }
     let locale = read("AppleLocale").unwrap_or_default();
+    // Region = first subtag after the language that looks like one (2 ASCII letters or
+    // 3 digits), ignoring any `@variant`: `zh_Hans_US` -> US, `pa_Guru_IN` -> IN.
+    let locale = locale.split('@').next().unwrap_or_default();
     let region = locale
-        .split(['_', '-', '@'])
-        .nth(1)
+        .split(['_', '-'])
+        .skip(1)
+        .find(|sub| {
+            (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit()))
+        })
         .unwrap_or("US")
         .to_string();
     !region_defaults_to_12_hour(&region)
@@ -113,6 +161,10 @@ mod tests {
         assert!(pattern_is_24_hour("HH:mm"));
         assert!(pattern_is_24_hour("H:mm"));
         assert!(!pattern_is_24_hour("h:mm tt"));
+        // Quoted literals are not hour specifiers (and '' inside a literal is an escape).
+        assert!(!pattern_is_24_hour("h:mm 'H'"));
+        assert!(!pattern_is_24_hour("h:mm 'o''H clock'"));
+        assert!(pattern_is_24_hour("h:mm 'H' HH"));
     }
 
     #[test]

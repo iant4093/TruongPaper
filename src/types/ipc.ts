@@ -142,6 +142,7 @@ export interface WallpaperItem {
 export interface BackupSummary {
   settings: boolean;
   hotkeysSkipped: boolean;
+  refreshFailures: string[];
   playlists: number;
   favorites: number;
   wallpapers: number;
@@ -358,6 +359,7 @@ export const IPC_COMMANDS = [
   'runtime_shutdown_for_update',
   'restart_app_after_update',
   'runtime_get_memory_usage',
+  'tray_is_reopenable',
   'backup_export',
   'backup_import',
   'playlist_export',
@@ -423,6 +425,7 @@ export interface WallpaperLoadedPayload {
 export interface BackupImportSummary {
   settings: boolean;
   hotkeysSkipped: boolean;
+  refreshFailures: string[];
   playlists: number;
   favorites: number;
   wallpapers: number;

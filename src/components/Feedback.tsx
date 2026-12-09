@@ -13,6 +13,9 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
   const hovered = useRef(false);
   const [undoing, setUndoing] = useState(false);
   useEffect(() => {
+    // Pause auto-dismiss while an Undo is in flight: the timer must not take the
+    // toast away underneath the pending undo.
+    if (undoing) return;
     let timer: number;
     const arm = () => {
       timer = window.setTimeout(() => {
@@ -22,7 +25,7 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
     };
     arm();
     return () => window.clearTimeout(timer);
-  }, [toast.id, toast.tone, dismiss]);
+  }, [toast.id, toast.tone, dismiss, undoing]);
   return (
     <div className={`toast toast-${toast.tone}`} role={toast.tone === 'error' ? 'alert' : 'status'}
       onMouseEnter={() => { hovered.current = true; }} onMouseLeave={() => { hovered.current = false; }}>
@@ -80,7 +83,7 @@ const ConfirmDialog: React.FC = () => {
  * "Trust and run" records trust through the store and replays the apply; Cancel drops it.
  */
 const trustIdentity = (p: PendingUntrustedApplication): string =>
-  `${p.wallpaperId}|${p.monitorId}|${p.source.kind}|${'wallpaperId' in p.source ? p.source.wallpaperId : 'playlistId' in p.source ? p.source.playlistId : ''}`;
+  `${p.wallpaperId}|${p.monitorId}|${p.source.kind}|${'wallpaperId' in p.source ? p.source.wallpaperId : 'playlistId' in p.source ? p.source.playlistId : ''}|${p.fingerprint ?? p.expectedFingerprint ?? ''}`;
 
 const UntrustedApplicationPromptContent: React.FC<{
   pending: PendingUntrustedApplication;
@@ -126,6 +129,16 @@ const UntrustedApplicationPromptContent: React.FC<{
   const name = title ?? 'Application wallpaper';
   const run = () => {
     if (busy) return;
+    // Don't direct-replay over a waiting park for a different item: that park is
+    // queued behind this held prompt, and a direct apply could re-park (fingerprint
+    // changed) and overwrite it. Keep this prompt held with an explanation; cancelling
+    // it surfaces the waiting park.
+    const slotBefore = useAppStore.getState().pendingUntrustedApplication;
+    if (slotBefore && trustIdentity(slotBefore) !== trustIdentity(pending)) {
+      setFailed(true);
+      onError(trustIdentity(pending), 'Another wallpaper is waiting to be trusted first. Cancel this prompt to deal with it, then try this one again.');
+      return;
+    }
     setConfirming(true);
     setFailed(false);
     // The store clears the pending slot as soon as confirming starts; reporting the
@@ -149,7 +162,16 @@ const UntrustedApplicationPromptContent: React.FC<{
         onError(trustIdentity(pending), err instanceof Error ? err.message : String(err));
         toast.error(err, `Could not run ${name}`);
       })
-      .finally(() => setConfirming(false));
+      .finally(() => {
+        setConfirming(false);
+        // Re-enabling the buttons drops focus to <body> if the pressed button held it:
+        // land on the first enabled button in the dialog instead.
+        requestAnimationFrame(() => {
+          if (document.activeElement === document.body) {
+            dialogRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+          }
+        });
+      });
   };
   return (
     <div className="modal-backdrop" onClick={handleDismiss}>
@@ -247,14 +269,16 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
  * shows; it fades on its own (errors stay a little longer).
  */
 export const StatusBanner: React.FC = () => {
-  const latest = useFeedback((s) => s.toasts[s.toasts.length - 1]);
+  const toasts = useFeedback((s) => s.toasts);
+  const latest = toasts[toasts.length - 1];
   const dismiss = useFeedback((s) => s.dismiss);
   const [undoing, setUndoing] = useState(false);
   // Each plain toast is shown here at most once: only an id newer than every id already
   // shown may become the banner, and a superseded plain predecessor must not resurrect
   // with a fresh timer when its successor is dismissed. A retained Undo toast is the
-  // exception: its action is still available in the store, so when the successor above
-  // it is dismissed the Undo resurfaces instead of being hidden below max-shown forever.
+  // exception: its action is still available in the store, so when the successors above
+  // it are gone the newest retained Undo resurfaces — even if a superseded plain toast
+  // (invisible here, so nothing dismisses it) still sits above it in the store list.
   const maxShownRef = useRef(latest?.id ?? 0);
   const [shownId, setShownId] = useState<number | null>(latest?.id ?? null);
   useEffect(() => {
@@ -262,18 +286,20 @@ export const StatusBanner: React.FC = () => {
     if (latest.id > maxShownRef.current) {
       maxShownRef.current = latest.id;
       setShownId(latest.id);
-    } else if (latest.id !== shownId) {
-      setShownId(latest.undo ? latest.id : null);
+    } else if (shownId === null || !toasts.some((t) => t.id === shownId)) {
+      const undo = [...toasts].reverse().find((t) => t.undo);
+      setShownId(undo ? undo.id : null);
     }
-  }, [latest, shownId]);
+  }, [toasts, latest, shownId]);
   useEffect(() => { setUndoing(false); }, [shownId]);
-  const shown = latest && latest.id === shownId ? latest : null;
+  const shown = shownId !== null ? (toasts.find((t) => t.id === shownId) ?? null) : null;
   useEffect(() => {
-    if (!shown) return;
+    // Pause dismissal while an Undo is in flight (see ToastItem).
+    if (!shown || undoing) return;
     const timer = window.setTimeout(() => dismiss(shown.id),
       shown.tone === 'error' ? TOAST_ERROR_MS : shown.undo ? TOAST_MS : STATUS_MS);
     return () => window.clearTimeout(timer);
-  }, [shown, dismiss]);
+  }, [shown, dismiss, undoing]);
   return (
     <div className="status-banner-slot" aria-live="polite">
       {shown && (

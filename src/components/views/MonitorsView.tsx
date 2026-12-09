@@ -43,15 +43,24 @@ const DIAGRAM_HEIGHT = 170;
 const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) => void; onSuccess?: () => void }> = ({ monitor, onError, onSuccess }) => {
   const { monitorId } = monitor;
   const key = `monitor-volume:${monitorId}`;
-  useEffect(() => () => wallpaperWrites.flush(key), [key]);
+  // Settlements are tagged to this monitor + tick: a stale tick (or a settlement
+  // landing after the user switched displays) must not speak for the current one.
+  const changeSeq = useRef(0);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; wallpaperWrites.flush(key); };
+  }, [key]);
   const value = monitor.volume ?? 1;
   const change = (volume: number) => {
+    const seq = ++changeSeq.current;
     useAppStore.setState((state) => ({
       monitors: state.monitors.map((m) => (m.monitorId === monitorId ? { ...m, volume } : m)),
     }));
     wallpaperWrites
       .schedule(key, () => invoke('monitor_set_volume', { monitorId, volume }))
-      .then(() => onSuccess?.(), (error) => {
+      .then(() => { if (aliveRef.current && seq === changeSeq.current) onSuccess?.(); }, (error) => {
+        if (!aliveRef.current || seq !== changeSeq.current) return;
         onError(error instanceof Error ? error.message : String(error));
         // Targeted recovery only: refreshLive re-reads displays/photo status and keeps any
         // still-pending optimistic volume, instead of a full reload clobbering newer ticks.
@@ -142,6 +151,9 @@ export const MonitorsView: React.FC = () => {
         }
       }
     }
+    // Gate the apply itself, not just its toast: a newer picker change made while
+    // the trust prompt was up supersedes this one and must not be overwritten.
+    if (seq !== showsSeq.current) return;
     try {
       await applyMonitorSource(monitor.monitorId, source);
       if (seq === showsSeq.current) toast.success(`${name} now shows ${label}`);
@@ -154,6 +166,14 @@ export const MonitorsView: React.FC = () => {
 
   const active = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0] ?? null;
   const { wallpaper, photo } = currentWallpaperForMonitor(active ?? undefined, wallpapers, photoStatus);
+  // In span mode the picture on screen is the span source (anchored on the
+  // primary display), so lock-screen enablement derives from what is displayed
+  // there — not from the merely-selected display's own (possibly different) item.
+  const spanSourceMonitor = settings?.multiMonitorMode === 'span'
+    ? (monitors.find((m) => m.isPrimary) ?? monitors[0] ?? active) : active;
+  const { wallpaper: displayWallpaper, photo: displayPhoto } = currentWallpaperForMonitor(spanSourceMonitor ?? undefined, wallpapers, photoStatus);
+  // A volume/other message belongs to the display it was produced for.
+  useEffect(() => { setMsg(null); }, [active?.monitorId]);
   // Span only stretches photos and scenes; the backend runs video/web/application per display
   // and reports it once per load. Derive the warning from every display's source (not just
   // the selected one's) and name the first display that cannot span.
@@ -197,10 +217,19 @@ export const MonitorsView: React.FC = () => {
           forgetUntrusted(wallpaper.wallpaperId);
         }
       }
+      // Continue past a single display's failure and report the partial result,
+      // instead of aborting the remaining displays on the first error.
+      let cloned = 0;
+      let failed = 0;
+      let firstError: unknown = null;
       for (const monitorId of targets) {
-        if (monitorId !== activeId) await applyMonitorSource(monitorId, activeSource);
+        if (monitorId === activeId) continue;
+        try { await applyMonitorSource(monitorId, activeSource); cloned += 1; }
+        catch (err) { failed += 1; firstError ??= err; }
       }
-      toast.success(`Showing ${describeSource(activeSource, lookup)} on all displays`);
+      if (failed === 0) toast.success(`Showing ${describeSource(activeSource, lookup)} on all displays`);
+      else if (cloned > 0) toast.error(firstError, `Showed it on ${cloned + 1} of ${targets.length} displays — the rest could not be changed`);
+      else toast.error(firstError, 'Could not show it on every display');
     } catch (err) {
       toast.error(err, 'Could not show it on every display');
     } finally {
@@ -214,7 +243,7 @@ export const MonitorsView: React.FC = () => {
     lockScreenSeq.current += 1;
     setLockScreenStatus(null);
     setLockScreenPending(false);
-  }, [active?.monitorId, wallpaper?.wallpaperId, photo?.id]);
+  }, [active?.monitorId, wallpaper?.wallpaperId, photo?.id, displayWallpaper?.wallpaperId, displayPhoto?.id]);
 
   const report = (action: Promise<unknown>) => {
     setMsg(null);
@@ -328,8 +357,11 @@ export const MonitorsView: React.FC = () => {
             description="Update the lock screen still when the primary wallpaper changes."
             checked={settings?.syncLockScreen ?? false}
             onChange={(syncLockScreen) => {
+              const seq = lockScreenSeq.current;
               setLockScreenStatus(null);
-              void updateSettings({ syncLockScreen }).catch((error) => setLockScreenStatus(String(error)));
+              void updateSettings({ syncLockScreen }).catch((error) => {
+                if (seq === lockScreenSeq.current) setLockScreenStatus(String(error));
+              });
             }}
           />
         )}
@@ -337,7 +369,7 @@ export const MonitorsView: React.FC = () => {
           Use a still of the selected display’s wallpaper. Workshop items use their preview image.
           {mac && ' Choose the image in System Settings → Wallpaper. The lock screen keeps that still when TruongPaper rotates.'}
         </div>
-        <button type="button" className="button" disabled={lockScreenPending || !(photo || wallpaper?.previewPath)}
+        <button type="button" className="button" disabled={lockScreenPending || !(displayPhoto || displayWallpaper?.previewPath)}
           onClick={() => void setLockScreen()}>
           <Lock size={14} /> {lockScreenPending ? 'Preparing image…' : mac ? 'Prepare Lock Screen Still' : 'Set Lock Screen Still'}
         </button>
@@ -364,7 +396,7 @@ export const MonitorsView: React.FC = () => {
           <div role="alert" className="offline-notice" style={{ marginTop: 4 }}>
             <span>
               Span is on, but “{spanOffender.item!.title}” can’t span displays — {monitorLabel(spanOffender.monitor)} keeps showing it on its own.
-              Turn Span off above, or choose a photo or scene, if you want one picture stretched across every display.
+              Choose a photo or scene for {monitorLabel(spanOffender.monitor)} to stretch one picture across every display, or turn Span off above to run each display independently.
             </span>
           </div>
         )}

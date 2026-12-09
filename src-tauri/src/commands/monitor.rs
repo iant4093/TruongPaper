@@ -308,26 +308,35 @@ async fn lock_wallpaper_write_targets(
     }
 }
 
-/// Locks only the write targets that appeared after `known` was locked (e.g. during the DB
-/// write itself), re-snapshotting until the set is stable under the held locks. The guards
-/// for `known` are already held by the caller, so only the new monitors are locked here.
+/// Locks every write target that appeared after `known` was locked (e.g. during the DB
+/// write itself), re-snapshotting until the set is stable under the held locks.
+///
+/// The guards for `known` are already held by the caller, but locking only the newly
+/// appeared monitors while holding them can deadlock: a new target that sorts *before* a
+/// held one may be held by another apply that is itself waiting for the held monitor
+/// (out-of-order acquisition). So when the target set grew, the known guards are dropped
+/// and the *full* union is re-acquired in sorted order (`lock_monitor_applies`); the
+/// caller adopts the returned guards (they cover `known` plus any newcomers). An apply
+/// that completed during the brief release is harmless: it installed before this
+/// re-acquisition finished, i.e. before the caller forwards its update, so the forward
+/// still lands on its runtime.
 async fn lock_new_wallpaper_write_targets(
     state: &AppState,
     wallpaper_id: &str,
-    known: &std::collections::BTreeSet<String>,
+    known: std::collections::BTreeSet<String>,
+    known_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
-    let mut held: std::collections::BTreeSet<String> = known.clone();
-    let mut guards = Vec::new();
+    let mut targets = known;
+    let mut guards = known_guards;
     loop {
-        let missing: Vec<String> = wallpaper_write_targets(state, wallpaper_id)
-            .difference(&held)
-            .cloned()
-            .collect();
-        if missing.is_empty() {
+        let refreshed = wallpaper_write_targets(state, wallpaper_id);
+        if refreshed.iter().all(|id| targets.contains(id)) {
             return guards;
         }
-        held.extend(missing.iter().cloned());
-        guards.extend(lock_monitor_applies(missing.iter().map(|s| s.as_str())).await);
+        targets.extend(refreshed);
+        // Release everything and re-acquire the full union in sorted order (see above).
+        drop(guards);
+        guards = lock_monitor_applies(targets.iter().map(|s| s.as_str())).await;
     }
 }
 
@@ -589,8 +598,11 @@ fn sha256_file_hex(path: &Path) -> Result<String, String> {
     sha256_reader(file)
 }
 
-/// Identity of one opened file (size + mtime everywhere, device/inode on Unix), used to
-/// prove the path about to be spawned is still the file that was hashed.
+/// Identity of one opened file (size + mtime everywhere, device/inode on Unix, volume
+/// serial + file index on Windows), used to prove the path about to be spawned is still
+/// the file that was hashed. Size+mtime alone would pass a same-size/mtime rename or
+/// hard-link swap on Windows, so the index is read from the opened handle
+/// (`GetFileInformationByHandle`'s `nFileIndex` + `dwVolumeSerialNumber`).
 #[derive(PartialEq, Eq)]
 struct FileIdentity {
     len: u64,
@@ -599,10 +611,59 @@ struct FileIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(windows)]
+    volume_serial: u32,
+    #[cfg(windows)]
+    file_index: u64,
 }
 
-fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
-    FileIdentity {
+/// `(volume serial, file index)` of an opened file on Windows, from its handle.
+#[cfg(windows)]
+fn windows_file_index(file: &std::fs::File) -> Result<(u32, u64), String> {
+    use std::os::windows::io::AsRawHandle as _;
+    // Declared directly (kernel32) rather than via the `windows` crate: the
+    // `Win32_Storage_FileSystem` feature is not enabled for this crate, and
+    // `MetadataExt::file_index` is still unstable (`windows_by_handle`).
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        volume_serial_number: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: *mut std::ffi::c_void,
+            information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time: [0; 2],
+        last_access_time: [0; 2],
+        last_write_time: [0; 2],
+        volume_serial_number: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: `file` is a live opened handle; `info` is a valid out-pointer for the call.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let index = ((u64::from(info.file_index_high)) << 32) | u64::from(info.file_index_low);
+    Ok((info.volume_serial_number, index))
+}
+
+/// Identity of an already-opened file, read from that handle.
+fn file_identity_for_handle(file: &std::fs::File) -> Result<FileIdentity, String> {
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let (volume_serial, file_index) = windows_file_index(file)?;
+    Ok(FileIdentity {
         len: meta.len(),
         modified: meta.modified().ok(),
         #[cfg(unix)]
@@ -615,7 +676,19 @@ fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
             use std::os::unix::fs::MetadataExt as _;
             meta.ino()
         },
-    }
+        #[cfg(windows)]
+        volume_serial,
+        #[cfg(windows)]
+        file_index,
+    })
+}
+
+/// Identity of the file `path` currently resolves to, read from a freshly opened handle
+/// (so Windows compares the volume/file index of the file behind the path, not just
+/// size+mtime from a path stat).
+fn file_identity_for_path(path: &Path) -> Result<FileIdentity, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    file_identity_for_handle(&file)
 }
 
 /// Opens `exe` once, hashes it *from that handle*, and verifies the handle still describes
@@ -627,7 +700,7 @@ fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
 /// hash recheck makes the window a bare stat-to-exec race instead of a whole hash duration.
 fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
     let mut file = std::fs::File::open(exe).map_err(|e| e.to_string())?;
-    let identity = file_identity(&file.metadata().map_err(|e| e.to_string())?);
+    let identity = file_identity_for_handle(&file)?;
     if identity.len > MAX_APPLICATION_HASH_BYTES {
         return Err(format!(
             "Executable is larger than {} MiB; refusing to fingerprint it",
@@ -635,10 +708,10 @@ fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
         ));
     }
     let hex = sha256_reader(&mut file)?;
-    if file_identity(&file.metadata().map_err(|e| e.to_string())?) != identity {
+    if file_identity_for_handle(&file)? != identity {
         return Err("Application executable changed while it was being checked".into());
     }
-    if file_identity(&std::fs::metadata(exe).map_err(|e| e.to_string())?) != identity {
+    if file_identity_for_path(exe)? != identity {
         return Err("Application executable changed while it was being checked".into());
     }
     Ok((format!("{}|sha256:{hex}", exe.display()), identity))
@@ -809,15 +882,21 @@ pub async fn application_set_trusted(
 
 /// Whether a Workshop playlist item can actually be shown right now: installed, readable
 /// `project.json`, supported on this OS, and — for Application wallpapers — trusted.
-/// Synchronous (it hashes Application executables, size-capped; async callers should use
-/// [`workshop_playable_db`] on a blocking worker — see
-/// [`first_playable_playlist_index_async`]).
-pub(crate) fn workshop_playable(state: &AppState, wallpaper_id: &str) -> bool {
-    workshop_playable_db(&state.db, &state.settings, wallpaper_id)
+/// Off the async runtime: the check (which hashes Application executables, size-capped)
+/// runs on a blocking worker and yields `false` if that worker fails. Every caller is
+/// async (scheduler tick, controls Next, playlist applies), so there is deliberately no
+/// synchronous variant left to accidentally block a runtime thread with a hash.
+pub(crate) async fn workshop_playable_async(state: &AppState, wallpaper_id: &str) -> bool {
+    let db = Arc::clone(&state.db);
+    let settings = Arc::clone(&state.settings);
+    let wallpaper_id = wallpaper_id.to_string();
+    tokio::task::spawn_blocking(move || workshop_playable_db(&db, &settings, &wallpaper_id))
+        .await
+        .unwrap_or(false)
 }
 
-/// [`workshop_playable`] over owned handles, so async callers can run it via
-/// `spawn_blocking` instead of hashing an executable on the async runtime.
+/// The synchronous core of [`workshop_playable_async`], over owned handles so it can
+/// run on a blocking worker (it hashes Application executables).
 fn workshop_playable_db(
     db: &Arc<parking_lot::Mutex<rusqlite::Connection>>,
     settings: &Arc<parking_lot::Mutex<truongpaper_core::AppSettings>>,
@@ -1048,8 +1127,9 @@ async fn start_wallpaper_runtime(
             let process = tokio::task::spawn_blocking(move || {
                 // Hash from one open handle, compare against the trusted fingerprint, then
                 // re-stat the path against that handle's identity (size/mtime, dev+inode on
-                // Unix) immediately before spawning the same path. The OS spawn API takes a
-                // path rather than the handle, so a residual stat-to-exec symlink swap
+                // Unix, volume+file index on Windows) immediately before spawning the same
+                // path. The OS spawn API takes a path rather than the handle, so a residual
+                // stat-to-exec symlink swap
                 // remains theoretically possible; it is no longer a whole-hash-duration
                 // window (see `hash_open_exe`).
                 let (current, identity) = hash_open_exe(&spawn_exe)?;
@@ -1058,9 +1138,7 @@ async fn start_wallpaper_runtime(
                         "Application wallpaper executable changed since it was trusted".to_string(),
                     );
                 }
-                if file_identity(&std::fs::metadata(&spawn_exe).map_err(|e| e.to_string())?)
-                    != identity
-                {
+                if file_identity_for_path(&spawn_exe)? != identity {
                     return Err(
                         "Application wallpaper executable changed since it was trusted".to_string(),
                     );
@@ -1385,25 +1463,10 @@ pub(crate) async fn show_photo(
 }
 
 /// Index of the first playlist item that can actually be shown right now (mode-allowed and
-/// playable: installed, readable, OS-supported, and trusted when it is an Application).
-/// Synchronous (hashing): for sync callers (`controls`); async callers use
-/// [`first_playable_playlist_index_async`].
-pub(crate) fn first_playable_playlist_index(
-    state: &AppState,
-    playlist: &Playlist,
-) -> Option<usize> {
-    playlist.items.iter().position(|item| {
-        crate::scheduler::playlist_item_allowed(playlist.mode, item)
-            && match item {
-                PlaylistItem::PhotoApiDraw => true,
-                PlaylistItem::Workshop { wallpaper_id } => workshop_playable(state, wallpaper_id),
-            }
-    })
-}
-
-/// [`first_playable_playlist_index`] off the async runtime: each Workshop candidate's
-/// playability check (which hashes Application executables) runs on a blocking worker.
-async fn first_playable_playlist_index_async(
+/// playable: installed, readable, OS-supported, and trusted when it is an Application),
+/// off the async runtime: each Workshop candidate's playability check (which hashes
+/// Application executables) runs on a blocking worker.
+pub(crate) async fn first_playable_playlist_index_async(
     state: &AppState,
     playlist: &Playlist,
 ) -> Option<usize> {
@@ -1568,16 +1631,6 @@ pub async fn monitors_list(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<MonitorInfo>, String> {
-    // One DB-lock scope for every persisted read, so sources/pause/volumes cannot come from
-    // different moments (the refresh-rate await below would otherwise split the snapshot).
-    let (sources, persisted_pause, persisted_volumes) = {
-        let conn = state.db.lock();
-        (
-            db::monitor_sources(&conn)?,
-            crate::controls::load_pause(&conn),
-            crate::controls::load_monitor_volumes(&conn),
-        )
-    };
     // Tauri's monitor API has no refresh rate; report the primary display's measured OS
     // rate (queried off-thread — the macOS path hops to the main thread) for every
     // display, falling back to the default when the OS does not report one.
@@ -1594,9 +1647,20 @@ pub async fn monitors_list(
         .flatten()
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(DEFAULT_REFRESH_RATE_HZ);
-    // The connected displays and the host runtimes are each snapshotted once (after the
-    // await), so the list is built from one consistent host snapshot rather than a
-    // per-monitor re-read that can straddle a concurrent apply.
+    // The persisted reads happen only now, after the refresh-rate await, in one DB-lock
+    // scope: read before the await they could be arbitrarily stale by seeding/reporting
+    // time (a pause/volume changed during the await would be overwritten back onto a
+    // gen-0 entry below). The connected displays and the host runtimes are likewise
+    // snapshotted once (after the await), so the list is built from one consistent host
+    // snapshot rather than a per-monitor re-read that can straddle a concurrent apply.
+    let (sources, persisted_pause, persisted_volumes) = {
+        let conn = state.db.lock();
+        (
+            db::monitor_sources(&conn)?,
+            crate::controls::load_pause(&conn),
+            crate::controls::load_monitor_volumes(&conn),
+        )
+    };
     let live = live_monitors(&app);
     let host_snapshot: HashMap<String, crate::host::MonitorRuntime> =
         state.host.monitors_snapshot().into_iter().collect();
@@ -1662,7 +1726,19 @@ pub async fn monitors_list(
         });
     }
     // Seed the recreated generation-0 entries collected above from their persisted values.
+    // Re-check right before each write that the entry is *still* generation 0: a runtime
+    // installed after the snapshot above must not have its (newer) pause/volume clobbered
+    // by these snapshot values. (No atomic check-and-set exists on the host, so the window
+    // is the gap between this check and the set — vastly smaller than the refresh-rate
+    // await that used to separate the persisted read from the seed.)
     for (monitor_id, paused, volume) in seeded {
+        if state
+            .host
+            .monitor(&monitor_id)
+            .is_none_or(|rt| rt.generation != 0)
+        {
+            continue;
+        }
         state.host.set_user_paused(Some(&monitor_id), paused);
         if let Some(volume) = volume {
             state.host.set_monitor_volume(&monitor_id, volume);
@@ -1679,6 +1755,10 @@ pub async fn monitor_apply_wallpaper(
     monitor_id: String,
     source: WallpaperSource,
 ) -> Result<(), String> {
+    // Install window: refuse before touching anything, so a late apply cannot respawn a
+    // wallpaper host the updater is tearing down (the scheduler's internal applies are
+    // stopped via `scheduler::stop()` instead).
+    crate::commands::updater::ensure_not_updater_shutdown()?;
     validate_monitor_id(&monitor_id)?;
     ensure_live_monitor(&app, &monitor_id)?;
     let ticket = take_apply_ticket(&monitor_id);
@@ -1712,7 +1792,7 @@ pub async fn monitor_update_property(
     // Serialize with in-flight applies of this wallpaper (showing *and* pending): an apply
     // snapshots the row/project before installing its runtime, and would otherwise overwrite
     // this update with stale values (or forward the pre-update snapshot after it).
-    let (known_targets, _locks) = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
+    let (known_targets, mut _locks) = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     {
         let conn = state.db.lock();
         db::set_user_property(&conn, &wallpaper_id, &prop_key, &prop_value)?;
@@ -1720,7 +1800,7 @@ pub async fn monitor_update_property(
     // Re-snapshot after the DB write: an apply that registered between the first snapshot
     // and the write is locked now, before the update is forwarded below, so its install
     // cannot land after the forward with stale values.
-    let _more_locks = lock_new_wallpaper_write_targets(&state, &wallpaper_id, &known_targets).await;
+    _locks = lock_new_wallpaper_write_targets(&state, &wallpaper_id, known_targets, _locks).await;
     let key = prop_key.trim().to_string();
     let scheme = key == crate::accent::SCHEME_COLOR_KEY;
     let mut changed = Map::new();
@@ -1741,14 +1821,14 @@ pub async fn monitor_update_adjustments(
     let adjustments = adjustments.sanitized();
     // Same serialization as property updates: never let an in-flight apply's stale snapshot
     // overwrite this write (or forward pre-write adjustments after it).
-    let (known_targets, _locks) = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
+    let (known_targets, mut _locks) = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     {
         let conn = state.db.lock();
         db::set_adjustments(&conn, &wallpaper_id, &adjustments)?;
     }
     // As in `monitor_update_property`: wait out applies that registered during the write
     // before forwarding, so a stale install cannot overwrite this update afterwards.
-    let _more_locks = lock_new_wallpaper_write_targets(&state, &wallpaper_id, &known_targets).await;
+    _locks = lock_new_wallpaper_write_targets(&state, &wallpaper_id, known_targets, _locks).await;
     let (_, transition) = settings_modes(&state);
     forward_adjustments(&state, &wallpaper_id, &adjustments, transition);
     Ok(())

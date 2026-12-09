@@ -17,10 +17,13 @@ static GENERATE_PREVIEW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 const MAX_CACHED_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
 /// Fingerprint sidecars are tiny (`len|nanos|hash`); anything larger is not one of ours.
 const MAX_SIDECAR_BYTES: u64 = 4096;
-/// Content hashes by `(path, size, mtime)`: a stat that matches a cached entry reuses its
-/// hash, so repeat requests do not re-read the whole photo just to fingerprint it.
-static HASH_CACHE: std::sync::LazyLock<parking_lot::Mutex<HashMap<PathBuf, (u64, u128, u64)>>> =
-    std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+/// Content hashes by `(path, size, mtime, inode)`: a stat that matches a cached entry
+/// reuses its hash, so repeat requests do not re-read the whole photo just to fingerprint
+/// it. The inode keeps a same-size/same-mtime *replacement* file from inheriting the
+/// previous file's hash.
+static HASH_CACHE: std::sync::LazyLock<
+    parking_lot::Mutex<HashMap<PathBuf, (u64, u128, u64, u64)>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 pub async fn serve(
     state: Option<PhotoServiceState>,
@@ -116,18 +119,24 @@ fn fnv1a_bytes(hash: u64, bytes: &[u8]) -> u64 {
 }
 
 /// Opens a file without following a final-component symlink where the OS offers it, so a
-/// swapped-in symlink is refused rather than read through. Other platforms fall back to a
-/// plain open (the opened fd is still fstat-checked by callers).
+/// swapped-in symlink is refused rather than read through, and non-blocking so opening a
+/// swapped-in FIFO/device cannot wedge the caller before it fstats the fd and rejects
+/// non-regular files. Other platforms fall back to a plain open (the opened fd is still
+/// fstat-checked by callers).
 async fn open_no_follow(path: &Path) -> io::Result<tokio::fs::File> {
     #[cfg(target_os = "macos")]
     const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
     #[cfg(target_os = "linux")]
     const O_NOFOLLOW: i32 = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0x0800;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         tokio::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
             .open(path)
             .await
     }
@@ -137,8 +146,60 @@ async fn open_no_follow(path: &Path) -> io::Result<tokio::fs::File> {
     }
 }
 
+/// Blocking twin of [`open_no_follow`] for the generation thread, with the same
+/// `O_NOFOLLOW | O_NONBLOCK` hardening.
+fn open_no_follow_sync(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(target_os = "linux")]
+    const O_NOFOLLOW: i32 = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0x0800;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+/// Stable per-file identity for the hash cache key: `(dev, ino)` on Unix, the NTFS file
+/// index on Windows, `0` where neither exists (the size+mtime parts still apply).
+pub(crate) fn file_inode(metadata: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.dev().wrapping_mul(1 << 32) ^ metadata.ino()
+    }
+    #[cfg(windows)]
+    {
+        // `MetadataExt::file_index` is unstable (`windows_by_handle`); the stable
+        // per-file fields (creation FILETIME + attributes) still separate a same-size/
+        // same-mtime replacement in the common case.
+        use std::os::windows::fs::MetadataExt;
+        let mut h = u64::from(metadata.file_attributes());
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ metadata.creation_time();
+        h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ metadata.last_write_time();
+        h
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        0
+    }
+}
+
 /// Content hash of an already-open source file, bounded by the ingest cap and cached by
-/// `(path, size, mtime)` so an unchanged stat does not re-read a large photo per request.
+/// `(path, size, mtime, inode)` so an unchanged stat does not re-read a large photo per
+/// request (the inode comes from this fd's fstat, so it describes the hashed file).
 async fn content_hash(
     path: &Path,
     len: u64,
@@ -148,10 +209,14 @@ async fn content_hash(
     let nanos = modified
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    if let Some(&(_, _, hash)) = HASH_CACHE
-        .lock()
-        .get(path)
-        .filter(|&&(cached_len, cached_nanos, _)| cached_len == len && cached_nanos == nanos)
+    let inode = file_ino(file).await;
+    if let Some(&(_, _, _, hash)) =
+        HASH_CACHE
+            .lock()
+            .get(path)
+            .filter(|&&(cached_len, cached_nanos, cached_inode, _)| {
+                cached_len == len && cached_nanos == nanos && cached_inode == inode
+            })
     {
         return Ok(hash);
     }
@@ -178,8 +243,13 @@ async fn content_hash(
     if cache.len() >= 512 {
         cache.clear();
     }
-    cache.insert(path.to_path_buf(), (len, nanos, hash));
+    cache.insert(path.to_path_buf(), (len, nanos, inode, hash));
     Ok(hash)
+}
+
+/// Inode identity of an already-open tokio file, from its fd fstat (`0` on error).
+async fn file_ino(file: &tokio::fs::File) -> u64 {
+    file.metadata().await.map_or(0, |m| file_inode(&m))
 }
 
 /// Blocking twin of [`content_hash`] for the generation thread (no stat cache: a miss is
@@ -267,7 +337,7 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
         // bytes are the ones fingerprinted.
         let canon = std::fs::canonicalize(&original_for_encode)?;
         anyhow::ensure!(canon.starts_with(&root), "photo is outside its cache");
-        let mut opened = std::fs::File::open(&canon)?;
+        let mut opened = open_no_follow_sync(&canon)?;
         let checked = opened.metadata()?;
         anyhow::ensure!(checked.is_file(), "photo is not a regular file");
         anyhow::ensure!(
@@ -280,8 +350,31 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
                 == fingerprint_for_encode,
             "original changed while generating its preview"
         );
-        let bytes = encode_photo_preview(&canon)?;
-        let mut after_file = std::fs::File::open(&canon)?;
+        // Decode from the verified fd, not a reopened path: on Unix via /dev/fd (a dup
+        // of this exact file, rewound first); elsewhere re-verify the path still names
+        // the hashed file (inode) immediately before the decoder opens it. The
+        // after-encode hash below catches any swap that landed during decoding.
+        {
+            use std::io::Seek;
+            opened.seek(std::io::SeekFrom::Start(0))?;
+        }
+        let opened_inode = file_inode(&checked);
+        if opened_inode != 0 {
+            let path_inode = std::fs::metadata(&canon).map_or(0, |m| file_inode(&m));
+            anyhow::ensure!(
+                path_inode == opened_inode,
+                "original changed while generating its preview"
+            );
+        }
+        #[cfg(unix)]
+        let decode_path = {
+            use std::os::unix::io::AsRawFd;
+            PathBuf::from(format!("/dev/fd/{}", opened.as_raw_fd()))
+        };
+        #[cfg(not(unix))]
+        let decode_path = canon.clone();
+        let bytes = encode_photo_preview(&decode_path)?;
+        let mut after_file = open_no_follow_sync(&canon)?;
         let after = after_file.metadata()?;
         let after_hash = content_hash_sync(&mut after_file)?;
         anyhow::ensure!(
@@ -338,17 +431,51 @@ async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= MAX_CACHED_PREVIEW_BYTES).then_some(bytes)
 }
 
+/// Writes `contents` to `target` via a unique `create_new` (O_EXCL) temp sibling +
+/// rename: a pre-planted symlink at a predictable `.part` path is refused instead of
+/// followed, and a collision moves on to the next unique name (the `backup.rs` pattern).
+fn write_atomic_excl(target: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _attempt in 0..16 {
+        let temp = target.with_extension(format!(
+            "part{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+        let result = file
+            .write_all(contents)
+            .and_then(|()| file.sync_all())
+            .map_err(|err| err)
+            .and_then(|()| {
+                drop(file);
+                std::fs::rename(&temp, target)
+            });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return result;
+        }
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not claim a unique preview temp file",
+    ))
+}
+
 fn save_preview(path: &Path, bytes: &[u8], fingerprint: &str) -> io::Result<()> {
-    let temp = path.with_extension("part");
-    std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, path))?;
+    write_atomic_excl(path, bytes)?;
     // The fingerprint sidecar lands last: a crash between the two leaves a preview whose
     // fingerprint does not match, so it is regenerated instead of trusted.
     let sidecar = fingerprint_path(path);
-    let sidecar_temp = sidecar.with_extension("part");
-    let result = std::fs::write(&sidecar_temp, format!("{fingerprint}\n"))
-        .and_then(|()| std::fs::rename(&sidecar_temp, &sidecar));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&sidecar_temp);
-    }
-    result
+    write_atomic_excl(&sidecar, format!("{fingerprint}\n").as_bytes())
 }

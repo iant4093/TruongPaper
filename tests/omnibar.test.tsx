@@ -53,7 +53,10 @@ describe('parseImportLink classification', () => {
  *  tracking sees it) and fires `input`, which is what the controlled
  *  inputs' onChange listens to. Returns after the value lands. */
 async function pasteInto(input: HTMLInputElement, text: string) {
-  fireEvent.paste(input, { clipboardData: { getData: () => text } });
+  const notPrevented = fireEvent.paste(input, { clipboardData: { getData: () => text } });
+  // A paste handler that prevented the default (or a disabled field, which
+  // a real user paste could not reach) means no insertion happens.
+  if (!notPrevented || input.disabled) return;
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
   setter.call(input, text);
   fireEvent.input(input);
@@ -84,6 +87,50 @@ describe('<WorkshopImport />', () => {
     expect(evt.defaultPrevented).toBe(false);
     expect(invokeMock).not.toHaveBeenCalled();
     expect(useAppStore.getState().authModalOpen).toBe(false);
+  });
+
+  it('pasteInto does not insert into a disabled input', async () => {
+    const input = document.createElement('input');
+    input.disabled = true;
+    document.body.appendChild(input);
+    await pasteInto(input, 'hello');
+    expect(input.value).toBe('');
+    input.remove();
+  });
+
+  it('pasteInto does not insert when a paste handler prevents the default', async () => {
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.addEventListener('paste', (event) => event.preventDefault());
+    await pasteInto(input, 'hello');
+    expect(input.value).toBe('');
+    input.remove();
+  });
+
+  it('dispatches one paste to the focused element; WorkshopImport beside it triggers no inspect', async () => {
+    const item = { workshopId: '2841928371', title: 'Neon Rain City' };
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'steam_browse_workshop'
+        ? { items: [], page: 1, totalPages: 1, totalItems: 0, tagGroups: [] }
+        : cmd === 'steam_inspect_url'
+          ? item
+          : cmd === 'steam_guest_availability'
+            ? {}
+            : null);
+    render(<><WorkshopImport /><WorkshopBrowser /></>);
+    const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    const pasted = 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371';
+    await pasteInto(input as HTMLInputElement, pasted);
+    // Handled once, by the focused input: the value landed exactly once and
+    // no sibling/document handler inspected or opened sign-in from the paste.
+    expect((input as HTMLInputElement).value).toBe(pasted);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toHaveLength(0);
+    expect(useAppStore.getState().authModalOpen).toBe(false);
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url'))
+      .toEqual([['steam_inspect_url', { urlOrId: '2841928371' }]]);
   });
 
   it('dispatches a pasted Workshop link submitted in Discover to the preview', async () => {

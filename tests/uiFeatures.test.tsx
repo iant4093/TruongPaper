@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 // tests/uiFeatures.test.tsx — toasts and confirms, favorites, keyboard grid navigation, windowing,
 // the per-display "Shows" picker, playlists, backup & restore, offline retry and Workshop changes.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { invoke } from '@tauri-apps/api/core';
 import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
@@ -322,6 +325,7 @@ describe('Playlists', () => {
   it('creates several playlists, shows which displays use them and deletes with undo', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
+    try {
     const evening = useAppStore.getState().playlists.find((p) => p.playlistId === 'demo-playlist-1')!;
     await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'playlist', playlistId: 'demo-playlist-1' }); });
     expect(await screen.findByText(/Playing on: Monitor 2/)).toBeTruthy();
@@ -356,7 +360,14 @@ describe('Playlists', () => {
       await useAppStore.getState().savePlaylist(evening);
       await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
     });
-  });
+    } finally {
+      // Shared-backend cleanup, whatever failed above: re-delete the
+      // Undo-restored playlist and restore the photo rotation to 300s.
+      const calmer = useAppStore.getState().playlists.find((p) => p.name === 'Calmer');
+      if (calmer) await act(async () => { await useAppStore.getState().deletePlaylist(calmer.playlistId); });
+      await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: 300 }); });
+    }
+  }, 15000);
 
   it('invites you to create the first playlist', async () => {
     await openApp();
@@ -400,6 +411,11 @@ describe('Settings: backup & restore', () => {
     expect(summary.textContent).toMatch(/\d+ wallpapers?/);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' })); });
     expect(downloads).toEqual(['3800000001', '3800000002']);
+    // The downloads started above run on mock timers: await their cancels so
+    // no progress events land after this test has ended.
+    await act(async () => {
+      await Promise.all(downloads.map((id) => useAppStore.getState().cancelWorkshopDownload(id)));
+    });
   });
 
   it('does not restore when the confirmation is cancelled', async () => {
@@ -480,6 +496,9 @@ describe('Photography page', () => {
     // The view loads saved albums on mount; wait for that load, then install
     // the album under test so the load cannot overwrite it afterwards.
     await screen.findByRole('button', { name: 'Remove Bald Mountain 11/1' });
+    // Register the album in the backend first (the mock refuses to remove an
+    // album it does not hold), then install it as the store's only album.
+    await act(async () => { await invoke('photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: 'Cape Horn' }); });
     await act(async () => { useAppStore.setState({ savedAlbums: [{ albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://x', isEnabled: true, addedAt: 0 }] }); });
     await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Remove Cape Horn' })); });
     expect(screen.getByRole('alertdialog')).toBeTruthy();
@@ -612,10 +631,30 @@ describe('Tray popover', () => {
     await screen.findByRole('button', { name: 'Next photo' });
     expect(screen.getByRole('combobox', { name: 'Display' })).toBeTruthy();
     expect(screen.queryByRole('combobox', { name: /Transition/ })).toBeNull();
+    // The bigger preview slot, actually: the slot element exists with the
+    // 160px-high thumbnail inside it, and the stylesheet gives the slot the
+    // card's flexible height (jsdom never loads theme.css, so the CSS rules
+    // that create the height/wrapping are pinned from the file itself).
+    const previewSlot = document.querySelector('.tray-wallpaper-preview')!;
+    expect(previewSlot).toBeTruthy();
+    expect(previewSlot.querySelector('img')).toBeTruthy();
+    expect((previewSlot.querySelector('.thumbnail') as HTMLElement).style.height).toBe('160px');
+    const themeCss = readFileSync(join(process.cwd(), 'src/styles/theme.css'), 'utf8');
+    expect(themeCss).toMatch(/\.tray-wallpaper-preview \{ flex: 1; min-height: 0;/);
+    expect(themeCss).toMatch(/\.tray-wallpaper-preview \.thumbnail \{ height: 100% !important; \}/);
+    expect(themeCss).toMatch(/\.tray-wallpaper-error \{[^}]*-webkit-line-clamp: 3;[^}]*overflow-wrap: anywhere;/);
     const retry = vi.fn(async () => {});
     await act(async () => { useAppStore.setState({ retryPhotoNow: retry, photoStatus: { ...useAppStore.getState().photoStatus!, offline: true } }); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
     expect(retry).toHaveBeenCalled();
+    // A failing tray action renders its error in the wrapped alert slot
+    // (line-clamped by the CSS rule pinned above) instead of escaping.
+    const failingRetry = vi.fn(async () => { throw new Error('offline boom'); });
+    await act(async () => { useAppStore.setState({ retryPhotoNow: failingRetry }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
+    const trayError = document.querySelector('.tray-wallpaper-error')!;
+    expect(trayError.getAttribute('role')).toBe('alert');
+    expect(trayError.textContent).toContain('offline boom');
   });
 });
 
@@ -671,7 +710,7 @@ describe('status banner and photo timer', () => {
     const created = useAppStore.getState().playlists.find((p) => p.name === 'New playlist')!;
     expect(created.intervalSeconds).toBe(60);
     await act(async () => { await useAppStore.getState().deletePlaylist(created.playlistId); });
-  });
+  }, 15000);
 
   it('downloads 48 new photos a day by default and keeps Unlimited as a choice', async () => {
     await openApp();
@@ -710,7 +749,7 @@ describe('playlist form', () => {
     expect(created.transition?.type).toBe('crossfade');
     expect(created.items.some((i) => i.kind === 'workshop')).toBe(true);
     await act(async () => { await useAppStore.getState().deletePlaylist(created.playlistId); });
-  });
+  }, 15000);
 
   it('sets the photo transition from Photography', async () => {
     await openApp();

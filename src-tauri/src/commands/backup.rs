@@ -30,6 +30,11 @@ pub struct BackupSummary {
     pub favorites: usize,
     pub wallpapers: usize,
     pub missing_workshop_ids: Vec<String>,
+    /// Monitors whose imported source could not be applied to the live display (the
+    /// import itself committed; the display kept what it was showing). Empty on a fully
+    /// applied import.
+    #[serde(default)]
+    pub refresh_failures: Vec<String>,
 }
 
 /// Per-collection import caps: a crafted ~10 MB backup must not insert ~100k rows while the
@@ -157,14 +162,33 @@ pub fn build_backup(conn: &Connection, settings: Value) -> Result<Backup, String
         wallpaper_presets: BTreeMap::new(),
         library_index: Vec::new(),
     };
-    let mut stmt = conn
-        .prepare("SELECT id FROM photos_cache WHERE is_favorite = 1 ORDER BY id")
-        .map_err(s)?;
-    backup.photo_favorites = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(s)?
-        .collect::<Result<_, _>>()
-        .map_err(s)?;
+    // Photo favorites: the `is_favorite` rows, unioned with the pending favorites (ids
+    // favorited before their photo was downloaded on this machine — they exist only in
+    // the pending list and would otherwise be lost by an export/import round trip).
+    // Deduped (and trimmed) via the set; sorted by construction.
+    let mut photo_favorites: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id FROM photos_cache WHERE is_favorite = 1 ORDER BY id")
+            .map_err(s)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(s)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(s)?;
+        photo_favorites.extend(rows.into_iter().map(|id| id.trim().to_string()));
+    }
+    let pending: Vec<String> =
+        truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
+            .map_err(s)?
+            .unwrap_or_default();
+    photo_favorites.extend(
+        pending
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty()),
+    );
+    backup.photo_favorites = photo_favorites.into_iter().collect();
     for row in &rows {
         let id = row.wallpaper_id.clone();
         backup.library_index.push(LibraryIndexEntry {
@@ -279,9 +303,11 @@ pub fn apply_backup(
     {
         // Dedupe + cap: a crafted backup repeating one id 100k times must not turn into
         // 100k DB writes (and a summary count of 100k favorites).
-        let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for id in &backup.favorites {
-            if !seen.insert(id.as_str()) {
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for raw_id in &backup.favorites {
+            // Trim at lookup: an untrimmed id would never match a library row.
+            let id = raw_id.trim();
+            if id.is_empty() || !seen.insert(id.to_string()) {
                 continue;
             }
             if seen.len() > MAX_IMPORT_FAVORITES {
@@ -446,16 +472,19 @@ pub fn apply_backup(
             tracing::warn!("backup import: saved album '{slug}' skipped: {err}");
             continue;
         }
-        let _ = truongpaper_core::set_album_enabled(conn, &slug, album.is_enabled);
+        // Propagated: inside the atomic import this rolls the whole import back rather
+        // than silently keeping the album's previous enabled state.
+        truongpaper_core::set_album_enabled(conn, &slug, album.is_enabled).map_err(s)?;
     }
     // One transaction for the whole restore (the per-id form rewrites the pending
     // favorites JSON on every call — O(n²) on a large backup).
+    // Trimmed at lookup: an untrimmed id would never match a cache row (or a pending id).
     let favorite_ids: Vec<String> = backup
         .photo_favorites
         .iter()
         .take(10_000)
-        .filter(|id| !id.trim().is_empty() && id.len() <= 256)
-        .cloned()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty() && id.len() <= 256)
         .collect();
     restore_photo_favorites(conn, &favorite_ids)?;
     if let Some(filter) = &backup.photo_filter {
@@ -546,32 +575,66 @@ pub fn apply_backup_atomic(
 const KEEP_PRE_IMPORT_BACKUPS: usize = 3;
 const PRE_IMPORT_PREFIX: &str = "truongpaper.db.pre-import-";
 
-/// Deletes all but the newest `keep` pre-import snapshots in `dir` (newest = largest timestamp).
-pub fn prune_backups(dir: &Path, keep: usize) {
+/// Deletes all but the newest `keep` pre-import snapshots in `dir`, *by count*: newest
+/// first (largest embedded timestamp, then newest mtime), keeping at most `keep` files.
+/// `preserve` (the snapshot just created by the caller) is always kept and counts toward
+/// `keep`: sorting by the embedded stamp alone would delete the fresh snapshot when the
+/// wall clock steps backwards between imports, before the import it protects even runs.
+pub fn prune_backups(dir: &Path, keep: usize, preserve: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut found: Vec<(i64, PathBuf)> = entries
+    let mut found: Vec<(i64, std::time::SystemTime, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
+            // Stamp is the first `-`-separated segment (newer names append `-pid-counter`).
             let stamp = name
                 .strip_prefix(PRE_IMPORT_PREFIX)?
                 .strip_suffix(".bak")?
+                .split('-')
+                .next()?
                 .parse::<i64>()
                 .ok()?;
-            Some((stamp, entry.path()))
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((stamp, modified, entry.path()))
         })
         .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in found.into_iter().skip(keep) {
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    // The preserved snapshot counts toward `keep` from the start (it may sort last on a
+    // clock step): exactly `keep` files survive, the fresh one always among them.
+    let mut kept =
+        usize::from(preserve.is_some_and(|p| found.iter().any(|(_, _, path)| path.as_path() == p)));
+    for (_, _, path) in found {
+        let is_preserved = preserve.is_some_and(|p| p == path.as_path());
+        if is_preserved || kept < keep {
+            if !is_preserved {
+                kept += 1;
+            }
+            continue;
+        }
         let _ = std::fs::remove_file(path);
     }
 }
 
 /// Snapshot of the live database next to it before an import rewrites it.
 fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
-    let target = dir.join(format!("{PRE_IMPORT_PREFIX}{}.bak", now_ms()));
+    // Unique suffix (pid + a process-wide counter): two imports in the same millisecond
+    // previously collided on the bare `now_ms` name and the second `VACUUM INTO` failed.
+    static SNAPSHOT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = SNAPSHOT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let target = dir.join(format!(
+        "{PRE_IMPORT_PREFIX}{}-{}-{unique}.bak",
+        now_ms(),
+        std::process::id()
+    ));
     let _ = std::fs::create_dir_all(dir);
     conn.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])
         .map_err(|e| format!("Could not back up the database before import: {e}"))?;
@@ -610,7 +673,14 @@ pub fn write_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
             drop(file);
             std::fs::rename(&tmp, target)?;
             #[cfg(unix)]
-            if let Some(parent) = target.parent() {
+            {
+                // A bare relative target (`"backup.json"`) has an empty parent: fall
+                // back to `"."` so the directory sync actually happens (opening ""
+                // always fails and was silently skipped).
+                let parent = target
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
                 if let Ok(dir) = std::fs::File::open(parent) {
                     let _ = dir.sync_all();
                 }
@@ -651,6 +721,7 @@ pub async fn backup_export(
         favorites: backup.favorites.len(),
         wallpapers: backup.library_index.len(),
         missing_workshop_ids: Vec::new(),
+        refresh_failures: Vec::new(),
     };
     tokio::task::spawn_blocking(move || write_file_atomic(&target, &text))
         .await
@@ -752,8 +823,8 @@ pub async fn backup_import(
         let backup = backup.clone();
         tokio::task::spawn_blocking(move || {
             let conn = db.lock();
-            backup_database(&conn, &dir)?;
-            prune_backups(&dir, KEEP_PRE_IMPORT_BACKUPS);
+            let snapshot = backup_database(&conn, &dir)?;
+            prune_backups(&dir, KEEP_PRE_IMPORT_BACKUPS, Some(&snapshot));
             apply_backup_atomic(&conn, &backup)
         })
         .await
@@ -856,7 +927,10 @@ pub async fn backup_import(
         None => {}
     }
 
-    // Refresh connected displays whose source came from the backup.
+    // Refresh connected displays whose source came from the backup. The manual-rotation
+    // note (which restarts the display's timer from *now*) is recorded only for monitors
+    // the refresh actually applied; failures are surfaced in the summary instead of a
+    // debug log, since the display keeps showing its previous wallpaper.
     if let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() {
         for (monitor_id, source) in sources {
             let res = {
@@ -864,10 +938,16 @@ pub async fn backup_import(
                 crate::commands::monitor::apply_source(&app, &state, &photo, &monitor_id, &source)
                     .await
             };
-            if let Err(err) = res {
-                tracing::debug!("backup import: {monitor_id} not refreshed: {err}");
+            match res {
+                Ok(()) => crate::scheduler::note_manual_rotation(Some(&monitor_id), true),
+                Err(err) => {
+                    tracing::warn!(
+                        "backup import: {monitor_id} not refreshed ({err}); \
+                         it keeps its previous wallpaper"
+                    );
+                    summary.refresh_failures.push(monitor_id);
+                }
             }
-            crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
         }
     }
     Ok(summary)
@@ -1061,7 +1141,7 @@ mod tests {
             std::fs::write(dir.join(format!("{PRE_IMPORT_PREFIX}{stamp}.bak")), b"x").unwrap();
         }
         std::fs::write(dir.join("truongpaper.db"), b"x").unwrap();
-        prune_backups(&dir, 3);
+        prune_backups(&dir, 3, None);
         let mut left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -1077,6 +1157,30 @@ mod tests {
                 format!("{PRE_IMPORT_PREFIX}99.bak"),
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prune_never_deletes_the_just_created_snapshot_on_a_clock_step() {
+        let dir = std::env::temp_dir().join(format!("truongpaper-prune-fresh-{}", now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for stamp in [100, 200, 300] {
+            std::fs::write(dir.join(format!("{PRE_IMPORT_PREFIX}{stamp}.bak")), b"x").unwrap();
+        }
+        // The fresh snapshot: the clock stepped backwards, so its stamp is the oldest.
+        let fresh = dir.join(format!("{PRE_IMPORT_PREFIX}1-{}-0.bak", std::process::id()));
+        std::fs::write(&fresh, b"x").unwrap();
+        prune_backups(&dir, 2, Some(&fresh));
+        assert!(
+            fresh.is_file(),
+            "fresh snapshot preserved despite oldest stamp"
+        );
+        assert!(
+            dir.join(format!("{PRE_IMPORT_PREFIX}300.bak")).is_file(),
+            "newest-by-stamp kept as the second of the two"
+        );
+        assert!(!dir.join(format!("{PRE_IMPORT_PREFIX}200.bak")).exists());
+        assert!(!dir.join(format!("{PRE_IMPORT_PREFIX}100.bak")).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

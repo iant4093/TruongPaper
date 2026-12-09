@@ -47,6 +47,15 @@ const parseFps = (v: string): AppSettings['fpsCap'] =>
 /** Windows defaults add Shift: AltGr is Ctrl+Alt there. */
 const HOTKEY_SHIFT = /Win/.test(navigator.platform) ? 'Shift+' : '';
 
+/** Busy flags that survive this view unmounting on a tab switch (module state):
+ *  an export/import/download/install started here keeps its busy mark when the
+ *  user leaves and comes back, instead of the controls re-enabling mid-flight. */
+const settingsBusyRegistry: { backupAction: 'export' | 'import' | null; downloadingMissing: boolean; installing: boolean } = {
+  backupAction: null,
+  downloadingMissing: false,
+  installing: false,
+};
+
 /** Two accelerator fields saved together. */
 const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disabled?: boolean }> = ({ nextHotkey, pauseHotkey, disabled = false }) => {
   const updateSettings = useAppStore((s) => s.updateSettings);
@@ -58,26 +67,61 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
   /** True once the user typed; a settings event then must not overwrite the draft. */
   const editedRef = useRef(false);
   const prevPropsRef = useRef({ nextHotkey, pauseHotkey });
+  // Our own writes, echoed back through the settings prop, and a failed save's
+  // revert to the pre-edit prop values, are not external replacements: track both
+  // so the adoption below can ignore them and preserve the draft on reject.
+  const selfWrittenRef = useRef<{ nextHotkey: string; pauseHotkey: string } | null>(null);
+  const failedRevertRef = useRef<{ nextHotkey: string; pauseHotkey: string } | null>(null);
+  const draftNextRef = useRef(next);
+  draftNextRef.current = next;
+  const draftPauseRef = useRef(pause);
+  draftPauseRef.current = pause;
   useEffect(() => {
     const prev = prevPropsRef.current;
-    prevPropsRef.current = { nextHotkey, pauseHotkey };
     const external = prev.nextHotkey !== nextHotkey || prev.pauseHotkey !== pauseHotkey;
-    // An external replacement (e.g. a backup restore) wins over an unsaved draft:
-    // clear the edited latch and adopt the incoming values instead of ignoring them.
-    if (external) { editedRef.current = false; setNext(nextHotkey); setPause(pauseHotkey); }
-    else if (!editedRef.current) { setNext(nextHotkey); setPause(pauseHotkey); }
+    if (!external) {
+      if (!editedRef.current) { setNext(nextHotkey); setPause(pauseHotkey); }
+      return;
+    }
+    prevPropsRef.current = { nextHotkey, pauseHotkey };
+    const self = selfWrittenRef.current;
+    if (self && self.nextHotkey === nextHotkey && self.pauseHotkey === pauseHotkey) {
+      // Echo of our own save: only settle the draft if it is still what we saved.
+      selfWrittenRef.current = null;
+      if (draftNextRef.current.trim() === nextHotkey && draftPauseRef.current.trim() === pauseHotkey) {
+        editedRef.current = false;
+        setNext(nextHotkey); setPause(pauseHotkey);
+      }
+      return;
+    }
+    const revert = failedRevertRef.current;
+    if (revert && revert.nextHotkey === nextHotkey && revert.pauseHotkey === pauseHotkey) {
+      // Our save was rejected and the prop reverted to its pre-edit value: keep
+      // the draft (the attempted values) so the user can fix and retry.
+      failedRevertRef.current = null;
+      return;
+    }
+    // A genuine external replacement (e.g. a backup restore) wins over a draft.
+    editedRef.current = false; setNext(nextHotkey); setPause(pauseHotkey);
   }, [nextHotkey, pauseHotkey]);
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     if (saving) return;
     setStatus(null);
     setSaving(true);
+    const attempted = { nextHotkey: next.trim(), pauseHotkey: pause.trim() };
+    const preEdit = { nextHotkey, pauseHotkey };
+    selfWrittenRef.current = attempted;
     try {
-      await updateSettings({ nextHotkey: next.trim(), pauseHotkey: pause.trim() });
-      editedRef.current = false;
+      await updateSettings(attempted);
+      if (draftNextRef.current.trim() === attempted.nextHotkey && draftPauseRef.current.trim() === attempted.pauseHotkey) {
+        editedRef.current = false;
+      }
       setStatus({ error: false, text: 'Shortcuts saved' });
       toast.success('Shortcuts saved');
     } catch (err) {
+      failedRevertRef.current = preEdit;
+      selfWrittenRef.current = null;
       setStatus({ error: true, text: errorMessage(err) });
     } finally {
       setSaving(false);
@@ -165,9 +209,15 @@ const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void; disabled
   const exportBackup = useAppStore((s) => s.exportBackup);
   const importBackup = useAppStore((s) => s.importBackup);
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
-  const [busyAction, setBusyAction] = useState<'export' | 'import' | null>(null);
-  const busy = busyAction !== null;
-  const [downloadingMissing, setDownloadingMissing] = useState(false);
+  const [busyActionState, setBusyActionState] = useState<'export' | 'import' | null>(() => settingsBusyRegistry.backupAction);
+  const setBusyAction = (value: 'export' | 'import' | null) => { settingsBusyRegistry.backupAction = value; setBusyActionState(value); };
+  const [downloadingMissingState, setDownloadingMissingState] = useState(() => settingsBusyRegistry.downloadingMissing);
+  const setDownloadingMissing = (value: boolean) => { settingsBusyRegistry.downloadingMissing = value; setDownloadingMissingState(value); };
+  const downloadingMissing = downloadingMissingState;
+  const busyAction = busyActionState;
+  // Busy reported to the parent includes downloading missing wallpapers, not
+  // just export/import, so no other settings writes race a bulk download.
+  const busy = busyActionState !== null || downloadingMissingState;
   const [summary, setSummary] = useState<BackupImportSummary | null>(null);
   useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
 
@@ -262,8 +312,15 @@ export const SettingsView: React.FC = () => {
   const [savingCount, setSavingCount] = useState(0);
   const saving = savingCount > 0;
   // A backup restore replaces settings wholesale, so nothing else may write settings meanwhile.
-  const [backupBusy, setBackupBusy] = useState(false);
-  const controlsDisabled = saving || backupBusy;
+  // Initialized from (and synced to) the module registry so a tab switch away and
+  // back does not forget a backup/download/install still in flight.
+  const [backupBusyState, setBackupBusyState] = useState(() => settingsBusyRegistry.backupAction !== null || settingsBusyRegistry.downloadingMissing);
+  const setBackupBusy = (value: boolean) => setBackupBusyState(value);
+  const backupBusy = backupBusyState;
+  const [installingState, setInstallingState] = useState(() => settingsBusyRegistry.installing);
+  const setInstalling = (value: boolean) => { settingsBusyRegistry.installing = value; setInstallingState(value); };
+  const installing = installingState;
+  const controlsDisabled = saving || backupBusy || installing;
   /** Every change says it was saved, or why it was not. Controls stay disabled while it saves. */
   const updateSettings = (partial: Partial<AppSettings>) => {
     setSavingCount((n) => n + 1);
@@ -279,7 +336,6 @@ export const SettingsView: React.FC = () => {
   const [update, setUpdate] = useState<AvailableUpdate | null>(availableUpdate());
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
-  const [installing, setInstalling] = useState(false);
   const [progress, setProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
 
   useEffect(() => {
@@ -395,7 +451,7 @@ export const SettingsView: React.FC = () => {
         />
       </div>
 
-      <GlobalShortcuts nextHotkey={settings.nextHotkey} pauseHotkey={settings.pauseHotkey} disabled={backupBusy} />
+      <GlobalShortcuts nextHotkey={settings.nextHotkey} pauseHotkey={settings.pauseHotkey} disabled={backupBusy || installing} />
 
       <BackupSection onBusyChange={setBackupBusy} disabled={installing} />
 
@@ -404,11 +460,11 @@ export const SettingsView: React.FC = () => {
         <div style={{ flex: '1 1 100%', fontSize: 13, color: 'var(--text-secondary)' }}>
           {steamAccount ? `Signed in as ${steamAccount}.` : 'Not signed in.'}
         </div>
-        <button type="button" className="button" disabled={backupBusy} onClick={openSteamAuthModal}>
+        <button type="button" className="button" disabled={backupBusy || installing} onClick={openSteamAuthModal}>
           <LogIn size={14} /> {steamAccount ? 'Switch account' : 'Sign in to Steam'}
         </button>
         {steamAccount && (
-          <button type="button" className="button" disabled={backupBusy} onClick={async () => {
+          <button type="button" className="button" disabled={backupBusy || installing} onClick={async () => {
             if (!await confirmAction('Sign out of Steam?', 'Sign out', 'You will need to sign in again to download Workshop wallpapers.')) return;
             try { await steamLogout(); toast.success('Signed out of Steam'); } catch (err) { toast.error(err); }
           }}>
@@ -424,7 +480,7 @@ export const SettingsView: React.FC = () => {
             <RefreshCw size={14} /> {checking ? 'Checking…' : 'Check for Updates'}
           </button>
           {update && (
-            <button type="button" className="button button-primary" disabled={!!progress || backupBusy} onClick={() => void runInstall()}>
+            <button type="button" className="button button-primary" disabled={!!progress || backupBusy || installing} onClick={() => void runInstall()}>
               <Download size={14} /> Install {update.version} & Restart
             </button>
           )}

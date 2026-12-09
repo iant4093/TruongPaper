@@ -95,10 +95,23 @@ pub enum SceneProjection {
     },
 }
 
+/// Camera zoom clamped to a sane range: an unbounded scripted/property zoom (1e38)
+/// scaled the view matrix to infinity downstream.
+fn sane_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() && zoom > 0.0 {
+        zoom.clamp(1e-3, 1e3)
+    } else {
+        1.0
+    }
+}
+
 fn sane_ortho_size(width: f32, height: f32) -> (f32, f32) {
+    // Subnormal/tiny positive sizes floor to a readable minimum: `2.0 / width` in the
+    // projection overflows to infinity for them.
+    const MIN_ORTHO: f32 = 1e-3;
     let sane = |v: f32, default: f32| {
         if v.is_finite() && v > 0.0 {
-            v
+            v.max(MIN_ORTHO)
         } else {
             default
         }
@@ -233,7 +246,51 @@ fn point_along(origin: Vec3, dir: Vec3, mut dist: f64) -> Vec3 {
             dist *= 1e-3;
         }
     }
-    origin
+    // Escalation exhausted (pathological magnitudes): fall back to an explicit axis
+    // step that is finite and differs from the origin — the dominant axis halved
+    // towards zero, or a unit step along ±X/±Y/±Z — instead of returning the origin
+    // itself (callers need a point that differs from it).
+    let step = surviving_distance(origin) as f32;
+    for axis in [
+        Vec3::X,
+        Vec3::Y,
+        Vec3::Z,
+        Vec3::NEG_X,
+        Vec3::NEG_Y,
+        Vec3::NEG_Z,
+    ] {
+        let p = origin + axis * step;
+        if p.is_finite() && p != origin {
+            return p;
+        }
+        let p = origin - axis * step;
+        if p.is_finite() && p != origin {
+            return p;
+        }
+    }
+    // Last resort: halve the dominant component (towards zero stays finite and, for a
+    // non-zero origin, distinct). A zero origin takes a unit -Z step.
+    if origin == Vec3::ZERO {
+        return Vec3::NEG_Z;
+    }
+    let mut p = origin;
+    let idx = origin
+        .to_array()
+        .iter()
+        .enumerate()
+        .max_by(|a, b| {
+            a.1.abs()
+                .partial_cmp(&b.1.abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    p[idx] *= 0.5;
+    if p.is_finite() && p != origin {
+        p
+    } else {
+        origin
+    }
 }
 
 fn surviving_distance(origin: Vec3) -> f64 {
@@ -254,13 +311,15 @@ fn sane_perspective_params(
     center: Vec3,
     up: Vec3,
 ) -> (f32, f32, f32, f32, Vec3, Vec3, Vec3) {
+    // Tiny positive values are floored: a subnormal fov makes the cotangent in the
+    // projection overflow to infinity (and a subnormal aspect divides by ~0).
     let fov_degrees = if fov_degrees.is_finite() && fov_degrees > 0.0 && fov_degrees < 180.0 {
-        fov_degrees
+        fov_degrees.clamp(0.5, 179.0)
     } else {
         DEFAULT_PERSPECTIVE_FOV_DEGREES
     };
     let aspect = if aspect.is_finite() && aspect > 0.0 {
-        aspect
+        aspect.clamp(1e-3, 1e3)
     } else {
         1.0
     };
@@ -277,12 +336,31 @@ fn sane_perspective_params(
     // At nearz == f32::MAX the fallback far plane sits below the near plane; pull
     // the near plane under it so the pair stays a valid perspective range.
     let nearz = if farz > nearz { nearz } else { farz * 0.5 };
+    // The projection multiplies near*far (in f32): two large finite planes overflow it
+    // to infinity and the matrix goes NaN. Fall back to the default pair in that case.
+    let (nearz, farz) = if (nearz as f64 * farz as f64) > f32::MAX as f64 {
+        (
+            DEFAULT_PERSPECTIVE_NEARZ,
+            farz_fallback(DEFAULT_PERSPECTIVE_NEARZ),
+        )
+    } else {
+        (nearz, farz)
+    };
     let eye = finite_or_vec3(eye, Vec3::new(0.0, 0.0, 1.0));
     let center = finite_or_vec3(center, Vec3::ZERO);
     let center = if diff_length_squared_f64(center, eye) <= f32::EPSILON as f64 {
         point_along(eye, Vec3::NEG_Z, surviving_distance(eye))
     } else {
         center
+    };
+    // `look_at_rh` subtracts eye/center in f32: huge opposite endpoints overflow that
+    // difference to infinity even though the f64 direction above is fine. Re-anchor
+    // the center a surviving distance from the eye along the f64-normalised direction
+    // (same direction, representable baseline); the new fallback guarantees the
+    // point is finite and differs from the eye.
+    let center = match normalized_diff_f64(center, eye) {
+        Some(dir) => point_along(eye, dir, surviving_distance(eye)),
+        None => center,
     };
     let up = sane_up(eye, center, up);
     (fov_degrees, aspect, nearz, farz, eye, center, up)
@@ -1269,7 +1347,7 @@ impl SceneGraph {
         let zoom = opt_f32(&zoom, props, 1.0);
         self.camera = CameraRuntime {
             projection,
-            zoom: if zoom > 0.0 { zoom } else { 1.0 },
+            zoom: sane_zoom(zoom),
             parallax_enabled: opt_bool(&general.cameraparallax, props, false),
             parallax_amount: opt_f32(
                 &general.cameraparallaxamount,
@@ -1776,7 +1854,7 @@ impl SceneGraph {
                 .copied()
                 .filter(|z| *z > 0.0 && z.is_finite())
             {
-                self.camera.zoom = z;
+                self.camera.zoom = sane_zoom(z);
             }
         }
         if self.animations.is_empty() {
@@ -1975,11 +2053,7 @@ impl SceneGraph {
             SceneProjection::Orthographic { width, height } => {
                 let (width, height) = sane_ortho_size(width, height);
                 let center = Vec3::new(width * 0.5, height * 0.5, 0.0);
-                let zoom = if self.camera.zoom > 0.0 && self.camera.zoom.is_finite() {
-                    self.camera.zoom
-                } else {
-                    1.0
-                };
+                let zoom = sane_zoom(self.camera.zoom);
                 scene_orthographic_projection(width, height)
                     * Mat4::from_translation(center)
                     * Mat4::from_scale(Vec3::new(zoom, zoom, 1.0))

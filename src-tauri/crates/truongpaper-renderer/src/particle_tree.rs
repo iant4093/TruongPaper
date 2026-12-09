@@ -388,6 +388,15 @@ impl ParticleSystemInstance {
                 continue;
             }
             let half = half_f64.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+            // `pt(i) + normal * half` can still overflow f32 for a huge particle at a
+            // huge position (the saturated half-size multiplied by the unit normal):
+            // drop the point if either corner is non-finite rather than poisoning
+            // the vertex buffer (an index gap would follow, so skip both corners).
+            let corner_a = pt(i) + normal * half;
+            let corner_b = pt(i) - normal * half;
+            if !corner_a.is_finite() || !corner_b.is_finite() {
+                continue;
+            }
             let v = i as f32 / (n - 1) as f32;
             let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
             for (side, u) in [(1.0f32, 0.0f32), (-1.0, 1.0)] {
@@ -506,6 +515,16 @@ fn plan_rec(file: &ParticleFile, instances: usize, out: &mut Vec<DrawSetPlan>, v
         };
         let n = match c.kind {
             ParticleChildKind::Static => instances,
+            // Burst children accumulate instances from spawn/death events over their
+            // whole burst lifetime, which can far exceed the live-parent count the
+            // bound below assumes — bound by the per-group instance cap that
+            // `step_children` actually enforces instead, so the draw-set capacity
+            // covers live burst geometry (the MAX_SET_QUADS clamp still bounds it;
+            // anything past that is dropped deterministically by `SetGeometry::fit`).
+            ParticleChildKind::EventSpawn | ParticleChildKind::EventDeath => (c.maxcount.max(1)
+                as usize)
+                .min(MAX_GROUP_INSTANCES)
+                .saturating_mul(instances),
             _ => particles.min((c.maxcount.max(1) as usize).saturating_mul(instances)),
         };
         plan_rec(child, n, out, visits);

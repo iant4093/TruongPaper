@@ -126,7 +126,7 @@ const DownloadCardBase: React.FC<DownloadCardProps> = ({
           {failed ? (
             <>
               <button type="button" className="button wallpaper-apply" disabled={retrying} aria-busy={retrying} onClick={() => onRetry(workshopId)}>{retrying ? 'Retrying…' : 'Retry'}</button>
-              <button type="button" className="button" onClick={() => onDismiss(workshopId)}>Dismiss</button>
+              <button type="button" className="button" disabled={retrying} aria-busy={retrying} onClick={() => onDismiss(workshopId)}>Dismiss</button>
             </>
           ) : (
             <button type="button" className="button wallpaper-apply" disabled={cancelling}

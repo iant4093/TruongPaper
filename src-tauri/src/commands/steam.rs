@@ -57,8 +57,16 @@ pub struct SteamSession {
     /// Tracked bootstrap tasks, so shutdown can abort/await them like sidecar tasks: an
     /// untracked bootstrap could spawn a sidecar after `abort_all_and_wait` returned.
     bootstrap_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    /// Set by `abort_all`/`abort_all_and_wait`: no new bootstrap task may start afterwards.
-    shutting_down: std::sync::atomic::AtomicBool,
+    /// Set by `abort_all`/`abort_all_and_wait` (real session end): no new bootstrap task
+    /// may start afterwards. A successful sign-in clears *only this* flag (see
+    /// `reset_shutdown`).
+    session_shutdown: std::sync::atomic::AtomicBool,
+    /// Set by the updater shutdown (`begin_updater_shutdown`, called from
+    /// `runtime_shutdown_for_update` / `restart_app_after_update`): same refusal as the
+    /// session flag, but a sign-in completing during the install window must never clear
+    /// it — the installer is about to overwrite the binary other sidecars are running
+    /// from. Either flag shutting down refuses new work (`is_shutting_down`).
+    updater_shutdown: std::sync::atomic::AtomicBool,
     /// Whether the old keychain copy of the account name has been looked up this launch.
     legacy_checked: std::sync::atomic::AtomicBool,
     next_id: AtomicU64,
@@ -188,7 +196,7 @@ impl SteamSession {
     ) -> Option<u64> {
         let id = {
             let mut tasks = self.tasks.lock();
-            if self.shutting_down.load(Ordering::SeqCst) {
+            if self.is_shutting_down() {
                 drop(tasks);
                 handle.abort();
                 return None;
@@ -204,12 +212,29 @@ impl SteamSession {
         Some(id)
     }
 
-    /// Clears the bootstrap-shutdown flag. Called on a successful sign-in save: a completed
-    /// login is a live session again, so core-assets bootstraps must not stay refused just
-    /// because an earlier sign-out abort set the flag. (Real app shutdown never signs in
+    /// Whether new sidecar/bootstrap work is refused: the session ended
+    /// (`abort_all`/`abort_all_and_wait`) or the updater is draining for an install
+    /// (`begin_updater_shutdown`). Either flag alone is enough to refuse.
+    fn is_shutting_down(&self) -> bool {
+        self.session_shutdown.load(Ordering::SeqCst) || self.updater_shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Marks the updater drain: from now on no new sidecar/bootstrap task may start, and
+    /// a sign-in completing during the install window must not re-enable that (its
+    /// `reset_shutdown` clears only the session flag). Called by the updater commands
+    /// before `shutdown_all_wallpaper_hosts`.
+    pub(crate) fn begin_updater_shutdown(&self) {
+        self.updater_shutdown.store(true, Ordering::SeqCst);
+    }
+
+    /// Clears the *session* bootstrap-shutdown flag. Called on a successful sign-in save:
+    /// a completed login is a live session again, so core-assets bootstraps must not stay
+    /// refused just because an earlier sign-out abort set the flag. Deliberately does NOT
+    /// clear the updater flag: a login racing the updater drain must not re-open sidecar
+    /// spawns while the binary is being replaced. (Real app shutdown never signs in
     /// again afterwards.)
     fn reset_shutdown(&self) {
-        self.shutting_down.store(false, Ordering::SeqCst);
+        self.session_shutdown.store(false, Ordering::SeqCst);
     }
 
     /// Stops every running sign-in and waits (bounded) for the sidecars to actually die, so an
@@ -262,7 +287,7 @@ impl SteamSession {
     /// under, so a bootstrap cannot slip in after the drain snapshot.
     fn spawn_bootstrap_task(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
         let mut tasks = self.bootstrap_tasks.lock();
-        if self.shutting_down.load(Ordering::SeqCst) {
+        if self.is_shutting_down() {
             tracing::debug!("core assets bootstrap skipped: session is shutting down");
             return;
         }
@@ -274,7 +299,7 @@ impl SteamSession {
 
     /// Kills every sidecar (`kill_on_drop`) by aborting its task.
     pub fn abort_all(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
+        self.session_shutdown.store(true, Ordering::SeqCst);
         for (_, handle) in self.tasks.lock().drain() {
             handle.abort();
         }
@@ -291,7 +316,7 @@ impl SteamSession {
     pub async fn abort_all_and_wait(&self) {
         // Flag first: a bootstrap registering after this point is refused, and one that
         // registered before is drained below (both serialize on `bootstrap_tasks`).
-        self.shutting_down.store(true, Ordering::SeqCst);
+        self.session_shutdown.store(true, Ordering::SeqCst);
         let handles: Vec<_> = self.tasks.lock().drain().map(|(_, h)| h).collect();
         for handle in &handles {
             handle.abort();
@@ -417,7 +442,7 @@ async fn run_sidecar(
     // begun — and already drained — while this call was waiting on the gate above.
     // `register` refuses again under the tasks lock; this early-out avoids spawning a
     // sidecar at all when the flag is already set.
-    if session.shutting_down.load(Ordering::SeqCst) {
+    if session.is_shutting_down() {
         return Err("Steam session is shutting down".into());
     }
     let task = tokio::spawn(async move {
@@ -646,7 +671,7 @@ fn sibling_dir(workshop_root: &Path, name: &str) -> PathBuf {
 /// Cleans up after an install that did not finish: a `workshop-backup/<id>` whose item is gone
 /// is moved back (the app stopped mid-swap), any other backup is deleted, and staging folders
 /// no running download owns are deleted. Errors are ignored; the next download tries again.
-fn recover_install_leftovers(workshop_root: &Path, active: &[String]) {
+fn recover_install_leftovers<F: Fn(&str) -> bool>(workshop_root: &Path, is_active: F) {
     let entries = |dir: PathBuf| {
         std::fs::read_dir(dir)
             .into_iter()
@@ -658,7 +683,9 @@ fn recover_install_leftovers(workshop_root: &Path, active: &[String]) {
     for entry in entries(sibling_dir(workshop_root, "workshop-backup")) {
         let name = entry.file_name().to_string_lossy().into_owned();
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
-        if active.contains(&name) {
+        // `is_active` is re-asked per entry at deletion time (not a snapshot taken when
+        // recovery was queued), so a download started after that snapshot is still safe.
+        if is_active(&name) {
             continue;
         }
         let target = workshop_root.join(entry.file_name());
@@ -672,7 +699,7 @@ fn recover_install_leftovers(workshop_root: &Path, active: &[String]) {
     for entry in entries(sibling_dir(workshop_root, "workshop-staging")) {
         let name = entry.file_name().to_string_lossy().into_owned();
         // `.guest-*` temp folders belong to GGNetwork downloads that may still be running.
-        if !name.starts_with('.') && !active.contains(&name) {
+        if !name.starts_with('.') && !is_active(&name) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
@@ -752,14 +779,14 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
     if !core_assets_needed(&root).await {
         return;
     }
-    if session.shutting_down.load(Ordering::SeqCst) {
+    if session.is_shutting_down() {
         return;
     }
     // Single-flight with joining: concurrent callers queue on the lock instead of returning
     // immediately, then re-check. A winner that succeeded makes waiters exit via the
     // re-check; a winner that failed lets the next waiter retry as leader.
     let _flight = session.core_assets_bootstrap_lock.lock().await;
-    if session.shutting_down.load(Ordering::SeqCst) || !core_assets_needed(&root).await {
+    if session.is_shutting_down() || !core_assets_needed(&root).await {
         return;
     }
     let args = match write_core_assets_filelist(&root)
@@ -774,7 +801,7 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
     };
     // The shutdown flag was checked before the filelist build above; re-check right before
     // the sidecar run (run_sidecar re-checks again immediately before spawn/register).
-    if session.shutting_down.load(Ordering::SeqCst) {
+    if session.is_shutting_down() {
         return;
     }
     let result = run_sidecar(
@@ -839,9 +866,15 @@ pub async fn steam_download_workshop_item(
     let staging_dir = staging_dir_for(&state.workshop_dir(), &workshop_id);
     let backup_dir = backup_dir_for(&state.workshop_dir(), &workshop_id);
     // Tidy what a crash or a locked file left behind before this download looks at the folders.
-    let active: Vec<String> = state.steam.downloads.lock().keys().cloned().collect();
+    // The recovery task re-checks the live download registry per entry (instead of a
+    // snapshot taken here, before the blocking task even starts): a download that begins
+    // after this call must not have its staging/backup deleted from under it.
     let root = state.workshop_dir();
-    let _ = tokio::task::spawn_blocking(move || recover_install_leftovers(&root, &active)).await;
+    let session = Arc::clone(&state.steam);
+    let _ = tokio::task::spawn_blocking(move || {
+        recover_install_leftovers(&root, |name| session.downloads.lock().contains_key(name))
+    })
+    .await;
     let existed = out_dir.exists();
     let staging = staging_dir.clone();
     // A staging folder that cannot be cleared (locked files) must fail the download instead
@@ -935,7 +968,13 @@ pub async fn steam_download_workshop_item(
             })
         };
         let install_flag = Arc::clone(&download_cancelled);
-        let installed = tokio::task::spawn_blocking(move || {
+        // The closure reports whether the swap actually happened (`Ok(true)`): a cancel
+        // arriving before `install_staged`'s rename aborts the retries with `Ok(false)`
+        // and the previous folder (if any) is untouched, while a cancel arriving during
+        // or after the rename completes the swap. The rollback below must remove the new
+        // folder only in the swapped case — treating both as "installed" would delete
+        // the previous good copy on an early cancel.
+        let installed = tokio::task::spawn_blocking(move || -> Result<bool, String> {
             if install_flag.load(Ordering::SeqCst) {
                 return Err(DOWNLOAD_CANCELLED.to_string());
             }
@@ -944,20 +983,36 @@ pub async fn steam_download_workshop_item(
                     "Download finished but the item has no readable project.json".to_string(),
                 );
             }
-            crate::commands::library::with_io_retry(|| {
+            let swapped = crate::commands::library::with_io_retry(|| {
                 if install_flag.load(Ordering::SeqCst) {
-                    // Abort remaining retries promptly; the flag check after the join
-                    // turns this into the cancelled outcome.
-                    return Ok(());
+                    // Abort remaining retries promptly (no swap performed); the flag
+                    // check after the join turns this into the cancelled outcome.
+                    return Ok(false);
                 }
-                install_staged(&staged, &target, &backup)
+                install_staged(&staged, &target, &backup).map(|()| true)
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+            Ok(swapped)
         })
         .await
         .map_err(|e| e.to_string())?;
+        // Undo a completed swap whenever cancellation is observed at any post-install
+        // checkpoint (after the join, after the tombstone clear, after the sync):
+        // leaving the new folder (and, after sync, its library row) behind would make a
+        // cancelled download succeed anyway. `install_staged` already removed the old
+        // folder's backup on success, so for a re-download this cannot restore the
+        // previous copy — the monitors are still reapplied (and simply keep showing
+        // photos if the item is gone).
+        let rollback_if_cancelled = |installed: &Result<bool, String>| {
+            download_cancelled.load(Ordering::SeqCst) && matches!(installed, Ok(true))
+        };
         if download_cancelled.load(Ordering::SeqCst) {
             cancel_watcher.abort();
+            if rollback_if_cancelled(&installed) {
+                let rollback_dir = out_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(rollback_dir))
+                    .await;
+            }
             crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
                 .await;
             return Err(DOWNLOAD_CANCELLED.to_string());
@@ -966,32 +1021,31 @@ pub async fn steam_download_workshop_item(
         // tombstone before syncing, or `sync_library` would filter the new item out.
         if installed.is_ok() {
             let target_dir = out_dir.to_string_lossy().into_owned();
-            if let Err(err) = db::remove_pending_delete_dir(&state.db.lock(), &target_dir) {
+            if let Err(err) =
+                crate::commands::library::clear_pending_delete_dir(&state.db.lock(), &target_dir)
+            {
                 tracing::warn!(
                     "downloaded {target_dir} but could not clear its pending-delete record: {err}"
                 );
             }
         }
-        if installed.is_ok() && download_cancelled.load(Ordering::SeqCst) {
-            // Cancelled after the install swap but before the (slow) sync: undo the
-            // install instead of leaving the new folder in the library. `install_staged`
-            // already removed the old folder's backup on success, so for a re-download
-            // this cannot restore the previous copy — the monitors are still reapplied
-            // (and simply keep showing photos if the item is gone).
+        let items = sync_library(&state).await;
+        if download_cancelled.load(Ordering::SeqCst) {
+            // Cancelled during the sync: roll the swap back (folder removed; the synced
+            // row then points at a missing folder and drops out of listings) *before*
+            // reapplying, so monitors are not restored onto the folder being removed.
             cancel_watcher.abort();
-            let rollback_dir = out_dir.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || std::fs::remove_dir_all(rollback_dir)).await;
+            if rollback_if_cancelled(&installed) {
+                let rollback_dir = out_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(rollback_dir))
+                    .await;
+            }
             crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
                 .await;
             return Err(DOWNLOAD_CANCELLED.to_string());
         }
-        let items = sync_library(&state).await;
         crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing).await;
         cancel_watcher.abort();
-        if download_cancelled.load(Ordering::SeqCst) {
-            return Err(DOWNLOAD_CANCELLED.to_string());
-        }
         installed?;
         let items = items?;
         if !items.iter().any(|w| w.wallpaper_id == wallpaper_id) {
@@ -1046,13 +1100,22 @@ pub async fn steam_cancel_download(
 /// `DepotDownloader -qr`: streams `steam-auth://qr-matrix`, saves and returns the account name.
 #[tauri::command]
 pub async fn steam_login_qr(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    // Login-start generation bump: this attempt's token supersedes any earlier in-flight
-    // sign-in, whose delayed save will then be rejected in `save_signed_in_account`.
-    let login_generation = state
-        .steam
-        .account_generation
-        .fetch_add(1, Ordering::SeqCst)
-        + 1;
+    // Login-start generation bump, under `login_gate` (mirroring the credentials path):
+    // bumping outside the gate let a bump land *during* a concurrent sign-out's
+    // gate-held clearing, after the sign-out's own bump — this attempt then looked newer
+    // than the sign-out and its delayed save resurrected the account being cleared.
+    // Under the gate the bump serializes either strictly before the sign-out (whose bump
+    // and clearing then supersede it) or strictly after it completed. The gate is dropped
+    // before `run_sidecar`, which takes it again for sign-in registration; a sign-out
+    // landing after that bumps again and the save-side re-check rejects this attempt.
+    let login_generation = {
+        let _gate = state.steam.login_gate.lock().await;
+        state
+            .steam
+            .account_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1
+    };
     let mut account = None;
     let run = run_sidecar(
         &state.steam,
@@ -1380,7 +1443,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
-        recover_install_leftovers(&root, &["live".to_string()]);
+        recover_install_leftovers(&root, |name| name == "live");
         assert!(
             root.join("lost").is_dir(),
             "a backup whose item vanished comes back"

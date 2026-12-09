@@ -38,14 +38,20 @@ pub async fn settings_update(
         // Registered first: a shortcut that is invalid or taken rejects the whole update.
         // Same-value saves still route through apply_hotkeys when orphaned shortcuts are
         // pending, so their retry (apply_hotkeys' first step) isn't skipped indefinitely.
-        if hotkeys_changed || crate::controls::has_orphaned_hotkeys() {
+        // During the updater install window registration is skipped entirely: the
+        // shutdown unregistered every shortcut on purpose, and re-arming them here would
+        // let a stray press respawn a host the installer is tearing down.
+        let updater_shutdown = crate::commands::updater::updater_shutdown_requested();
+        if !updater_shutdown && (hotkeys_changed || crate::controls::has_orphaned_hotkeys()) {
             crate::controls::apply_hotkeys(&app, &after.next_hotkey, &after.pause_hotkey)?;
         }
         // Rollback failures are reported, not just logged: the returned error must say when
         // the hotkeys/autostart could not be put back, or the caller believes the previous
         // state was fully restored when it was not.
         let restore_hotkeys = |app: &AppHandle| -> Result<(), String> {
-            if hotkeys_changed {
+            // Same gate as the forward registration above: a rollback during the
+            // updater window must not re-arm the shortcuts either.
+            if hotkeys_changed && !updater_shutdown {
                 crate::controls::apply_hotkeys(app, &before.next_hotkey, &before.pause_hotkey)
                     .map_err(|err| format!("could not restore the previous hotkeys: {err}"))
             } else {

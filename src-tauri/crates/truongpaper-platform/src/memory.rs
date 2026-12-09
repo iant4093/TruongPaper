@@ -37,16 +37,15 @@ pub fn resident_memory_bytes() -> anyhow::Result<u64> {
     let mut children: u64 = 0;
     let mut inaccessible = 0usize;
     let mut exited = 0usize;
-    let snapshot = process_snapshot()?;
-    let parents: Vec<(u32, u32)> = snapshot.iter().map(|e| (e.pid, e.parent_pid)).collect();
-    for pid in descendant_pids(&parents, me) {
-        // Identity captured at snapshot time; a recycled pid opened below must
-        // present the same creation time or it is a different process entirely.
-        let expected_created = snapshot
-            .iter()
-            .find(|e| e.pid == pid)
-            .map(|e| e.created_100ns)
-            .unwrap_or(0);
+    let mut unverified_identity = 0usize;
+    // Descendants only, with creation identities captured during the ToolHelp
+    // enumeration itself (see `process_snapshot`).
+    let snapshot = process_snapshot(me)?;
+    for entry in &snapshot {
+        let pid = entry.pid;
+        // Identity captured at enumeration time; a recycled pid opened below
+        // must present the same creation time or it is a different process.
+        let expected_created = entry.created_100ns;
         // SAFETY: the handle is closed below; a process that exited just fails to open.
         unsafe {
             let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -75,6 +74,15 @@ pub fn resident_memory_bytes() -> anyhow::Result<u64> {
                         continue;
                     }
                 }
+            } else {
+                // No identity was captured for this pid (0 = unavailable during
+                // enumeration, e.g. a protected process): skip the identity
+                // check explicitly rather than verifying a reopened handle
+                // against a value captured from that same reopened handle
+                // (which a pid recycled before capture would always pass).
+                // The reading is pid-only for this one descendant and is
+                // surfaced in the warning below.
+                unverified_identity += 1;
             }
             match working_set(h) {
                 Ok(bytes) => children += bytes,
@@ -89,14 +97,15 @@ pub fn resident_memory_bytes() -> anyhow::Result<u64> {
             let _ = CloseHandle(h);
         }
     }
-    if inaccessible > 0 {
+    if inaccessible > 0 || unverified_identity > 0 {
         // Per the existing contract a *snapshot*/own-process failure is a hard
         // error, but one unreadable descendant (e.g. elevated/protected) must not
         // fail the whole reading — surface it loudly instead of silently
         // under-reporting, and let the caller see the total is a floor.
         tracing::warn!(
             "resident memory: {inaccessible} descendant process(es) could not be read \
-             ({exited} already exited); total {total} is a lower bound",
+             ({exited} already exited, {unverified_identity} counted by pid alone \
+             without a captured creation identity); total {total} is a lower bound",
             total = own + children
         );
     }
@@ -144,17 +153,18 @@ unsafe fn process_creation_100ns(h: windows::Win32::Foundation::HANDLE) -> anyho
     Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
-/// Snapshot of every running process. A failed snapshot is an error, never an
-/// empty list: "no descendants found" and "could not look" must not be indistinguishable
-/// (the caller would silently under-report RAM).
+/// One ToolHelp pass collecting only `(pid, parent_pid)` pairs — no process
+/// opens. A failed snapshot is an error, never an empty list: "no descendants
+/// found" and "could not look" must not be indistinguishable (the caller would
+/// silently under-report RAM, and a truncated parent tree would silently drop
+/// whole descendant subtrees).
 #[cfg(target_os = "windows")]
-fn process_snapshot() -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
+fn enumerate_process_parents() -> anyhow::Result<Vec<(u32, u32)>> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     let mut out = Vec::new();
     // SAFETY: snapshot handle closed below; the entry carries its own size.
     unsafe {
@@ -168,13 +178,85 @@ fn process_snapshot() -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
         let mut failure: Option<windows::core::Error> = None;
         if first.is_ok() {
             loop {
-                // Capture the creation time now, while the snapshot entry is
-                // current: opening by pid later could hit a recycled pid, and
-                // this time is what the later open is verified against (0 =
-                // unreadable, e.g. a protected process; identity then falls
-                // back to the pid alone).
-                let created_100ns =
-                    match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
+                out.push((e.th32ProcessID, e.th32ParentProcessID));
+                match Process32NextW(snap, &mut e) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        // ERROR_NO_MORE_FILES is the normal end of the snapshot;
+                        // any other error is real and must propagate (treating it
+                        // as EOF would silently truncate the descendant tree).
+                        if GetLastError() == ERROR_NO_MORE_FILES {
+                            break;
+                        }
+                        failure = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        if let Some(err) = failure {
+            return Err(err.into());
+        }
+        first?;
+    }
+    Ok(out)
+}
+
+/// Snapshot entries for the descendants of `root` only, with each entry's
+/// creation identity captured *during* a ToolHelp enumeration pass.
+///
+/// Identity capture is deliberately two-pass and descendant-scoped:
+/// 1. a first pass collects the `(pid, parent)` tree (no opens) and the
+///    descendant set is computed from it — filtering first means the capture
+///    pass opens only descendants (a handful of pids), not every process on
+///    the system on every polling tick;
+/// 2. a second pass re-enumerates and, for descendant entries only, opens the
+///    pid *while its snapshot entry is current* to read its creation time
+///    (0 when unavailable, e.g. a protected process). Capturing there —
+///    rather than reopening pids later from a stored snapshot — keeps the
+///    capture as close to the snapshot entry as possible, so a pid recycled
+///    between snapshot and verification is caught by the caller comparing
+///    creation times instead of verifying a reopened handle against an
+///    identity captured from that same (recycled) process.
+#[cfg(target_os = "windows")]
+fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    let parents = enumerate_process_parents()?;
+    let descendants: std::collections::HashSet<u32> =
+        descendant_pids(&parents, root).into_iter().collect();
+    if descendants.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    // SAFETY: snapshot handle closed below; the entry carries its own size.
+    unsafe {
+        use windows::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES};
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let first = Process32FirstW(snap, &mut e);
+        let mut failure: Option<windows::core::Error> = None;
+        if first.is_ok() {
+            loop {
+                if descendants.contains(&e.th32ProcessID) {
+                    // Capture the creation time now, while this snapshot entry
+                    // is current (0 = unreadable; the caller then skips the
+                    // identity check explicitly for this entry).
+                    let created_100ns = match OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION,
+                        false,
+                        e.th32ProcessID,
+                    ) {
                         Ok(h) => {
                             let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
                             let _ = CloseHandle(h);
@@ -182,17 +264,15 @@ fn process_snapshot() -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
                         }
                         Err(_) => 0,
                     };
-                out.push(ProcessSnapshotEntry {
-                    pid: e.th32ProcessID,
-                    parent_pid: e.th32ParentProcessID,
-                    created_100ns,
-                });
+                    out.push(ProcessSnapshotEntry {
+                        pid: e.th32ProcessID,
+                        parent_pid: e.th32ParentProcessID,
+                        created_100ns,
+                    });
+                }
                 match Process32NextW(snap, &mut e) {
                     Ok(()) => {}
                     Err(err) => {
-                        // ERROR_NO_MORE_FILES is the normal end of the snapshot;
-                        // any other error is real and must propagate (treating it
-                        // as EOF would silently truncate the descendant tree).
                         if GetLastError() == ERROR_NO_MORE_FILES {
                             break;
                         }

@@ -43,6 +43,13 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     expect(evaluatePropertyCondition('   ', values)).toBe(true);
   });
 
+  it('fails open (true, no throw) for non-string conditions from malformed project.json', () => {
+    for (const condition of [42, 0, true, null, {}, [], ['enable_rain.value']]) {
+      expect(() => evaluatePropertyCondition(condition as unknown as string, values)).not.toThrow();
+      expect(evaluatePropertyCondition(condition as unknown as string, values)).toBe(true);
+    }
+  });
+
   it('evaluates boolean truthiness and negation (!)', () => {
     expect(evaluatePropertyCondition('enable_rain.value', values)).toBe(true);
     expect(evaluatePropertyCondition('!disable_particles.value', values)).toBe(true);
@@ -50,7 +57,7 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
   });
 
   it('treats the mixed WE bool encodings consistently (evaluator and checkbox)', () => {
-    const enc = { s0: '0', sf: 'false', s1: '1', st: 'true', n0: 0, n1: 1, bt: true, bf: false };
+    const enc = { s0: '0', sf: 'false', s1: '1', st: 'true', n0: 0, n1: 1, bt: true, bf: false, sp: ' True ', sf2: 'FALSE', s1p: ' 1 ', s0p: ' 0 ' };
     // Bare truthiness: string '0'/'false' are OFF despite being non-empty strings.
     expect(evaluatePropertyCondition('s0.value', enc)).toBe(false);
     expect(evaluatePropertyCondition('!s0.value', enc)).toBe(true);
@@ -66,6 +73,15 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     expect(evaluatePropertyCondition("s0.value == false", enc)).toBe(true);
     expect(evaluatePropertyCondition("bf.value == '0'", enc)).toBe(true);
     expect(evaluatePropertyCondition('n1.value == false', enc)).toBe(false);
+    // Trimmed/case-folded string bools (' True ', 'FALSE') normalize the same
+    // way in truthiness, equality, and the checkbox helper.
+    expect(evaluatePropertyCondition('sp.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('sf2.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('s1p.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('s0p.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition("sp.value == true", enc)).toBe(true);
+    expect(evaluatePropertyCondition("sf2.value == false", enc)).toBe(true);
+    expect(evaluatePropertyCondition("sp.value == 'true'", enc)).toBe(true);
     // The checkbox encoding helper agrees on every form.
     expect(propertyBoolValue('0')).toBe(false);
     expect(propertyBoolValue('false')).toBe(false);
@@ -75,6 +91,10 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     expect(propertyBoolValue('true')).toBe(true);
     expect(propertyBoolValue(1)).toBe(true);
     expect(propertyBoolValue(true)).toBe(true);
+    expect(propertyBoolValue(' True ')).toBe(true);
+    expect(propertyBoolValue('FALSE')).toBe(false);
+    expect(propertyBoolValue(' 1 ')).toBe(true);
+    expect(propertyBoolValue(' 0 ')).toBe(false);
     expect(propertyBoolValue(undefined)).toBe(false);
   });
 
@@ -178,10 +198,20 @@ describe('Import URL and slug parser', () => {
       '12345',
       // Steam link with an extra segment after the id.
       'steam://url/CommunityFilePage/2841928371/extra',
+      // Duplicate id params: only the FIRST counts, so a malformed first
+      // value is not rescued by a valid second one.
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=abc&id=2841928371',
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=12345&id=2841928371',
     ];
     for (const input of negatives) {
       expect(parseImportLink(input), input).toBeNull();
     }
+  });
+
+  it('accepts a valid steam://openurl wrapper around a Workshop link', () => {
+    expect(
+      parseImportLink('steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371')
+    ).toEqual({ kind: 'steam_workshop', workshopId: '2841928371' });
   });
 
   it('canonicalizes zero-padded Steam ids like the backend parser', () => {

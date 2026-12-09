@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page(authenticate = true) {
+function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   class Media extends EventTarget {
@@ -66,11 +66,12 @@ function page(authenticate = true) {
   class FakeAnimation {
     playState = 'running';
     playbackRate = 1;
+    constructor(readonly id?: string) {}
     pause() { this.playState = 'paused'; }
     play() { this.playState = 'running'; }
   }
   class FakeElement {
-    animate() { return new FakeAnimation(); }
+    animate(_keyframes?: unknown, options?: { id?: string }) { return new FakeAnimation(options?.id); }
   }
   class FakeAudioContext {
     state = 'running';
@@ -112,6 +113,31 @@ function page(authenticate = true) {
   const clock = { t: 0, now() { return this.t; } };
   const wall = { t: 1_700_000_000_000 };
   const date = { now: () => wall.t };
+  // Optional real-constructor sandbox members, fresh per page() call so the
+  // preload wrapping Event.prototype.timeStamp / replacing window.Date for
+  // this page cannot leak into another page's sandbox:
+  //  - realDate: window.Date is a genuine Date subclass whose static now()
+  //    reads the fake wall clock (the preload's FrozenDate branch);
+  //  - withEvent: a genuine Event-shaped class with a wrappable timeStamp
+  //    getter stamped from the fake performance clock.
+  let FakeDateClass: (new (...args: never[]) => Date) & { now: () => number } | undefined;
+  let FakeEventClass: (new (type: string, stamp: number) => { readonly type: string; readonly timeStamp: number }) | undefined;
+  if (opts.realDate) {
+    class FakeDate extends Date {
+      static now() { return wall.t; }
+      constructor(...args: unknown[]) { super(...(args as [number])); }
+    }
+    FakeDateClass = FakeDate as unknown as typeof FakeDateClass;
+    (win as unknown as Record<string, unknown>).Date = FakeDate;
+  }
+  if (opts.withEvent) {
+    class FakeEvent {
+      constructor(readonly type: string, private readonly stamp: number) {}
+      get timeStamp() { return this.stamp; }
+    }
+    FakeEventClass = FakeEvent as unknown as typeof FakeEventClass;
+    (win as unknown as Record<string, unknown>).Event = FakeEvent;
+  }
   const hostControls = ['__truongpaper_set_paused', '__truongpaper_set_volume', '__truongpaper_apply_web_adjustments'];
   // The sandbox window is a Proxy: the preload defines its host controls
   // non-writable/non-configurable (a wallpaper must not overwrite them),
@@ -134,7 +160,10 @@ function page(authenticate = true) {
       return value;
     },
   });
-  runInNewContext(preload, { window: sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, performance: clock, Date: date });
+  // rawWindow: hand the preload the plain win object (no Proxy descriptor
+  // rewriting), so non-writable/non-configurable host-control definitions
+  // land exactly as they would in a real webview.
+  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass });
   // Host controls are token-gated (the wallpaper's own scripts must not be able to
   // unpause/unmute themselves): authenticate like the Rust bridge does, then wrap the
   // controls so existing call sites keep their pre-token signatures. The raw
@@ -156,9 +185,9 @@ function page(authenticate = true) {
   // Tests drive the controls through the sandbox-window Proxy (which
   // prepends the host token); `raw` above bypasses it with explicit tokens.
   return {
-    win: sandboxWindow as unknown as typeof win, playing, idle, animation, reveal, AudioNode, root, clock, wall, date, timeout, interval,
+    win: (opts.rawWindow ? win : sandboxWindow) as unknown as typeof win, playing, idle, animation, reveal, AudioNode, root, clock, wall, date, timeout, interval,
     nativeRequest, nativeCancel, raw, hostToken, timerHandles, clearTimeoutNative, clearIntervalNative,
-    FakeElement, FakeAudioContext, FakeAnimation,
+    FakeElement, FakeAudioContext, FakeAnimation, FakeDateClass, FakeEventClass,
     latestTimer() {
       return [...timerHandles.entries()].at(-1) as [number, { cb: unknown; delay?: number; args: unknown[] }] | undefined;
     },
@@ -382,13 +411,19 @@ it('ignores host controls called without the host token (wallpaper self-unpause 
   expect(playing.playbackRate).toBe(2);
 });
 
-it('ignores host controls called with a null token before any host token is set', () => {
+it('ignores host controls called with a null token before any host token is set', async () => {
   const { raw, animation, playing } = page(false);
   // Pre-auth the stored token is null: a null-token call must never match it.
   (raw.__truongpaper_set_paused as (t: unknown, p: boolean) => void)(null, true);
   expect(animation.playState).toBe('running');
   (raw.__truongpaper_apply_web_adjustments as (t: unknown, a: Record<string, number>) => void)(null, { playbackSpeed: 2 });
   expect(playing.playbackRate).toBe(1);
+  // set_volume is gated the same way: a null token must not raise the
+  // (still zero) master volume. Track the media first so its level is synced.
+  await playing.play();
+  expect(playing.outputLevel()).toBe(0);
+  (raw.__truongpaper_set_volume as (t: unknown, v: number) => void)(null, 0.5);
+  expect(playing.outputLevel()).toBe(0);
 });
 
 it('keeps the reveal animation exempt when animationstart fires at rate 2', () => {
@@ -508,4 +543,201 @@ it('suspends contexts that connect while paused, bypasses offline rendering, ded
   expect(offlineNode.connect(offline.destination)).toBe(offline.destination);
   expect(offline.createGain).not.toHaveBeenCalled();
   expect(AudioNode.nativeConnect).toHaveBeenLastCalledWith(offline.destination);
+});
+
+it('freezes performance.now and Date.now during pause and resumes from the same offset (no jump)', () => {
+  const { win, clock, wall, date } = page();
+  const start = wall.t;
+  clock.t = 100;
+  wall.t = start + 100;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  clock.t = 600;
+  wall.t = start + 600;
+  expect(clock.now()).toBe(1100);
+  expect(date.now()).toBe(start + 1100);
+  // Pause, then let both real clocks run far ahead: the page clocks freeze.
+  win.__truongpaper_set_paused(true);
+  clock.t = 1600;
+  wall.t = start + 1600;
+  expect(clock.now()).toBe(1100);
+  expect(date.now()).toBe(start + 1100);
+  // Resume and advance a little: both clocks continue from the frozen
+  // values at the scaled rate — the paused stretch is not replayed.
+  win.__truongpaper_set_paused(false);
+  clock.t = 1700;
+  wall.t = start + 1700;
+  expect(clock.now()).toBe(1300);
+  expect(date.now()).toBe(start + 1300);
+});
+
+it('routes new Date() and Event.timeStamp through the scaled, frozen page clock', () => {
+  const p = page(true, { realDate: true, withEvent: true });
+  const { win, clock, wall } = p;
+  const WinDate = (win as unknown as { Date: (new (...args: never[]) => Date) & { now: () => number } }).Date;
+  const start = wall.t;
+  clock.t = 100;
+  wall.t = start + 100;
+  // No-argument construction joins the page clock; explicit args stay native.
+  expect(new WinDate().getTime()).toBe(start + 100);
+  expect(WinDate.now()).toBe(start + 100);
+  expect(new WinDate(0 as never).getTime()).toBe(0);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  clock.t = 600;
+  wall.t = start + 600;
+  expect(new WinDate().getTime()).toBe(start + 1100);
+  // An event stamped at raw performance time 600 reads as page time 1100.
+  const ev = new p.FakeEventClass!('ping', clock.t);
+  expect(ev.timeStamp).toBe(1100);
+  // While paused both the Date clock and event stamps freeze.
+  win.__truongpaper_set_paused(true);
+  clock.t = 1600;
+  wall.t = start + 1600;
+  expect(new WinDate().getTime()).toBe(start + 1100);
+  expect(new p.FakeEventClass!('ping', clock.t).timeStamp).toBe(1100);
+  win.__truongpaper_set_paused(false);
+  clock.t = 1700;
+  wall.t = start + 1700;
+  expect(new WinDate().getTime()).toBe(start + 1300);
+});
+
+it('defines host controls non-writable/non-configurable and locks the first host token (raw window)', () => {
+  const p = page(false, { rawWindow: true });
+  const rawWin = p.win as unknown as Record<string, unknown>;
+  for (const name of ['__truongpaper_set_paused', '__truongpaper_set_volume', '__truongpaper_apply_web_adjustments', '__truongpaper_set_host_token']) {
+    const desc = Object.getOwnPropertyDescriptor(rawWin, name);
+    expect(desc, name).toBeTruthy();
+    expect(desc!.writable, name).toBe(false);
+    expect(desc!.configurable, name).toBe(false);
+  }
+  // Assignment cannot replace a control (strict-mode TypeError on a
+  // non-writable property), and the original still governs.
+  const original = rawWin.__truongpaper_set_paused;
+  expect(() => { rawWin.__truongpaper_set_paused = () => {}; }).toThrow(TypeError);
+  expect(rawWin.__truongpaper_set_paused).toBe(original);
+  // First token wins: a second set_host_token is ignored, so controls
+  // authenticate only with the first token.
+  (rawWin.__truongpaper_set_host_token as (t: string) => void)('first-token');
+  (rawWin.__truongpaper_set_host_token as (t: string) => void)('second-token');
+  const { raw, animation } = p;
+  (raw.__truongpaper_set_paused as (t: string, paused: boolean) => void)('second-token', true);
+  expect(animation.playState).toBe('running');
+  (raw.__truongpaper_set_paused as (t: string, paused: boolean) => void)('first-token', true);
+  expect(animation.playState).toBe('paused');
+  (raw.__truongpaper_set_paused as (t: string, paused: boolean) => void)('first-token', false);
+  expect(animation.playState).toBe('running');
+});
+
+it('re-arms a pending timer with the exact remaining delay after pausing at nonzero elapsed', () => {
+  const p = page();
+  const { win, clock, clearTimeoutNative } = p;
+  const tick = vi.fn();
+  clock.t = 0;
+  win.setTimeout(tick, 1000);
+  const armed = p.latestTimer()!;
+  expect(armed[1].delay).toBe(1000);
+  // 400ms elapse, then pause: the native handle is cancelled, and time
+  // spent paused does not consume the timer.
+  clock.t = 400;
+  win.__truongpaper_set_paused(true);
+  expect(clearTimeoutNative).toHaveBeenCalledWith(armed[0]);
+  clock.t = 900;
+  win.__truongpaper_set_paused(false);
+  const rearmed = p.latestTimer()!;
+  expect(rearmed[0]).not.toBe(armed[0]);
+  expect(rearmed[1].delay).toBe(600);
+  p.fireTimerHandle(rearmed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+});
+
+it('fires a timer created while paused after resume with its remaining delay', () => {
+  const p = page();
+  const { win, clock, timeout } = p;
+  clock.t = 0;
+  win.__truongpaper_set_paused(true);
+  const tick = vi.fn();
+  win.setTimeout(tick, 800);
+  // No native timer is armed while paused.
+  expect(p.timerHandles.size).toBe(0);
+  clock.t = 5000;
+  win.__truongpaper_set_paused(false);
+  const rearmed = p.latestTimer()!;
+  expect(rearmed[1].delay).toBe(800);
+  expect(timeout.mock.calls.at(-1)![1]).toBe(800);
+  p.fireTimerHandle(rearmed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+});
+
+it('re-arms pending timers at the new rate when playback speed changes', () => {
+  const p = page();
+  const { win, clock, clearTimeoutNative } = p;
+  const tick = vi.fn();
+  clock.t = 0;
+  win.setTimeout(tick, 1000);
+  const armed = p.latestTimer()!;
+  expect(armed[1].delay).toBe(1000);
+  clock.t = 200;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  // The old native handle (armed for the old rate) is cancelled and the
+  // remaining 800 page-ms are re-armed at the new rate: exactly 400.
+  expect(clearTimeoutNative).toHaveBeenCalledWith(armed[0]);
+  const rearmed = p.latestTimer()!;
+  expect(rearmed[0]).not.toBe(armed[0]);
+  expect(rearmed[1].delay).toBe(400);
+  p.fireTimerHandle(rearmed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+});
+
+it('draws a frame requested while paused once playback resumes', () => {
+  const { win, frame } = page();
+  const draw = vi.fn();
+  win.__truongpaper_set_paused(true);
+  win.requestAnimationFrame(draw);
+  frame(100);
+  expect(draw).not.toHaveBeenCalled();
+  win.__truongpaper_set_paused(false);
+  frame(200);
+  expect(draw).toHaveBeenCalledExactlyOnceWith(200);
+});
+
+it('honours WAAPI ids: an animation created with the reveal id stays exempt while paused', () => {
+  const { win, FakeElement } = page();
+  win.__truongpaper_set_paused(true);
+  const element = new FakeElement();
+  const revealAnim = element.animate(undefined, { id: 'truongpaper-reveal' });
+  const other = element.animate(undefined, { id: 'my-anim' });
+  const plain = element.animate();
+  expect(revealAnim.id).toBe('truongpaper-reveal');
+  expect(revealAnim.playState).toBe('running');
+  expect(other.id).toBe('my-anim');
+  expect(other.playState).toBe('paused');
+  expect(plain.playState).toBe('paused');
+  // Resume plays the frozen WAAPI animations back; the reveal never stopped.
+  win.__truongpaper_set_paused(false);
+  expect(other.playState).toBe('running');
+  expect(plain.playState).toBe('running');
+  expect(revealAnim.playState).toBe('running');
+});
+
+it('calls interval handlers with window as this and re-arms even when the handler throws', () => {
+  const p = page();
+  const { win } = p;
+  let thisValue: unknown;
+  let calls = 0;
+  const handler = vi.fn(function (this: unknown) {
+    thisValue = this;
+    calls += 1;
+    if (calls === 1) throw new Error('boom');
+  });
+  win.setInterval(handler as () => void, 50);
+  const first = p.latestTimer()!;
+  expect(() => p.fireTimerHandle(first[0])).toThrow('boom');
+  expect(thisValue).toBe(win);
+  expect(handler).toHaveBeenCalledTimes(1);
+  // The throw did not kill the interval: a fresh native handle is armed and
+  // the next firing reaches the handler again.
+  const rearmed = p.latestTimer()!;
+  expect(rearmed[0]).not.toBe(first[0]);
+  p.fireTimerHandle(rearmed[0]);
+  expect(handler).toHaveBeenCalledTimes(2);
+  expect(thisValue).toBe(win);
 });

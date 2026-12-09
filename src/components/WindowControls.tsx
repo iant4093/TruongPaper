@@ -4,12 +4,21 @@
 // its native overlay title bar and shows neither.
 import React, { useLayoutEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { invoke } from '@tauri-apps/api/core';
 
 export const isWindowsPlatform = () => /Win/.test(navigator.platform);
 
 type AppWindow = ReturnType<typeof getCurrentWindow>;
 const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
   void fn(getCurrentWindow()).catch(() => {});
+};
+
+/** Close = hide only when the tray can bring Studio back; otherwise quit for real
+    (a tray-less Linux setup would strand a windowless process after hide()). */
+const closeStudio = async (w: AppWindow) => {
+  const reopenable = await invoke<boolean>('tray_is_reopenable').catch(() => true);
+  if (reopenable) await w.hide();
+  else await w.close();
 };
 
 const dot = (color: string): React.CSSProperties => ({
@@ -38,7 +47,7 @@ export const WindowControls: React.FC = () => {
   return (
     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
       {/* Closing the studio only hides it; TruongPaper keeps running in the menu bar / system tray. */}
-      <button type="button" aria-label="Hide window" title="Close (hide to tray)" style={dot('#ff5f57')} onClick={run((w) => w.hide())} />
+      <button type="button" aria-label="Hide window" title="Close (hide to tray)" style={dot('#ff5f57')} onClick={run(closeStudio)} />
       <button type="button" aria-label="Minimize window" title="Minimize" style={dot('#febc2e')} onClick={run((w) => w.minimize())} />
       <button type="button" aria-label={maximized === null ? 'Toggle window size' : maximized ? 'Restore window' : 'Maximize window'} title={maximized === null ? 'Window size' : maximized ? 'Restore Down' : 'Maximize'}
         style={dot('#28c840')} onClick={run(async (w) => { await w.toggleMaximize(); setMaximized(await w.isMaximized()); })} />
@@ -80,7 +89,7 @@ export const WindowsCaptionButtons: React.FC = () => {
       </button>
       {/* Closing the studio only hides it; TruongPaper keeps running in the system tray. */}
       <button type="button" className="caption-button caption-close" aria-label="Hide window" title="Close (hide to tray)"
-        onClick={run((w) => w.hide())}><Glyph kind="close" /></button>
+        onClick={run(closeStudio)}><Glyph kind="close" /></button>
     </div>
   );
 };

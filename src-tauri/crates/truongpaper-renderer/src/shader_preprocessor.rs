@@ -354,7 +354,6 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
     if frag_vec4_varyings.is_empty() {
         return vert_src.to_string();
     }
-    let widths = declared_vector_widths(vert_src);
 
     let mut upgraded_names: Vec<String> = Vec::new();
     let mut out_lines = Vec::new();
@@ -427,14 +426,25 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
             continue;
         }
 
-        // Bare (compound) assignments to an upgraded varying (anywhere a statement starts,
-        // not just at line start: compact `{ v_X = uv; }` shaders are common). The operator
-        // is parsed properly: a comparison (`v_TexCoord == x;`) must never be rewritten as
-        // an assignment, and `+=`/`*=` with a vec2 operand need the same widening.
-        out_lines.push(rewrite_linked_assignments(line, &upgraded_names, &widths));
+        // Bare (compound) assignments to an upgraded varying are rewritten in a second
+        // pass below, once every declaration upgrade is known.
+        out_lines.push(line.to_string());
     }
 
-    out_lines.join("\n")
+    // Recompute widths *after* the declaration upgrades: an assignment whose RHS reads
+    // another upgraded varying (`b = a;`) sees `a` at its new vec4 width, not the
+    // pre-upgrade vec2 the first snapshot recorded (which would wrap a vec4 RHS in
+    // `vec4(a, 0.0, 1.0)` — too many components).
+    let upgraded_src = out_lines.join("\n");
+    let mut widths = declared_vector_widths(&upgraded_src);
+    for name in &upgraded_names {
+        widths.insert(name.clone(), 4);
+    }
+    upgraded_src
+        .lines()
+        .map(|line| rewrite_linked_assignments(line, &upgraded_names, &widths))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Declared vector/scalar widths in `src` (line- and statement-scoped declarations,
@@ -500,20 +510,32 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
 fn widening_rhs_width(rhs: &str, var_name: &str, widths: &HashMap<String, usize>) -> Option<usize> {
     for (prefix, width) in [
         ("vec4(", 4),
+        ("float4(", 4),
+        ("int4(", 4),
+        ("uint4(", 4),
         ("CAST4(", 4),
         ("ivec4(", 4),
         ("uvec4(", 4),
         ("bvec4(", 4),
+        ("bool4(", 4),
         ("vec3(", 3),
+        ("float3(", 3),
+        ("int3(", 3),
+        ("uint3(", 3),
         ("CAST3(", 3),
         ("ivec3(", 3),
         ("uvec3(", 3),
         ("bvec3(", 3),
+        ("bool3(", 3),
         ("vec2(", 2),
+        ("float2(", 2),
+        ("int2(", 2),
+        ("uint2(", 2),
         ("CAST2(", 2),
         ("ivec2(", 2),
         ("uvec2(", 2),
         ("bvec2(", 2),
+        ("bool2(", 2),
     ] {
         if rhs.starts_with(prefix) {
             return Some(width);
@@ -548,6 +570,48 @@ fn widening_rhs_width(rhs: &str, var_name: &str, widths: &HashMap<String, usize>
         {
             return Some(swizzle.chars().count().min(4));
         }
+    }
+    // A trailing swizzle on a call/index/paren (`getPos().xyz`, `arr[i].xy`): the swizzle
+    // is the last thing in the RHS, so its length is the width (a call result has no
+    // declared width to look up).
+    if let Some(dot) = rhs.rfind('.') {
+        let swizzle = &rhs[dot + 1..];
+        let before_ok = rhs[..dot]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ')' || c == ']');
+        if before_ok
+            && (2..=4).contains(&swizzle.len())
+            && swizzle.chars().all(|c| "xyzwrgba".contains(c))
+        {
+            return Some(swizzle.len());
+        }
+    }
+    // A swizzled operand inside a larger expression (`tmp.xyz * scale`): the widest
+    // swizzle operand determines the result width (the other operands are scalars or the
+    // same width in the HLSL these shaders were written for).
+    let bytes = rhs.as_bytes();
+    let mut widest = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            let mut j = i + 1;
+            while j < bytes.len() && "xyzwrgba".contains(bytes[j] as char) {
+                j += 1;
+            }
+            let run = j - i - 1;
+            let terminated =
+                j >= bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+            if terminated && (2..=4).contains(&run) {
+                widest = widest.max(run);
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    if widest > 0 {
+        return Some(widest);
     }
     Some(2)
 }
@@ -586,10 +650,24 @@ fn rewrite_linked_assignments(
             if after_name
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '[')
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
             {
                 continue;
             }
+            // An indexed target of an upgraded varying array (`v_X[0] = rhs`): the whole
+            // `v_X[<index>]` is the LHS (a swizzle after the index stays excluded above
+            // only when it directly follows the name; `v_X[0].xy =` is not widened).
+            let target_len = if after_name.starts_with('[') {
+                match after_name.find(']') {
+                    Some(close) if !after_name[close + 1..].trim_start().starts_with('.') => {
+                        var_name.len() + close + 1
+                    }
+                    _ => continue,
+                }
+            } else {
+                var_name.len()
+            };
+            let after_name = &code[idx + target_len..];
             let before_trim = code[..idx].trim_end();
             let ends_else = before_trim.strip_suffix("else").is_none_or(|pre| {
                 pre.chars()
@@ -619,7 +697,7 @@ fn rewrite_linked_assignments(
             } else {
                 continue;
             };
-            let rhs_start = idx + var_name.len() + (after_name.len() - rest.len()) + op.len();
+            let rhs_start = idx + target_len + (after_name.len() - rest.len()) + op.len();
             // The statement ends at the first top-level `;`.
             let mut depth = 0i32;
             let mut semi = None;
@@ -662,7 +740,8 @@ fn rewrite_linked_assignments(
                 "*=" | "/=" => format!(", {}", vec!["1.0"; fillers].join(", ")),
                 _ => format!(", {}", vec!["0.0"; fillers].join(", ")),
             };
-            let replacement = format!("{var_name} {op} vec4({rhs}{suffix})");
+            let lhs = &code[idx..idx + target_len];
+            let replacement = format!("{lhs} {op} vec4({rhs}{suffix})");
             code = format!("{}{}{}", &code[..idx], replacement, &code[semi..]);
             search_from = idx + replacement.len();
             changed = true;
@@ -769,7 +848,8 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
     // (`texture(t,\n v_TexCoord)`) must still see its enclosing call (and the
     // preceding comma) from the earlier lines.
     let mut context = String::new();
-    for line in src.lines() {
+    let all_lines: Vec<&str> = src.lines().collect();
+    for (line_idx, line) in all_lines.iter().copied().enumerate() {
         let t = line.trim_start();
         if t.starts_with("varying") || t.starts_with("in ") || t.starts_with("//") {
             out.push_str(line);
@@ -788,12 +868,33 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                 .next_back()
                 .is_some_and(|c| is_ident(c) || c == '.');
             let word_end = !after.chars().next().is_some_and(is_ident);
-            let next = after.trim_start().chars().next();
+            // The following token may sit on a later line (`v_TexCoord\n * scale`):
+            // look ahead across blank/comment lines for the first significant char.
+            let next = after.trim_start().chars().next().or_else(|| {
+                all_lines[line_idx + 1..].iter().find_map(|l| {
+                    let t = l.trim_start();
+                    if t.is_empty() || t.starts_with("//") {
+                        None
+                    } else {
+                        t.chars().next()
+                    }
+                })
+            });
             let prev = before
                 .trim_end()
                 .chars()
                 .next_back()
                 .or_else(|| context.trim_end().chars().next_back());
+            // A compound assignment (`x += v_TexCoord`) reads as arithmetic too, but its
+            // preceding char is `=`; check the two-char operator on this line or the
+            // accumulated context.
+            let prev_compound = {
+                let b = before.trim_end();
+                let ctx = context.trim_end();
+                ["+=", "-=", "*=", "/=", "%="]
+                    .iter()
+                    .any(|op| b.ends_with(op) || (b.is_empty() && ctx.ends_with(op)))
+            };
             // `a - b` and unary minus both count; `a-- ` never occurs in shaders.
             let so_far = format!("{context}{consumed}{before}");
             // A bare `v_TexCoord` that forms (part of) a sampling call's UV argument must
@@ -803,7 +904,8 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             let sampled = matches!(prev, Some(',') | Some('('))
                 && matches!(next, Some(',') | Some(')'))
                 && inside_sample_call(&so_far);
-            let arithmetic = next.is_some_and(is_op) || prev.is_some_and(is_op) || sampled;
+            let arithmetic =
+                next.is_some_and(is_op) || prev.is_some_and(is_op) || prev_compound || sampled;
             consumed.push_str(before);
             consumed.push_str(NAME);
             if word_start && word_end && next != Some('.') && arithmetic {
@@ -825,7 +927,12 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
 /// and a `vec4`). For whole-statement assignments between two declared global vectors, adds the
 /// swizzle GLSL needs (`v_NoiseCoord = v_TexCoord.xy;`).
 pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
-    let mut widths: HashMap<String, usize> = HashMap::new();
+    // Local declarations count too (`vec2 d; d = wideVec;` inside a function), not just
+    // globals; the global parse below overlays (and wins for globals redeclared local).
+    let mut widths: HashMap<String, usize> = declared_vector_widths(src)
+        .into_iter()
+        .filter(|(_, w)| *w >= 1)
+        .collect();
     for line in src.lines() {
         let t = line.trim();
         let decl = ["varying ", "uniform ", "in ", "out ", "attribute "]
@@ -1632,30 +1739,187 @@ pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
 /// emitted before the body, so a macro length must be both looked up here and
 /// re-emitted before the block (see [`upgrade_to_naga_glsl450`]).
 fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
-    let mut out: HashMap<String, usize> = HashMap::new();
+    // Raw `#define NAME <expr>` bodies first (the whole remainder, not just the first
+    // token — `(16 * 2)` used to record 16), then constant-fold simple arithmetic.
+    let mut raw: HashMap<String, String> = HashMap::new();
     for src in sources {
         for line in src.lines() {
             let Some(rest) = line.trim().strip_prefix("#define") else {
                 continue;
             };
             let mut parts = rest.split_whitespace();
-            let (Some(name), Some(value)) = (parts.next(), parts.next()) else {
-                continue;
-            };
+            let Some(name) = parts.next() else { continue };
             if !is_valid_define_name(name) {
                 continue;
             }
-            let value = value
+            let expr = rest[name.len()..]
+                .split("//")
+                .next()
+                .unwrap_or("")
                 .trim()
-                .trim_matches(|c| c == '(' || c == ')' || c == ';');
-            if let Ok(n) = value.parse::<i64>() {
-                if n >= 0 {
-                    out.entry(name.to_string()).or_insert(n as usize);
-                }
+                .trim_end_matches(';')
+                .trim();
+            if !expr.is_empty() {
+                raw.entry(name.to_string()).or_insert(expr.to_string());
             }
         }
     }
+    let mut out: HashMap<String, usize> = HashMap::new();
+    // Iterate to a fixpoint so defines used before their own definition still resolve.
+    for _ in 0..raw.len() {
+        let mut progress = false;
+        for (name, expr) in &raw {
+            if out.contains_key(name) {
+                continue;
+            }
+            if let Some(v) = eval_int_expr(expr, &out) {
+                if v >= 0 {
+                    out.insert(name.clone(), v as usize);
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
     out
+}
+
+/// Evaluates a simple integer constant expression (`16 * 2 + 1`, `(N)`, `-3`) over
+/// literals and already-resolved defines. `None` for anything else (calls, floats,
+/// unknown identifiers, division by zero).
+fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
+    struct P<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+        defines: &'a HashMap<String, usize>,
+    }
+    impl P<'_> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len() && (self.bytes[self.pos] as char).is_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.bytes.get(self.pos).copied()
+        }
+        fn expr(&mut self) -> Option<i64> {
+            let mut lhs = self.term()?;
+            loop {
+                match self.peek() {
+                    Some(b'+') => {
+                        self.pos += 1;
+                        lhs = lhs.checked_add(self.term()?)?;
+                    }
+                    Some(b'-') => {
+                        self.pos += 1;
+                        lhs = lhs.checked_sub(self.term()?)?;
+                    }
+                    _ => return Some(lhs),
+                }
+            }
+        }
+        fn term(&mut self) -> Option<i64> {
+            let mut lhs = self.factor()?;
+            loop {
+                match self.peek() {
+                    Some(b'*') => {
+                        self.pos += 1;
+                        lhs = lhs.checked_mul(self.factor()?)?;
+                    }
+                    Some(b'/') => {
+                        self.pos += 1;
+                        let rhs = self.factor()?;
+                        if rhs == 0 {
+                            return None;
+                        }
+                        lhs /= rhs;
+                    }
+                    Some(b'%') => {
+                        self.pos += 1;
+                        let rhs = self.factor()?;
+                        if rhs == 0 {
+                            return None;
+                        }
+                        lhs %= rhs;
+                    }
+                    _ => return Some(lhs),
+                }
+            }
+        }
+        fn factor(&mut self) -> Option<i64> {
+            match self.peek()? {
+                b'(' => {
+                    self.pos += 1;
+                    let v = self.expr()?;
+                    if self.peek()? != b')' {
+                        return None;
+                    }
+                    self.pos += 1;
+                    Some(v)
+                }
+                b'-' => {
+                    self.pos += 1;
+                    self.factor()?.checked_neg()
+                }
+                b'+' => {
+                    self.pos += 1;
+                    self.factor()
+                }
+                b'0'..=b'9' => {
+                    let start = self.pos;
+                    // Hex literals (`0x10`) are integer constants too.
+                    if self.bytes[self.pos..].starts_with(b"0x")
+                        || self.bytes[self.pos..].starts_with(b"0X")
+                    {
+                        self.pos += 2;
+                        while self.pos < self.bytes.len()
+                            && (self.bytes[self.pos] as char).is_ascii_hexdigit()
+                        {
+                            self.pos += 1;
+                        }
+                        let s = std::str::from_utf8(&self.bytes[start + 2..self.pos]).ok()?;
+                        return i64::from_str_radix(s, 16).ok();
+                    }
+                    while self.pos < self.bytes.len()
+                        && (self.bytes[self.pos] as char).is_ascii_digit()
+                    {
+                        self.pos += 1;
+                    }
+                    std::str::from_utf8(&self.bytes[start..self.pos])
+                        .ok()?
+                        .parse::<i64>()
+                        .ok()
+                }
+                b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                    let start = self.pos;
+                    while self.pos < self.bytes.len()
+                        && ((self.bytes[self.pos] as char).is_ascii_alphanumeric()
+                            || self.bytes[self.pos] == b'_')
+                    {
+                        self.pos += 1;
+                    }
+                    let name = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+                    // A following `(` is a call, not a define value.
+                    if self.peek() == Some(b'(') {
+                        return None;
+                    }
+                    self.defines.get(name).map(|v| *v as i64)
+                }
+                _ => None,
+            }
+        }
+    }
+    let mut p = P {
+        bytes: expr.as_bytes(),
+        pos: 0,
+        defines,
+    };
+    let v = p.expr()?;
+    p.skip_ws();
+    (p.pos == p.bytes.len()).then_some(v)
 }
 
 fn upgrade_to_naga_glsl450(
@@ -1875,11 +2139,27 @@ fn upgrade_to_naga_glsl450(
                     // at (set 1, binding N + 8); a macro re-combines them at every use site.
                     // Grouped declarators emit one pair per name, and the slot is matched on
                     // the exact name (`g_Texture10` must not alias slot 1 via substring).
+                    let mut emitted_samplers: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
                     for segment in split_top_level_commas(sampler_decl) {
-                        let name = segment.trim().trim_end_matches(';').trim();
-                        if name.is_empty() {
+                        // An array declaration (`sampler2D g_Texture0[2]`) is emitted under
+                        // its base name only: the base slot carries element 0's binding
+                        // (per-element bindings for indexed uses are not modelled), so a
+                        // bare `g_Texture0` samples element 0 and `g_Texture0[0]` still
+                        // expands through the macro. Reflection strips `[..]` the same way.
+                        let name = segment
+                            .trim()
+                            .trim_end_matches(';')
+                            .trim()
+                            .split('[')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if name.is_empty() || !emitted_samplers.insert(name.clone()) {
                             continue;
                         }
+                        let name = name.as_str();
                         let slot = (0..8)
                             .find(|s| name == format!("g_Texture{s}"))
                             .map(|s| s as u32)

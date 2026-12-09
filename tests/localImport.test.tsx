@@ -102,6 +102,18 @@ it('reports failures through onError when the caller provides one', async () => 
   expect(status.mock.calls.map((c) => String(c[0]))).not.toContain('That folder has no project.json.');
 });
 
+it('reports a rejected file dialog through onError, not as a status message', async () => {
+  const status = vi.fn();
+  const onError = vi.fn();
+  openMock.mockRejectedValue(new Error('Dialog unavailable'));
+  render(<LocalImport onStatus={status} onError={onError} />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
+  expect(onError).toHaveBeenCalledWith('Dialog unavailable');
+  expect(status.mock.calls.map((c) => String(c[0]))).not.toContain('Dialog unavailable');
+  expect(invokeMock).not.toHaveBeenCalled();
+});
+
 it('surfaces import failures as an error toast through the production WorkshopImport caller', async () => {
   useFeedback.setState({ toasts: [] });
   openMock.mockResolvedValue('/bad');

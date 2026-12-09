@@ -113,6 +113,22 @@ describe('store → invoke() contract', () => {
     expect(invokeMock.mock.calls[0]).toEqual([cmd, expectedArgs]);
   });
 
+  it.each([
+    ['rotateNextPhoto', ['M1'], 'photo_rotate_next', { monitorId: 'M1' }],
+    ['setPhotoFilter', ['albums', true], 'photo_set_filter', { mode: 'albums', featuredOnly: true }],
+    ['setPhotoFavorite', ['p1', true], 'photo_set_favorite', { photoId: 'p1', favorite: true }],
+    ['blacklistAndSkipPhoto', ['p1'], 'photo_blacklist_and_skip', { photoId: 'p1' }],
+    ['setCacheLimit', [500], 'photo_set_cache_limit', { maxBytes: 500 }],
+    ['clearPhotoCache', [], 'photo_clear_cache', undefined],
+    ['resetPhotoHistory', ['a'], 'photo_reset_history', { albumSlug: 'a' }],
+  ] as const)('%s refreshes the photo status after its command', async (action, args, cmd, expectedArgs) => {
+    const fn = useAppStore.getState()[action] as (...a: unknown[]) => Promise<unknown>;
+    await fn(...args);
+    // The action's own command first, then the photo-status refresh that
+    // brings the queue/history/cache counters back in sync.
+    expect(calls()).toEqual([[cmd, expectedArgs], ['photo_get_status', undefined]]);
+  });
+
   it('PropertyInspector local updates do not invoke the backend', () => {
     useAppStore.setState({ wallpapers: [{ wallpaperId: 'w', userProperties: {}, adjustments: {} } as never] });
     useAppStore.getState().setLocalWallpaperProperty('w', 'k', true);
@@ -236,6 +252,27 @@ describe('store → invoke() contract', () => {
     releaseFirst();
     await expect(first).rejects.toThrow('older write failed');
     expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'high' });
+  });
+
+  it('ignores settings://changed events while a settings write is in flight', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') { await writeGate; return null; }
+      if (cmd === 'settings_get') return { fpsCap: 42, qualityPreset: 'backend' };
+      return null;
+    });
+    const write = useAppStore.getState().updateSettings({ fpsCap: 99 } as never);
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 99 });
+    // A cross-window settings event landing mid-write must not flicker the
+    // optimistic value: the write's own re-read publishes the final state.
+    listeners.get('settings://changed')!({ payload: { fpsCap: 111, qualityPreset: 'event' } });
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 99 });
+    releaseWrite();
+    await write;
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 42, qualityPreset: 'backend' });
   });
 
   it('a failed workshop download rejects without any restart or refresh invoke', async () => {
@@ -390,6 +427,31 @@ describe('shared display selection', () => {
     expect(emitMock).not.toHaveBeenCalled();
     // The originating window also receives its own event: a no-op.
     listeners.get('ui://selected-monitor')!({ payload: { monitorId: 'M3' } });
+    expect(emitMock).not.toHaveBeenCalled();
+  });
+
+  it('applies a newer-seq selected-monitor event and ignores stale or equal seqs', async () => {
+    const { emit } = await import('@tauri-apps/api/event');
+    const emitMock = vi.mocked(emit);
+    await useAppStore.getState().initAppListeners();
+    emitMock.mockClear();
+    useAppStore.getState().selectMonitor('M2');
+    const seq = (emitMock.mock.calls.find(([event]) => event === 'ui://selected-monitor')?.[1] as { seq: number }).seq;
+    emitMock.mockClear();
+    const handler = listeners.get('ui://selected-monitor')!;
+    // A newer seq applies (without echoing a fresh event back out).
+    handler({ payload: { monitorId: 'M3', seq: seq + 1 } });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M3');
+    expect(emitMock).not.toHaveBeenCalled();
+    // A stale seq (and an equal one) must not revert the newer selection:
+    // deleting the seq guard would let a late-arriving older event win.
+    handler({ payload: { monitorId: 'M4', seq } });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M3');
+    handler({ payload: { monitorId: 'M5', seq: seq + 1 } });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M3');
+    // The next newer seq applies again.
+    handler({ payload: { monitorId: 'M6', seq: seq + 2 } });
+    expect(useAppStore.getState().selectedMonitorId).toBe('M6');
     expect(emitMock).not.toHaveBeenCalled();
   });
 

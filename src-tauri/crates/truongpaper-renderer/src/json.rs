@@ -89,7 +89,9 @@ impl Value {
                 Some(*n as i64)
             }
             // Exact from the lexeme (the f64 may have rounded past 2^53).
-            Value::BigNumber(_, lexeme) => lexeme.parse::<i64>().ok(),
+            Value::BigNumber(_, lexeme) => {
+                lexeme_to_i128(lexeme).and_then(|v| i64::try_from(v).ok())
+            }
             _ => None,
         }
     }
@@ -102,7 +104,9 @@ impl Value {
             {
                 Some(*n as u64)
             }
-            Value::BigNumber(_, lexeme) => lexeme.parse::<u64>().ok(),
+            Value::BigNumber(_, lexeme) => {
+                lexeme_to_i128(lexeme).and_then(|v| u64::try_from(v).ok())
+            }
             _ => None,
         }
     }
@@ -143,6 +147,59 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_json_string())
     }
+}
+
+/// Exact integer value of a JSON number lexeme (plain, fraction or exponent form),
+/// when it is integral and fits in `i128`. `None` for non-integral values and for
+/// magnitudes beyond `i128` (which are certainly beyond `i64`/`u64` too).
+fn lexeme_to_i128(lexeme: &str) -> Option<i128> {
+    let (sign, rest) = match lexeme.strip_prefix('-') {
+        Some(r) => (-1i128, r),
+        None => (1i128, lexeme.strip_prefix('+').unwrap_or(lexeme)),
+    };
+    let (mantissa, exp) = match rest.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (rest, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits: String = format!("{int_part}{frac_part}");
+    let exp10 = exp.checked_sub(frac_part.len() as i32)?;
+    // Strip leading zeros; an all-zero mantissa is exactly 0 regardless of exponent.
+    let trimmed: String = digits.trim_start_matches('0').to_string();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    digits = trimmed;
+    if exp10 >= 0 {
+        let zeros = exp10 as usize;
+        // i128 holds at most 39 significant digits; more is out of range either way.
+        if digits.len() + zeros > 39 {
+            return None;
+        }
+        for _ in 0..zeros {
+            digits.push('0');
+        }
+    } else {
+        let need = (-exp10) as usize;
+        if need >= digits.len() {
+            return None;
+        }
+        if !digits[digits.len() - need..].bytes().all(|b| b == b'0') {
+            return None;
+        }
+        digits.truncate(digits.len() - need);
+    }
+    let magnitude: i128 = digits.parse().ok()?;
+    Some(sign * magnitude)
 }
 
 fn write_value(out: &mut String, v: &Value) {
@@ -460,11 +517,17 @@ impl Parser<'_> {
         let parsed: Result<f64, _> = s.parse();
         match parsed {
             Ok(v) if v.is_finite() => {
-                // Plain integers beyond 2^53 are not exact in f64: keep the lexeme.
+                // Integers beyond 2^53 are not exact in f64: keep the lexeme. That
+                // covers plain integers (digit count/compare, sign included) and
+                // exponent/fraction forms whose integral value reaches 2^53
+                // (`9007199254740993e0`, `9.007199254740992e15`).
                 let digits = s.strip_prefix('-').unwrap_or(s);
-                let beyond_safe = !s.contains(['.', 'e', 'E'])
+                let plain_beyond = !s.contains(['.', 'e', 'E'])
                     && (digits.len() > 16 || (digits.len() == 16 && digits > "9007199254740992"));
-                if beyond_safe {
+                let form_beyond = s.contains(['.', 'e', 'E'])
+                    && v.fract() == 0.0
+                    && v.abs() >= 9_007_199_254_740_992.0;
+                if plain_beyond || form_beyond {
                     Ok(Value::BigNumber(v, s.to_string()))
                 } else {
                     Ok(Value::Number(v))
@@ -526,6 +589,29 @@ mod tests {
         assert_eq!(arr[1].as_i64(), Some(-9_007_199_254_740_993));
         assert_eq!(arr[2].as_i64(), Some(9_007_199_254_740_992));
         assert_eq!(arr[0].as_f64(), Some(9_007_199_254_740_992.0));
+        assert_eq!(Value::parse(&out).unwrap(), v);
+    }
+
+    #[test]
+    fn exponent_form_big_integers_keep_their_lexeme() {
+        // Integral exponent/fraction forms beyond 2^53 round-trip verbatim and convert
+        // exactly (including the negative side and beyond-i64 magnitudes).
+        let v =
+            Value::parse("[9007199254740993e0,-9007199254740993.0,1e20,9999999999999999999999]")
+                .unwrap();
+        let out = v.to_json_string();
+        assert_eq!(
+            out,
+            "[9007199254740993e0,-9007199254740993.0,1e20,9999999999999999999999]"
+        );
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr[0].as_i64(), Some(9_007_199_254_740_993));
+        assert_eq!(arr[1].as_i64(), Some(-9_007_199_254_740_993));
+        assert_eq!(arr[1].as_u64(), None);
+        assert_eq!(arr[2].as_i64(), None); // 1e20 > i64::MAX
+        assert_eq!(arr[2].as_u64(), None); // 1e20 > u64::MAX too
+        assert_eq!(arr[3].as_i64(), None);
+        assert_eq!(arr[3].as_u64(), None);
         assert_eq!(Value::parse(&out).unwrap(), v);
     }
 

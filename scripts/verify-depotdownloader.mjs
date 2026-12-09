@@ -18,8 +18,10 @@
 //    truncated (its entitlements blobs still contribute, see below) and the
 //    fields codesign must rewrite (the LC_CODE_SIGNATURE load command and
 //    the __LINKEDIT segment sizing) zeroed — but only after those fields
-//    are validated against the image's own segment layout and the
-//    signature blob's offset, so tampering hidden in them fails closed — and
+//    are validated against the image's own segment layout (page congruence,
+//    bounds, no segment overlap, symtab/dyld-info ranges inside __LINKEDIT)
+//    and the signature blob's offset, so tampering hidden in them fails
+//    closed — and
 //    (2) pass `codesign --verify --strict`. Both the verified source and the
 //    packaged copy must satisfy machoCodeHash, and a signed image's
 //    signature must end exactly at EOF (no trailing bytes can hide there).
@@ -38,11 +40,25 @@
 // Tauri CLI selects target/<triple>/release, and a bare run after a native
 // build uses target/release — never a guessed directory mixed with a pin
 // from a different triple.
+//
+// Check-then-exec: the packaged file is read exactly once (through an open
+// fd, with an fstat inode/size/mtime recheck around the read), hashed from
+// those bytes, and only a private temp copy of the verified bytes (created
+// O_EXCL in a 0700 mkdtemp directory, re-hashed before use) is ever
+// codesign-checked or executed — never the packaged path itself, so swapping
+// the packaged file after the digest gate cannot change what runs.
+// Residual: there is no portable fd-exec on macOS/Windows, so in the window
+// between the temp copy's re-hash and spawnSync a same-user process that can
+// write the temp directory could still replace the copy; on Linux
+// /proc/self/fd/N would close even that. The threat model here (a tampered
+// or corrupted release artifact, not a hostile same-user process) is fully
+// covered.
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertFileSha256, hostTargetTriple, pinForTarget, sha256Bytes, sha256File } from './depotdownloader-pins.mjs';
+import { hostTargetTriple, pinForTarget, sha256Bytes } from './depotdownloader-pins.mjs';
 
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const isMac = process.platform === 'darwin';
@@ -65,12 +81,23 @@ const binary = isMac
 if (!existsSync(binary)) throw new Error(`Bundled downloader is missing: ${binary}`);
 
 // 1. Provenance: the sidecar source that Tauri copied into the bundle must
-//    match the pinned extracted-executable digest.
+//    match the pinned extracted-executable digest. The source is read once
+//    and that same buffer feeds both the digest check and (on macOS) the
+//    Mach-O code-hash comparison below, so the two gates cannot observe
+//    different bytes of a file swapped between reads.
 const sourceBinary = join(root, 'src-tauri', 'bin', `DepotDownloader-${target}${isWindows ? '.exe' : ''}`);
 if (!existsSync(sourceBinary)) {
   throw new Error(`[depotdownloader] Bundled sidecar source is missing: ${sourceBinary} (run: npm run bundle:depotdownloader)`);
 }
-assertFileSha256(sourceBinary, pin.exeSha256, 'bundled DepotDownloader sidecar source');
+const sourceBytes = readFileSync(sourceBinary);
+const sourceDigest = sha256Bytes(sourceBytes);
+if (sourceDigest !== pin.exeSha256) {
+  throw new Error(
+    `[depotdownloader] SHA-256 mismatch for bundled DepotDownloader sidecar source (${sourceBinary}):\n` +
+      `  expected ${pin.exeSha256}\n  got      ${sourceDigest}\n` +
+      'Refusing to use or execute this binary. Delete the file and re-run the bundler.',
+  );
+}
 
 /**
  * SHA-256 of a thin 64-bit Mach-O image with everything `codesign` rewrites
@@ -97,6 +124,8 @@ function machoThinHash(bytes) {
   const ncmds = bytes.readUInt32LE(16);
   const sizeofcmds = bytes.readUInt32LE(20);
   if (32 + sizeofcmds > bytes.length) fail('truncated load commands');
+  // Page size by CPU type: arm64 macOS uses 16 KiB pages, x86_64 uses 4 KiB.
+  const pageSize = bytes.readUInt32LE(4) === 0x0100000c ? 0x4000 : 0x1000; // CPU_TYPE_ARM64
   const copy = Buffer.from(bytes);
   /** @type {{ off: number, size: number } | null} */
   let signature = null;
@@ -104,6 +133,14 @@ function machoThinHash(bytes) {
   let linkedit = null;
   /** @type {Array<{ name: string, fileoff: number, filesize: number }>} */
   const segments = [];
+  // File ranges that must live inside __LINKEDIT (symtab, dyld info, ...):
+  // codesign preserves them when it re-signs, so a tampered offset that the
+  // zeroing below would otherwise hide is still caught on both images.
+  /** @type {Array<{ label: string, off: number, size: number }>} */
+  const linkeditRanges = [];
+  const addLinkeditRange = (/** @type {string} */ label, /** @type {number} */ off, /** @type {number} */ size) => {
+    if (off !== 0 || size !== 0) linkeditRanges.push({ label, off, size });
+  };
   let offset = 32;
   for (let i = 0; i < ncmds; i += 1) {
     if (offset + 8 > 32 + sizeofcmds) fail('load command overruns the header');
@@ -135,6 +172,26 @@ function machoThinHash(bytes) {
       const drsSize = copy.readUInt32LE(offset + 12);
       copy.fill(0, offset + 8, offset + 16);
       if (drsOff + drsSize <= copy.length) copy.fill(0, drsOff, drsOff + drsSize);
+      addLinkeditRange('LC_DYLIB_CODE_SIGN_DRS', drsOff, drsSize);
+    } else if (cmd === 0x2) { // LC_SYMTAB {symoff, nsyms, stroff, strsize}; nlist_64 entries are 16 bytes
+      if (cmdsize < 24) fail('LC_SYMTAB is too small for its fields');
+      addLinkeditRange('LC_SYMTAB symbols', copy.readUInt32LE(offset + 8), copy.readUInt32LE(offset + 12) * 16);
+      addLinkeditRange('LC_SYMTAB strings', copy.readUInt32LE(offset + 16), copy.readUInt32LE(offset + 20));
+    } else if (cmd === 0xb) { // LC_DYSYMTAB: indirectsymoff@+56, nindirectsyms@+60 (uint32 entries)
+      if (cmdsize < 64) fail('LC_DYSYMTAB is too small for its fields');
+      addLinkeditRange('LC_DYSYMTAB indirect symbols', copy.readUInt32LE(offset + 56), copy.readUInt32LE(offset + 60) * 4);
+    } else if (cmd === 0x22 || cmd === 0x80000022) { // LC_DYLD_INFO{,_ONLY}: five {off,size} pairs
+      if (cmdsize < 48) fail('LC_DYLD_INFO is too small for its fields');
+      const fields = ['rebase', 'bind', 'weak bind', 'lazy bind', 'export trie'];
+      fields.forEach((field, i) => {
+        addLinkeditRange(`dyld info ${field}`, copy.readUInt32LE(offset + 8 + i * 8), copy.readUInt32LE(offset + 12 + i * 8));
+      });
+    } else if (cmd === 0x26 || cmd === 0x29 || cmd === 0x2e || cmd === 0x80000033 || cmd === 0x80000034) {
+      // linkedit_data_command {dataoff, datasize}: LC_FUNCTION_STARTS,
+      // LC_DATA_IN_CODE, LC_LINKER_OPTIMIZATION_HINT, LC_DYLD_EXPORTS_TRIE,
+      // LC_DYLD_CHAINED_FIXUPS.
+      if (cmdsize < 16) fail('linkedit data command is too small for its fields');
+      addLinkeditRange('linkedit data command', copy.readUInt32LE(offset + 8), copy.readUInt32LE(offset + 12));
     }
     offset += cmdsize;
   }
@@ -145,8 +202,8 @@ function machoThinHash(bytes) {
     if (linkedit.vmsize < linkedit.filesize) {
       fail(`__LINKEDIT vmsize ${linkedit.vmsize} is smaller than its filesize ${linkedit.filesize}`);
     }
-    if (((linkedit.vmaddr - linkedit.fileoff) % 0x1000) !== 0) {
-      fail(`__LINKEDIT vmaddr ${linkedit.vmaddr} is not page-congruent with fileoff ${linkedit.fileoff}`);
+    if ((((linkedit.vmaddr - linkedit.fileoff) % pageSize) + pageSize) % pageSize !== 0) {
+      fail(`__LINKEDIT vmaddr ${linkedit.vmaddr} is not page-congruent with fileoff ${linkedit.fileoff} (page size ${pageSize})`);
     }
     if (linkedit.fileoff + linkedit.filesize > bytes.length) {
       fail(`__LINKEDIT ends at ${linkedit.fileoff + linkedit.filesize}, past the ${bytes.length}-byte file`);
@@ -154,6 +211,9 @@ function machoThinHash(bytes) {
     if (signature) {
       if (linkedit.fileoff > signature.off) {
         fail(`signature starts at ${signature.off}, before __LINKEDIT (fileoff ${linkedit.fileoff})`);
+      }
+      if (signature.off + signature.size > linkedit.fileoff + linkedit.filesize) {
+        fail(`signature ends at ${signature.off + signature.size}, past __LINKEDIT (ends ${linkedit.fileoff + linkedit.filesize})`);
       }
       if (linkedit.fileoff + linkedit.filesize !== bytes.length) {
         fail(`__LINKEDIT ends at ${linkedit.fileoff + linkedit.filesize}, file is ${bytes.length} bytes (signature must end the segment at EOF)`);
@@ -172,6 +232,26 @@ function machoThinHash(bytes) {
     }
     if (linkedit && seg.fileoff + seg.filesize > linkedit.fileoff) {
       fail(`segment ${seg.name} runs into __LINKEDIT at ${linkedit.fileoff}`);
+    }
+  }
+  // No two segments' file ranges may overlap (zero-filesize segments such as
+  // PAGEZERO occupy no file bytes and cannot overlap anything).
+  const fileSegments = segments
+    .filter((seg) => seg.filesize > 0)
+    .sort((a, b) => a.fileoff - b.fileoff);
+  for (let i = 1; i < fileSegments.length; i += 1) {
+    const prev = fileSegments[i - 1];
+    const seg = fileSegments[i];
+    if (seg.fileoff < prev.fileoff + prev.filesize) {
+      fail(`segments ${prev.name} and ${seg.name} overlap in the file (${seg.name} starts at ${seg.fileoff}, ${prev.name} ends at ${prev.fileoff + prev.filesize})`);
+    }
+  }
+  // Every symtab/dyld-info/linkedit-data range must lie inside __LINKEDIT.
+  for (const range of linkeditRanges) {
+    if (!linkedit) {
+      fail(`${range.label} at ${range.off} (${range.size} bytes) in an image without a __LINKEDIT segment`);
+    } else if (range.off < linkedit.fileoff || range.off + range.size > linkedit.fileoff + linkedit.filesize || range.off + range.size > bytes.length) {
+      fail(`${range.label} range ${range.off}..${range.off + range.size} lies outside __LINKEDIT (${linkedit.fileoff}..${linkedit.fileoff + linkedit.filesize})`);
     }
   }
   if (signature) {
@@ -244,39 +324,86 @@ function machoCodeHash(bytes) {
   return machoThinHash(bytes);
 }
 
-// 2. Packaged copy: exact digest where the copy is byte-for-byte (Windows);
-//    on macOS the packaged bytes must bind to the verified source (see the
-//    header note) on top of a strict codesign verification.
-const packagedDigest = sha256File(binary);
-if (packagedDigest !== pin.exeSha256) {
-  if (isWindows) {
-    assertFileSha256(binary, pin.exeSha256, 'packaged DepotDownloader executable'); // throws with details
+// 2. Packaged copy: read once through an open fd (fstat inode/size/mtime
+//    must be identical before and after the read, so the hashed bytes are
+//    one consistent snapshot of one file), then gate on those bytes: exact
+//    digest where the copy is byte-for-byte (Windows); on macOS the packaged
+//    bytes must bind to the verified source (see the header note) on top of
+//    a strict codesign verification.
+const packagedFd = openSync(binary, 'r');
+let packagedBytes;
+try {
+  const before = fstatSync(packagedFd);
+  const buf = Buffer.alloc(before.size);
+  let readOff = 0;
+  while (readOff < buf.length) {
+    const readCount = readSync(packagedFd, buf, readOff, buf.length - readOff, readOff);
+    if (readCount <= 0) break;
+    readOff += readCount;
   }
-  const codesign = spawnSync('codesign', ['--verify', '--strict', binary], { encoding: 'utf8' });
-  if (codesign.status !== 0) {
-    throw new Error(
-      `[depotdownloader] Packaged downloader digest mismatch (expected ${pin.exeSha256}, got ${packagedDigest}) ` +
-        `and codesign verification failed: ${(codesign.stderr ?? '').trim() || codesign.error?.message || 'unknown error'}`,
-    );
+  const after = fstatSync(packagedFd);
+  if (
+    readOff !== buf.length
+    || after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size
+    || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs
+  ) {
+    throw new Error(`[depotdownloader] Packaged downloader changed while it was being read (${binary}); refusing to execute it.`);
   }
-  const packagedCodeHash = machoCodeHash(readFileSync(binary));
-  const sourceCodeHash = machoCodeHash(readFileSync(sourceBinary));
-  if (packagedCodeHash !== sourceCodeHash) {
-    throw new Error(
-      `[depotdownloader] Packaged downloader code differs from the pinned source ` +
-        `(packaged Mach-O hash ${packagedCodeHash}, source Mach-O hash ${sourceCodeHash}, ` +
-        `packaged digest ${packagedDigest}, pin ${pin.exeSha256}). Refusing to execute it.`,
-    );
-  }
-  console.warn(
-    `[depotdownloader] Packaged macOS downloader digest ${packagedDigest} differs from the pinned download ` +
-      `${pin.exeSha256} (expected after ad-hoc signing); packaged code hash matches the verified source ` +
-      `and codesign --verify passed.`,
-  );
+  packagedBytes = buf;
+} finally {
+  closeSync(packagedFd);
 }
+const packagedDigest = sha256Bytes(packagedBytes);
 
-// Only now — after every digest gate above — may the binary be executed.
-const result = spawnSync(binary, ['-help'], { encoding: 'utf8', timeout: 20000 });
+// The only bytes ever codesign-checked or executed are a private temp copy
+// of the verified snapshot above (O_EXCL create in a 0700 mkdtemp dir,
+// re-hashed before use), never the packaged path whose digest was taken
+// from a separate earlier read.
+const verifyDir = mkdtempSync(join(tmpdir(), 'truongpaper-depotdownloader-verify-'));
+const execBinary = join(verifyDir, isWindows ? 'DepotDownloader.exe' : 'DepotDownloader');
+let result;
+try {
+  writeFileSync(execBinary, packagedBytes, { flag: 'wx', mode: 0o755 });
+  if (sha256Bytes(readFileSync(execBinary)) !== packagedDigest) {
+    throw new Error('[depotdownloader] Verified temp copy of the packaged downloader does not match the hashed bytes; refusing to execute it.');
+  }
+  if (packagedDigest !== pin.exeSha256) {
+    if (isWindows) {
+      throw new Error(
+        `[depotdownloader] SHA-256 mismatch for packaged DepotDownloader executable (${binary}):\n` +
+          `  expected ${pin.exeSha256}\n  got      ${packagedDigest}\n` +
+          'Refusing to use or execute this binary. Delete the file and re-run the bundler.',
+      );
+    }
+    const codesign = spawnSync('codesign', ['--verify', '--strict', execBinary], { encoding: 'utf8' });
+    if (codesign.status !== 0) {
+      throw new Error(
+        `[depotdownloader] Packaged downloader digest mismatch (expected ${pin.exeSha256}, got ${packagedDigest}) ` +
+          `and codesign verification failed: ${(codesign.stderr ?? '').trim() || codesign.error?.message || 'unknown error'}`,
+      );
+    }
+    const packagedCodeHash = machoCodeHash(packagedBytes);
+    const sourceCodeHash = machoCodeHash(sourceBytes);
+    if (packagedCodeHash !== sourceCodeHash) {
+      throw new Error(
+        `[depotdownloader] Packaged downloader code differs from the pinned source ` +
+          `(packaged Mach-O hash ${packagedCodeHash}, source Mach-O hash ${sourceCodeHash}, ` +
+          `packaged digest ${packagedDigest}, pin ${pin.exeSha256}). Refusing to execute it.`,
+      );
+    }
+    console.warn(
+      `[depotdownloader] Packaged macOS downloader digest ${packagedDigest} differs from the pinned download ` +
+        `${pin.exeSha256} (expected after ad-hoc signing); packaged code hash matches the verified source ` +
+        `and codesign --verify passed.`,
+    );
+  }
+
+  // Only now — after every digest gate above — may the binary be executed,
+  // and only the verified temp copy of it.
+  result = spawnSync(execBinary, ['-help'], { encoding: 'utf8', timeout: 20000 });
+} finally {
+  rmSync(verifyDir, { recursive: true, force: true });
+}
 const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
 if (result.status !== 1 || !output.includes('Error: -app not specified!')) {
   throw new Error(`Bundled downloader failed its startup check (exit ${result.status}, signal ${result.signal}): ${result.error?.message ?? output.slice(0, 1000)}`);

@@ -244,6 +244,7 @@ pub fn next_wallpaper(app: &AppHandle) {
 }
 
 pub async fn next_wallpaper_now(app: &AppHandle) -> Result<(), String> {
+    crate::commands::updater::ensure_not_updater_shutdown()?;
     let monitors = live_monitors(app);
     let target = pick_target_monitor(
         selected_monitor().as_deref(),
@@ -254,6 +255,72 @@ pub async fn next_wallpaper_now(app: &AppHandle) -> Result<(), String> {
     .cloned()
     .ok_or("No display is connected")?;
     next_on_monitor(app, &target.id).await
+}
+
+/// Whether a playlist item can actually be shown right now. The Workshop check
+/// hashes Application executables and runs via `workshop_playable_async`
+/// (`spawn_blocking` inside `commands/monitor.rs`), never on this async task.
+async fn playlist_item_playable_now(state: &AppState, item: &crate::models::PlaylistItem) -> bool {
+    match item {
+        crate::models::PlaylistItem::PhotoApiDraw => true,
+        crate::models::PlaylistItem::Workshop { wallpaper_id } => {
+            crate::commands::monitor::workshop_playable_async(state, wallpaper_id).await
+        }
+    }
+}
+
+/// Whether the scheduler's forced-Next path will advance `playlist` from the raw
+/// persisted index.
+///
+/// Mirrors the scheduler exactly, using the persisted position as the accessible
+/// mirror of its in-memory schedule index: `rotation_action` wraps the raw index
+/// (`playlist_index % len`) and searches forward for the first mode-allowed *and
+/// playable* item, whether or not the raw item itself is allowed/playable — a
+/// persisted index pointing at a since-removed/untrusted item therefore still
+/// advances (wrap to the playable item), rather than falling back to the first
+/// playable item overall and reporting a dead Next. With no persisted position the
+/// schedule is seeded with the first allowed+playable item (its creation fallback),
+/// and the advance searches from there. The unchanged-single-Workshop rule also
+/// compares against the raw index, exactly as `rotation_action` does.
+async fn forced_next_can_advance(
+    state: &AppState,
+    playlist: &crate::models::Playlist,
+    persisted: Option<usize>,
+) -> bool {
+    let len = playlist.items.len();
+    if len == 0 {
+        return false;
+    }
+    let (search_from, unchanged_index) = match persisted {
+        Some(raw) => (raw % len, raw),
+        None => {
+            let Some(first) =
+                crate::commands::monitor::first_playable_playlist_index_async(state, playlist)
+                    .await
+            else {
+                return false;
+            };
+            (first, first)
+        }
+    };
+    let mut next = None;
+    for step in 1..=len {
+        let idx = (search_from + step) % len;
+        let item = &playlist.items[idx];
+        if crate::scheduler::playlist_item_allowed(playlist.mode, item)
+            && playlist_item_playable_now(state, item).await
+        {
+            next = Some(idx);
+            break;
+        }
+    }
+    next.is_some_and(|next| {
+        !(next == unchanged_index
+            && matches!(
+                playlist.items.get(next),
+                Some(crate::models::PlaylistItem::Workshop { .. })
+            ))
+    })
 }
 
 /// Next photo, or next playlist item, on one display.
@@ -278,62 +345,27 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             // Validate first: the scheduler silently drops a next-request it cannot advance
             // (missing/empty playlist, no allowed item, single unchanged Workshop item), so
             // report that here instead of success.
-            let conn = state.db.lock();
-            let playlist = crate::db::get_playlist(&conn, playlist_id.as_str())?;
-            let current = crate::db::load_playlist_positions(&conn)?
-                .get(monitor_id)
-                .filter(|(id, _)| id.as_str() == playlist_id.as_str())
-                .map(|(_, index)| *index);
-            drop(conn);
+            // One lock scope for both reads: the guard ends here, well before
+            // the await below (a `MutexGuard` held across an await would make
+            // this future non-`Send`).
+            let (playlist, current) = {
+                let conn = state.db.lock();
+                let playlist = crate::db::get_playlist(&conn, playlist_id.as_str())?;
+                let current = crate::db::load_playlist_positions(&conn)?
+                    .get(monitor_id)
+                    .filter(|(id, _)| id.as_str() == playlist_id.as_str())
+                    .map(|(_, index)| *index);
+                (playlist, current)
+            };
             let Some(playlist) = playlist else {
                 return Err("This playlist has nothing to advance".into());
             };
-            // Seed exactly like the scheduler: the persisted position only counts
-            // when it is mode-allowed *and playable* (the scheduler's in-memory
-            // position is local to its loop task and not accessible here; the
-            // persisted position it mirrors is the accessible equivalent), and the
-            // fallback is the first allowed+playable item, not first-allowed.
-            let current = current
-                .filter(|index| {
-                    playlist.items.get(*index).is_some_and(|item| {
-                        crate::scheduler::playlist_item_allowed(playlist.mode, item)
-                            && match item {
-                                crate::models::PlaylistItem::PhotoApiDraw => true,
-                                crate::models::PlaylistItem::Workshop { wallpaper_id } => {
-                                    crate::commands::monitor::workshop_playable(
-                                        &state,
-                                        wallpaper_id,
-                                    )
-                                }
-                            }
-                    })
-                })
-                .or_else(|| {
-                    crate::commands::monitor::first_playable_playlist_index(&state, &playlist)
-                })
-                .unwrap_or(0);
-            // Mirror the scheduler's advance exactly: the next mode-allowed *and playable*
-            // item (installed/readable/OS-supported/trusted), wrapping. `Ok` must mean the
-            // scheduler will actually show a new item, not merely that some allowed item
-            // exists (e.g. a Workshop item that is no longer playable).
-            let len = playlist.items.len();
-            let next = (1..=len).map(|step| (current + step) % len).find(|&idx| {
-                let item = &playlist.items[idx];
-                crate::scheduler::playlist_item_allowed(playlist.mode, item)
-                    && match item {
-                        crate::models::PlaylistItem::PhotoApiDraw => true,
-                        crate::models::PlaylistItem::Workshop { wallpaper_id } => {
-                            crate::commands::monitor::workshop_playable(&state, wallpaper_id)
-                        }
-                    }
-            });
-            let can_advance = next.is_some_and(|next| {
-                !(next == current
-                    && matches!(
-                        playlist.items.get(next),
-                        Some(crate::models::PlaylistItem::Workshop { .. })
-                    ))
-            });
+            // The playability simulation hashes Application executables; it runs
+            // through the async helpers in `commands/monitor.rs` (each check on a
+            // blocking worker), never synchronously on this async task.
+            // `next_on_monitor` is async — its callers are the `playback_next`
+            // command and `next_wallpaper_now`.
+            let can_advance = forced_next_can_advance(&state, &playlist, current).await;
             if !can_advance {
                 return Err("This playlist has nothing to advance".into());
             }
@@ -350,6 +382,7 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
 /// Studio and menu bar "Next": the next photo or playlist item on `monitor_id`.
 #[tauri::command]
 pub async fn playback_next(app: AppHandle, monitor_id: String) -> Result<(), String> {
+    crate::commands::updater::ensure_not_updater_shutdown()?;
     next_on_monitor(&app, &monitor_id).await
 }
 
@@ -401,10 +434,42 @@ static REGISTERED: Mutex<Registered> = parking_lot::const_mutex(Registered {
 /// a change would otherwise freeze the app).
 static APPLYING: Mutex<()> = parking_lot::const_mutex(());
 
-/// Shortcuts the OS still has registered but `REGISTERED` no longer tracks (an `unregister`
-/// failed during a swap). They swallow the keypress and route nowhere, so they are retried
-/// at the start of the next [`apply_hotkeys`] instead of being forgotten.
-static ORPHANED: Mutex<Vec<Shortcut>> = parking_lot::const_mutex(Vec::new());
+/// Why an orphaned shortcut is in [`ORPHANED`]: the two kinds need opposite retries.
+/// `StillRegistered` (a failed `unregister` left it OS-registered, swallowing
+/// keypresses) is retried by unregistering. `NotRegistered` (a failed *re-register*
+/// during a rollback restore left it not registered at all, and untracked) must
+/// instead be *registered* again when wanted — unregistering it would never bring
+/// the hotkey back — and simply forgotten when no longer wanted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrphanKind {
+    StillRegistered,
+    NotRegistered,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OrphanedShortcut {
+    shortcut: Shortcut,
+    kind: OrphanKind,
+}
+
+/// Shortcuts `REGISTERED` no longer tracks (see [`OrphanKind`]). Retried at the
+/// start of the next [`apply_hotkeys`] instead of being forgotten.
+static ORPHANED: Mutex<Vec<OrphanedShortcut>> = parking_lot::const_mutex(Vec::new());
+
+/// `(still-registered zombie, not-registered)` orphan counts, for error reporting.
+fn orphan_kind_counts() -> (usize, usize) {
+    let orphans = ORPHANED.lock();
+    (
+        orphans
+            .iter()
+            .filter(|o| o.kind == OrphanKind::StillRegistered)
+            .count(),
+        orphans
+            .iter()
+            .filter(|o| o.kind == OrphanKind::NotRegistered)
+            .count(),
+    )
+}
 
 /// Whether failed-unregister shortcuts are waiting for their next retry. The settings
 /// command uses this to route same-value saves through [`apply_hotkeys`] (whose first
@@ -476,9 +541,18 @@ pub fn on_shortcut(app: &AppHandle, shortcut: &Shortcut, state: ShortcutState) {
 
 /// Records `shortcut` in [`ORPHANED`] (once), for retry at the next swap.
 fn track_orphan(shortcut: Shortcut) {
+    track_orphan_kind(shortcut, OrphanKind::StillRegistered);
+}
+
+/// Like [`track_orphan`], for a shortcut a failed re-register left *not* OS-registered.
+fn track_orphan_not_registered(shortcut: Shortcut) {
+    track_orphan_kind(shortcut, OrphanKind::NotRegistered);
+}
+
+fn track_orphan_kind(shortcut: Shortcut, kind: OrphanKind) {
     let mut orphans = ORPHANED.lock();
-    if !orphans.contains(&shortcut) {
-        orphans.push(shortcut);
+    if !orphans.iter().any(|o| o.shortcut == shortcut) {
+        orphans.push(OrphanedShortcut { shortcut, kind });
     }
 }
 
@@ -510,18 +584,28 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
             }
         }
     };
-    // Retry orphans before every early return below (invalid/duplicate wanted), so a
-    // same-value or rejected apply still gets the retry instead of skipping it. The
-    // settings command only calls this when a hotkey changed, so this is also the
-    // retry a same-value re-save would get if it reached here at all.
+    // Retry still-registered zombies before every early return below
+    // (invalid/duplicate wanted), so a same-value or rejected apply still gets
+    // the retry instead of skipping it. The settings command only calls this
+    // when a hotkey changed, so this is also the retry a same-value re-save
+    // would get if it reached here at all. Not-registered orphans are left in
+    // place here: their retry (register-if-wanted, else forget) needs the
+    // parsed wanted set below, and an invalid wanted set keeps them pending.
     {
         let mut orphans = ORPHANED.lock();
         let pending = std::mem::take(&mut *orphans);
-        for shortcut in pending {
-            if !unregister(shortcut) {
-                orphans.push(shortcut);
+        let mut kept = Vec::new();
+        for orphan in pending {
+            match orphan.kind {
+                OrphanKind::StillRegistered => {
+                    if !unregister(orphan.shortcut) {
+                        kept.push(orphan);
+                    }
+                }
+                OrphanKind::NotRegistered => kept.push(orphan),
             }
         }
+        *orphans = kept;
     }
     let wanted = Registered {
         next: parse_accelerator(next)?,
@@ -529,6 +613,45 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
     };
     if wanted.next.is_some() && wanted.next == wanted.pause {
         return Err("Next and Pause cannot use the same shortcut".into());
+    }
+    // Retry not-registered orphans against the wanted set: one that is wanted
+    // again is registered now (and recorded in `already_registered` so the
+    // commit loop below does not register it twice — the failed-restore slot
+    // was cleared from `REGISTERED`, so the release loop below will not touch
+    // it); one that is no longer wanted is simply forgotten, since nothing is
+    // OS-registered for it. A failed re-register stays tracked for next time.
+    let mut already_registered: Vec<Shortcut> = Vec::new();
+    {
+        let mut orphans = ORPHANED.lock();
+        let pending = std::mem::take(&mut *orphans);
+        let mut kept = Vec::new();
+        for orphan in pending {
+            match orphan.kind {
+                OrphanKind::StillRegistered => kept.push(orphan),
+                OrphanKind::NotRegistered => {
+                    let is_wanted = Some(orphan.shortcut) == wanted.next
+                        || Some(orphan.shortcut) == wanted.pause;
+                    if !is_wanted {
+                        tracing::debug!(
+                            "hotkey {:?} was a not-registered orphan that is no longer wanted; forgetting it",
+                            orphan.shortcut
+                        );
+                        continue;
+                    }
+                    match manager.register(orphan.shortcut) {
+                        Ok(()) => already_registered.push(orphan.shortcut),
+                        Err(err) => {
+                            tracing::warn!(
+                                "could not re-register orphaned hotkey {:?} ({err}); it stays tracked for the next swap",
+                                orphan.shortcut
+                            );
+                            kept.push(orphan);
+                        }
+                    }
+                }
+            }
+        }
+        *orphans = kept;
     }
     let previous = REGISTERED.lock().clone();
     // Publish the wanted mapping first: a press delivered during the swap is then either
@@ -561,8 +684,11 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                         "could not restore hotkey {s:?} after an aborted swap ({err}); it is no longer registered"
                     );
                     // Tracked (not silently dropped) so the next swap retries it;
-                    // it is also removed from the restored mapping below.
-                    track_orphan(s);
+                    // it is also removed from the restored mapping below. It is
+                    // *not* OS-registered (the register just failed), so it is
+                    // tracked as a not-registered orphan: the retry registers it
+                    // again when wanted instead of unregister-only.
+                    track_orphan_not_registered(s);
                     failed_restores.push(s);
                     if restored.next == Some(s) {
                         restored.next = None;
@@ -573,13 +699,21 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 }
             }
             *REGISTERED.lock() = restored;
+            // A wanted orphan re-registered by the retry above is not part of
+            // the restored mapping: unregister it (tracking a zombie if that
+            // fails) so the aborted swap does not strand it OS-registered.
+            for s in &already_registered {
+                if !unregister(*s) {
+                    track_orphan(*s);
+                }
+            }
             return Err(if failed_restores.is_empty() {
                 format!(
                     "Could not release the previous hotkey '{shortcut:?}'; your previous hotkeys stay in effect"
                 )
             } else {
                 format!(
-                    "Could not release the previous hotkey '{shortcut:?}'; your previous hotkeys could not be fully restored — {} failed to re-register and {} no longer active (tracked as orphaned for retry on the next hotkey change)",
+                    "Could not release the previous hotkey '{shortcut:?}'; your previous hotkeys could not be fully restored — {} failed to re-register and {} no longer active (tracked as not-registered orphaned; re-registered on the next hotkey change if still wanted)",
                     failed_restores
                         .iter()
                         .map(|s| format!("{s:?}"))
@@ -604,6 +738,12 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
         ("Pause / Resume", pause, wanted.pause),
     ] {
         let Some(shortcut) = shortcut else { continue };
+        // A wanted not-registered orphan was already registered by the retry
+        // above; registering it again would fail as a duplicate.
+        if already_registered.contains(&shortcut) {
+            done.push(shortcut);
+            continue;
+        }
         match manager.register(shortcut) {
             Ok(()) => done.push(shortcut),
             Err(err) => {
@@ -623,12 +763,41 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 for s in [previous.next, previous.pause].into_iter().flatten() {
                     match manager.register(s) {
                         Ok(()) => restored_shortcuts.push(s),
-                        Err(e) => rollback_errors.push(e.to_string()),
+                        Err(e) => {
+                            // Not re-registered and (below) not tracked as active:
+                            // track it as a not-registered orphan so the next swap
+                            // re-registers it when wanted, instead of losing it.
+                            track_orphan_not_registered(s);
+                            rollback_errors.push(e.to_string());
+                        }
                     }
                 }
                 if rollback_errors.is_empty() {
                     *REGISTERED.lock() = previous;
-                    return Err(original);
+                    // Even with the previous hotkeys restored, an earlier step of
+                    // this swap may have left a shortcut OS-registered but
+                    // untracked (a failed unregister of a partially registered
+                    // wanted shortcut above). Say so instead of reporting only
+                    // the original rejection: it still swallows its keypress.
+                    let zombies: Vec<Shortcut> = ORPHANED
+                        .lock()
+                        .iter()
+                        .filter(|o| o.kind == OrphanKind::StillRegistered)
+                        .map(|o| o.shortcut)
+                        .collect();
+                    return Err(if zombies.is_empty() {
+                        original
+                    } else {
+                        format!(
+                            "{original}; additionally {} shortcut(s) could not be unregistered and remain registered with the OS untracked (orphaned, still swallowing their keypress; retried on the next hotkey change): {}",
+                            zombies.len(),
+                            zombies
+                                .iter()
+                                .map(|s| format!("{s:?}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    });
                 }
                 // Partial rollback: any previous shortcut that did re-register is still
                 // OS-hooked. Unregister those instead of resetting the tracking to empty
@@ -638,19 +807,35 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                         track_orphan(s);
                     }
                 }
+                // `REGISTERED` consistency: the restored shortcuts were just
+                // unregistered above (zombies tracked if that failed) and the
+                // failed ones tracked as not-registered orphans, so nothing is
+                // tracked as active — the empty mapping is accurate.
                 *REGISTERED.lock() = Registered::default();
-                let orphaned = ORPHANED.lock().len();
-                return Err(if orphaned == 0 {
+                let (zombies, not_registered) = orphan_kind_counts();
+                return Err(if zombies == 0 && not_registered == 0 {
                     format!(
                         "{original}; additionally the previous hotkeys could not be restored ({}), so no global hotkeys are active now",
                         rollback_errors.join("; ")
                     )
                 } else {
-                    // Orphans are still OS-registered (and swallow their keypress),
-                    // so "none active" would be false: none are *tracked* as active,
-                    // and the orphans are retried on the next hotkey change.
+                    // Still-registered orphans swallow their keypress, so "none
+                    // active" would be false for them: none are *tracked* as
+                    // active. Not-registered orphans are not OS-registered at
+                    // all and are re-registered on the next change if wanted.
+                    let mut detail = String::new();
+                    if zombies > 0 {
+                        detail.push_str(&format!(
+                            "; {zombies} shortcut(s) remain registered with the OS untracked (orphaned, still swallowing their keypress) and will be retried (unregistered) on the next hotkey change"
+                        ));
+                    }
+                    if not_registered > 0 {
+                        detail.push_str(&format!(
+                            "; {not_registered} previous shortcut(s) could not be re-registered and are not registered (tracked as not-registered orphaned; re-registered on the next hotkey change if still wanted)"
+                        ));
+                    }
                     format!(
-                        "{original}; additionally the previous hotkeys could not be restored ({}), so no global hotkeys are tracked as active now; {orphaned} shortcut(s) remain registered with the OS untracked (orphaned, still swallowing their keypress) and will be retried on the next hotkey change",
+                        "{original}; additionally the previous hotkeys could not be restored ({}), so no global hotkeys are tracked as active now{detail}",
                         rollback_errors.join("; ")
                     )
                 });
@@ -661,7 +846,7 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
     // orphan — drop it so the next swap does not try to unregister a live hotkey.
     {
         let mut orphans = ORPHANED.lock();
-        orphans.retain(|s| Some(*s) != wanted.next && Some(*s) != wanted.pause);
+        orphans.retain(|o| Some(o.shortcut) != wanted.next && Some(o.shortcut) != wanted.pause);
     }
     Ok(())
 }
@@ -887,5 +1072,85 @@ mod tests {
         assert_eq!(host.monitor_volume("B"), 0.0);
         assert_eq!(host.monitor_volume("A"), 0.5);
         assert_eq!(host.monitor_volume("unseen"), 1.0);
+    }
+
+    #[tokio::test]
+    async fn forced_next_simulation_mirrors_the_scheduler_raw_index() {
+        use crate::models::{Playlist, PlaylistItem, PlaylistMode};
+        let conn = test_db();
+        let dir =
+            std::env::temp_dir().join(format!("truongpaper-controls-{}", crate::db::new_id("t")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("project.json"),
+            r#"{"title":"T","type":"scene","file":"scene.json"}"#,
+        )
+        .unwrap();
+        // One playable (installed/readable scene) and one missing Workshop item.
+        conn.execute(
+            "INSERT INTO wallpaper_configs (wallpaper_id, title, wallpaper_type, install_dir, updated_at)
+             VALUES ('workshop:ok', 'OK', 'scene', ?1, 1)",
+            [dir.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let state = AppState::new(conn, std::env::temp_dir(), reqwest::Client::new());
+        let workshop = |id: &str| PlaylistItem::Workshop {
+            wallpaper_id: id.into(),
+        };
+        let mk = |items: Vec<PlaylistItem>| Playlist {
+            playlist_id: "p".into(),
+            name: "P".into(),
+            mode: PlaylistMode::Mixed,
+            interval_seconds: 0,
+            items,
+            transition: None,
+        };
+        let results = {
+            let pair = mk(vec![workshop("workshop:ok"), workshop("workshop:missing")]);
+            (
+                // Raw index points at the unplayable item: the scheduler wraps
+                // from it and advances to the playable item — not a dead Next.
+                forced_next_can_advance(&state, &pair, Some(1)).await,
+                // Raw index is the only playable Workshop item: unchanged, dead.
+                forced_next_can_advance(&state, &pair, Some(0)).await,
+                // No persisted position seeds the first playable item: dead.
+                forced_next_can_advance(&state, &pair, None).await,
+                // Raw index wraps before searching, and the unchanged rule
+                // compares against the raw (unwrapped) index.
+                forced_next_can_advance(&state, &pair, Some(99)).await,
+                // Photo draws always advance (redraw), even wrapping to self.
+                forced_next_can_advance(
+                    &state,
+                    &mk(vec![
+                        PlaylistItem::PhotoApiDraw,
+                        workshop("workshop:missing"),
+                    ]),
+                    Some(1),
+                )
+                .await,
+                forced_next_can_advance(&state, &mk(vec![]), Some(0)).await,
+            )
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(results, (true, false, false, true, true, false));
+    }
+
+    #[test]
+    fn orphan_tracking_distinguishes_registered_from_not_registered() {
+        let (zombies_before, not_registered_before) = orphan_kind_counts();
+        let zombie = parse_accelerator("CmdOrCtrl+Alt+F23").unwrap().unwrap();
+        let missing = parse_accelerator("CmdOrCtrl+Alt+F24").unwrap().unwrap();
+        track_orphan(zombie);
+        track_orphan_not_registered(missing);
+        // Re-tracking the same shortcut (either kind) is a no-op: the first
+        // kind wins, so a zombie is never downgraded to not-registered.
+        track_orphan_not_registered(zombie);
+        track_orphan(missing);
+        let (zombies, not_registered) = orphan_kind_counts();
+        assert_eq!(zombies, zombies_before + 1);
+        assert_eq!(not_registered, not_registered_before + 1);
+        ORPHANED
+            .lock()
+            .retain(|o| o.shortcut != zombie && o.shortcut != missing);
     }
 }

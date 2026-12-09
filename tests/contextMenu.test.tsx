@@ -60,20 +60,76 @@ describe('context menu', () => {
     expect(screen.queryByRole('menu')).toBeNull();
   });
 
-  it('moves with the arrow keys (skipping disabled Next) and runs the highlighted entry with Enter', async () => {
+  it('moves with ArrowDown/ArrowUp/Home/End wrapping past disabled items, focuses on open, and runs with Enter/Space', async () => {
     const openSettings = vi.fn();
     render(<ContextMenu onOpenSettings={openSettings} />);
     await act(async () => { fireEvent.contextMenu(document.body); });
     const menu = screen.getByRole('menu');
+    // Opening the menu moves focus to the menu list itself.
+    expect(document.activeElement).toBe(menu);
+    const highlighted = () => screen.getAllByRole('menuitem').find((i) => i.className.includes('is-highlighted'))?.textContent;
     // No display in the store here, so Next is disabled and must be skipped.
     await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
     expect(screen.getByRole('menuitem', { name: 'Pause all' }).className).toContain('is-highlighted');
     expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).not.toContain('is-highlighted');
-    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'ArrowDown' }); });
-    expect(screen.getByRole('menuitem', { name: 'Settings' }).className).toContain('is-highlighted');
-    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Enter' }); });
+    await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
+    expect(highlighted()).toContain('Settings');
+    // Past the last item wraps to the first enabled one (skipping disabled
+    // Next at the wrap point), and ArrowUp wraps back the same way.
+    await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
+    expect(highlighted()).toContain('Pause all');
+    await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowUp' }); });
+    expect(highlighted()).toContain('Settings');
+    await act(async () => { fireEvent.keyDown(menu, { key: 'Home' }); });
+    expect(highlighted()).toContain('Pause all');
+    await act(async () => { fireEvent.keyDown(menu, { key: 'End' }); });
+    expect(highlighted()).toContain('Settings');
+    await act(async () => { fireEvent.keyDown(menu, { key: 'Enter' }); });
     expect(openSettings).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('menu')).toBeNull();
+    // Reopen: ArrowUp from no highlight lands on the last enabled item, and
+    // Space runs it just like Enter.
+    await act(async () => { fireEvent.contextMenu(document.body); });
+    expect(document.activeElement).toBe(screen.getByRole('menu'));
+    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'ArrowUp' }); });
+    expect(highlighted()).toContain('Settings');
+    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: ' ' }); });
+    expect(openSettings).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('blocks clicks on disabled items via the run() guard (menu stays open, nothing runs)', async () => {
+    const openSettings = vi.fn();
+    render(<ContextMenu onOpenSettings={openSettings} />);
+    await act(async () => { fireEvent.contextMenu(document.body); });
+    const nextItem = screen.getByRole('menuitem', { name: 'Next wallpaper' });
+    expect(nextItem.getAttribute('aria-disabled')).toBe('true');
+    await act(async () => { fireEvent.click(nextItem); });
+    expect(screen.getByRole('menu')).toBeTruthy();
+    expect(openSettings).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    // Same guard on a password field's disabled Cut entry.
+    const exec = vi.fn(() => true);
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    const pw = document.createElement('input');
+    pw.type = 'password';
+    pw.value = 'secret';
+    document.body.appendChild(pw);
+    pw.focus();
+    pw.setSelectionRange(0, 3);
+    try {
+      await act(async () => { fireEvent.contextMenu(pw); });
+      const cutItem = screen.getByRole('menuitem', { name: 'Cut' });
+      expect(cutItem.getAttribute('aria-disabled')).toBe('true');
+      await act(async () => { fireEvent.click(cutItem); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      expect(exec).not.toHaveBeenCalledWith('cut');
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+      pw.remove();
+    }
   });
 
   it('closes with Escape', async () => {
@@ -183,6 +239,39 @@ describe('context menu', () => {
       input.remove();
     } finally {
       delete (document as unknown as Record<string, unknown>).execCommand;
+    }
+  });
+
+  it('pastes through execCommand insertText when it reports success (no setRangeText fallback)', async () => {
+    const input = document.createElement('input');
+    input.value = 'hello';
+    document.body.appendChild(input);
+    input.focus();
+    input.setSelectionRange(1, 3);
+    // Recording execCommand that performs the insertion like a real browser
+    // and returns true: insertText must then skip its setRangeText fallback
+    // (which would dispatch an extra 'input' event).
+    const exec = vi.fn((cmd: string, _showUi?: boolean, text?: string) => {
+      if (cmd === 'insertText' && text != null) {
+        const start = input.selectionStart ?? 0;
+        const end = input.selectionEnd ?? start;
+        input.setRangeText(text, start, end, 'end');
+      }
+      return true;
+    });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: exec });
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: vi.fn(async () => {}), readText: vi.fn(async () => 'XYZ') } });
+    let inputEvents = 0;
+    input.addEventListener('input', () => { inputEvents += 1; });
+    try {
+      const items = contextMenuItems(input, actions());
+      await items.find((i) => i.label === 'Paste')!.run();
+      expect(exec).toHaveBeenCalledWith('insertText', false, 'XYZ');
+      expect(input.value).toBe('hXYZlo');
+      expect(inputEvents).toBe(0);
+    } finally {
+      delete (document as unknown as Record<string, unknown>).execCommand;
+      input.remove();
     }
   });
 });

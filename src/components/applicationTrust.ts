@@ -47,6 +47,12 @@ export async function ensureApplicationTrusted(
   // Capture the fingerprint at prompt time: consent binds to exactly these bytes, and
   // `application_set_trusted` verifies atomically backend-side that they have not changed.
   const expectedFingerprint = await currentFingerprint(wallpaper.wallpaperId);
+  if (!expectedFingerprint) {
+    // Abort BEFORE prompting: consent cannot bind to bytes we could not read, so asking
+    // first and failing afterwards would strand the user on a prompt that can never
+    // succeed. The error propagates so callers can toast it (see the header comment).
+    throw new Error(`Could not read the current executable fingerprint of “${wallpaper.title}” before prompting to trust it; refusing to ask.`);
+  }
   const ok = await confirmAction(
     `Run “${wallpaper.title}”?`,
     'Trust and run',
@@ -58,13 +64,13 @@ export async function ensureApplicationTrusted(
   if (await isApplicationTrusted(wallpaper.wallpaperId)) return true;
   const returned = await invoke<unknown>('application_set_trusted', {
     wallpaperId: wallpaper.wallpaperId,
-    expectedFingerprint: expectedFingerprint ?? '',
+    expectedFingerprint,
   });
   // Re-verify the fingerprint that was trusted is still the prompt-time one: prefer a
   // fingerprint returned by the set call, else re-read the current fingerprint.
-  if (expectedFingerprint && typeof returned === 'string' && returned
+  if (typeof returned === 'string' && returned
     && !fingerprintMatches(expectedFingerprint, returned)) return false;
   const current = await currentFingerprint(wallpaper.wallpaperId);
-  if (expectedFingerprint && current && !fingerprintMatches(expectedFingerprint, current)) return false;
+  if (current && !fingerprintMatches(expectedFingerprint, current)) return false;
   return isApplicationTrusted(wallpaper.wallpaperId);
 }

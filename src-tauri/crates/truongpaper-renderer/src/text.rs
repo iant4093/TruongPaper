@@ -371,7 +371,10 @@ pub fn bitmap_size(font: &FontVec, text: &str, style: &TextStyle, layer: (f32, f
     // clamping each side independently first distorts the aspect ratio before
     // the area cap ever sees the real shape.
     let sized = |w: f32, h: f32| -> (u32, u32) {
-        let raw = |v: f32| (v.ceil().max(1.0) as u64).max(1);
+        // Saturate into u32 range before the cast: a >u32::MAX magnitude `as u32`
+        // would wrap to a tiny side and distort the bitmap (the caps below then see
+        // the wrapped value, not the real one).
+        let raw = |v: f32| (v.ceil().max(1.0) as u64).max(1).min(u32::MAX as u64);
         let (w, h) = cap_bitmap_dims(raw(w) as u32, raw(h) as u32);
         let (mut w, mut h) = (w as u64, h as u64);
         let side_scale = (MAX_TEXT_BITMAP_DIMENSION as f64 / w as f64)

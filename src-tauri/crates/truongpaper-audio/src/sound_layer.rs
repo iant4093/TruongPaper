@@ -335,10 +335,12 @@ impl<B: Backend> SceneSoundPlayer<B> {
         match self.manager.play(sound_data) {
             Ok(mut handle) => {
                 if self.paused {
+                    // Hold FULLY silent while paused: the sound started at zero gain
+                    // above; pausing at zero and NOT fading the gain up to target
+                    // (the previous cook did pause-fade + rising volume tween, either
+                    // of which can let samples through) guarantees nothing escapes.
+                    // `set_paused(false)` applies the target gain on resume.
                     handle.pause(Tween::default());
-                    // Restore the real gain while still paused, so resume plays at the
-                    // target level from the first sample.
-                    handle.set_volume(target_volume, Tween::default());
                 }
                 Some(handle)
             }
@@ -470,8 +472,16 @@ impl<B: Backend> SceneSoundPlayer<B> {
     pub fn set_master_volume(&mut self, master_volume: f32) {
         self.master_volume = master_volume;
         for layer in &mut self.layers {
-            let volume = effective_volume(layer.plan.layer_volume, master_volume);
-            layer.handle.set_volume(volume, Tween::default());
+            // Update the stored plan too: `tick` advances finished Loop/Random
+            // layers using the plan's master volume, so a live change that only
+            // touched the playing handle would silently revert at the next advance.
+            layer.plan.master_volume = master_volume;
+            if !self.paused {
+                let volume = effective_volume(layer.plan.layer_volume, master_volume);
+                layer.handle.set_volume(volume, Tween::default());
+            }
+            // While paused the gain stays at zero (see play_candidate_bytes);
+            // resume applies the plan's now-current volume.
         }
     }
 
@@ -506,6 +516,10 @@ impl<B: Backend> SceneSoundPlayer<B> {
                 layer.handle.pause(Tween::default());
             } else {
                 layer.handle.resume(Tween::default());
+                // Apply the target gain only now that the sound is unpaused (sounds
+                // that started while paused were held at zero gain).
+                let volume = effective_volume(layer.plan.layer_volume, layer.plan.master_volume);
+                layer.handle.set_volume(volume, Tween::default());
             }
         }
     }

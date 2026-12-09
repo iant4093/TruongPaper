@@ -42,7 +42,7 @@ const WorkshopPreviewModal = lazyView(() => import('./components/WorkshopPreview
  * rendering) must not take the whole Studio/draft down with it — the modal simply
  * does not appear, and the rest of the app keeps working.
  */
-export class ModalErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+export class ModalErrorBoundary extends React.Component<{ children: React.ReactNode; onError?: (error: Error) => void }, { error: Error | null }> {
   state: { error: Error | null } = { error: null };
 
   static getDerivedStateFromError(error: Error): { error: Error } {
@@ -51,6 +51,11 @@ export class ModalErrorBoundary extends React.Component<{ children: React.ReactN
 
   componentDidCatch(error: Error): void {
     console.error('A modal failed to load', error);
+    // The parent clears the modal-open store flag (so a stale open modal cannot
+    // re-render into this boundary forever) and surfaces the failure; the boundary
+    // itself is keyed by that open state at the call site, so reopening remounts
+    // it with a fresh (null) error instead of latching the first failure.
+    this.props.onError?.(error);
   }
 
   render(): React.ReactNode {
@@ -142,7 +147,7 @@ export const App: React.FC = () => {
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
   const [activeTab, setActiveTab] = useState<StudioTab>('all');
   // A dirty playlist draft survives leaving the Playlists tab (the view unmounts, App does not).
-  const [playlistDraftState, setPlaylistDraftState] = useState<{ draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null } | null>(null);
+  const [playlistDraftState, setPlaylistDraftState] = useState<{ draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null; existed?: boolean } | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -188,6 +193,13 @@ export const App: React.FC = () => {
     // 'none' shows the system wallpaper: neither the photo source nor any selection is current.
     return m.activeSource.kind === 'photo_api' ? s.selectedPhotoSource : false;
   });
+  const currentKind = useAppStore((s) => {
+    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
+    return m?.activeSource.kind;
+  });
+  const steamModalOpen = useAppStore((s) => s.authModalOpen);
+  const previewWorkshopId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
+  const closeSteamAuthModal = useAppStore((s) => s.closeSteamAuthModal);
   const openCurrentDetails = useCallback(() => {
     const s = useAppStore.getState();
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
@@ -198,6 +210,13 @@ export const App: React.FC = () => {
     // 'none' has no selection of its own, and no monitor means nothing to show:
     // don't latch the drawer open onto whatever stale selection happens to exist.
     if (!source || source.kind === 'none') return;
+    // Only latch open when the target is actually inspectable (loaded): an unloaded
+    // workshop/playlist id selects nothing showable, and latching detailsOpen would
+    // pop the drawer open later, unprompted, if that id ever appears.
+    const inspectable = source.kind === 'photo_api'
+      || (source.kind === 'workshop' && s.wallpapers.some((w) => w.wallpaperId === source.wallpaperId))
+      || (source.kind === 'playlist' && s.playlists.some((p) => p.playlistId === source.playlistId));
+    if (!inspectable) { setDetailsOpen(false); return; }
     setDetailsOpen(true);
   }, []);
 
@@ -242,12 +261,15 @@ export const App: React.FC = () => {
   return (
     <div className={`app-window-frame studio-shell${nativeMacTitlebar ? ' native-titlebar' : ''}${windowsCaption ? ' windows-caption' : ''}`}>
       {/* Each lazy modal gets its own boundary, so a failed chunk loses only that modal. */}
-      <ModalErrorBoundary>
+      {/* Keyed by the modal-open state: closing/reopening (or a different preview)
+          remounts the boundary, resetting a latched error. */}
+      <ModalErrorBoundary key={`steam:${steamModalOpen ? 'open' : 'closed'}`}
+        onError={(err) => { closeSteamAuthModal(); toast.error(err, 'Steam sign-in could not be loaded'); }}>
         <Suspense fallback={null}>
           {authOpen && <SteamAuthModal />}
         </Suspense>
       </ModalErrorBoundary>
-      <ModalErrorBoundary>
+      <ModalErrorBoundary key={`preview:${previewWorkshopId ?? 'closed'}`}>
         <Suspense fallback={null}>
           {previewOpen && <WorkshopPreviewModal />}
         </Suspense>
@@ -276,10 +298,12 @@ export const App: React.FC = () => {
               onChange={selectMonitor} placeholder="No displays connected" />
           </div>
           {(() => {
-            const hide = showInspector && showingCurrent;
+            // For a 'none' source there is no current wallpaper to open, so an open
+            // drawer must still be closable from here (otherwise the button is dead).
+            const hide = (showInspector && showingCurrent) || (detailsOpen && currentKind === 'none');
             return (
               <button type="button" className={`button details-toggle ${hide ? 'is-active' : ''}`} aria-pressed={hide}
-                disabled={monitors.length === 0}
+                disabled={monitors.length === 0 && !detailsOpen}
                 onClick={(event) => { openerRef.current = event.currentTarget; if (hide) closeDetails(); else openCurrentDetails(); }}>
                 {hide ? 'Hide details' : 'Current wallpaper'}
               </button>

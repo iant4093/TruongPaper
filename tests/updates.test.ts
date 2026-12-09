@@ -100,6 +100,21 @@ describe('services/updates', () => {
     expect(invokeMock).toHaveBeenCalledWith('update_feed_status');
   });
 
+  it.each([
+    ['GitHub answered HTTP 500 Internal Server Error', 'GitHub answered HTTP 500 Internal Server Error. Try again in a few minutes.'],
+    ['no update feed is configured', 'no update feed is configured. Try again in a few minutes.'],
+  ])('explains a %s feed diagnosis instead of the raw check error', async (status, message) => {
+    vi.useFakeTimers();
+    const m = await freshModule();
+    checkMock.mockRejectedValue(new Error('boom'));
+    invokeMock.mockResolvedValue(status);
+    const p = m.checkForUpdate();
+    const assertion = expect(p).rejects.toThrow(message);
+    await vi.advanceTimersByTimeAsync(1500);
+    await assertion;
+    expect(invokeMock).toHaveBeenCalledWith('update_feed_status');
+  });
+
   it('rethrows the original error when the feed is healthy', async () => {
     vi.useFakeTimers();
     const m = await freshModule();
@@ -128,8 +143,14 @@ describe('services/updates', () => {
     await m.checkForUpdate();
 
     const order: string[] = [];
+    // Hold runtime_shutdown_for_update pending: the install must wait for
+    // the shutdown to settle before it starts (an unawaited shutdown call
+    // would let the installer replace the executable under running hosts).
+    let releaseShutdown!: () => void;
+    const shutdownGate = new Promise<void>((resolve) => { releaseShutdown = resolve; });
     invokeMock.mockImplementation(async (cmd: string) => {
       order.push(cmd);
+      if (cmd === 'runtime_shutdown_for_update') await shutdownGate;
     });
     update.download.mockImplementationOnce(async (cb: (e: unknown) => void) => {
       order.push('download');
@@ -146,6 +167,9 @@ describe('services/updates', () => {
 
     const progress: Array<[number, number | null]> = [];
     const installing = m.installUpdate((d, t) => progress.push([d, t]));
+    await vi.waitFor(() => expect(order).toContain('runtime_shutdown_for_update'));
+    expect(order).not.toContain('install-start');
+    releaseShutdown();
     await vi.waitFor(() => expect(order).toContain('install-start'));
     expect(order).not.toContain('restart_app_after_update');
     releaseInstall();
@@ -255,6 +279,33 @@ describe('services/updates', () => {
     expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
   });
 
+  it('closes a replaced update after its install fails, and never while its download is in flight', async () => {
+    const m = await freshModule();
+    const downloaded = fakeUpdate();
+    checkMock.mockResolvedValueOnce(downloaded);
+    await m.checkForUpdate();
+    let releaseDownload!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseDownload = resolve; });
+    downloaded.download.mockImplementation(() => gate);
+    downloaded.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
+    const installing = m.installUpdate(() => {});
+    const newer = fakeUpdate();
+    newer.version = '1.2.0';
+    checkMock.mockResolvedValueOnce(newer);
+    await m.checkForUpdate();
+    expect(m.availableUpdate()?.version).toBe('1.2.0');
+    // Mid-download the replaced update's resources are what the install is
+    // using: closing it now would break the in-flight download/install.
+    expect(downloaded.close).not.toHaveBeenCalled();
+    releaseDownload();
+    await expect(installing).rejects.toThrow('admin prompt cancelled');
+    // The deferred close must still happen when the install settles by
+    // failing — settling is what releases it, not success.
+    expect(downloaded.close).toHaveBeenCalledTimes(1);
+    expect(downloaded.install).toHaveBeenCalledTimes(1);
+    expect(newer.install).not.toHaveBeenCalled();
+  });
+
   it('closes a replaced update immediately when no install is using it', async () => {
     const m = await freshModule();
     const first = fakeUpdate();
@@ -280,6 +331,18 @@ describe('services/updates', () => {
     update.download.mockImplementation(() => gate);
     const first = m.installUpdate(() => {});
     const second = m.installUpdate(() => {});
+    // The second caller shares the first caller's promise: it stays pending
+    // for exactly as long as the first install is in flight, then both
+    // callers settle fulfilled together.
+    expect(second).toBe(first);
+    let firstSettled = false;
+    let secondSettled = false;
+    void first.then(() => { firstSettled = true; }, () => { firstSettled = true; });
+    void second.then(() => { secondSettled = true; }, () => { secondSettled = true; });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(firstSettled).toBe(false);
+    expect(secondSettled).toBe(false);
     releaseDownload();
     const results = await Promise.allSettled([first, second]);
     expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);

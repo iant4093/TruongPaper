@@ -30,7 +30,7 @@ static GENERATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Content hashes by canonical path + stat: hashing up to 64 MiB on every request — cache
 /// hits and 304 revalidations included — is wasted work while the file is unchanged, so a
 /// matching `(size, mtime)` reuses the hash and only a stat change re-reads the source.
-static HASH_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, (u64, SystemTime, u64)>>> =
+static HASH_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, (u64, SystemTime, u64, u64)>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Recent decode failures by cache-file path: a corrupt/undecodable source is retried at
 /// most once per TTL instead of re-running the decoder on every tile request.
@@ -189,12 +189,18 @@ async fn content_hash(
     modified: SystemTime,
     file: &mut tokio::fs::File,
 ) -> anyhow::Result<u64> {
-    if let Some(&(_, _, hash)) =
+    // Keyed by stat *and inode* (from this fd): a same-size/same-mtime replacement file
+    // must not inherit the previous file's hash.
+    let inode = file
+        .metadata()
+        .await
+        .map_or(0, |m| crate::photo_preview::file_inode(&m));
+    if let Some(&(_, _, _, hash)) =
         HASH_CACHE
             .lock()
             .get(source)
-            .filter(|&&(cached_len, cached_modified, _)| {
-                cached_len == len && cached_modified == modified
+            .filter(|&&(cached_len, cached_modified, cached_inode, _)| {
+                cached_len == len && cached_modified == modified && cached_inode == inode
             })
     {
         return Ok(hash);
@@ -219,7 +225,7 @@ async fn content_hash(
     if cache.len() >= 1024 {
         cache.clear();
     }
-    cache.insert(source.to_path_buf(), (len, modified, hash));
+    cache.insert(source.to_path_buf(), (len, modified, inode, hash));
     Ok(hash)
 }
 
@@ -284,10 +290,15 @@ async fn load(
     let expected_len = meta.len();
     let cache_dir = cache_dir.to_path_buf();
     let written = cached.clone();
+    // Single-fd flow (like `photo_preview`): the decoder reads from the very file the
+    // fingerprint was hashed from — moved onto the blocking thread — never a reopened
+    // path a swap could redirect between fingerprint and decode. The size/mtime checks
+    // below re-validate that fd before decoding.
+    let std_file = source_file
+        .try_into_std()
+        .map_err(|_| anyhow::anyhow!("preview source file is busy"))?;
     let generated = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        // Decode from the path only after the fd fingerprint above matched; the decode
-        // re-verifies the path still has that exact size/mtime before opening it.
-        let bytes = encode_checked(&source, Some((expected_len, modified)))?;
+        let bytes = encode_from_open_file(std_file, &source, expected_len, modified)?;
         std::fs::create_dir_all(&cache_dir)?;
         let temp = written.with_extension("part");
         if std::fs::write(&temp, &bytes)
@@ -310,7 +321,12 @@ async fn load(
             record_decode_failure(&failure_key);
             return Err(err);
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => {
+            // A panicked decode is a decode failure too: negative-cache it like an
+            // ordinary error so every tile request does not re-run the panicking decode.
+            record_decode_failure(&failure_key);
+            return Err(err.into());
+        }
     };
     Ok(LoadedPreview { bytes, etag })
 }
@@ -396,7 +412,7 @@ fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, ma
 }
 
 /// First frame, scaled to fit `PREVIEW_EDGE`, as a JPEG.
-#[allow(dead_code)] // exercised by tests; production goes through `encode_checked`
+#[allow(dead_code)] // exercised by tests; production goes through `encode_from_open_file`
 fn encode(source: &Path) -> anyhow::Result<Vec<u8>> {
     encode_checked(source, None)
 }
@@ -420,7 +436,53 @@ fn encode_checked(source: &Path, expected: Option<(u64, SystemTime)>) -> anyhow:
     limits.max_alloc = Some(512 * 1024 * 1024);
     let mut reader = image::ImageReader::open(source)?.with_guessed_format()?;
     reader.limits(limits);
-    let image = reader.decode()?;
+    encode_decoded(reader.decode()?)
+}
+
+/// Decodes the preview from an already-open, already-fingerprinted file: re-validates
+/// the fd (regular file, exact size + mtime), reads it bounded, and decodes the bytes
+/// in memory — no path reopen for a swap to redirect.
+fn encode_from_open_file(
+    file: std::fs::File,
+    source: &Path,
+    expected_len: u64,
+    expected_modified: SystemTime,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() == expected_len && meta.modified()? == expected_modified,
+        "preview source changed before decoding"
+    );
+    let mut contents = Vec::new();
+    file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut contents)?;
+    anyhow::ensure!(
+        contents.len() as u64 == expected_len,
+        "preview source changed before decoding"
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    let image = match image::ImageFormat::from_path(source) {
+        Ok(format) => {
+            let mut reader =
+                image::ImageReader::with_format(std::io::Cursor::new(&contents), format);
+            reader.limits(limits);
+            reader.decode()?
+        }
+        Err(_) => {
+            let mut reader =
+                image::ImageReader::new(std::io::Cursor::new(&contents)).with_guessed_format()?;
+            reader.limits(limits);
+            reader.decode()?
+        }
+    };
+    encode_decoded(image)
+}
+
+/// First frame, scaled to fit `PREVIEW_EDGE`, as a JPEG (shared decode tail).
+fn encode_decoded(image: image::DynamicImage) -> anyhow::Result<Vec<u8>> {
     let image = if image.width().max(image.height()) > PREVIEW_EDGE {
         image.thumbnail(PREVIEW_EDGE, PREVIEW_EDGE)
     } else {

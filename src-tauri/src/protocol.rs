@@ -39,6 +39,34 @@ fn webview_label_allowed(label: &str) -> bool {
     label == "main" || label == "tray-popover" || label.starts_with("wallpaper-")
 }
 
+/// Percent-decodes `%XX` sequences (invalid sequences stay literal); lossy UTF-8, like
+/// the path handling downstream.
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn plain_response(status: StatusCode, body: &'static [u8]) -> Response<Cow<'static, [u8]>> {
     Response::builder()
         .status(status)
@@ -80,7 +108,11 @@ pub fn serve(
     if !webview_label_allowed(webview_label) {
         return plain_response(StatusCode::NOT_FOUND, b"No active wallpaper");
     }
-    if truongpaper_renderer::is_reserved_video_host_path(uri.path()) {
+    // Belt-and-braces: percent-decode before the reserved-name predicate too (the
+    // predicate decodes itself, but a doubly-encoded reserved name must never reach the
+    // VFS layer that decodes again).
+    let decoded_path = percent_decode(uri.path());
+    if truongpaper_renderer::is_reserved_video_host_path(&decoded_path) {
         return serve_video_host_builtin(&request);
     }
     // No `Access-Control-Allow-Origin: *` here (the platform handler only echoes our own
@@ -194,6 +226,19 @@ mod tests {
             "builtin host page must win: {body:.80}"
         );
         assert!(!body.contains("evil wallpaper player"));
+        // Percent-encoded spellings of the reserved name cannot shadow it either.
+        for encoded in [
+            "%5f%5fvideo_host%5f%5f.html",
+            "%5F%5FVIDEO_HOST%5F%5F.HTML",
+            "__video_host__%2ehtml",
+        ] {
+            let res = serve(Some(&host), "main", req(encoded, None));
+            let body = String::from_utf8_lossy(res.body());
+            assert!(
+                body.contains("fg-video"),
+                "builtin must win for {encoded}: {body:.80}"
+            );
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

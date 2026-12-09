@@ -54,7 +54,10 @@ impl TrayClickPairing {
     /// `true` when this `Up` completes the pending `Down` (consuming it either way).
     fn on_up(&mut self, now: std::time::Instant, rect: IRect) -> bool {
         let Some((at, down_rect)) = self.pending.take() else {
-            return !self.seen_down;
+            // Bare `Up` with no press ever seen: only Up-only backends (Linux/ksni)
+            // produce those legitimately. On platforms whose backend sends `Down`
+            // (macOS/Windows) a bare release is a drag-in/stray release — reject it.
+            return cfg!(target_os = "linux") && !self.seen_down;
         };
         let paired =
             now.duration_since(at) <= CLICK_PAIR_TIMEOUT && tray_rects_close(down_rect, rect);
@@ -170,22 +173,19 @@ fn logical_point_to_physical(lx: f64, ly: f64, monitors: &[PhysicalMonitor]) -> 
     })
 }
 
-/// On macOS the monitor rects collected above are in logical points (tao reports
-/// `CGDisplayBounds` converted from logical, whatever the `Physical*` wrapper types say),
-/// while the icon center is in physical pixels: comparing the physical center against
-/// those rects picks the wrong display (differently-scaled rects overlap there). Convert
-/// the center to logical points through each candidate's own scale and test containment
-/// in logical bounds instead.
+/// The collected monitor whose rect contains a physical point. Verified against the
+/// vendored tao 0.37.2 macOS monitor impl: `size()` is `PhysicalSize::from_logical(
+/// pixels_wide/pixels_high, scale)` and `position()` is `PhysicalPosition::from_logical(
+/// CGDisplayBounds.origin, scale)` — both rects are genuinely *physical* pixels, so the
+/// physical center compares directly (dividing only the center by each candidate's scale
+/// compared logical center against physical rects and picked wrong displays).
 #[cfg(target_os = "macos")]
 fn macos_monitor_for_physical_center<'a>(
     monitors: &'a [PhysicalMonitor],
     cx: f64,
     cy: f64,
 ) -> Option<&'a PhysicalMonitor> {
-    monitors.iter().find(|m| {
-        let (lx, ly) = (cx / m.scale, cy / m.scale);
-        lx >= m.x && lx < m.x + m.w && ly >= m.y && ly < m.y + m.h
-    })
+    monitors.iter().find(|m| m.contains(cx, cy))
 }
 
 /// Whether a focus loss right now should take the focus back instead of hiding the popover.
@@ -481,12 +481,19 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
             (l.width * center_scale, l.height * center_scale)
         }
     };
-    // `monitor_from_point` takes physical coordinates on Windows/Linux but logical points
-    // on macOS (tao compares against `CGDisplayBounds`); convert per platform through the
-    // scale of the display the physical center sits on.
+    // `monitor_from_point` coordinate space per platform (verified in vendored tao
+    // 0.37.2): Windows compares physical rects (physical input); macOS compares against
+    // raw `CGDisplayBounds` and Linux/GTK against `gdk::Monitor::geometry()` — both in
+    // logical points. Convert the physical center per platform through the scale of the
+    // display it sits on.
     let (point_x, point_y) = {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "windows")]
         {
+            (icon_x + icon_w / 2.0, icon_y + icon_h / 2.0)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
             let scale = macos_monitor_for_physical_center(
                 &monitors,
                 icon_x + icon_w / 2.0,
@@ -494,14 +501,16 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
             )
             .map(|m| m.scale)
             .unwrap_or(fallback_scale);
+            #[cfg(not(target_os = "macos"))]
+            let scale = monitors
+                .iter()
+                .find(|m| m.contains(icon_x + icon_w / 2.0, icon_y + icon_h / 2.0))
+                .map(|m| m.scale)
+                .unwrap_or(fallback_scale);
             (
                 (icon_x + icon_w / 2.0) / scale,
                 (icon_y + icon_h / 2.0) / scale,
             )
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            (icon_x + icon_w / 2.0, icon_y + icon_h / 2.0)
         }
     };
     let monitor = app
@@ -557,12 +566,15 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         ),
     };
 
-    // macOS converts both size and position through the scale of the screen the (hidden)
-    // popover currently sits on, so a Physical size/position computed for the target
-    // display would land scaled by the wrong factor. Logical values pass through that
-    // conversion untouched: size in points, position = target physical / target scale.
-    // Elsewhere Physical is exact in virtual-screen pixels.
-    #[cfg(target_os = "macos")]
+    // macOS and Linux convert a Physical size/position through the scale of the screen
+    // the (hidden) popover currently sits on, so a Physical size computed for the target
+    // display (and a Physical position on Linux, where tao's window sizing converts by
+    // the *current* monitor's scale) would land scaled by the wrong factor when the
+    // popover last sat on a differently-scaled display. Logical values pass through that
+    // conversion untouched: size in points, position = target physical / target scale
+    // (the scale `monitor_from_point` above resolved logically). Elsewhere (Windows)
+    // Physical is exact in virtual-screen pixels.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let _ = popover.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
             POPOVER_WIDTH,
@@ -573,7 +585,7 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
             f64::from(target_y) / scale,
         )));
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = popover.set_size(tauri::Size::Physical(popover_size));
         let _ = popover.set_position(Position::Physical(PhysicalPosition::new(
@@ -748,8 +760,9 @@ mod tests {
         let rect = IRect::new(100.0, 200.0, 24.0, 24.0);
         let now = std::time::Instant::now();
         let mut pairing = TrayClickPairing::default();
-        // No press ever seen (Up-only backends): accepted.
-        assert!(pairing.on_up(now, rect));
+        // No press ever seen: accepted only on Up-only backends (Linux/ksni); on
+        // Down-sending platforms (macOS/Windows) a bare release is rejected.
+        assert_eq!(pairing.on_up(now, rect), cfg!(target_os = "linux"));
         pairing.on_down(now, rect);
         // Paired release: toggles, and consumes the press.
         assert!(pairing.on_up(now + std::time::Duration::from_millis(120), rect));

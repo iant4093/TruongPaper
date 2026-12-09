@@ -483,12 +483,14 @@ pub const MAX_PHOTO_CAPTION_KEY_CHARS: usize = 256;
 
 /// Drops caption entries with empty/overlong/control-character keys and any beyond
 /// [`MAX_PHOTO_CAPTION_MONITORS`], so an unbounded stored map cannot grow without limit.
+/// Whitespace-only keys are dropped too: they are not real monitor ids, and counting
+/// them would let junk entries exhaust the cap ahead of real ones.
 pub fn sanitize_photo_caption_by_monitor(
     map: std::collections::BTreeMap<String, PhotoCaptionParts>,
 ) -> std::collections::BTreeMap<String, PhotoCaptionParts> {
     map.into_iter()
         .filter(|(k, _)| {
-            !k.is_empty()
+            !k.trim().is_empty()
                 && k.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
                 && !k.chars().any(char::is_control)
         })
@@ -522,7 +524,7 @@ where
             let mut map = std::collections::BTreeMap::new();
             while let Some((key, value)) = access.next_entry::<String, PhotoCaptionParts>()? {
                 if map.len() < MAX_PHOTO_CAPTION_MONITORS
-                    && !key.is_empty()
+                    && !key.trim().is_empty()
                     && key.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
                     && !key.chars().any(char::is_control)
                 {

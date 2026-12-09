@@ -23,6 +23,9 @@ export interface PlaylistModeStash {
   playlistId: string;
   workshop: PlaylistItem[];
   photos: PlaylistItem[];
+  /** True when an (even empty) photos pick was ever chosen: an explicit 0
+   *  photos-per-round must not be overridden by the non-empty fallback. */
+  photosExplicit?: boolean;
 }
 
 export const PlaylistEditor: React.FC<{
@@ -48,18 +51,28 @@ export const PlaylistEditor: React.FC<{
   // lifted by the Playlists host so it survives leaving the tab; the drawer host keeps
   // the local ref below.
   const stashRef = useRef<PlaylistModeStash | null>(null);
+  // A host clearing its stash to null (e.g. opening a fresh draft of the same
+  // playlist) must also clear the local ref, or the stale ref resurrects old picks.
+  const prevStashPropRef = useRef(stashProp);
+  if (prevStashPropRef.current !== stashProp) {
+    if (stashProp === null && prevStashPropRef.current !== null && prevStashPropRef.current !== undefined) {
+      stashRef.current = null;
+    }
+    prevStashPropRef.current = stashProp;
+  }
   if (stashRef.current === null || stashRef.current.playlistId !== draft.playlistId) {
     stashRef.current = {
       playlistId: draft.playlistId,
       workshop: draft.items.filter((i) => i.kind === 'workshop'),
       photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
+      photosExplicit: draft.items.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
     };
   }
   const stash: PlaylistModeStash = stashProp && stashProp.playlistId === draft.playlistId
     ? stashProp
     : stashRef.current;
-  const commitStash = (workshop: PlaylistItem[], photos: PlaylistItem[]) => {
-    const next: PlaylistModeStash = { playlistId: draft.playlistId, workshop, photos };
+  const commitStash = (workshop: PlaylistItem[], photos: PlaylistItem[], photosExplicit?: boolean) => {
+    const next: PlaylistModeStash = { playlistId: draft.playlistId, workshop, photos, photosExplicit: photosExplicit ?? photos.length > 0 };
     stashRef.current = next;
     onStashChange?.(next);
   };
@@ -70,6 +83,7 @@ export const PlaylistEditor: React.FC<{
     commitStash(
       items.filter((i) => i.kind === 'workshop'),
       draft.items.some((i) => i.kind === 'photo_api_draw') ? draft.items.filter((i) => i.kind === 'photo_api_draw') : stash.photos,
+      draft.items.some((i) => i.kind === 'photo_api_draw') || stash.photosExplicit === true,
     );
     onChange({ ...draft, items });
   };
@@ -78,12 +92,18 @@ export const PlaylistEditor: React.FC<{
     const currentPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
     const workshop = currentWorkshop.length > 0 ? currentWorkshop : stash.workshop;
     const photos = currentPhotos.length > 0 ? currentPhotos : stash.photos;
-    commitStash(workshop, photos);
+    // An explicit stash (incl. an explicit 0 photos-per-round) wins over the
+    // "insert one draw" fallback in mixed mode; photos_only still needs a draw
+    // to be a valid non-empty playlist.
+    const photosExplicit = currentPhotos.length > 0 || stash.photosExplicit === true;
+    commitStash(workshop, photos, photosExplicit);
     const items: PlaylistItem[] = mode === 'photos_only'
       ? (photos.length > 0 ? photos : [{ kind: 'photo_api_draw' }])
       : mode === 'workshop_only'
         ? workshop
-        : [...(photos.length > 0 ? photos : [{ kind: 'photo_api_draw' as const }]), ...workshop];
+        : photosExplicit && photos.length === 0
+          ? workshop
+          : [...(photos.length > 0 ? photos : [{ kind: 'photo_api_draw' as const }]), ...workshop];
     onChange({ ...draft, mode, items });
   };
 
@@ -131,7 +151,8 @@ export const PlaylistEditor: React.FC<{
                 const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
                 const workshop = draft.items.filter((i) => i.kind === 'workshop');
                 // Keep the stash current: a later mode switch must restore these picks.
-                commitStash(workshop.length > 0 ? workshop : stash.workshop, photos);
+                // Even 0 is explicit: mark it so a later mixed switch keeps 0 draws.
+                commitStash(workshop.length > 0 ? workshop : stash.workshop, photos, true);
                 onChange({ ...draft, items: [...photos, ...workshop] });
               }} />
           </label>

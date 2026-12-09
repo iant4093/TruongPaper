@@ -85,9 +85,10 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
   };
 
   return (
-    // Escape is handled at the wrapper so it works with focus on the trigger too, not
-    // only inside the panel form.
-    <div className="property-field" onKeyDown={(event) => {
+    // Escape is handled at the wrapper in the capture phase (a bubble-only handler
+    // can be swallowed by a modal's capture-phase Escape handler before it reaches
+    // here), and it works with focus on the trigger too, not only inside the panel.
+    <div className="property-field" onKeyDownCapture={(event) => {
       if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); close(); }
     }}>
       <span id={`${id}-label`}>{label}</span>
@@ -95,11 +96,13 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
         type="button"
         className="property-color button"
         id={`${id}-trigger`}
-        aria-labelledby={`${id}-label`}
+        aria-label={`${label}: ${open ? preview : current}`}
         aria-expanded={open}
         aria-controls={open ? `${id}-picker` : undefined}
         disabled={disabled}
-        onClick={() => {
+        onClick={(event) => {
+          // Mouse-open may not focus the trigger in WKWebView: focus it explicitly.
+          event.currentTarget.focus();
           if (open) close();
           else {
             setHex(current);

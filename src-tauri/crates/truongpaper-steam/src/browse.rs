@@ -145,11 +145,50 @@ pub async fn browse_workshop(
     parse_browse_page(std::str::from_utf8(&bytes).context("Invalid Steam page encoding")?)
 }
 
+/// Lenient u64 coercion for Steam's loosely-typed numeric fields: unsigned ints,
+/// integer-valued floats (JSON `431960.0`), and strings (trimmed; plain integers,
+/// then integer-valued floats like `"431960.0"`). Anything else is 0.
 fn number(value: &Value) -> u64 {
-    value
-        .as_u64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .unwrap_or(0)
+    fn float_int(f: f64) -> Option<u64> {
+        // Strict < 2^64 (see required_u64): u64::MAX as f64 rounds up to 2^64.
+        (f >= 0.0 && f.fract() == 0.0 && f < 18446744073709551616.0).then_some(f as u64)
+    }
+    if let Some(n) = value.as_u64() {
+        return n;
+    }
+    if let Some(f) = value.as_f64().and_then(float_int) {
+        return f;
+    }
+    if let Some(s) = value.as_str() {
+        let t = s.trim();
+        if let Ok(n) = t.parse::<u64>() {
+            return n;
+        }
+        if let Some(f) = t.parse::<f64>().ok().and_then(float_int) {
+            return f;
+        }
+    }
+    0
+}
+
+/// Author-map key for a steamid/creator field: Steam sends these as strings in
+/// some payloads and bare numbers in others; both must meet at one key.
+fn author_key(value: &Value) -> String {
+    if let Some(s) = value.as_str() {
+        return s.trim().to_string();
+    }
+    if let Some(n) = value.as_u64() {
+        return n.to_string();
+    }
+    if let Some(n) = value.as_i64() {
+        return n.to_string();
+    }
+    match value.as_f64() {
+        Some(f) if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f < 18446744073709551616.0 => {
+            (f as u64).to_string()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Strict u64 for fields whose absence must fail visibly instead of defaulting to 0:
@@ -226,20 +265,57 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // unquoted) inside a `<script` tag, with whitespace before the attribute name — so a
     // `data-id="…valve-ssr-data…"` or a stray earlier "id" cannot shadow the real tag.
     let lower_bytes = lower.as_bytes();
-    let is_marker_at = |at: usize| -> bool {
-        // `<script` tag context: the last `<` before the marker opens a script tag whose
-        // name ends at whitespace, `/`, or `>` (a boundary, not e.g. `<scriptx`).
-        let Some(tag_start) = lower[..at].rfind('<') else {
-            return false;
-        };
-        let tag = &lower_bytes[tag_start..];
-        if !tag.starts_with(b"<script") {
-            return false;
+    // Tag start = the nearest `<script` (with a name boundary after it) that opens a
+    // tag still open at `at`: scanning backwards for `<script` (not merely the last
+    // `<`, which may sit inside a quoted attribute value) and requiring no unquoted
+    // `>` between the tag open and the marker.
+    let find_script_tag_start = |at: usize| -> Option<usize> {
+        let mut search_end = at;
+        loop {
+            let rel = lower[..search_end].rfind("<script")?;
+            let boundary_ok = matches!(
+                lower_bytes.get(rel + 7),
+                Some(&b) if b.is_ascii_whitespace() || b == b'/' || b == b'>'
+            );
+            if boundary_ok {
+                let mut in_single = false;
+                let mut in_double = false;
+                let mut closed = false;
+                for &b in &lower_bytes[rel..at] {
+                    match b {
+                        b'\'' if !in_double => in_single = !in_single,
+                        b'"' if !in_single => in_double = !in_double,
+                        b'>' if !in_single && !in_double => {
+                            closed = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if !closed {
+                    return Some(rel);
+                }
+            }
+            if rel == 0 {
+                return None;
+            }
+            search_end = rel;
         }
-        match tag.get(7) {
-            Some(&b) if b.is_ascii_whitespace() || b == b'/' || b == b'>' => {}
+    };
+    let is_marker_at = |at: usize| -> bool {
+        // End boundary: the marker must be the WHOLE id value — a closing quote
+        // matching the opening one, or (unquoted) whitespace/`>`/`/` right after.
+        // `valve-ssr-dataX` / `valve-ssr-data-extra` are different values.
+        let end = at + "valve-ssr-data".len();
+        match lower_bytes.get(end) {
+            Some(&b)
+                if b == b'"' || b == b'\'' || b.is_ascii_whitespace() || b == b'>' || b == b'/' => {
+            }
             _ => return false,
         }
+        let Some(tag_start) = find_script_tag_start(at) else {
+            return false;
+        };
         // Walk backwards from the marker value: optional quote, whitespace*, `=`,
         // whitespace*, `id`, then whitespace (the attribute-name boundary).
         let mut i = at;
@@ -270,7 +346,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             "Steam changed its Workshop page format. Try again later or import a direct link.",
         )?;
     // Scan from the tag's `<` (not from inside the id value) so quote tracking starts even.
-    let tag_start = lower[..marker].rfind('<').unwrap_or(marker);
+    let tag_start = find_script_tag_start(marker).unwrap_or(marker);
     let mut in_single = false;
     let mut in_double = false;
     let mut start = None;
@@ -314,10 +390,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     let mut authors = HashMap::new();
     if let Some(details) = data["creator_player_link_details"].as_array() {
         for detail in details {
-            authors.insert(
-                string(&detail["public_data"]["steamid"]),
-                string(&detail["public_data"]["persona_name"]),
-            );
+            // steamid may arrive as a bare number; key it the same way as `creator`.
+            let key = author_key(&detail["public_data"]["steamid"]);
+            if !key.is_empty() {
+                authors.insert(key, string(&detail["public_data"]["persona_name"]));
+            }
         }
     }
     let mut items = Vec::new();
@@ -329,8 +406,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // whether Steam sent it as a string or a number.
         let raw_id = result["publishedfileid"]
             .as_str()
-            .map(str::to_owned)
+            .map(|s| s.trim().to_owned())
             .or_else(|| result["publishedfileid"].as_u64().map(|n| n.to_string()))
+            .or_else(|| {
+                result["publishedfileid"]
+                    .as_f64()
+                    .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                    .map(|f| (f as u64).to_string())
+            })
             .unwrap_or_default();
         let Some(workshop_id) = crate::workshop_id::normalize_workshop_id(&raw_id) else {
             continue;
@@ -357,7 +440,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 time_updated: number(&result["time_updated"]),
             },
             author: authors
-                .get(&string(&result["creator"]))
+                .get(&author_key(&result["creator"]))
                 .cloned()
                 .unwrap_or_default(),
             subscribers: number(&result["subscriptions"]),
@@ -372,7 +455,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             };
             if let Some(groups) = loader["declaredTags"]["readytouse_tags"].as_array() {
                 for group in groups {
-                    let name = string(&group["name"]);
+                    // Trim before the allowlist: a padded " Type " is still the Type group.
+                    let name = string(&group["name"]).trim().to_string();
                     if !["Type", "Genre", "Resolution", "Miscellaneous", "Age Rating"]
                         .contains(&name.as_str())
                     {

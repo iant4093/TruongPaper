@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::OnceLock,
     time::{Duration, Instant},
@@ -65,8 +65,16 @@ fn download_key(reply: ProviderReply, id: &str) -> Result<String> {
         reply.result == 1 && reply.status.as_deref() == Some("1"),
         "GGNetwork does not have a guest download ready for this wallpaper."
     );
+    // Compare canonical ids on both sides: the provider echoes the id it received,
+    // and callers may hand us a leading-zero spelling of the same item.
+    let canonical = crate::workshop_id::normalize_workshop_id(id);
     ensure!(
-        reply.id.as_deref() == Some(id)
+        canonical.is_some()
+            && reply
+                .id
+                .as_deref()
+                .and_then(crate::workshop_id::normalize_workshop_id)
+                == canonical
             && reply.game.as_deref() == Some(WALLPAPER_ENGINE_APP_ID.to_string().as_str()),
         "GGNetwork returned a different Workshop item."
     );
@@ -157,6 +165,13 @@ fn valid_guest_id(id: &str) -> bool {
 
 /// One cheap lookup request (no download), 8 s timeout, 64 KiB body cap.
 async fn probe(client: &reqwest::Client, id: &str) -> GuestAvailability {
+    // Canonicalize once at entry: probe URL, provider comparison, and cache keys all
+    // use the canonical spelling (never the caller's raw, possibly zero-padded, id).
+    let canonical = match crate::workshop_id::normalize_workshop_id(id) {
+        Some(c) => c,
+        None => return GuestAvailability::Unknown,
+    };
+    let id = canonical.as_str();
     let workshop_url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}");
     let Ok(mut resp) = client
         .post(LOOKUP)
@@ -191,17 +206,28 @@ pub async fn guest_availability(ids: &[String]) -> Result<HashMap<String, GuestA
         ids.len() <= MAX_AVAILABILITY_IDS,
         "Check at most {MAX_AVAILABILITY_IDS} wallpapers at a time."
     );
+    // Keys in the result map are the caller's own id spellings, but dedupe, cache
+    // keys, and probe URLs all use the canonical id (one entry per distinct item,
+    // however many zero-padded spellings were passed in).
     let mut out = HashMap::new();
-    let mut todo = Vec::new();
+    let mut todo: Vec<String> = Vec::new();
+    let mut originals_by_canonical: HashMap<String, Vec<String>> = HashMap::new();
     {
         let cache = availability_cache().lock();
         for id in ids {
-            if out.contains_key(id) || todo.contains(id) {
+            let Some(canonical) = crate::workshop_id::normalize_workshop_id(id) else {
+                out.insert(id.clone(), GuestAvailability::Unknown);
+                continue;
+            };
+            let originals = originals_by_canonical.entry(canonical.clone()).or_default();
+            if originals.contains(id) {
                 continue;
             }
-            if !valid_guest_id(id) {
-                out.insert(id.clone(), GuestAvailability::Unknown);
-            } else if let Some((at, value)) = cache.get(id) {
+            originals.push(id.clone());
+            if todo.contains(&canonical) || out.contains_key(id) {
+                continue;
+            }
+            if let Some((at, value)) = cache.get(&canonical) {
                 let ttl = if *value == GuestAvailability::Unknown {
                     UNKNOWN_TTL
                 } else {
@@ -211,10 +237,8 @@ pub async fn guest_availability(ids: &[String]) -> Result<HashMap<String, GuestA
                     out.insert(id.clone(), *value);
                     continue;
                 }
-                todo.push(id.clone());
-            } else {
-                todo.push(id.clone());
             }
+            todo.push(canonical);
         }
     }
     if todo.is_empty() {
@@ -235,7 +259,13 @@ pub async fn guest_availability(ids: &[String]) -> Result<HashMap<String, GuestA
         availability_cache()
             .lock()
             .insert(id.clone(), (Instant::now(), value));
-        out.insert(id, value);
+        if let Some(originals) = originals_by_canonical.get(&id) {
+            for original in originals {
+                out.insert(original.clone(), value);
+            }
+        } else {
+            out.insert(id, value);
+        }
     }
     Ok(out)
 }
@@ -316,6 +346,11 @@ pub async fn download_guest_workshop(
     on_progress: impl Fn(f32) + Sync,
 ) -> Result<()> {
     ensure!(valid_guest_id(id), "Invalid Workshop ID");
+    // Canonicalize once at entry: the lookup URL and the provider-id comparison
+    // below both use this spelling, never the caller's raw (zero-padded) id.
+    let canonical = crate::workshop_id::normalize_workshop_id(id)
+        .ok_or_else(|| anyhow::anyhow!("Invalid Workshop ID"))?;
+    let id = canonical.as_str();
     let client = guest_client(Duration::from_secs(30))?;
     let workshop_url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}");
     let mut lookup = client
@@ -364,8 +399,31 @@ pub async fn download_guest_workshop(
         }
         match download_from_cdn(&client, url, &archive_path, &cancelled, &on_progress).await {
             Ok(()) => {
-                downloaded = true;
-                break;
+                // Content-Length + PK magic are not acceptance: parse the central
+                // directory and CRC-sample entries first, so a truncated/corrupt
+                // archive falls through to the next mirror instead of failing at
+                // unpack with healthy mirrors untried.
+                let validate_path = archive_path.clone();
+                match tokio::task::spawn_blocking(move || validate_archive(&validate_path)).await {
+                    Ok(Ok(())) => {
+                        downloaded = true;
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        last_error = format!("corrupt archive: {err}");
+                        tracing::warn!(
+                            "GGNetwork server {} returned a corrupt archive: {err}; trying the next server",
+                            url.host_str().unwrap_or_default()
+                        );
+                    }
+                    Err(join_err) => {
+                        last_error = format!("archive validation failed: {join_err}");
+                        tracing::warn!(
+                            "GGNetwork server {} archive validation did not finish: {join_err}; trying the next server",
+                            url.host_str().unwrap_or_default()
+                        );
+                    }
+                }
             }
             Err(err) => {
                 last_error = err.to_string();
@@ -428,11 +486,100 @@ fn safe_relative(path: &Path) -> bool {
         })
 }
 
+/// Total-entry count from the ZIP End-of-Central-Directory record, read from the
+/// file tail WITHOUT parsing the whole central directory: `ZipArchive::new` walks
+/// every CD entry before the caller can check [`MAX_ENTRIES`], so an archive
+/// declaring millions of entries would burn that work first. `None` when no EOCD
+/// is found (or it carries the ZIP64 0xFFFF sentinel, where the count lives in the
+/// ZIP64 record and the post-parse check in [`unpack_archive`] still applies).
+fn zip_entry_count_eocd(archive_path: &Path) -> Option<u32> {
+    let mut file = File::open(archive_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len < 22 {
+        return None;
+    }
+    let tail_len = len.min(22 + 65_535) as usize;
+    file.seek(SeekFrom::Start(len - tail_len as u64)).ok()?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail).ok()?;
+    // Scan backwards for the EOCD signature; the total-entries field is at +10.
+    for i in (0..=tail.len() - 22).rev() {
+        if &tail[i..i + 4] == b"PK\x05\x06" {
+            let total = u16::from_le_bytes([tail[i + 10], tail[i + 11]]) as u32;
+            return (total != 0xFFFF).then_some(total);
+        }
+    }
+    None
+}
+
+/// Mirror-acceptance validation: entry-count pre-scan, full central-directory
+/// parse, extracted-size bound from CD metadata, and CRC verification of a
+/// spread sample of entries (reading to EOF makes the zip reader check each
+/// entry's CRC). A corrupt/truncated archive is rejected here so the caller
+/// tries the next mirror.
+fn validate_archive(archive_path: &Path) -> Result<()> {
+    if let Some(count) = zip_entry_count_eocd(archive_path) {
+        ensure!(
+            (count as usize) <= MAX_ENTRIES,
+            "The wallpaper archive contains too many files."
+        );
+    }
+    let mut archive = ZipArchive::new(File::open(archive_path)?)
+        .context("GGNetwork did not return a readable ZIP wallpaper.")?;
+    ensure!(!archive.is_empty(), "The wallpaper archive is empty.");
+    ensure!(
+        archive.len() <= MAX_ENTRIES,
+        "The wallpaper archive contains too many files."
+    );
+    let total_size: u64 = (0..archive.len())
+        .filter_map(|i| archive.by_index_raw(i).ok().map(|e| e.size()))
+        .fold(0u64, |acc, s| acc.saturating_add(s));
+    ensure!(
+        total_size <= MAX_EXTRACTED_BYTES,
+        "The wallpaper archive exceeds the 4 GiB extraction limit."
+    );
+    // CRC-sample: first, last, middle, and an even spread (<= 16 entries).
+    let len = archive.len();
+    let mut sample: Vec<usize> = Vec::new();
+    for step in 0..16usize {
+        let idx = step * len / 16;
+        if !sample.contains(&idx) {
+            sample.push(idx);
+        }
+    }
+    if !sample.contains(&(len - 1)) {
+        sample.push(len - 1);
+    }
+    let mut buf = [0u8; 64 * 1024];
+    for idx in sample {
+        let mut entry = archive
+            .by_index(idx)
+            .context("The wallpaper archive is corrupt.")?;
+        loop {
+            let read = entry
+                .read(&mut buf)
+                .context("The wallpaper archive is corrupt.")?;
+            if read == 0 {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn unpack_archive(
     archive_path: &Path,
     output: &Path,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
+    // Pre-scan the EOCD entry count BEFORE ZipArchive::new walks the whole
+    // central directory (see zip_entry_count_eocd).
+    if let Some(count) = zip_entry_count_eocd(archive_path) {
+        ensure!(
+            (count as usize) <= MAX_ENTRIES,
+            "The wallpaper archive contains too many files."
+        );
+    }
     let mut archive = ZipArchive::new(File::open(archive_path)?)
         .context("GGNetwork did not return a readable ZIP wallpaper.")?;
     ensure!(

@@ -18,7 +18,7 @@ describe('PhotoSchemeColorControls', () => {
     const onChange = vi.fn();
     render(<PhotoSchemeColorControls settings={settings()} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
-    expect(screen.queryByRole('button', { name: 'Color' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
     await pick('Match each photo');
     expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: 'auto' });
   });
@@ -27,10 +27,10 @@ describe('PhotoSchemeColorControls', () => {
     const onChange = vi.fn();
     const { rerender } = render(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: 'auto' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
-    expect(screen.queryByRole('button', { name: 'Color' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
     rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#not-a-color' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
-    expect(screen.queryByRole('button', { name: 'Color' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
     // Picking Custom from a malformed stored value starts at the Windows blue.
     await pick('Custom color');
     expect(onChange).toHaveBeenCalledWith({ photoSchemeColor: '#0078D4' });
@@ -46,10 +46,12 @@ describe('PhotoSchemeColorControls', () => {
     rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#1e90ff' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
     // The stored custom color is the picker's initial value (normalized).
-    expect(screen.getByRole('button', { name: 'Color' }).textContent).toContain('#1E90FF');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    // The trigger swatch shows the stored #1e90ff before anything overwrites it.
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(30, 144, 255)');
     // Applying a color in the picker sends that hex (normalized) as the custom color.
     onChange.mockClear();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Color' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Color(:|$)/ })); });
     expect((screen.getByRole('textbox', { name: 'Hex' }) as HTMLInputElement).value).toBe('#1E90FF');
     fireEvent.change(screen.getByRole('textbox', { name: 'Hex' }), { target: { value: '#12ab34' } });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply' })); });

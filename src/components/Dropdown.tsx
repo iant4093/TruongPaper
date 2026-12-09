@@ -77,12 +77,17 @@ export function Dropdown<T extends string | number>({
     };
   }, [open]);
 
-  // After position/maxHeight are committed (position is a dependency, so this re-runs
-  // once placement lands): scrolling into view before placement can scroll the page
-  // instead of the menu and fight the placement pass.
+  // Scroll the active option into view when the menu opens or the active index
+  // changes. Depend only on open/active (the recreated position object must not
+  // retrigger this on every placement pass and fight the scroll): the current
+  // position is read from state inside the effect when it runs.
   useLayoutEffect(() => {
-    if (open) menu.current?.children[active]?.scrollIntoView?.({ block: 'nearest' });
-  }, [active, open, position]);
+    if (open) {
+      void position;
+      menu.current?.children[active]?.scrollIntoView?.({ block: 'nearest' });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, open]);
 
   // Escape at window capture, like the context menu: a modal's document-capture handler
   // would otherwise swallow the keypress and strand this dropdown open behind it. Only
@@ -165,6 +170,10 @@ export function Dropdown<T extends string | number>({
         aria-activedescendant={open && options[active] ? `${id}-${active}` : undefined}
         disabled={disabled || options.length === 0}
         onClick={() => {
+          // A mouse open may not focus the trigger in WKWebView (buttons there
+          // do not take focus on click): focus it explicitly so keyboard and
+          // Escape handling have a home.
+          trigger.current?.focus();
           setActive(Math.max(0, selected));
           search.current = { prefix: '', time: 0 };
           setOpen(!open);

@@ -174,7 +174,10 @@ impl WinVideoDecoder {
         match ready_rx.recv_timeout(OPEN_TIMEOUT) {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                let _ = thread.join();
+                // Bounded join (the errored thread is unwinding, but an
+                // unbounded `join()` here would hang `open` forever if it
+                // wedged in teardown): wait up to JOIN_TIMEOUT, then detach.
+                join_thread_bounded(thread, JOIN_TIMEOUT, "video decode thread (open failed)");
                 return Err(err);
             }
             Err(_) => {
@@ -255,29 +258,32 @@ impl WinVideoDecoder {
     }
 }
 
+/// Joins `thread`, waiting at most `timeout`: a thread stuck inside Media
+/// Foundation is detached (dropping the handle) rather than blocking the
+/// caller — `open` error paths and `Drop` included — forever.
+fn join_thread_bounded(thread: JoinHandle<()>, timeout: Duration, what: &str) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if thread.is_finished() {
+            let _ = thread.join();
+            return;
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!("{what} did not exit within {timeout:?}; detaching it");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 impl Drop for WinVideoDecoder {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {
-            // Bounded join: poll for completion up to JOIN_TIMEOUT (the decode
-            // loop polls commands at IDLE_POLL cadence, so a healthy thread
-            // exits almost immediately), then abandon — dropping the handle
-            // detaches a thread stuck inside Media Foundation instead of
-            // blocking teardown on it forever.
-            let deadline = Instant::now() + JOIN_TIMEOUT;
-            loop {
-                if thread.is_finished() {
-                    let _ = thread.join();
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    tracing::warn!(
-                        "video decode thread did not exit within {JOIN_TIMEOUT:?}; detaching it"
-                    );
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            // Bounded join (see `join_thread_bounded`): the decode loop polls
+            // commands at IDLE_POLL cadence, so a healthy thread exits almost
+            // immediately.
+            join_thread_bounded(thread, JOIN_TIMEOUT, "video decode thread");
         }
     }
 }
@@ -733,7 +739,11 @@ impl Engine {
         self.engine
             .GetNativeVideoSize(Some(&mut width), Some(&mut height))?;
         if width == 0 || height == 0 {
-            return Ok(None);
+            // A tick that produced a frame but reports a zero native size is
+            // a transfer failure, not an idle tick: count it toward the
+            // caller's error streak/backoff/Failed latch instead of returning
+            // `Ok(None)` (which left the streak untouched and spun forever).
+            bail!("GetNativeVideoSize reported {width}x{height} after a video tick");
         }
         let (target, staging) = {
             let targets = self.ensure_targets(width, height)?;
@@ -769,7 +779,14 @@ impl Engine {
             copy_rows_opaque(out, src, width as usize, height as usize, pitch)
         };
         self.context.Unmap(&staging, 0);
-        Ok(copied.then_some((width, height)))
+        if copied {
+            Ok(Some((width, height)))
+        } else {
+            // Null/short staging data (null `pData`, pitch < row, truncated
+            // copy) is a failed frame transfer: erroring here feeds the
+            // caller's backoff/latch, whereas `Ok(None)` bypassed it forever.
+            bail!("staging texture copy failed for {width}x{height} frame (pitch {pitch})")
+        }
     }
 
     /// (Re)creates the render target and staging textures for `width x height`.

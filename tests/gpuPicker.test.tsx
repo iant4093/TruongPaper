@@ -70,7 +70,11 @@ describe('GpuPicker', () => {
     combo.focus();
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(screen.getByRole('listbox', { name: 'Graphics card' })).toBeTruthy();
+    // Opening via ArrowDown highlights the SELECTED option (AMD, index 0):
+    // the combobox's active descendant is that option element.
+    expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[0].id);
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[1].id);
     await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
     // NVIDIA is the recommended GPU, so choosing it stores "auto".
     expect(onChange).toHaveBeenCalledTimes(1);
@@ -95,6 +99,40 @@ describe('GpuPicker', () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
+  it('Escape closes the dropdown at window capture before a document-capture competitor sees it', async () => {
+    invokeMock.mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    await act(async () => { render(<GpuPicker value="auto" onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Graphics card' })).toBeTruthy();
+    const competitor = vi.fn((e: KeyboardEvent) => { e.stopPropagation(); });
+    document.addEventListener('keydown', competitor, true);
+    try {
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+      expect(screen.queryByRole('listbox')).toBeNull();
+      expect(competitor).not.toHaveBeenCalled();
+      expect(onChange).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener('keydown', competitor, true);
+    }
+  });
+
+  it('closes an open dropdown when it becomes disabled mid-open (no change emitted)', async () => {
+    const onChange = vi.fn();
+    const three: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']];
+    const { rerender } = render(<Dropdown label="Test" value="a" options={three} onChange={onChange} />);
+    const combo = screen.getByRole('combobox', { name: 'Test' }) as HTMLButtonElement;
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    await act(async () => { rerender(<Dropdown label="Test" value="a" options={three} onChange={onChange} disabled />); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.disabled).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('ArrowUp opens at the selected GPU and moves up; Home/End jump to the ends', async () => {
     invokeMock.mockResolvedValue(twoGpus);
     const onChange = vi.fn();
@@ -105,8 +143,11 @@ describe('GpuPicker', () => {
     // ArrowUp opens (active/enabled at selected = NVIDIA idx 1) then moves up.
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
     expect(highlighted()).toBe(1);
+    // On open via ArrowUp the active descendant is the selected option.
+    expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[1].id);
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
     expect(highlighted()).toBe(0);
+    expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[0].id);
     await act(async () => { fireEvent.keyDown(combo, { key: 'End' }); });
     expect(highlighted()).toBe(1);
     await act(async () => { fireEvent.keyDown(combo, { key: 'Home' }); });

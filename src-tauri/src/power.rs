@@ -197,9 +197,8 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{emit, CONSOLE_DISCONNECTED, REMOTE_DISCONNECTED};
+    use super::{emit, record};
     use std::ffi::c_void;
-    use std::sync::atomic::Ordering;
     use windows::core::{w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -263,19 +262,19 @@ mod platform {
     /// that is local again must clear it. Re-seeded on every registration retry below so a
     /// connect/disconnect inside the retry window is still picked up.
     fn seed_remote_state() {
-        // SAFETY: read-only system metric.
+        // SAFETY: read-only system metric. Routed through `record` (not a bare flag
+        // store) so a change observed by a reseed during the registration retry counts
+        // as a real transition — including the wake bump when it un-suspends rendering.
         let remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
-        REMOTE_DISCONNECTED.store(remote, Ordering::Relaxed);
+        record(if remote { "pause" } else { "resume" }, "remote_disconnect");
     }
 
     /// Seeds the console-disconnect flag from this session's WTS connect state (best
     /// available at startup: fast-user-switching may already have disconnected the console
     /// before we launch, and no event fires for a state that predates us).
     ///
-    /// Residual: the *locked* state has no equivalent query among the enabled API surface
-    /// (`OpenInputDesktop` needs the `Win32_System_StationsAndDesktops` feature), and a
-    /// locked session still reports `WTSActive` here — lock state therefore arrives only
-    /// as a WTS event once registration below succeeds.
+    /// Residual: a locked session still reports `WTSActive` here — the *locked* state is
+    /// seeded separately by [`seed_locked_state`].
     fn seed_console_state() {
         // SAFETY: plain WTS queries; the returned buffer is freed with `WTSFreeMemory`.
         unsafe {
@@ -297,9 +296,81 @@ mod platform {
                 // The buffer holds one `WTS_CONNECTSTATE_CLASS` (i32); 4 = WTSDisconnected.
                 if bytes >= 4 && !buffer.is_null() {
                     let state = *(buffer.0 as *const i32);
-                    CONSOLE_DISCONNECTED.store(state == 4, Ordering::Relaxed);
+                    // Via `record`, like the remote reseed: a state change caught here
+                    // (inside the registration retry) is a real transition.
+                    record(
+                        if state == 4 { "pause" } else { "resume" },
+                        "console_disconnect",
+                    );
                 }
                 WTSFreeMemory(buffer.0 as *mut c_void);
+            }
+        }
+    }
+
+    // `OpenInputDesktop` / `GetUserObjectInformationW` / `CloseDesktop` (user32) live in
+    // the windows crate behind `Win32_System_StationsAndDesktops`, which this package does
+    // not enable — declared directly instead (the same reason the macOS side declares its
+    // CoreGraphics queries). Feature-gated alternatives considered: `WTSQuerySession-
+    // InformationW` exposes connect state but no lock flag, and `WTSGetActiveConsole-
+    // SessionId` only names the session. The input desktop's name is the lock signal:
+    // "Default" when unlocked, "Winlogon" when locked.
+    extern "system" {
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
+        fn GetUserObjectInformationW(
+            h_obj: *mut c_void,
+            n_index: i32,
+            pv_info: *mut c_void,
+            n_length: u32,
+            lpn_length_needed: *mut u32,
+        ) -> i32;
+        fn CloseDesktop(h_desktop: *mut c_void) -> i32;
+    }
+
+    /// Seeds the locked flag from this session's input desktop name. Any failure (no
+    /// desktop, unexpected name) leaves the flag untouched: the running watcher still
+    /// receives the next lock/unlock transition as a WTS event. Routed through `record`
+    /// like the other reseeds.
+    fn seed_locked_state() {
+        const UOI_NAME: i32 = 2;
+        const DESKTOP_READOBJECTS: u32 = 0x0001;
+        const READ_CONTROL: u32 = 0x0002_0000;
+        // SAFETY: plain user32 queries. The desktop handle is closed on every path; the
+        // name buffer is sized from the first (null-buffer) call's needed length.
+        unsafe {
+            let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | READ_CONTROL);
+            if desk.is_null() {
+                tracing::debug!(
+                    "power watcher: could not open the input desktop to seed lock state"
+                );
+                return;
+            }
+            let mut needed: u32 = 0;
+            GetUserObjectInformationW(desk, UOI_NAME, std::ptr::null_mut(), 0, &mut needed);
+            if needed == 0 {
+                CloseDesktop(desk);
+                return;
+            }
+            let mut buf = vec![0u16; (needed as usize / 2) + 1];
+            let ok = GetUserObjectInformationW(
+                desk,
+                UOI_NAME,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * 2) as u32,
+                &mut needed,
+            );
+            CloseDesktop(desk);
+            if ok == 0 {
+                return;
+            }
+            let name = String::from_utf16_lossy(&buf)
+                .trim_end_matches('\0')
+                .trim()
+                .to_ascii_lowercase();
+            if name == "winlogon" {
+                record("pause", "lock");
+            } else if name == "default" {
+                record("resume", "lock");
             }
         }
     }
@@ -307,6 +378,7 @@ mod platform {
     pub fn seed_initial_state() {
         seed_remote_state();
         seed_console_state();
+        seed_locked_state();
     }
 
     pub fn start() {
@@ -321,28 +393,62 @@ mod platform {
                 ..Default::default()
             };
             RegisterClassExW(&wc);
-            if let Ok(hwnd) = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                class_name,
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(hinstance.into()),
-                None,
-            ) {
+            // Bounded retries: a transient failure at login must not silently leave this
+            // thread dead (no lock/display detection for the whole session), and an
+            // unrecoverable one must not spin forever either.
+            let mut hwnd_opt = None;
+            for attempt in 0..5u32 {
+                match CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    class_name,
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinstance.into()),
+                    None,
+                ) {
+                    Ok(hwnd) => {
+                        hwnd_opt = Some(hwnd);
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            "power watcher window creation failed (attempt {}): {err}",
+                            attempt + 1
+                        );
+                        if attempt < 4 {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                200 * u64::from(attempt + 1),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(hwnd) = hwnd_opt {
                 // Register for display-power changes first: it does not depend on Terminal
                 // Services, and registering only after the (up to a minute long) session
-                // retry below would miss display on/off transitions in that window.
-                let _ = RegisterPowerSettingNotification(
+                // retry below would miss display on/off transitions in that window. A
+                // failure is logged and retried on the session-registration retry loop
+                // below instead of being silently dropped for the whole session.
+                let mut power_registered = match RegisterPowerSettingNotification(
                     HANDLE(hwnd.0),
                     &GUID_CONSOLE_DISPLAY_STATE,
                     REGISTER_NOTIFICATION_FLAGS(0), // DEVICE_NOTIFY_WINDOW_HANDLE == 0
-                );
+                ) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        tracing::warn!(
+                            "display-power notification registration failed ({err}); \
+                             retrying with the session registration"
+                        );
+                        false
+                    }
+                };
                 // At login (autostart) Terminal Services may not be ready yet and this fails
                 // (RPC_S_INVALID_BINDING); without it lock/unlock is never seen. Retry until
                 // it succeeds — 0.5 s, 1 s, 2 s, 4 s ... capped at 8 s, indefinitely (a
@@ -354,8 +460,24 @@ mod platform {
                 let mut delay = std::time::Duration::from_millis(500);
                 let mut waited = std::time::Duration::ZERO;
                 while let Err(err) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+                    if !power_registered {
+                        power_registered = match RegisterPowerSettingNotification(
+                            HANDLE(hwnd.0),
+                            &GUID_CONSOLE_DISPLAY_STATE,
+                            REGISTER_NOTIFICATION_FLAGS(0),
+                        ) {
+                            Ok(_) => true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "display-power notification registration still failing ({err})"
+                                );
+                                false
+                            }
+                        };
+                    }
                     seed_remote_state();
                     seed_console_state();
+                    seed_locked_state();
                     if waited >= std::time::Duration::from_secs(60)
                         && waited < std::time::Duration::from_secs(60) + delay
                     {
@@ -378,8 +500,24 @@ mod platform {
                     waited += delay;
                     delay = (delay * 2).min(std::time::Duration::from_secs(8));
                 }
+                if !power_registered {
+                    match RegisterPowerSettingNotification(
+                        HANDLE(hwnd.0),
+                        &GUID_CONSOLE_DISPLAY_STATE,
+                        REGISTER_NOTIFICATION_FLAGS(0),
+                    ) {
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                "display-power notification registration failed ({err}); \
+                                 display on/off will be missed until restart"
+                            );
+                        }
+                    }
+                }
                 seed_remote_state();
                 seed_console_state();
+                seed_locked_state();
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = DispatchMessageW(&msg);

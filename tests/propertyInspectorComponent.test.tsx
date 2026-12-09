@@ -45,7 +45,7 @@ afterEach(cleanup);
 function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project) {
   const onPropertyChange = vi.fn();
   const onAdjustmentChange = vi.fn();
-  const { container } = render(
+  const { container, unmount } = render(
     <PropertyInspector
       wallpaperId="workshop:1"
       project={usedProject}
@@ -55,7 +55,7 @@ function renderInspector(values: Record<string, string | number | boolean>, used
       onAdjustmentChange={onAdjustmentChange}
     />
   );
-  return { onPropertyChange, onAdjustmentChange, container };
+  return { onPropertyChange, onAdjustmentChange, container, unmount };
 }
 
 describe('<PropertyInspector />', () => {
@@ -69,7 +69,7 @@ describe('<PropertyInspector />', () => {
     fireEvent.keyDown(mode, { key: 'Escape' });
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(screen.queryByText('Caption')).toBeNull(); // mode != 2
-    expect(screen.getByRole('button', { name: 'Scheme Color' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /^Scheme Color:/ })).toBeTruthy();
     expect(screen.getByText('#FF0000')).toBeTruthy();
   });
 
@@ -121,10 +121,24 @@ describe('<PropertyInspector />', () => {
     });
   });
 
+  it('flushes a deferred slider write when the inspector unmounts', async () => {
+    const { unmount } = renderInspector({ enable_rain: true, mode: 2, caption: 'hi' });
+    const slider = screen.getByRole('slider', { name: 'Rain Speed' });
+    fireEvent.change(slider, { target: { value: '1.75' } });
+    // Deferred: no backend write until flush (pointer-up/blur/key-up/unmount).
+    expect(invokeMock).not.toHaveBeenCalledWith('monitor_update_property', expect.objectContaining({ propKey: 'rain_speed' }));
+    unmount();
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'rain_speed', propValue: 1.75,
+    });
+  });
+
   it('renders bool encodings as checkbox state (0/false off, 1/true on)', async () => {
     const cases: Array<[string | number | boolean, boolean]> = [
       ['0', false], ['false', false], [0, false], [false, false],
       ['1', true], ['true', true], [1, true], [true, true],
+      // Trimmed/case-folded forms normalize identically in the checkbox.
+      [' True ', true], ['FALSE', false], [' 1 ', true], [' 0 ', false],
     ];
     for (const [value, checked] of cases) {
       renderInspector({ enable_rain: value });
@@ -152,6 +166,34 @@ describe('<PropertyInspector />', () => {
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
   });
 
+  it('places properties without an order field after the ordered ones, in insertion order', () => {
+    const unorderedProject: ProjectJsonSchema = {
+      title: 'Neon Rain',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          unordered_a: { type: 'text', text: 'Alpha Unordered', value: 'a' },
+          late: { type: 'text', text: 'Late Ordered', value: 'b', order: 5 },
+          unordered_b: { type: 'text', text: 'Beta Unordered', value: 'c' },
+          early: { type: 'text', text: 'Early Ordered', value: 'd', order: 1 },
+        },
+      },
+    };
+    const { container } = renderInspector({}, unorderedProject);
+    const text = container.textContent ?? '';
+    const pos = (label: string) => {
+      const at = text.indexOf(label);
+      expect(at, label).toBeGreaterThanOrEqual(0);
+      return at;
+    };
+    // Ordered properties first (by order), then the unordered ones in
+    // their original insertion order (stable sort at the 999 fallback).
+    expect(pos('Early Ordered')).toBeLessThan(pos('Late Ordered'));
+    expect(pos('Late Ordered')).toBeLessThan(pos('Alpha Unordered'));
+    expect(pos('Alpha Unordered')).toBeLessThan(pos('Beta Unordered'));
+  });
+
   it('sends the combo option numeric value when Storm is chosen', async () => {
     const { onPropertyChange } = renderInspector({ enable_rain: true, mode: 0 });
     const mode = screen.getByRole('combobox', { name: 'Mode' });
@@ -175,7 +217,7 @@ describe('<PropertyInspector />', () => {
 
   it('applies a color from the in-app picker as one WE-encoded update', () => {
     const { onPropertyChange } = renderInspector({ enable_rain: true, mode: 0 });
-    fireEvent.click(screen.getByRole('button', { name: 'Scheme Color' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Scheme Color:/ }));
     expect(screen.getByRole('slider', { name: 'Hue' })).toBeTruthy();
     fireEvent.change(screen.getByRole('textbox', { name: 'Hex' }), { target: { value: '#2673d9' } });
     expect(onPropertyChange).not.toHaveBeenCalled();
@@ -228,6 +270,22 @@ describe('evaluatePropertyCondition edge cases', () => {
     ['(z.value || c.value) && a.value == 2', false],
     ['(a.value == 2 || a.value == 1) && c.value', true],
     ['((a.value == 1))', true],
+    // Unparenthesized mixed ||/&&: && binds tighter than ||, so these are
+    // NOT evaluated strictly left-to-right.
+    ['c.value || a.value == 2 && z.value', true], // true || (false && false)
+    ['z.value && a.value == 1 || c.value', true], // (false && true) || true
+    ['a.value == 2 && c.value || a.value == 1', true], // (false && true) || true
+    ['a.value == 1 || a.value == 2 && z.value', true], // true || (false && false)
+    // Negated groups and negated operands.
+    ['!(a.value == 1 || z.value)', false],
+    ['!(a.value == 2 || z.value)', true],
+    ['!(z.value && c.value)', true],
+    ['!c.value && a.value == 1', false], // (!true) && true
+    // A missing property is falsy but does not equal false under the
+    // bool-encoding equality rules (undefined is not a bool encoding).
+    ['missing.value == false', false],
+    ['missing.value != false', true],
+    ['missing.value == 0', false],
     // Quoted strings keep operator characters intact (not parsed as operators).
     ["b.value == 'x && y'", false],
     ["b.value != 'x || y'", true],

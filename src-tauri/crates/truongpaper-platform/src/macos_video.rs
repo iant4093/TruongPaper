@@ -186,6 +186,15 @@ impl<T> SendRetained<T> {
 /// callers must handle `None` as "not done / no value" and retry later. A block claimed
 /// by the main queue always runs to completion and its result is awaited.
 fn on_main<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    on_main_impl(f, Some(Duration::from_millis(500)))
+}
+
+/// Like [`on_main`] with a caller-chosen servicing budget (`None` = wait
+/// without a timeout, for the detached Drop-cleanup thread only).
+fn on_main_impl<R: Send + 'static>(
+    f: impl FnOnce() -> R + Send + 'static,
+    timeout: Option<Duration>,
+) -> Option<R> {
     let is_main: bool = unsafe { msg_send![class!(NSThread), isMainThread] };
     if is_main {
         return Some(f());
@@ -199,19 +208,52 @@ fn on_main<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> Option<
             let _ = tx.send(work());
         }
     });
-    match rx.recv_timeout(Duration::from_millis(500)) {
-        Ok(value) => Some(value),
-        Err(_) => match shared.lock().unwrap().take() {
-            // Not serviced yet: drop the work unrun (the queued block will find the
-            // slot empty) and report failure; never run it on this thread.
-            Some(work) => {
-                drop(work);
-                None
-            }
-            // The main queue took the work and is running it: wait for its result
-            // (`None` if the producing end went away, e.g. a panic there).
-            None => rx.recv().ok(),
+    match timeout {
+        Some(budget) => match rx.recv_timeout(budget) {
+            Ok(value) => Some(value),
+            Err(_) => match shared.lock().unwrap().take() {
+                // Not serviced yet: drop the work unrun (the queued block will find the
+                // slot empty) and report failure; never run it on this thread.
+                Some(work) => {
+                    drop(work);
+                    None
+                }
+                // The main queue took the work and is running it: wait for its result
+                // (`None` if the producing end went away, e.g. a panic there).
+                None => rx.recv().ok(),
+            },
         },
+        // Unbounded: block until the main queue services the block (its result,
+        // or `None` if the producing end went away). Used only by the detached
+        // Drop-cleanup thread, which must not lose the cleanup work to a
+        // timeout reclaim.
+        None => rx.recv().ok(),
+    }
+}
+
+/// `frameDuration` for a hand-built `AVMutableVideoComposition`: the reciprocal
+/// of the video track's nominal frame rate, or 1/30 s when the rate is unknown
+/// (zero/negative/non-finite — the SDK default for multi-track assets).
+/// `+[AVMutableVideoComposition videoComposition]` returns `kCMTimeZero` here,
+/// so leaving it unset produces a composition with no frame timing at all.
+fn composition_frame_duration(nominal_frame_rate: f32) -> CMTime {
+    if nominal_frame_rate.is_finite() && nominal_frame_rate > 0.0 {
+        // 1000 / round(fps * 1000) == 1/fps at millisecond timescale precision
+        // (29.97 -> 1000/29970), exact enough for composition frame timing.
+        let timescale = (nominal_frame_rate * 1000.0).round().max(1.0) as i32;
+        CMTime {
+            value: 1000,
+            timescale,
+            flags: K_CM_TIME_FLAGS_VALID,
+            epoch: 0,
+        }
+    } else {
+        CMTime {
+            value: 1,
+            timescale: 30,
+            flags: K_CM_TIME_FLAGS_VALID,
+            epoch: 0,
+        }
     }
 }
 
@@ -365,6 +407,11 @@ fn apply_preferred_transform(item: &AnyObject) -> bool {
             natural
         };
         let _: () = msg_send![&*composition, setRenderSize: render_size];
+        // `videoComposition` returns frameDuration = kCMTimeZero; without an
+        // explicit duration the composition has no frame timing. Use the
+        // track's nominal frame rate (1/30 fallback when unknown).
+        let nominal_frame_rate: f32 = msg_send![&*track, nominalFrameRate];
+        let _: () = msg_send![&*composition, setFrameDuration: composition_frame_duration(nominal_frame_rate)];
         let _: () = msg_send![item, setVideoComposition: &*composition];
         true
     }
@@ -758,6 +805,13 @@ impl MacVideoDecoder {
     }
 
     pub fn pause(&mut self) {
+        // Zero the shared rate BEFORE dispatching the pause: a loop-seek
+        // completion already queued on the main queue reads this cell when it
+        // runs, and must see 0 (not re-assert the old rate after the pause
+        // lands). Zeroing only after `on_main` returns left that window open.
+        // (`play`/`set_rate` while playing store the rate again.)
+        self.shared_rate
+            .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let player = SendRetained(self.player.clone());
         let applied = on_main(move || {
             let player = player.into_inner();
@@ -769,10 +823,6 @@ impl MacVideoDecoder {
         .is_some();
         if applied {
             self.paused = true;
-            // Zero the shared rate so a pending loop-seek completion cannot restart
-            // playback (`play`/`set_rate` while playing store it again).
-            self.shared_rate
-                .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -831,13 +881,17 @@ impl MacVideoDecoder {
     }
 }
 
-impl Drop for MacVideoDecoder {
-    fn drop(&mut self) {
-        let player = SendRetained(self.player.clone());
-        let item = SendRetained(self.item.clone());
-        let output = SendRetained(self.output.clone());
-        let token = self.end_observer.take().map(SendRetained);
-        let _ = on_main(move || {
+/// One cleanup attempt on the main queue: remove the loop observer, pause,
+/// detach the output and clear the item. Returns `true` when the block ran.
+fn run_cleanup_on_main(
+    player: SendRetained<AnyObject>,
+    item: SendRetained<AnyObject>,
+    output: SendRetained<AnyObject>,
+    token: Option<SendRetained<AnyObject>>,
+    timeout: Option<Duration>,
+) -> bool {
+    on_main_impl(
+        move || {
             let player = player.into_inner();
             let item = item.into_inner();
             let output = output.into_inner();
@@ -855,7 +909,53 @@ impl Drop for MacVideoDecoder {
                 let no_item: *mut AnyObject = std::ptr::null_mut();
                 let _: () = msg_send![&*player, replaceCurrentItemWithPlayerItem: no_item];
             }
-        });
+        },
+        timeout,
+    )
+    .is_some()
+}
+
+impl Drop for MacVideoDecoder {
+    fn drop(&mut self) {
+        // Fresh clones per attempt: a timed-out `on_main` drops its work unrun,
+        // so a retry needs a new closure (and the observer token must survive
+        // the failed attempt to be removable by a later one).
+        let token = self.end_observer.take().map(SendRetained);
+        let token_clone = || token.as_ref().map(|t| SendRetained(t.0.clone()));
+        // First attempt with a generous budget: Drop must not stall teardown
+        // for long, but the usual (unwedged) main queue services this at once.
+        if run_cleanup_on_main(
+            SendRetained(self.player.clone()),
+            SendRetained(self.item.clone()),
+            SendRetained(self.output.clone()),
+            token_clone(),
+            Some(Duration::from_secs(2)),
+        ) {
+            return;
+        }
+        // The main queue did not service cleanup in time (wedged/harness
+        // thread). Ignoring that failure would leak the observer: its block
+        // keeps the player (and this decoder's objects) alive and could still
+        // fire a loop seek. Hand the retained objects to a detached thread
+        // that blocks on an unbounded `on_main` until the main queue does
+        // service it, so the observer is removed whenever the queue resumes;
+        // the thread (and the objects it retains) otherwise just stays parked.
+        tracing::warn!(
+            "macOS video decoder cleanup timed out on the main queue; \
+             detaching a thread to finish observer removal"
+        );
+        let player = SendRetained(self.player.clone());
+        let item = SendRetained(self.item.clone());
+        let output = SendRetained(self.output.clone());
+        let token = token_clone();
+        let spawned = std::thread::Builder::new()
+            .name("truongpaper-mac-video-cleanup".into())
+            .spawn(move || {
+                let _ = run_cleanup_on_main(player, item, output, token, None);
+            });
+        if let Err(err) = spawned {
+            tracing::warn!("could not spawn detached video cleanup thread: {err}");
+        }
     }
 }
 
@@ -956,6 +1056,23 @@ mod tests {
         assert!(buf.iter().all(|&b| b == 2));
         fill_pooled(&mut buf, &[3; 16]);
         assert_eq!((buf.len(), buf.capacity() >= 4096), (16, true));
+    }
+
+    #[test]
+    fn composition_frame_duration_uses_nominal_rate_with_30fps_fallback() {
+        // 30 fps asset: 1000/30000 s.
+        let d = composition_frame_duration(30.0);
+        assert_eq!((d.value, d.timescale), (1000, 30000));
+        assert!(d.is_valid());
+        // 29.97 fps: millisecond-timescale rational, not the trimmed 30.
+        let d = composition_frame_duration(29.97);
+        assert_eq!((d.value, d.timescale), (1000, 29970));
+        // Unknown rates (0 / negative / NaN / infinite) fall back to 1/30.
+        for fps in [0.0, -24.0, f32::NAN, f32::INFINITY] {
+            let d = composition_frame_duration(fps);
+            assert_eq!((d.value, d.timescale), (1, 30), "fps {fps}");
+            assert!(d.is_valid());
+        }
     }
 
     #[test]

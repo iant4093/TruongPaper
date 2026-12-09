@@ -580,6 +580,9 @@ string_default_field!(de_camera_center, "0 0 0");
 string_default_field!(de_camera_eye, "0 0 1");
 string_default_field!(de_camera_up, "0 1 0");
 string_default_field!(de_empty_string, "");
+string_default_field!(de_blending_str, "normal");
+string_default_field!(de_disabled_str, "disabled");
+string_default_field!(de_nocull_str, "nocull");
 
 /// Numeric camera/projection fields: present-null or wrong-typed values take the
 /// field default instead of aborting the section.
@@ -624,13 +627,132 @@ where
     })
 }
 
+/// Per-entry tolerant struct list: null/wrong-typed → empty; each array entry is
+/// parsed independently and malformed entries are skipped, so one bad entry
+/// cannot discard the whole list (objects, animation layers, passes, binds…).
+fn tolerant_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|e| serde_json::from_value(e.clone()).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// `Option<HashMap<String, Value>>` (instanceoverride): null or wrong-typed → `None`
+/// instead of aborting the containing object.
+fn opt_value_map<'de, D>(
+    deserializer: D,
+) -> Result<Option<HashMap<String, serde_json::Value>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
+/// Tolerant scalar fields: present-null or wrong-typed values take the documented
+/// default (0 / false / scale 1) instead of aborting the containing entry.
+/// Integer-valued floats are accepted for the integer fields.
+macro_rules! tolerant_int_field {
+    ($name:ident, $t:ty, $def:expr) => {
+        fn $name<'de, D>(deserializer: D) -> Result<$t, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let v = serde_json::Value::deserialize(deserializer)?;
+            Ok(serde_json::from_value::<$t>(v.clone())
+                .ok()
+                .or_else(|| {
+                    v.as_f64()
+                        .and_then(|f| (f.is_finite() && f.fract() == 0.0).then(|| f as $t))
+                })
+                .unwrap_or($def))
+        }
+    };
+}
+tolerant_int_field!(de_i32_zero, i32, 0);
+tolerant_int_field!(de_usize_zero, usize, 0);
+tolerant_int_field!(de_scale_u32, u32, 1);
+
+fn de_bool_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<bool>(v).unwrap_or(false))
+}
+
+/// Texture slots (`Vec<Option<String>>`): per-entry placeholder `None` keeps
+/// slot indices aligned (a numeric/null entry must not shift later textures
+/// into the wrong slots, nor drop the whole list).
+fn texture_slots<'de, D>(deserializer: D) -> Result<Vec<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Array(arr) => arr.iter().map(|e| e.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// `combos` map: entries are parsed individually (integer-valued floats and
+/// numeric strings accepted); one bad entry drops only itself.
+fn combos_map<'de, D>(deserializer: D) -> Result<HashMap<String, i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Object(obj) => obj
+            .into_iter()
+            .filter_map(|(k, val)| {
+                let n = serde_json::from_value::<i32>(val.clone())
+                    .ok()
+                    .or_else(|| {
+                        val.as_f64()
+                            .filter(|f| f.is_finite() && f.fract() == 0.0)
+                            .map(|f| f as i32)
+                    })
+                    .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i32>().ok()));
+                n.map(|n| (k, n))
+            })
+            .collect(),
+        _ => HashMap::new(),
+    })
+}
+
+/// Sound path list: null/wrong-typed → `None`; a non-string entry is skipped
+/// individually instead of discarding the whole list.
+fn de_sound_list<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Array(arr) => Some(
+            arr.iter()
+                .filter_map(|e| e.as_str().map(String::from))
+                .collect(),
+        ),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneFile {
     #[serde(default, deserialize_with = "null_as_default")]
     pub camera: SceneCamera,
     #[serde(default, deserialize_with = "null_as_default")]
     pub general: SceneGeneral,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tolerant_list")]
     pub objects: Vec<SceneObject>,
 }
 
@@ -784,7 +906,7 @@ pub struct SceneObject {
     pub model: Option<String>,
     #[serde(default, deserialize_with = "unbound")]
     pub particle: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "de_sound_list")]
     pub sound: Option<Vec<String>>,
     #[serde(default, deserialize_with = "unbound")]
     pub playbackmode: Option<String>,
@@ -818,20 +940,20 @@ pub struct SceneObject {
     #[serde(
         default,
         rename = "animationlayers",
-        deserialize_with = "null_as_default"
+        deserialize_with = "tolerant_list"
     )]
     pub animation_layers: Vec<ScenePuppetAnimation>,
     #[serde(default, deserialize_with = "effects_or_empty")]
     pub effects: Vec<SceneEffectRef>,
     /// Particle layers: per-instance overrides (`count`, `rate`, `size`, `alpha`, `lifetime`,
     /// `speed`, `colorn`, `brightness`); values may be bound to user properties.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_value_map")]
     pub instanceoverride: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScenePuppetAnimation {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_i32_zero")]
     pub animation: i32,
     #[serde(default = "default_visible", deserialize_with = "de_bound_visible")]
     pub visible: UserBoundValue<bool>,
@@ -839,7 +961,7 @@ pub struct ScenePuppetAnimation {
     pub blend: UserBoundValue<f32>,
     #[serde(default = "default_alpha", deserialize_with = "de_bound_alpha")]
     pub rate: UserBoundValue<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_false")]
     pub additive: bool,
 }
 fn default_visible() -> UserBoundValue<bool> {
@@ -875,52 +997,53 @@ pub struct SceneEffectRef {
     pub name: String,
     #[serde(default = "default_visible", deserialize_with = "de_bound_visible")]
     pub visible: UserBoundValue<bool>,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tolerant_list")]
     pub passes: Vec<ScenePassOverride>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScenePassOverride {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "combos_map")]
     pub combos: HashMap<String, i32>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub constantshadervalues: HashMap<String, UserBoundValue<serde_json::Value>>,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "texture_slots")]
     pub textures: Vec<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelJsonFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_empty_string")]
     pub material: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unbound")]
     pub puppet: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unbound")]
     pub width: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unbound")]
     pub height: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unbound")]
     pub autosize: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unbound")]
     pub fullscreen: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_empty_string")]
     pub name: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tolerant_list")]
     pub fbos: Vec<EffectFboSpec>,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tolerant_list")]
     pub passes: Vec<EffectPassSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectFboSpec {
+    #[serde(default, deserialize_with = "de_empty_string")]
     pub name: String,
-    #[serde(default = "default_scale_u32")]
+    #[serde(default = "default_scale_u32", deserialize_with = "de_scale_u32")]
     pub scale: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_empty_string")]
     pub format: String,
 }
 fn default_scale_u32() -> u32 {
@@ -929,44 +1052,47 @@ fn default_scale_u32() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectPassSpec {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unbound")]
     pub material: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unbound")]
     pub command: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unbound")]
     pub target: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unbound")]
     pub source: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tolerant_list")]
     pub bind: Vec<EffectBindSlot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectBindSlot {
+    #[serde(default, deserialize_with = "de_empty_string")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_usize_zero")]
     pub index: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterialFile {
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "tolerant_list")]
     pub passes: Vec<MaterialPassSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterialPassSpec {
+    #[serde(default, deserialize_with = "de_empty_string")]
     pub shader: String,
-    #[serde(default = "default_blending")]
+    #[serde(default = "default_blending", deserialize_with = "de_blending_str")]
     pub blending: String,
-    #[serde(default = "default_disabled")]
+    #[serde(default = "default_disabled", deserialize_with = "de_disabled_str")]
     pub depthtest: String,
-    #[serde(default = "default_disabled")]
+    #[serde(default = "default_disabled", deserialize_with = "de_disabled_str")]
     pub depthwrite: String,
-    #[serde(default = "default_cull_nocull")]
+    #[serde(default = "default_cull_nocull", deserialize_with = "de_nocull_str")]
     pub cullmode: String,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "texture_slots")]
     pub textures: Vec<Option<String>>,
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(default, deserialize_with = "combos_map")]
     pub combos: HashMap<String, i32>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub constantshadervalues: HashMap<String, serde_json::Value>,

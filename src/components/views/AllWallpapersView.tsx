@@ -55,10 +55,11 @@ function loadPrefs(): LibraryPrefs {
   }
 }
 
-/** Match against title, type (id and label) and Workshop id. */
+/** Match against title, type (id and label, singular and plural) and Workshop id. */
 export function matchesLibrarySearch(w: WallpaperItem, search: string): boolean {
   if (!search) return true;
-  return [w.title, w.type, WALLPAPER_TYPE_LABEL[w.type], w.workshopId ?? '', w.wallpaperId]
+  const label = WALLPAPER_TYPE_LABEL[w.type];
+  return [w.title, w.type, `${w.type}s`, label, `${label}s`, w.workshopId ?? '', w.wallpaperId]
     .some((field) => field.toLowerCase().includes(search));
 }
 
@@ -127,9 +128,15 @@ export const AllWallpapersView: React.FC<{
   const playlistPreviews = useMemo(() => {
     const map = new Map<string, string | undefined>();
     for (const playlist of playlists) {
-      const first = playlist.items.find((i) => i.kind === 'workshop');
-      const item = first && first.kind === 'workshop' ? wallpapers.find((w) => w.wallpaperId === first.wallpaperId) : undefined;
-      map.set(playlist.playlistId, wallpaperPreviewSrc(item) ?? photoPreview);
+      // First usable workshop item: skip missing wallpapers and ones with no preview.
+      let preview: string | null | undefined;
+      for (const i of playlist.items) {
+        if (i.kind !== 'workshop') continue;
+        const item = wallpapers.find((w) => w.wallpaperId === i.wallpaperId);
+        preview = wallpaperPreviewSrc(item);
+        if (preview) break;
+      }
+      map.set(playlist.playlistId, preview ?? photoPreview);
     }
     return map;
   }, [playlists, wallpapers, photoPreview]);
@@ -148,7 +155,7 @@ export const AllWallpapersView: React.FC<{
     // Playlists sit right after Photography, so they are easy to set like any wallpaper.
     if (filter === 'all' || filter === 'playlists') {
       const lists = playlists
-        .filter((p) => !search || p.name.toLowerCase().includes(search) || 'playlist'.includes(search))
+        .filter((p) => !search || p.name.toLowerCase().includes(search) || 'playlist'.includes(search) || 'playlists'.includes(search))
         .map((playlist): Entry => ({ id: PLAYLIST_PREFIX + playlist.playlistId, kind: 'playlist', playlist }));
       list.unshift(...lists);
     }
@@ -168,6 +175,17 @@ export const AllWallpapersView: React.FC<{
     return [...baseEntries.slice(0, at), ...downloads, ...baseEntries.slice(at)];
   }, [baseEntries, downloadsById, filter, search]);
 
+  // A download card's focused Cancel/Retry button is replaced when its state
+  // flips (downloading→failed swaps in Retry/Dismiss; retry→downloading swaps
+  // back to Cancel): that unmount drops focus to <body>. Recover to search,
+  // like Dismiss does, when a tracked download transitions or disappears.
+  const prevDownloadsRef = useRef<Record<string, SteamDownloadProgress>>({});
+  useEffect(() => {
+    const prev = prevDownloadsRef.current;
+    const changed = Object.keys(prev).some((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
+    prevDownloadsRef.current = downloadsById;
+    if (changed && document.activeElement === document.body) searchRef.current?.focus();
+  }, [downloadsById]);
   // A finished or cancelled download forgets its "Cancelling…" mark.
   useEffect(() => {
     setCancelling((set) => {
@@ -237,7 +255,11 @@ export const AllWallpapersView: React.FC<{
         // focus to the search box instead of dropping it on <body>.
         if (!next && filter === 'favorites') searchRef.current?.focus();
       },
-      (err) => toast.error(err, 'Could not update favorites'),
+      (err) => {
+        toast.error(err, 'Could not update favorites');
+        // If the failed update cost the card its focus, land on search, not <body>.
+        if (document.activeElement === document.body) searchRef.current?.focus();
+      },
     );
   }, [setWallpaperFavorite, filter]);
   // Dismissing a download card unmounts its focused button: land on the search box.
@@ -258,6 +280,13 @@ export const AllWallpapersView: React.FC<{
     if (wasEmptyLibrary.current && !emptyLibrary) searchRef.current?.focus();
     wasEmptyLibrary.current = emptyLibrary;
   }, [emptyLibrary]);
+  // The load-error block's Retry button unmounts when the retry succeeds:
+  // move focus to the search box instead of dropping it on <body>.
+  const wasLoadFailed = useRef(false);
+  useEffect(() => {
+    if (wasLoadFailed.current && !loadFailed) searchRef.current?.focus();
+    wasLoadFailed.current = loadFailed;
+  }, [loadFailed]);
 
   // Stable across renders that don't change what a tile shows, so memoized cards can skip.
   const renderEntry = useCallback((entry: Entry, cell: { index: number; tabIndex: 0 | -1 }) => entry.kind === 'download' ? (
@@ -320,15 +349,14 @@ export const AllWallpapersView: React.FC<{
           </div>
         </div>
       )}
-      {!loaded && (loadFailed
-        ? (
-          <div className="view-loading" role="status">
-            Could not load your library.
-            <button type="button" className="button" style={{ marginLeft: 10 }}
-              onClick={() => void refreshAll().catch(() => {})}>Retry</button>
-          </div>
-        )
-        : <div className="view-loading" role="status">Loading…</div>)}
+      {loadFailed && (
+        <div className="view-loading" role="alert">
+          {loaded ? 'Could not refresh your library.' : 'Could not load your library.'}
+          <button type="button" className="button" style={{ marginLeft: 10 }}
+            onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+        </div>
+      )}
+      {!loaded && !loadFailed && <div className="view-loading" role="status">Loading…</div>}
       <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers" renderItem={renderEntry} />
       {loaded && !loadFailed && !emptyLibrary && entries.length === 0 && (search || filter !== 'all') && (
         <div className="empty-state" role="status">

@@ -498,6 +498,110 @@ pub(crate) fn evict_undecodable_photo(
     Ok(PathBuf::from(&item.file_path))
 }
 
+/// Whether `photo_id` is assigned to a monitor other than `monitor_id`.
+fn photo_assigned_elsewhere(
+    conn: &Connection,
+    photo_id: &str,
+    monitor_id: &str,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM monitor_assignments
+         WHERE current_photo_id = ?1 AND monitor_id != ?2)",
+        rusqlite::params![photo_id, monitor_id],
+        |r| r.get(0),
+    )
+    .map_err(e)
+}
+
+/// Undoes a photo just installed by `show_prepared` when the post-show recheck found it
+/// ineligible: clears the runtime this call installed (restoring the previous photo when
+/// there was one) so an ineligible photo is not left on screen while the caller reports
+/// failure/retry. A previous Web/Video/Application runtime is *not* resurrected — its
+/// window/process was torn down by the install — so that case re-clears to an empty photo
+/// display instead. No-op when the monitor no longer shows the installed photo (a newer
+/// apply replaced it meanwhile).
+fn unshow_photo(
+    app: &AppHandle,
+    monitor_id: &str,
+    previous: Option<&crate::host::MonitorRuntime>,
+    shown_path: &Path,
+    transition_used: &'static str,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let host = &state.host;
+    let shows_shown = |active: &crate::host::ActiveRuntime| matches!(active, crate::host::ActiveRuntime::Photo { path: Some(p) } if p == shown_path);
+    let shown_here = host
+        .monitor(monitor_id)
+        .is_some_and(|rt| shows_shown(&rt.active));
+    // Span routing draws the installed photo on the span source's entry, not the target's:
+    // accept that only when the shown path is on exactly one entry (ours) — with the same
+    // photo legitimately assigned elsewhere there are two, and the target-entry check
+    // above (or nothing) decides.
+    let shown_once_elsewhere = {
+        let matches: Vec<_> = host
+            .monitors_snapshot()
+            .into_iter()
+            .filter(|(_, rt)| shows_shown(&rt.active))
+            .collect();
+        matches.len() == 1 && matches[0].0 != monitor_id
+    };
+    if !shown_here && !shown_once_elsewhere {
+        return;
+    }
+    let restored_source = match previous {
+        Some(prev) => {
+            host.set_source(
+                monitor_id,
+                prev.source.clone(),
+                prev.wallpaper_id.clone(),
+                prev.uniforms,
+            );
+            host.set_transition_secs(monitor_id, prev.transition_secs);
+            match &prev.active {
+                crate::host::ActiveRuntime::Photo { path: Some(p) } if p != shown_path => {
+                    host.set_photo(monitor_id, p.clone(), None);
+                }
+                _ => {
+                    host.set_runtime(
+                        monitor_id,
+                        crate::host::ActiveRuntime::Photo { path: None },
+                        crate::models::UniversalAdjustments::default(),
+                        false,
+                    );
+                }
+            }
+            prev.source.clone()
+        }
+        None => {
+            host.set_runtime(
+                monitor_id,
+                crate::host::ActiveRuntime::Photo { path: None },
+                crate::models::UniversalAdjustments::default(),
+                false,
+            );
+            WallpaperSource::PhotoApi
+        }
+    };
+    crate::accent::refresh(app);
+    let _ = app.emit(
+        EVENT_WALLPAPER_CHANGED,
+        WallpaperChangedPayload::<PhotoItem> {
+            monitor_id,
+            source: &restored_source,
+            current_item: None,
+            transition_used,
+        },
+    );
+    if matches!(
+        host.monitor(monitor_id).map(|rt| rt.active),
+        Some(crate::host::ActiveRuntime::Photo { path: None })
+    ) {
+        retry_empty_displays_later(app);
+    }
+}
+
 /// [`evict_undecodable_photo`] plus the file removal (outside the SQLite mutex).
 async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
     use rusqlite::OptionalExtension as _;
@@ -539,7 +643,27 @@ async fn drop_undecodable_photo(state: &PhotoServiceState, item: &PhotoItem) {
     };
     match evicted {
         Ok(path) => {
-            let _ = tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
+            let check_path = path.clone();
+            let removed =
+                tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
+            if removed.is_err() || check_path.exists() {
+                // Removal failed (locked file, permission, task panic): the row was
+                // already marked evicted, so restore `file_present` instead of leaving
+                // orphaned bytes on disk that the row claims are gone (the pattern
+                // `photo_clear_cache` uses). The photo is skipped for this rotation
+                // either way via `displayed_ids` at the call site.
+                let conn = state.db.lock();
+                let _ = conn.execute(
+                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                    rusqlite::params![item.id],
+                );
+                tracing::warn!(
+                    "could not remove undecodable photo file {} (removal task failed: {}); \
+                     restored its cache row",
+                    check_path.display(),
+                    removed.is_err()
+                );
+            }
         }
         Err(err) => tracing::warn!("could not evict undecodable photo {}: {err}", item.id),
     }
@@ -916,11 +1040,17 @@ async fn rotate_photo_targets(
                 }
             }
             // Show first; only a successful show is recorded as shown (history rule).
+            // Capture the runtime being replaced so a post-show ineligibility verdict
+            // can undo this show instead of leaving the photo on screen unrecorded.
+            let previous_runtime = app
+                .try_state::<AppState>()
+                .and_then(|s| s.host.monitor(mid));
+            let chosen_path = PathBuf::from(&chosen.file_path);
             state.show_prepared(app, mid, &chosen, decoded)?;
-            {
+            let still_eligible = {
                 // Record under one lock, re-checking eligibility at commit time (the show
-                // took time): a photo blacklisted/evicted/filtered out meanwhile is not
-                // marked shown or assigned.
+                // took time): a photo blacklisted/evicted/filtered out — or assigned to
+                // another display — meanwhile is not marked shown or assigned.
                 let mut conn = state.db.lock();
                 let (_, mut now_filter, _) =
                     truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
@@ -933,7 +1063,9 @@ async fn rotate_photo_targets(
                         |r| r.get(0),
                     )
                     .unwrap_or(false);
+                let assigned_elsewhere = photo_assigned_elsewhere(&conn, &chosen.id, mid)?;
                 let still_eligible = !blacklisted
+                    && !assigned_elsewhere
                     && get_cached_photo(&conn, &chosen.id)
                         .map_err(e)?
                         .is_some_and(|row| {
@@ -945,12 +1077,30 @@ async fn rotate_photo_targets(
                     } else if let Err(err) = assign_photo_to_monitor(&conn, mid, &chosen.id) {
                         tracing::warn!("photo {} shown but assignment failed: {err}", chosen.id);
                     }
-                } else {
-                    tracing::warn!(
-                        "photo {} became ineligible after showing; not recording it",
-                        chosen.id
-                    );
                 }
+                still_eligible
+            };
+            if !still_eligible {
+                // Not recorded — and not left on screen either: undo the show (restoring
+                // the previous photo where possible) and try the next candidate, so this
+                // rotation neither displays nor reports an ineligible photo as applied.
+                tracing::warn!(
+                    "photo {} became ineligible after showing; unshowing it on {mid}",
+                    chosen.id
+                );
+                unshow_photo(
+                    app,
+                    mid,
+                    previous_runtime.as_ref(),
+                    &chosen_path,
+                    state.transition_used(),
+                );
+                displayed_ids.push(chosen.id.clone());
+                attempts += 1;
+                if attempts < MAX_DECODE_ATTEMPTS {
+                    item = state.rotation_candidate(&active_filter, &displayed_ids, false)?;
+                }
+                continue;
             }
             displayed_ids.push(chosen.id.clone());
             last_applied_item = Some(chosen);
@@ -1209,8 +1359,13 @@ fn empty_photo_displays(app: &AppHandle) -> Vec<String> {
         .monitors_snapshot()
         .into_iter()
         .filter(|(_, rt)| {
-            matches!(rt.source, WallpaperSource::PhotoApi)
-                && rt.active == crate::host::ActiveRuntime::Photo { path: None }
+            // A playlist showing photos keeps its `Playlist` source after a clear to an
+            // empty runtime (see `photo_blacklist_and_skip`), so matching only `PhotoApi`
+            // would never refill those displays.
+            matches!(
+                rt.source,
+                WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
+            ) && rt.active == crate::host::ActiveRuntime::Photo { path: None }
         })
         .map(|(id, _)| id)
         .collect()
@@ -1534,7 +1689,13 @@ pub async fn photo_apply_favorite(
     }
     // Show first, record second (history rule): marking shown/assigning before a
     // successful show would leave history claiming a photo that never reached the screen
-    // if `show_prepared` fails.
+    // if `show_prepared` fails. Capture the replaced runtime so a failed post-show
+    // recheck can undo the show instead of leaving an unavailable/elsewhere-assigned
+    // favorite on screen while reporting success.
+    let previous_runtime = app
+        .try_state::<AppState>()
+        .and_then(|s| s.host.monitor(&monitor_id));
+    let shown_path = PathBuf::from(&item.file_path);
     state.show_prepared(&app, &monitor_id, &item, decoded)?;
     {
         let mut conn = state.db.lock();
@@ -1542,12 +1703,28 @@ pub async fn photo_apply_favorite(
         let still_available = get_cached_photo(&tx, &photo_id)
             .map_err(e)?
             .is_some_and(|photo| photo.file_present && photo.is_favorite);
-        if still_available {
+        // The pre-show transaction checked assignment elsewhere; re-check it now too —
+        // another display may have taken this favorite while ours was showing.
+        let assigned_elsewhere = photo_assigned_elsewhere(&tx, &photo_id, &monitor_id)?;
+        if still_available && !assigned_elsewhere {
             mark_photo_shown_in_transaction(&tx, &photo_id).map_err(e)?;
             assign_photo_to_monitor(&tx, &monitor_id, &photo_id).map_err(e)?;
             tx.commit().map_err(e)?;
         } else {
-            tracing::warn!("favorite {photo_id} showed but became unavailable before recording");
+            drop(tx);
+            drop(conn);
+            tracing::warn!(
+                "favorite {photo_id} showed but became unavailable or assigned elsewhere \
+                 before recording; unshowing it"
+            );
+            unshow_photo(
+                &app,
+                &monitor_id,
+                previous_runtime.as_ref(),
+                &shown_path,
+                state.transition_used(),
+            );
+            return Err("This favorite is no longer available on this display".into());
         }
     }
     crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
@@ -1577,7 +1754,25 @@ pub async fn photo_blacklist_and_skip(
     };
 
     if let Some(path) = file_to_delete {
-        let _ = tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
+        let check_path = path.clone();
+        let removed = tokio::task::spawn_blocking(move || remove_cached_photo_files(&path)).await;
+        if removed.is_err() || check_path.exists() {
+            // Removal failed: `blacklist_photo` already marked the file gone, so restore
+            // `file_present` to keep the row accounting consistent with the bytes still
+            // on disk. The blacklist row itself is untouched, so the photo still never
+            // rotates back in; a later cache clear can retry the removal.
+            let conn = state.db.lock();
+            let _ = conn.execute(
+                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                rusqlite::params![photo_id],
+            );
+            tracing::warn!(
+                "photo_blacklist_and_skip: could not remove {} (removal task failed: {}); \
+                 restored its cache row (blacklist still applies)",
+                check_path.display(),
+                removed.is_err()
+            );
+        }
     }
 
     for mid in affected_monitors {
@@ -2022,13 +2217,16 @@ mod tests {
     fn cached_photos_without_camera_settings_are_dropped_once() {
         let (state, dir) = temp_state("camera-settings");
         let exif = crate::photo_caption::tests::sample_exif();
+        // Files live under the real cache layout (`wallpapers/photos/<id>.jpg`):
+        // `read_exif_line` confines its opens to that layout.
+        std::fs::create_dir_all(dir.join("wallpapers/photos")).unwrap();
         for (id, bytes) in [
             ("with-exif", exif.as_slice()),
             ("plain", TINY_PNG.as_slice()),
             ("favorite", TINY_PNG.as_slice()),
             ("on-screen", TINY_PNG.as_slice()),
         ] {
-            let rel_path = format!("{id}.jpg");
+            let rel_path = format!("wallpapers/photos/{id}.jpg");
             std::fs::write(dir.join(&rel_path), bytes).unwrap();
             std::fs::write(photo_preview_path(&dir.join(&rel_path)), b"preview").unwrap();
             let conn = state.db.lock();
@@ -2072,11 +2270,14 @@ mod tests {
                 == 1
         };
         assert!(!present("plain"));
-        assert!(!dir.join("plain.jpg").exists());
-        assert!(!photo_preview_path(&dir.join("plain.jpg")).exists());
+        assert!(!dir.join("wallpapers/photos/plain.jpg").exists());
+        assert!(!photo_preview_path(&dir.join("wallpapers/photos/plain.jpg")).exists());
         for kept in ["with-exif", "favorite", "on-screen"] {
             assert!(present(kept), "{kept}");
-            assert!(dir.join(format!("{kept}.jpg")).exists(), "{kept}");
+            assert!(
+                dir.join(format!("wallpapers/photos/{kept}.jpg")).exists(),
+                "{kept}"
+            );
         }
 
         // Once only: a later start leaves photos without EXIF alone.

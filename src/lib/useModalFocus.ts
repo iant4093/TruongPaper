@@ -25,8 +25,17 @@ function isTabbable(el: HTMLElement): boolean {
       if (!checkable.checkVisibility({ checkVisibilityCSS: true })) return false;
     } catch { /* keep the element */ }
   } else if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+    // Fallback when `checkVisibility` is unavailable: walk the ancestor chain,
+    // because an element's own computed style does not reflect a `display: none`
+    // (or hidden visibility) ancestor hiding it.
+    try {
+      let node: HTMLElement | null = el;
+      while (node) {
+        const style = window.getComputedStyle(node);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+        node = node.parentElement;
+      }
+    } catch { /* keep the element */ }
   }
   return true;
 }
@@ -68,13 +77,30 @@ export function useModalFocus(
       if (event.key !== 'Tab' || !dialogRef.current || !isTopEscapeLayer(layer)) return;
       const items = focusable();
       const dialog = dialogRef.current;
+      const activeElement = document.activeElement as HTMLElement | null;
       // The focused button may have just become disabled, which drops focus to <body>: pull it back in.
-      if (!dialog.contains(document.activeElement)) {
+      if (!dialog.contains(activeElement)) {
         event.preventDefault();
         (event.shiftKey ? items[items.length - 1] : items[0])?.focus();
         return;
       }
       if (items.length === 0) return;
+      // Focus inside the dialog but not on a tabbable item (the dialog container
+      // itself, a `tabindex="-1"` element, a control that just stopped being
+      // tabbable): contain it based on the element's position — the next tabbable
+      // after it (Tab) or before it (Shift+Tab), wrapping at the edges.
+      if (!items.includes(activeElement as HTMLElement)) {
+        event.preventDefault();
+        const active = activeElement as HTMLElement;
+        const wraps = items.some((item) => item !== active);
+        if (wraps) {
+          const target = event.shiftKey
+            ? [...items].reverse().find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
+            : items.find((item) => item !== active && !!(active.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+          (target ?? (event.shiftKey ? items[items.length - 1] : items[0]))?.focus();
+        }
+        return;
+      }
       const first = items[0], last = items[items.length - 1];
       if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }

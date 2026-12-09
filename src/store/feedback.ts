@@ -87,24 +87,28 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
     rawConfirmResolvers.set(entry, rawResolve);
     // Never replace the visible question: it resolves false today, and a click or Enter
     // aimed at it could land on the replacement. Queue behind it instead.
+    // `confirmQueue` is guarded: an external partial reset may have dropped it.
     const { confirm, confirmQueue } = get();
-    if (confirm) set({ confirmQueue: [...confirmQueue, entry] });
-    else if (confirmQueue.length > 0) {
+    const queue = confirmQueue ?? [];
+    if (confirm) set({ confirmQueue: [...queue, entry] });
+    else if (queue.length > 0) {
       // A partial external reset cleared `confirm` but left the queue: promote the
       // oldest queued question rather than stranding it behind this new one.
-      const [head, ...rest] = confirmQueue;
+      const [head, ...rest] = queue;
       set({ confirm: head, confirmQueue: [...rest, entry] });
     } else set({ confirm: entry });
   }),
   answer: (ok, id) => {
     const current = get().confirm;
     if (!current || id !== current.id) return;
-    const queue = get().confirmQueue;
-    // Mark settled before publishing the next confirm so a reset-detection subscription
-    // firing during `set` does not resolve this one `false` ahead of the real answer.
+    // Mark settled before dereferencing the queue or publishing the next confirm, so a
+    // reset-detection subscription firing during `set` does not resolve this one
+    // `false` ahead of the real answer (and a reset-dropped queue cannot throw here).
     settledConfirmIds.add(current.id);
+    const queue = get().confirmQueue ?? [];
     set({ confirm: queue[0] ?? null, confirmQueue: queue.slice(1) });
-    (rawConfirmResolvers.get(current) ?? current.resolve)(ok);
+    const resolver = rawConfirmResolvers.get(current) ?? current.resolve;
+    resolver?.(ok);
   },
 }));
 
@@ -116,10 +120,29 @@ useFeedback.subscribe((state, prev) => {
   const present = new Set<number>();
   if (state.confirm) present.add(state.confirm.id);
   for (const queued of state.confirmQueue ?? []) present.add(queued.id);
+  // Capture the partial-reset shape BEFORE the orphan loop below settles the
+  // dropped visible request (which would make this check see it as settled):
+  // visible cleared, queue left behind, no promotion — see the branch below.
+  const clearedWithoutPromotion = !state.confirm && !!prev.confirm && !settledConfirmIds.has(prev.confirm.id);
   for (const request of [prev.confirm, ...(prev.confirmQueue ?? [])]) {
     if (request && !settledConfirmIds.has(request.id) && !present.has(request.id)) {
       request.resolve(false);
     }
+  }
+  // A partial external reset (`confirm` cleared, queue left behind, no promotion):
+  // the queued questions are now invisible with nothing to promote them, so resolve
+  // them `false` instead of leaving their promises pending forever. A promotion
+  // (new `confirm` present) or a genuine `answer` (visible id already settled, and
+  // the next question promoted) must not trigger this.
+  if (clearedWithoutPromotion) {
+    for (const queued of state.confirmQueue ?? []) {
+      if (!settledConfirmIds.has(queued.id)) queued.resolve(false);
+    }
+  }
+  // Prune settled ids that are no longer visible or queued so the set stays bounded
+  // by the questions actually in flight.
+  for (const id of [...settledConfirmIds]) {
+    if (!present.has(id)) settledConfirmIds.delete(id);
   }
 });
 

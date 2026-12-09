@@ -40,14 +40,22 @@ impl SpriteSheet {
                 origin: Vec2::new(finite(f.x), finite(f.y)),
                 u_axis: Vec2::new(finite(f.width), finite(f.width_y)),
                 v_axis: Vec2::new(finite(f.height_x), finite(f.height)),
+                // Cap each frametime so a hostile table cannot overflow the total.
                 duration: if f.frametime.is_finite() {
-                    f.frametime.max(0.0)
+                    f.frametime.clamp(0.0, 86_400.0)
                 } else {
                     0.0
                 },
             })
             .collect();
-        let total = frames.iter().map(|f| f.duration).sum();
+        // Saturating total in f64, clamped to the finite f32 range: many large finite
+        // frametimes summed in f32 overflowed to infinity (`rem_euclid(inf)` poisoned
+        // every frame lookup).
+        let total = frames
+            .iter()
+            .map(|f| f.duration as f64)
+            .sum::<f64>()
+            .clamp(0.0, f32::MAX as f64) as f32;
         Some(Self {
             frames,
             texture_size: Vec2::new(texture_width as f32, texture_height as f32),
@@ -262,21 +270,33 @@ impl AtlasPacker {
         };
         for f in frames.iter_mut() {
             let id = f.image_id.clamp(0, self.n as i32 - 1) as u32;
-            let (x, y) = (f.x, f.y);
+            // Sanitize components first: a non-finite component used to floor to 0
+            // only via the sums below, collapsing that axis (origin and far edge
+            // both landed on 0) even when the other component was finite.
+            let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
+            let (x, y) = (sane(f.x), sane(f.y));
+            let (w_comp, wy_comp) = (sane(f.width), sane(f.width_y));
+            let (hx_comp, h_comp) = (sane(f.height_x), sane(f.height));
             let (nx, ny) = (floor_div(x), floor_div(y));
             // Floor all four mapped corners, not just the axis endpoints: for a
             // rotated/sheared frame the far corner (origin + both axes) must land
             // on its own floored position, or the implied far corner drifts by a
             // scaled pixel into the slot padding. The axis endpoints keep their
             // floored edges; any far-corner residual is absorbed by the V axis.
-            let width = floor_div(x + f.width) - nx;
-            let width_y = floor_div(y + f.width_y) - ny;
-            let height_x = floor_div(x + f.height_x) - nx;
-            let height = floor_div(y + f.height) - ny;
-            let far_x = floor_div(x + f.width + f.height_x) - nx;
-            let far_y = floor_div(y + f.width_y + f.height) - ny;
-            let height_x = height_x + (far_x - (width + height_x));
-            let width_y = width_y + (far_y - (height + width_y));
+            let width = floor_div(x + w_comp) - nx;
+            let width_y = floor_div(y + wy_comp) - ny;
+            let height_x = floor_div(x + hx_comp) - nx;
+            let height = floor_div(y + h_comp) - ny;
+            let far_x = floor_div(x + w_comp + hx_comp) - nx;
+            let far_y = floor_div(y + wy_comp + h_comp) - ny;
+            let mut height_x = height_x + (far_x - (width + height_x));
+            let mut width_y = width_y + (far_y - (height + width_y));
+            // The residual must not push the far corner outside the slot rect
+            // (local slot spans [0, sw] x [0, sh] before the slot offset).
+            let far_x_abs = (nx + width + height_x).clamp(0.0, self.sw as f32);
+            height_x = far_x_abs - nx - width;
+            let far_y_abs = (ny + width_y + height).clamp(0.0, self.sh as f32);
+            width_y = far_y_abs - ny - height;
             f.x = nx + (id % self.cols * self.sw) as f32;
             f.y = ny + (id / self.cols * self.sh) as f32;
             f.width = width;

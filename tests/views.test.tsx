@@ -216,6 +216,18 @@ describe('Main studio window', () => {
       await act(async () => { fireEvent.click(drawer.getByRole('button', { name: 'Set as wallpaper' })); });
       expect(drawer.getByText('Current on this display')).toBeTruthy();
 
+      // Drive Studio's own Pause button while BOTH windows are mounted: it
+      // must reach the backend (playback_set_paused) — proven by the
+      // backend monitor list flipping to paused (only that invoke changes
+      // backend state), with tray and Studio both following.
+      await act(async () => { fireEvent.click(studioUi.getByRole('button', { name: 'Pause' })); });
+      await vi.waitFor(async () => {
+        const backendMonitors = await invoke<Array<{ monitorId: string; userPaused: boolean }>>('monitors_list');
+        expect(backendMonitors.find((m) => m.monitorId === 'DISPLAY-1')?.userPaused).toBe(true);
+      });
+      expect(trayUi.getByRole('button', { name: 'Resume this display' })).toBeTruthy();
+      expect(studioUi.getByRole('button', { name: 'Resume' })).toBeTruthy();
+
       // Cross-window pause sync. The store is a module singleton, so Studio
       // and tray share one in this realm and a click in one updating the
       // other would prove nothing about the event path a real second
@@ -268,7 +280,14 @@ describe('Main studio window', () => {
     // Milky Way', the backend-sent album title) and bald-mountain-11-1 when
     // this test runs alone ('Bald Mountain 11/1'); both verified against
     // the rendered alt text.
-    const expectedAlt = before.albumSlug === 'mt-rainier-astro' ? 'Mt. Rainier Milky Way' : 'Bald Mountain 11/1';
+    // Per-slug literal map: an unexpected slug fails here outright instead
+    // of silently borrowing another album's name through a binary fallback.
+    const expectedAltBySlug: Record<string, string> = {
+      'mt-rainier-astro': 'Mt. Rainier Milky Way',
+      'bald-mountain-11-1': 'Bald Mountain 11/1',
+    };
+    expect(expectedAltBySlug).toHaveProperty(before.albumSlug);
+    const expectedAlt = expectedAltBySlug[before.albumSlug];
     const preview = within(favorites).getByRole('img', { name: expectedAlt });
     const tile = within(preview.closest('article')!);
     await act(async () => { fireEvent.click(tile.getByRole('button', { name: 'Apply' })); });

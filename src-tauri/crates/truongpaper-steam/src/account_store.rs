@@ -181,15 +181,29 @@ fn isolated_storage_roots() -> Vec<PathBuf> {
 /// swept on the scan (only ones older than an hour, so a concurrent update's temp
 /// file is never removed from under it).
 fn store_files(root: &Path) -> Vec<PathBuf> {
+    store_files_scan(root).0
+}
+
+/// [`store_files`] plus a completeness flag: `false` when any part of the tree
+/// could not be scanned (unreadable dir, uninspectable entry, an out-of-root or
+/// unresolvable symlink, or a directory skipped at the depth cap), so a store
+/// may hide in the unscanned remainder. Fail-closed callers
+/// ([`has_login_token`]) treat an incomplete scan as "token present".
+fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
     const TMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
     let mut found = Vec::new();
+    let mut complete = true;
     let canonical_root = root.canonicalize().ok();
+    if canonical_root.is_none() && root.exists() {
+        complete = false;
+    }
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
                 if dir.exists() {
+                    complete = false;
                     tracing::warn!(
                         "skipping unreadable isolated storage dir {}: {err}",
                         dir.display()
@@ -200,6 +214,7 @@ fn store_files(root: &Path) -> Vec<PathBuf> {
         };
         for entry in entries.flatten() {
             let Ok(kind) = entry.file_type() else {
+                complete = false;
                 continue;
             };
             let path = entry.path();
@@ -221,13 +236,17 @@ fn store_files(root: &Path) -> Vec<PathBuf> {
             let is_link = kind.is_symlink();
             let is_dir = kind.is_dir() || (is_link && path.is_dir());
             let is_file = kind.is_file() || (is_link && path.is_file());
-            if is_dir && depth < 6 {
+            if is_dir && depth >= 6 {
+                // Depth cap: a store below here would be missed — incomplete scan.
+                complete = false;
+            } else if is_dir {
                 if is_link {
                     match (path.canonicalize(), &canonical_root) {
                         (Ok(canon_dir), Some(canon_root)) if canon_dir.starts_with(canon_root) => {
                             stack.push((canon_dir, depth + 1));
                         }
                         _ => {
+                            complete = false;
                             tracing::warn!(
                                 "skipping symlinked isolated storage dir outside its root: {}",
                                 path.display()
@@ -243,9 +262,15 @@ fn store_files(root: &Path) -> Vec<PathBuf> {
                         (Ok(canon_file), Some(canon_root))
                             if canon_file.starts_with(canon_root) =>
                         {
-                            found.push(path);
+                            // Queue the canonical TARGET path, not the link path:
+                            // `forget_in_file` renames its temp file over the path
+                            // it is given, and renaming over a symlink would
+                            // replace the link itself and leave the real store
+                            // (with its token) untouched.
+                            found.push(canon_file);
                         }
                         _ => {
+                            complete = false;
                             tracing::warn!(
                                 "skipping symlinked account store outside its root: {}",
                                 path.display()
@@ -258,12 +283,27 @@ fn store_files(root: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    found
+    (found, complete)
 }
 
 /// Removes `account` from the DepotDownloader store at `path`. `Ok(true)` when it changed.
 fn malformed_entry(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string())
+}
+
+/// Identity fingerprint of a store file for the freshness recheck in
+/// [`forget_in_file`]: (dev, ino, mtime, len) on Unix; (len, mtime) elsewhere
+/// (std exposes no inode there). `None` when the file cannot be stat'ed.
+fn store_fingerprint(path: &Path) -> Option<(u64, u64, u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0, 0);
+    Some((dev, ino, meta.len(), meta.modified().ok()))
 }
 
 fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result<bool> {
@@ -273,6 +313,7 @@ fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result
     let Some(compressed) = read_store_bounded(path)? else {
         return Err(malformed_entry("account store exceeds the size limit"));
     };
+    let fingerprint = store_fingerprint(path);
     let Some(raw) = inflate(&compressed) else {
         return Err(malformed_entry("account store is not valid deflate data"));
     };
@@ -348,6 +389,20 @@ fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result
             return Err(err);
         }
     }
+    // Final stat immediately before the rename: catches a swap (new inode) or
+    // rewrite (mtime/len) that landed after the byte recheck above. Residual:
+    // std has no renameat2(RENAME_EXCHANGE/NOREPLACE) and no file locking here,
+    // so a writer racing between this stat and the rename itself can still be
+    // clobbered — the window is now the single rename syscall gap, and the
+    // byte-identical recheck keeps it to a writer that changed the file twice
+    // within it. Accepted and documented rather than claimed closed.
+    if store_fingerprint(path) != fingerprint {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "account store changed while it was being updated",
+        ));
+    }
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
@@ -417,14 +472,21 @@ pub fn forget_login_token_checked(account: &str) -> ForgetOutcome {
 
 /// Whether any DepotDownloader store still holds a login token for `account`. An unreadable or
 /// oversized store counts as present: [`forget_login_token`] cannot rewrite it either, and the
-/// caller must not proceed as if the token were gone.
+/// caller must not proceed as if the token were gone. A Steam Guard data entry (field 5) for
+/// the account WITHOUT a field-4 token also counts as present: sign-out removes both, so a
+/// field-5-only leftover means the forget pass did not fully land (and the app's logout
+/// verification must not report clean). An incomplete directory scan likewise counts.
 pub fn has_login_token(account: &str) -> bool {
     let account = account.trim();
     if account.is_empty() {
         return false;
     }
     for root in isolated_storage_roots() {
-        for file in store_files(&root) {
+        let (files, complete) = store_files_scan(&root);
+        if !complete {
+            return true;
+        }
+        for file in files {
             // Fail closed per the contract above: ANY store we cannot read, inflate, or
             // parse (including oversized) counts as still holding a token, because
             // `forget_login_token` cannot rewrite it either.
@@ -439,9 +501,10 @@ pub fn has_login_token(account: &str) -> bool {
                 return true;
             };
             if parsed.iter().any(|f| {
-                // A field-4 entry whose key cannot be read counts as present: it may
-                // well be this account's token, and whether it is cannot be proven.
-                f.number == LOGIN_TOKENS
+                // A field-4/5 entry whose key cannot be read counts as present: it may
+                // well be this account's token/guard data, and whether it is cannot be
+                // proven. Field 5 (guard data) counts as present too — see fn docs.
+                (f.number == LOGIN_TOKENS || f.number == GUARD_DATA)
                     && (f
                         .body
                         .clone()

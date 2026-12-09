@@ -266,6 +266,12 @@ pub fn extract_embedded_tex_mp4(
         }
     }
 
+    // Sweep stale unique temps left by crashed extractors (`<stem>.mp4.part-*` older
+    // than an hour) so they do not accumulate in the wallpaper's cache dir forever.
+    if let Some(parent) = path.parent() {
+        sweep_stale_part_files(parent);
+    }
+
     if cached_video_matches(&path, bytes) {
         return Ok(Some(path));
     }
@@ -297,6 +303,10 @@ pub fn extract_embedded_tex_mp4(
             .write(true)
             .create_new(true)
             .open(part)?;
+        // Identity (dev/ino on Unix) of the temp we created through the O_EXCL handle:
+        // rechecked immediately before the rename so a temp swapped by an attacker
+        // between create and rename is detected rather than renamed into place.
+        let created_id = file.metadata().ok().and_then(|m| file_identity(&m));
         let result = file.write_all(bytes).and_then(|_| file.flush());
         drop(file);
         result?;
@@ -307,6 +317,28 @@ pub fn extract_embedded_tex_mp4(
             refuse_symlink(parent, "cache directory")?;
         }
         refuse_symlink(&path, "cache file")?;
+        refuse_symlink(part, "cache temp file")?;
+        let now_meta = fs::symlink_metadata(part)?;
+        if !now_meta.is_file() || now_meta.len() != bytes.len() as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cache temp file changed during extraction: {}",
+                    part.display()
+                ),
+            ));
+        }
+        if let (Some(created), Some(current)) = (created_id, file_identity(&now_meta)) {
+            if created != current {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "cache temp file swapped during extraction: {}",
+                        part.display()
+                    ),
+                ));
+            }
+        }
         fs::rename(part, &path)
     };
     let part = unique_part(&path);
@@ -321,6 +353,49 @@ pub fn extract_embedded_tex_mp4(
     }
     tracing::debug!(path = %path.display(), bytes = bytes.len(), "extracted embedded tex mp4");
     Ok(Some(path))
+}
+
+/// (device, inode) identity of a freshly created temp file (Unix; `None` elsewhere,
+/// where the length + symlink rechecks still apply).
+fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Removes `.mp4.part-*` temps older than an hour from the cache dir. Symlinks are
+/// never followed (the link itself is left alone too).
+fn sweep_stale_part_files(dir: &Path) {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.contains(".mp4.part-") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let stale = meta
+            .modified()
+            .is_ok_and(|m| m.elapsed().is_ok_and(|age| age > MAX_AGE));
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn refuse_symlink(path: &Path, what: &str) -> io::Result<()> {

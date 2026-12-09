@@ -27,7 +27,7 @@ use crate::models::{Playlist, PlaylistItem, PlaylistMode, WallpaperSource};
 use crate::state::{AppState, SETTING_MULTI_MONITOR_MODE};
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
@@ -57,6 +57,14 @@ const RETRY_DELAY: Duration = Duration::from_secs(45);
 const MAX_RETRIES: u8 = 3;
 /// Pause before the supervisor restarts a scheduler loop that panicked.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
+/// How long a forced Next for a currently-absent monitor is kept queued for it to
+/// reappear; older presses are dropped instead of advancing a monitor that reconnects
+/// much later.
+const MAX_FORCED_NEXT_AGE: Duration = Duration::from_secs(120);
+/// How long an Application wallpaper's playability verdict (which hashes its
+/// executable) is reused, keyed by the executable's `(path, size, mtime)` identity.
+/// Bounds trust-change staleness when the executable itself is unchanged.
+const APPLICATION_PLAYABLE_TTL: Duration = Duration::from_secs(60);
 
 /// Why a monitor rotates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +219,15 @@ pub struct PlannedRotation {
     /// late failure/success cannot retry or clear bookkeeping for a rotation that
     /// a newer plan has already superseded.
     pub seq: u64,
+    /// Manual-rotation generation for this monitor (see [`note_manual_rotation`]),
+    /// stamped by [`RotationScheduler::plan`] at emission (`0` until stamped). A
+    /// manual rotation/apply after emission bumps it even when it re-applies the
+    /// *same* persisted source, so [`execute_plan`] can drop the now-superseded
+    /// rotation instead of overwriting the user's action.
+    pub manual_generation: u64,
+    /// Global manual-rotation generation (notes with no specific monitor, i.e.
+    /// `photo_rotate_next` for every Photo API monitor), stamped likewise.
+    pub manual_global_generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -238,8 +255,9 @@ pub struct RotationScheduler {
     launched: bool,
     wake_generation: u64,
     manual: Vec<ManualNote>,
-    /// Monitors whose next playlist item was requested by the user (hotkey / tray).
-    forced: Vec<String>,
+    /// Monitors whose next playlist item was requested by the user (hotkey / tray),
+    /// with when the press was noted (for the absent-monitor staleness bound).
+    forced: Vec<(String, Instant)>,
     /// Last known persisted `monitor -> (playlist, index)`; seeds new monitors at launch.
     positions: HashMap<String, (String, usize)>,
     /// Positions that changed since [`Self::take_position_changes`].
@@ -258,8 +276,6 @@ pub struct RotationScheduler {
     retries: Vec<(PlannedRotation, Instant)>,
     /// Consecutive failures per monitor.
     failures: HashMap<String, u8>,
-    /// Next plan generation stamp (see [`PlannedRotation::seq`]).
-    next_seq: u64,
     /// Latest stamped generation per monitor; older outcomes are stale.
     latest_seq: HashMap<String, u64>,
 }
@@ -280,7 +296,6 @@ impl RotationScheduler {
             playable_workshop_ids: None,
             retries: Vec::new(),
             failures: HashMap::new(),
-            next_seq: 0,
             latest_seq: HashMap::new(),
         }
     }
@@ -399,7 +414,7 @@ impl RotationScheduler {
 
     /// The user asked for the next item of `monitor_id` now; applied by the next [`Self::plan`].
     pub fn note_force_next(&mut self, monitor_id: &str) {
-        self.forced.push(monitor_id.to_string());
+        self.forced.push((monitor_id.to_string(), Instant::now()));
     }
 
     /// Records a manual rotation; applied by the next [`Self::plan`].
@@ -446,8 +461,16 @@ impl RotationScheduler {
         let mut out = Vec::new();
         // Forced presses whose monitor took an early branch (source change / manual
         // note / launch-restore) this tick: restored into `self.forced` below so the
-        // press is applied next tick instead of being silently consumed.
-        let mut requeue_forced: Vec<String> = Vec::new();
+        // press is applied next tick instead of being silently consumed. Presses for
+        // monitors absent this tick are likewise requeued (bounded by
+        // [`MAX_FORCED_NEXT_AGE`]) instead of being dropped with the taken list.
+        let mut requeue_forced: Vec<(String, Instant)> = Vec::new();
+        // Monitors whose pending retry a forced press cleared this tick: the failed
+        // advance never reached the display, so the position loop below must not
+        // overwrite `position_prev` (the actually-displayed rollback base) with the
+        // failed plan's unshown index.
+        let mut forced_suppress_position_prev: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for m in monitors {
             let first_index = m
                 .playlist
@@ -543,8 +566,8 @@ impl RotationScheduler {
                 if !s.restore_pending {
                     // Forced presses were already taken for this tick; requeue them
                     // so the explicit next is not consumed by this early branch.
-                    for _ in 0..forced.iter().filter(|id| *id == &m.monitor_id).count() {
-                        requeue_forced.push(m.monitor_id.clone());
+                    for entry in forced.iter().filter(|(id, _)| id == &m.monitor_id) {
+                        requeue_forced.push(entry.clone());
                     }
                     continue;
                 }
@@ -556,8 +579,8 @@ impl RotationScheduler {
                     s.playlist_index = first_index;
                 }
                 if !s.restore_pending {
-                    for _ in 0..forced.iter().filter(|id| *id == &m.monitor_id).count() {
-                        requeue_forced.push(m.monitor_id.clone());
+                    for entry in forced.iter().filter(|(id, _)| id == &m.monitor_id) {
+                        requeue_forced.push(entry.clone());
                     }
                     continue;
                 }
@@ -615,19 +638,28 @@ impl RotationScheduler {
                     action,
                     resumed,
                     seq: 0,
+                    manual_generation: 0,
+                    manual_global_generation: 0,
                 });
-                if forced.contains(&m.monitor_id) {
-                    for _ in 0..forced.iter().filter(|id| *id == &m.monitor_id).count() {
-                        requeue_forced.push(m.monitor_id.clone());
+                if forced.iter().any(|(id, _)| id == &m.monitor_id) {
+                    for entry in forced.iter().filter(|(id, _)| id == &m.monitor_id) {
+                        requeue_forced.push(entry.clone());
                     }
                 }
                 continue;
             }
-            if forced.contains(&m.monitor_id) {
+            if forced.iter().any(|(id, _)| id == &m.monitor_id) {
                 // An explicit user "next" supersedes any pending retry for this monitor:
                 // the retry was planned against the pre-press state and must not fire
                 // afterwards (the retry loop would also drop it against this plan, losing
                 // the rollback bookkeeping).
+                if self
+                    .retries
+                    .iter()
+                    .any(|(p, _)| p.monitor_id == m.monitor_id)
+                {
+                    forced_suppress_position_prev.insert(m.monitor_id.clone());
+                }
                 self.retries.retain(|(p, _)| p.monitor_id != m.monitor_id);
                 self.failures.remove(&m.monitor_id);
                 // User-requested "next": advance now, even while paused or set to "Never".
@@ -635,7 +667,7 @@ impl RotationScheduler {
                 // show the final item (the Photo API branch draws once per request).
                 s.last_rotation = now;
                 s.wake_pending = false;
-                let presses = forced.iter().filter(|id| *id == &m.monitor_id).count();
+                let presses = forced.iter().filter(|(id, _)| id == &m.monitor_id).count();
                 let mut action = None;
                 for _ in 0..presses {
                     match rotation_action(s, m, false, playable_ids) {
@@ -651,6 +683,8 @@ impl RotationScheduler {
                         action,
                         resumed: false,
                         seq: 0,
+                        manual_generation: 0,
+                        manual_global_generation: 0,
                     });
                 }
                 continue;
@@ -692,14 +726,34 @@ impl RotationScheduler {
                     action,
                     resumed: false,
                     seq: 0,
+                    manual_generation: 0,
+                    manual_global_generation: 0,
                 });
             }
         }
 
         // Forced presses consumed by an early branch above fire on the next tick.
+        // Presses for monitors absent this tick were never examined by the loop
+        // above: keep them queued (with their original press time) until the
+        // monitor appears or they age out, instead of dropping them with the
+        // taken list. Present-monitor requeues prompt an immediate next tick;
+        // absent-only requeues rely on the monitor-list change detection (or the
+        // idle safety tick) rather than spinning full ticks every second.
+        let prompt_replan = requeue_forced
+            .iter()
+            .any(|(id, _)| monitors.iter().any(|m| &m.monitor_id == id));
+        for (id, at) in &forced {
+            if !monitors.iter().any(|m| &m.monitor_id == id)
+                && now.saturating_duration_since(*at) <= MAX_FORCED_NEXT_AGE
+            {
+                requeue_forced.push((id.clone(), *at));
+            }
+        }
         if !requeue_forced.is_empty() {
             self.forced.extend(requeue_forced);
-            request_replan();
+            if prompt_replan {
+                request_replan();
+            }
         }
 
         // Failed rotations whose retry is due. A newer plan or a changed source supersedes them.
@@ -813,7 +867,14 @@ impl RotationScheduler {
                                 playlist_item_allowed(m.playlist.as_ref().unwrap().mode, item)
                                     && item_playable_in(item, playable_ids)
                             });
-                        if prev.0 == current.0 && advanced && prev_displayable {
+                        // A forced press that cleared a pending retry this tick must
+                        // not re-base rollback on the failed advance's unshown index:
+                        // keep the originally-displayed `position_prev` (if any).
+                        if prev.0 == current.0
+                            && advanced
+                            && prev_displayable
+                            && !forced_suppress_position_prev.contains(&m.monitor_id)
+                        {
                             self.position_prev.insert(m.monitor_id.clone(), prev);
                         }
                     }
@@ -843,11 +904,19 @@ impl RotationScheduler {
         self.next_wake = next;
         // Stamp every emitted plan with the next generation for its monitor
         // (retry emissions get a fresh stamp too, superseding the failed attempt).
+        // The sequence comes from a process-lifetime static, not per-scheduler
+        // state: a supervisor restart builds a fresh scheduler, and resetting to
+        // 0 there would make surviving detached outcomes (stamped before the
+        // restart) compare as newer than the restarted scheduler's plans instead
+        // of stale. Also stamp the manual-rotation generations so `execute_plan`
+        // can drop a plan a manual action superseded (even a same-source one).
         for i in 0..out.len() {
-            self.next_seq += 1;
-            let seq = self.next_seq;
+            let seq = next_plan_seq();
             let monitor_id = out[i].monitor_id.clone();
+            let (manual_generation, manual_global_generation) = manual_generations_for(&monitor_id);
             out[i].seq = seq;
+            out[i].manual_generation = manual_generation;
+            out[i].manual_global_generation = manual_global_generation;
             self.latest_seq.insert(monitor_id, seq);
         }
         out
@@ -976,6 +1045,166 @@ fn rotation_action(
     }
 }
 
+/// Process-lifetime plan generation counter (see the stamping loop in
+/// [`RotationScheduler::plan`]). `0` stays the unstamped sentinel.
+static NEXT_PLAN_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_plan_seq() -> u64 {
+    loop {
+        let seq = NEXT_PLAN_SEQ
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        if seq != 0 {
+            return seq;
+        }
+    }
+}
+
+/// Per-monitor manual-rotation generations, bumped by [`note_manual_rotation`]
+/// (after the manual action completes). Plans stamp the current pair at emission;
+/// `execute_plan` drops a plan whose pair changed meanwhile — including a manual
+/// re-apply of the *same* persisted source, which the source recheck cannot see.
+static MANUAL_GENERATIONS: Mutex<std::collections::BTreeMap<String, u64>> =
+    parking_lot::const_mutex(std::collections::BTreeMap::new());
+static MANUAL_GLOBAL_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn manual_generations_for(monitor_id: &str) -> (u64, u64) {
+    (
+        MANUAL_GENERATIONS
+            .lock()
+            .get(monitor_id)
+            .copied()
+            .unwrap_or(0),
+        MANUAL_GLOBAL_GENERATION.load(Ordering::Relaxed),
+    )
+}
+
+fn manual_generation_current(plan: &PlannedRotation) -> bool {
+    manual_generations_for(&plan.monitor_id)
+        == (plan.manual_generation, plan.manual_global_generation)
+}
+
+/// `(path, size, mtime)` fingerprint-input identity of an Application executable.
+type ApplicationExeIdentity = (std::path::PathBuf, u64, std::time::SystemTime);
+
+#[derive(Debug, Clone)]
+struct ApplicationPlayableEntry {
+    playable: bool,
+    identity: ApplicationExeIdentity,
+    checked_at: Instant,
+}
+
+/// Last playability verdict per Application wallpaper, keyed by executable identity
+/// and bounded by [`APPLICATION_PLAYABLE_TTL`]. Process-lifetime like
+/// `PLAYLIST_CACHE`, so a supervisor restart does not immediately re-hash either.
+static APPLICATION_PLAYABLE_CACHE: Mutex<
+    std::collections::BTreeMap<String, ApplicationPlayableEntry>,
+> = parking_lot::const_mutex(std::collections::BTreeMap::new());
+
+fn application_playable_cache_hit(
+    entry: &ApplicationPlayableEntry,
+    identity: &ApplicationExeIdentity,
+    now: Instant,
+) -> Option<bool> {
+    (entry.identity == *identity
+        && now.saturating_duration_since(entry.checked_at) <= APPLICATION_PLAYABLE_TTL)
+        .then_some(entry.playable)
+}
+
+/// Identity of the executable an Application wallpaper would run, from its library
+/// row's `install_dir` + `project.json` `file` entry. `None` (not an Application
+/// wallpaper, unreadable project, missing/escaping executable, unstatable file)
+/// means "do not cache this verdict".
+fn application_exe_identity(install_dir: &str) -> Option<ApplicationExeIdentity> {
+    let install_dir = std::path::PathBuf::from(install_dir);
+    let project = crate::db::read_project_json(&install_dir)?;
+    let file = project
+        .get("file")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let exe = crate::commands::monitor::application_exe_path(&install_dir, file).ok()?;
+    let meta = std::fs::metadata(&exe).ok()?;
+    Some((exe, meta.len(), meta.modified().ok()?))
+}
+
+/// Distinct Workshop ids in `playlists` that can actually be shown right now.
+/// Non-Application items are checked directly (no hashing); Application items go
+/// through [`APPLICATION_PLAYABLE_CACHE`] so a full tick does not re-hash every
+/// executable every time — a changed executable (identity mismatch) or an expired
+/// TTL (which also bounds trust-record staleness) re-checks. Cache misses run the
+/// (hashing) check via `workshop_playable_async`, off the async runtime.
+async fn playable_workshop_ids(
+    state: &AppState,
+    playlists: &[Playlist],
+) -> std::collections::HashSet<String> {
+    let ids: std::collections::BTreeSet<String> = playlists
+        .iter()
+        .flat_map(|p| p.items.iter())
+        .filter_map(|item| match item {
+            PlaylistItem::Workshop { wallpaper_id } => Some(wallpaper_id.clone()),
+            PlaylistItem::PhotoApiDraw => None,
+        })
+        .collect();
+    // One lock scope for every row read: type (Application?) + install dir.
+    let rows: HashMap<String, Option<(String, String)>> = {
+        let conn = state.db.lock();
+        ids.iter()
+            .map(|id| {
+                let row = crate::db::get_wallpaper(&conn, id)
+                    .ok()
+                    .flatten()
+                    .map(|r| (r.wallpaper_type, r.install_dir));
+                (id.clone(), row)
+            })
+            .collect()
+    };
+    let mut playable = std::collections::HashSet::new();
+    let now = Instant::now();
+    for id in &ids {
+        let application_identity = rows
+            .get(id)
+            .cloned()
+            .flatten()
+            .filter(|(wallpaper_type, _)| wallpaper_type == "application")
+            .and_then(|(_, install_dir)| application_exe_identity(&install_dir));
+        let verdict = match &application_identity {
+            Some(identity) => {
+                let cached = {
+                    let cache = APPLICATION_PLAYABLE_CACHE.lock();
+                    cache
+                        .get(id)
+                        .and_then(|entry| application_playable_cache_hit(entry, identity, now))
+                };
+                match cached {
+                    Some(verdict) => verdict,
+                    None => {
+                        let verdict =
+                            crate::commands::monitor::workshop_playable_async(state, id).await;
+                        let mut cache = APPLICATION_PLAYABLE_CACHE.lock();
+                        if cache.len() >= 512 {
+                            cache.clear();
+                        }
+                        cache.insert(
+                            id.clone(),
+                            ApplicationPlayableEntry {
+                                playable: verdict,
+                                identity: identity.clone(),
+                                checked_at: now,
+                            },
+                        );
+                        verdict
+                    }
+                }
+            }
+            None => crate::commands::monitor::workshop_playable_async(state, id).await,
+        };
+        if verdict {
+            playable.insert(id.clone());
+        }
+    }
+    playable
+}
+
 static REPLAN: AtomicBool = AtomicBool::new(true);
 static PLAYLIST_CACHE: Mutex<Option<Arc<Vec<Playlist>>>> = parking_lot::const_mutex(None);
 /// Set by [`stop`] (updater shutdown): the loop exits on its next tick and the
@@ -1027,6 +1256,16 @@ static MANUAL_NOTES: parking_lot::Mutex<Vec<ManualNote>> = parking_lot::const_mu
 /// Called by IPC commands after a user-initiated rotation / apply so the scheduler restarts the
 /// monitor's timer instead of rotating again right away.
 pub fn note_manual_rotation(monitor_id: Option<&str>, restart_playlist: bool) {
+    // Bump the generation(s) first: a plan emitted before this note but executing
+    // after it must be dropped as superseded (see `manual_generation_current`).
+    match monitor_id {
+        Some(id) => {
+            *MANUAL_GENERATIONS.lock().entry(id.to_string()).or_insert(0) += 1;
+        }
+        None => {
+            MANUAL_GLOBAL_GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let mut notes = MANUAL_NOTES.lock();
     if notes.len() >= MAX_PENDING_MANUAL_NOTES {
         notes.remove(0);
@@ -1231,15 +1470,10 @@ async fn run_tick(
     let suspended = crate::power::rendering_suspended();
     // Playable Workshop items for playlist resolution: installed, readable, OS-supported and
     // (for Application wallpapers) trusted. Unplayable items are skipped, never shown.
-    let playable: std::collections::HashSet<String> = playlists
-        .iter()
-        .flat_map(|p| p.items.iter())
-        .filter_map(|item| match item {
-            PlaylistItem::Workshop { wallpaper_id } => Some(wallpaper_id.clone()),
-            PlaylistItem::PhotoApiDraw => None,
-        })
-        .filter(|id| crate::commands::monitor::workshop_playable(&state, id))
-        .collect();
+    // Application verdicts are cached by executable identity (see
+    // `playable_workshop_ids`): checking one hashes the whole executable, and a
+    // full tick used to re-hash every Application item in every playlist.
+    let playable = playable_workshop_ids(&state, &playlists).await;
     scheduler.set_playable_workshop_ids(playable);
     let monitors = build_monitor_ticks(live, &assigned, &playlists, settings_interval, |id| {
         !suspended && state.host.monitor_should_render(id)
@@ -1346,23 +1580,38 @@ async fn execute(
     if stopped() {
         return Vec::new();
     }
-    let mut set = tokio::task::JoinSet::new();
+    // Spawn every plan first (they run in parallel), keeping a clone of each plan
+    // beside its handle: if a task panics or is cancelled, the `JoinError` carries
+    // no plan, so without the clone the rotation would be logged and lost instead
+    // of being recorded as a failure for retry/rollback like any other failure.
+    let mut handles: Vec<(
+        PlannedRotation,
+        tokio::task::JoinHandle<(PlannedRotation, PlanOutcome)>,
+    )> = Vec::new();
     for plan in plans {
         let app = app.clone();
-        set.spawn(async move {
-            let outcome = run_plan_with_timeout(&app, &plan, clone_photos).await;
-            (plan, outcome)
+        let task_plan = plan.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = run_plan_with_timeout(&app, &task_plan, clone_photos).await;
+            (task_plan, outcome)
         });
+        handles.push((plan, handle));
     }
     let mut results = Vec::new();
     let mut cloned_photo_draw = false;
-    while let Some(joined) = set.join_next().await {
-        match joined {
+    for (fallback_plan, handle) in handles {
+        match handle.await {
             Ok((plan, outcome)) => {
                 cloned_photo_draw |= outcome.cloned_draw;
                 results.push((plan, outcome));
             }
-            Err(err) => tracing::warn!("rotation scheduler: a rotation task failed: {err}"),
+            Err(err) => {
+                tracing::warn!(
+                    "rotation scheduler: rotation task of {} failed ({err}); recording it as failed for retry",
+                    fallback_plan.monitor_id
+                );
+                results.push((fallback_plan, PLAN_FAILED));
+            }
         }
     }
     if cloned_photo_draw && stopped() {
@@ -1590,6 +1839,15 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
             return PLAN_FAILED;
         }
     }
+    // Same-source manual re-apply: the persisted source is unchanged, so the check
+    // above passes, but a manual rotation/apply landed after this plan was emitted
+    // (its generation bumped) and this rotation would overwrite the user's action.
+    if !manual_generation_current(&p) {
+        tracing::debug!(
+            "rotation scheduler: {id} was manually rotated since this rotation was planned; rotation dropped"
+        );
+        return PlanOutcome::default();
+    }
     if stopped() {
         return PlanOutcome::default();
     }
@@ -1708,6 +1966,8 @@ mod tests {
             action: RotationAction::NextPhoto,
             resumed: false,
             seq: 0,
+            manual_generation: 0,
+            manual_global_generation: 0,
         }
     }
 
@@ -2696,5 +2956,163 @@ mod tests {
             RotationAction::ShowPlaylistItem { index: 1, .. }
         ));
         assert_eq!(s.playlist_index("A"), Some(1));
+    }
+
+    #[test]
+    fn plan_sequence_survives_a_supervisor_restart() {
+        let t0 = Instant::now();
+        let monitors = [photo_tick("SEQ-MON", 60)];
+        let mut before = RotationScheduler::new(0);
+        let launch = before.plan(t0, &monitors, 0, false);
+        assert_eq!(launch.len(), 1);
+        // Supervisor restart: a fresh scheduler must not restart the sequence,
+        // or the surviving detached outcome below would not read as stale.
+        let mut after = RotationScheduler::new(0);
+        after.launched = true;
+        let newer = after.plan(secs(t0, 60), &monitors, 0, false);
+        assert_eq!(newer.len(), 1);
+        assert!(
+            newer[0].seq > launch[0].seq,
+            "sequence is process-lifetime: {} > {}",
+            newer[0].seq,
+            launch[0].seq
+        );
+        note_outcome(&mut after, launch[0].clone(), PLAN_FAILED, secs(t0, 60));
+        assert!(after.retries.is_empty(), "pre-restart outcome is stale");
+        note_outcome(&mut after, newer[0].clone(), PLAN_FAILED, secs(t0, 60));
+        assert_eq!(after.retries.len(), 1);
+    }
+
+    #[test]
+    fn forced_next_for_an_absent_monitor_is_requeued_until_it_appears() {
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let mut s = RotationScheduler::new(0);
+        s.plan(t0, &[photo_tick("A", 60)], 0, false);
+        s.note_force_next("ABSENT");
+        // Absent this tick: the press is kept, not dropped with the taken list.
+        assert!(s
+            .plan(secs(t0, 1), &[photo_tick("A", 60)], 0, false)
+            .is_empty());
+        assert!(s.forced.iter().any(|(id, _)| id == "ABSENT"));
+        // It appears: the restore branch owns this tick and requeues the press...
+        let ticks = [photo_tick("A", 60), playlist_tick("ABSENT", &p)];
+        let plans = s.plan(secs(t0, 2), &ticks, 0, false);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].monitor_id, "ABSENT");
+        // ...and the next tick advances it.
+        let plans = s.plan(secs(t0, 3), &ticks, 0, false);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].monitor_id, "ABSENT");
+        assert_eq!(plans[0].trigger, RotationTrigger::Manual);
+        // The restore showed item 0; the forced press advances from there.
+        assert!(matches!(
+            plans[0].action,
+            RotationAction::ShowPlaylistItem { index: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn stale_forced_next_for_an_absent_monitor_is_dropped() {
+        let t0 = Instant::now();
+        let mut s = RotationScheduler::new(0);
+        s.plan(t0, &[photo_tick("A", 60)], 0, false);
+        s.forced.push(("GONE".into(), t0));
+        s.plan(
+            t0 + MAX_FORCED_NEXT_AGE + Duration::from_secs(1),
+            &[photo_tick("A", 60)],
+            0,
+            false,
+        );
+        assert!(
+            s.forced.iter().all(|(id, _)| id != "GONE"),
+            "press older than the bound is dropped: {:?}",
+            s.forced
+        );
+    }
+
+    #[test]
+    fn forced_next_clearing_a_retry_keeps_the_displayed_rollback_base() {
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 0))]));
+        let launch = s.plan(t0, &ticks, 0, false);
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+        // The launch advance (to unshown index 1) fails; a forced Next clears its
+        // retry and advances again. The rollback base must stay the displayed
+        // index 0, not be overwritten with the failed plan's unshown index 1.
+        s.note_failed(launch[0].clone(), t0);
+        s.note_force_next("A");
+        let plans = s.plan(secs(t0, 1), &ticks, 0, false);
+        assert_eq!(plans.len(), 1);
+        assert!(matches!(
+            plans[0].action,
+            RotationAction::ShowPlaylistItem { index: 2, .. }
+        ));
+        assert_eq!(
+            s.position_prev.get("A"),
+            Some(&("p1".into(), 0)),
+            "failed advance's unshown index must not become the rollback base"
+        );
+    }
+
+    #[test]
+    fn manual_rotation_bumps_the_generation_plans_are_checked_against() {
+        let mut mine = photo_plan("GEN-MINE");
+        let other = photo_plan("GEN-OTHER");
+        assert!(manual_generation_current(&mine));
+        assert!(manual_generation_current(&other));
+        // Stamp what `plan` would stamp now, then a same-source manual re-apply
+        // (which the persisted-source recheck in `execute_plan` cannot see).
+        let (gen, global) = manual_generations_for("GEN-MINE");
+        mine.manual_generation = gen;
+        mine.manual_global_generation = global;
+        note_manual_rotation(Some("GEN-MINE"), true);
+        assert!(
+            !manual_generation_current(&mine),
+            "manual note after emission supersedes the plan"
+        );
+        assert!(
+            manual_generation_current(&other),
+            "another monitor's manual note does not supersede this plan"
+        );
+        note_manual_rotation(None, false);
+        assert!(
+            !manual_generation_current(&other),
+            "a global manual note (None) supersedes every Photo API plan"
+        );
+        let _ = take_manual_notes();
+    }
+
+    #[test]
+    fn application_playable_cache_hits_only_for_the_same_identity_within_ttl() {
+        let identity: ApplicationExeIdentity = (
+            std::path::PathBuf::from("/tmp/app.exe"),
+            42,
+            std::time::SystemTime::now(),
+        );
+        let now = Instant::now();
+        let entry = ApplicationPlayableEntry {
+            playable: true,
+            identity: identity.clone(),
+            checked_at: now,
+        };
+        assert_eq!(
+            application_playable_cache_hit(&entry, &identity, now),
+            Some(true)
+        );
+        let mut changed = identity.clone();
+        changed.1 += 1;
+        assert_eq!(application_playable_cache_hit(&entry, &changed, now), None);
+        assert_eq!(
+            application_playable_cache_hit(
+                &entry,
+                &identity,
+                now + APPLICATION_PLAYABLE_TTL + Duration::from_secs(1),
+            ),
+            None
+        );
     }
 }

@@ -122,6 +122,30 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
   return String(a) === String(b);
 }
 
+/** Relational comparison: two string operands compare lexicographically
+ *  (not numerically, which would make '10' > '2' false-by-accident via NaN);
+ *  everything else compares numerically with bool encodings normalized. */
+function conditionRelational(op: string, lhs: ConditionValue, rhs: ConditionValue): boolean | null {
+  if (typeof lhs === 'string' && typeof rhs === 'string') {
+    switch (op) {
+      case '>=': return lhs >= rhs;
+      case '<=': return lhs <= rhs;
+      case '>': return lhs > rhs;
+      case '<': return lhs < rhs;
+      default: return null;
+    }
+  }
+  const a = conditionNumber(lhs);
+  const b = conditionNumber(rhs);
+  switch (op) {
+    case '>=': return a >= b;
+    case '<=': return a <= b;
+    case '>': return a > b;
+    case '<': return a < b;
+    default: return null;
+  }
+}
+
 function conditionNumber(value: ConditionValue): number {
   const bool = asBool(value);
   if (bool !== null) return bool ? 1 : 0;
@@ -134,6 +158,20 @@ type ConditionToken =
   | { kind: 'prop'; name: string }
   | { kind: 'value'; value: ConditionValue };
 
+/** Tokenization is memoized per condition string: the same conditions are
+ *  re-evaluated for every property on every render, and re-tokenizing (plus the
+ *  parser's paren backtracking) was the exponential path. Bounded: cleared when
+ *  the cache grows past a few hundred distinct conditions. */
+const conditionTokenCache = new Map<string, ConditionToken[] | null>();
+function tokenizeConditionCached(condition: string): ConditionToken[] | null {
+  const hit = conditionTokenCache.get(condition);
+  if (hit !== undefined) return hit;
+  const tokens = tokenizeCondition(condition);
+  if (conditionTokenCache.size > 512) conditionTokenCache.clear();
+  conditionTokenCache.set(condition, tokens);
+  return tokens;
+}
+
 /** Tokenizes a condition, keeping quoted strings (which may contain operators) intact. */
 function tokenizeCondition(condition: string): ConditionToken[] | null {
   const tokens: ConditionToken[] = [];
@@ -143,6 +181,9 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     if (/\s/.test(ch)) { i += 1; continue; }
     if (condition.startsWith('&&', i)) { tokens.push({ kind: 'and' }); i += 2; continue; }
     if (condition.startsWith('||', i)) { tokens.push({ kind: 'or' }); i += 2; continue; }
+    if (condition.startsWith('===', i) || condition.startsWith('!==', i)) {
+      tokens.push({ kind: 'op', op: condition.slice(i, i + 3) === '===' ? '==' : '!=' }); i += 3; continue;
+    }
     if (condition.startsWith('==', i) || condition.startsWith('!=', i) || condition.startsWith('>=', i) || condition.startsWith('<=', i)) {
       tokens.push({ kind: 'op', op: condition.slice(i, i + 2) }); i += 2; continue;
     }
@@ -162,13 +203,17 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
       i = j + 1;
       continue;
     }
-    const num = /^-?(?:\d+(?:\.\d*)?|\.\d+)/.exec(condition.slice(i));
+    // Numbers support exponent notation, but a digit-led token that continues with
+    // identifier characters is an identifier (3d_mode), not a number prefix: the
+    // exponent form must end at a non-identifier character to count as a number.
+    const num = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])/.exec(condition.slice(i));
     if (num) { tokens.push({ kind: 'value', value: Number(num[0]) }); i += num[0].length; continue; }
-    const word = /^[A-Za-z_][A-Za-z0-9_]*(?:\.value)?/.exec(condition.slice(i));
+    const word = /^(?:[A-Za-z_][A-Za-z0-9_]*|\d+[A-Za-z_][A-Za-z0-9_]*)(?:\.value)?/.exec(condition.slice(i));
     if (word) {
       const raw = word[0];
       const name = raw.endsWith('.value') ? raw.slice(0, -'.value'.length) : raw;
-      tokens.push(name === 'true' || name === 'false' ? { kind: 'value', value: name === 'true' } : { kind: 'prop', name });
+      const lowered = name.toLowerCase();
+      tokens.push(lowered === 'true' || lowered === 'false' ? { kind: 'value', value: lowered === 'true' } : { kind: 'prop', name });
       i += raw.length;
       continue;
     }
@@ -190,29 +235,37 @@ export function evaluatePropertyCondition(
   // Malformed project.json can put anything in `condition`; calling .trim() on a
   // non-string here would throw before the fail-open parser below ever runs.
   if (typeof condition !== 'string' || condition.trim() === '') return true;
-  const tokens = tokenizeCondition(condition);
+  const tokens = tokenizeConditionCached(condition);
   if (!tokens || tokens.length === 0) return true;
   let pos = 0;
+  // Bounds against pathological conditions: the paren backtracking in
+  // parseOperand re-parses subtrees, which is exponential in nesting depth
+  // without a cap (tokenization is memoized above; this caps the parse too).
+  // Past either bound the parse fails open (null → true at the top).
+  const MAX_DEPTH = 32;
+  const MAX_STEPS = 4096;
+  let steps = 0;
   const peek = () => tokens[pos];
   // An operand is a literal/property, a `!`-negated operand (negation binds to the
   // operand, not to a following comparison: `!a.value > 0` is `(!a.value) > 0`), a
   // parenthesized operand `(a.value)`, or a parenthesized boolean expression used as
   // an operand (e.g. the right side of a chained comparison: `a == (b > 0)`).
-  const parseOperand = (): ConditionValue | null => {
+  const parseOperand = (depth = 0): ConditionValue | null => {
+    if (depth > MAX_DEPTH || ++steps > MAX_STEPS) return null;
     const tok = peek();
     if (!tok) return null;
     if (tok.kind === 'not') {
       pos += 1;
-      const inner = parseOperand();
+      const inner = parseOperand(depth + 1);
       return inner === null ? null : !conditionTruthy(inner);
     }
     if (tok.kind === 'lparen') {
       const saved = pos;
       pos += 1;
-      const grouped = parseOperand();
+      const grouped = parseOperand(depth + 1);
       if (grouped !== null && peek()?.kind === 'rparen') { pos += 1; return grouped; }
       pos = saved + 1;
-      const inner = parseOr();
+      const inner = parseOr(depth + 1);
       if (inner === null || peek()?.kind !== 'rparen') return null;
       pos += 1;
       return inner;
@@ -222,44 +275,48 @@ export function evaluatePropertyCondition(
     pos += 1;
     return tok.value;
   };
-  const parsePrimary = (): boolean | null => {
-    const lhs = parseOperand();
-    if (lhs === null) return null;
-    const next = peek();
-    if (next?.kind === 'op') {
+  const parsePrimary = (depth = 0): boolean | null => {
+    const first = parseOperand(depth);
+    if (first === null) return null;
+    // Chained comparisons associate left: a < b < c is ((a < b) < c), with the
+    // boolean result feeding the next comparison — instead of leaving the
+    // second operator as trailing tokens.
+    let lhs: ConditionValue = first;
+    let compared = false;
+    while (peek()?.kind === 'op') {
+      const op = (peek() as { op: string }).op;
       pos += 1;
-      const rhs = parseOperand();
+      const rhs = parseOperand(depth);
       if (rhs === null) return null;
-      switch (next.op) {
-        case '==': return conditionEquals(lhs, rhs);
-        case '!=': return !conditionEquals(lhs, rhs);
-        case '>=': return conditionNumber(lhs) >= conditionNumber(rhs);
-        case '<=': return conditionNumber(lhs) <= conditionNumber(rhs);
-        case '>': return conditionNumber(lhs) > conditionNumber(rhs);
-        case '<': return conditionNumber(lhs) < conditionNumber(rhs);
-        default: return null;
+      if (op === '==') lhs = conditionEquals(lhs, rhs);
+      else if (op === '!=') lhs = !conditionEquals(lhs, rhs);
+      else {
+        const rel = conditionRelational(op, lhs, rhs);
+        if (rel === null) return null;
+        lhs = rel;
       }
+      compared = true;
     }
-    return conditionTruthy(lhs);
+    return compared ? (lhs as boolean) : conditionTruthy(lhs);
   };
-  const parseUnary = (): boolean | null => parsePrimary();
-  const parseAnd = (): boolean | null => {
-    let result = parseUnary();
+  const parseUnary = (depth = 0): boolean | null => parsePrimary(depth);
+  const parseAnd = (depth = 0): boolean | null => {
+    let result = parseUnary(depth);
     if (result === null) return null;
     while (peek()?.kind === 'and') {
       pos += 1;
-      const rhs = parseUnary();
+      const rhs = parseUnary(depth);
       if (rhs === null) return null;
       result = result && rhs;
     }
     return result;
   };
-  const parseOr = (): boolean | null => {
-    let result = parseAnd();
+  const parseOr = (depth = 0): boolean | null => {
+    let result = parseAnd(depth);
     if (result === null) return null;
     while (peek()?.kind === 'or') {
       pos += 1;
-      const rhs = parseAnd();
+      const rhs = parseAnd(depth);
       if (rhs === null) return null;
       result = result || rhs;
     }

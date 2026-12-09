@@ -120,7 +120,9 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
     });
   }
   const rawPresets = Array.isArray(data.presets) ? data.presets : [];
-  const presets = rawPresets.filter(isValidPreset);
+  // Trim ids/names like playlists above: padded values would miss their wallpaper
+  // lookup (and the duplicate-name check) downstream.
+  const presets = rawPresets.filter(isValidPreset).map((p) => ({ ...p, presetId: p.presetId.trim(), wallpaperId: p.wallpaperId.trim(), name: p.name.trim() }));
   const seenSlugs = new Set<string>();
   const albumSlugs = (Array.isArray(data.albumSlugs) ? data.albumSlugs : [])
     .filter((s): s is string => typeof s === 'string')
@@ -138,7 +140,7 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
   };
 }
 
-export interface PlaylistsDraftState { draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null }
+export interface PlaylistsDraftState { draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null; existed?: boolean }
 
 export const PlaylistsView: React.FC<{
   /** Draft lifted into App, so leaving this tab does not discard a dirty draft. */
@@ -168,10 +170,40 @@ export const PlaylistsView: React.FC<{
   const [draft, setDraft] = useState<Playlist | null>(() => draftState?.draft ?? null);
   const [draftOriginal, setDraftOriginal] = useState<Playlist | null>(() => draftState?.original ?? null);
   const [draftStash, setDraftStash] = useState<PlaylistModeStash | null>(() => draftState?.stash ?? null);
+  // Whether the draft's playlist already existed in the store when the draft was
+  // opened (vs brand-new): a missing store copy at save means "deleted elsewhere"
+  // only for the former — a new playlist legitimately has no store copy yet.
+  const [draftExisted, setDraftExisted] = useState<boolean>(() => draftState?.existed ?? (draftState?.original ? useAppStore.getState().playlists.some((p) => p.playlistId === draftState.original?.playlistId) : false));
   const [savingDraft, setSavingDraft] = useState(false);
+  // Latest-value mirrors for async completions (save/import/remove) that must not
+  // act on the draft captured when they started.
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const draftExistedRef = useRef(draftExisted);
+  draftExistedRef.current = draftExisted;
   React.useEffect(() => {
-    onDraftStateChange?.(draft ? { draft, original: draftOriginal, stash: draftStash } : null);
-  }, [draft, draftOriginal, draftStash, onDraftStateChange]);
+    onDraftStateChange?.(draft ? { draft, original: draftOriginal, stash: draftStash, existed: draftExisted } : null);
+  }, [draft, draftOriginal, draftStash, draftExisted, onDraftStateChange]);
+  // The initializers above only consume draftState once: sync when App's lifted
+  // draft changes externally (cleared to null, or replaced by a new draft).
+  const prevDraftStateRef = useRef(draftState);
+  React.useEffect(() => {
+    if (draftState === prevDraftStateRef.current) return;
+    prevDraftStateRef.current = draftState;
+    if (!draftState?.draft) {
+      if (draftRef.current) {
+        setDraft(null); setDraftOriginal(null); setDraftStash(null); setDraftExisted(false);
+      }
+      return;
+    }
+    if (draftState.draft !== draftRef.current) {
+      setDraft(draftState.draft);
+      setDraftOriginal(draftState.original);
+      setDraftStash(draftState.stash ?? null);
+      setDraftExisted(draftState.existed ?? false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draftState]);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const draftDirty = !!draft && !!draftOriginal && JSON.stringify(draft) !== JSON.stringify(draftOriginal);
@@ -181,6 +213,7 @@ export const PlaylistsView: React.FC<{
     setDraft(playlist);
     setDraftOriginal(JSON.parse(JSON.stringify(playlist)) as Playlist);
     setDraftStash(null);
+    setDraftExisted(useAppStore.getState().playlists.some((p) => p.playlistId === playlist.playlistId));
   };
   // Clear through the App-level setter directly as well as local state: an async caller
   // finishing after this view unmounted (tab switch) would otherwise no-op its local
@@ -189,6 +222,7 @@ export const PlaylistsView: React.FC<{
     setDraft(null);
     setDraftOriginal(null);
     setDraftStash(null);
+    setDraftExisted(false);
     onDraftStateChange?.(null);
   };
 
@@ -225,10 +259,20 @@ export const PlaylistsView: React.FC<{
       toast.error(new Error('It was changed elsewhere, so this draft was refreshed to the saved version. Your unsaved edits were not saved — edit again and save to apply them.'), 'Playlist changed elsewhere');
       return;
     }
+    // Deleted elsewhere since this draft was opened: saving would resurrect it.
+    // (A brand-new draft legitimately has no store copy — draftExisted is false.)
+    if (!storePlaylist && draftExisted && draftOriginal) {
+      closeDraft();
+      toast.error(new Error('This playlist was deleted elsewhere, so this draft was closed instead of being saved again. Your unsaved edits were not saved.'), 'Playlist deleted elsewhere');
+      return;
+    }
+    const draftAtStart = draft;
     setSavingDraft(true);
     try {
       const saved = await savePlaylist(draft);
-      closeDraft();
+      // Only close the draft this save started from: a newer draft opened (or
+      // adopted) during the flight must not be discarded by this completion.
+      if (draftRef.current === draftAtStart) closeDraft();
       toast.success(`Saved playlist “${saved.name}”. Set it from Library.`);
     } catch (err) {
       toast.error(err);
@@ -244,7 +288,7 @@ export const PlaylistsView: React.FC<{
     if (!ok) return;
     try {
       await deletePlaylist(p.playlistId);
-      if (draft?.playlistId === p.playlistId) closeDraft();
+      if (draftRef.current?.playlistId === p.playlistId) closeDraft();
       toast.info(`Deleted “${p.name}”`, async () => { await savePlaylist(p); });
     } catch (err) { toast.error(err, 'Could not delete'); }
   };
@@ -284,24 +328,29 @@ export const PlaylistsView: React.FC<{
    *  on the wallpaper at import time are unavoidably included in the saved preset. The
    *  next-best ordering (already used) is: apply imported values, save, then roll back
    *  only the imported keys.
-   *  Returns 'restored', 'skipped' (not installed / already saved), or 'rollback-failed'
-   *  (the preset WAS saved, but the live wallpaper could not be put back). */
-  const restorePreset = async (preset: WallpaperPreset): Promise<'restored' | 'skipped' | 'rollback-failed'> => {
+   *  Returns 'restored', 'restored-except' (saved and rolled back except keys with
+   *  neither a prior value nor a project default — those stay live; there is no
+   *  property-delete IPC), 'skipped' (not installed / already saved), or
+   *  'rollback-failed' (the preset WAS saved, but the live wallpaper could not be
+   *  put back). `missingKeys` counts the excepted keys. */
+  const restorePreset = async (preset: WallpaperPreset): Promise<{ outcome: 'restored' | 'restored-except' | 'skipped' | 'rollback-failed'; missingKeys: number }> => {
     const state = useAppStore.getState();
     const wallpaper = state.wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
-    if (!wallpaper) return 'skipped';
-    if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return 'skipped';
+    if (!wallpaper) return { outcome: 'skipped', missingKeys: 0 };
+    if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0 };
     // Trim keys everywhere: lookups, writes and rollback all use the trimmed form the
     // backend stores, so a padded key can't miss its prior value or default.
     const importedProps: Record<string, string | number | boolean> = {};
     for (const [rawKey, value] of Object.entries(preset.properties)) importedProps[rawKey.trim()] = value;
     const rollbackProps: Record<string, string | number | boolean> = {};
+    let missingKeys = 0;
     for (const key of Object.keys(importedProps)) {
       const prior = wallpaper.userProperties[key];
       if (prior !== undefined) rollbackProps[key] = prior;
       else {
         const fallback = wallpaper.projectJson.general?.properties?.[key]?.value;
         if (fallback !== undefined && ['string', 'number', 'boolean'].includes(typeof fallback)) rollbackProps[key] = fallback;
+        else missingKeys += 1;
       }
     }
     const snapshotAdjustments = { ...wallpaper.adjustments };
@@ -324,12 +373,17 @@ export const PlaylistsView: React.FC<{
       await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: preset.adjustments });
       await savePreset(preset.wallpaperId, preset.name);
     } catch (err) {
-      await rollback();
+      // Surface a failed pre-save rollback distinctly instead of discarding it:
+      // the wallpaper may now be showing the imported values.
+      if (!(await rollback())) {
+        throw new Error(`${err instanceof Error ? err.message : String(err)} — and the wallpaper could not be put back to how it was`);
+      }
       throw err;
     }
     // A failed rollback leaves the wallpaper showing the imported values: the preset
     // exists, but it was not cleanly restored — reported distinctly by the caller.
-    return (await rollback()) ? 'restored' : 'rollback-failed';
+    if (!(await rollback())) return { outcome: 'rollback-failed', missingKeys };
+    return { outcome: missingKeys > 0 ? 'restored-except' : 'restored', missingKeys };
   };
 
   const importPlaylists = async (fileList: FileList | null) => {
@@ -341,6 +395,7 @@ export const PlaylistsView: React.FC<{
       return;
     }
     const draftIdAtImport = draft?.playlistId.trim();
+    const draftAtImport = draft;
     let parsed: PlaylistExportFile;
     try {
       parsed = parsePlaylistExport(await file.text());
@@ -361,6 +416,8 @@ export const PlaylistsView: React.FC<{
       }
       let savedCount = 0;
       let restoredPresets = 0;
+      let partialPresets = 0;
+      let partialMissingKeys = 0;
       let skippedPresets = 0;
       let rollbackFailedPresets = 0;
       const savedPlaylistIds = new Set<string>();
@@ -372,8 +429,9 @@ export const PlaylistsView: React.FC<{
       for (const preset of parsed.presets) {
         try {
           const result = await restorePreset(preset);
-          if (result === 'restored') restoredPresets += 1;
-          else if (result === 'rollback-failed') rollbackFailedPresets += 1;
+          if (result.outcome === 'restored') restoredPresets += 1;
+          else if (result.outcome === 'restored-except') { partialPresets += 1; partialMissingKeys += result.missingKeys; }
+          else if (result.outcome === 'rollback-failed') rollbackFailedPresets += 1;
           else skippedPresets += 1;
         } catch (err) { failures.push(err); }
       }
@@ -387,12 +445,15 @@ export const PlaylistsView: React.FC<{
       }
       // An imported playlist that overwrites the one open as a draft invalidates that
       // draft — but only when that playlist's save actually succeeded; a failed save
-      // leaves the store copy untouched, so the draft must stay open.
-      if (draftIdAtImport && savedPlaylistIds.has(draftIdAtImport)) closeDraft();
-      if (restoredPresets > 0 || rollbackFailedPresets > 0) await refreshAll().catch(() => {});
+      // leaves the store copy untouched, so the draft must stay open. And only when
+      // the current draft is still the one open at import start: a newer draft
+      // opened during the import must not be discarded by this completion.
+      if (draftIdAtImport && savedPlaylistIds.has(draftIdAtImport) && draftRef.current === draftAtImport) closeDraft();
+      if (restoredPresets > 0 || partialPresets > 0 || rollbackFailedPresets > 0) await refreshAll().catch(() => {});
       const problems: string[] = [];
       if (parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'invalid playlist')} skipped`);
       if (parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'invalid preset')} skipped`);
+      if (partialPresets > 0) problems.push(`${plural(partialPresets, 'preset')} restored except ${plural(partialMissingKeys, 'key')} with no default remain live on the wallpaper`);
       if (skippedPresets > 0) problems.push(`${plural(skippedPresets, 'preset')} skipped (wallpaper not installed, or already saved)`);
       if (rollbackFailedPresets > 0) problems.push(`${plural(rollbackFailedPresets, 'preset')} saved, but the live wallpaper still shows the imported values (it could not be put back)`);
       if (problems.length > 0) toast.error(new Error(problems.join('; ')), 'Some entries were skipped');

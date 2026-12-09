@@ -60,6 +60,14 @@ describe('createMockBackend (browser preview)', () => {
       expect(() => backend.handle(cmd, SAMPLE_ARGS[cmd] ?? {})).not.toThrow();
       return;
     }
+    if (cmd === 'application_set_trusted') {
+      // Correct contract: trust is recorded only bound to the reviewed
+      // fingerprint, so take the fingerprint round-trip first.
+      const wallpaperId = SAMPLE_ARGS[cmd].wallpaperId as string;
+      const fingerprint = backend.handle('application_fingerprint', { wallpaperId });
+      expect(() => backend.handle(cmd, { wallpaperId, expectedFingerprint: fingerprint })).not.toThrow();
+      return;
+    }
     if (cmd === 'wallpaper_apply_preset') {
       // Real preset flow: save a preset for the scene, then apply the id it returned.
       const saved = backend.handle('wallpaper_save_preset', { wallpaperId: 'workshop:2841928371', presetName: 'Night' }) as { presetId: string };
@@ -139,6 +147,18 @@ describe('createMockBackend (browser preview)', () => {
     expect(backend.handle('steam_submit_2fa_code', { code: 'AB12C' })).toBeNull();
   });
 
+  it('rejects a valid Steam Guard code after the waiting sign-in is cancelled', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const login = backend.handle('steam_login_credentials', { username: 'ian', password: 'secret' }) as Promise<unknown>;
+    // The caller awaits the login promise; attach its rejection handler up
+    // front so cancelling it below is an observed outcome, not unhandled.
+    void login.catch(() => {});
+    // Cancelling the sign-in clears the waiting finish callback, so a
+    // afterwards-submitted valid code has nothing waiting for it.
+    backend.handle('steam_cancel_login');
+    expect(() => backend.handle('steam_submit_2fa_code', { code: 'AB12C' })).toThrow(/No Steam sign-in is waiting/);
+  });
+
   it('normalizes zero-padded Workshop ids to the canonical id (the Rust rule)', () => {
     const backend = createMockBackend(() => {}, () => {});
     // Leading zeros are stripped before the 6-12 digit check.
@@ -149,6 +169,16 @@ describe('createMockBackend (browser preview)', () => {
     for (const bad of ['000000', '0000000000', '0', '00012345']) {
       expect(() => backend.handle('steam_inspect_url', { urlOrId: bad })).toThrow(/Invalid Steam Workshop|Not a Steam Workshop/);
     }
+  });
+
+  it('cancels a running download addressed by its zero-padded id (canonical match)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    backend.handle('steam_download_workshop_item', { urlOrId: '3000000003' });
+    // Padded forms normalize to the canonical id the download is registered
+    // under, so the running download is found — not a false "not running".
+    expect(backend.handle('steam_cancel_download', { urlOrId: '0003000000003' })).toBe(true);
+    // And it is gone afterwards, however the canonical id is addressed.
+    expect(backend.handle('steam_cancel_download', { urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=0003000000003' })).toBe(false);
   });
 
   it('scopes photo_reset_history like the Rust filter (preserving on-screen photos)', () => {
@@ -189,6 +219,35 @@ describe('createMockBackend (browser preview)', () => {
       backend.handle('photo_reset_history', { albumSlug });
       expect(history(backend)).toBe(14);
     }
+  });
+
+  it('scopes photo_reset_history for URL, uppercase, trailing-slash and query slug forms', () => {
+    const history = (backend: ReturnType<typeof createMockBackend>) =>
+      (backend.handle('photo_get_status') as { historyCount: number }).historyCount;
+    // Each form alone (fresh backend): seattle-street-night has 3 history
+    // entries and nothing on screen, so a scoped reset drops 14 -> 11.
+    for (const albumSlug of [
+      'https://iantruongphotography.com/album/seattle-street-night',
+      'SEATTLE-STREET-NIGHT',
+      'seattle-street-night/',
+      'https://iantruongphotography.com/album/seattle-street-night?featured=true',
+    ]) {
+      const backend = createMockBackend(() => {}, () => {});
+      backend.handle('photo_reset_history', { albumSlug });
+      expect(history(backend), albumSlug).toBe(11);
+    }
+  });
+
+  it('clamps photo_set_cache_limit writes to the 100 MB – 10 GB contract range', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const maxCacheBytes = () => (backend.handle('photo_get_status') as { maxCacheBytes: number }).maxCacheBytes;
+    backend.handle('photo_set_cache_limit', { maxBytes: 1 });
+    expect(maxCacheBytes()).toBe(100 * 1024 * 1024);
+    backend.handle('photo_set_cache_limit', { maxBytes: 20 * 1024 * 1024 * 1024 });
+    expect(maxCacheBytes()).toBe(10 * 1024 * 1024 * 1024);
+    // In-range writes pass through unchanged.
+    backend.handle('photo_set_cache_limit', { maxBytes: 500 * 1024 * 1024 });
+    expect(maxCacheBytes()).toBe(500 * 1024 * 1024);
   });
 
   it('rejects commands outside the contract', () => {
@@ -267,11 +326,31 @@ describe('createMockBackend (browser preview)', () => {
     const backend = createMockBackend();
     const id = 'workshop:2841928371';
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
-    expect(backend.handle('application_set_trusted', { wallpaperId: id })).toBeNull();
+    // Fingerprint round-trip: trust binds to the fingerprint just read.
+    const fingerprint = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: fingerprint })).toBeNull();
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
     expect(backend.handle('application_is_trusted', { wallpaperId: 'workshop:other' })).toBe(false);
     expect(() => backend.handle('application_is_trusted', { wallpaperId: '' })).toThrow(/Invalid wallpaper id/);
     expect(() => backend.handle('application_set_trusted', {})).toThrow(/Invalid wallpaper id/);
+  });
+
+  it('refuses application trust for a wrong or blank fingerprint, and records nothing', () => {
+    const backend = createMockBackend();
+    const id = 'workshop:2841928371';
+    expect(() => backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: '0'.repeat(64) }))
+      .toThrow(/changed since it was reviewed/);
+    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+    for (const expectedFingerprint of ['', '   ']) {
+      expect(() => backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint }))
+        .toThrow(/Missing expected executable fingerprint/);
+    }
+    // No fingerprint at all fails closed too, exactly like a blank one (the
+    // Rust command's expected_fingerprint argument is required).
+    expect(() => backend.handle('application_set_trusted', { wallpaperId: id }))
+      .toThrow(/Missing expected executable fingerprint/);
+    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
   });
 
   it('validates album slugs like the backend', () => {

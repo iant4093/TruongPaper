@@ -36,6 +36,11 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
     // and encoded separators must not slip a reserved-name request past the
     // predicate (the protocol layer serving it may decode afterwards).
     let decoded = percent_decode(raw).replace('\\', "/");
+    // A decoded NUL truncates the path at C/NTFS layers (`__video_host__.html%00.png`
+    // style smuggling): such a request is never the reserved page.
+    if decoded.contains('\0') {
+        return false;
+    }
     let segments: Vec<String> = decoded
         .split('/')
         .filter(|s| !s.is_empty() && *s != ".")
@@ -43,7 +48,11 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
         // `name.html:stream`): the base file is what would be served.
         .map(|s| s.split(':').next().unwrap_or(s).to_string())
         .collect();
-    segments.len() == 1 && segments[0].eq_ignore_ascii_case(VIDEO_HOST_PAGE)
+    // Unicode case-fold, not ASCII-only: `ſ` (long s) must fold to `s` the way
+    // case-insensitive filesystems/protocol handlers compare it, so it cannot slip
+    // a differently-spelled reserved name past the predicate.
+    let fold = |s: &str| s.to_lowercase().replace('ſ', "s");
+    segments.len() == 1 && fold(&segments[0]) == fold(VIDEO_HOST_PAGE)
 }
 
 /// Percent-decodes `%XX` sequences (invalid sequences stay literal); the result

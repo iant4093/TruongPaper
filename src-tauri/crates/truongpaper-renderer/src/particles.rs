@@ -409,7 +409,11 @@ pub struct ParticleSystemInstance {
     /// Authoritative clock (the f32 field above is its mirror for API compatibility;
     /// accumulating in f32 quantises `dt` away after long sessions).
     pub(crate) elapsed_time_f64: f64,
+    /// Aggregate legacy flag: every emitter's instantaneous burst has been spent.
     pub spawned_instantaneous: bool,
+    /// Per-emitter instantaneous bursts not yet spawned (a global flag let one
+    /// emitter's periodic spawns burn a later emitter's burst).
+    pub(crate) instantaneous_remaining: Vec<usize>,
     /// Offset of this system's origin from the layer origin (non-zero for child systems).
     pub anchor: Vec3,
     /// World-space systems keep particles where they were emitted when `anchor` moves.
@@ -442,9 +446,18 @@ impl ParticleSystemInstance {
     pub fn prewarm(&mut self) {
         let prewarm = self.spec.starttime.min(10.0);
         if prewarm > 0.0 {
-            let steps = (prewarm / 0.05).ceil() as usize;
+            // Budget total particle-steps (~50k): 200 fixed steps at a 10k maxcount
+            // stepped millions of particles (and every prewarmed child repeated it).
+            // When the budget cuts the step count, each step's dt grows in chunks so
+            // the warm-up duration is still covered.
+            const MAX_PARTICLE_STEPS: usize = 50_000;
+            let maxcount = self.max_count().max(1);
+            let by_budget = (MAX_PARTICLE_STEPS / maxcount).max(1);
+            let by_time = (prewarm / 0.05).ceil() as usize;
+            let steps = by_budget.min(by_time.max(1));
+            let dt = (prewarm / steps as f32).max(0.05);
             for _ in 0..steps {
-                self.step(0.05, Vec3::ZERO);
+                self.step(dt, Vec3::ZERO);
             }
         }
     }
@@ -476,6 +489,11 @@ impl ParticleSystemInstance {
             elapsed_time: 0.0,
             elapsed_time_f64: 0.0,
             spawned_instantaneous: false,
+            instantaneous_remaining: spec
+                .emitter
+                .iter()
+                .map(|e| e.instantaneous as usize)
+                .collect(),
             overrides: ParticleOverrides::default(),
             spec,
         };
@@ -535,7 +553,14 @@ impl ParticleSystemInstance {
     fn rand_range_f64(&mut self, min: f64, max: f64) -> f32 {
         let min = if min.is_finite() { min } else { 0.0 };
         let max = if max.is_finite() { max } else { min };
-        let v = min + (max - min) * self.rand01() as f64;
+        let t = self.rand01() as f64;
+        // `max - min` overflows f64 for opposite-huge bounds (±1e308): the weighted
+        // form stays finite (each term is bounded by the larger endpoint).
+        let v = if (max - min).is_finite() {
+            min + (max - min) * t
+        } else {
+            min * (1.0 - t) + max * t
+        };
         if v.is_nan() {
             clamp_f64_to_f32(min)
         } else {
@@ -609,11 +634,19 @@ impl ParticleSystemInstance {
         // 2. Spawn new particles from emitters
         let max_count = self.max_count();
         let spec = self.spec.clone();
-        let mut any_spawned = false;
         for (e_idx, emitter) in spec.emitter.iter().enumerate() {
             let mut to_spawn = 0usize;
-            if emit_dt > 0.0 && !self.spawned_instantaneous && emitter.instantaneous > 0 {
-                to_spawn += (emitter.instantaneous as usize).min(max_count.max(1));
+            // This emitter's own unspent instantaneous burst (per-emitter tracking: a
+            // global flag let one emitter's periodic spawns burn a later emitter's).
+            let mut instantaneous_due = 0usize;
+            if emit_dt > 0.0 {
+                let remaining = self
+                    .instantaneous_remaining
+                    .get(e_idx)
+                    .copied()
+                    .unwrap_or(0);
+                instantaneous_due = remaining.min(max_count.max(1));
+                to_spawn += instantaneous_due;
             }
             let add = emitter.rate * self.overrides.rate.max(0.0) * emit_dt;
             if add.is_finite() && add > 0.0 {
@@ -637,11 +670,12 @@ impl ParticleSystemInstance {
             if emit_dt <= 0.0 {
                 continue;
             }
+            let mut spawned_this = 0usize;
             for _ in 0..to_spawn {
                 if self.particles.len() >= max_count {
                     break;
                 }
-                any_spawned = true;
+                spawned_this += 1;
                 let mut p = self.spawn_one_particle(emitter);
                 if self.worldspace {
                     p.position += self.anchor;
@@ -656,11 +690,24 @@ impl ParticleSystemInstance {
                 });
                 self.particles.push(p);
             }
+            // Spend only the instantaneous spawns this emitter actually produced: a
+            // step capped at max_count (or at 0) must not burn the rest of its burst,
+            // so it can still fire after older particles die.
+            let spent = spawned_this.min(instantaneous_due);
+            if spent > 0 {
+                if let Some(remaining) = self.instantaneous_remaining.get_mut(e_idx) {
+                    *remaining = remaining.saturating_sub(spent);
+                }
+            }
         }
-        // Only consume the one-shot instantaneous spawn when at least one particle
-        // actually spawned: a step capped at max_count (or at 0) must not burn it,
-        // so it can still fire after older particles die.
-        if any_spawned {
+        // Aggregate legacy flag: set once every emitter that had a burst has spent it.
+        if spec.emitter.iter().any(|e| e.instantaneous > 0)
+            && spec
+                .emitter
+                .iter()
+                .zip(self.instantaneous_remaining.iter())
+                .all(|(e, r)| e.instantaneous == 0 || *r == 0)
+        {
             self.spawned_instantaneous = true;
         }
         if crosses_emit_until {
@@ -1047,10 +1094,12 @@ impl Operator {
                 let max = num("speedmax", 50.0);
                 let min = num("speedmin", max);
                 Self::Turbulence {
-                    speed: (min + max) * 0.5,
+                    // f64 midpoint (via `lerp`): `(min + max) * 0.5` in f32 overflows
+                    // to infinity for opposite-huge endpoints.
+                    speed: lerp(min, max, 0.5),
                     scale: num("scale", 0.01),
                     time_scale: num("timescale", 1.0),
-                    phase: (num("phasemin", 0.0) + num("phasemax", 0.0)) * 0.5,
+                    phase: lerp(num("phasemin", 0.0), num("phasemax", 0.0), 0.5),
                     mask: vec3("mask", Vec3::new(1.0, 1.0, 0.0)),
                 }
             }
@@ -1103,7 +1152,10 @@ impl Operator {
                 end_value,
             } => {
                 let t = ((life_frac - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
-                p.size = p.initial_size * (start_value + (end_value - start_value) * t);
+                // f64 interpolation clamped to the endpoint range: in f32 the
+                // difference of opposite-huge endpoints overflows.
+                let factor = lerp(start_value, end_value, t);
+                p.size = clamp_f64_to_f32(p.initial_size as f64 * factor as f64);
             }
             Self::ColorChange {
                 start,
@@ -1112,7 +1164,16 @@ impl Operator {
                 end_value,
             } => {
                 let t = ((life_frac - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
-                p.color = p.initial_color * start_value.lerp(end_value, t);
+                let factor = Vec3::new(
+                    lerp(start_value.x, end_value.x, t),
+                    lerp(start_value.y, end_value.y, t),
+                    lerp(start_value.z, end_value.z, t),
+                );
+                p.color = Vec3::new(
+                    clamp_f64_to_f32(p.initial_color.x as f64 * factor.x as f64),
+                    clamp_f64_to_f32(p.initial_color.y as f64 * factor.y as f64),
+                    clamp_f64_to_f32(p.initial_color.z as f64 * factor.z as f64),
+                );
             }
             Self::OscillatePosition {
                 frequency,
@@ -1158,7 +1219,7 @@ impl Operator {
                 let r_vec = p.position - center;
                 let dist = r_vec.length().max(0.001);
                 let t = ((dist - inner) / (outer - inner).max(0.001)).clamp(0.0, 1.0);
-                let speed = speed_inner + (speed_outer - speed_inner) * t;
+                let speed = lerp(speed_inner, speed_outer, t);
                 let tangent = axis.cross(r_vec / dist).normalize_or_zero();
                 p.velocity += tangent * speed * dt;
             }

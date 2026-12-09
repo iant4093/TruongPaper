@@ -66,11 +66,16 @@ static BRIDGE: Mutex<Option<AudioBridge>> = parking_lot::const_mutex(None);
 struct DemandState {
     seq: u64,
     wanted: bool,
+    /// Latest requested sensitivity gain (`f32::to_bits`): the pending gain a fallback
+    /// publisher applies when the newest starter failed to spawn before publishing, so
+    /// the newest demand's gain is never lost to an older fallback bridge.
+    gain: u32,
 }
 
 static DEMAND: Mutex<DemandState> = parking_lot::const_mutex(DemandState {
     seq: 0,
     wanted: false,
+    gain: 0x3f80_0000, // 1.0
 });
 
 fn start() -> Option<AudioBridge> {
@@ -113,19 +118,26 @@ pub fn sensitivity_gain(sensitivity: f32) -> f32 {
 pub fn set_demand(demand: Option<f32>) {
     match demand {
         Some(sensitivity) => {
+            let gain = sensitivity_gain(sensitivity).to_bits();
             let seq = {
                 let mut demand = DEMAND.lock();
                 demand.seq += 1;
                 demand.wanted = true;
+                demand.gain = gain;
                 demand.seq
             };
-            let gain = sensitivity_gain(sensitivity).to_bits();
             let running = {
                 let current = BRIDGE.lock();
                 current.as_ref().map(|bridge| {
-                    bridge.gain.store(gain, Ordering::Relaxed);
-                    bridge.all_paused.store(false, Ordering::Relaxed);
-                    bridge._worker.resume();
+                    // Only the newest claim stores its gain (checked under the lock at
+                    // store time): a superseded starter must not overwrite the gain a
+                    // newer claim already applied to the running bridge.
+                    let demand = *DEMAND.lock();
+                    if demand.seq == seq && demand.wanted {
+                        bridge.gain.store(gain, Ordering::Relaxed);
+                        bridge.all_paused.store(false, Ordering::Relaxed);
+                        bridge._worker.resume();
+                    }
                 })
             };
             if running.is_some() {
@@ -138,9 +150,16 @@ pub fn set_demand(demand: Option<f32>) {
                 // no worker at all.
                 let current = BRIDGE.lock();
                 if let Some(winner) = current.as_ref() {
-                    winner.gain.store(gain, Ordering::Relaxed);
-                    winner.all_paused.store(false, Ordering::Relaxed);
-                    winner._worker.resume();
+                    let demand = *DEMAND.lock();
+                    if demand.wanted {
+                        winner.all_paused.store(false, Ordering::Relaxed);
+                        winner._worker.resume();
+                        // Newest claim only: a superseded adoption must not clobber the
+                        // gain the newest claim applied (or will apply at publish).
+                        if demand.seq == seq {
+                            winner.gain.store(gain, Ordering::Relaxed);
+                        }
+                    }
                 }
                 return;
             };
@@ -161,9 +180,14 @@ pub fn set_demand(demand: Option<f32>) {
                 if !demand.wanted && demand.seq != seq {
                     Some(bridge)
                 } else if let Some(winner) = current.as_ref() {
-                    winner.gain.store(gain, Ordering::Relaxed);
-                    winner.all_paused.store(false, Ordering::Relaxed);
-                    winner._worker.resume();
+                    if demand.wanted {
+                        winner.all_paused.store(false, Ordering::Relaxed);
+                        winner._worker.resume();
+                        // Only the newest claim stores its gain (see the fast path).
+                        if demand.seq == seq {
+                            winner.gain.store(gain, Ordering::Relaxed);
+                        }
+                    }
                     Some(bridge)
                 } else if demand.seq == seq || publish_fallback {
                     // Re-apply the requested tick under the lock: `start` read it before this
@@ -172,6 +196,10 @@ pub fn set_demand(demand: Option<f32>) {
                     bridge
                         ._worker
                         .set_tick_hz(f32::from_bits(TICK_HZ.load(Ordering::Relaxed)));
+                    // A fallback publisher (superseded starter, slot still empty) carries
+                    // the *latest pending* gain, not its own older one: the newest
+                    // starter may have failed to spawn and had no bridge to adopt into.
+                    bridge.gain.store(demand.gain, Ordering::Relaxed);
                     *current = Some(bridge);
                     None
                 } else {

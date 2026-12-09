@@ -109,15 +109,32 @@ describe('Steam sign-in form', () => {
 });
 
 describe('PresetBar', () => {
-  it('shows a message when applying a preset fails', async () => {
+  it('shows the exact failure message and rolls the selection back to the last applied preset', async () => {
     useAppStore.setState({
-      presetsByWallpaper: { 'workshop:1': [{ presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never] },
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: {}, adjustments: {} } as never,
+        { presetId: 'p2', wallpaperId: 'workshop:1', name: 'Day', properties: {}, adjustments: {} } as never,
+      ] },
     });
-    invokeMock.mockImplementation(async (cmd: string) => { if (cmd === 'wallpaper_apply_preset') throw new Error('gone'); return null; });
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset' && (args as { presetId: string }).presetId === 'p2') throw new Error('gone');
+      return null;
+    });
     render(<PresetBar wallpaperId="workshop:1" />);
-    fireEvent.click(screen.getByRole('combobox', { name: 'Preset' }));
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    // Apply Night successfully first, so it becomes the rollback target.
+    fireEvent.click(combo());
     await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Night/ })); });
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    // Now Day fails: exact error toast text, and the selection rolls back
+    // to Night (the last preset that actually applied), not to Day or empty.
+    fireEvent.click(combo());
+    await act(async () => { fireEvent.click(await screen.findByRole('option', { name: /Day/ })); });
     await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message))
+      .toEqual(['Could not apply the preset: gone']);
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
+    expect(combo().textContent).not.toContain('Day');
   });
 });
 
@@ -143,7 +160,9 @@ describe('Playlist export', () => {
     });
     render(<PlaylistsView />);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
-    expect(saveMock).toHaveBeenCalled();
+    // Exactly one dialog and exactly one backend export for the success path.
+    expect(saveMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'playlist_export')).toHaveLength(1);
     const call = invokeMock.mock.calls.find(([cmd]) => cmd === 'playlist_export');
     expect(call).toBeTruthy();
     const args = call![1] as { path: string; contents: string };

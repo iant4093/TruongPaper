@@ -41,6 +41,66 @@ pub fn cursor_screen_position(cursor_norm: [f32; 2], monitor_size: [f32; 2]) -> 
     [x * monitor_size[0], y * monitor_size[1]]
 }
 
+/// Parses a stringified vector (`"x y z"`, `"x,y,z"` or `"[x, y, z]"` — the forms
+/// `property_value_string` produces) into its finite components.
+fn parse_vec_components(value: &str, count: usize) -> Option<Vec<f32>> {
+    let trimmed = value.trim().trim_matches('"');
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let parts: Vec<f32> = inner
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<f32>())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    (parts.len() == count && parts.iter().all(|n| n.is_finite())).then_some(parts)
+}
+
+/// Syncs a slot's engine `currentValue` with the *typed* value for its property kind,
+/// via the engine's typed JSON setter (`serde_json::Value`): `visible` as a boolean,
+/// alpha/brightness as a JS number, text as the raw string (never coerced), and vectors
+/// as JSON arrays (`[x, y, z]` / `[x, y]`), which the engine hands to `update` as real
+/// `Vec3`/`Vec2` instances — instead of inferring bool/number/string from the string
+/// form, which mistyped vectors and numeric/boolean-looking text.
+fn set_slot_typed(
+    engine: &SceneScriptEngine,
+    slot: &str,
+    prop: ScriptProperty,
+    value: &str,
+) -> anyhow::Result<()> {
+    match prop {
+        ScriptProperty::Visible => engine.set_slot_bool(slot, slot_bool_value(value)),
+        ScriptProperty::Alpha | ScriptProperty::Brightness => {
+            let number = value
+                .trim()
+                .trim_matches('"')
+                .parse::<f32>()
+                .ok()
+                .filter(|n| n.is_finite());
+            match number {
+                Some(n) => engine.set_slot_value(slot, serde_json::json!(f64::from(n))),
+                None => engine.set_slot_value(slot, serde_json::Value::String(value.to_string())),
+            }
+        }
+        ScriptProperty::Text => {
+            engine.set_slot_value(slot, serde_json::Value::String(value.to_string()))
+        }
+        ScriptProperty::Origin
+        | ScriptProperty::Scale
+        | ScriptProperty::Angles
+        | ScriptProperty::Color => match parse_vec_components(value, 3) {
+            Some(c) => engine.set_slot_value(slot, serde_json::json!([c[0], c[1], c[2]])),
+            None => engine.set_slot_value(slot, serde_json::Value::String(value.to_string())),
+        },
+        ScriptProperty::Size => match parse_vec_components(value, 2) {
+            Some(c) => engine.set_slot_value(slot, serde_json::json!([c[0], c[1]])),
+            None => engine.set_slot_value(slot, serde_json::Value::String(value.to_string())),
+        },
+    }
+}
+
 /// Boolean reading of a stringified script return (`"true"`/`"false"` or a number, the
 /// forms `apply_script_output` accepts for `visible`).
 fn slot_bool_value(value: &str) -> bool {
@@ -426,10 +486,12 @@ impl SceneRuntime {
                             if pre_pulled.get(&slot) != Some(&current) {
                                 value = current.clone();
                                 // Engine `currentValue` sync for every pulled prop (not
-                                // just Visible), so the first `update` after load sees the
-                                // pulled value instead of the stale init return. The
-                                // corrected value also lands in host `slot_values` below.
-                                if let Err(err) = rt.engine.set_slot_value(&slot, &current) {
+                                // just Visible), typed per property kind, so the first
+                                // `update` after load sees the pulled value instead of the
+                                // stale init return. The corrected value also lands in host
+                                // `slot_values` below.
+                                if let Err(err) = set_slot_typed(&rt.engine, &slot, prop, &current)
+                                {
                                     tracing::warn!("scene {scene_path}: {slot}: {err}");
                                 }
                             }
@@ -463,13 +525,13 @@ impl SceneRuntime {
     }
 
     /// Whether the engine should step at all: while any slot is registered, and also while
-    /// only breaker-disabled slots remain — a slot disabled for throwing keeps its timers
+    /// only throwing-disabled (`failed_slots`) slots remain — such a slot keeps its timers
     /// running in the engine, and gating on `registered_slots` alone would stop them (and
-    /// the engine) for good when it was the sole slot.
+    /// the engine) for good when it was the sole slot. Slow-disabled slots are permanently
+    /// off in the engine (timers stopped, never re-enabled), so they must not hold this
+    /// open: stepping the engine for them alone would spin forever doing nothing.
     fn wants_script_frames(&self) -> bool {
-        !self.registered_slots.is_empty()
-            || !self.failed_slots.is_empty()
-            || !self.disabled_slots.is_empty()
+        !self.registered_slots.is_empty() || !self.failed_slots.is_empty()
     }
 
     /// Runs one zero-length script frame so `update` outputs (text, origin, visibility) are in
@@ -853,8 +915,13 @@ impl SceneRuntime {
     pub fn apply_user_properties(&mut self, changed_json: &str) -> anyhow::Result<()> {
         let changed_json = plain_properties_json(changed_json);
         // Validate before any state change: re-enabling breaker-disabled slots first would
-        // resurrect them even when the payload is malformed and nothing is applied.
-        serde_json::from_str::<serde_json::Value>(&changed_json)?;
+        // resurrect them even when the payload is malformed and nothing is applied. Any
+        // valid JSON is not enough — the payload must be a properties *object*.
+        let parsed: serde_json::Value = serde_json::from_str(&changed_json)?;
+        anyhow::ensure!(
+            parsed.is_object(),
+            "user properties payload is not a JSON object"
+        );
         self.reapply_all = true;
         self.reenable_disabled_slots();
         self.graph.apply_user_properties(&changed_json)?;
@@ -1169,10 +1236,10 @@ impl SceneRuntime {
                 };
                 if let Some(value) = li.and_then(|li| self.graph.property_value_string(li, prop)) {
                     self.slot_values.insert(slot_key.clone(), value.clone());
-                    // Sync the engine's own `currentValue` too (all props via the generic
-                    // setter): `slot_values` alone leaves the script reading its stale
-                    // bound value on the next frame.
-                    if let Err(err) = self.engine.set_slot_value(&slot_key, &value) {
+                    // Sync the engine's own `currentValue` too, typed per property kind:
+                    // `slot_values` alone leaves the script reading its stale bound
+                    // value on the next frame.
+                    if let Err(err) = set_slot_typed(&self.engine, &slot_key, prop, &value) {
                         tracing::warn!("scene {}: {slot_key}: {err}", self.graph.scene_path);
                     }
                 }

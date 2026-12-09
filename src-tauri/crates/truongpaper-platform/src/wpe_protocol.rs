@@ -241,7 +241,15 @@ fn error_response(
 /// `true` when the first range spec is syntactically `bytes=<digits?>-<digits?>` (not both empty).
 /// Used to distinguish "unsatisfiable" (`416`) from "malformed" (ignored, `200`).
 fn is_well_formed_byte_range(header_val: &str) -> bool {
-    let Some(spec) = header_val.trim().strip_prefix("bytes=") else {
+    // Mirror `parse_http_byte_range`: leading whitespace and any casing of the
+    // `bytes` unit are accepted, so an unsatisfiable ` Bytes=50-60` is 416,
+    // not silently ignored as malformed.
+    let header_val = header_val.trim_start();
+    let Some(spec) = header_val
+        .get(..6)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes="))
+        .map(|_| &header_val[6..])
+    else {
         return false;
     };
     let Some(first) = spec.split(',').next() else {
@@ -473,6 +481,20 @@ mod tests {
         let res = handle_wpe_protocol_request(&sample(), head_req("/nope.mp4", None));
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
         assert!(res.body().is_empty());
+    }
+
+    #[test]
+    fn range_unit_whitespace_and_casing_are_tolerated() {
+        for r in [" bytes=2-5", "\tBytes=2-5", "BYTES=2-5"] {
+            let res = handle_wpe_protocol_request(&sample(), req("/video.mp4", Some(r)));
+            assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT, "{r:?}");
+            assert_eq!(res.body().as_ref(), b"2345", "{r:?}");
+        }
+        // Unsatisfiable under the same spellings is still 416, not ignored 200.
+        for r in [" Bytes=50-60", "BYTES=10-"] {
+            let res = handle_wpe_protocol_request(&sample(), req("/video.mp4", Some(r)));
+            assert_eq!(res.status(), StatusCode::RANGE_NOT_SATISFIABLE, "{r:?}");
+        }
     }
 
     #[test]

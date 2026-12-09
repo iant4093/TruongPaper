@@ -52,10 +52,17 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   // preference so switching modes does not overwrite it with the derived value. Only
   // sync while already in albums mode: entering albums from All/Featured would
   // otherwise overwrite the remembered preference with that mode's derived flag.
-  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState(featuredOnly);
+  // Seed only from albums mode: PhotoStatus.featuredOnly is a derived flag forced
+  // true in Featured mode (and false in All), so seeding from it in those modes
+  // would clobber the remembered albums preference. (No separate
+  // albumsFeaturedOnly field exists on PhotoStatus to seed from directly.)
+  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState(() => (mode === 'albums' ? featuredOnly : false));
   const prevModeRef = useRef(mode);
+  const seenStatusRef = useRef(mode === 'albums');
   useEffect(() => {
-    if (mode === 'albums' && prevModeRef.current === 'albums') setAlbumsFeaturedOnly(featuredOnly);
+    // Status arriving after mount while already in albums mode seeds once.
+    if (!seenStatusRef.current && mode === 'albums') { seenStatusRef.current = true; setAlbumsFeaturedOnly(featuredOnly); }
+    if (mode === 'albums' && prevModeRef.current === 'albums') { seenStatusRef.current = true; setAlbumsFeaturedOnly(featuredOnly); }
     prevModeRef.current = mode;
   }, [mode, featuredOnly]);
   const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
@@ -126,15 +133,21 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
-    try { await savePlaylist(draft); toast.success(`Saved “${draft.name}”`); }
+    let succeeded = false;
+    try { await savePlaylist(draft); succeeded = true; toast.success(`Saved “${draft.name}”`); }
     catch (err) { toast.error(err, 'Could not save the playlist'); }
     finally {
       savingRef.current = false;
       setSaving(false);
-      if (pendingResetRef.current) { pendingResetRef.current = false; setDraft(playlistRef.current); }
+      // Apply the deferred reset only on success: on failure the user's draft is
+      // kept (recreated playlist objects from a mid-flight publish must not
+      // silently discard the edits they were trying to save).
+      if (succeeded && pendingResetRef.current) { pendingResetRef.current = false; setDraft(playlistRef.current); }
+      else if (!succeeded) pendingResetRef.current = false;
     }
   };
   const remove = async () => {
+    if (savingRef.current) return;
     if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
     try {
       await deletePlaylist(playlist.playlistId);
@@ -159,7 +172,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       </div>
       <button type="button" className="button" onClick={onMore}>All playlists…</button>
       <div className="inspector-danger">
-        <button type="button" className="button button-danger-quiet" onClick={() => void remove()}>
+        <button type="button" className="button button-danger-quiet" disabled={saving} onClick={() => void remove()}>
           <Trash2 size={14} /> Delete playlist…
         </button>
       </div>

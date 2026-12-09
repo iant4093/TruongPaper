@@ -64,14 +64,14 @@ mod imp {
     use windows::core::{s, w, BOOL, PCSTR, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, NTSTATUS, RECT};
     use windows::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
+        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::{
-        OpenProcess, WaitForSingleObject, CREATE_SUSPENDED, PROCESS_SUSPEND_RESUME,
+        GetProcessId, OpenProcess, WaitForSingleObject, CREATE_SUSPENDED, PROCESS_SUSPEND_RESUME,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -229,7 +229,19 @@ mod imp {
             let Ok(process) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) else {
                 return false;
             };
-            let ok = suspend_handle(process, suspend);
+            // Verify-then-open still races: the member process can exit and
+            // its pid be recycled between the membership query above and this
+            // open, leaving us holding an unrelated process's handle. Verify
+            // the *opened handle* before touching it: it must report the same
+            // pid and still be a member of this job (`IsProcessInJob` is
+            // handle-based, so a recycled pid that was never in the job fails
+            // here). Only a verified handle is suspended/resumed — and only
+            // then does the caller mark the pid confirmed.
+            let mut in_job = BOOL::default();
+            let verified = GetProcessId(process) == pid
+                && IsProcessInJob(process, Some(job.0), &mut in_job).is_ok()
+                && in_job.as_bool();
+            let ok = verified && suspend_handle(process, suspend);
             let _ = CloseHandle(process);
             ok
         }
@@ -284,6 +296,25 @@ mod imp {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
         let ex = (ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+    }
+
+    /// On the raised (24H2) desktop the parent is Progman and the window must
+    /// also be `WS_EX_LAYERED` (alpha 255): parent/order alone would accept an
+    /// unlayered window Explorer renders incorrectly there. Under any other
+    /// parent (classic WorkerW) layered is not required.
+    ///
+    /// # Safety
+    /// `hwnd` must be a window handle value; read-only queries only.
+    unsafe fn layered_ok(hwnd: HWND) -> bool {
+        match GetParent(hwnd) {
+            Ok(parent)
+                if !parent.0.is_null()
+                    && crate::win_desktop::window_class_is(parent, "Progman") =>
+            {
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0
+            }
+            _ => true,
+        }
     }
 
     /// State shared with the window attach helper threads.
@@ -417,6 +448,25 @@ mod imp {
             (failed, pids, stable)
         }
 
+        /// Applies a deferred `requested_suspended` change (recorded by
+        /// `set_suspended` when it could not take the attach lock). The caller
+        /// must hold `attach_lock`. Re-reads the request after each apply
+        /// until it matches the confirmed state — a request can flip again
+        /// *while* an apply is running (the requester only stores the atomic,
+        /// then times out on the lock this pass holds), so the old
+        /// single-shot check could leave the newer request unapplied. Bounded
+        /// so a request flip-flopping under us cannot spin here forever; the
+        /// next sync picks up whatever is still outstanding.
+        fn apply_deferred_suspended_locked(&self) {
+            for _ in 0..4 {
+                let requested = self.requested_suspended.load(Ordering::Acquire);
+                if requested == self.suspended.load(Ordering::Acquire) {
+                    return;
+                }
+                let _ = self.apply_suspended_locked(requested);
+            }
+        }
+
         /// Owning pid of `hwnd` (0 when the window is gone/invalid).
         fn window_owner_pid(hwnd: HWND) -> u32 {
             let mut pid = 0u32;
@@ -463,10 +513,7 @@ mod imp {
                 // `requested_suspended`: apply it here (under the lock this
                 // pass already holds) and fall through to the attach once the
                 // processes are actually resumed.
-                let requested = self.requested_suspended.load(Ordering::Acquire);
-                if requested != self.suspended.load(Ordering::Acquire) {
-                    let _ = self.apply_suspended_locked(requested);
-                }
+                self.apply_deferred_suspended_locked();
                 if self.suspended.load(Ordering::Acquire) {
                     // Window calls on a suspended process would block until it resumes.
                     self.reattach_pending.store(true, Ordering::Release);
@@ -474,6 +521,10 @@ mod imp {
                 }
             }
             let Some(hwnd) = self.current_window() else {
+                // No window to attach, but this pass holds the attach lock:
+                // consume any deferred suspend/resume request now instead of
+                // bypassing the completion hook below via this early return.
+                self.apply_deferred_suspended_locked();
                 return false;
             };
             // Re-verify ownership immediately before stripping/attaching: the stored
@@ -486,6 +537,8 @@ mod imp {
                 }
                 drop(slot);
                 self.reattach_pending.store(true, Ordering::Release);
+                // Consume a deferred suspend/resume before leaving (see above).
+                self.apply_deferred_suspended_locked();
                 return false;
             }
             let rect = *self.rect.lock();
@@ -494,6 +547,8 @@ mod imp {
             let attached = unsafe {
                 let Some(desktop) = crate::win_desktop::setup_desktop_layer() else {
                     self.reattach_pending.store(true, Ordering::Release);
+                    // Consume a deferred suspend/resume before leaving (see above).
+                    self.apply_deferred_suspended_locked();
                     return false;
                 };
                 // The desktop lookup is slow (message + enumeration): re-verify
@@ -506,6 +561,8 @@ mod imp {
                     }
                     drop(slot);
                     self.reattach_pending.store(true, Ordering::Release);
+                    // Consume a deferred suspend/resume before leaving (see above).
+                    self.apply_deferred_suspended_locked();
                     return false;
                 }
                 // Hidden while the styles change so the taskbar drops its button.
@@ -534,11 +591,9 @@ mod imp {
             // A suspend/resume requested while this attach pass held the lock
             // was deferred (recorded in `requested_suspended`); apply it now
             // that the attach is complete, still under the lock, instead of
-            // waiting for a host sync that may never come.
-            let requested = self.requested_suspended.load(Ordering::Acquire);
-            if requested != self.suspended.load(Ordering::Acquire) {
-                let _ = self.apply_suspended_locked(requested);
-            }
+            // waiting for a host sync that may never come. The helper loops
+            // re-reading the request until stable (bounded).
+            self.apply_deferred_suspended_locked();
             attached
         }
     }
@@ -703,15 +758,7 @@ mod imp {
                         // the window must also be WS_EX_LAYERED (alpha 255) —
                         // parent/order alone would accept an unlayered window
                         // Explorer renders incorrectly there.
-                        let layered_ok = match GetParent(hwnd) {
-                            Ok(parent)
-                                if !parent.0.is_null()
-                                    && crate::win_desktop::window_class_is(parent, "Progman") =>
-                            {
-                                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0
-                            }
-                            _ => true,
-                        };
+                        let layered_ok = layered_ok(hwnd);
                         s.window_is_ours(hwnd)
                             && IsWindowVisible(hwnd).as_bool()
                             && GetWindowRect(hwnd, &mut current).is_ok()
@@ -761,6 +808,11 @@ mod imp {
                     let mut current = RECT::default();
                     (
                         IsWindowVisible(hwnd).as_bool()
+                            // Same WS_EX_LAYERED recheck as the fast path above:
+                            // without it this helper accepted an unlayered
+                            // Progman child at the right rect as "in place" and
+                            // skipped the drift repair entirely.
+                            && layered_ok(hwnd)
                             && crate::win_desktop::desktop_parent_order_ok(hwnd),
                         GetWindowRect(hwnd, &mut current).is_ok() && current == current_rect,
                     )
@@ -774,9 +826,17 @@ mod imp {
                     // Fresh handles: drift repair needs current parent/order state, and this
                     // only runs on the rare drift path.
                     let desktop = unsafe { crate::win_desktop::setup_desktop_layer() };
+                    // No desktop handles: skip the repair this pass instead of
+                    // falling back to the rect-only `keep_over_monitor(None)`
+                    // move, which acts on the window's *current* parent with
+                    // no ownership re-verification (blind repair). The next
+                    // `keep_in_place` sync retries once Explorer is back.
+                    let Some(desktop) = desktop else {
+                        return;
+                    };
                     // The lookup above is slow: re-verify ownership after it,
                     // before moving/reparenting the window.
-                    if desktop.is_some() && !s.window_is_ours(hwnd) {
+                    if !s.window_is_ours(hwnd) {
                         let mut slot = s.hwnd.lock();
                         if *slot == current_stored {
                             *slot = None;
@@ -787,8 +847,14 @@ mod imp {
                         return;
                     }
                     unsafe {
-                        crate::win_desktop::keep_over_monitor(hwnd, desktop.as_ref(), current_rect)
+                        crate::win_desktop::keep_over_monitor(hwnd, Some(&desktop), current_rect)
                     };
+                    // This pass holds `attach_lock` across the repair, so a
+                    // suspend/resume requested meanwhile was deferred into
+                    // `requested_suspended`: consume it now, still under the
+                    // lock, instead of leaving it for a host sync that may
+                    // never come.
+                    s.apply_deferred_suspended_locked();
                 } else {
                     drop(guard);
                     s.attach();

@@ -22,6 +22,33 @@ pub(crate) fn normalize_workshop_id(s: &str) -> Option<String> {
 /// Recursion cap for nested `steam://openurl/steam://openurl/…` wrappers.
 const MAX_STEAM_URL_DEPTH: usize = 4;
 
+/// ECMAScript `String.prototype.trim` whitespace set (WhiteSpace + LineTerminator +
+/// U+FEFF): TAB/VT/FF/SP/NBSP/ZWNBSP, LF/CR/LS/PS, and every Unicode `Zs` space
+/// separator. This deliberately differs from Rust's `char::is_whitespace`, which
+/// also trims U+0085 (NEL) — JS does not — and misses U+FEFF, which JS trims.
+/// The TS side (`importLinks`) must mirror this exact set; see the round-4 note in
+/// the review ledger (backend/store coordination).
+fn is_js_trim_char(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n'
+            | '\x0b'
+            | '\x0c'
+            | '\r'
+            | ' '
+            | '\u{00a0}'
+            | '\u{feff}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+    )
+}
+
+fn trim_js_whitespace(s: &str) -> &str {
+    s.trim_matches(is_js_trim_char)
+}
+
 /// Extracts a numeric Steam Workshop `publishedfileid` from:
 /// - `https://steamcommunity.com/sharedfiles/filedetails/?id=<ID>` (also `/workshop/filedetails/`)
 /// - `steam://url/CommunityFilePage/<ID>`
@@ -35,7 +62,7 @@ fn parse_workshop_id_depth(input: &str, depth: usize) -> Option<String> {
     if depth > MAX_STEAM_URL_DEPTH {
         return None;
     }
-    let trimmed = input.trim();
+    let trimmed = trim_js_whitespace(input);
     if trimmed.is_empty() {
         return None;
     }
@@ -111,7 +138,9 @@ fn parse_workshop_id_depth(input: &str, depth: usize) -> Option<String> {
                         .chars()
                         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
                         .collect();
-                    let rest = cleaned.trim_matches(|c: char| c <= ' ');
+                    // JS-whitespace trim (incl. NBSP/U+FEFF, which the old `c <= ' '`
+                    // guard missed and let a padded nested `steam://` slip through).
+                    let rest = trim_js_whitespace(&cleaned);
                     if rest.to_ascii_lowercase().starts_with("steam://") {
                         return None;
                     }
@@ -128,7 +157,10 @@ fn parse_workshop_id_depth(input: &str, depth: usize) -> Option<String> {
 pub fn parse_workshop_url_or_id(input: &str) -> anyhow::Result<String> {
     match parse_workshop_id(input) {
         Some(id) => Ok(id),
-        None => bail!("Invalid Steam Workshop URL or ID: {}", input.trim()),
+        None => bail!(
+            "Invalid Steam Workshop URL or ID: {}",
+            trim_js_whitespace(input)
+        ),
     }
 }
 
@@ -224,6 +256,21 @@ mod tests {
             parse_workshop_id("steam://openurl/  steam://url/CommunityFilePage/2841928371"),
             None
         );
+    }
+
+    #[test]
+    fn js_whitespace_trimming_nbsp_feff_but_not_nel() {
+        let id = Some("2841928371".to_string());
+        // NBSP / FEFF / ideographic-space padding trims like JS String.trim.
+        assert_eq!(parse_workshop_id("\u{a0}2841928371\u{3000}"), id);
+        assert_eq!(parse_workshop_id("\u{feff}2841928371"), id);
+        // NBSP-padded nested steam:// is still caught by the guard.
+        assert_eq!(
+            parse_workshop_id("steam://openurl/\u{a0}steam://url/CommunityFilePage/2841928371"),
+            None
+        );
+        // U+0085 (NEL) is Rust-whitespace but NOT JS trim whitespace: not trimmed.
+        assert_eq!(parse_workshop_id("\u{85}2841928371"), None);
     }
 
     #[test]

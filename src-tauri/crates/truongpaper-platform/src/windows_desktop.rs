@@ -168,11 +168,15 @@ pub(crate) fn window_class_is(hwnd: HWND, expected: &str) -> bool {
         return false;
     }
     let mut buf = [0u16; 64];
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
-    if len <= 0 {
+    // `GetClassNameW` returns an `i32` char count (negative on failure):
+    // clamp via `max(0)` before casting to `usize` (mixing the two types in
+    // `len.min(buf.len())` does not compile, and an unchecked cast of a
+    // negative would wrap to a huge index).
+    let len = (unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize).min(buf.len());
+    if len == 0 {
         return false;
     }
-    let name = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
+    let name = String::from_utf16_lossy(&buf[..len]);
     name == expected
 }
 
@@ -320,18 +324,33 @@ pub(crate) unsafe fn raised_order_ok(defview: HWND, hwnd: HWND, worker_w: HWND) 
 }
 
 /// Whether Progman carries `WS_EX_NOREDIRECTIONBITMAP` (Windows 11 24H2+ raised
-/// layered desktop). An OS-level property for the process lifetime, so it is
-/// detected once and cached.
+/// layered desktop). An OS-level property for the process lifetime, so a
+/// *successful* detection (Progman found, style read) is cached. A failure —
+/// Progman not found yet (early startup / Explorer restart) — is NOT cached:
+/// the old `OnceLock<bool>` latched `false` forever from one early miss and
+/// misclassified every later WorkerW-parent check on a 24H2 system.
 fn progman_is_raised_layered() -> bool {
-    static RAISED: OnceLock<bool> = OnceLock::new();
-    *RAISED.get_or_init(|| unsafe {
+    static RAISED: parking_lot::Mutex<Option<bool>> = parking_lot::const_mutex(None);
+    let mut cache = RAISED.lock();
+    if let Some(raised) = *cache {
+        return raised;
+    }
+    // SAFETY: read-only window lookup/style query accepting any handle value.
+    let detected = unsafe {
         FindWindowW(w!("Progman"), PCWSTR::null())
             .ok()
-            .is_some_and(|p| {
-                !p.0.is_null()
-                    && GetWindowLongPtrW(p, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0
-            })
-    })
+            .filter(|p| !p.0.is_null())
+            .map(|p| GetWindowLongPtrW(p, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0)
+    };
+    match detected {
+        Some(raised) => {
+            *cache = Some(raised);
+            raised
+        }
+        // Absent/failed lookup: report false for this call only and retry on
+        // the next one instead of caching the failure.
+        None => false,
+    }
 }
 
 /// Read-only check used by fast paths: is `hwnd` a child of a desktop parent
@@ -640,11 +659,32 @@ pub unsafe fn keep_over_monitor(
 }
 
 static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
+/// One installed lifecycle sender plus an identity token unique to the watcher
+/// thread that installed it. The token lets an exiting watcher clear the slot
+/// only when it still holds *its own* sender (`std::sync::Arc::ptr_eq`):
+/// clearing unconditionally let a slow-exiting old watcher erase a newer
+/// watcher's sender that had been installed in the meantime (the newer watcher
+/// then ran with no receiver-side slot and its events went nowhere).
+struct LifecycleSlot {
+    tx: Sender<DesktopLifecycleEvent>,
+    token: std::sync::Arc<()>,
+}
 /// Replaceable sender slot: only installed once the watcher thread has actually created its
 /// window, and cleared if startup fails, so a later call can retry (the old OnceLock was
 /// poisoned forever by one early failure).
-static LIFECYCLE_TX: parking_lot::Mutex<Option<Sender<DesktopLifecycleEvent>>> =
-    parking_lot::const_mutex(None);
+static LIFECYCLE_TX: parking_lot::Mutex<Option<LifecycleSlot>> = parking_lot::const_mutex(None);
+
+/// Clears the sender slot only if it still holds the sender installed under
+/// `token` (see [`LifecycleSlot`]).
+fn clear_lifecycle_slot_if_ours(token: &std::sync::Arc<()>) {
+    let mut slot = LIFECYCLE_TX.lock();
+    if slot
+        .as_ref()
+        .is_some_and(|s| std::sync::Arc::ptr_eq(&s.token, token))
+    {
+        *slot = None;
+    }
+}
 
 /// Last complete topology fingerprint reported (by the poll loop or the
 /// wndproc), shared so a wndproc-reported change moves the poll baseline
@@ -664,13 +704,25 @@ fn fingerprint_complete(fingerprint: &TopologyFingerprint) -> bool {
 /// Sends one lifecycle event. On failure (receiver gone) the slot is cleared,
 /// so no further sends are attempted into a dead channel and a later spawn can
 /// install a fresh sender. Returns whether the event was delivered.
+/// Returns `false` only when a live slot existed but its receiver is gone
+/// (callers then exit the watcher loop). An empty slot — a broadcast reaching
+/// the wndproc before the watcher finished installing its sender — is not
+/// fatal and returns `true` (the event is dropped, as before, but the watcher
+/// must not quit over a message that raced its own startup).
 fn lifecycle_send(event: DesktopLifecycleEvent) -> bool {
-    let tx = { LIFECYCLE_TX.lock().clone() };
-    let Some(tx) = tx else { return false };
+    let (tx, token) = {
+        let slot = LIFECYCLE_TX.lock();
+        match slot.as_ref() {
+            Some(s) => (s.tx.clone(), std::sync::Arc::clone(&s.token)),
+            None => return true,
+        }
+    };
     match tx.send(event) {
         Ok(()) => true,
         Err(_) => {
-            *LIFECYCLE_TX.lock() = None;
+            // Receiver gone: clear the slot (only if it still holds the sender
+            // we just failed on — a newer watcher may have replaced it).
+            clear_lifecycle_slot_if_ours(&token);
             false
         }
     }
@@ -687,7 +739,12 @@ unsafe extern "system" fn lifecycle_wndproc(
     // unchanged; consumers diff geometry, so reporting it is harmless when nothing changed.
     const WM_DPICHANGED: u32 = 0x02E0;
     if taskbar_msg != 0 && msg == taskbar_msg {
-        lifecycle_send(DesktopLifecycleEvent::ExplorerRestarted);
+        // A failed send means the receiver is gone: quit the watcher loop
+        // (WM_QUIT is picked up by its PeekMessage pump) instead of looping
+        // forever dispatching into a dead channel.
+        if !lifecycle_send(DesktopLifecycleEvent::ExplorerRestarted) {
+            PostQuitMessage(0);
+        }
     } else if msg == WM_DISPLAYCHANGE
         || msg == WM_DPICHANGED
         || (msg == WM_SETTINGCHANGE && wparam.0 == SPI_SETWORKAREA.0 as usize)
@@ -695,13 +752,19 @@ unsafe extern "system" fn lifecycle_wndproc(
         crate::display_identity::invalidate_display_identities();
         // Move the poll baseline to this (complete) fingerprint so the polling
         // loop does not re-report the same change as a fresh topology change.
+        // Only a complete fingerprint (non-empty, every DPI queried) may be
+        // sent as a topology change: a partial enumeration (transient query
+        // failure) sending its truncated list would make consumers tear down
+        // monitors that are still connected.
         let fingerprint = monitor_topology_fingerprint();
         if fingerprint_complete(&fingerprint) {
             *TOPOLOGY_BASELINE.lock() = Some(fingerprint);
+            if !lifecycle_send(DesktopLifecycleEvent::DisplayTopologyChanged(
+                enumerate_monitors_win32(),
+            )) {
+                PostQuitMessage(0);
+            }
         }
-        lifecycle_send(DesktopLifecycleEvent::DisplayTopologyChanged(
-            enumerate_monitors_win32(),
-        ));
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
@@ -765,6 +828,14 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                 )));
             };
             let msg_id = RegisterWindowMessageW(w!("TaskbarCreated"));
+            if msg_id == 0 {
+                // Registration failed (0): do not cache it in TASKBAR_CREATED_MSG
+                // (the wndproc treats 0 as "never registered" and Explorer
+                // restarts would be missed forever); fail this spawn so a later
+                // call retries the registration.
+                fail("RegisterWindowMessageW(\"TaskbarCreated\") failed");
+                return;
+            }
             if TASKBAR_CREATED_MSG.set(msg_id).is_err()
                 && TASKBAR_CREATED_MSG.get() != Some(&msg_id)
             {
@@ -822,10 +893,14 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                     // dispatched right after window creation cannot hit an empty
                     // slot and be lost. If another watcher won the slot meanwhile,
                     // tear this window down instead of running a duplicate.
+                    let token = std::sync::Arc::new(());
                     let installed = {
                         let mut slot = LIFECYCLE_TX.lock();
                         if slot.is_none() {
-                            *slot = Some(tx);
+                            *slot = Some(LifecycleSlot {
+                                tx,
+                                token: std::sync::Arc::clone(&token),
+                            });
                             true
                         } else {
                             false
@@ -843,7 +918,7 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                         // Abandoned while installing: uninstall our sender, tear
                         // the window down and exit rather than looping as a
                         // watcher the caller has already reported as failed.
-                        *LIFECYCLE_TX.lock() = None;
+                        clear_lifecycle_slot_if_ours(&token);
                         let _ = DestroyWindow(hwnd);
                         let _ = ready_tx.send(Err(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
@@ -858,7 +933,7 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                     // and tear the window down instead of looping as a watcher
                     // the caller believes never started.
                     if thread_abandoned.load(Ordering::Acquire) {
-                        *LIFECYCLE_TX.lock() = None;
+                        clear_lifecycle_slot_if_ours(&token);
                         let _ = DestroyWindow(hwnd);
                         return;
                     }
@@ -874,6 +949,15 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                     };
                     let mut last_check = std::time::Instant::now();
                     loop {
+                        // Recheck abandonment every iteration (the pump wakes
+                        // every ~25ms / fingerprint poll every 500ms), not just
+                        // before entering the loop: a caller that timed the
+                        // handshake out after we started must still be able to
+                        // stop this watcher instead of leaving a duplicate
+                        // looping behind its back.
+                        if thread_abandoned.load(Ordering::Acquire) {
+                            break;
+                        }
                         let mut msg = MSG::default();
                         let mut quit = false;
                         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -914,13 +998,21 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                         }
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    // Quit (or dead receiver): clear the slot so a later spawn
-                    // can install a fresh sender instead of seeing a stale one.
-                    *LIFECYCLE_TX.lock() = None;
+                    // Quit (or dead receiver / abandoned): clear the slot so a
+                    // later spawn can install a fresh sender — but only our own
+                    // sender: a newer watcher may already hold the slot.
+                    clear_lifecycle_slot_if_ours(&token);
                     let _ = DestroyWindow(hwnd);
                 }
                 Err(err) => {
-                    let _ = ready_tx.send(Err(err));
+                    // The ready channel carries `io::Result<()>`; a
+                    // `windows_core::Error` does not convert into it (that
+                    // mismatch kept this file from compiling on Windows).
+                    // Map it, preserving the source error text.
+                    let _ = ready_tx.send(Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("CreateWindowExW failed for the lifecycle watcher: {err}"),
+                    )));
                 }
             }
         })?;

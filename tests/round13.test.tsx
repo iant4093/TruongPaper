@@ -19,9 +19,9 @@ import { useAppStore } from '../src/store/useAppStore';
 beforeEach(() => invokeMock.mockReset());
 afterEach(() => cleanup());
 
-const Dialog: React.FC<{ onClose: () => void; busy?: boolean }> = ({ onClose, busy }) => {
+const Dialog: React.FC<{ onClose: () => void; busy?: boolean; active?: boolean }> = ({ onClose, busy, active = true }) => {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(true, ref, onClose);
+  useModalFocus(active, ref, onClose);
   return (
     <div ref={ref} role="dialog">
       <button disabled={busy}>first</button>
@@ -60,14 +60,48 @@ describe('useModalFocus', () => {
 
   it('one Escape closes only the confirm dialog opened over a modal', async () => {
     const onClose = vi.fn();
-    render(<><Dialog onClose={onClose} /><FeedbackHost /></>);
+    const view = render(<><Dialog onClose={onClose} /><FeedbackHost /></>);
     let answer: Promise<boolean> | undefined;
     act(() => { answer = confirmAction('Sure?', 'Yes'); });
     fireEvent.keyDown(document, { key: 'Escape' });
     await expect(answer).resolves.toBe(false);
     expect(onClose).not.toHaveBeenCalled();
+    // Closing the confirm restores focus into the modal underneath (to the
+    // button focused when the confirm opened), not to <body>.
+    expect(document.activeElement).toBe(view.getByText('first'));
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores focus to the opener when the modal deactivates', () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    try {
+      const onClose = vi.fn();
+      const { rerender, getByText } = render(<Dialog onClose={onClose} />);
+      expect(document.activeElement).toBe(getByText('first'));
+      rerender(<Dialog onClose={onClose} active={false} />);
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
+  });
+
+  it('restores focus to the opener on unmount', () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    try {
+      const { unmount, getByText } = render(<Dialog onClose={() => {}} />);
+      expect(document.activeElement).toBe(getByText('first'));
+      unmount();
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
   });
 });
 

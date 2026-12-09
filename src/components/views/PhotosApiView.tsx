@@ -234,17 +234,22 @@ export const PhotosApiView: React.FC = () => {
   // Sequenced against add/toggle/remove below: a load that started before a mutation
   // must not publish over it (the mutation bumps this sequence, discarding the load).
   const albumsSeq = useRef(0);
+  // Albums removed while a load is in flight: the load's snapshot may still contain
+  // them, and the merge below must not resurrect a slug removed during the flight.
+  const tombstonedAlbumsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     let alive = true;
     const seq = ++albumsSeq.current;
+    tombstonedAlbumsRef.current = new Set();
     invoke<SavedAlbum[]>('photo_list_albums')
       .then((list) => {
         if (!alive || seq !== albumsSeq.current) return;
         // Functional merge: entries already in the store win (they may be newer than
-        // this snapshot); only albums the store doesn't have yet are added from it.
+        // this snapshot); only albums the store doesn't have yet (and that were not
+        // removed during this flight) are added from it.
         useAppStore.setState((state) => {
           const have = new Set(state.savedAlbums.map((a) => a.albumSlug));
-          return { savedAlbums: [...state.savedAlbums, ...list.filter((a) => !have.has(a.albumSlug))] };
+          return { savedAlbums: [...state.savedAlbums, ...list.filter((a) => !have.has(a.albumSlug) && !tombstonedAlbumsRef.current.has(a.albumSlug))] };
         });
         setAlbumsLoadState('ready');
       })
@@ -267,10 +272,17 @@ export const PhotosApiView: React.FC = () => {
   // Sync only while already in albums mode: entering albums from All/Featured must not
   // overwrite the remembered preference with that mode's derived flag.
   const prevModeRef = useRef(mode);
+  const seenStatusRef = useRef(false);
   useEffect(() => {
+    // Status arriving after mount (mode was the 'all' fallback until then): seed
+    // the remembered preference from it when we first land in albums mode.
+    if (photoStatus && !seenStatusRef.current) {
+      seenStatusRef.current = true;
+      if (mode === 'albums') setAlbumsFeaturedOnly(featuredOnly);
+    }
     if (mode === 'albums' && prevModeRef.current === 'albums') setAlbumsFeaturedOnly(featuredOnly);
     prevModeRef.current = mode;
-  }, [mode, featuredOnly]);
+  }, [mode, featuredOnly, photoStatus]);
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
@@ -353,12 +365,21 @@ export const PhotosApiView: React.FC = () => {
     runPhotoAction(() => blacklistAndSkipPhoto(photo.id), 'Photo hidden. “Show all photos again” in Storage brings hidden photos back.');
   const clearCache = async () => {
     if (!await confirmAction(`Clear ${formatBytes(cached)} of cached photos?`, 'Clear cache', 'They will be downloaded again when needed. Favorites stay.')) return;
+    // A refill may have started while the confirm was open: recheck at action time.
+    if (useAppStore.getState().photoStatus?.isRefilling) {
+      toast.info('Photos are downloading right now — try clearing the cache again in a moment.');
+      return;
+    }
     await runPhotoAction(clearPhotoCache, 'Cache cleared');
   };
   const removeSavedAlbum = async (slug: string, name: string) => {
     if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'Its photos will no longer be used.')) return;
+    tombstonedAlbumsRef.current.add(slug);
     albumsSeq.current += 1;
-    await runPhotoAction(() => removeAlbum(slug), `Removed ${name}`);
+    const ok = await runPhotoAction(() => removeAlbum(slug), `Removed ${name}`);
+    // The mutation discarded any in-flight load (seq bump): the store state it
+    // produced is authoritative, so mark ready instead of leaving "Loading…".
+    if (ok) setAlbumsLoadState('ready');
   };
 
   const submitAlbum = async (e: React.FormEvent) => {
@@ -374,6 +395,7 @@ export const PhotosApiView: React.FC = () => {
     albumsSeq.current += 1;
     try {
       const saved = await addAlbum(parsed.albumSlug);
+      tombstonedAlbumsRef.current.delete(saved.albumSlug);
       setAlbumMsg(null);
       setAlbumsLoadState('ready');
       toast.success(`Saved “${saved.displayName}”`);
@@ -413,7 +435,7 @@ export const PhotosApiView: React.FC = () => {
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" onClick={() => void runPhotoAction(retryPhotoNow)}>Retry now</button>
+          <button type="button" className="button" disabled={photoStatus?.isRefilling || photoActionPending} onClick={() => void runPhotoAction(retryPhotoNow)}>Retry now</button>
         </div>
       )}
 
@@ -574,7 +596,7 @@ export const PhotosApiView: React.FC = () => {
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
                     disabled={savedSlugs.has(album.slug) || photoActionPending}
-                    onClick={() => void runPhotoAction(async () => { albumsSeq.current += 1; await addAlbum(album.slug, album.title); setAlbumsLoadState('ready'); }, 'Saved')}
+                    onClick={() => void runPhotoAction(async () => { albumsSeq.current += 1; const saved = await addAlbum(album.slug, album.title); tombstonedAlbumsRef.current.delete(saved.albumSlug); setAlbumsLoadState('ready'); }, 'Saved')}
                   >
                     {savedSlugs.has(album.slug) ? 'Saved' : 'Add album'}
                   </button>
@@ -612,8 +634,8 @@ export const PhotosApiView: React.FC = () => {
             <div className="album-title">{album.displayName}</div>
             {album.imageCount != null && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
             <label className="album-switch">
-              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending}
-                onChange={(e) => { albumsSeq.current += 1; void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked)); }} />
+              <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling}
+                onChange={(e) => { albumsSeq.current += 1; void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked)).then((ok) => { if (ok) setAlbumsLoadState('ready'); }); }} />
               <span>{album.isEnabled ? 'On' : 'Off'}</span>
             </label>
             <div className="album-actions">
@@ -621,7 +643,7 @@ export const PhotosApiView: React.FC = () => {
                 onClick={() => void openExternal(safeAlbumUrl(album))}>
                 <ExternalLink size={14} />
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`}
+              <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`} disabled={photoStatus?.isRefilling}
                 onClick={() => void removeSavedAlbum(album.albumSlug, album.displayName)}>
                 <Trash2 size={13} /> Remove…
               </button>

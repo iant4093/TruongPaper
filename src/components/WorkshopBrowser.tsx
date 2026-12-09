@@ -35,7 +35,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   // This view stays mounted but hidden between Workshop tabs. Becoming active again
   // lands focus in the search box (the control that hid may have unmounted/was hidden);
   // becoming hidden cancels any in-flight preview, like unmounting used to.
-  const wasActiveRef = useRef(active);
+  const wasActiveRef = useRef(false);
   useEffect(() => {
     if (active && !wasActiveRef.current) searchInputRef.current?.focus();
     wasActiveRef.current = active;
@@ -162,11 +162,12 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     </div>
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
     {data && data.totalPages > 1 && <div className="workshop-pagination">
-      {/* On error the last-good page stays reachable: Previous goes back from the failed
-          query page (jumping to it refetches it) and the page jump stays enabled (same
-          page retries). Only forward navigation stays disabled while errored. */}
-      <button className="button" aria-label="Previous Workshop page" disabled={loading || (error ? query.page <= 1 : data.page <= 1)} onClick={() => changePage(error ? query.page - 1 : data.page - 1)}><ChevronLeft size={15} />Previous</button>
-      <PageJump page={data.page} totalPages={data.totalPages} disabled={loading} onGo={changePage} />
+      {/* On error the pagination reflects the failed query page (e.g. page 1 after
+          a filter change), not the stale last-good data.page — and Previous stays
+          enabled back to that last-good page (jumping to it refetches it). Only
+          forward navigation stays disabled while errored. */}
+      <button className="button" aria-label="Previous Workshop page" disabled={loading || (error ? query.page === data.page : data.page <= 1)} onClick={() => changePage(error ? data.page : data.page - 1)}><ChevronLeft size={15} />Previous</button>
+      <PageJump page={error ? query.page : data.page} totalPages={data.totalPages} disabled={loading} onGo={changePage} />
       <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || data.page >= data.totalPages} onClick={() => changePage(data.page + 1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;
@@ -181,7 +182,9 @@ export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: b
     if (!draft.trim() || !Number.isFinite(wanted)) { setDraft(String(page)); return; }
     const next = Math.min(totalPages, Math.max(1, wanted));
     setDraft(String(next));
-    // Also when `next` is the page on screen: a failed load of another page left the query there.
+    // Only navigate when the value actually changed from the displayed page:
+    // leaving the box (blur) with the same page must not refetch/navigate.
+    if (next === page) return;
     onGo(next);
   };
   return <form className="workshop-page-jump" onSubmit={(e) => { e.preventDefault(); go(); }}>

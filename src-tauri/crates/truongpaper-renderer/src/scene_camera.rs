@@ -89,6 +89,48 @@ pub fn camera_basis(origin: Vec3, angles: Vec3) -> (Vec3, Vec3, Vec3) {
             dist *= 1e-3;
         }
     }
+    // The escalation can oscillate (overflow -> shrink -> rounds back to the eye) and
+    // exhaust its tries with an invalid centre. Validate the result as a whole and
+    // fall back to an explicit direction step: finite and different from the eye.
+    if origin.is_finite() && !(center.is_finite() && center != origin) {
+        let step = (max_abs * 0.25).max(1.0) as f32;
+        let mut fallback = None;
+        for cand in [
+            forward * step,
+            Vec3::NEG_Z * step,
+            Vec3::X * step,
+            Vec3::Y * step,
+            Vec3::Z * step,
+            Vec3::NEG_X * step,
+            Vec3::NEG_Y * step,
+        ] {
+            let p = origin + cand;
+            if p.is_finite() && p != origin {
+                fallback = Some(p);
+                break;
+            }
+        }
+        if fallback.is_none() && origin != Vec3::ZERO {
+            // Halve the dominant component towards zero: finite and distinct.
+            let mut p = origin;
+            let idx = origin
+                .to_array()
+                .iter()
+                .enumerate()
+                .max_by(|a, b| {
+                    a.1.abs()
+                        .partial_cmp(&b.1.abs())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            p[idx] *= 0.5;
+            if p.is_finite() && p != origin {
+                fallback = Some(p);
+            }
+        }
+        center = fallback.unwrap_or(origin + Vec3::NEG_Z);
+    }
     (origin, center, up)
 }
 

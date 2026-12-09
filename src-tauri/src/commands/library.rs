@@ -139,8 +139,13 @@ pub async fn list_items(state: &AppState) -> Result<Vec<WallpaperItem>, String> 
         db::list_wallpapers(&conn)?
             .into_iter()
             // A folder whose deletion is still pending must not resurrect via a sync.
-            // Canonicalized comparison: a verbatim tombstone path must still match.
-            .filter(|r| !tombstone_covers(&pending, &r.install_dir))
+            // Canonicalized comparison: a verbatim tombstone path must still match. A
+            // live-row override (a failed delete rollback that could not clear its
+            // tombstone) exempts the still-live row from hiding.
+            .filter(|r| {
+                !tombstone_covers(&pending, &r.install_dir)
+                    || has_live_row_override(&conn, &r.install_dir)
+            })
             .collect()
     };
     let fit = default_fit(state);
@@ -196,15 +201,140 @@ fn same_install_dir(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    match (Path::new(a).canonicalize(), Path::new(b).canonicalize()) {
-        (Ok(pa), Ok(pb)) => pa == pb,
-        _ => false,
+    canonical_or_lexical(Path::new(a)) == canonical_or_lexical(Path::new(b))
+}
+
+/// Canonicalizes the longest existing ancestor of `path` and appends the remaining tail
+/// with `.`/`..` resolved lexically. Unlike a plain `canonicalize`, this also answers for
+/// a folder that is already gone (its parent still exists), so a verbatim tombstone for a
+/// deleted folder still compares equal to the row's path form.
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    loop {
+        if let Ok(canon) = existing.canonicalize() {
+            let mut out = canon;
+            if let Ok(rest) = path.strip_prefix(&existing) {
+                for component in rest.components() {
+                    match component {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            out.pop();
+                        }
+                        other => out.push(other.as_os_str()),
+                    }
+                }
+            }
+            return out;
+        }
+        match existing.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => existing = parent.to_path_buf(),
+            _ => break,
+        }
     }
+    // No existing ancestor at all (relative path in a missing directory): lexical only.
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Whether any pending-delete tombstone covers `install_dir` (see [`same_install_dir`]).
 pub(crate) fn tombstone_covers(pending: &[String], install_dir: &str) -> bool {
     pending.iter().any(|d| same_install_dir(d, install_dir))
+}
+
+/// Removes the pending-delete entry/entries denoting `dir`, comparing canonically
+/// ([`same_install_dir`]): the DB-level remover is exact-string, so clearing with a
+/// differently-spelled path (e.g. a recreated folder's canonical form vs the verbatim
+/// tombstone) would silently leave the tombstone behind and keep the live item hidden.
+pub(crate) fn clear_pending_delete_dir(
+    conn: &rusqlite::Connection,
+    dir: &str,
+) -> Result<(), String> {
+    let pending = db::pending_delete_dirs(conn)?;
+    let mut matched = false;
+    for entry in &pending {
+        if same_install_dir(entry, dir) {
+            db::remove_pending_delete_dir(conn, entry)?;
+            matched = true;
+        }
+    }
+    if !matched {
+        // Preserve the old exact-string behaviour (a no-op retain) for a dir that was
+        // never tombstoned under any spelling.
+        db::remove_pending_delete_dir(conn, dir)?;
+    }
+    Ok(())
+}
+
+/// [`clear_pending_delete_dir`] with a bounded retry loop, for the delete-rollback path
+/// where leaving the tombstone behind would hide (and endanger) a still-live row.
+fn clear_pending_delete_dir_with_retry(
+    conn: &rusqlite::Connection,
+    dir: &str,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for _ in 0..3 {
+        match clear_pending_delete_dir(conn, dir) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+/// Marker distinguishing a *live* row whose pending-delete tombstone could not be cleared
+/// (failed delete rollback): listings must not hide that row and the startup sweep must
+/// not delete its folder. Stored per-dir as a boolean setting (there is no delete-setting
+/// API; `false` clears). Cleared once the tombstone clear eventually succeeds, and at the
+/// start of a fresh delete attempt for the same folder.
+const LIVE_ROW_OVERRIDE_PREFIX: &str = "pending_delete_live_row:";
+
+fn live_row_override_key(dir: &str) -> String {
+    format!("{LIVE_ROW_OVERRIDE_PREFIX}{dir}")
+}
+
+fn has_live_row_override(conn: &rusqlite::Connection, dir: &str) -> bool {
+    truongpaper_core::get_setting::<bool>(conn, &live_row_override_key(dir))
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
+fn set_live_row_override(conn: &rusqlite::Connection, dir: &str) -> Result<(), String> {
+    truongpaper_core::set_setting(conn, &live_row_override_key(dir), &true)
+        .map_err(|e| e.to_string())
+}
+
+fn clear_live_row_override(conn: &rusqlite::Connection, dir: &str) -> Result<(), String> {
+    truongpaper_core::set_setting(conn, &live_row_override_key(dir), &false)
+        .map_err(|e| e.to_string())
+}
+
+/// Rolls back the tombstone recorded before a delete whose row removal then failed, so the
+/// still-live row is not left hidden by it. On clear failure (after bounded retries) the
+/// live-row override marker is recorded instead and a loud combined error is returned.
+fn rollback_pending_delete(conn: &rusqlite::Connection, pending_dir: &str) -> Result<(), String> {
+    clear_pending_delete_dir_with_retry(conn, pending_dir).map_err(|clear_err| {
+        let marker_note = match set_live_row_override(conn, pending_dir) {
+            Ok(()) => {
+                "the live row is marked so it stays visible and its folder is not swept".to_string()
+            }
+            Err(err) => format!("could not even record the live-row marker ({err})"),
+        };
+        tracing::error!(
+            "could not clear pending delete for {pending_dir} after failed row deletion: \
+             {clear_err}; {marker_note}"
+        );
+        format!("could not clear its pending-delete record ({clear_err}); {marker_note}")
+    })
 }
 
 /// Lexical (no filesystem access) "strictly inside `parent`", resolving `.`/`..` textually:
@@ -305,7 +435,8 @@ pub async fn library_import_local(
     // Re-importing the item currently on screen replaces its folder: release (and later
     // restore) its files first, like the Workshop download path — Windows cannot rename a
     // folder with open/memory-mapped files.
-    let planned_id = truongpaper_steam::local_import::planned_local_import_id(&source);
+    let planned_id =
+        truongpaper_steam::local_import::planned_local_import_id_in(&source, Some(&root));
     let showing = match &planned_id {
         Some(id) => release_wallpaper_files(&app, &state, id).await,
         None => Vec::new(),
@@ -337,8 +468,11 @@ pub async fn library_import_local(
         (|| {
             upsert_local(&conn, &found)?;
             // A successful (re)import into this folder is a legit recreate: clear any
-            // pending-delete tombstone for it, or the new item stays hidden by `list_items`.
-            db::remove_pending_delete_dir(&conn, &found.install_dir)?;
+            // pending-delete tombstone for it (canonically: the tombstone may be stored
+            // under a different spelling than the recreated folder), or the new item
+            // stays hidden by `list_items`. Any stale live-row override goes too.
+            clear_pending_delete_dir(&conn, &found.install_dir)?;
+            clear_live_row_override(&conn, &found.install_dir)?;
             db::get_wallpaper(&conn, &found.wallpaper_id)
         })()
     };
@@ -376,6 +510,14 @@ pub async fn library_delete_wallpaper(
         let conn = state.db.lock();
         let row = db::get_wallpaper(&conn, &wallpaper_id)?
             .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+        // A fresh attempt supersedes any live-row override an earlier failed rollback
+        // left behind: from here on the tombstone must hide/sweep normally again.
+        if let Err(err) = clear_live_row_override(&conn, &row.install_dir) {
+            tracing::warn!(
+                "could not clear stale live-row override for {}: {err}",
+                row.install_dir
+            );
+        }
         db::add_pending_delete_dir(&conn, &row.install_dir).map_err(|err| {
             tracing::error!(
                 "could not record pending delete for {}: {err}",
@@ -388,34 +530,47 @@ pub async fn library_delete_wallpaper(
         })?;
         row.install_dir.clone()
     };
-    let switched = switch_monitors_off(&app, &state, &wallpaper_id, true).await;
-    // The tombstone is committed before the row goes, so a failed/`None` row delete must
-    // clear it again — otherwise the still-present row stays hidden and the startup sweep
-    // would delete its files from under it.
+    // Delete the row *first*, before switching monitors off or scrubbing playlists:
+    // those two are not rollback-able (a scrubbed playlist entry and a switched-away
+    // monitor cannot be restored from the tombstone alone), so if the row removal fails
+    // the only rollback needed is clearing the tombstone, with everything else intact.
+    // (The tombstone above still prevents a concurrent sync from resurrecting the folder
+    // in the window before the row goes; once the row is gone, a sync cannot recreate it
+    // while the switch/scrub below runs, and an apply read of the row simply fails.)
     let row = {
         let conn = state.db.lock();
         match db::delete_wallpaper(&conn, &wallpaper_id) {
             Ok(Some(row)) => row,
             Err(err) => {
-                if let Err(clear_err) = db::remove_pending_delete_dir(&conn, &pending_dir) {
-                    tracing::error!(
-                        "could not clear pending delete for {pending_dir} after failed row \
-                         deletion: {clear_err}"
-                    );
-                }
-                return Err(err);
+                return Err(match rollback_pending_delete(&conn, &pending_dir) {
+                    Ok(()) => err,
+                    Err(rollback_err) => format!("{err}; {rollback_err}"),
+                });
             }
             Ok(None) => {
-                if let Err(clear_err) = db::remove_pending_delete_dir(&conn, &pending_dir) {
-                    tracing::error!(
-                        "could not clear pending delete for {pending_dir} after row deletion \
-                         returned nothing: {clear_err}"
-                    );
-                }
-                return Err(format!("Wallpaper '{wallpaper_id}' is not in the library"));
+                return Err(match rollback_pending_delete(&conn, &pending_dir) {
+                    Ok(()) => {
+                        format!("Wallpaper '{wallpaper_id}' is not in the library")
+                    }
+                    Err(rollback_err) => {
+                        format!("Wallpaper '{wallpaper_id}' is not in the library; {rollback_err}")
+                    }
+                });
             }
         }
     };
+    // The row is gone: any live-row override is stale now (a leftover would make the
+    // sweep skip this folder's pending deletion). Best effort with a loud log — failing
+    // windows here must not be reported as a failed delete, the row is already deleted.
+    {
+        let conn = state.db.lock();
+        if let Err(err) = clear_live_row_override(&conn, &pending_dir) {
+            tracing::error!(
+                "deleted {pending_dir} but could not clear its live-row override: {err}"
+            );
+        }
+    }
+    let (switched, _captured) = switch_monitors_off(&app, &state, &wallpaper_id, true).await;
     state.host.unmount_if(&wallpaper_id);
 
     let install_dir = PathBuf::from(&row.install_dir);
@@ -451,7 +606,7 @@ pub async fn library_delete_wallpaper(
     // Steam-managed folder the files stay, so the tombstone must stay too, or the next
     // sync resurrects the row.
     if removed.is_ok() && owned {
-        if let Err(err) = db::remove_pending_delete_dir(&state.db.lock(), &pending_dir) {
+        if let Err(err) = clear_pending_delete_dir_with_retry(&state.db.lock(), &pending_dir) {
             tracing::warn!(
                 "deleted {pending_dir} but could not clear its pending-delete record: {err}"
             );
@@ -472,27 +627,49 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
     let workshop_root = crate::state::workshop_dir(app_data_dir);
     let local_root = app_data_dir.join("wallpapers").join("local");
     for dir in dirs {
-        let path = PathBuf::from(&dir);
-        // Canonical checks fail for a folder that is already gone; fall back to the lexical
-        // roots so a gone app-owned folder is still recognized (and its tombstone cleared
-        // below via the NotFound-tolerant removal) instead of being kept forever.
-        let owned = is_strictly_within(&path, &workshop_root)
-            || is_direct_child(&path, &local_root)
-            || lexically_within(&path, &workshop_root)
-            || lexically_direct_child(&path, &local_root);
-        if !path.exists() && owned {
-            let _ = db::remove_pending_delete_dir(conn, &dir);
+        // A live-row override marks a tombstone whose row deletion rolled back: the row
+        // is still live, so never delete its folder — retry clearing the tombstone (and
+        // the marker, on success) and move on.
+        if has_live_row_override(conn, &dir) {
+            match clear_pending_delete_dir(conn, &dir) {
+                Ok(()) => {
+                    let _ = clear_live_row_override(conn, &dir);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "startup sweep could not clear the stale pending delete for live \
+                         row '{dir}': {err}"
+                    );
+                }
+            }
             continue;
         }
-        if !owned {
-            // Steam-managed folder: never delete its files here, and keep the tombstone so
+        let path = PathBuf::from(&dir);
+        // Canonical containment is what authorizes deleting files: a lexical match alone
+        // would let a symlinked/junctioned folder inside an owned root pass while its
+        // canonical target lives outside, and `remove_dir_all` would delete the target.
+        // Lexical containment is used only to recognize a folder that is already *gone*
+        // (canonicalization cannot answer for it) so its tombstone can be cleared.
+        let canonical_owned =
+            is_strictly_within(&path, &workshop_root) || is_direct_child(&path, &local_root);
+        let gone = std::fs::symlink_metadata(&path).is_err();
+        if gone {
+            if lexically_within(&path, &workshop_root) || lexically_direct_child(&path, &local_root)
+            {
+                let _ = clear_pending_delete_dir(conn, &dir);
+            }
+            continue;
+        }
+        if !canonical_owned {
+            // Steam-managed folder (or an owned-looking path that resolves outside the
+            // owned roots): never delete its files here, and keep the tombstone so
             // syncs/listings continue to hide the deleted row (see `library_delete_wallpaper`).
             continue;
         }
         match remove_dir_all_with_retry(&path, DELETE_RETRY_DELAYS, |p| std::fs::remove_dir_all(p))
         {
             Ok(()) => {
-                let _ = db::remove_pending_delete_dir(conn, &dir);
+                let _ = clear_pending_delete_dir(conn, &dir);
             }
             Err(err) => {
                 tracing::warn!("startup sweep could not finish deleting '{dir}': {err}");
@@ -517,7 +694,10 @@ const DELETE_RETRY_DELAYS: &[Duration] = &[
 /// photos and unmounts its files, then waits for the renderer to let go. Windows refuses to
 /// rename a folder while a file inside it is open or memory-mapped. Returns the monitors to
 /// give the wallpaper back to with [`reapply_wallpaper`], each with the host generation and
-/// user-apply ticket captured *after* the release switch.
+/// user-apply ticket captured *at switch time, under that monitor's apply lock* (see
+/// [`switch_monitors_off`]): capturing them later (after the settle wait below) would
+/// adopt a manual apply made during the settle as the "released" baseline and let the
+/// restore clobber it, ticket check included.
 pub(crate) async fn release_wallpaper_files(
     app: &AppHandle,
     state: &AppState,
@@ -538,7 +718,7 @@ pub(crate) async fn release_wallpaper_files(
             (id, source)
         })
         .collect();
-    let switched = switch_monitors_off(app, state, wallpaper_id, false).await;
+    let (switched, captured) = switch_monitors_off(app, state, wallpaper_id, false).await;
     state.host.unmount_if(wallpaper_id);
     if switched {
         tokio::time::sleep(DELETE_SETTLE).await;
@@ -546,8 +726,11 @@ pub(crate) async fn release_wallpaper_files(
     monitors
         .into_iter()
         .map(|(id, source)| {
-            let generation = state.host.monitor(&id).map_or(0, |rt| rt.generation);
-            let ticket = crate::commands::monitor::apply_ticket(&id);
+            // Generation/ticket captured at switch time under the apply lock. A monitor
+            // missing from the capture was not showing the wallpaper when its turn came
+            // (it raced away): the `u64::MAX` sentinel can never match a live entry, so
+            // [`reapply_wallpaper`] will leave it alone instead of restoring blindly.
+            let (generation, ticket) = captured.get(&id).copied().unwrap_or((u64::MAX, u64::MAX));
             (id, source, generation, ticket)
         })
         .collect()
@@ -619,8 +802,13 @@ where
     }
 }
 
-/// Moves every monitor showing `wallpaper_id` so nothing holds its files open. Returns whether
-/// any monitor was switched. Failures are logged: the delete still goes ahead.
+/// Moves every monitor showing `wallpaper_id` so nothing holds its files open. Returns
+/// whether any monitor was switched, plus — per monitor switched (or found already moved)
+/// under its apply lock — the `(generation, ticket)` pair captured *at that moment*, right
+/// after its switch. Callers restoring later ([`release_wallpaper_files`]) compare against
+/// these to tell "still in the state the release left behind" from a manual apply made
+/// during the settle/reinstall that followed; capturing the pair after the whole loop
+/// would lose exactly that distinction. Failures are logged: the delete still goes ahead.
 ///
 /// With `scrub_playlists` (a real delete, not a reinstall release), the wallpaper is first
 /// removed from every playlist in the DB; monitors showing it *via a playlist* keep their
@@ -632,10 +820,10 @@ async fn switch_monitors_off(
     state: &AppState,
     wallpaper_id: &str,
     scrub_playlists: bool,
-) -> bool {
+) -> (bool, HashMap<String, (u64, u64)>) {
     let showing = state.host.monitors_showing(wallpaper_id);
     let Some(photo) = app.try_state::<crate::commands::photo::PhotoServiceState>() else {
-        return false;
+        return (false, HashMap::new());
     };
     if scrub_playlists {
         match db::scrub_wallpaper_from_playlists(&state.db.lock(), wallpaper_id) {
@@ -648,6 +836,15 @@ async fn switch_monitors_off(
     }
     let saved_sources = db::monitor_sources(&state.db.lock()).unwrap_or_default();
     let mut switched = false;
+    let mut captured: HashMap<String, (u64, u64)> = HashMap::new();
+    // `(generation, ticket)` of a monitor right now; only called while its apply lock is
+    // held, so the pair is a consistent snapshot no apply of ours can straddle.
+    let current_pair = |monitor_id: &str| {
+        (
+            state.host.monitor(monitor_id).map_or(0, |rt| rt.generation),
+            crate::commands::monitor::apply_ticket(monitor_id),
+        )
+    };
     for (monitor_id, _) in showing {
         let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
         // Re-check under the lock: a newer user apply may have moved this monitor already.
@@ -656,6 +853,7 @@ async fn switch_monitors_off(
             .monitor(&monitor_id)
             .is_some_and(|rt| rt.wallpaper_id.as_deref() == Some(wallpaper_id));
         if !still_showing {
+            captured.insert(monitor_id.clone(), current_pair(&monitor_id));
             continue;
         }
         let playlist_source = match saved_sources.get(&monitor_id) {
@@ -691,8 +889,12 @@ async fn switch_monitors_off(
                 }
             }
         }
+        // Still under this monitor's apply lock: record the exact state this switch
+        // left behind (failed switches record the pre-switch state, which no restore
+        // will match because the wallpaper is still showing there).
+        captured.insert(monitor_id.clone(), current_pair(&monitor_id));
     }
-    switched
+    (switched, captured)
 }
 
 /// Marks / unmarks any library wallpaper as a favorite.

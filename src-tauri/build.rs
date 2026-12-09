@@ -62,6 +62,7 @@ const APP_COMMANDS: &[&str] = &[
     "runtime_shutdown_for_update",
     "restart_app_after_update",
     "runtime_get_memory_usage",
+    "tray_is_reopenable",
     "backup_export",
     "backup_import",
     "playlist_export",

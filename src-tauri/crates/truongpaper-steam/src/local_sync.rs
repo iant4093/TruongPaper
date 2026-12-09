@@ -82,12 +82,20 @@ const MAX_VDF_DEPTH: usize = 32;
 /// `D://Steam`) is an ordinary character for this scan, so braces later on that token
 /// are still counted rather than skipped past the depth cap.
 fn vdf_within_depth_limit(vdf_text: &str) -> bool {
+    // Token-boundary whitespace mirrors the keyvalues-parser grammar EXACTLY: only
+    // ASCII space/tab/CR/LF separate tokens there. Unicode whitespace (e.g. U+00A0)
+    // is ordinary token content to the parser, so treating it as a boundary here
+    // would mis-detect `//` comments and under-count brace depth.
+    let is_ascii_ws = |c: char| matches!(c, ' ' | '\t' | '\r' | '\n');
+    let chars: Vec<char> = vdf_text.chars().collect();
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     let mut at_token_boundary = true;
-    let mut chars = vdf_text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
         if in_string {
             if escaped {
                 escaped = false;
@@ -100,14 +108,34 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
             continue;
         }
         match c {
-            c if c.is_whitespace() => at_token_boundary = true,
+            c if is_ascii_ws(c) => at_token_boundary = true,
             '"' => {
                 in_string = true;
                 at_token_boundary = false;
             }
-            '/' if at_token_boundary && chars.peek() == Some(&'/') => {
+            '/' if at_token_boundary && chars.get(i) == Some(&'/') => {
                 // Line comment: skip to newline.
-                for c2 in chars.by_ref() {
+                while i < chars.len() {
+                    let c2 = chars[i];
+                    i += 1;
+                    if c2 == '\n' {
+                        break;
+                    }
+                }
+                at_token_boundary = true;
+            }
+            '#' if at_token_boundary
+                && chars.get(i..i + 4) == Some(&['b', 'a', 's', 'e'])
+                && chars
+                    .get(i + 4)
+                    .is_some_and(|n| is_ascii_ws(*n) || *n == '\n') =>
+            {
+                // `#base` directive: its value is raw until end of line — no quote
+                // or brace tracking inside it (an unbalanced quote or brace in the
+                // base path must not flip the scan's string/depth state).
+                while i < chars.len() {
+                    let c2 = chars[i];
+                    i += 1;
                     if c2 == '\n' {
                         break;
                     }
@@ -138,6 +166,26 @@ pub fn parse_library_folders_vdf(vdf_text: &str) -> Vec<PathBuf> {
     let Ok(vdf) = keyvalues_parser::parse(vdf_text) else {
         return Vec::new();
     };
+    // Belt-and-braces depth guard on the parsed tree itself (iterative walk, no
+    // recursion): the lexical pre-scan above mirrors the parser's tokenization,
+    // but if the two ever diverge the conversion below must still not be handed
+    // an over-deep tree to traverse.
+    {
+        use keyvalues_parser::Value as KvValue;
+        let mut stack: Vec<(&KvValue<'_>, usize)> = vec![(&vdf.value, 0)];
+        while let Some((value, depth)) = stack.pop() {
+            if depth > MAX_VDF_DEPTH {
+                return Vec::new();
+            }
+            if let KvValue::Obj(obj) = value {
+                for (_, values) in obj.iter() {
+                    for child in values {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+        }
+    }
     let Some(root_obj) = vdf.value.get_obj() else {
         return Vec::new();
     };

@@ -363,11 +363,36 @@ export const useAppStore = create<AppState>((set, get) => {
   let refreshLiveSeq = 0;
   /** Bumped by every `loadAll`; an older full load landing after a newer one is dropped. */
   let loadAllSeq = 0;
+  /**
+   * Landed-data epochs, bumped only when live data actually *lands* (a refresh
+   * landing, an event applying) — unlike the start tokens above, which bump when a
+   * fetch merely starts. `loadAll` compares these against its fetch-start values to
+   * decide whether its snapshot is stale for a slice: a `refreshLive` that only
+   * *started* during the load flight has not landed anything fresher, so it must not
+   * suppress the snapshot (the initial load would otherwise land `loaded: true` over
+   * the still-empty pre-load state and invalidate that refresh).
+   */
+  let liveMonitorsLandedSeq = 0;
+  let livePhotoLandedSeq = 0;
+  let liveWallpapersLandedSeq = 0;
+  /** Bumped when a `settings://changed` event lands (the write path uses `settingsSeq`). */
+  let settingsLandedSeq = 0;
+  /** Bumped when local playlists/albums/presets change through their actions. */
+  let playlistsSeq = 0;
+  let albumsSeq = 0;
+  let presetsSeq = 0;
+  /** Policy-event epoch: bumped per `policy://state-changed`, tracked per monitor so a
+   *  snapshot landing can tell events newer than itself (kept) from older ones. */
+  let policyEventSeq = 0;
+  const policyEventSeqByMonitor = new Map<string, number>();
 
   const refreshPhotoStatus = async () => {
     const seq = ++photoStatusSeq;
     const photoStatus = await invoke<PhotoStatus>('photo_get_status');
-    if (seq === photoStatusSeq) set({ photoStatus });
+    if (seq === photoStatusSeq) {
+      livePhotoLandedSeq += 1;
+      set({ photoStatus });
+    }
   };
 
   /** QR/2FA events belong to the live attempt only: modal open, signing in, and the
@@ -381,14 +406,26 @@ export const useAppStore = create<AppState>((set, get) => {
   };
 
   /** Drain property + adjustment writes concurrently and wait until both are quiet
-   *  even when one fails, so a preset never snapshots/applies half-landed values. */
+   *  even when one fails, so a preset never snapshots/applies half-landed values.
+   *  Each prefix drain resolves the moment *its* prefix is quiet, so the two can
+   *  finish at different times: a write scheduled for the earlier-finished prefix
+   *  while the other was still draining would slip past a single combined await.
+   *  Loop the pair until both prefixes are quiet in the same pass. */
   const drainWallpaperWrites = async (wallpaperId: string): Promise<void> => {
-    const settled = await Promise.allSettled([
-      wallpaperWrites.drain(`prop:${wallpaperId}:`),
-      wallpaperWrites.drain(adjustmentWriteKey(wallpaperId)),
-    ]);
-    const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
-    if (failed) throw failed.reason;
+    let firstFailure: unknown;
+    let hasFailure = false;
+    for (;;) {
+      const settled = await Promise.allSettled([
+        wallpaperWrites.drain(`prop:${wallpaperId}:`),
+        wallpaperWrites.drain(adjustmentWriteKey(wallpaperId)),
+      ]);
+      if (!hasFailure) {
+        const failed = settled.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+        if (failed) { firstFailure = failed.reason; hasFailure = true; }
+      }
+      if (!hasPendingWrites(wallpaperId)) break;
+    }
+    if (hasFailure) throw firstFailure;
   };
 
   /** True while a debounced property/adjustment write for this wallpaper is not yet confirmed. */
@@ -441,12 +478,14 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!local) return fresh;
       const captured = pendingAtFetchStart?.get(fresh.wallpaperId);
       const propPrefix = `prop:${fresh.wallpaperId}:`;
-      const pendingPropKeys = captured
-        ? captured.propKeys
-        : wallpaperWrites.pendingKeys(propPrefix).map((key) => key.slice(propPrefix.length));
-      const adjustmentsPending = captured
-        ? captured.adjustments
-        : wallpaperWrites.hasPending(adjustmentWriteKey(fresh.wallpaperId));
+      // Union of the pending set captured at fetch start and the set pending *now*:
+      // a write started during the flight was not in the snapshot's read (the backend
+      // had not received it yet), so the snapshot must not win over its optimistic
+      // local value either. Writes pending at landing are captured at landing too.
+      const livePropKeys = wallpaperWrites.pendingKeys(propPrefix).map((key) => key.slice(propPrefix.length));
+      const pendingPropKeys = captured ? [...new Set([...captured.propKeys, ...livePropKeys])] : livePropKeys;
+      const adjustmentsPending = (captured?.adjustments ?? false)
+        || wallpaperWrites.hasPending(adjustmentWriteKey(fresh.wallpaperId));
       if (pendingPropKeys.length === 0 && !adjustmentsPending) return fresh;
       const merged: WallpaperItem = { ...fresh };
       if (pendingPropKeys.length > 0) {
@@ -476,12 +515,12 @@ export const useAppStore = create<AppState>((set, get) => {
     fresh.map((monitor) => {
       const existing = current.find((m) => m.monitorId === monitor.monitorId);
       if (!existing) return monitor;
-      // Whole-key matching (see `pendingVolumeMonitorIds`), captured at fetch start
-      // when the caller supplies it: a volume write settling during the flight must
-      // not make the pre-write snapshot value win over the optimistic one.
-      const volumePending = pendingVolumeAtFetchStart
-        ? pendingVolumeAtFetchStart.has(monitor.monitorId)
-        : pendingVolumeMonitorIds().has(monitor.monitorId);
+      // Whole-key matching (see `pendingVolumeMonitorIds`). Union of the set captured
+      // at fetch start and the set pending now: a volume write settling during the
+      // flight must not make the pre-write snapshot value win, and neither must a
+      // write that only started during the flight (its snapshot read predates it).
+      const volumePending = (pendingVolumeAtFetchStart?.has(monitor.monitorId) ?? false)
+        || pendingVolumeMonitorIds().has(monitor.monitorId);
       const userPaused = preservePaused ? existing.userPaused : monitor.userPaused;
       const volume = volumePending ? existing.volume : monitor.volume;
       return userPaused === monitor.userPaused && volume === monitor.volume
@@ -539,7 +578,10 @@ export const useAppStore = create<AppState>((set, get) => {
     };
   };
 
-  const setSavedAlbums = (savedAlbums: SavedAlbum[]) => set({ savedAlbums });
+  const setSavedAlbums = (savedAlbums: SavedAlbum[]) => {
+    albumsSeq += 1;
+    set({ savedAlbums });
+  };
 
   /** One-time move of albums kept only in localStorage into the backend. */
   const migrateLegacyLists = (backendAlbums: SavedAlbum[]): Promise<void> => {
@@ -571,7 +613,7 @@ export const useAppStore = create<AppState>((set, get) => {
       }
     } catch { /* storage unavailable */ }
     if (legacy.length > 0) {
-      try { set({ savedAlbums: await invoke<SavedAlbum[]>('photo_list_albums') }); } catch { /* next refresh */ }
+      try { setSavedAlbums(await invoke<SavedAlbum[]>('photo_list_albums')); } catch { /* next refresh */ }
     }
   };
 
@@ -582,13 +624,27 @@ export const useAppStore = create<AppState>((set, get) => {
    * live ones:
    * only monitors with no known state take the snapshot value (a `policy://state-changed`
    * event during the flight is fresher than the snapshot), and monitors absent from
-   * the snapshot are pruned so removed displays do not linger in the map.
+   * the snapshot are pruned so removed displays do not linger in the map — UNLESS a
+   * policy event for that id landed after `snapshotPolicySeq` (the epoch when the
+   * snapshot was fetched): such a post-snapshot transition is fresher than the
+   * snapshot and the id must survive the prune.
    */
-  const mergePolicySeed = (current: Record<string, string>, monitors: MonitorInfo[]): Record<string, string> => {
+  const mergePolicySeed = (
+    current: Record<string, string>,
+    monitors: MonitorInfo[],
+    snapshotPolicySeq = 0,
+  ): Record<string, string> => {
     const next: Record<string, string> = {};
+    const inSnapshot = new Set<string>();
     for (const m of monitors) {
+      inSnapshot.add(m.monitorId);
       if (Object.hasOwn(current, m.monitorId)) next[m.monitorId] = current[m.monitorId];
       else if (m.policyState) next[m.monitorId] = m.policyState;
+    }
+    for (const [monitorId, state] of Object.entries(current)) {
+      if (inSnapshot.has(monitorId)) continue;
+      if ((policyEventSeqByMonitor.get(monitorId) ?? 0) > snapshotPolicySeq) next[monitorId] = state;
+      else policyEventSeqByMonitor.delete(monitorId);
     }
     return next;
   };
@@ -600,6 +656,18 @@ export const useAppStore = create<AppState>((set, get) => {
       // flight are fresher than this snapshot for the fields they own.
       const startPhotoSeq = photoStatusSeq;
       const startLiveSeq = refreshLiveSeq;
+      // Landed-data epochs: only data that actually landed during the flight makes a
+      // slice stale. A `refreshLive` that merely *started* (e.g. `monitors://changed`
+      // during the initial load) does not, and must not suppress this snapshot.
+      const startMonitorsLandedSeq = liveMonitorsLandedSeq;
+      const startPhotoLandedSeq = livePhotoLandedSeq;
+      const startWallpapersLandedSeq = liveWallpapersLandedSeq;
+      const startSettingsSeq = settingsSeq;
+      const startSettingsLandedSeq = settingsLandedSeq;
+      const startPlaylistsSeq = playlistsSeq;
+      const startAlbumsSeq = albumsSeq;
+      const startPresetsSeq = presetsSeq;
+      const startPolicySeq = policyEventSeq;
       const pendingWrites = capturePendingWrites(get().wallpapers);
       const pendingVolumes = pendingVolumeMonitorIds();
       if (light) {
@@ -611,25 +679,34 @@ export const useAppStore = create<AppState>((set, get) => {
         ]);
         // A newer load started meanwhile; its snapshot is fresher than this one.
         if (seq !== loadAllSeq) return;
-        // A live event landed during the flight: it owns photoStatus/monitors (and
-        // the wallpaper it upserted), so those fields keep the live state while the
-        // remaining slices still apply.
-        const photoStale = photoStatusSeq !== startPhotoSeq;
-        const liveStale = refreshLiveSeq !== startLiveSeq;
-        set((state) => ({
-          loaded: true,
-          photoStatus: photoStale ? state.photoStatus : photoStatus,
-          monitors: liveStale ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes),
-          policyStateByMonitor: liveStale ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors),
-          wallpapers: liveStale ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites),
-          settings,
-          selectedMonitorId: liveStale ? state.selectedMonitorId
-            : monitors.some((m) => m.monitorId === state.selectedMonitorId)
-              ? state.selectedMonitorId
-              : monitors[0]?.monitorId ?? null,
-        }));
-        photoStatusSeq += 1;
-        refreshLiveSeq += 1;
+        // Live data that landed during the flight owns its slices; a live fetch that
+        // only *started* does not (see the landed-epoch comment at fetch start), and
+        // a stale slice that is still at its empty pre-load value must not suppress
+        // the only snapshot there is.
+        const photoStale = livePhotoLandedSeq !== startPhotoLandedSeq;
+        const monitorsStale = liveMonitorsLandedSeq !== startMonitorsLandedSeq;
+        const wallpapersStale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
+        const settingsStale = settingsSeq !== startSettingsSeq || settingsLandedSeq !== startSettingsLandedSeq;
+        set((state) => {
+          const keepLiveMonitors = monitorsStale && state.monitors.length > 0;
+          return {
+            loaded: true,
+            photoStatus: photoStale && state.photoStatus ? state.photoStatus : photoStatus,
+            monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes),
+            policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
+            wallpapers: wallpapersStale && state.wallpapers.length > 0 ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites),
+            settings: settingsStale ? state.settings : settings,
+            selectedMonitorId: keepLiveMonitors ? state.selectedMonitorId
+              : monitors.some((m) => m.monitorId === state.selectedMonitorId)
+                ? state.selectedMonitorId
+                : monitors[0]?.monitorId ?? null,
+          };
+        });
+        // Invalidate only live fetches that started *before* this load: a refresh
+        // that started during the flight is fresher than this snapshot and may land
+        // after it, so bumping unconditionally would drop the only copy of its data.
+        if (photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
+        if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
         return;
       }
       // Optional slices fail soft: one command's error must not wipe the state it already has.
@@ -645,37 +722,48 @@ export const useAppStore = create<AppState>((set, get) => {
       ]);
       // A newer load started meanwhile; its snapshot is fresher than this one.
       if (seq !== loadAllSeq) return;
-      // Live events during the flight own photoStatus/monitors/wallpapers; keep the
-      // live state for those fields and apply the remaining slices as-is.
-      const photoStale = photoStatusSeq !== startPhotoSeq;
-      const liveStale = refreshLiveSeq !== startLiveSeq;
+      // Live data that landed during the flight owns its slices; settings/playlists/
+      // albums/presets are epoch-protected the same way (their actions/events landing
+      // during the flight publish fresher values than this snapshot's reads).
+      const photoStale = livePhotoLandedSeq !== startPhotoLandedSeq;
+      const monitorsStale = liveMonitorsLandedSeq !== startMonitorsLandedSeq;
+      const wallpapersStale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
+      const settingsStale = settingsSeq !== startSettingsSeq || settingsLandedSeq !== startSettingsLandedSeq;
+      const playlistsStale = playlistsSeq !== startPlaylistsSeq;
+      const albumsStale = albumsSeq !== startAlbumsSeq;
+      const presetsStale = presetsSeq !== startPresetsSeq;
       set((state) => {
-        const effectiveWallpapers = liveStale ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
+        const keepLiveMonitors = monitorsStale && state.monitors.length > 0;
+        const effectiveWallpapers = wallpapersStale && state.wallpapers.length > 0
+          ? state.wallpapers
+          : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
+        const effectivePlaylists = playlistsStale ? state.playlists : (playlists ?? state.playlists);
         return {
           loaded: true,
-          savedAlbums: savedAlbums ?? state.savedAlbums,
-          presetsByWallpaper: presets ? presetsFrom(presets) : state.presetsByWallpaper,
+          savedAlbums: albumsStale ? state.savedAlbums : (savedAlbums ?? state.savedAlbums),
+          presetsByWallpaper: presetsStale ? state.presetsByWallpaper : (presets ? presetsFrom(presets) : state.presetsByWallpaper),
           steamAccount: steamAccount === undefined ? state.steamAccount : steamAccount,
-          photoStatus: photoStale ? state.photoStatus : photoStatus,
-          monitors: liveStale ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes),
-          policyStateByMonitor: liveStale ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors),
+          photoStatus: photoStale && state.photoStatus ? state.photoStatus : photoStatus,
+          monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes),
+          policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
           // A display can disappear between refreshes, so drop a stale selection.
-          selectedMonitorId: liveStale ? state.selectedMonitorId
+          selectedMonitorId: keepLiveMonitors ? state.selectedMonitorId
             : monitors.some((m) => m.monitorId === state.selectedMonitorId)
               ? state.selectedMonitorId
               : monitors[0]?.monitorId ?? null,
           wallpapers: effectiveWallpapers,
           selectedWallpaperId: effectiveWallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId) ? state.selectedWallpaperId : null,
-          settings,
-          playlists: playlists ?? state.playlists,
-          selectedPlaylistId: (playlists ?? state.playlists).some((p) => p.playlistId === state.selectedPlaylistId)
+          settings: settingsStale ? state.settings : settings,
+          playlists: effectivePlaylists,
+          selectedPlaylistId: effectivePlaylists.some((p) => p.playlistId === state.selectedPlaylistId)
             ? state.selectedPlaylistId
             : null,
         };
       });
-      // This full snapshot supersedes any live fetch that started before it.
-      photoStatusSeq += 1;
-      refreshLiveSeq += 1;
+      // This snapshot supersedes live fetches that started before it; one that
+      // started during the flight may still land after (and fresher).
+      if (photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
+      if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
       if (savedAlbums) void migrateLegacyLists(savedAlbums);
   };
 
@@ -709,6 +797,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const pendingWrites = capturePendingWrites(get().wallpapers);
       try {
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
+        liveWallpapersLandedSeq += 1;
         // Targeted recovery: only the failed write's item takes the backend value; items
         // with still-pending debounced writes keep their optimistic edits.
         set((state) => ({
@@ -737,6 +826,9 @@ export const useAppStore = create<AppState>((set, get) => {
       const pending = get().pendingUntrustedApplication;
       if (!pending || pending.wallpaperId !== wallpaperId) return;
       set({ pendingUntrustedApplication: null });
+      // Set when the parked fingerprint is missing: that rejection must not restore
+      // the pending slot (see below), unlike a generic failure the user may retry.
+      let missingParkedFingerprint = false;
       try {
         // Recheck right before recording trust: the fingerprint may already be trusted
         // (another window confirmed), and the apply below rechecks again before running.
@@ -749,22 +841,41 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!trusted) {
           // Consent binds to the fingerprint captured when the apply was parked; the
           // backend verifies it atomically, so bytes swapped during the prompt are
-          // refused instead of silently trusted. A missing capture (older backend)
-          // is re-read at click time rather than trusting blind.
+          // refused instead of silently trusted. A missing capture is NOT re-read at
+          // click time — that would bind consent to bytes the user never reviewed.
+          // Reject instead: the pending slot stays cleared and applying again
+          // re-parks with a fresh capture (require re-park).
           const parked = pending as unknown as Record<string, unknown>;
-          let expected = [pending.expectedFingerprint, pending.fingerprint, parked.fingerprintSha256, parked.sha256]
+          const expected = [pending.expectedFingerprint, pending.fingerprint, parked.fingerprintSha256, parked.sha256]
             .find((v): v is string => typeof v === 'string' && v.length > 0) ?? null;
           if (!expected) {
-            try {
-              const fresh = await invoke<string>('application_fingerprint', { wallpaperId });
-              expected = typeof fresh === 'string' && fresh ? fresh : null;
-            } catch { expected = null; }
+            missingParkedFingerprint = true;
+            throw new Error('No executable fingerprint was captured when this prompt was shown; apply the wallpaper again to review the current program before trusting it.');
           }
-          await invoke('application_set_trusted', { wallpaperId, expectedFingerprint: expected ?? '' });
+          await invoke('application_set_trusted', { wallpaperId, expectedFingerprint: expected });
         }
       } catch (error) {
-        // Keep the prompt so the user can retry instead of losing the pending apply.
-        set((state) => (state.pendingUntrustedApplication ? {} : { pendingUntrustedApplication: pending }));
+        if (missingParkedFingerprint) {
+          // Require re-park: do not restore the fingerprint-less pending slot.
+          throw error;
+        }
+        if (/changed since it was (reviewed|trusted)/i.test(errorMessage(error))) {
+          // The executable changed since the prompt: the parked fingerprint is stale
+          // and retrying against it can only mismatch again. Refresh the parked
+          // fingerprint to the current one and keep the pending slot carrying it, so
+          // the prompt surfaces again for the NEW bytes and a retry binds to them.
+          let refreshed: PendingUntrustedApplication | null = null;
+          try {
+            const current = await invoke<string>('application_fingerprint', { wallpaperId });
+            if (typeof current === 'string' && current) {
+              refreshed = { ...pending, fingerprint: current, expectedFingerprint: current };
+            }
+          } catch { refreshed = null; }
+          set((state) => (state.pendingUntrustedApplication ? {} : { pendingUntrustedApplication: refreshed ?? pending }));
+        } else {
+          // Keep the prompt so the user can retry instead of losing the pending apply.
+          set((state) => (state.pendingUntrustedApplication ? {} : { pendingUntrustedApplication: pending }));
+        }
         throw error;
       }
       await get().applyMonitorSource(pending.monitorId, pending.source);
@@ -788,6 +899,7 @@ export const useAppStore = create<AppState>((set, get) => {
     refreshLive: async () => {
       const seq = ++refreshLiveSeq;
       const pendingVolumes = pendingVolumeMonitorIds();
+      const startPolicySeq = policyEventSeq;
       const [photoStatus, monitors] = await Promise.all([
         invoke<PhotoStatus>('photo_get_status'),
         invoke<MonitorInfo[]>('monitors_list'),
@@ -795,13 +907,15 @@ export const useAppStore = create<AppState>((set, get) => {
       // A newer refresh, a full load, or a live event superseded this snapshot meanwhile.
       if (seq !== refreshLiveSeq) return;
       photoStatusSeq += 1;
+      liveMonitorsLandedSeq += 1;
+      livePhotoLandedSeq += 1;
       set((state) => ({
         photoStatus,
         // A volume change still waiting to be sent wins over the value read just before it.
         monitors: mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes),
         // Same seeding as loadAll: a monitor first seen by a live refresh (plug/resize)
         // must seed its Smart Pause badge, not sit at the default until a transition.
-        policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors),
+        policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
         selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
           ? state.selectedMonitorId
           : monitors[0]?.monitorId ?? null,
@@ -824,6 +938,11 @@ export const useAppStore = create<AppState>((set, get) => {
             // Fresher than any live fetch still in flight: stale responses must not land.
             photoStatusSeq += 1;
             refreshLiveSeq += 1;
+            liveMonitorsLandedSeq += 1;
+            livePhotoLandedSeq += 1;
+            if (wallpaper && !(get().wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId))) {
+              liveWallpapersLandedSeq += 1;
+            }
             set((state) => ({
               wallpaperErrors: Object.fromEntries(
                 Object.entries(state.wallpaperErrors).filter(([id]) => id !== monitorId),
@@ -904,15 +1023,16 @@ export const useAppStore = create<AppState>((set, get) => {
           updateDisplay(() => {
             photoStatusSeq += 1;
             refreshLiveSeq += 1;
+            livePhotoLandedSeq += 1;
             set({ photoStatus: event.payload });
           });
         }),
         listen<AppSettings>('settings://changed', ({ payload }) => {
           if (settingsInFlight > 0) return; // the write's own refresh publishes the final state
-          updateDisplay(() => set({ settings: payload }));
+          updateDisplay(() => { settingsLandedSeq += 1; set({ settings: payload }); });
         }),
         listen<PlaybackPauseChanged>('playback://pause-changed', ({ payload }) => {
-          updateDisplay(() => { refreshLiveSeq += 1; set((state) => ({
+          updateDisplay(() => { refreshLiveSeq += 1; liveMonitorsLandedSeq += 1; set((state) => ({
             monitors: state.monitors.map((monitor) => payload.monitorId === null || monitor.monitorId === payload.monitorId
               ? { ...monitor, userPaused: payload.paused }
               : monitor),
@@ -939,11 +1059,12 @@ export const useAppStore = create<AppState>((set, get) => {
           }));
           if (prog.state === 'completed') {
             // Add new items and refresh this one (a re-download); other edits in flight stay.
-            void invoke<WallpaperItem[]>('library_list_wallpapers').then((listed) =>
+            void invoke<WallpaperItem[]>('library_list_wallpapers').then((listed) => {
+              liveWallpapersLandedSeq += 1;
               set((state) => ({
                 wallpapers: replaceWallpaper(mergeNewWallpapers(state.wallpapers, listed), listed, `workshop:${prog.workshopId}`),
-              }))
-            ).catch(() => {});
+              }));
+            }).catch(() => {});
           }
         }),
 
@@ -961,6 +1082,8 @@ export const useAppStore = create<AppState>((set, get) => {
         }),
 
         listen<{ monitorId: string; state: string }>('policy://state-changed', (event) => {
+          policyEventSeq += 1;
+          policyEventSeqByMonitor.set(event.payload.monitorId, policyEventSeq);
           set((state) => ({
             policyStateByMonitor: {
               ...state.policyStateByMonitor,
@@ -1111,6 +1234,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     syncLocalSteamFolders: async () => {
       const listed = await invoke<WallpaperItem[]>('steam_sync_local_folders');
+      liveWallpapersLandedSeq += 1;
       set((state) => ({ wallpapers: mergeNewWallpapers(state.wallpapers, listed) }));
     },
 
@@ -1129,6 +1253,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     importLocalWallpaper: async (path) => {
       const item = await invoke<WallpaperItem>('library_import_local', { path });
+      liveWallpapersLandedSeq += 1;
       set((state) => ({
         wallpapers: upsertWallpaper(state.wallpapers, item),
         selectedWallpaperId: item.wallpaperId,
@@ -1149,6 +1274,8 @@ export const useAppStore = create<AppState>((set, get) => {
         // playlist/monitor scrub locally so no stale references survive either.
         const pendingWrites = capturePendingWrites(get().wallpapers);
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
+        liveWallpapersLandedSeq += 1;
+        playlistsSeq += 1;
         set((state) => scrubDeletedWallpaper(
           state,
           wallpaperId,
@@ -1159,6 +1286,8 @@ export const useAppStore = create<AppState>((set, get) => {
       // The backend scrubs the wallpaper out of every playlist (deleting playlists it
       // empties and falling their displays back to Photos); mirror that locally so no
       // stale references survive until the next full refresh.
+      liveWallpapersLandedSeq += 1;
+      playlistsSeq += 1;
       set((state) => scrubDeletedWallpaper(state, wallpaperId));
     },
 
@@ -1183,6 +1312,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     deletePlaylist: async (playlistId) => {
       await invoke('playlist_delete', { playlistId });
+      playlistsSeq += 1;
       set((state) => ({
         playlists: state.playlists.filter((p) => p.playlistId !== playlistId),
         // Deleting the selected playlist clears the selection instead of leaving it stale.
@@ -1197,11 +1327,12 @@ export const useAppStore = create<AppState>((set, get) => {
       }));
       try {
         const pendingVolumes = pendingVolumeMonitorIds();
+        const startPolicySeq = policyEventSeq;
         const monitors = await invoke<MonitorInfo[]>('monitors_list');
         set((state) => ({
           // Local paused state and any unsent volume debounce win over this reload.
           monitors: mergeLiveMonitors(state.monitors, monitors, true, pendingVolumes),
-          policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors),
+          policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
         }));
       } catch { /* the next refresh will catch up */ }
     },
@@ -1238,13 +1369,13 @@ export const useAppStore = create<AppState>((set, get) => {
         const account = await invoke<string>('steam_login_qr');
         if (run === steamLoginRun) {
           if (activeSteamLoginAttempt === run) activeSteamLoginAttempt = 0;
-          set({ steamAccount: account, steamSigningIn: false, authModalOpen: false, qrMatrix: null });
+          set({ steamAccount: account, steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null });
         }
       } catch (err) {
         // A newer sign-in or a closed window replaced this run, so its error is stale.
         if (run === steamLoginRun) {
           if (activeSteamLoginAttempt === run) activeSteamLoginAttempt = 0;
-          set({ steamAuthError: errorMessage(err), steamSigningIn: false, qrMatrix: null });
+          set({ steamAuthError: errorMessage(err), steamSigningIn: false, qrMatrix: null, need2Fa: null });
         }
       }
     },
@@ -1252,17 +1383,17 @@ export const useAppStore = create<AppState>((set, get) => {
     submitSteamCredentials: async (username, password) => {
       const run = ++steamLoginRun;
       activeSteamLoginAttempt = run;
-      set({ need2Fa: null, steamAuthError: null, steamSigningIn: true, steamLoginAttempt: run });
+      set({ qrMatrix: null, need2Fa: null, steamAuthError: null, steamSigningIn: true, steamLoginAttempt: run });
       try {
         const account = await invoke<string>('steam_login_credentials', { username, password });
         if (run === steamLoginRun) {
           if (activeSteamLoginAttempt === run) activeSteamLoginAttempt = 0;
-          set({ steamAccount: account, steamSigningIn: false, authModalOpen: false, need2Fa: null });
+          set({ steamAccount: account, steamSigningIn: false, authModalOpen: false, qrMatrix: null, need2Fa: null });
         }
       } catch (err) {
         if (run === steamLoginRun) {
           if (activeSteamLoginAttempt === run) activeSteamLoginAttempt = 0;
-          set({ steamAuthError: errorMessage(err), steamSigningIn: false, need2Fa: null });
+          set({ steamAuthError: errorMessage(err), steamSigningIn: false, qrMatrix: null, need2Fa: null });
         }
       }
     },
@@ -1274,7 +1405,7 @@ export const useAppStore = create<AppState>((set, get) => {
       const run = steamLoginRun;
       try {
         await invoke('steam_submit_2fa_code', { code });
-        if (run === steamLoginRun) set({ need2Fa: null, steamAuthError: null });
+        if (run === steamLoginRun) set({ qrMatrix: null, need2Fa: null, steamAuthError: null });
       } catch (err) {
         if (run === steamLoginRun) set({ steamAuthError: errorMessage(err) });
       }
@@ -1282,8 +1413,11 @@ export const useAppStore = create<AppState>((set, get) => {
 
     steamLogout: async () => {
       await invoke('steam_logout');
+      // End any sign-in surface too: bump both tokens so late QR/2FA events from the
+      // old attempt stay dropped, and clear both prompts.
+      steamLoginRun += 1;
       activeSteamLoginAttempt = 0;
-      set({ steamAccount: null, steamSigningIn: false });
+      set({ steamAccount: null, steamSigningIn: false, qrMatrix: null, need2Fa: null, steamLoginAttempt: steamLoginRun });
     },
 
     selectMonitor: (monitorId) => {
@@ -1349,11 +1483,32 @@ export const useAppStore = create<AppState>((set, get) => {
         // list would be stale for it. Applies on other displays use their own counter
         // and must not discard this list.
         if (applySeqByMonitor.get(monitorId) !== seq) return;
-        set((state) => ({
-          // Local paused state and any unsent volume debounce win over this reload.
-          monitors: mergeLiveMonitors(state.monitors, monitors, true, pendingVolumes),
-          policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors),
-        }));
+        // Merge per-monitor: only the entry for the display this apply touched is
+        // replaced from the fetched list. Landing the whole list would overwrite a
+        // newer apply on another display that landed while this fetch was in flight.
+        set((state) => {
+          const fresh = monitors.find((m) => m.monitorId === monitorId);
+          let mergedMonitors: MonitorInfo[];
+          if (!fresh) {
+            mergedMonitors = state.monitors.filter((m) => m.monitorId !== monitorId);
+          } else {
+            // Local paused state and any unsent volume debounce win over this reload.
+            const mergedFresh = mergeLiveMonitors(state.monitors, [fresh], true, pendingVolumes);
+            mergedMonitors = state.monitors.some((m) => m.monitorId === monitorId)
+              ? state.monitors.map((m) => (m.monitorId === monitorId ? mergedFresh[0] : m))
+              : mergedFresh;
+          }
+          // Policy likewise: seed only this display when unknown, keep the rest as-is.
+          let policyStateByMonitor = state.policyStateByMonitor;
+          if (fresh && !Object.hasOwn(policyStateByMonitor, monitorId) && fresh.policyState) {
+            policyStateByMonitor = { ...policyStateByMonitor, [monitorId]: fresh.policyState };
+          } else if (!fresh && Object.hasOwn(policyStateByMonitor, monitorId)) {
+            const rest = { ...policyStateByMonitor };
+            delete rest[monitorId];
+            policyStateByMonitor = rest;
+          }
+          return { monitors: mergedMonitors, policyStateByMonitor };
+        });
       };
       try {
         await invoke('monitor_apply_wallpaper', { monitorId, source });
@@ -1415,6 +1570,7 @@ export const useAppStore = create<AppState>((set, get) => {
         wallpaperId,
         presetName,
       });
+      presetsSeq += 1;
       set((state) => ({
         presetsByWallpaper: {
           ...state.presetsByWallpaper,
@@ -1456,6 +1612,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     savePlaylist: async (playlist) => {
       const saved = await invoke<Playlist>('playlist_save', { playlist });
+      playlistsSeq += 1;
       // Re-insert at the backend (name) position: saving keeps the edited/selected playlist
       // in the list with its server-trimmed name and clamped interval.
       set((state) => ({ playlists: upsertPlaylist(state.playlists, saved) }));

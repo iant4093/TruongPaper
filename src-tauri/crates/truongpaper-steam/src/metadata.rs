@@ -27,9 +27,19 @@ pub struct WorkshopPreview {
 }
 
 fn u64_field(details: &serde_json::Value, key: &str) -> Option<u64> {
+    fn float_int(f: f64) -> Option<u64> {
+        // Strict < 2^64: u64::MAX as f64 rounds up to exactly 2^64.
+        (f >= 0.0 && f.fract() == 0.0 && f < 18446744073709551616.0).then_some(f as u64)
+    }
     details.get(key).and_then(|v| {
         v.as_u64()
-            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            .or_else(|| v.as_f64().and_then(float_int))
+            .or_else(|| {
+                let s = v.as_str()?.trim();
+                s.parse::<u64>()
+                    .ok()
+                    .or_else(|| s.parse::<f64>().ok().and_then(float_int))
+            })
     })
 }
 
@@ -90,8 +100,13 @@ pub fn parse_published_file_details(
     // The response must describe the item that was asked for.
     let returned_id = details.get("publishedfileid").and_then(|v| {
         v.as_str()
-            .map(String::from)
+            .map(|s| s.trim().to_string())
             .or_else(|| v.as_u64().map(|n| n.to_string()))
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                    .map(|f| (f as u64).to_string())
+            })
     });
     // Normalize both sides (leading zeros differ between spellings of the same id).
     let returned_normalized = returned_id
@@ -125,13 +140,19 @@ pub fn parse_published_file_details(
         .and_then(|t| t.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|item| item.get("tag").and_then(|s| s.as_str()).map(String::from))
+                .filter_map(|item| item.get("tag").and_then(|s| s.as_str()))
+                // Trim padding and drop whitespace-only tag names.
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(String::from)
                 .collect()
         })
         .unwrap_or_default();
 
     Ok(WorkshopPreview {
-        workshop_id: workshop_id.to_string(),
+        // Store the NORMALIZED id (leading zeros stripped), never the caller's raw
+        // spelling — callers key/dedupe on this and must meet the canonical form.
+        workshop_id: requested_normalized.expect("checked above"),
         title: str_field(details, "title")
             .unwrap_or_else(|| "Untitled Workshop Wallpaper".to_string()),
         description: str_field(details, "description").unwrap_or_default(),

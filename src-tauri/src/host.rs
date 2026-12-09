@@ -323,10 +323,11 @@ pub struct WallpaperHost {
     /// Span mode source monitor while the renderer spans (`None` otherwise); see [`span_route`].
     span_source: Mutex<Option<String>>,
     /// Source fields of a span source monitor overwritten by a routed [`Self::set_source`],
-    /// keyed by the routed monitor and paired with the values that write installed. Restored
-    /// when the paired runtime lands on its own monitor (Web / Video / Application / none);
-    /// see [`Self::set_source`].
-    clobbered_span_source: Mutex<HashMap<String, ClobberedSpanSource>>,
+    /// keyed by `(span source, target monitor)` so concurrent applies for different targets
+    /// landing on the same span source keep separate stash entries; a landing drains only
+    /// its own target's entry. Restored when the paired runtime lands on its own monitor
+    /// (Web / Video / Application / none); see [`Self::set_source`].
+    clobbered_span_source: Mutex<HashMap<(String, String), ClobberedSpanSource>>,
     /// Album name and camera settings of photos that were shown, by file.
     photo_captions: Mutex<HashMap<PathBuf, crate::photo_caption::PhotoCaption>>,
     /// Which parts of the photo caption each display draws.
@@ -467,15 +468,25 @@ impl WallpaperHost {
     }
 
     /// Drains every stashed routed write, restoring each span source that still matches.
+    /// Entries for one source chain (a later target's `previous` is an earlier target's
+    /// `written`): restore in match order so the chain unwinds to the original fields —
+    /// whichever entry's `written` currently matches goes first, then the next matches the
+    /// fields just restored.
     fn restore_all_clobbered_span_sources(&self) {
-        let stash: HashMap<String, ClobberedSpanSource> =
+        let stash: HashMap<(String, String), ClobberedSpanSource> =
             std::mem::take(&mut *self.clobbered_span_source.lock());
         if stash.is_empty() {
             return;
         }
+        let mut pending: Vec<((String, String), ClobberedSpanSource)> = stash.into_iter().collect();
         let mut monitors = self.monitors.lock();
         let mut restored = false;
-        for (source_id, entry) in stash {
+        while let Some(pos) = pending.iter().position(|((source_id, _), entry)| {
+            monitors
+                .get(source_id)
+                .is_some_and(|rt| entry.written.matches(rt))
+        }) {
+            let ((source_id, _), entry) = pending.remove(pos);
             restored |= restore_clobbered_entry(&mut monitors, &source_id, entry);
         }
         drop(monitors);
@@ -522,19 +533,20 @@ impl WallpaperHost {
     /// longer match what the routed write installed (a concurrent apply to the span source
     /// itself has since replaced them).
     fn restore_clobbered_span_source(&self, monitor_id: &str) {
-        // Drain every stashed entry but the one recorded for `monitor_id` itself, restoring
-        // each to its *recorded* source (the stash key) — never to whatever the current span
-        // source happens to be, and never skipped just because span mode has turned off in
-        // the meantime (the stash must not leak or restore against a later source).
+        // Drain only this target's own stashed entries (keyed by target), restoring each to
+        // its *recorded* source — never to whatever the current span source happens to be,
+        // and never skipped just because span mode has turned off in the meantime. Entries
+        // for other targets stay for their own landing (or the span-toggle drain): draining
+        // them here restored a span source a concurrent apply was still writing to.
         let drained: Vec<(String, ClobberedSpanSource)> = {
             let mut stash = self.clobbered_span_source.lock();
-            let keys: Vec<String> = stash
+            let keys: Vec<(String, String)> = stash
                 .keys()
-                .filter(|id| id.as_str() != monitor_id)
+                .filter(|(_, target)| target == monitor_id)
                 .cloned()
                 .collect();
             keys.into_iter()
-                .filter_map(|id| stash.remove(&id).map(|entry| (id, entry)))
+                .filter_map(|key| stash.remove(&key).map(|entry| (key.0, entry)))
                 .collect()
         };
         if drained.is_empty() {
@@ -555,10 +567,41 @@ impl WallpaperHost {
             return;
         }
         let mut stash = self.clobbered_span_source.lock();
-        for id in affected {
-            if let Some(entry) = stash.get_mut(id) {
-                if let Some(snapshot) = self.monitor(id).map(|rt| SpanSourceSnapshot::of(&rt)) {
+        for ((source_id, _), entry) in stash.iter_mut() {
+            if affected.contains(source_id) {
+                if let Some(snapshot) = self
+                    .monitor(source_id)
+                    .map(|rt| SpanSourceSnapshot::of(&rt))
+                {
                     entry.written = snapshot;
+                }
+            }
+        }
+    }
+
+    /// Photo-defaults refresh follow-up (see [`Self::update_photo_defaults`]): the fit /
+    /// transition fields of a stash entry's `previous` snapshot are global settings, not
+    /// span-source state, so a restore must not revert them. Refresh them from the entry's
+    /// (just-refreshed) `written` uniforms — but only when the source entry is unchanged
+    /// since the stash was taken (`previous` generation/active still equal `written`'s,
+    /// refreshed above): when a direct apply landed meanwhile the `previous` snapshot
+    /// belongs to that apply, not to these settings. Callers must not hold the monitors lock.
+    fn refresh_clobbered_photo_defaults(&self, affected: &[String]) {
+        if affected.is_empty() {
+            return;
+        }
+        let mut stash = self.clobbered_span_source.lock();
+        for ((source_id, _), entry) in stash.iter_mut() {
+            if !affected.contains(source_id) {
+                continue;
+            }
+            if let Some(previous) = &mut entry.previous {
+                if previous.generation == entry.written.generation
+                    && previous.active == entry.written.active
+                {
+                    previous.uniforms.from_fit_mode = entry.written.uniforms.from_fit_mode;
+                    previous.uniforms.to_fit_mode = entry.written.uniforms.to_fit_mode;
+                    previous.uniforms.transition_mode = entry.written.uniforms.transition_mode;
                 }
             }
         }
@@ -675,15 +718,23 @@ impl WallpaperHost {
         let routed = self.route_apply(monitor_id, active.span_eligible());
         if routed == monitor_id {
             // The paired `set_source` may have routed this apply's source fields to the span
-            // source before the runtime kind was known; undo that clobber.
+            // source before the runtime kind was known; undo that clobber (this target's
+            // own stash entries only).
             self.restore_clobbered_span_source(monitor_id);
-            // A direct apply landing on the span source itself supersedes any routed write
-            // stashed against it: drop that entry so a later restore cannot resurrect the
-            // pre-apply fields (the next routed write captures a fresh `previous`).
-            self.clobbered_span_source.lock().remove(monitor_id);
+            // A direct apply landing on a span source itself supersedes any routed writes
+            // stashed against it (for other targets): drop those entries so a later restore
+            // cannot resurrect the pre-apply fields (the next routed write captures a fresh
+            // `previous`).
+            self.clobbered_span_source
+                .lock()
+                .retain(|(source_id, _), _| source_id != monitor_id);
         } else {
-            // The routed source fields stand; the stash is drained.
-            self.clobbered_span_source.lock().remove(&routed);
+            // The routed source fields stand; this target's stash entry is drained. Other
+            // targets' entries against the same source stay (their `written` no longer
+            // matches once this runtime installs, so their restore gives up cleanly).
+            self.clobbered_span_source
+                .lock()
+                .remove(&(routed.clone(), monitor_id.to_string()));
         }
         let monitor_id = routed.as_str();
         #[cfg(target_os = "windows")]
@@ -742,7 +793,16 @@ impl WallpaperHost {
             .lock()
             .get(&routed)
             .is_some_and(|rt| matches!(rt.active, ActiveRuntime::Photo { .. }));
-        if !already {
+        if already {
+            // Keeping the photo already on the (routed) span source satisfies this ensure,
+            // so the routed source fields stand — drain this target's stash entry instead
+            // of leaving it to resurrect the pre-apply fields at the next span toggle.
+            if routed != monitor_id {
+                self.clobbered_span_source
+                    .lock()
+                    .remove(&(routed.clone(), monitor_id.to_string()));
+            }
+        } else {
             self.set_runtime(
                 monitor_id,
                 ActiveRuntime::Photo { path: None },
@@ -812,7 +872,7 @@ impl WallpaperHost {
             .retain(|id, _| connected.contains(id));
         self.clobbered_span_source
             .lock()
-            .retain(|id, _| connected.contains(id));
+            .retain(|(source_id, _), _| connected.contains(source_id));
         self.bump();
     }
 
@@ -850,24 +910,44 @@ impl WallpaperHost {
     /// Whether any playing monitor shows an audio-reactive scene or Web wallpaper, and the
     /// audio sensitivity of the first such monitor. Span-aware: while span mode is active,
     /// photo/scene entries on displays other than the span source are shadowed (the renderer
-    /// draws the source's runtime there, possibly paused), so they must not start the loopback
-    /// worker; per-display Web wallpapers still play on their own display and do count.
+    /// draws the source's runtime there), so they must not start the loopback worker;
+    /// per-display Web wallpapers still play on their own display and do count. Pause is
+    /// per-display in the renderer (a spanned display plays the source's runtime unless
+    /// *that display* is paused), so the span source's runtime counts when any display
+    /// drawing it — its own or a spanned secondary — is unpaused, even if the source
+    /// display itself is paused.
     pub fn audio_demand(&self) -> Option<f32> {
         let span_source = self.span_source.lock().clone();
         let snapshot = self.monitors_snapshot();
-        // Shadow only when the renderer actually draws the span source here: the source
+        // Span-drawn only when the renderer actually draws the span source: the source
         // entry exists and is span-eligible. With no (or an ineligible) source entry the
         // eligible entries draw on their own displays and must count.
-        let source_draws = span_source.as_deref().is_some_and(|source| {
+        let source_id = span_source.as_deref().filter(|source| {
             snapshot
                 .iter()
                 .any(|(id, rt)| id == source && rt.active.span_eligible())
         });
-        snapshot.into_iter().find_map(|(id, rt)| {
-            let shadowed = source_draws
-                && span_source.as_deref().is_some_and(|source| id != source)
-                && rt.active.span_eligible();
-            (!shadowed && rt.should_render() && rt.audio_reactive && rt.active.consumes_audio())
+        // Is entry `(id, rt)` drawn on any unpaused display? The span source's runtime is
+        // drawn on its own display and on every spanned display (eligible or not-yet-set
+        // entries; Web/Video/Application entries are pinned to their own window and draw
+        // the source nowhere). Every other entry draws only on its own display — except a
+        // shadowed span-eligible entry, which is drawn nowhere.
+        let drawn_unpaused = |id: &str, rt: &MonitorRuntime| -> bool {
+            match source_id {
+                Some(source) if id == source => snapshot.iter().any(|(drawn_id, drawn_rt)| {
+                    drawn_rt.should_render()
+                        && (drawn_id == source
+                            || !matches!(
+                                drawn_rt.active,
+                                ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
+                            ))
+                }),
+                Some(_) if rt.active.span_eligible() => false,
+                _ => rt.should_render(),
+            }
+        };
+        snapshot.iter().find_map(|(id, rt)| {
+            (drawn_unpaused(id, rt) && rt.audio_reactive && rt.active.consumes_audio())
                 .then_some(rt.adjustments.audio_sensitivity)
         })
     }
@@ -1061,7 +1141,10 @@ impl WallpaperHost {
                 rt.uniforms = uniforms;
             }
             let written = SpanSourceSnapshot::of(&monitors[&routed]);
-            match stash.entry(routed.clone()) {
+            // Keyed by (source, target): a second target routing to the same source gets
+            // its own entry instead of merging into (and clobbering the restore of) the
+            // first target's pending write.
+            match stash.entry((routed.clone(), monitor_id.to_string())) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(ClobberedSpanSource { previous, written });
                 }
@@ -1082,10 +1165,12 @@ impl WallpaperHost {
                 }
             }
         } else {
-            // Direct write to this monitor: a stash entry recorded against it (from an
-            // earlier routed write) is superseded — drop it so the next routed write
-            // captures these fields as its `previous`.
-            self.clobbered_span_source.lock().remove(monitor_id);
+            // Direct write to this monitor: stash entries recorded against it as a span
+            // source (from earlier routed writes) are superseded — drop them so the next
+            // routed write captures these fields as its `previous`.
+            self.clobbered_span_source
+                .lock()
+                .retain(|(source_id, _), _| source_id != monitor_id);
             let mut monitors = self.monitors.lock();
             let rt = monitors
                 .entry(monitor_id.to_string())
@@ -1119,6 +1204,8 @@ impl WallpaperHost {
             affected
         };
         self.refresh_clobbered_written(&affected);
+        // Restore must not revert the fit/transition globals just refreshed.
+        self.refresh_clobbered_photo_defaults(&affected);
         self.bump();
     }
 
@@ -1188,7 +1275,7 @@ impl WallpaperHost {
             };
             rt.transition_secs = secs;
             let written = SpanSourceSnapshot::of(&monitors[&routed]);
-            match stash.entry(routed.clone()) {
+            match stash.entry((routed.clone(), monitor_id.to_string())) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(ClobberedSpanSource { previous, written });
                 }
@@ -1204,8 +1291,15 @@ impl WallpaperHost {
                     entry.get_mut().written = written;
                 }
             }
-        } else if let Some(rt) = self.monitors.lock().get_mut(monitor_id) {
-            rt.transition_secs = secs;
+        } else {
+            if let Some(rt) = self.monitors.lock().get_mut(monitor_id) {
+                rt.transition_secs = secs;
+            }
+            // A stash entry recorded against this monitor as a span source (from another
+            // target's routed write) must recognise the new transition as its `written`
+            // snapshot, like the other live mutators — otherwise the restore guard
+            // compares stale and gives up, dangling the entry.
+            self.refresh_clobbered_written(&[monitor_id.to_string()]);
         }
         self.bump();
     }
@@ -1694,10 +1788,18 @@ mod tests {
         // A is shadowed by the span source B: only B's sensitivity counts.
         assert_eq!(host.audio_demand(), Some(2.0));
         host.set_user_paused(Some("B"), true);
+        // Pause is per-display in the renderer: A (unpaused) still draws B's runtime
+        // unpaused, so demand counts B's sensitivity even though B itself is paused.
+        assert_eq!(
+            host.audio_demand(),
+            Some(2.0),
+            "span source drawn unpaused on a secondary display counts"
+        );
+        host.set_user_paused(Some("A"), true);
         assert_eq!(
             host.audio_demand(),
             None,
-            "paused span source: the shadowed entry must not start the worker"
+            "every display drawing the span source is paused: no demand"
         );
     }
 

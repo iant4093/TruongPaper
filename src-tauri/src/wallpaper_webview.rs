@@ -665,6 +665,22 @@ fn destroy(app: &AppHandle, label: &str) {
     }
 }
 
+/// Destroys `label` only when no *different* window now owns it: a captured stale entry
+/// (identified by its per-build `host_token`) must not destroy a replacement `show()`
+/// inserted under the same label while the stale cleanup was in flight. An absent entry
+/// (or the captured one) means the old window is still the current one to close.
+fn destroy_if_still_current(app: &AppHandle, label: &str, captured_token: &str) {
+    let replaced = WINDOWS
+        .lock()
+        .values()
+        .any(|w| w.label == label && w.host_token != captured_token);
+    if replaced {
+        tracing::debug!("not destroying {label}: a replacement window owns the label now");
+        return;
+    }
+    destroy(app, label);
+}
+
 /// What [`show`] creates for one monitor.
 #[derive(Debug, Clone)]
 pub struct WebviewSpec {
@@ -718,28 +734,19 @@ pub async fn show(
         return Ok(());
     }
 
-    #[cfg(target_os = "macos")]
+    // Every build gets a fresh label and the previous window is only destroyed after the
+    // replacement built and activated successfully (below): a build/activate failure
+    // keeps the old wallpaper on screen instead of leaving the display bare. (Previously
+    // non-macOS destroyed the old window *before* building — it needed the label free —
+    // so any failure after that point lost the old wallpaper too. Labels are stored per
+    // runtime/window entry and never matched against `base_label` elsewhere, so the
+    // unique suffix is safe on every platform.)
     let label = {
         static NEXT_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         format!(
             "{base_label}-{}",
             NEXT_WINDOW.fetch_add(1, Ordering::Relaxed)
         )
-    };
-    #[cfg(not(target_os = "macos"))]
-    let label = {
-        WINDOWS.lock().remove(&spec.monitor_id);
-        if app.get_webview_window(&base_label).is_some() {
-            destroy(app, &base_label);
-            // Destroy completes on the event loop before this label can be reused.
-            for _ in 0..40 {
-                if app.get_webview_window(&base_label).is_none() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-        base_label
     };
 
     let (lx, ly, lw, lh) = monitor.logical_rect();
@@ -886,9 +893,14 @@ pub async fn show(
     }
     if spec.kind == WebviewKind::Web {
         // One combined, origin-guarded initialization script: the preload hooks must never
-        // install on a foreign page the window navigated to (see `guarded_script`).
+        // install on a foreign page the window navigated to (see `guarded_script`). The
+        // per-window host token rides *inside* this init script (runs before any page
+        // script): the preload consumes and deletes it during its own init, locking its
+        // setter to the backend token before page code can call it — closing the
+        // first-set-wins race the load-finish eval delivery had (see the preload).
         builder = builder.initialization_script(guarded_script(&format!(
-            "{WEB_PLAYBACK_PRELOAD_JS}\n{}",
+            "window.__truongpaper_injected_host_token = {};\n{WEB_PLAYBACK_PRELOAD_JS}\n{}",
+            token_js(&host_token),
             truongpaper_platform::WEB_WALLPAPER_PRELOAD_JS
         )));
     }
@@ -986,7 +998,14 @@ pub async fn show(
         }
     }
     #[cfg(not(target_os = "macos"))]
-    attach_to_desktop(app, window, physical);
+    {
+        attach_to_desktop(app, window, physical);
+        // The replacement is live now: destroy the previous window (kept until this
+        // point so a failed build/activate above left it showing).
+        if let Some(previous) = _previous {
+            destroy(app, &previous.label);
+        }
+    }
     emit_loaded(app, &spec.monitor_id, Some(spec.wallpaper_id));
     wake_bridge();
     Ok(())
@@ -1280,7 +1299,8 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
 pub fn close_monitor(monitor_id: &str) {
     let removed = WINDOWS.lock().remove(monitor_id);
     if let (Some(app), Some(w)) = (APP.get(), removed) {
-        destroy(app, &w.label);
+        // A replacement may have inserted itself under the same label by now.
+        destroy_if_still_current(app, &w.label, &w.host_token);
     }
 }
 
@@ -1387,14 +1407,16 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     if window_matches_host(window, rt) || keep_outgoing_window(rt, attached) {
                         true
                     } else {
-                        stale.push(window.label.clone());
+                        stale.push((window.label.clone(), window.host_token.clone()));
                         false
                     }
                 });
                 stale
             };
-            for label in stale {
-                destroy(&app, &label);
+            for (label, token) in stale {
+                // Identity recheck: a replacement inserted under this label since the
+                // snapshot must not be destroyed by this cleanup.
+                destroy_if_still_current(&app, &label, &token);
             }
 
             // 2. Audio loopback worker runs only while an audio-reactive wallpaper plays.
@@ -1421,15 +1443,22 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             // 3a. Wake pages that are no longer covered / hidden before the JS pause state goes
             // out, then suspend the covered ones after it.
             let suspend_plan: Vec<(String, bool)> = {
-                let windows: Vec<(String, bool, bool, bool)> = WINDOWS
+                // Snapshot under `WINDOWS`, then query the host *after* dropping it:
+                // holding `WINDOWS` while taking the host's monitors lock inverts the
+                // established host-before-WINDOWS lock order.
+                let snapshot: Vec<(String, String, bool, bool)> = WINDOWS
                     .lock()
                     .iter()
-                    .map(|(id, w)| {
+                    .map(|(id, w)| (id.clone(), w.label.clone(), w.loaded, w.os_suspended))
+                    .collect();
+                let windows: Vec<(String, bool, bool, bool)> = snapshot
+                    .into_iter()
+                    .map(|(id, label, loaded, os_suspended)| {
                         let policy = host
-                            .monitor(id)
+                            .monitor(&id)
                             .map_or(MonitorPlaybackPolicy::Playing, |rt| rt.policy);
                         let wanted = os_suspend_wanted(policy, suspended);
-                        (w.label.clone(), w.loaded, wanted, w.os_suspended)
+                        (label, loaded, wanted, os_suspended)
                     })
                     .collect();
                 plan_os_suspend(&windows)
@@ -1514,18 +1543,19 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
         // `TrySuspend` after the page was hidden) must not leave the wallpaper black.
         if cfg!(target_os = "windows") && reassert_at.elapsed() >= REASSERT_INTERVAL {
             reassert_at = Instant::now();
-            let windows: Vec<(String, bool, bool)> = WINDOWS
+            // Snapshot first, host queries after dropping `WINDOWS` (lock order above).
+            let snapshot: Vec<(String, String, bool)> = WINDOWS
                 .lock()
                 .iter()
-                .map(|(id, w)| {
+                .map(|(id, w)| (id.clone(), w.label.clone(), w.loaded))
+                .collect();
+            let windows: Vec<(String, bool, bool)> = snapshot
+                .into_iter()
+                .map(|(id, label, loaded)| {
                     let policy = host
-                        .monitor(id)
+                        .monitor(&id)
                         .map_or(MonitorPlaybackPolicy::Playing, |rt| rt.policy);
-                    (
-                        w.label.clone(),
-                        w.loaded,
-                        os_suspend_wanted(policy, suspended),
-                    )
+                    (label, loaded, os_suspend_wanted(policy, suspended))
                 })
                 .collect();
             for label in plan_reassert(&windows) {
@@ -1537,11 +1567,12 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
         }
 
         let playing = |id: &str| !suspended && host.monitor_should_render(id);
-        // 4. Audio frames + cursor events for playing Web pages.
+        // 4. Audio frames + cursor events for playing Web pages. Snapshot under
+        // `WINDOWS`, filter by the host's per-monitor pause after dropping it.
         let live: Vec<LiveWebPage> = WINDOWS
             .lock()
             .iter()
-            .filter(|(id, w)| w.kind == WebviewKind::Web && w.loaded && playing(id))
+            .filter(|(_, w)| w.kind == WebviewKind::Web && w.loaded)
             .map(|(id, w)| LiveWebPage {
                 monitor_id: id.clone(),
                 label: w.label.clone(),
@@ -1549,6 +1580,9 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 css_size: w.css_size,
                 last_cursor: w.last_cursor,
             })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter(|page| playing(&page.monitor_id))
             .collect();
         if !live.is_empty() {
             let now = Instant::now();
@@ -1568,16 +1602,25 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             for page in &live {
                 let sample = cursor.poll(&geoms, &page.monitor_id);
                 let (w, h) = page.css_size;
+                // Advance `last_cursor` only when every transition actually dispatched:
+                // a failed/off-origin eval must be retried next pass, not recorded as
+                // delivered (the page would miss the enter/leave edge forever).
+                let mut all_dispatched = true;
                 for (kind, pos) in cursor_transitions(page.last_cursor, sample) {
                     match cursor_event_js(kind, f64::from(pos[0]) * w, f64::from(pos[1]) * h) {
                         Ok(js) => {
-                            eval(&app, &page.label, &js);
+                            all_dispatched &= eval(&app, &page.label, &js);
                         }
-                        Err(err) => tracing::debug!("cursor event: {err}"),
+                        Err(err) => {
+                            tracing::debug!("cursor event: {err}");
+                            all_dispatched = false;
+                        }
                     }
                 }
-                if let Some(win) = WINDOWS.lock().get_mut(&page.monitor_id) {
-                    win.last_cursor = sample;
+                if all_dispatched {
+                    if let Some(win) = WINDOWS.lock().get_mut(&page.monitor_id) {
+                        win.last_cursor = sample;
+                    }
                 }
             }
         }

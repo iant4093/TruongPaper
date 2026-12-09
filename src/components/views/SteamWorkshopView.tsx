@@ -237,8 +237,8 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             kind={WALLPAPER_TYPE_LABEL[w.type]} badge={isLocalSteamItem(w) ? 'Steam app' : w.windowsOnly ? 'Windows only' : undefined}
             audioReactive={w.audioReactive}
             active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === w.wallpaperId}
-            applying={applyingId !== null}
-            favorite={!!w.isFavorite} canApply={!!activeMonitorId} tabIndex={cell.tabIndex}
+            applying={applyingId === w.wallpaperId}
+            favorite={!!w.isFavorite} canApply={!!activeMonitorId && (applyingId === null || applyingId === w.wallpaperId)} tabIndex={cell.tabIndex}
             onApply={apply} onDetails={details} onFavorite={favorite} />
         )} />
       {items.length === 0 && (

@@ -122,6 +122,46 @@ describe('Library downloads', () => {
     expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(true);
   });
 
+  it('keeps the Cancelling… mark when the backend confirms the download was running (resolve true)', async () => {
+    await openApp();
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    useAppStore.setState({
+      cancelWorkshopDownload: async () => { await cancelGate; return true; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' })); });
+    await act(async () => { releaseCancel(); });
+    // Found-running (true) must NOT reset locally or claim "not running":
+    // the Cancelling… mark stands until the backend's cancelled progress
+    // lands and removes the entry, which is simulated here.
+    await act(async () => {});
+    const still = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    expect(still.textContent).toBe('Cancelling…');
+    expect(still.disabled).toBe(true);
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+    await act(async () => { useAppStore.setState({ downloadsById: {} }); });
+    expect(screen.queryByText('Aurora Peaks')).toBeNull();
+  });
+
+  it('resets the Cancelling… mark and toasts when the cancel call rejects', async () => {
+    await openApp();
+    useAppStore.setState({
+      cancelWorkshopDownload: async () => { throw new Error('backend down'); },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' })); });
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+      expect(btn.textContent).toBe('Cancel download');
+      expect(btn.disabled).toBe(false);
+    });
+    expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('Could not cancel the download') && t.message.includes('backend down'))).toBe(true);
+    expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+  });
+
   it('guards a double-clicked Retry on a failed Library card', async () => {
     await openApp();
     let releaseRetry!: () => void;

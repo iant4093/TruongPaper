@@ -19,7 +19,7 @@ const expectLastBrowse = (args: unknown) => {
 beforeEach(() => {
   useAppStore.setState(initial, true);
   invokeMock.mockReset();
-  invokeMock.mockImplementation(async (cmd: string, args?: {query?: {page:number}}) => cmd === 'steam_browse_workshop' ? { ...page, page: args?.query?.page ?? 1 } : cmd === 'steam_inspect_url' ? item : {residentBytes: 32 * 1024 * 1024});
+  invokeMock.mockImplementation(async (cmd: string, args?: {query?: {page:number}; urlOrId?: string}) => cmd === 'steam_browse_workshop' ? { ...page, page: args?.query?.page ?? 1 } : cmd === 'steam_inspect_url' ? { ...item, workshopId: args?.urlOrId ?? item.workshopId } : {residentBytes: 32 * 1024 * 1024});
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 it('browses, filters, and pages without a login or download', async () => {
@@ -43,6 +43,8 @@ it('previews a result and downloads only after the explicit button', async () =>
   render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
   const result = await screen.findByRole('button', {name:'Preview Test mountain'});
   await act(async () => { fireEvent.click(result); });
+  // The click inspects exactly the clicked result's id (keyed mock).
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toEqual([['steam_inspect_url', { urlOrId: item.workshopId }]]);
   expect(screen.getByRole('dialog', {name:'Workshop Preview'})).toBeTruthy();
   expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_download_workshop_item')).toBe(false);
   invokeMock.mockImplementation(async (cmd) => { if (cmd === 'steam_download_workshop_item') throw new Error('Steam login required'); return item; });
@@ -84,8 +86,11 @@ it('keeps a GGNetwork availability error in the preview', async () => {
     return {};
   });
   render(<WorkshopPreviewModal />);
+  // The GG button reads "Checking GGNetwork…" (disabled) while the mount
+  // probe is in flight; wait for it to settle to the download offer.
+  const ggButton = await screen.findByRole('button', { name: 'Download via GGNetwork' });
   await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: 'Download via GGNetwork' }));
+    fireEvent.click(ggButton);
   });
   expect(invokeMock).toHaveBeenCalledWith('steam_download_workshop_item', {
     urlOrId: item.workshopId, source: 'ggnetwork',
@@ -123,6 +128,25 @@ it('does not browse a pasted direct link after the debounce, only previews it on
   await act(async () => {fireEvent.submit(input.closest('form')!);});
   expect(invokeMock).toHaveBeenLastCalledWith('steam_inspect_url',{urlOrId:'1234567890'});
 });
+it('browses a typed keyword after the 450ms debounce (positive control)', async () => {
+  render(<WorkshopBrowser />);
+  const input = screen.getByLabelText('Search Steam Workshop');
+  await screen.findByRole('button', {name:'Preview Test mountain'});
+  invokeMock.mockClear();
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(input,{target:{value:'mountain'}});
+    await act(async () => { await vi.advanceTimersByTimeAsync(449); });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    // The debounced effect fires exactly one browse for the typed keyword.
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(1);
+    expectLastBrowse({query:expect.objectContaining({search:'mountain',page:1})});
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('keeps newer catalog results when an older request resolves late', async () => {
   let resolveOld!: (value: WorkshopBrowsePage) => void;
   invokeMock.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
@@ -159,6 +183,9 @@ it('shows actual process RAM separately from disk cache and stops sampling after
   expect(screen.getByText('RAM').closest('[title]')?.getAttribute('title')).toContain('main app process');
   await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
   expect(invokeMock).toHaveBeenCalledTimes(2);
+  // Every sample this component took came through the memory command.
+  expect(invokeMock.mock.calls.every(([cmd]) => cmd === 'runtime_get_memory_usage')).toBe(true);
+  expect(invokeMock).toHaveBeenCalledWith('runtime_get_memory_usage', undefined);
   view.unmount();
   await vi.advanceTimersByTimeAsync(6000);
   expect(invokeMock).toHaveBeenCalledTimes(2);
@@ -179,6 +206,36 @@ it('badges items GGNetwork has and disables its button when the mirror lacks the
   expect(screen.getByText(/third-party mirror/)).toBeTruthy();
 });
 
+it('keeps the stale GGNetwork status and disables its button while a recheck probe is pending, then reprobes on reopen', async () => {
+  useAppStore.setState({ inspectedWorkshop: item, guestAvailability: { '1234567890': 'unavailable' } });
+  const probeResolvers: Array<(v: Record<string, string>) => void> = [];
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return new Promise<Record<string, string>>((resolve) => { probeResolvers.push(resolve); });
+    return {};
+  });
+  render(<WorkshopPreviewModal />);
+  // The mount effect drops the cached entry and probes fresh; while that
+  // probe is pending the stale "unavailable" stays on screen and the GG
+  // button stays disabled (it must not flash back to enabled).
+  const ggButton = await screen.findByRole('button', { name: 'Not on GGNetwork' });
+  expect((ggButton as HTMLButtonElement).disabled).toBe(true);
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_guest_availability'))
+    .toEqual([['steam_guest_availability', { workshopIds: ['1234567890'] }]]);
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  // Settle the first probe as unavailable again, then close and reopen the
+  // preview: reopening counts a second, fresh probe.
+  await act(async () => { probeResolvers[0]({ '1234567890': 'unavailable' }); });
+  await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+  await act(async () => { useAppStore.setState({ inspectedWorkshop: item }); });
+  await vi.waitFor(() => expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_guest_availability')).toHaveLength(2));
+  expect(probeResolvers).toHaveLength(2);
+  // Still stale-preserved and disabled during the second pending probe.
+  expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
+  await act(async () => { probeResolvers[1]({ '1234567890': 'available' }); });
+  await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Download via GGNetwork' })).toBeTruthy());
+  expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
 it('shows a GGNetwork badge on available results', async () => {
   invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_browse_workshop' ? page
     : cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
@@ -195,26 +252,32 @@ it('uses column counts that fill a 30-result page evenly', async () => {
 });
 
 it('wires ResizeObserver width changes to the results grid columns', async () => {
-  let observerCallback: ((entries: Array<{ contentRect: { width: number } }>) => void) | null = null;
+  let observerCallback: ((entries: Array<{ contentRect: { width: number }; target: Element }>) => void) | null = null;
+  let observedTarget: Element | null = null;
   const disconnect = vi.fn();
   class FakeResizeObserver {
-    constructor(cb: (entries: Array<{ contentRect: { width: number } }>) => void) { observerCallback = cb; }
-    observe() {}
+    constructor(cb: (entries: Array<{ contentRect: { width: number }; target: Element }>) => void) { observerCallback = cb; }
+    observe(target: Element) { observedTarget = target; }
     unobserve() {}
     disconnect = disconnect;
   }
   vi.stubGlobal('ResizeObserver', FakeResizeObserver);
   try {
-    render(<WorkshopBrowser />);
+    const view = render(<WorkshopBrowser />);
     await screen.findByRole('button', {name:'Preview Test mountain'});
     const grid = document.querySelector('.workshop-browse-grid') as HTMLElement;
     expect(observerCallback).not.toBeNull();
+    // The observer watches the grid element itself, and firing its callback
+    // with an entry for that observed target drives the column count.
+    expect(observedTarget).toBe(grid);
     // Default before any measurement.
     expect(grid.style.gridTemplateColumns).toContain('repeat(3');
-    await act(async () => { observerCallback!([{ contentRect: { width: 1200 } }]); });
+    await act(async () => { observerCallback!([{ contentRect: { width: 1200 }, target: observedTarget! }]); });
     expect(grid.style.gridTemplateColumns).toContain('repeat(5');
-    await act(async () => { observerCallback!([{ contentRect: { width: 700 } }]); });
+    await act(async () => { observerCallback!([{ contentRect: { width: 700 }, target: observedTarget! }]); });
     expect(grid.style.gridTemplateColumns).toContain('repeat(3');
+    view.unmount();
+    expect(disconnect).toHaveBeenCalledTimes(1);
   } finally {
     vi.unstubAllGlobals();
   }

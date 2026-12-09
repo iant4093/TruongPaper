@@ -452,11 +452,13 @@ fn skip_mdla_trailer(
 fn plausible_header(bytes: &[u8], pos: usize) -> bool {
     let mut r = Reader { bytes, pos };
     let check = |r: &mut Reader<'_>| -> Result<bool, PuppetError> {
-        // Limits mirror the real parser (`parse_mdla`), not tighter guesses: any
-        // positive id, any name length, any fps the sampler can use, any positive
-        // length, and bone counts bounded only by the remaining bytes
-        // (`check_count(b_num, 8)`). Mode is matched case-insensitively, like
-        // `PuppetAnimationMode::parse`.
+        // Acceptance mirrors the real parser (`parse_mdla`) exactly, field by field:
+        // any positive id (zero ids are skipped by the parser's id loop, handled by
+        // the caller's last-of-run shift), any name including empty/control bytes
+        // (with the parser's empty-name second read), any mode string (unknown modes
+        // parse as Loop), any fps/length values (0/negative lengths clamp to 0 and
+        // unusable fps is rejected later by the sampler, not the parser), and bone
+        // counts bounded only by the remaining bytes (`check_count(b_num, 8)`).
         let id = r.i32("id")?;
         if id <= 0 {
             return Ok(false);
@@ -466,22 +468,13 @@ fn plausible_header(bytes: &[u8], pos: usize) -> bool {
         if name.is_empty() {
             name = r.cstr("name")?;
         }
-        if name.is_empty() || name.chars().any(char::is_control) {
-            return Ok(false);
-        }
-        let mode = r.cstr("mode")?;
-        if !matches!(
-            mode.trim().to_ascii_lowercase().as_str(),
-            "loop" | "single" | "mirror"
-        ) {
-            return Ok(false);
-        }
-        let fps = r.f32("fps")?;
-        let length = r.i32("length")?;
+        let _ = name;
+        let _mode = r.cstr("mode")?;
+        let _fps = r.f32("fps")?;
+        let _length = r.i32("length")?;
         let _ = r.i32("unk2")?;
         let bones = r.u32("bones")? as usize;
-        // Slow clips exist: 2477602742's FrontPole_puppet.mdl has a 0.48 fps "Animation 2".
-        Ok(fps.is_finite() && fps > 0.0 && length >= 1 && bones.saturating_mul(8) <= r.remaining())
+        Ok(bones.saturating_mul(8) <= r.remaining())
     };
     check(&mut r).unwrap_or(false)
 }
@@ -497,12 +490,98 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
         .len()
         .saturating_sub(24)
         .min(from.saturating_add(MAX_HEADER_SCAN));
-    let mut p = (from..end).find(|&p| plausible_header(bytes, p))?;
-    // Zero padding before the id can also parse as a shifted header; take the last of the run.
-    while plausible_header(bytes, p + 1) {
-        p += 1;
+    if from >= end {
+        return None;
     }
-    Some(p)
+    // Anchored scan first: a real clip header's mode string (`loop\0`/`single\0`/
+    // `mirror\0`, case-insensitive) sits a name-length after the id+unk pair, so the
+    // candidate starts are a few bytes before each anchor — no per-byte cstr scans.
+    const MODE_ANCHORS: &[&[u8]] = &[b"loop\0", b"single\0", b"mirror\0"];
+    let mut candidates: Vec<usize> = Vec::new();
+    let anchor_end = end.min(bytes.len().saturating_sub(1));
+    for anchor in MODE_ANCHORS {
+        let mut i = from;
+        while i + anchor.len() <= bytes.len() && i <= anchor_end {
+            if bytes[i..i + anchor.len()].eq_ignore_ascii_case(anchor) {
+                // The name cstr ends just before the mode; walk back to its preceding
+                // NUL (or `from`) for the name start, then the header is 8 bytes
+                // (id + unk) before it — plus the empty-name second read (9) and any
+                // zero-id padding the parser skips (multiples of 4).
+                let name_end = i;
+                let name_start = bytes[..name_end]
+                    .iter()
+                    .rposition(|&b| b == 0)
+                    .map(|z| z + 1)
+                    .unwrap_or(0)
+                    .max(from);
+                for back in [8usize, 9, 12, 13, 16, 17, 20, 21, 24, 25] {
+                    if name_start >= back {
+                        let p = name_start - back;
+                        if p >= from && p < end {
+                            candidates.push(p);
+                        }
+                    }
+                }
+                i += anchor.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let finish = |mut p: usize| {
+        // Zero padding before the id can also parse as a shifted header; take the last of the run.
+        while plausible_header(bytes, p + 1) {
+            p += 1;
+        }
+        p
+    };
+    for p in candidates {
+        if plausible_header(bytes, p) {
+            return Some(finish(p));
+        }
+    }
+    // Fallback for headers with an unusual/empty mode string the anchors miss: a
+    // byte scan with a cheap bounded prefilter (id > 0 and short name/mode cstrings)
+    // before the full plausible check, so the scan never does unbounded cstr work
+    // per byte.
+    let prefilter = |p: usize| -> bool {
+        let Some(id_bytes) = bytes.get(p..p + 4) else {
+            return false;
+        };
+        if i32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]) <= 0 {
+            return false;
+        }
+        let mut pos = p + 8;
+        // Name cstr within 256 bytes (empty name reads a second cstr, like the parser).
+        let name_scan = |pos: &mut usize| -> bool {
+            match bytes[*pos..].iter().position(|&b| b == 0) {
+                Some(len) if len <= 256 => {
+                    *pos += len + 1;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !name_scan(&mut pos) {
+            return false;
+        }
+        if pos > p + 8 && bytes[pos - 2] == 0 && pos - 1 == p + 8 {
+            // Empty first name: the parser reads a second cstr as the name.
+            if !name_scan(&mut pos) {
+                return false;
+            }
+        }
+        // Mode cstr within 64 bytes.
+        match bytes[pos..].iter().position(|&b| b == 0) {
+            Some(len) => len <= 64,
+            None => false,
+        }
+    };
+    (from..end)
+        .find(|&p| prefilter(p) && plausible_header(bytes, p))
+        .map(finish)
 }
 
 fn sane_or(v: f32, fallback: f32) -> f32 {
@@ -516,15 +595,19 @@ fn sane_or(v: f32, fallback: f32) -> f32 {
 /// `m.inverse()`, or identity when `m` is singular or the result is not finite (a bone scaled
 /// to zero would otherwise fill the mesh with NaN).
 fn safe_inverse(m: &Mat4) -> Mat4 {
-    let det = m.determinant();
+    // Determinant and Hadamard bound in f64: in f32 the column-length product
+    // overflows/underflows for very large/small bone scales (rejecting perfectly
+    // conditioned inverses, or admitting singular ones through inf/nan comparisons).
+    let col = |c: Vec4| (c.x as f64, c.y as f64, c.z as f64);
+    let (ax, ay, az) = (col(m.x_axis), col(m.y_axis), col(m.z_axis));
+    let det = ax.0 * (ay.1 * az.2 - ay.2 * az.1) - ax.1 * (ay.0 * az.2 - ay.2 * az.0)
+        + ax.2 * (ay.0 * az.1 - ay.1 * az.0);
     // Relative to the column lengths (Hadamard's bound), so a small uniform scale is still
     // invertible while a collapsed axis is not.
     // Linear part only: the w axis is the translation, and a bone far from the origin
     // has a huge w length that would wrongly reject its (perfectly conditioned) inverse.
-    let bound: f32 = [m.x_axis, m.y_axis, m.z_axis]
-        .iter()
-        .map(|c| c.length())
-        .product();
+    let len = |c: (f64, f64, f64)| (c.0 * c.0 + c.1 * c.1 + c.2 * c.2).sqrt();
+    let bound = len(ax) * len(ay) * len(az);
     if !det.is_finite() || !bound.is_finite() || bound <= 0.0 || det.abs() < bound * 1e-6 {
         return Mat4::IDENTITY;
     }
@@ -999,11 +1082,13 @@ mod resync_tests {
     }
 
     /// Regression (2477602742): a 0.48 fps clip header is still a clip header.
+    /// Plausibility mirrors the parser exactly: a 0 fps header parses (the sampler
+    /// rejects it later), so it is plausible too.
     #[test]
     fn slow_clip_header_is_plausible() {
         let bytes = header_fps(159, 2, 0.483);
         assert!(plausible_header(&bytes, 0));
-        assert!(!plausible_header(&header_fps(159, 2, 0.0), 0));
+        assert!(plausible_header(&header_fps(159, 2, 0.0), 0));
     }
 }
 

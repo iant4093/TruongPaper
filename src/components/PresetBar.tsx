@@ -19,8 +19,14 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const nameRef = useRef('');
   const selectedRef = useRef('');
   const applySeq = useRef(0);
+  // The last preset that actually applied (not merely the last one selected):
+  // in an A→B→C queue B may be seq-skipped, so C's failure must roll back to A.
+  const appliedIdRef = useRef('');
+  const [applyPending, setApplyPending] = useState(0);
   const setName = (value: string) => { nameRef.current = value; setNameState(value); };
   const setSelected = (value: string) => { selectedRef.current = value; setSelectedState(value); };
+  // Applies are serialized through this chain (see onApply below).
+  const applyChainRef = useRef<Promise<unknown>>(Promise.resolve());
 
   const onSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -29,9 +35,13 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     const selectedAtStart = selectedRef.current;
     setSaving(true);
     try {
+      // A save snapshots the live wallpaper: chain it behind any pending apply
+      // so it captures the applied state, not a mid-apply race.
+      await applyChainRef.current;
       const preset = await savePreset(wallpaperId, submittedName);
       // Apply the completion only to fields the user has not touched during the flight.
       if (nameRef.current.trim() === submittedName) setName('');
+      appliedIdRef.current = preset.presetId;
       if (selectedRef.current === selectedAtStart) setSelected(preset.presetId);
       setMsg(`Saved "${preset.name}"`);
       setMsgError(false);
@@ -46,28 +56,31 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // Applies are serialized through this chain: a new apply waits for the previous one
   // to settle instead of firing concurrently (the store drains its own queue, but the
   // component must not race its own selection/rollback bookkeeping either).
-  const applyChainRef = useRef<Promise<unknown>>(Promise.resolve());
   const onApply = (presetId: string) => {
-    const previous = selectedRef.current;
     setSelected(presetId);
     // Bump on every choice — including "Choose a preset" (clear) — so a late failure
     // from the previous apply cannot roll the selection back over the newer choice.
     const seq = ++applySeq.current;
     if (!presetId) return;
+    setApplyPending((n) => n + 1);
     const task = applyChainRef.current
       .then(async () => {
         if (seq !== applySeq.current) return;
         await applyPreset(wallpaperId, presetId);
+        appliedIdRef.current = presetId;
       })
       .catch((err) => {
         // Roll back only if this apply is still the current choice and the selection
         // hasn't changed since it started.
         if (seq !== applySeq.current || selectedRef.current !== presetId) return;
-        // Roll the selection back so picking the same preset again retries the apply
-        // (the Dropdown suppresses same-value changes).
-        setSelected(previous);
+        // Roll back to the last preset that actually applied (not the previous
+        // selection, which may have been seq-skipped in an A→B→C queue), so
+        // picking the same preset again retries the apply (the Dropdown
+        // suppresses same-value changes).
+        setSelected(appliedIdRef.current);
         toast.error(err, 'Could not apply the preset');
-      });
+      })
+      .finally(() => setApplyPending((n) => Math.max(0, n - 1)));
     applyChainRef.current = task;
   };
 
@@ -81,13 +94,13 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
         <input
           type="text"
           value={name}
-          disabled={saving}
+          disabled={saving || applyPending > 0}
           onChange={(e) => setName([...e.target.value].slice(0, 128).join(''))}
           placeholder="Save current as preset…"
           aria-label="Preset name"
           className="button"
         />
-        <button type="submit" className="button" aria-label="Save preset" disabled={!name.trim() || saving}>
+        <button type="submit" className="button" aria-label="Save preset" disabled={!name.trim() || saving || applyPending > 0}>
           <Save size={12} />
         </button>
       </form>

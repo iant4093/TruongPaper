@@ -1,5 +1,79 @@
 //! Auto-updater diagnostic & clean shutdown commands.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set once an updater shutdown begins (`runtime_shutdown_for_update` /
+/// `restart_app_after_update`) and never cleared: from that moment the install window is
+/// open and nothing may respawn wallpaper hosts or re-register hotkeys. Checked by
+/// `settings_update` (hotkey registration) and `monitor_apply_wallpaper` here in
+/// `commands/**`; the scheduler/controls internal paths must check it too (they have
+/// their own stopped-state handling — see `crate::scheduler::stop`).
+pub(crate) static UPDATER_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether an updater shutdown has been requested (see [`UPDATER_SHUTDOWN_REQUESTED`]).
+pub(crate) fn updater_shutdown_requested() -> bool {
+    UPDATER_SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// `Err` when called during the updater install window: applying a wallpaper then would
+/// respawn a host the installer is about to tear down / overwrite.
+pub(crate) fn ensure_not_updater_shutdown() -> Result<(), String> {
+    if updater_shutdown_requested() {
+        Err(
+            "TruongPaper is shutting down to install an update; please try again after it restarts"
+                .into(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
+/// Opens the install window: sets the gate above and the Steam session's updater flag
+/// (so no DepotDownloader sidecar/bootstrap can start, and a sign-in completing during
+/// the window cannot re-enable them — `SteamSession::reset_shutdown` clears only the
+/// session flag).
+fn begin_updater_shutdown(state: &crate::AppState) {
+    UPDATER_SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    state.steam.begin_updater_shutdown();
+}
+
+/// Waits (bounded) until the host goes quiet: no epoch change for several consecutive
+/// polls, meaning no in-flight apply/scheduler plan installed a runtime in the last
+/// polls. The scheduler exposes no in-flight/drain count (`stop()` only prevents *new*
+/// plans and makes a running tick re-check between stages), so this bounded
+/// quiesce-on-epoch poll is the drain: an apply already executing may still finish
+/// during the wait, and the host shutdown that follows is the hard stop. The bound
+/// keeps a busy host (presentations bumping the epoch) from delaying the update
+/// forever — after it, shutdown proceeds and logs.
+async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost) {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+    const QUIET_POLLS: u32 = 3;
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + MAX_WAIT;
+    let mut seen = host.epoch();
+    let mut quiet = 0u32;
+    loop {
+        tokio::time::sleep(POLL).await;
+        let now = host.epoch();
+        if now == seen {
+            quiet += 1;
+            if quiet >= QUIET_POLLS {
+                break;
+            }
+        } else {
+            seen = now;
+            quiet = 0;
+        }
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!(
+                "runtime_shutdown_for_update: host still active after {MAX_WAIT:?}; \
+                 proceeding with shutdown anyway"
+            );
+            break;
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn update_feed_status(app: tauri::AppHandle) -> String {
     let url = app
@@ -38,6 +112,10 @@ pub async fn runtime_shutdown_for_update(
     app: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
+    // Open the install window first: from here on, applies and Steam sidecar spawns are
+    // refused by the gate/flags this sets, so nothing racing this shutdown can respawn
+    // what is being torn down below.
+    begin_updater_shutdown(&state);
     // Stop hotkey-triggered rotations first: applying empty accelerators unregisters every
     // global shortcut, so a stray Next/Pause press during the install window cannot
     // respawn a wallpaper host the updater is about to tear down.
@@ -48,6 +126,11 @@ pub async fn runtime_shutdown_for_update(
     // its supervisor treats that as final, so no due rotation can respawn a wallpaper
     // host between this shutdown and the installer overwriting the binary.
     crate::scheduler::stop();
+    // Drain applies already in flight: `stop()` prevents new plans and makes a running
+    // tick re-check between stages, but a plan whose apply has started may still be
+    // installing a runtime. Wait (bounded) for the host epoch to go quiet before
+    // tearing the hosts down from under it.
+    wait_for_host_quiesce(&state.host).await;
     // 1. Terminate any active Windows Application (.exe) JobObjects or DepotDownloader sidecars
     // 2. Detach any desktop child HWNDs from Progman/WorkerW so NSIS can overwrite TruongPaper.exe cleanly
     state.shutdown_all_wallpaper_hosts().await;
@@ -65,6 +148,16 @@ pub async fn restart_app_after_update(app: tauri::AppHandle) {
     use tauri::Manager;
 
     if let Some(state) = app.try_state::<crate::AppState>() {
+        // Same install-window preamble as `runtime_shutdown_for_update`: gate applies
+        // and Steam sidecar spawns, unregister hotkeys so a stray Next/Pause cannot
+        // respawn a host, and stop the scheduler so no timer-driven rotation respawns
+        // one between this shutdown and the relaunch.
+        begin_updater_shutdown(&state);
+        if let Err(err) = crate::controls::apply_hotkeys(&app, "", "") {
+            tracing::warn!("restart_app_after_update: could not unregister hotkeys: {err}");
+        }
+        crate::scheduler::stop();
+        wait_for_host_quiesce(&state.host).await;
         // Awaited: sidecar tasks must have ended (children killed) before the process exits.
         state.shutdown_all_wallpaper_hosts().await;
     }

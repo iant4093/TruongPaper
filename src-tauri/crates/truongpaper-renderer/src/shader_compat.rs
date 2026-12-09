@@ -104,7 +104,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     }
                 })
             };
-            let mut converted: Vec<String> = Vec::new();
+            // Declarators keep their original order: a kept `const` group must not move
+            // after converted siblings (and vice versa) — consecutive kept declarators
+            // stay grouped, each converted declarator is emitted in place.
+            let mut ordered: Vec<String> = Vec::new();
             let mut kept: Vec<String> = Vec::new();
             for declarator in split_top_level(&c[3]) {
                 let declarator = declarator.trim();
@@ -132,15 +135,23 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     })
                 });
                 match converted_decl {
-                    Some(line) => converted.push(line),
+                    Some(line) => {
+                        if !kept.is_empty() {
+                            ordered.push(format!(
+                                "{indent}const {ty} {};",
+                                std::mem::take(&mut kept).join(", ")
+                            ));
+                        }
+                        ordered.push(line);
+                    }
                     None => kept.push(declarator.to_string()),
                 }
             }
-            if !converted.is_empty() {
+            if !ordered.is_empty() {
                 if !kept.is_empty() {
-                    converted.push(format!("{indent}const {ty} {};", kept.join(", ")));
+                    ordered.push(format!("{indent}const {ty} {};", kept.join(", ")));
                 }
-                l = converted.join("\n");
+                l = ordered.join("\n");
             }
         }
         l = comparison_arithmetic(&l);
@@ -322,7 +333,12 @@ fn uniform_names(body: &str) -> HashSet<String> {
 /// `cond ? a : b` where `cond` is a bare identifier: HLSL accepts a float or int condition, GLSL
 /// needs a bool, so `outside ? a : b` becomes `bool(outside) ? a : b`.
 fn ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
-    let ternary = re!(r"(^\s*|[=(,:?\[]\s*|\breturn\s+|&&\s*|\|\|\s*)([A-Za-z_]\w*)(\s*\?)");
+    // The assignment alternative consumes one char before `=` (which may be the last
+    // char of the LHS) and refuses `<`, `>`, `=` and `!` there, so the `=` of a
+    // comparison (`a <= flag ? ...`, `a == flag ? ...`) is never read as an assignment
+    // prefix and the condition is not wrongly wrapped (Rust regex has no lookbehind).
+    let ternary =
+        re!(r"(^\s*|[^<>=!]\s*=\s*|[=(,:?\[]\s*|\breturn\s+|&&\s*|\|\|\s*)([A-Za-z_]\w*)(\s*\?)");
     ternary
         .replace_all(line, |c: &regex::Captures| {
             let name = &c[2];
@@ -373,7 +389,19 @@ fn for_loop_int_bounds(line: &str) -> String {
             condition.push_str(&wrap(segment));
             first = false;
         } else {
-            let seg = segment.trim();
+            // Parenthesized comparisons (`(i <= radius)`) match after stripping the
+            // redundant outer parens; bounds stay wrapped either way.
+            let seg_owned;
+            let seg = {
+                let mut s = segment.trim();
+                while s.starts_with('(')
+                    && matching_close_paren(s, 0).is_some_and(|c| c == s.len() - 1)
+                {
+                    s = s[1..s.len() - 1].trim();
+                }
+                seg_owned = s;
+                &seg_owned
+            };
             let seg_re = re!(r"^(\w+)\s*(<=|>=|<|>|!=)\s*(.+)$");
             let flipped = re!(r"^(.+?)\s*(<=|>=|<|>|!=)\s*(\w+)$");
             if let Some(s) = seg_re
@@ -434,35 +462,127 @@ fn negate_non_bool(line: &str, bools: &HashSet<String>) -> String {
     // Capture the whole run of `!`s: `!!x` is a double negation (bool(x) in a condition,
     // float(bool(x)) in a value), not a single one — rewriting only the second `!` would
     // invert the meaning.
-    let negation = re!(r"(!+)\s*([A-Za-z_]\w*)\b(\s*[(.\[])?");
+    let negation = re!(r"(!+)\s*([A-Za-z_]\w*)");
     let bool_decl = line.trim_start().starts_with("bool ");
+    // Extends an operand starting at `end` over member/index/call chains
+    // (`!foo()`, `!v.x`, `!arr[i]`), whose results need the same `bool(...)` wrap as a
+    // bare identifier; previously such operands were skipped and left invalid.
+    let extend_operand = |mut end: usize| -> usize {
+        loop {
+            let rest = &line[end..];
+            let skipped = rest.len() - rest.trim_start().len();
+            let Some(ch) = rest.trim_start().chars().next() else {
+                return end;
+            };
+            let at = end + skipped;
+            match ch {
+                '.' => {
+                    let after = line[at + 1..].trim_start();
+                    let id_len = after
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .map(char::len_utf8)
+                        .sum::<usize>();
+                    if id_len == 0 {
+                        return end;
+                    }
+                    end = at + 1 + (line[at + 1..].len() - after.len()) + id_len;
+                }
+                '[' => {
+                    let mut depth = 0i32;
+                    let mut close = None;
+                    for (i, c) in line[at..].char_indices() {
+                        match c {
+                            '[' => depth += 1,
+                            ']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close = Some(at + i + 1);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    match close {
+                        Some(c) => end = c,
+                        None => return end,
+                    }
+                }
+                '(' => match matching_close_paren(line, at) {
+                    Some(close) => end = close + 1,
+                    None => return end,
+                },
+                _ => return end,
+            }
+        }
+    };
     let mut out = String::with_capacity(line.len() + 16);
     let mut last = 0;
-    for c in negation.captures_iter(line) {
-        let whole = c.get(0).expect("match");
-        out.push_str(&line[last..whole.start()]);
-        last = whole.end();
-        if c.get(3).is_some() || matches!(&c[2], "true" | "false") {
-            out.push_str(whole.as_str());
+    let captures: Vec<_> = negation
+        .captures_iter(line)
+        .map(|c| {
+            (
+                c.get(0).expect("match").range(),
+                c[1].len(),
+                c.get(2).expect("operand").range(),
+            )
+        })
+        .collect();
+    for (whole, negs, operand_id) in captures {
+        if whole.start < last {
+            // Inside an operand chain already consumed (`!arr[!i]`): the outer wrap
+            // covers this text.
             continue;
         }
-        let before = line[..whole.start()].trim_end();
+        out.push_str(&line[last..whole.start]);
+        let operand_end = extend_operand(operand_id.end);
+        last = operand_end;
+        let bare = operand_end == operand_id.end;
+        let name = &line[operand_id.clone()];
+        if matches!(name, "true" | "false") || (bare && bools.contains(name)) {
+            out.push_str(&line[whole.start..operand_end]);
+            continue;
+        }
+        let operand = &line[operand_id.start..operand_end];
+        let before = line[..whole.start].trim_end();
         // `a == !h` / `a != !h`: only a *known bool* LHS makes this a condition
         // context (`!bool(h)` compares bool-to-bool). Against a float LHS the
-        // negation is a value: `float(!bool(h))`. Unknown LHS types are values.
+        // negation is a value: `float(!bool(h))`. Unknown LHS types are values. The
+        // LHS may be a member/index chain (`obj.flag`, `arr[i]`): take the whole
+        // trailing chain and test its base identifier (a declared-bool array/scalar).
         let comparison_bool = (before.ends_with("==") || before.ends_with("!=")) && {
             let lhs = before[..before.len().saturating_sub(2)].trim_end();
-            let ident: String = lhs
+            let mut depth = 0i32;
+            let mut start = lhs.len();
+            for (i, c) in lhs.char_indices().rev() {
+                match c {
+                    ']' => depth += 1,
+                    '[' => depth -= 1,
+                    _ if depth == 0 && !(c.is_ascii_alphanumeric() || c == '_' || c == '.') => {
+                        break;
+                    }
+                    _ => {}
+                }
+                start = i;
+            }
+            let token: String = lhs[start..]
                 .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect::<String>()
-                .chars()
-                .rev()
+                .filter(|c| !c.is_whitespace())
                 .collect();
-            bools.contains(&ident) || matches!(ident.as_str(), "true" | "false")
+            let base: String = token
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            bools.contains(&token)
+                || bools.contains(&base)
+                || matches!(token.as_str(), "true" | "false")
         };
-        let value_context = !bool_decl
+        // A negation directly feeding a ternary (`x = !h ? a : b`) is the condition,
+        // never a float value — even after `=`, which otherwise reads as value context.
+        let ternary_condition = line[operand_end..].trim_start().starts_with('?');
+        let value_context = !ternary_condition
+            && !bool_decl
             && (before.ends_with([',', '?', ':', '*', '+', '/', '-', '='])
                 && !comparison_bool
                 && !before.ends_with("&&")
@@ -475,12 +595,12 @@ fn negate_non_bool(line: &str, bools: &HashSet<String>) -> String {
                         .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_')
                     && !before[..before.len() - 1].trim_end().ends_with("if")
                     && !before[..before.len() - 1].trim_end().ends_with("while")));
-        let odd = c[1].len() % 2 == 1;
+        let odd = negs % 2 == 1;
         match (odd, value_context) {
-            (true, true) => out.push_str(&format!("float(!bool({}))", &c[2])),
-            (true, false) => out.push_str(&format!("!bool({})", &c[2])),
-            (false, true) => out.push_str(&format!("float(bool({}))", &c[2])),
-            (false, false) => out.push_str(&format!("bool({})", &c[2])),
+            (true, true) => out.push_str(&format!("float(!bool({operand}))")),
+            (true, false) => out.push_str(&format!("!bool({operand})")),
+            (false, true) => out.push_str(&format!("float(bool({operand}))")),
+            (false, false) => out.push_str(&format!("bool({operand})")),
         }
     }
     out.push_str(&line[last..]);
@@ -513,8 +633,11 @@ fn convert_vector_statement(line: &str, widths: &HashMap<String, usize>) -> Stri
         return format!("{}float{}", &c[1], &c[2]);
     }
     let decl = re!(r"^(\s*)(?:const\s+)?(?:vec|float|ivec|uvec)([234])\s+(.+?)\s*;\s*(//.*)?$");
-    let assign =
-        re!(r"^(\s*)(\w+)(\.[xyzwrgba]{2,4})?\s*(=|\+=|-=|\*=|/=)\s*([^=].*?)\s*;\s*(//.*)?$");
+    // LHS may be bare, indexed (`arr[i] = ...`, width from the array's declaration) or
+    // carry a 1–4 component swizzle (`da.x = ...` truncates to a scalar).
+    let assign = re!(
+        r"^(\s*)(\w+)(\[[^\]]*\])?(\.[xyzwrgba]{1,4})?\s*(=|\+=|-=|\*=|/=)\s*([^=].*?)\s*;\s*(//.*)?$"
+    );
     if let Some(c) = decl.captures(line) {
         if !c[3].contains('=') {
             return line.to_string();
@@ -559,27 +682,28 @@ fn convert_vector_statement(line: &str, widths: &HashMap<String, usize>) -> Stri
         return format!("{}{konst}{ty} {};{comment}", &c[1], declarators.join(", "));
     }
     if let Some(c) = assign.captures(line) {
-        let n = match c.get(3) {
+        let n = match c.get(4) {
             Some(sw) => sw.as_str().len() - 1,
             None => match widths.get(&c[2]) {
                 Some(&w) => w,
                 None => return line.to_string(),
             },
         };
-        let rhs = truncate_operands(&c[5], n, widths);
-        if rhs == c[5] {
+        let rhs = truncate_operands(&c[6], n, widths);
+        if rhs == c[6] {
             return line.to_string();
         }
         let comment = c
-            .get(6)
+            .get(7)
             .map(|m| format!(" {}", m.as_str()))
             .unwrap_or_default();
         return format!(
-            "{}{}{} {} {rhs};{comment}",
+            "{}{}{}{} {} {rhs};{comment}",
             &c[1],
             &c[2],
             c.get(3).map(|m| m.as_str()).unwrap_or(""),
-            &c[4]
+            c.get(4).map(|m| m.as_str()).unwrap_or(""),
+            &c[5]
         );
     }
     line.to_string()
@@ -757,8 +881,24 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     // preamble's `#define float2 vec2` aliases must precede a `float2 tp_local_...;`
     // declaration), i.e. prefix slice, then globals, then the rest of the source.
     let mut globals_at = 0usize;
+    let mut in_block_comment = false;
     for line in result.split_inclusive('\n') {
         let t = line.trim();
+        // Comment lines (including `/* ... */` blocks) are not code: skip past them
+        // instead of stopping the scan, or the globals land before the body `#define`s
+        // the comments precede.
+        if in_block_comment {
+            globals_at += line.len();
+            if t.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if t.starts_with("/*") && !t.contains("*/") {
+            in_block_comment = true;
+            globals_at += line.len();
+            continue;
+        }
         // Leading directives, precision, the fragment output declaration and
         // simple global declarations (`uniform`/`varying`/`out vec4 ...;` lines
         // ending in `;` with no function body) all stay above the inserted
@@ -768,7 +908,13 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
         let code = t.split("//").next().unwrap_or(t).trim();
         let is_leading_decl =
             code.ends_with(';') && !code.contains('{') && !code.starts_with("return ");
-        if t.is_empty() || t.starts_with('#') || t.starts_with("precision ") || is_leading_decl {
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with("//")
+            || t.starts_with("/*")
+            || t.starts_with("precision ")
+            || is_leading_decl
+        {
             globals_at += line.len();
         } else {
             break;
@@ -903,7 +1049,24 @@ fn wrap_compound_rhs(rhs: &str) -> String {
                         })
                     });
                     let is_condition = next_non_space == Some('?') || header_before;
+                    // A group that is itself a ternary (`(c ? vecA : vecB)`): its
+                    // branches carry the vector type, so float-wrapping the group would
+                    // collapse it — only bare comparison groups get the wrap.
+                    let mut inner_depth = 0i32;
+                    let inner_is_ternary = inner.bytes().any(|b| match b {
+                        b'(' | b'[' | b'{' => {
+                            inner_depth += 1;
+                            false
+                        }
+                        b')' | b']' | b'}' => {
+                            inner_depth -= 1;
+                            false
+                        }
+                        b'?' => inner_depth <= 0,
+                        _ => false,
+                    });
                     if !is_condition
+                        && !inner_is_ternary
                         && has_top_level_comparison(inner)
                         && !inner.trim_start().starts_with("float(")
                     {
@@ -923,14 +1086,32 @@ fn wrap_compound_rhs(rhs: &str) -> String {
 
 /// `(a < b) * x` / `x * (a < b)` -> `float(a < b) * x`; HLSL converts the bool implicitly.
 fn comparison_arithmetic(line: &str) -> String {
-    // Any arithmetic operator (not just `*`) converts the bool in HLSL.
-    // The inner pattern allows `&&`/`||` between comparisons (still no nested
-    // parens, commas or single `&`/`|`), so `(a < b && c < d) * x` converts too.
-    let inner = r"[^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?(?:\s*(?:&&|\|\|)\s*[^()=<>!&|?:;]+?(?:<=|>=|==|!=|<|>)[^()=<>!&|?:;]+?)*";
+    // Any arithmetic operator (not just `*`) converts the bool in HLSL. The group only
+    // needs a comparison in *any* `&&`/`||` segment (`(a < b && flag) * x` converts the
+    // whole group once); the loose inner pattern matches the group and the closure
+    // checks for a comparison operator before wrapping.
+    let has_comparison = |s: &str| re!(r"<=|>=|==|!=|<|>").is_match(s);
+    let inner = r"[^(),?:;]+?";
     let before = re!(&format!(r"(^|[^\w])\(({inner})\)(\s*[*+\-/])"));
+    let l = before
+        .replace_all(line, |c: &regex::Captures| {
+            if has_comparison(&c[2]) {
+                format!("{}float({}){}", &c[1], &c[2], &c[3])
+            } else {
+                c[0].to_string()
+            }
+        })
+        .into_owned();
     let after = re!(&format!(r"([*+\-/]\s*)\(({inner})\)"));
-    let l = before.replace_all(line, "${1}float(${2})${3}");
-    after.replace_all(&l, "${1}float(${2})").into_owned()
+    after
+        .replace_all(&l, |c: &regex::Captures| {
+            if has_comparison(&c[2]) {
+                format!("{}float({})", &c[1], &c[2])
+            } else {
+                c[0].to_string()
+            }
+        })
+        .into_owned()
 }
 
 /// Scalar and vector widths an HLSL-style overload may mix.

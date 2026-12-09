@@ -81,6 +81,7 @@
     "allow-restart-app-after-update",
     "allow-backup-export",
     "allow-backup-import",
-    "allow-runtime-get-memory-usage"
+    "allow-runtime-get-memory-usage",
+    "allow-tray-is-reopenable"
   ]
 }

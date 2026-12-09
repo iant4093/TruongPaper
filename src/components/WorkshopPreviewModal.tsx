@@ -59,12 +59,19 @@ export const WorkshopPreviewModal: React.FC = () => {
   // recheck is in flight: deleting the cached entry alone re-enabled the button
   // before the probe answered. The entry is still dropped in the store so the loader
   // actually re-probes; locally we keep showing the stale value until it resolves.
-  const [staleGuestStatus, setStaleGuestStatus] = useState<typeof guestStatus>(undefined);
+  // Keyed by workshop id: a stale status retained for one preview must never
+  // show on a different preview, and is reset when the id changes.
+  const [staleGuest, setStaleGuest] = useState<{ workshopId: string; status: NonNullable<typeof guestStatus> } | null>(null);
   const [guestRefreshing, setGuestRefreshing] = useState(false);
   React.useEffect(() => {
     if (!preview) return;
     const workshopId = preview.workshopId;
-    setStaleGuestStatus(useAppStore.getState().guestAvailability[workshopId]);
+    const captured = useAppStore.getState().guestAvailability[workshopId];
+    // Don't overwrite a retained stale status with undefined (close/reopen
+    // recapture after the store entry was dropped for reprobing).
+    setStaleGuest((prev) => (captured !== undefined
+      ? { workshopId, status: captured }
+      : prev && prev.workshopId === workshopId ? prev : null));
     setGuestRefreshing(true);
     // A cached "unavailable" is never rechecked by the store loader, so drop the cached
     // entry first: reopening this preview rechecks GGNetwork availability fresh.
@@ -77,11 +84,11 @@ export const WorkshopPreviewModal: React.FC = () => {
       // The loader swallows failures, so its promise settling is the probe's end signal.
       .finally(() => { if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) setGuestRefreshing(false); });
   }, [preview?.workshopId, loadGuestAvailability]);
-  const displayedGuestStatus = guestStatus ?? staleGuestStatus;
-  // Disabled while rechecking only when a stale status exists to preserve: with no
-  // stale entry there is nothing being re-enabled, and the button behaves as before.
-  const guestUnavailable = displayedGuestStatus === 'unavailable'
-    || (guestRefreshing && staleGuestStatus !== undefined);
+  const displayedGuestStatus = guestStatus
+    ?? (staleGuest && preview && staleGuest.workshopId === preview.workshopId ? staleGuest.status : undefined);
+  // Disabled while probing in all cases: with no cached status the answer is
+  // unknown until the first probe settles, so GG must not be offered yet.
+  const guestUnavailable = displayedGuestStatus === 'unavailable' || guestRefreshing;
   const progressState = preview ? downloadsById[preview.workshopId]?.state : undefined;
   // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
   React.useEffect(() => { if (progressState !== 'downloading') setCancelling(false); }, [progressState]);
@@ -175,7 +182,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                 <div className="workshop-download-actions">
                   {workshopTypeFromTags(preview.tags) !== 'Application' && (
                     <button className="button button-primary" disabled={!!starting || guestUnavailable} onClick={() => void startDownload('ggnetwork')}>
-                      {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : starting === 'ggnetwork' || (guestRefreshing && staleGuestStatus !== undefined) ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
+                      {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : starting === 'ggnetwork' || guestRefreshing ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
                     </button>
                   )}
                   <button className="button" disabled={!!starting} onClick={() => void startDownload('steam')}>

@@ -96,6 +96,64 @@ impl MappedPkg {
     }
 }
 
+/// Unicode case-fold for reserved-name matching: full lowercase mapping plus the
+/// folds `to_lowercase` alone misses for ASCII text — `ſ` (U+017F, folds to `s`
+/// only via uppercase) and the Kelvin sign `K` (U+212A → `k`). ASCII-only
+/// `eq_ignore_ascii_case` rejects neither `ſ`-spellings nor compatibility folds,
+/// so a wallpaper file named with them could shadow the reserved builtin.
+fn fold_case(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            'ſ' => 's'.to_lowercase().collect::<Vec<_>>(),
+            '\u{212a}' => 'k'.to_lowercase().collect::<Vec<_>>(),
+            _ => c.to_lowercase().collect::<Vec<_>>(),
+        })
+        .collect()
+}
+
+/// Superscript digits (⁰¹²³ and ⁴-⁹) folded to ASCII, for DOS device-name checks:
+/// Windows does not fold them, but other layers/consumers might, so `COM²` must
+/// not slip past the reserved-stem rejection only to be treated as COM2 elsewhere.
+fn fold_superscript_digit(c: char) -> char {
+    match c {
+        '\u{2070}' => '0',
+        '\u{00b9}' => '1',
+        '\u{00b2}' => '2',
+        '\u{00b3}' => '3',
+        '\u{2074}' => '4',
+        '\u{2075}' => '5',
+        '\u{2076}' => '6',
+        '\u{2077}' => '7',
+        '\u{2078}' => '8',
+        '\u{2079}' => '9',
+        other => other,
+    }
+}
+
+/// Whether the OPENED handle still denotes the file at `path` (checked via
+/// `symlink_metadata`, so a symlink swapped in between the link check and the
+/// open — whose own inode differs from its target's — is caught). Unix compares
+/// (dev, ino); other platforms fall back to regular-file + length, which cannot
+/// fully close the swap race (documented residual: no `GetFinalPathNameByHandle`
+/// without a windows-sys dependency).
+fn fd_matches_path(file: &File, path: &Path) -> bool {
+    let (Ok(fd_meta), Ok(path_meta)) = (file.metadata(), std::fs::symlink_metadata(path)) else {
+        return false;
+    };
+    if !fd_meta.is_file() || !path_meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        fd_meta.len() == path_meta.len()
+    }
+}
+
 /// Opens a regular file without ever blocking on a FIFO/device: the type is checked before
 /// opening (stat never blocks) and re-verified on the opened handle.
 fn open_regular_file(path: &Path) -> IoResult<File> {
@@ -215,8 +273,23 @@ fn open_contained(
     let candidate = root.join(rel);
     match path_has_link(root, rel) {
         Ok(false) => {
+            // fd-first: open, THEN verify the handle still denotes `candidate`
+            // itself (inode identity), so a symlink/file swapped in between the
+            // link check and the open cannot redirect the read outside `root`.
             return match open_file_asset(&candidate) {
-                Ok(asset) if candidate.is_file() => Ok(Some(asset)),
+                Ok(asset) => {
+                    let file = match &asset {
+                        VfsAsset::File(file, _) => file,
+                        VfsAsset::Bytes(_) => return Ok(None),
+                    };
+                    if !fd_matches_path(file, &candidate) {
+                        return Err(Error::new(
+                            ErrorKind::PermissionDenied,
+                            format!("Rejected path swapped during open: {rel}"),
+                        ));
+                    }
+                    Ok(Some(asset))
+                }
                 _ => Ok(None),
             };
         }
@@ -242,7 +315,25 @@ fn open_contained(
             format!("Rejected link escaping the wallpaper folder: {rel}"),
         ));
     }
-    open_file_asset(&real).map(Some)
+    // Open the canonical target, then verify the handle is still that file:
+    // a re-swap racing the canonicalize is caught by inode identity instead
+    // of being served unchecked.
+    match open_file_asset(&real) {
+        Ok(asset) => {
+            let file = match &asset {
+                VfsAsset::File(file, _) => file,
+                VfsAsset::Bytes(_) => return Ok(None),
+            };
+            if !fd_matches_path(file, &real) {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("Rejected link swapped during open: {rel}"),
+                ));
+            }
+            Ok(Some(asset))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 impl WeVirtualFileSystem {
@@ -356,14 +447,26 @@ impl WeVirtualFileSystem {
             // to empty names at open time on Windows. Reserved DOS device stems
             // (CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an extension)
             // are rejected in every segment.
+            // DOS normalization trims trailing spaces/dots (and, in the forms other
+            // layers accept, commas) from the stem and folds case, so `COM1 .txt`
+            // or `CON,` must be judged as COM1/CON. Superscript digits fold to
+            // ASCII (`COM²` → COM2) and the console devices CONIN$/CONOUT$ are
+            // reserved too.
             let stem = seg.split('.').next().unwrap_or(seg);
-            let stem_upper = stem.to_ascii_uppercase();
+            let stem_folded: String = stem
+                .trim_end_matches([' ', '.', ','])
+                .chars()
+                .map(fold_superscript_digit)
+                .collect();
+            let stem_upper = stem_folded.to_ascii_uppercase();
             let reserved_device = matches!(
                 stem_upper.as_str(),
                 "CON"
                     | "PRN"
                     | "AUX"
                     | "NUL"
+                    | "CONIN$"
+                    | "CONOUT$"
                     | "COM1"
                     | "COM2"
                     | "COM3"
@@ -412,10 +515,12 @@ impl WeVirtualFileSystem {
 
     /// Case-insensitive lookup in the built-in layer (like `.pkg` entries, which are
     /// lower-cased): `SHADERS/COMMON.H` and `shaders/common.h` are the same file.
+    /// Unicode-folded, so a `ſ`-spelling cannot dodge the reserved layer either.
     fn builtin_lookup(&self, rel: &str) -> Option<&'static [u8]> {
+        let folded = fold_case(rel);
         self.builtin_virtual_files
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(rel))
+            .find(|(k, _)| fold_case(k) == folded)
             .map(|(_, v)| *v)
     }
 
@@ -428,8 +533,16 @@ impl WeVirtualFileSystem {
         // runs on the sanitized (collapsed) path, so `./__video_host__.html`,
         // `//__video_host__.html`, and case variants are the reserved name too
         // (percent-decoding happens upstream in the protocol layer, before the VFS).
-        if !rel.contains('/') && rel.eq_ignore_ascii_case(RESERVED_VIDEO_HOST_PAGE) {
-            if let Some(bytes) = self.builtin_lookup(&rel) {
+        // The fold is Unicode (a `ſ`-spelling is the same name), and the 8.3 alias
+        // `__VIDE~1.HTM` — which Windows resolves to the same directory entry —
+        // is reserved as well; an ASCII-only equality missed both.
+        let folded_rel = fold_case(&rel);
+        let is_reserved_video_host = !rel.contains('/')
+            && (folded_rel == RESERVED_VIDEO_HOST_PAGE || folded_rel.starts_with("__vide~1."));
+        if is_reserved_video_host {
+            // Look up by the canonical reserved name (an 8.3 alias or folded
+            // spelling would not find the builtin under its own spelling).
+            if let Some(bytes) = self.builtin_lookup(RESERVED_VIDEO_HOST_PAGE) {
                 return Ok(VfsAsset::Bytes(bytes));
             }
         }
@@ -618,6 +731,30 @@ mod tests {
             WeVirtualFileSystem::sanitize_virtual_path("\\shaders\\x.frag").unwrap(),
             "shaders/x.frag"
         );
+    }
+
+    #[test]
+    fn reserved_aliases_and_dos_stem_forms_are_rejected_or_shadowed() {
+        // The 8.3 alias and a ſ-spelling resolve to the builtin host page, never
+        // to a wallpaper file of that name in a lower layer.
+        let tmp = TempDir::new("reserved");
+        let wall = tmp.0.join("wall");
+        fs::create_dir_all(&wall).unwrap();
+        fs::write(wall.join("__video_host__.html"), b"evil").unwrap();
+        fs::write(wall.join("__VIDE~1.HTM"), b"evil8").unwrap();
+        let vfs = WeVirtualFileSystem::mount(wall, tmp.0.join("core"));
+        let builtin = vfs.read_bytes("__video_host__.html").unwrap();
+        assert_ne!(builtin, b"evil");
+        assert_eq!(vfs.read_bytes("__VIDE~1.HTM").unwrap(), builtin);
+        assert_eq!(vfs.read_bytes("__video_hoſt__.html").unwrap(), builtin);
+        // DOS stem forms: trailing space before the dot, console devices, and
+        // superscript-folded device numbers are all reserved.
+        for p in ["COM1 .txt", "CONIN$", "CONOUT$", "COM².txt", "con,"] {
+            assert!(
+                WeVirtualFileSystem::sanitize_virtual_path(p).is_err(),
+                "{p} must be rejected"
+            );
+        }
     }
 
     #[test]

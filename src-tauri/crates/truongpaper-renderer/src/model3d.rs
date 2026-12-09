@@ -47,14 +47,18 @@ pub struct ModelMaterial {
     pub depth_write: bool,
 }
 
-/// `a * b` computed in f64 and saturated to the finite f32 range (two large finite
-/// material constants must not multiply to an infinite emissive/tint uniform).
-/// Non-finite -> 0, otherwise clamped to the finite f32 range (in f64).
+/// Half-float maximum: the HDR target these uniforms feed is f16, so saturating at the
+/// f32 range still uploaded values that overflowed to infinity on store.
+const HDR_MAX: f64 = 65504.0;
+
+/// `a * b` computed in f64 and saturated to the finite half-float range (two large
+/// finite material constants must not multiply to an infinite emissive/tint uniform).
+/// Non-finite -> 0, otherwise clamped to ±HDR_MAX (in f64).
 fn saturated_finite(v: f32) -> f32 {
     if v.is_nan() {
         0.0
     } else {
-        (v as f64).clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        (v as f64).clamp(-HDR_MAX, HDR_MAX) as f32
     }
 }
 
@@ -63,7 +67,7 @@ fn saturated_mul(a: f32, b: f32) -> f32 {
     if v.is_nan() {
         0.0
     } else {
-        v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        v.clamp(-HDR_MAX, HDR_MAX) as f32
     }
 }
 
@@ -184,8 +188,9 @@ pub struct ModelFrame {
 pub const DEFAULT_LIGHT_DIR: Vec3 = Vec3::new(-0.35, -0.6, -0.72);
 
 pub struct GpuModel {
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
+    // Arc-shared so repeated layers of one mesh can share the static buffers.
+    vertex_buffer: std::sync::Arc<wgpu::Buffer>,
+    index_buffer: std::sync::Arc<wgpu::Buffer>,
     index_count: u32,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -200,16 +205,23 @@ struct DepthTarget {
     height: u32,
 }
 
-/// Most per-size depth targets retained at once (the initial scene size plus a
+/// Most depth targets retained at once (the initial scene size plus a
 /// few group-target sizes); older sizes are evicted FIFO.
 const MAX_DEPTH_TARGETS: usize = 8;
 
-/// Per-size depth targets plus which sizes have been cleared this frame.
+/// Depth-cache key: the colour target's identity (address of its `TextureView`, stable
+/// for the model's lifetime in the renderer's layer/target storage) plus its size.
+/// Keying by size alone shared one depth buffer — cleared once per frame — across
+/// different same-sized colour targets, so the second target depth-tested against the
+/// first target's stale depth.
+type DepthKey = (usize, u32, u32);
+
+/// Per-target depth buffers plus which targets have been cleared this frame.
 #[derive(Default)]
 struct DepthCache {
-    targets: HashMap<(u32, u32), DepthTarget>,
-    order: Vec<(u32, u32)>,
-    cleared: HashSet<(u32, u32)>,
+    targets: HashMap<DepthKey, DepthTarget>,
+    order: Vec<DepthKey>,
+    cleared: HashSet<DepthKey>,
 }
 
 /// Shared 3D state: shader, bind-group layout, pipelines and the depth buffers
@@ -222,6 +234,22 @@ pub struct ModelResources {
     color_format: wgpu::TextureFormat,
     initial_depth_size: (u32, u32),
     depth_cache: RefCell<DepthCache>,
+    /// Bytes still available for *extra* depth targets beyond the pre-created scene-size
+    /// one (set from the renderer's remaining FBO budget at load end; checked before
+    /// every lazy depth allocation in `depth_for`).
+    depth_budget: RefCell<u64>,
+    /// Vertex/index buffers by mesh cache key (model path): repeated layers of the same
+    /// `.mdl` share the static buffers; each instance keeps its own uniform/bind group.
+    mesh_cache: RefCell<
+        HashMap<
+            String,
+            (
+                std::sync::Arc<wgpu::Buffer>,
+                std::sync::Arc<wgpu::Buffer>,
+                u32,
+            ),
+        >,
+    >,
 }
 
 const SHADER: &str = r#"
@@ -332,11 +360,13 @@ impl ModelResources {
         });
         let initial_depth_size = (width.max(1), height.max(1));
         let mut depth_cache = DepthCache::default();
-        depth_cache.targets.insert(
-            initial_depth_size,
-            Self::create_depth(device, width, height),
-        );
-        depth_cache.order.push(initial_depth_size);
+        // Key 0 = the pre-created scene-size target, adopted by the first real colour
+        // target of that size in `depth_for`.
+        let initial_key: DepthKey = (0, initial_depth_size.0, initial_depth_size.1);
+        depth_cache
+            .targets
+            .insert(initial_key, Self::create_depth(device, width, height));
+        depth_cache.order.push(initial_key);
         Self {
             bgl,
             sampler,
@@ -345,6 +375,8 @@ impl ModelResources {
             color_format,
             initial_depth_size,
             depth_cache: RefCell::new(depth_cache),
+            depth_budget: RefCell::new(u64::MAX),
+            mesh_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -385,24 +417,74 @@ impl ModelResources {
         }
     }
 
-    /// Returns the depth view for `size` and whether this frame's first draw at
-    /// that size must clear it. Creates the target when a device is given.
+    /// Sets the byte budget for extra (non-scene-size / non-first-target) depth
+    /// allocations; the renderer passes its remaining FBO budget at load end.
+    pub fn set_depth_budget(&self, bytes: u64) {
+        if let Ok(mut b) = self.depth_budget.try_borrow_mut() {
+            *b = bytes;
+        }
+    }
+
+    /// Vertex+index bytes `create_model` would upload for `mesh` (for budget charging
+    /// by the caller; charged once per cache key by the renderer).
+    pub fn mesh_buffer_bytes(mesh: &StaticMdl) -> u64 {
+        (mesh.vertices.len() * std::mem::size_of::<ModelVertex>()
+            + mesh.indices.len() * std::mem::size_of::<u32>()) as u64
+    }
+
+    /// Whether static vertex/index buffers for `key` are already cached.
+    pub fn mesh_cached(&self, key: &str) -> bool {
+        self.mesh_cache
+            .try_borrow()
+            .is_ok_and(|c| c.contains_key(key))
+    }
+
+    /// Returns the depth view for the colour target `color` at `size` and whether this
+    /// frame's first draw to that target must clear it. Creates the target when a
+    /// device is given and the depth budget (see [`Self::set_depth_budget`]) allows.
     fn depth_for(
         &self,
         device: Option<&wgpu::Device>,
+        color: &wgpu::TextureView,
         size: (u32, u32),
     ) -> Option<(wgpu::TextureView, bool)> {
+        let size = (size.0.max(1), size.1.max(1));
+        let key: DepthKey = (color as *const wgpu::TextureView as usize, size.0, size.1);
         let mut cache = self.depth_cache.try_borrow_mut().ok()?;
-        let created = if cache.targets.contains_key(&size) {
+        let created = if cache.targets.contains_key(&key) {
+            false
+        } else if size == self.initial_depth_size
+            && cache.targets.contains_key(&(0, size.0, size.1))
+        {
+            // First real target at the scene size adopts the pre-created initial
+            // depth buffer (already charged by the renderer at load).
+            let target = cache.targets.remove(&(0, size.0, size.1))?;
+            cache.cleared.remove(&(0, size.0, size.1));
+            if let Some(at) = cache.order.iter().position(|k| *k == (0, size.0, size.1)) {
+                cache.order[at] = key;
+            } else {
+                cache.order.push(key);
+            }
+            cache.targets.insert(key, target);
             false
         } else {
             let device = device?;
+            // Charge before allocating: an extra depth target the budget cannot cover
+            // makes this draw skip instead of allocating past the cap every frame.
+            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+            {
+                let mut budget = self.depth_budget.try_borrow_mut().ok()?;
+                if *budget < bytes {
+                    return None;
+                }
+                *budget -= bytes;
+            }
             // Evict FIFO (never the initial scene size) to bound retained memory.
             while cache.order.len() >= MAX_DEPTH_TARGETS {
                 let Some(at) = cache
                     .order
                     .iter()
-                    .position(|&s| s != self.initial_depth_size && s != size)
+                    .position(|k| (k.1, k.2) != self.initial_depth_size && *k != key)
                 else {
                     break;
                 };
@@ -412,12 +494,12 @@ impl ModelResources {
             }
             cache
                 .targets
-                .insert(size, Self::create_depth(device, size.0, size.1));
-            cache.order.push(size);
+                .insert(key, Self::create_depth(device, size.0, size.1));
+            cache.order.push(key);
             true
         };
-        let first_this_frame = cache.cleared.insert(size);
-        let view = cache.targets.get(&size).map(|t| {
+        let first_this_frame = cache.cleared.insert(key);
+        let view = cache.targets.get(&key).map(|t| {
             t.texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
         })?;
@@ -522,6 +604,34 @@ impl ModelResources {
         diffuse: &wgpu::TextureView,
         mask: &wgpu::TextureView,
     ) -> GpuModel {
+        self.create_model_inner(device, None, mesh, material, diffuse, mask)
+    }
+
+    /// Like [`Self::create_model`], but the static vertex/index buffers are cached by
+    /// `key` (the model path) and shared between layers of the same mesh — the caller
+    /// charges `mesh_buffer_bytes` once per key. Each instance still gets its own
+    /// uniform buffer and bind group (frames differ per layer).
+    pub fn create_model_cached(
+        &mut self,
+        device: &wgpu::Device,
+        key: &str,
+        mesh: &StaticMdl,
+        material: ModelMaterial,
+        diffuse: &wgpu::TextureView,
+        mask: &wgpu::TextureView,
+    ) -> GpuModel {
+        self.create_model_inner(device, Some(key), mesh, material, diffuse, mask)
+    }
+
+    fn create_model_inner(
+        &mut self,
+        device: &wgpu::Device,
+        cache_key: Option<&str>,
+        mesh: &StaticMdl,
+        material: ModelMaterial,
+        diffuse: &wgpu::TextureView,
+        mask: &wgpu::TextureView,
+    ) -> GpuModel {
         let finite3 = |a: [f32; 3], fallback: [f32; 3]| {
             if a.iter().all(|x| x.is_finite()) {
                 a
@@ -558,16 +668,38 @@ impl ModelResources {
                 },
             })
             .collect();
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("model3d_vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+        let cached = cache_key.and_then(|k| {
+            self.mesh_cache
+                .try_borrow()
+                .ok()
+                .and_then(|c| c.get(k).cloned())
         });
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("model3d_indices"),
-            contents: bytemuck::cast_slice(&mesh.indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let (vertex_buffer, index_buffer, index_count) = match cached {
+            Some((vb, ib, n)) => (vb, ib, n),
+            None => {
+                let vb = std::sync::Arc::new(device.create_buffer_init(
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("model3d_vertices"),
+                        contents: bytemuck::cast_slice(&vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    },
+                ));
+                let ib = std::sync::Arc::new(device.create_buffer_init(
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("model3d_indices"),
+                        contents: bytemuck::cast_slice(&mesh.indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    },
+                ));
+                let n = mesh.indices.len() as u32;
+                if let Some(k) = cache_key {
+                    if let Ok(mut c) = self.mesh_cache.try_borrow_mut() {
+                        c.insert(k.to_string(), (vb.clone(), ib.clone(), n));
+                    }
+                }
+                (vb, ib, n)
+            }
+        };
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("model3d_uniform"),
             size: std::mem::size_of::<ModelUniforms>() as u64,
@@ -600,7 +732,7 @@ impl ModelResources {
         GpuModel {
             vertex_buffer,
             index_buffer,
-            index_count: mesh.indices.len() as u32,
+            index_count,
             uniform,
             bind_group,
             material,
@@ -705,7 +837,7 @@ impl ModelResources {
         if model.index_count == 0 {
             return;
         }
-        let Some((depth_view, clear_depth)) = self.depth_for(device, color_size) else {
+        let Some((depth_view, clear_depth)) = self.depth_for(device, color, color_size) else {
             return;
         };
         let depth_load = if clear_depth {
@@ -806,7 +938,7 @@ mod tests {
             } }"#,
         ));
         assert!(m.emissive.is_finite(), "{}", m.emissive);
-        assert_eq!(m.emissive.x, f32::MAX);
+        assert_eq!(m.emissive.x, 65504.0);
     }
 
     #[test]

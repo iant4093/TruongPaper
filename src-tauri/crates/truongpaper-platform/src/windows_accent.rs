@@ -171,9 +171,26 @@ impl AccentEntry {
     }
 }
 
-/// Broadcasts `WM_SETTINGCHANGE("ImmersiveColorSet")`. A zero return from
-/// `SendMessageTimeoutW` is a failure/timeout and is propagated, not discarded.
-fn broadcast_setting_change() -> Result<(), String> {
+/// Total budget for every `WM_SETTINGCHANGE` broadcast in one
+/// `set_accent_color` call (the apply broadcast *and* the rollback
+/// re-broadcast share it). `SendMessageTimeoutW`'s timeout is per receiving
+/// window, so a fixed 500 ms per broadcast stacked without bound across all
+/// top-level windows — and again on rollback. Passing each broadcast only the
+/// time remaining in this shared budget caps the total caller-visible wait at
+/// ~1 s instead of 500 ms × windows × broadcasts.
+const BROADCAST_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+/// Per-broadcast timeout ceiling (a single recipient never waits longer).
+const BROADCAST_PER_CALL_CAP_MS: u32 = 500;
+
+/// Broadcasts `WM_SETTINGCHANGE("ImmersiveColorSet")` within `deadline`. A zero
+/// return from `SendMessageTimeoutW` is a failure/timeout and is propagated,
+/// not discarded.
+fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("WM_SETTINGCHANGE broadcast budget exhausted".to_string());
+    }
+    let timeout_ms = (remaining.as_millis() as u32).clamp(1, BROADCAST_PER_CALL_CAP_MS);
     let topic = w!("ImmersiveColorSet");
     let mut result: usize = 0;
     // SAFETY: broadcast with a static, NUL-terminated string; hung windows are skipped.
@@ -184,7 +201,7 @@ fn broadcast_setting_change() -> Result<(), String> {
             WPARAM(0),
             LPARAM(topic.as_ptr() as isize),
             SMTO_ABORTIFHUNG,
-            500,
+            timeout_ms,
             Some(&mut result as *mut usize),
         )
     };
@@ -260,19 +277,24 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
             "could not snapshot a current accent value; refusing to overwrite it".to_string(),
         );
     }
+    // One shared deadline for the apply broadcast and any rollback
+    // re-broadcast (see BROADCAST_BUDGET).
+    let broadcast_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
     let attempt = || -> Result<(), String> {
         for entry in &entries {
             entry.write_new()?;
         }
-        broadcast_setting_change()
+        broadcast_setting_change(broadcast_deadline)
     };
     if let Err(err) = attempt() {
         for (entry, prev) in entries.iter().zip(&previous) {
             entry.rollback(prev);
         }
         // Rollback changed the values back: tell Explorer/apps to reload the
-        // restored accent (best-effort; the original error is returned).
-        if let Err(rb_err) = broadcast_setting_change() {
+        // restored accent (best-effort; the original error is returned, and
+        // the re-broadcast shares the same deadline — by now it may simply
+        // report the budget exhausted, which is logged, not fatal).
+        if let Err(rb_err) = broadcast_setting_change(broadcast_deadline) {
             tracing::warn!("accent rollback rebroadcast failed: {rb_err}");
         }
         return Err(err);

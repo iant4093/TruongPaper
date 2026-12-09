@@ -64,6 +64,15 @@ const RETRY_WAIT: Duration = Duration::from_millis(50);
 /// Safety-net refresh of the shared monitor geometry; real changes arrive as display
 /// notifications (`take_changed`) which invalidate the cache immediately.
 const GEOMETRY_REFRESH: Duration = Duration::from_secs(15);
+/// First retry delay for displays whose surface creation failed during a rebuild; doubled
+/// on each still-partial retry up to [`PARTIAL_RETRY_MAX`].
+const PARTIAL_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const PARTIAL_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Next partial-rebuild retry delay: double the current one, capped.
+fn next_partial_retry_delay(current: Duration) -> Duration {
+    (current * 2).min(PARTIAL_RETRY_MAX)
+}
 /// Age after which other threads re-query the shared monitor list.
 const LIVE_MONITORS_TTL: Duration = Duration::from_secs(5);
 /// Largest offscreen scene target edge.
@@ -2607,6 +2616,9 @@ struct Carry {
     diag_clear: Option<Option<String>>,
     /// Whether the (new) surface window must stay hidden (system wallpaper showing through).
     hidden: bool,
+    /// The carried content is a failed scene load: keep showing the failure state instead
+    /// of retrying the load on the rebuilt surface.
+    load_failed: bool,
 }
 
 /// Prefers an sRGB swapchain format (photos are uploaded as `Rgba8UnormSrgb`).
@@ -2695,6 +2707,7 @@ impl MonitorRenderer {
             awaiting_photo,
             diag_clear,
             hidden,
+            load_failed,
             ..
         } = self;
         Carry {
@@ -2708,6 +2721,7 @@ impl MonitorRenderer {
             awaiting_photo,
             diag_clear,
             hidden,
+            load_failed,
         }
     }
 
@@ -2722,6 +2736,7 @@ impl MonitorRenderer {
         self.awaiting_photo = carry.awaiting_photo;
         self.diag_clear = carry.diag_clear;
         self.hidden = carry.hidden;
+        self.load_failed = carry.load_failed;
         self.dirty = true;
     }
 
@@ -3113,6 +3128,11 @@ impl MonitorRenderer {
         // The caption (its clock above all) keeps up while paused: a change redraws the still.
         if matches!(self.content, Content::Photo) && self.overlay_text.as_ref() != overlay {
             self.overlay_text = overlay.cloned();
+            self.dirty = true;
+        } else if !matches!(self.content, Content::Photo) && self.overlay_text.is_some() {
+            // Content switched away from Photo: drop the stale caption so returning to a
+            // photo with the same text still refreshes (and scenes never draw it).
+            self.overlay_text = None;
             self.dirty = true;
         }
         let needs_still = self.dirty
@@ -3677,8 +3697,8 @@ enum RunEnd {
     GpuChanged,
 }
 
-/// Polls the device on drop. Declared in `run_renderer` right after the GPU is created (so
-/// it drops after the monitors/surfaces declared later): a panic unwinding through the
+/// Polls the device on drop. Declared in `run_renderer` after `monitors` (so reverse
+/// drop order polls *before* the monitors/surfaces drop): a panic unwinding through the
 /// renderer then still waits for queued work and presents before its surfaces and device
 /// are dropped — and before the supervisor tears the platform windows down — instead of
 /// destroying swapchains with work in flight (the NVIDIA Vulkan shutdown crash).
@@ -3786,10 +3806,6 @@ fn run_renderer(
         drop(targets);
         return RunEnd::SetupFailed;
     };
-    // Polls the device when this scope is left by unwinding (declared before `monitors`,
-    // so it drops after them): surfaces never die with work still in flight, and the
-    // supervisor's window teardown only runs after the poll.
-    let _poll_on_drop = PollOnDrop(gpu.device.clone());
     let device_lost = Arc::new(AtomicBool::new(false));
     {
         let flag = Arc::clone(&device_lost);
@@ -3817,6 +3833,11 @@ fn run_renderer(
         drop(monitors);
         return RunEnd::SetupFailed;
     }
+    // Polls the device when this scope is left by unwinding. Declared *after* `monitors`
+    // so reverse-declaration drop order runs the poll while the surfaces are still alive:
+    // surfaces never die with work still in flight, and the supervisor's window teardown
+    // only runs after the poll.
+    let _poll_on_drop = PollOnDrop(gpu.device.clone());
     // Record only the geometries that actually came up; a display missing here differs
     // from the next refresh's target set and is retried by the rebuild below.
     surface_geoms = geoms
@@ -3857,6 +3878,13 @@ fn run_renderer(
     // dedupes by the *span source's* generation, so spanned displays need their own record
     // or only the first of them would ever emit.
     let mut presented_per_display: HashMap<String, u64> = HashMap::new();
+    // Partial initial setup (some displays' surfaces failed to come up) retries on the
+    // same backoff schedule as a partial rebuild below, instead of waiting out a full
+    // geometry-refresh interval from launch.
+    let mut partial_retry_at: Option<Instant> = (!geoms.is_empty()
+        && surface_geoms.len() < geoms.len())
+    .then(|| Instant::now() + PARTIAL_RETRY_INITIAL);
+    let mut partial_retry_delay = PARTIAL_RETRY_INITIAL;
 
     let end = loop {
         with_faults(|l| l.set_current(None));
@@ -3881,7 +3909,9 @@ fn run_renderer(
             platform_event = true;
             invalidate_live_monitors();
             pending_geoms = Some(monitor_geometries(app));
-        } else if geoms_at.elapsed() >= GEOMETRY_REFRESH {
+        } else if geoms_at.elapsed() >= GEOMETRY_REFRESH
+            || partial_retry_at.is_some_and(|at| Instant::now() >= at)
+        {
             invalidate_live_monitors();
             pending_geoms = Some(monitor_geometries(app));
         }
@@ -3894,11 +3924,25 @@ fn run_renderer(
             if rebuild_all || surface_geometry_changed(&surface_geoms, &next) {
                 platform_event = true;
                 let diff = GeometryDiff::between(&surface_geoms, &next);
-                let keep = windows_to_keep(
-                    platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS,
-                    rebuild_all,
-                    &diff,
-                );
+                // Did the *target* geometry change (vs the last target set), or is this a
+                // retry of displays whose surface creation failed last time at unchanged
+                // geometry? Only the former is a real hotplug: it emits `monitors://changed`
+                // and re-restores appeared/vanished displays below. A partial retry keeps
+                // the windows that did come up (per-monitor rebuild of just the missing
+                // displays) instead of tearing everything down on every attempt.
+                let geometry_differs = surface_geometry_changed(&geoms, &next)
+                    || (next.is_empty() && !geoms.is_empty());
+                let partial_retry =
+                    !rebuild_all && !geometry_differs && surface_geoms.len() < next.len();
+                let keep = if partial_retry {
+                    diff.unchanged.clone()
+                } else {
+                    windows_to_keep(
+                        platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS,
+                        rebuild_all,
+                        &diff,
+                    )
+                };
                 tracing::info!(
                     "display geometry changed (added {:?}, removed {:?}, changed {:?}, kept {:?}, full rebuild {rebuild_all}); recreating desktop surfaces",
                     diff.added,
@@ -3907,13 +3951,19 @@ fn run_renderer(
                     keep
                 );
                 // Unchanged displays keep their loaded scene / photo; only their surface is new.
+                // Diffed against the last *target* set (`geoms`), not the success subset
+                // (`surface_geoms`): a perpetually failing display is in both target sets,
+                // so it is not re-restored (scheduler re-apply churn) on every retry.
                 let restore_ids = hotplug_restore_ids(
-                    &surface_geoms
-                        .iter()
-                        .map(|g| g.id.clone())
-                        .collect::<Vec<_>>(),
+                    &geoms.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
                     &next.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
                 );
+                // Let queued work finish before any surface is dropped, as at shutdown:
+                // destroying a swapchain with a present in flight is what the shutdown
+                // poll protects against, and the drain/`into_carry` below drops surfaces.
+                // (Polling after the drain, as before, waited on an already-destroyed
+                // swapchain.)
+                let _ = gpu.device.poll(wgpu::Maintain::Wait);
                 let mut carried: HashMap<String, Carry> = HashMap::new();
                 let mut kept: Vec<MonitorRenderer> = Vec::new();
                 for m in monitors.drain(..) {
@@ -3931,11 +3981,7 @@ fn run_renderer(
                 // a transient/partial failure look just-refreshed, delaying the retry by a
                 // full refresh interval. `surface_geoms` likewise only records per-monitor
                 // successes below, so a partial rebuild — even at unchanged geometry —
-                // differs from the target set and is retried.
-                // Let queued work finish before windows are destroyed, as at shutdown:
-                // destroying a swapchain with a present in flight is what the shutdown
-                // poll protects against, and the in-loop rebuild destroys windows too.
-                let _ = gpu.device.poll(wgpu::Maintain::Wait);
+                // differs from the target set and is retried (on the backoff schedule).
                 let targets = if keep.is_empty() {
                     desktop.teardown(app);
                     desktop.create(app, instance, &geoms)
@@ -3987,18 +4033,19 @@ fn run_renderer(
                 }
                 if rebuilt_all {
                     geoms_at = Instant::now();
+                    partial_retry_at = None;
+                    partial_retry_delay = PARTIAL_RETRY_INITIAL;
                 } else {
                     tracing::warn!(
                         "desktop surfaces cover only {}/{} displays after recreation; \
-                         retrying the missing displays at the next refresh",
+                         retrying the missing displays in {partial_retry_delay:?}",
                         monitors.len(),
                         geoms.len()
                     );
-                    // Retry soon, not a full refresh interval from now: backdate the
-                    // last-success clock to just inside the retry window.
-                    geoms_at = Instant::now()
-                        .checked_sub(GEOMETRY_REFRESH - Duration::from_secs(2))
-                        .unwrap_or_else(Instant::now);
+                    // Retry the missing displays on a backoff (2 s doubling to 30 s),
+                    // not a fixed fast loop against a display that may never come up.
+                    partial_retry_at = Some(Instant::now() + partial_retry_delay);
+                    partial_retry_delay = next_partial_retry_delay(partial_retry_delay);
                 }
                 if !geoms.is_empty() {
                     let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
@@ -4010,7 +4057,11 @@ fn run_renderer(
                 for id in &restore_ids {
                     crate::scheduler::note_monitor_disconnected(id);
                 }
-                let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                // Only a real geometry change is a monitors change for the frontend: a
+                // partial-retry recreation at unchanged geometry must not flicker it.
+                if geometry_differs {
+                    let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                }
                 host.set_live_renderer_attached(!monitors.is_empty());
                 crate::wallpaper_webview::reattach_all();
                 #[cfg(target_os = "windows")]
@@ -4025,6 +4076,11 @@ fn run_renderer(
                 tracing::debug!("ignored display notification with unchanged geometry");
                 geoms = next;
                 geoms_at = Instant::now();
+                if !geoms.is_empty() {
+                    // Surfaces cover the target set: no partial retry pending.
+                    partial_retry_at = None;
+                    partial_retry_delay = PARTIAL_RETRY_INITIAL;
+                }
                 refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
             }
         }
@@ -4051,13 +4107,18 @@ fn run_renderer(
         let scenes = scene_worker.drain();
         let photo_ready = photo_ready || !scenes.is_empty();
         for done in scenes {
-            if let Some(m) = monitors
+            match monitors
                 .iter_mut()
                 .find(|m| m.monitor_id == done.monitor_id)
             {
-                if let Some(old) = m.ready_scene.replace(done) {
-                    discard(old);
+                Some(m) => {
+                    if let Some(old) = m.ready_scene.replace(done) {
+                        discard(old);
+                    }
                 }
+                // No surface for this display (removed / never came up): freeing the
+                // decoded scene on the render thread stalls it — reaper thread instead.
+                None => discard(done),
             }
         }
 
@@ -4200,6 +4261,10 @@ fn run_renderer(
                 })
                 .collect::<Vec<_>>(),
         );
+        // A display absent from the live surfaces left (or failed to come up): forget its
+        // presented generation so a return re-announces `wallpaper://loaded` even when the
+        // generation is unchanged, instead of matching the stale record forever.
+        presented_per_display.retain(|id, _| monitors.iter().any(|m| &m.monitor_id == id));
         for (m, sound_owner) in monitors.iter_mut().zip(owners) {
             let rt = rt_of(&m.monitor_id);
             let hide = shows_system_wallpaper(rt);
@@ -4213,6 +4278,15 @@ fn run_renderer(
                 // too, or a stall from before hiding holds the loop in its fast retry wait
                 // and blocks idling for every other display.
                 m.stalled = false;
+                // Drain queued diagnostics/errors before skipping: hidden for a long
+                // stretch must not strand them (a pending diag-clear would keep the old
+                // scene's messages in the UI indefinitely).
+                if let Some(err) = m.pending_error.take() {
+                    emit_json(app, EVENT_WALLPAPER_ERROR, err);
+                }
+                if let Some(diagnostics) = m.take_diagnostics() {
+                    emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);
+                }
                 continue;
             }
             let should_render = playing(&m.monitor_id);

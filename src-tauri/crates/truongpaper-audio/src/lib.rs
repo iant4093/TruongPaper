@@ -228,6 +228,16 @@ impl SpectrumAnalyzer {
         self.sample_rate
     }
 
+    /// Clears all analyzer state (smoothed bands and magnitude history) back to
+    /// silence. Used when the worker pauses: without it, the first post-resume
+    /// tick decays a stale pre-pause `prev_frame` and ghosts the old spectrum
+    /// back onto the screen.
+    pub fn reset(&mut self) {
+        self.prev_frame = AudioSpectrumFrame::default();
+        self.mag_left.fill(0.0);
+        self.mag_right.fill(0.0);
+    }
+
     pub fn process_stereo_pcm(
         &mut self,
         left_pcm: &[f32; FFT_SIZE],
@@ -342,6 +352,11 @@ impl AudioTicker {
             left: Box::new([0.0; FFT_SIZE]),
             right: Box::new([0.0; FFT_SIZE]),
         }
+    }
+
+    /// Drops all analyzer state (see [`SpectrumAnalyzer::reset`]).
+    pub fn reset(&mut self) {
+        self.analyzer.reset();
     }
 
     /// One tick using the real clock. Feeds silence when the ring is stale (watchdog).
@@ -497,7 +512,10 @@ where
                     }
                     // Publish silence while paused (once per pause): otherwise readers
                     // keep the last pre-pause spectrum frozen on screen indefinitely.
+                    // Reset the analyzer too, so the stale pre-pause frame cannot
+                    // ghost back (decaying) on the first tick after resume.
                     if !published_silence {
+                        ticker.reset();
                         latest_frame.store(Arc::new(AudioSpectrumFrame::default()));
                         published_silence = true;
                     }

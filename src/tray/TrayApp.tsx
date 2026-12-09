@@ -120,10 +120,13 @@ export const TrayApp: React.FC = () => {
     const source: WallpaperSource = activeMonitor.activeSource;
     const monitorId = activeMonitor.monitorId;
     // Keep the card until the retry settles so a failure doesn't lose it (and its error).
+    const failureAtStart = loadFailure;
     setRetryingLoad(true);
     setActionError(null);
     applyMonitorSource(monitorId, source)
-      .then(() => dismissWallpaperError(monitorId))
+      // Dismiss only the error instance captured at retry start: a fresh error
+      // landing during the retry must survive this settle.
+      .then(() => { if (useAppStore.getState().wallpaperErrors[monitorId] === failureAtStart) dismissWallpaperError(monitorId); })
       .catch((error) => { if (!(error instanceof CancelledError)) setActionError(String(error)); })
       .finally(() => setRetryingLoad(false));
   };

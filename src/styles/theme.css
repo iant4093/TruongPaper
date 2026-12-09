@@ -309,7 +309,7 @@ input.button { cursor: text; }
 .dropdown-trigger.button { width: 100%; justify-content: space-between; text-align: left; padding: 5px 8px; background: var(--surface-input); }
 .dropdown-trigger > span, .dropdown-menu li > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dropdown-trigger[aria-expanded='true'] { border-color: #757575; }
-.dropdown-menu { position: fixed; z-index: 1000; margin: 0; padding: 4px; overflow: auto; overscroll-behavior: contain; list-style: none; color: var(--text-primary); background: #2a2a2a; border: 1px solid #4c4c4c; border-radius: 8px; box-shadow: 0 8px 24px #0008; font-size: 12px; }
+.dropdown-menu { position: fixed; z-index: 1550; margin: 0; padding: 4px; overflow: auto; overscroll-behavior: contain; list-style: none; color: var(--text-primary); background: #2a2a2a; border: 1px solid #4c4c4c; border-radius: 8px; box-shadow: 0 8px 24px #0008; font-size: 12px; }
 .dropdown-menu li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 30px; padding: 5px 8px; border-radius: 4px; cursor: pointer; }
 .dropdown-menu li:hover, .dropdown-menu .is-highlighted { background: #444; }
 .dropdown-menu li svg { flex-shrink: 0; }
@@ -423,6 +423,12 @@ input.button { cursor: text; }
 .status-banner-close:hover { color: var(--text-primary); background: #333; }
 @keyframes status-in { from { opacity: 0; } to { opacity: 1; } }
 @media (max-width: 799px) { .status-banner-slot { position: fixed; left: 60px; bottom: 76px; width: 240px; z-index: 2000; } }
+/* Tray: the banner is in-flow (not the Studio narrow-window fixed rule above,
+   which would float it over the popover at sidebar offsets). The tray root is a
+   flex column so the banner takes a slice of the 480px popover instead of
+   being clipped below the fixed-height shell. */
+#tray-root { display: flex; flex-direction: column; }
+#tray-root .status-banner-slot { position: static; width: auto; flex-shrink: 0; margin: 0 10px 8px; }
 
 
 /* Shared text and number fields. */

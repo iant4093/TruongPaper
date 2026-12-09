@@ -102,6 +102,12 @@ describe('CaptionControls', () => {
     expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(false);
     expect(screen.getByText('Every display shows the same caption. Pick a display to change only that one.')).toBeTruthy();
     expect(onChange).not.toHaveBeenCalled();
+    // Toggling a caption now writes the DEFAULT (All displays) scope — the
+    // removed display's stale per-monitor override must not be revived.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Album name' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({ photoShowAlbum: true });
+    expect(onChange.mock.calls.some(([patch]) => 'photoCaptionByMonitor' in (patch as object))).toBe(false);
   });
 
   it('shows which displays have their own caption and can reset one', async () => {

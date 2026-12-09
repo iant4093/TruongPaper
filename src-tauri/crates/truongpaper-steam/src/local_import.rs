@@ -79,11 +79,25 @@ fn folder_for_source(canonical: &Path) -> String {
 /// video type/size for files) so a path import would reject yields `None` here too,
 /// instead of the caller releasing files for an import that then fails.
 pub fn planned_local_import_id(source: &Path) -> Option<String> {
+    planned_local_import_id_in(source, None)
+}
+
+/// [`planned_local_import_id`] with the destination local root: a source inside
+/// (or containing) `local_root` yields `None`, mirroring `import_local`'s
+/// own-library containment refusal, so callers never release files for an
+/// import that will then be rejected.
+pub fn planned_local_import_id_in(source: &Path, local_root: Option<&Path>) -> Option<String> {
     let meta = fs::symlink_metadata(source).ok()?;
     if meta.file_type().is_symlink() {
         return None;
     }
     let canonical = source.canonicalize().ok()?;
+    if let Some(local_root) = local_root {
+        let root = local_root.canonicalize().ok()?;
+        if canonical.starts_with(&root) || root.starts_with(&canonical) {
+            return None;
+        }
+    }
     if meta.is_dir() {
         let project = canonical.join("project.json");
         let project_meta = fs::symlink_metadata(&project).ok()?;
@@ -210,10 +224,26 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
         None
     };
     if let Err(err) = fs::rename(staging, &dest) {
-        if let Some(aside) = &previous {
-            let _ = fs::rename(aside, &dest);
+        // Restore the previous copy; only clear the crash marker when the
+        // restore actually succeeded (or there was nothing to restore). On
+        // restore failure the marker + `.previous` stay so the next
+        // `scan_local_root` retries instead of discarding the only copy.
+        let restored = match &previous {
+            Some(aside) => match fs::rename(aside, &dest) {
+                Ok(()) => true,
+                Err(restore_err) => {
+                    tracing::warn!(
+                        "import failed and restoring the previous copy {} also failed: {restore_err}",
+                        aside.display()
+                    );
+                    false
+                }
+            },
+            None => true,
+        };
+        if restored {
+            let _ = fs::remove_file(&marker);
         }
-        let _ = fs::remove_file(&marker);
         return Err(err).context("Could not finish the import");
     }
     // New copy in place: the install is no longer "in progress".
@@ -311,45 +341,103 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         bail!("Choose a folder or a video file.");
     }
 
+    // Re-validate the STAGED copy immediately before the swap: the source checks
+    // above ran before the copy, and a copy that landed truncated/corrupt (disk
+    // full mid-copy is caught, but a source swapped mid-copy is not) must never
+    // replace the previous good import. Invalid staged project → abort here,
+    // previous copy untouched.
+    {
+        let project = staged.join("project.json");
+        let project_meta = fs::symlink_metadata(&project)
+            .context("The staged copy has no usable project.json.")?;
+        ensure!(
+            project_meta.is_file() && project_meta.len() <= MAX_PROJECT_BYTES,
+            "The staged copy has no usable project.json."
+        );
+        let raw = read_text_file_capped(&project, MAX_PROJECT_BYTES)
+            .context("The staged copy has no usable project.json.")?;
+        let parsed: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .context("The staged copy has no usable project.json.")?;
+        ensure!(
+            parsed.is_object(),
+            "The staged copy has no usable project.json."
+        );
+    }
     let dest = install(&staged, &root, &folder)?;
     finish(&dest, &folder)
 }
 
-/// Newest mtime anywhere inside `dir` (bounded walk), falling back to `dir`'s own mtime
-/// when the walk cannot read an entry. A long-running import keeps touching files deep
-/// in its staging tree while the staging root's own mtime stays at creation time, so
-/// the sweep must judge staleness by the newest file, not the top-level directory.
-fn newest_mtime_within(dir: &Path) -> Option<std::time::SystemTime> {
-    fn walk(dir: &Path, seen: &mut usize, newest: &mut Option<std::time::SystemTime>) {
+/// Newest mtime anywhere inside `dir`, or `None` when the walk cannot prove
+/// staleness. A long-running import keeps touching files deep in its staging
+/// tree while the staging root's own mtime stays at creation time, so the sweep
+/// must judge staleness by the newest file, not the top-level directory.
+///
+/// The walk never follows symlinks (a planted link must not pull the sweep — or
+/// mask a fresh file — outside the staging tree, and cyclic links cannot hang
+/// it) and tracks the maximum mtime across the FULL walk: the old 2,000-visit
+/// cap could miss the newest file of a large active import and sweep a staging
+/// folder out from under a running import. Two cheap safeguards instead: an
+/// early exit as soon as any entry is newer than `fresh_after` (staleness is
+/// already disproven), and a generous hard cap (legit staging holds at most
+/// [`MAX_ENTRIES`] copied entries) past which the tree is treated as *fresh*
+/// (never deleted on an incomplete measurement).
+fn newest_mtime_within(
+    dir: &Path,
+    fresh_after: std::time::SystemTime,
+) -> Option<std::time::SystemTime> {
+    const MAX_SWEEP_VISITS: usize = 250_000;
+    fn walk(
+        dir: &Path,
+        seen: &mut usize,
+        newest: &mut Option<std::time::SystemTime>,
+        fresh_after: std::time::SystemTime,
+    ) -> bool {
+        // Returns false when the walk must abort as "not provably stale".
         *seen += 1;
-        if *seen > 2_000 {
-            return;
+        if *seen > MAX_SWEEP_VISITS {
+            return false;
         }
         if let Ok(modified) = dir.metadata().and_then(|m| m.modified()) {
             if newest.is_none_or(|n| modified > n) {
                 *newest = Some(modified);
             }
+            if modified > fresh_after {
+                return false;
+            }
         }
         let Ok(entries) = fs::read_dir(dir) else {
-            return;
+            return true;
         };
         for entry in entries.flatten() {
-            if *seen > 2_000 {
-                return;
+            if *seen > MAX_SWEEP_VISITS {
+                return false;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
             }
             let path = entry.path();
-            if path.is_dir() {
-                walk(&path, seen, newest);
+            if kind.is_dir() {
+                if !walk(&path, seen, newest, fresh_after) {
+                    return false;
+                }
             } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
                 if newest.is_none_or(|n| modified > n) {
                     *newest = Some(modified);
                 }
+                if modified > fresh_after {
+                    return false;
+                }
             }
         }
+        true
     }
     let mut newest = None;
-    walk(dir, &mut 0, &mut newest);
-    newest
+    walk(dir, &mut 0, &mut newest, fresh_after)
+        .then_some(newest)
+        .flatten()
 }
 
 /// Removes `.import-*` staging folders stranded by a crashed import (the tempdir
@@ -365,9 +453,15 @@ fn sweep_stale_import_staging(local_root: &Path) {
         if !name.to_string_lossy().starts_with(".import-") {
             continue;
         }
-        let stale = newest_mtime_within(&entry.path()).is_some_and(|modified| {
-            std::time::SystemTime::now()
-                .duration_since(modified)
+        // A symlinked staging root is never swept (the walk/delete must stay
+        // inside the local root).
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+            continue;
+        }
+        let now = std::time::SystemTime::now();
+        let fresh_after = now - STALE_AFTER;
+        let stale = newest_mtime_within(&entry.path(), fresh_after).is_some_and(|modified| {
+            now.duration_since(modified)
                 .is_ok_and(|age| age > STALE_AFTER)
         });
         if stale {

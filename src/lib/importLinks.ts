@@ -74,9 +74,16 @@ function parseSteamWorkshopIdDepth(raw: string, depth: number): string | null {
     if (host === 'openurl') {
       const prefix = 'steam://openurl/';
       if (!lowered.startsWith(prefix)) return null;
-      // Trim before the nested-steam guard/recursion: padding must not smuggle a
-      // nested `steam://` past the check (backend does the same).
-      const rest = candidate.slice(prefix.length).trim();
+      // Mirror the backend (`workshop_id.rs`) preprocessing exactly before the
+      // nested-steam guard/recursion: remove ALL tab/LF/CR anywhere, then strip
+      // leading/trailing C0 controls and space (`c <= ' '`). This is deliberately
+      // NOT JS `trim()`: Unicode whitespace such as NBSP or U+200E is not stripped
+      // backend-side, and mirroring that divergence keeps frontend and backend
+      // accepting/rejecting the same wrapped links.
+      const rest = candidate.slice(prefix.length)
+        .replace(/[\t\n\r]/g, '')
+        .replace(/^[\u0000-\u0020]+/, '')
+        .replace(/[\u0000-\u0020]+$/, '');
       if (rest.toLowerCase().startsWith('steam://')) return null;
       return parseSteamWorkshopIdDepth(rest, depth + 1);
     }

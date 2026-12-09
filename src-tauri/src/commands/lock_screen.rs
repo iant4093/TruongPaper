@@ -3,6 +3,7 @@
 use crate::commands::library::is_strictly_within;
 use crate::commands::monitor::{lock_monitor_applies, validate_monitor_id};
 use crate::host::ActiveRuntime;
+use crate::models::WallpaperSource;
 use crate::{db, AppState};
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -22,6 +23,26 @@ mod sync {
 
     struct SyncRequest(Arc<Notify>);
 
+    /// What the primary display currently draws, for change detection:
+    /// `(effective monitor, generation, wallpaper id, source)`.
+    type SyncIdentity = (String, u64, Option<String>, WallpaperSource);
+
+    /// The sync identity of the primary display right now (`capture_route` applied).
+    /// A span toggle / route rearrangement changes the effective monitor (or the
+    /// wallpaper/source under it) without any wallpaper-changed event, which is how
+    /// the poll loop in `start` notices it.
+    fn route_signature(state: &AppState, app: &AppHandle) -> Option<SyncIdentity> {
+        let monitor = live_monitors(app).into_iter().find(|m| m.is_primary)?;
+        let effective = capture_route(state, &monitor.id);
+        let rt = state.host.monitor(&effective)?;
+        Some((
+            effective,
+            rt.generation,
+            rt.wallpaper_id.clone(),
+            rt.source.clone(),
+        ))
+    }
+
     pub fn start(app: &AppHandle) {
         let pending = Arc::new(Notify::new());
         app.manage(SyncRequest(pending.clone()));
@@ -39,16 +60,34 @@ mod sync {
         });
         tauri::async_runtime::spawn(async move {
             let mut last = None;
+            let mut last_signature: Option<Option<SyncIdentity>> = None;
             loop {
-                pending.notified().await;
+                // Wake on wallpaper-changed/toggle notifications, but also poll: no
+                // event fires for a span toggle / route rearrangement (the host/setting
+                // change does not emit `wallpaper://changed`), yet the primary display
+                // may then draw a different runtime. The route signature (effective
+                // monitor + generation + wallpaper/source identity) changes exactly
+                // when the still source would, so a changed signature runs an update
+                // pass even without a notification.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pending.notified())
+                    .await;
                 let state = app.state::<AppState>();
                 if !state.settings.lock().sync_lock_screen {
                     last = None;
+                    last_signature = None;
+                    continue;
+                }
+                let signature = route_signature(&state, &app);
+                if last_signature.is_some() && last_signature == Some(signature) {
                     continue;
                 }
                 if let Err(error) = update(&app, &state, &mut last).await {
                     tracing::warn!("could not sync lock screen: {error}");
                 }
+                // Recompute after the pass: an unchanged wallpaper (including the
+                // no-usable-still case `update` leaves `last` untouched for) must not
+                // re-encode every poll.
+                last_signature = Some(route_signature(&state, &app));
             }
         });
     }
@@ -62,7 +101,7 @@ mod sync {
     async fn update(
         app: &AppHandle,
         state: &AppState,
-        last: &mut Option<(String, u64)>,
+        last: &mut Option<SyncIdentity>,
     ) -> Result<(), String> {
         let _setting = SET_LOCK_SCREEN.lock().await;
         if !state.settings.lock().sync_lock_screen {
@@ -71,7 +110,8 @@ mod sync {
         let Some(monitor) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
             return Ok(());
         };
-        let Some((effective_id, generation, source)) = capture_source(state, &monitor.id).await?
+        let Some((effective_id, generation, wallpaper_id, wallpaper_source, source)) =
+            capture_source(state, &monitor.id).await?
         else {
             // Some wallpapers have no local still. Leave the last usable image in place.
             // (Unexpected failures — e.g. the DB read — propagate and are logged by the caller.)
@@ -79,7 +119,9 @@ mod sync {
         };
         // Keyed by the routed (span-source) monitor: in span mode the primary's own
         // runtime may be empty while the shown wallpaper lives on the source monitor.
-        let key = (effective_id, generation);
+        // Wallpaper id + source are part of the identity: the generation alone does not
+        // change on every source/wallpaper switch under the same runtime.
+        let key = (effective_id, generation, wallpaper_id, wallpaper_source);
         if last.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -88,7 +130,7 @@ mod sync {
         // Encoding may take a while. A wallpaper change queues another pass, so drop this
         // result when the monitor already shows something else.
         if !state.settings.lock().sync_lock_screen
-            || !still_current_route(state, &monitor.id, &key.0, key.1)
+            || !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3)
         {
             let _ = tokio::fs::remove_file(&output).await;
             return Ok(());
@@ -100,7 +142,7 @@ mod sync {
         // Changed again while the OS call ran: the wallpaper-changed event queues another
         // pass that applies the correct still, so do not record this stale generation as
         // done (and leave its file for that pass to replace/prune).
-        if !still_current_route(state, &monitor.id, &key.0, key.1) {
+        if !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3) {
             return Ok(());
         }
         *last = Some(key);
@@ -175,19 +217,30 @@ pub async fn wallpaper_set_lock_screen(
     validate_monitor_id(&monitor_id)?;
     let _setting = SET_LOCK_SCREEN.lock().await;
     let folder = state.app_data_dir.join("lock-screen");
-    let still_current = |effective_id: &str, generation: u64| {
-        still_current_route(&state, &monitor_id, effective_id, generation)
+    let still_current = |effective_id: &str,
+                         generation: u64,
+                         wallpaper_id: &Option<String>,
+                         source: &WallpaperSource| {
+        still_current_route(
+            &state,
+            &monitor_id,
+            effective_id,
+            generation,
+            wallpaper_id,
+            source,
+        )
     };
     // Encoding and the OS call are both slow and run without the apply lock held, so the
     // generation is re-checked before *and after* applying. If it changed during the OS
     // call, redo once from a fresh capture instead of leaving a stale still behind.
     for attempt in 0..2 {
-        let Some((effective_id, generation, source)) = capture_source(&state, &monitor_id).await?
+        let Some((effective_id, generation, wallpaper_id, wallpaper_source, source)) =
+            capture_source(&state, &monitor_id).await?
         else {
             return Err("This wallpaper has no preview image to use as a still".into());
         };
         let output = prepare_output(source, folder.clone()).await?;
-        if !still_current(&effective_id, generation) {
+        if !still_current(&effective_id, generation, &wallpaper_id, &wallpaper_source) {
             let _ = tokio::fs::remove_file(&output).await;
             if attempt == 1 {
                 return Err(
@@ -200,7 +253,7 @@ pub async fn wallpaper_set_lock_screen(
             let _ = tokio::fs::remove_file(&output).await;
             return Err(error);
         }
-        if !still_current(&effective_id, generation) {
+        if !still_current(&effective_id, generation, &wallpaper_id, &wallpaper_source) {
             if attempt == 1 {
                 return Err(
                     "The wallpaper changed while the still was being applied; try again".into(),
@@ -226,14 +279,26 @@ pub async fn wallpaper_set_lock_screen(
 }
 
 /// The monitor whose runtime `monitor_id` actually displays for capture purposes: the
-/// span source only when that source's runtime is span-eligible (photo/scene), exactly
-/// like `display_is_spanned`; otherwise the target's own runtime. (A bare
+/// span source only when that source's runtime is span-eligible (photo/scene) *and* the
+/// target is not pinned to its own Web/Video/Application window, exactly like
+/// `display_is_spanned`; otherwise the target's own runtime. (A bare
 /// `route_apply(target, true)` assumes span eligibility and would read the span source's
-/// Web/Application runtime even when this display shows its own wallpaper.)
+/// runtime even when this display shows its own wallpaper.)
 fn capture_route(state: &AppState, monitor_id: &str) -> String {
     let routed = state.host.route_apply(monitor_id, true);
     if routed == monitor_id {
         return routed;
+    }
+    // Mirror `desktop_host::display_is_spanned` fully: route only when the span source
+    // is eligible *and* the target is not pinned to its own per-display window. A
+    // target showing its own Web/Video/Application runtime draws that runtime, not the
+    // span source's, however eligible the source is.
+    let target_pinned_native = state
+        .host
+        .monitor(monitor_id)
+        .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
+    if target_pinned_native {
+        return monitor_id.to_string();
     }
     match state.host.monitor(&routed) {
         Some(rt) if rt.active.span_eligible() => routed,
@@ -241,23 +306,30 @@ fn capture_route(state: &AppState, monitor_id: &str) -> String {
     }
 }
 
-/// Whether `(effective_id, generation)` is still what `target` displays: generation match
-/// *and* the recomputed capture route still lands on `effective_id` (a span-source change
-/// must invalidate a still captured from the previous source).
+/// Whether `(effective_id, generation, wallpaper_id, source)` is still what `target`
+/// displays: generation match, the recomputed capture route still lands on
+/// `effective_id` (a span-source change must invalidate a still captured from the
+/// previous source), and the wallpaper/source identity still matches (a same-generation
+/// source change — e.g. a playlist switching under the same runtime — must not keep a
+/// still captured for the previous wallpaper).
 fn still_current_route(
     state: &AppState,
     target: &str,
     effective_id: &str,
     generation: u64,
+    wallpaper_id: &Option<String>,
+    source: &WallpaperSource,
 ) -> bool {
     capture_route(state, target) == effective_id
-        && state
-            .host
-            .monitor(effective_id)
-            .is_some_and(|rt| rt.generation == generation)
+        && state.host.monitor(effective_id).is_some_and(|rt| {
+            rt.generation == generation
+                && rt.wallpaper_id.as_ref() == wallpaper_id.as_ref()
+                && &rt.source == source
+        })
 }
 
-/// The still source for a monitor, as `(effective_monitor_id, generation, path)`.
+/// The still source for a monitor, as
+/// `(effective_monitor_id, generation, wallpaper_id, source, path)`.
 /// `Ok(None)` = benign "no local still" (no active wallpaper, no preview, preview outside
 /// the install dir); unexpected failures (DB errors) propagate as `Err` so callers can log
 /// them instead of mistaking them for "no still".
@@ -266,10 +338,13 @@ fn still_current_route(
 /// monitor (see `WallpaperHost::route_apply`), so capture reads — and locks — the routed
 /// monitor, exactly like applies do; reading the target's own runtime would return the
 /// stale/empty secondary entry and a generation that never matches the shown wallpaper.
+/// A captured still source (see [`capture_source`]).
+type CapturedStill = (String, u64, Option<String>, WallpaperSource, PathBuf);
+
 async fn capture_source(
     state: &AppState,
     monitor_id: &str,
-) -> Result<Option<(String, u64, PathBuf)>, String> {
+) -> Result<Option<CapturedStill>, String> {
     loop {
         let routed = capture_route(state, monitor_id);
         let _locks = lock_monitor_applies([monitor_id, routed.as_str()]).await;
@@ -284,10 +359,13 @@ async fn capture_source(
 fn capture_source_locked(
     state: &AppState,
     routed: String,
-) -> Result<Option<(String, u64, PathBuf)>, String> {
+) -> Result<Option<CapturedStill>, String> {
     let Some(runtime) = state.host.monitor(&routed) else {
         return Ok(None);
     };
+    // Cloned up front: the match below moves `runtime.wallpaper_id`/`active` path out.
+    let wallpaper_id = runtime.wallpaper_id.clone();
+    let wallpaper_source = runtime.source.clone();
     let path = match runtime.active {
         ActiveRuntime::Photo { path: Some(path) } => path,
         ActiveRuntime::None | ActiveRuntime::Photo { path: None } => return Ok(None),
@@ -307,7 +385,13 @@ fn capture_source_locked(
             path
         }
     };
-    Ok(Some((routed, runtime.generation, path)))
+    Ok(Some((
+        routed,
+        runtime.generation,
+        wallpaper_id,
+        wallpaper_source,
+        path,
+    )))
 }
 
 static STILL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

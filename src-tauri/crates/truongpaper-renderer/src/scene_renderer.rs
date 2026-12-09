@@ -293,6 +293,10 @@ pub fn reflect_texture_slots(sources: &[&str]) -> Vec<u32> {
             for segment in decl.split(',') {
                 let name = segment.trim().trim_end_matches(';').trim();
                 let name = name.split_whitespace().next().unwrap_or("");
+                // Array samplers (`g_Texture0[2]`) reflect under their base name: the
+                // base slot carries element 0's binding (see the sampler emission in
+                // `upgrade_to_naga_glsl450`).
+                let name = name.split('[').next().unwrap_or(name);
                 if let Some(n) = name
                     .strip_prefix("g_Texture")
                     .and_then(|d| d.parse::<u32>().ok())
@@ -1020,16 +1024,26 @@ enum GpuStep {
 }
 
 struct GpuPuppet {
-    skeleton: PuppetSkeleton,
+    skeleton: std::sync::Arc<PuppetSkeleton>,
     /// Model-space vertices (layer-local, y up).
-    vertices: Vec<MdlPuppetVertex>,
+    vertices: std::sync::Arc<Vec<MdlPuppetVertex>>,
     vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
+    index_buffer: std::sync::Arc<wgpu::Buffer>,
     index_count: u32,
     /// Hash of the pose inputs (clips, blend, rate, time) last skinned and uploaded.
     pose_hash: Option<u64>,
     /// Reused CPU vertex scratch (no per-frame allocation).
     scratch: Vec<LayerVertex>,
+}
+
+/// Static puppet data shared per path (skeleton, rest vertices, index buffer): every
+/// layer of the same puppet re-uploaded them all before. The posed vertex buffer stays
+/// per-instance (poses differ per layer).
+struct CachedPuppet {
+    skeleton: std::sync::Arc<PuppetSkeleton>,
+    vertices: std::sync::Arc<Vec<MdlPuppetVertex>>,
+    index_buffer: std::sync::Arc<wgpu::Buffer>,
+    index_count: u32,
 }
 
 /// Whether a base shader stage is one of the bundled `genericimage*` shaders, which sample
@@ -1052,6 +1066,43 @@ fn plain_image_blend(plan: &EffectChainPlan) -> Option<BlendMode> {
         }] if !plan.uses_full_frame_buffer => Some(*blending),
         _ => None,
     }
+}
+
+/// Whether a composition layer's base must be the scene copy: decided by the first
+/// step that consumes an input after `DrawBase`. A leading `Copy` from a chain buffer
+/// (or the full-frame buffer) consumes the base; so does a first pass binding a chain
+/// buffer in any slot. Only a first pass reading another layer's output in slot 0 —
+/// with no chain-buffer binding anywhere — skips the scene base.
+fn composition_samples_scene(plan: &EffectChainPlan) -> bool {
+    for step in &plan.steps {
+        match step {
+            EffectStep::DrawBase { .. } => continue,
+            EffectStep::Copy { source, .. } => {
+                return !matches!(source, RenderTargetId::LayerOutput(_));
+            }
+            EffectStep::Pass(p) => {
+                let slot0_layer_output = matches!(
+                    p.textures.get(&0),
+                    Some(TextureBinding::Target(RenderTargetId::LayerOutput(_)))
+                );
+                let consumes_chain = p.textures.values().any(|b| {
+                    matches!(
+                        b,
+                        TextureBinding::Target(
+                            RenderTargetId::FboA
+                                | RenderTargetId::FboB
+                                | RenderTargetId::Named { .. }
+                                | RenderTargetId::FullFrame
+                        )
+                    )
+                });
+                return !(slot0_layer_output && !consumes_chain);
+            }
+            // A bare composite consumes the DrawBase output directly.
+            EffectStep::Composite { .. } => return true,
+        }
+    }
+    true
 }
 
 /// Whether any step of `plan` writes, reads or samples the target `id`. Targets nothing uses
@@ -1088,6 +1139,9 @@ struct GpuEffectLayer {
     puppet: Option<GpuPuppet>,
     is_composition: bool,
     samples_scene: bool,
+    /// The image base pass binds `_rt_FullFrameBuffer` (a texture_paths slot), which
+    /// the plan's `uses_full_frame_buffer` (effect passes only) does not see.
+    base_uses_full_frame: bool,
     fullscreen: bool,
     /// A plain image layer (no effect passes) drawn straight into the destination with this
     /// blend, instead of through FBO A and a composite pass. No FBO is allocated for it.
@@ -1254,6 +1308,9 @@ pub struct SceneRenderer {
     /// Bytes of particle vertex/index buffers this scene may still allocate
     /// (charged per draw set at load, so the aggregate is bounded).
     particle_buffer_bytes_left: u64,
+    /// Static puppet data by path (see `CachedPuppet`); cleared on every load with the
+    /// buffer budget it was charged against.
+    puppet_cache: HashMap<String, std::sync::Arc<CachedPuppet>>,
 }
 
 fn block_on<F: Future>(device: &wgpu::Device, fut: F) -> F::Output {
@@ -1596,6 +1653,8 @@ struct TexHeaderDims {
     mip_width: i32,
     mip_height: i32,
     is_mp4: bool,
+    /// First mip's LZ4 decompressed length (0 when uncompressed/absent).
+    decompressed_len: i32,
 }
 
 fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
@@ -1668,6 +1727,10 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         }
         _ => return None,
     };
+    // TEXB0003 format 35 is overloaded (MP4 or WEBP, decided by the payload `ftyp`
+    // sniff in the real parser): track it so the estimator resolves it the same way
+    // instead of always treating a WEBP as a tiny MP4 placeholder.
+    let texb0003_fif35 = container == "TEXB0003" && fif == FIF_MP4;
     let mut dims = TexHeaderDims {
         texture_width,
         texture_height,
@@ -1676,6 +1739,7 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         mip_width: 0,
         mip_height: 0,
         is_mp4: fif == FIF_MP4,
+        decompressed_len: 0,
     };
     if image_count == 0 {
         return Some(dims);
@@ -1699,10 +1763,12 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
     dims.mip_height = mip_height;
     if version >= 2 {
         let _lz4 = i32_at(&mut pos)?;
-        let _decompressed_len = i32_at(&mut pos)?;
+        dims.decompressed_len = i32_at(&mut pos)?;
     }
     let _byte_count = i32_at(&mut pos)?;
-    if !dims.is_mp4 && flags & 32 != 0 {
+    if texb0003_fif35 {
+        dims.is_mp4 = bytes.get(pos + 4..pos + 8) == Some(b"ftyp");
+    } else if !dims.is_mp4 && flags & 32 != 0 {
         dims.is_mp4 = bytes.get(pos + 4..pos + 8) == Some(b"ftyp");
     }
     Some(dims)
@@ -1721,10 +1787,14 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
                 .unwrap_or(0)
                 .clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION as u64)
         };
+        // The first mip's decompressed length (LZ4) is a floor for the reservation
+        // when the header/mip dimensions disagree with the actual payload.
+        let decompressed = u64::try_from(dims.decompressed_len).unwrap_or(0);
         if dims.is_mp4 {
             return pick(dims.image_width, dims.texture_width)
                 .saturating_mul(pick(dims.image_height, dims.texture_height))
-                .saturating_mul(4);
+                .saturating_mul(4)
+                .max(decompressed);
         }
         let w = [dims.texture_width, dims.image_width, dims.mip_width]
             .iter()
@@ -1737,7 +1807,10 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
             .max()
             .unwrap_or(0);
         if w > 0 && h > 0 {
-            return w.saturating_mul(h).saturating_mul(4);
+            return w.saturating_mul(h).saturating_mul(4).max(decompressed);
+        }
+        if decompressed > 0 {
+            return decompressed;
         }
     }
     (bytes.len() as u64).saturating_mul(4)
@@ -1888,18 +1961,30 @@ fn hdr_tint(color: Vec3, brightness: f32, alpha: f32) -> Vec4 {
     Vec3::new(comp(color.x), comp(color.y), comp(color.z)).extend(a)
 }
 
-/// `a + b` per component in f64, saturated to the finite f32 range (NaN -> 0):
-/// two large finite ambient terms must not sum to an infinite uniform.
+/// `a + b` per component in f64, saturated to the half-float target range
+/// `[0, 65504]` (NaN -> 0): two large finite ambient terms must not sum past the
+/// f16 maximum (or below zero) into an infinite/negative uniform.
 fn saturating_add3(a: Vec3, b: Vec3) -> Vec3 {
     let comp = |x: f32, y: f32| {
         let v = x as f64 + y as f64;
         if v.is_nan() {
             0.0
         } else {
-            v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+            v.clamp(0.0, 65504.0) as f32
         }
     };
     Vec3::new(comp(a.x, b.x), comp(a.y, b.y), comp(a.z, b.z))
+}
+
+/// A raw builtin-uniform scalar (`g_Alpha`/`g_Brightness`/colour component): finite
+/// values pass through saturated to the half-float range, NaN becomes 0 — the
+/// *unfolded* value custom shaders expect, unlike the folded tint used for copies.
+fn hdr_scalar(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        (v as f64).clamp(-65504.0, 65504.0) as f32
+    }
 }
 
 /// Copy size between two targets of possibly different extent (a budget-shrunk source).
@@ -1953,7 +2038,9 @@ fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
     let px = u64::from(w).saturating_mul(u64::from(h));
     let rgba_bytes = px.saturating_mul(4);
-    let peak_bytes = if native_bpp == 4 {
+    // Only a true RGBA8 buffer is consumed in place below; other 4bpp types (LA16…)
+    // still convert while the native buffer is alive, so their peak is native + RGBA.
+    let peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
         rgba_bytes
     } else {
         px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
@@ -2314,6 +2401,7 @@ impl SceneRenderer {
             diagnostics: DiagnosticsLog::default(),
             fbo_bytes_left: MAX_FBO_BYTES,
             particle_buffer_bytes_left: MAX_FBO_BYTES,
+            puppet_cache: HashMap::new(),
         };
         for blend in [
             BlendMode::Normal,
@@ -3095,6 +3183,7 @@ impl SceneRenderer {
         self.layer_outputs.clear();
         self.bloom = None;
         self.model3d = None;
+        self.puppet_cache.clear();
         self.diagnostics = DiagnosticsLog::default();
 
         let mut plans: Vec<_> = graph
@@ -3438,6 +3527,11 @@ impl SceneRenderer {
         if bloom.enabled {
             self.bloom = Some(self.build_bloom(device, bloom));
         }
+        // Extra model depth targets (group sizes / later targets) draw from what is
+        // left of the FBO budget now that every load-time allocation is charged.
+        if let Some(m) = &self.model3d {
+            m.set_depth_budget(self.fbo_bytes_left);
+        }
         warnings
     }
 
@@ -3536,14 +3630,47 @@ impl SceneRenderer {
         let (w, h) = (self.scene.width, self.scene.height);
         if self.model3d.is_none() {
             // The Depth32Float target at scene size is render-target memory too:
-            // charge it against the same budget as every colour target.
+            // check it against the budget *before* allocating (a saturated subtract
+            // allocated past the cap anyway), and skip the model layer when short.
             let depth_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
-            self.fbo_bytes_left = self.fbo_bytes_left.saturating_sub(depth_bytes);
+            if self.fbo_bytes_left < depth_bytes {
+                fail(
+                    self,
+                    format!(
+                        "cannot load model {mdl_path}: depth target needs {depth_bytes} bytes, budget has {}",
+                        self.fbo_bytes_left
+                    ),
+                );
+                return None;
+            }
+            self.fbo_bytes_left -= depth_bytes;
             self.model3d = Some(ModelResources::new(device, HDR_FORMAT, w, h));
         }
+        // Charge the mesh buffers against the buffer budget — once per model path for
+        // the deduped vertex/index buffers, plus the per-instance uniform — and skip
+        // the layer when the budget cannot cover them.
         let res = self.model3d.as_mut().expect("just created");
-        Some(res.create_model(
+        let mesh_bytes = ModelResources::mesh_buffer_bytes(&mesh);
+        let charge = if res.mesh_cached(mdl_path) {
+            0
+        } else {
+            mesh_bytes
+        } + 256;
+        if self.particle_buffer_bytes_left < charge {
+            fail(
+                self,
+                format!(
+                    "cannot load model {mdl_path}: mesh buffers need {charge} bytes, budget has {}",
+                    self.particle_buffer_bytes_left
+                ),
+            );
+            return None;
+        }
+        self.particle_buffer_bytes_left -= charge;
+        let res = self.model3d.as_mut().expect("just created");
+        Some(res.create_model_cached(
             device,
+            mdl_path,
             &mesh,
             ModelMaterial::from_pass(&pass),
             diffuse,
@@ -3594,6 +3721,13 @@ impl SceneRenderer {
             };
             let (gw, gh) = (fx.plan.width, fx.plan.height);
             let Some((gw, gh)) = self.budget_fbo(device, gw, gh, HDR_FORMAT) else {
+                // No group target: the children must degrade to top-level draws
+                // instead of staying assigned to a group that is never drawn.
+                for slot in owner.iter_mut() {
+                    if *slot == Some(gi) {
+                        *slot = None;
+                    }
+                }
                 continue;
             };
             let target = create_target(device, "scene_group", gw, gh, HDR_FORMAT);
@@ -3699,16 +3833,14 @@ impl SceneRenderer {
         let is_composition = matches!(layer.kind, SceneLayerKind::Composition { .. });
         let fullscreen = matches!(&layer.kind, SceneLayerKind::Composition { model, model_path, .. }
             if model.fullscreen == Some(true) || model_path.eq_ignore_ascii_case("models/util/fullscreenlayer.json"));
-        // Only the *first* pass's primary (slot 0) input decides the scene-copy
-        // base: it is the base-consuming pass. A later pass whose slot 0 reads
-        // another layer's output (an intermediate/mask input in the chain) must
-        // not disable the scene-copy base the first pass still needs, and
-        // auxiliary slot>=1 LayerOutput bindings never disable it either.
-        let samples_scene = is_composition
-            && !matches!(
-                plan.passes().next().and_then(|pass| pass.textures.get(&0)),
-                Some(TextureBinding::Target(RenderTargetId::LayerOutput(_)))
-            );
+        // Only the *first consuming* step decides the scene-copy base: a leading
+        // Copy from the chain buffer, a first pass whose slot 0 reads the chain
+        // buffer, or any first-pass slot consuming the DrawBase output all need the
+        // scene copy as the composition's base. `samples_scene` is false only when
+        // that first consumer is a pass whose slot 0 reads another layer's finished
+        // output and no other slot touches a chain buffer — later passes' LayerOutput
+        // inputs (intermediates/masks) never disable the base the first consumer needs.
+        let samples_scene = is_composition && composition_samples_scene(&plan);
 
         // Phase 1 (mutable): textures and pipelines.
         let mut asset_paths: Vec<String> = Vec::new();
@@ -3761,6 +3893,8 @@ impl SceneRenderer {
 
         let mut local_diag: Vec<String> = Vec::new();
         local_diag.extend(plan.diagnostics.iter().cloned());
+        let base_uses_full_frame = matches!(&layer.kind, SceneLayerKind::Image { texture_paths, .. }
+            if texture_paths.iter().flatten().any(|p| p == RT_FULL_FRAME_BUFFER));
         let (mut base, mut base_copy, mut base_uv) = (None, None, [1.0f32, 1.0]);
         if samples_scene {
             base_copy = Some(self.make_simple_draw(device, &self.full_frame.view));
@@ -3988,7 +4122,7 @@ impl SceneRenderer {
             SceneLayerKind::Image {
                 puppet_path: Some(path),
                 ..
-            } => match Self::load_puppet(device, vfs, path) {
+            } => match self.load_puppet(device, vfs, path) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     let msg = format!(
@@ -4019,6 +4153,7 @@ impl SceneRenderer {
             puppet,
             is_composition,
             samples_scene,
+            base_uses_full_frame,
             fullscreen,
             direct,
             group: None,
@@ -4113,10 +4248,40 @@ impl SceneRenderer {
     }
 
     fn load_puppet(
+        &mut self,
         device: &wgpu::Device,
         vfs: &WeVirtualFileSystem,
         path: &str,
     ) -> Result<GpuPuppet, String> {
+        let make_vertex_buffer = |device: &wgpu::Device, n: usize| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scene_puppet_vertices"),
+                size: (n.max(1) * std::mem::size_of::<LayerVertex>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        // Deduped path: share skeleton/rest vertices/index buffer; only the posed
+        // vertex buffer is per-instance (charged against the buffer budget).
+        if let Some(cached) = self.puppet_cache.get(path).cloned() {
+            let vbytes = (cached.vertices.len() * std::mem::size_of::<LayerVertex>()) as u64;
+            if self.particle_buffer_bytes_left < vbytes {
+                return Err(format!(
+                    "puppet vertex buffer needs {vbytes} bytes, budget has {}",
+                    self.particle_buffer_bytes_left
+                ));
+            }
+            self.particle_buffer_bytes_left -= vbytes;
+            return Ok(GpuPuppet {
+                vertex_buffer: make_vertex_buffer(device, cached.vertices.len()),
+                skeleton: cached.skeleton.clone(),
+                vertices: cached.vertices.clone(),
+                index_buffer: cached.index_buffer.clone(),
+                index_count: cached.index_count,
+                pose_hash: None,
+                scratch: Vec::new(),
+            });
+        }
         let bytes = vfs.read_bytes(path).map_err(|e| e.to_string())?;
         // Layer size 0 keeps file coordinates (x, -y); flip y back to model space (y up).
         let mesh = parse_mdl(&bytes, [0.0, 0.0]).map_err(|e| e.to_string())?;
@@ -4133,23 +4298,37 @@ impl SceneRenderer {
         if indices.len() % 2 == 1 {
             indices.push(0);
         }
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene_puppet_vertices"),
-            size: (vertices.len().max(1) * std::mem::size_of::<LayerVertex>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        // Charge both buffers against the buffer budget before allocating them.
+        let charge = (vertices.len() * std::mem::size_of::<LayerVertex>()
+            + indices.len() * std::mem::size_of::<u16>()) as u64;
+        if self.particle_buffer_bytes_left < charge {
+            return Err(format!(
+                "puppet buffers need {charge} bytes, budget has {}",
+                self.particle_buffer_bytes_left
+            ));
+        }
+        self.particle_buffer_bytes_left -= charge;
+        let vertex_buffer = make_vertex_buffer(device, vertices.len());
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene_puppet_indices"),
             contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        let index_count = mesh.indices.len() as u32;
+        let index_buffer = std::sync::Arc::new(index_buffer);
+        let cached = std::sync::Arc::new(CachedPuppet {
+            skeleton: std::sync::Arc::new(skeleton),
+            vertices: std::sync::Arc::new(vertices),
+            index_buffer: index_buffer.clone(),
+            index_count,
+        });
+        self.puppet_cache.insert(path.to_string(), cached.clone());
         Ok(GpuPuppet {
-            skeleton,
-            vertices,
+            skeleton: cached.skeleton.clone(),
+            vertices: cached.vertices.clone(),
             vertex_buffer,
             index_buffer,
-            index_count: mesh.indices.len() as u32,
+            index_count,
             pose_hash: None,
             scratch: Vec::new(),
         })
@@ -4482,7 +4661,7 @@ impl SceneRenderer {
                             let positions = PuppetDeformer::deform(&p.vertices, &bones, &[]);
                             p.scratch.clear();
                             p.scratch
-                                .extend(positions.iter().zip(&p.vertices).map(|(pos, v)| {
+                                .extend(positions.iter().zip(p.vertices.iter()).map(|(pos, v)| {
                                     LayerVertex {
                                         position: *pos,
                                         // Base and effect passes already crop the source padding.
@@ -4829,8 +5008,10 @@ impl SceneRenderer {
                 layer_local_projection(Vec2::new(fx.plan.width as f32, fx.plan.height as f32));
             // The base shader sees the scene projection where the FBO path gave it the layer's
             // own; everything else it reads is what the FBO path passed.
-            // NaN inputs are sanitised to 0 first: f32 `clamp` passes NaN through.
-            let finite_or0 = |v: f32| if v.is_finite() { v } else { 0.0 };
+            // Clamp the *product* colour*brightness (like `direct_tint`): clamping
+            // each factor to [0,1] first changes the result (colour 2 x brightness
+            // 0.25 is 0.5, not 1 x 0.25). Alpha clamps separately.
+            let tint = direct_tint(layer.color, layer.brightness, layer.alpha);
             let values = UniformValues {
                 matrices: PassMatrices {
                     model_view_projection: matrices.model_view_projection,
@@ -4839,14 +5020,9 @@ impl SceneRenderer {
                     model_inverse: Mat4::IDENTITY,
                     view_projection: local,
                 },
-                alpha: finite_or0(layer.alpha).clamp(0.0, 1.0),
-                color: Vec3::new(
-                    finite_or0(layer.color.x),
-                    finite_or0(layer.color.y),
-                    finite_or0(layer.color.z),
-                )
-                .clamp(Vec3::ZERO, Vec3::ONE),
-                brightness: finite_or0(layer.brightness).clamp(0.0, 1.0),
+                alpha: tint.w,
+                color: tint.truncate(),
+                brightness: 1.0,
                 ..base_values.clone()
             };
             Self::write_we_uniforms(queue, base, &values, None);
@@ -4915,7 +5091,11 @@ impl SceneRenderer {
             && into_scene;
         let backdrop = fx.group.as_ref().is_some_and(|g| g.backdrop.is_some());
         if into_scene
-            && (fx.plan.uses_full_frame_buffer || fx.samples_scene || color_blend || backdrop)
+            && (fx.plan.uses_full_frame_buffer
+                || fx.base_uses_full_frame
+                || fx.samples_scene
+                || color_blend
+                || backdrop)
         {
             self.copy_scene_to_full_frame(encoder);
         }
@@ -4971,11 +5151,11 @@ impl SceneRenderer {
                 }
             }
         }
-        // Saturate through `hdr_tint`: raw scripted colour/brightness/alpha can
-        // overflow f32 in the shader's own product; the folded, clamped tint
-        // (brightness folded into colour, capped at the half-float maximum)
-        // keeps every uniform finite.
-        let tint = hdr_tint(layer.color, layer.brightness, layer.alpha);
+        // Builtin uniforms carry the *raw* layer values (sanitised only against
+        // NaN/overflow via `hdr_scalar`): custom shaders read `g_Brightness` and
+        // `g_Alpha` on their own — folding brightness into colour and clamping alpha
+        // broke them. The folded, clamped tint is still what the plain base-copy and
+        // composite draws use (they multiply the sampled image directly).
         let local_values = UniformValues {
             matrices: PassMatrices {
                 model_view_projection: local,
@@ -4984,9 +5164,13 @@ impl SceneRenderer {
                 model_inverse: Mat4::IDENTITY,
                 view_projection: local,
             },
-            alpha: tint.w,
-            color: tint.truncate(),
-            brightness: 1.0,
+            alpha: hdr_scalar(layer.alpha),
+            color: Vec3::new(
+                hdr_scalar(layer.color.x),
+                hdr_scalar(layer.color.y),
+                hdr_scalar(layer.color.z),
+            ),
+            brightness: hdr_scalar(layer.brightness),
             ..base_values.clone()
         };
         // Effect passes draw a clip-space quad (`a_Position` in -1..1) with an identity
@@ -5176,6 +5360,17 @@ impl SceneRenderer {
                     blending,
                     source,
                 } => {
+                    // No allocated source FBO (budget): the draw's bind group fell back
+                    // to the white texture — drawing it would composite a white quad.
+                    // Skip like DrawBase does for a missing FBO A.
+                    let source_available = match source {
+                        RenderTargetId::Scene | RenderTargetId::FullFrame => true,
+                        RenderTargetId::LayerOutput(id) => self.layer_outputs.contains_key(id),
+                        _ => fx.targets.contains_key(source),
+                    };
+                    if !source_available {
+                        continue;
+                    }
                     if let Some(output) = layer.id.and_then(|id| self.layer_outputs.get(&id)) {
                         if let Some(source) = fx.targets.get(source) {
                             encoder.copy_texture_to_texture(
@@ -5228,7 +5423,7 @@ impl SceneRenderer {
                         // when drawing into the scene, where bones can move past the quad.
                         let (vb, ib, count) = match &fx.puppet {
                             Some(p) if p.index_count > 0 => {
-                                (&p.vertex_buffer, &p.index_buffer, p.index_count)
+                                (&p.vertex_buffer, &*p.index_buffer, p.index_count)
                             }
                             _ if fx.fullscreen => (&self.fullscreen_quad, &self.quad_indices, 6),
                             _ => (&fx.effect_quad, &self.quad_indices, 6),

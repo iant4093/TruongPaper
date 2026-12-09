@@ -100,7 +100,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       const pathEl = event.composedPath?.().find((n): n is Element => n instanceof Element);
       const targetEl = pathEl ?? (event.target instanceof Element ? event.target : null);
       const fromTarget = targetEl?.closest?.('button, input, textarea, select, a[href], [tabindex]') as HTMLElement | null | undefined;
-      openerRef.current = fromTarget ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      // A right-click lands inside the already-open menu (its own <ul> is the
+      // nearest [tabindex] ancestor): never capture the menu subtree as opener,
+      // or restoring focus would target the unmounting menu. Keep the old opener.
+      const inOwnMenu = !!fromTarget && !!listRef.current?.contains(fromTarget);
+      openerRef.current = inOwnMenu
+        ? openerRef.current
+        : fromTarget ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
       const s = useAppStore.getState();
       const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
       const kind = monitor?.activeSource.kind;

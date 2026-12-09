@@ -162,18 +162,23 @@ pub fn choose_and_migrate(
         if new_has_db {
             // Database already in place, rewrite still pending: move any leftover entries
             // and report the old folder again so the caller re-runs the idempotent rewrite.
-            // If the leftover move failed, the rewrite keeps the marker (it checks for
-            // entries still in the old folder before clearing), so the next launch retries
-            // instead of stranding them.
-            if let Err(err) = move_contents(&marker_old, new_dir, db_name) {
-                tracing::warn!(
-                    "moving leftover app data from {} to {} failed: {err}; the migration \
-                     marker is kept so the move is retried on the next launch",
-                    marker_old.display(),
-                    new_dir.display()
-                );
-            }
-            return (new_dir.to_path_buf(), Some(marker_old));
+            // If the leftover move failed, stay on the old folder *without* the rewrite
+            // (like the branch above): flipping stored paths to the new folder while
+            // entries are still stranded in the old one would point the library at files
+            // that never moved. The marker stays, so the next launch retries the move.
+            return match move_contents(&marker_old, new_dir, db_name) {
+                Ok(()) => (new_dir.to_path_buf(), Some(marker_old)),
+                Err(err) => {
+                    tracing::warn!(
+                        "moving leftover app data from {} to {} failed: {err}; using the \
+                         old folder for this launch, the migration marker is kept so the \
+                         move is retried on the next launch",
+                        marker_old.display(),
+                        new_dir.display()
+                    );
+                    (marker_old, None)
+                }
+            };
         }
         // Neither folder has the (main) database: no path rewrite to run, but non-database
         // data (wallpaper folders, caches) may still sit in the old folder — move it before

@@ -281,8 +281,10 @@ struct Resolver<'a> {
     own_layer: Option<i32>,
     effect_index: usize,
     fbos: &'a [EffectFboSpec],
-    /// Unknown `_rt_*` names met while resolving textures (guessing them would corrupt the chain).
-    unknown_targets: std::cell::RefCell<Vec<String>>,
+    /// Unknown `_rt_*` names by texture slot (guessing them would corrupt the chain).
+    /// Keyed by slot so a later overwrite of the same slot with a known texture clears
+    /// the stale unknown entry instead of rolling back the whole effect.
+    unknown_targets: std::cell::RefCell<std::collections::HashMap<u32, String>>,
 }
 
 impl Resolver<'_> {
@@ -315,13 +317,14 @@ impl Resolver<'_> {
         self.fbos.iter().any(|f| f.name == fbo).then_some(fbo)
     }
 
-    fn texture(&self, name: &str, current: &RenderTargetId) -> TextureBinding {
+    fn texture(&self, name: &str, current: &RenderTargetId, slot: u32) -> TextureBinding {
         // Another layer's composite: WE ping-pongs `_a`/`_b`; both mean its finished image.
         if let Some(id) = name
             .strip_prefix("_rt_imageLayerComposite_")
             .and_then(|name| name.strip_suffix("_a").or_else(|| name.strip_suffix("_b")))
             .and_then(|id| id.parse().ok())
         {
+            self.unknown_targets.borrow_mut().remove(&slot);
             if self.own_layer == Some(id) {
                 return TextureBinding::Target(current.clone());
             }
@@ -329,13 +332,21 @@ impl Resolver<'_> {
         }
         let name = self.unique_fbo_name(name).unwrap_or(name);
         match self.target(name, current) {
-            Some(t) => TextureBinding::Target(t),
+            Some(t) => {
+                self.unknown_targets.borrow_mut().remove(&slot);
+                TextureBinding::Target(t)
+            }
             None if name.starts_with("_rt_") => {
                 tracing::warn!("unknown render target '{name}', binding the current source");
-                self.unknown_targets.borrow_mut().push(name.to_string());
+                self.unknown_targets
+                    .borrow_mut()
+                    .insert(slot, name.to_string());
                 TextureBinding::Target(current.clone())
             }
-            None => TextureBinding::Asset(material_texture_path(name)),
+            None => {
+                self.unknown_targets.borrow_mut().remove(&slot);
+                TextureBinding::Asset(material_texture_path(name))
+            }
         }
     }
 }
@@ -431,11 +442,14 @@ impl EffectChainPlan {
                 unknown_targets: Default::default(),
             };
             // Rolled back when the effect needs a render target we cannot identify.
+            // Diagnostics/warnings recorded for the rolled-back effect go with it.
             let rollback = (
                 plan.steps.len(),
                 current.clone(),
                 plan.uses_full_frame_buffer,
                 plan.fbos.len() - effect.fbos.len(),
+                plan.diagnostics.len(),
+                plan.warnings.len(),
             );
             let mut bad_target: Option<String> = None;
 
@@ -523,18 +537,22 @@ impl EffectChainPlan {
                 textures.insert(0u32, TextureBinding::Target(current.clone()));
                 for (slot, name) in mpass.textures.iter().enumerate().skip(1) {
                     if let Some(name) = name.as_deref().filter(|n| !n.is_empty()) {
-                        textures.insert(slot as u32, resolver.texture(name, &current));
+                        textures.insert(slot as u32, resolver.texture(name, &current, slot as u32));
                     }
                 }
                 if let Some(over) = over {
                     for (slot, name) in over.textures.iter().enumerate() {
                         if let Some(name) = name.as_deref().filter(|n| !n.is_empty()) {
-                            textures.insert(slot as u32, resolver.texture(name, &current));
+                            textures
+                                .insert(slot as u32, resolver.texture(name, &current, slot as u32));
                         }
                     }
                 }
                 for bind in &pass.bind {
-                    textures.insert(bind.index as u32, resolver.texture(&bind.name, &current));
+                    textures.insert(
+                        bind.index as u32,
+                        resolver.texture(&bind.name, &current, bind.index as u32),
+                    );
                 }
                 // Slots the material leaves empty take the texture the shader names as its
                 // `default` (e.g. `// {"default":"pattern/voronoi"}`), as Wallpaper Engine does.
@@ -542,7 +560,7 @@ impl EffectChainPlan {
                 for (slot, name) in shader_default_textures(vfs, &mpass.shader) {
                     textures
                         .entry(slot)
-                        .or_insert_with(|| resolver.texture(&name, &current));
+                        .or_insert_with(|| resolver.texture(&name, &current, slot));
                 }
                 if textures
                     .values()
@@ -551,8 +569,17 @@ impl EffectChainPlan {
                     plan.uses_full_frame_buffer = true;
                 }
 
-                if let Some(name) = resolver.unknown_targets.borrow().first() {
-                    bad_target = Some(name.clone());
+                // Final per-slot state: a slot overwritten with a known texture above has
+                // already cleared its unknown entry; any survivor (lowest slot first)
+                // rolls the effect back.
+                if let Some(name) = resolver
+                    .unknown_targets
+                    .borrow()
+                    .iter()
+                    .min_by_key(|(slot, _)| **slot)
+                    .map(|(_, name)| name.clone())
+                {
+                    bad_target = Some(name);
                     break;
                 }
                 let explicit_target = match pass.target.as_deref().filter(|t| !t.trim().is_empty())
@@ -573,8 +600,20 @@ impl EffectChainPlan {
                         mpass.blending.trim()
                     ));
                 }
+                // An explicit Named target that this same pass also binds as a texture
+                // would sample and render the same buffer (feedback, like the
+                // self-copy guard above): fall back to the ping-pong swap instead.
+                let explicit_feedback = explicit_target.as_ref().is_some_and(|t| {
+                    textures
+                        .values()
+                        .any(|b| matches!(b, TextureBinding::Target(bound) if bound == t))
+                });
                 let (target, swaps) = match explicit_target {
-                    Some(t) if t != current.other_ping_pong() && t != current => (t, false),
+                    Some(t)
+                        if !explicit_feedback && t != current.other_ping_pong() && t != current =>
+                    {
+                        (t, false)
+                    }
                     _ => (current.other_ping_pong(), true),
                 };
 
@@ -597,12 +636,15 @@ impl EffectChainPlan {
                 }
             }
             if let Some(name) = bad_target {
-                // The rolled-back effect does not count against the cap either.
+                // The rolled-back effect does not count against the cap either — nor do
+                // the diagnostics/warnings its skipped passes recorded along the way.
                 runnable_effects = runnable_effects.saturating_sub(1);
                 plan.steps.truncate(rollback.0);
                 current = rollback.1;
                 plan.uses_full_frame_buffer = rollback.2;
                 plan.fbos.truncate(rollback.3);
+                plan.diagnostics.truncate(rollback.4);
+                plan.warnings.truncate(rollback.5);
                 plan.warn(format!(
                     "effect {} skipped: unknown render target '{name}'",
                     effect_ref.file
@@ -611,6 +653,10 @@ impl EffectChainPlan {
                     "Effect {} skipped: unknown render target '{name}'",
                     short_name(&effect_ref.file)
                 ));
+            } else if plan.steps.len() == rollback.0 {
+                // Every pass was skipped (unreadable materials, self-copies): the effect
+                // produced nothing, so it must not burn a runnable slot either.
+                runnable_effects = runnable_effects.saturating_sub(1);
             }
         }
 

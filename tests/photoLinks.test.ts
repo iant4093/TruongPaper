@@ -30,12 +30,26 @@ describe('photo album helpers', () => {
       'https://iantruongphotography.com/somewhere/a',
       'https://iantruongphotography.com/album/other-album',
       'https://user:pw@iantruongphotography.com/album/a',
+      // Lone credentials, each isolated: username-only and password-only.
+      'https://user@iantruongphotography.com/album/a',
+      'https://:pw@iantruongphotography.com/album/a',
+      // Lone query and lone hash, each isolated (not only combined).
+      'https://iantruongphotography.com/album/a?x=1',
+      'https://iantruongphotography.com/album/a#y',
       'https://iantruongphotography.com/album/a?x=1#y',
+      // An explicit non-default port is not the bare canonical host.
+      'https://iantruongphotography.com:8443/album/a',
       'https://iantruongphotography.com/album/a/',
       'https://notiantruongphotography.com/album/a',
     ]) {
       expect(safeAlbumUrl({ albumSlug: 'a', albumUrl })).toBe(canonical);
     }
+    // https-only, isolated: the same canonical host/path over plain http
+    // (matching pathname, so scheme is the only disqualifier) falls back.
+    expect(safeAlbumUrl({ albumSlug: 'a', albumUrl: 'http://iantruongphotography.com/album/a' })).toBe(canonical);
+    // An explicit default port normalizes away in the URL parser, so the
+    // (already canonical) href is returned unchanged.
+    expect(safeAlbumUrl({ albumSlug: 'a', albumUrl: 'https://iantruongphotography.com:443/album/a' })).toBe(canonical);
     for (const albumUrl of ['https://evil.example/album/a', 'http://iantruongphotography.com/album/a', 'javascript:alert(1)', 'not a url', 'https://iantruongphotography.com.evil.example/']) {
       expect(safeAlbumUrl({ albumSlug: 'a b', albumUrl })).toBe('https://iantruongphotography.com/album/a%20b');
     }

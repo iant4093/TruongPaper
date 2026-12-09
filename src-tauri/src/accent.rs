@@ -144,6 +144,10 @@ mod imp {
             }
         }
         if *LAST.lock() == Some(rgb) {
+            // Supersede any queued broadcast for a different color: without the bump
+            // its thread remains the newest sequence and would land its color after
+            // this (already-on-screen) one, leaving the OS and `LAST` disagreeing.
+            APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
             return;
         }
         let seq = APPLY_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
@@ -211,6 +215,10 @@ mod imp {
         PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
         if let Some(rgb) = scheme_color(item) {
             apply(rgb);
+        } else {
+            // No scheme color to apply: still supersede any queued (tracked) broadcast,
+            // or a slow photo decode lands its color over this wallpaper afterwards.
+            APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -235,7 +243,11 @@ mod imp {
         let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         let choice = PhotoSchemeColor::parse(&state.settings.lock().photo_scheme_color);
         match choice {
-            PhotoSchemeColor::Unchanged => {}
+            PhotoSchemeColor::Unchanged => {
+                // Supersede queued broadcasts like `wallpaper_applied`'s no-scheme path:
+                // photos leave the accent alone, but a queued color must not land now.
+                APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
+            }
             PhotoSchemeColor::Fixed(rgb) => apply_tracked(rgb, Some(seq)),
             PhotoSchemeColor::Auto => {
                 if let Some(image) = decoded {
@@ -287,8 +299,13 @@ mod imp {
             return;
         };
         if !enabled(&state) {
-            // Invalidate any broadcast still in flight: bumping the sequence makes its
-            // tail check fail, so a color requested before the disable cannot land after.
+            // Invalidate any broadcast still in flight *under the tail lock*: bumping
+            // the sequence while holding the tail makes the in-flight thread's check
+            // (or its post-broadcast `LAST` record) fail atomically, so a color
+            // requested before the disable can neither broadcast after it nor be
+            // recorded as the on-screen color. (Releasing the tail first let a thread
+            // that had already passed its check broadcast over the disable.)
+            let _tail = APPLY_TAIL.lock();
             APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
             *LAST.lock() = None;
             return;
@@ -303,7 +320,11 @@ mod imp {
             photo_color(&state, path, None);
             return;
         }
-        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
+        // Capture the photo generation *after* this refresh's bump and apply tracked:
+        // the broadcast tail revalidates it, so any change since this read (a photo
+        // shown, a disable, a newer refresh — all bump `PHOTO_SEQ`) aborts the apply
+        // instead of landing this snapshot's color untracked over the newer state.
+        let photo_seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         let Some(wallpaper_id) = runtime.wallpaper_id else {
             return;
         };
@@ -316,7 +337,12 @@ mod imp {
             .as_ref()
             .and_then(scheme_color)
         {
-            apply(rgb);
+            // Revalidate enabled + runtime under the fresh checks before applying: the
+            // reads above are this refresh's, but a settings/runtime change landing
+            // meanwhile is superseded via the tracked photo sequence at the tail.
+            if enabled(&state) {
+                apply_tracked(rgb, Some(photo_seq));
+            }
         }
     }
 }

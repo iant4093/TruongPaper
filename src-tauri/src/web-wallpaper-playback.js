@@ -15,19 +15,27 @@
   let nextId = 0;
   let paused = false;
   // Host controls below are token-gated: the token lives only in this closure and is handed
-  // over by the backend (via the non-enumerable setter) after the page loads, so wallpaper
-  // script naming `__truongpaper_set_paused(false)` etc. cannot drive them. The setter and
-  // the controls are defined non-writable/non-configurable, so a page script cannot
-  // overwrite the properties (assignment fails silently in sloppy mode / throws in strict
-  // mode), and the setter accepts a token only once (first set wins, then it is locked).
-  // Residual race, honestly: this preload runs before page scripts, but the backend hands
-  // over the token only on load-finish — a page script that *calls* the setter with its own
-  // token before that eval wins the race and locks the backend out (it only loses its own
-  // handshake). The threat model here is accidental/self-service defeat by the wallpaper's
-  // own code, not a malicious page: the page is the wallpaper. The backend setting the
-  // token immediately on load-finish keeps the window as small as this design allows.
+  // over by the backend so wallpaper script naming `__truongpaper_set_paused(false)` etc.
+  // cannot drive them. The setter and the controls are defined non-writable/
+  // non-configurable, so a page script cannot overwrite the properties (assignment fails
+  // silently in sloppy mode / throws in strict mode), and the setter accepts a token only
+  // once (first set wins, then it is locked).
+  // Delivery: the backend prepends `window.__truongpaper_injected_host_token = <token>`
+  // to this very init script, so the token is consumed (and the global deleted) during
+  // preload init — before any page script runs — and the setter starts out locked to
+  // the backend token. Page code therefore never sees the token and cannot win the
+  // first-set race. Residual: if that injection is absent (foreign/old host), the
+  // load-finish setter eval is the fallback and the old race reopens (a page calling
+  // the setter with its own token first locks the backend out — it only loses its own
+  // handshake). The threat model is accidental/self-service defeat by the wallpaper's
+  // own code, not a malicious page: the page is the wallpaper.
   let hostToken = null;
   let hostTokenLocked = false;
+  try {
+    const injected = window.__truongpaper_injected_host_token;
+    if (typeof injected === 'string' && injected) { hostToken = injected; hostTokenLocked = true; }
+    delete window.__truongpaper_injected_host_token;
+  } catch {}
   const setHostToken = (token) => {
     if (hostTokenLocked) return;
     if (typeof token === 'string' && token) { hostToken = token; hostTokenLocked = true; }
@@ -209,12 +217,20 @@
     const animate = Element.prototype.animate;
     Element.prototype.animate = function (...args) {
       const animation = animate.apply(this, args);
-      // The host's reveal exemption, as in the pause sweep: never freeze it.
-      if (paused && animation && animation.id !== 'truongpaper-reveal' && animation.playState === 'running') {
-        try {
-          animation.pause();
-          runningAnimations.add(animation);
-        } catch {}
+      if (animation && animation.id !== 'truongpaper-reveal') {
+        // Newly created WAAPI animations start at rate 1: apply the current playback
+        // rate at creation (the `animationstart` listener would only catch it later,
+        // and only for CSS-driven starts).
+        if (rate !== 1) {
+          try { animation.playbackRate = rate; } catch {}
+        }
+        // The host's reveal exemption, as in the pause sweep: never freeze it.
+        if (paused && animation.playState === 'running') {
+          try {
+            animation.pause();
+            runningAnimations.add(animation);
+          } catch {}
+        }
       }
       return animation;
     };
@@ -275,6 +291,8 @@
   const RealDate = window.Date;
   if (typeof RealDate === 'function') {
     const FrozenDate = function (...args) {
+      // Called without `new`, native `Date()` returns a *string* — mirror that.
+      if (!new.target) return new RealDate(pageDateNow()).toString();
       return args.length === 0 ? new RealDate(pageDateNow()) : Reflect.construct(RealDate, args);
     };
     FrozenDate.prototype = RealDate.prototype;
@@ -285,15 +303,24 @@
     try { Date.now = pageDateNow; } catch {}
   }
   // Event timestamps ride the real performance timeline: remap reads through the page
-  // clock where the platform allows wrapping the getter.
+  // clock where the platform allows wrapping the getter. Spec `timeStamp` is immutable
+  // per event, but a live remap would mutate already-dispatched events as pause/rate
+  // changes move the page clock — so the remapped value is cached per event object
+  // (WeakMap) at first read: stored events keep the timestamp they were read with.
   try {
     if (typeof Event !== 'undefined') {
       const ts = Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp');
       if (ts && typeof ts.get === 'function' && ts.configurable) {
         const realTimeStamp = ts.get;
+        const remappedTimeStamps = new WeakMap();
         Object.defineProperty(Event.prototype, 'timeStamp', {
           configurable: true,
-          get() { return pageClock(realTimeStamp.call(this)); },
+          get() {
+            if (!remappedTimeStamps.has(this)) {
+              remappedTimeStamps.set(this, pageClock(realTimeStamp.call(this)));
+            }
+            return remappedTimeStamps.get(this);
+          },
         });
       }
     }

@@ -39,9 +39,10 @@ pub use application::{
 pub use geometry::ScreenRect;
 pub use policy::{
     apply_system_policy, decide_occlusion_by_coverage, decide_occlusion_snapshot,
-    decide_occlusion_win32, decide_occlusion_win32_zoomed, is_on_battery_or_low_power,
-    BatteryPolicy, MonitorPlaybackPolicy, OcclusionPrefs, PolicyDecision, PolicyMonitor,
-    SnapshotWindow, SystemPowerState, WindowSnapshot, POLICY_POLL_INTERVAL,
+    decide_occlusion_win32, decide_occlusion_win32_with_foreground_zoomed,
+    decide_occlusion_win32_zoomed, is_on_battery_or_low_power, BatteryPolicy,
+    MonitorPlaybackPolicy, OcclusionPrefs, PolicyDecision, PolicyMonitor, SnapshotWindow,
+    SystemPowerState, WindowSnapshot, POLICY_POLL_INTERVAL,
 };
 pub use wpe_protocol::{guess_mime_type, handle_wpe_protocol_request, WpeAssetSource};
 
@@ -79,9 +80,21 @@ fn parse_usize_saturating(s: &str) -> Option<usize> {
     }))
 }
 
+/// Strips the `bytes=` range unit case-insensitively (`Bytes=`, `BYTES=`, ...),
+/// after any leading whitespace. HTTP range units are case-insensitive tokens,
+/// and a header value may carry leading OWS a lenient sender left in place.
+fn strip_bytes_unit(header: &str) -> Option<&str> {
+    let header = header.trim_start();
+    header
+        .get(..6)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes="))
+        .map(|_| &header[6..])
+}
+
 /// Parses an HTTP `Range: bytes=start-end` header into inclusive `(start, end)` byte offsets.
+/// Leading whitespace before the unit and any letter casing of `bytes` are accepted.
 pub fn parse_http_byte_range(range_header: &str, total_len: usize) -> Option<(usize, usize)> {
-    let spec = range_header.strip_prefix("bytes=")?.trim();
+    let spec = strip_bytes_unit(range_header)?.trim();
     let range_part = spec.split(',').next()?.trim();
     let (start_str, end_str) = range_part.split_once('-')?;
     // Trim around the '-' separator too (`bytes=2 - 3`), matching the
@@ -155,6 +168,11 @@ mod tests {
         // Only the first range of a multi-range request is honored.
         assert_eq!(parse_http_byte_range("bytes=0-1, 4-5", 10), Some((0, 1)));
         assert_eq!(parse_http_byte_range("bytes= 2-3", 10), Some((2, 3)));
+        // Leading whitespace before the unit and unit casing are tolerated.
+        assert_eq!(parse_http_byte_range("  bytes=2-3", 10), Some((2, 3)));
+        assert_eq!(parse_http_byte_range("\tBytes=2-3", 10), Some((2, 3)));
+        assert_eq!(parse_http_byte_range("BYTES=2-3", 10), Some((2, 3)));
+        assert_eq!(parse_http_byte_range(" Bytes= -3", 10), Some((7, 9)));
         // Whitespace around the '-' separator parses the same as without.
         assert_eq!(parse_http_byte_range("bytes=2 - 3", 10), Some((2, 3)));
         assert_eq!(parse_http_byte_range("bytes=2- 3", 10), Some((2, 3)));

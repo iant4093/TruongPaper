@@ -212,7 +212,9 @@ impl Timeline {
         // wrap point): drop keys past the length, make the key at the length carry
         // the first key's value, and give that synthetic/overwritten end key a back
         // handle of `-first.front` so the wrap segment is continuous.
-        if wrap_loop {
+        // The wraploop fix-up rewrites keys around the wrap point, which only exists
+        // in Loop mode; Single/Mirror/TimeOfDay timelines keep their keys untouched.
+        if wrap_loop && mode == TimelineMode::Loop {
             if let Some(len) = explicit_length {
                 for keys in &mut channels {
                     if keys.first().is_none_or(|k| k.value.is_nan()) {
@@ -225,21 +227,21 @@ impl Timeline {
                         continue;
                     }
                     let first = keys[0];
+                    // The length key is a full clone of the first key (front handles,
+                    // step flag and all), adjusted in place — copying only value/back
+                    // left the overwritten key's own front handle/step/frame data.
+                    let mut end_key = first;
+                    end_key.frame = len;
+                    end_key.value = first.value;
+                    end_key.back_x = -first.front_x;
+                    end_key.back_y = -first.front_y;
+                    end_key.back_enabled = first.front_enabled;
                     match keys.last_mut() {
                         Some(last) if last.frame == len => {
-                            last.value = first.value;
-                            last.back_x = -first.front_x;
-                            last.back_y = -first.front_y;
-                            last.back_enabled = first.front_enabled;
+                            *last = end_key;
                         }
                         _ => {
-                            let mut synthetic = first;
-                            synthetic.frame = len;
-                            synthetic.value = first.value;
-                            synthetic.back_x = -first.front_x;
-                            synthetic.back_y = -first.front_y;
-                            synthetic.back_enabled = first.front_enabled;
-                            keys.push(synthetic);
+                            keys.push(end_key);
                         }
                     }
                 }
@@ -283,7 +285,17 @@ impl Timeline {
         let mut s = self.play_state.get();
         s.stateful = true;
         s.playing = false;
-        s.frozen = s.offset;
+        if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0 {
+            // TimeOfDay frames derive from the wall clock, not the elapsed offset:
+            // freezing the offset would hold frame 0 (or a stale value). Record the
+            // current wall-clock frame as the frozen offset (frame = frozen * fps).
+            let secs = system_time_of_day_seconds();
+            let len = self.length.max(f32::EPSILON);
+            s.frozen = (secs / 86_400.0 * len / self.fps).clamp(0.0, len / self.fps);
+            s.offset = s.frozen;
+        } else {
+            s.frozen = s.offset;
+        }
         self.play_state.set(s);
     }
 

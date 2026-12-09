@@ -124,6 +124,18 @@ pub fn merge_settings_patch(current: &AppSettings, patch: &Value) -> Result<AppS
             }
         }
     }
+    // Pre-filter whitespace-only caption keys before core's deserializer runs: it caps
+    // the map at MAX_PHOTO_CAPTION_MONITORS counting every non-empty key, and
+    // `sanitize_settings` (which drops whitespace-only keys) only runs afterwards —
+    // a blob/patch with many whitespace keys would crowd out real monitors.
+    if let Some(obj) = merged.as_object_mut() {
+        if let Some(captions) = obj
+            .get_mut("photoCaptionByMonitor")
+            .and_then(Value::as_object_mut)
+        {
+            captions.retain(|k, _| !k.trim().is_empty());
+        }
+    }
     serde_json::from_value(merged).map_err(|e| format!("Invalid settings: {e}"))
 }
 
@@ -410,7 +422,13 @@ pub fn overlay_photo_keys(conn: &Connection, s: &mut AppSettings) {
         s.skip_mismatched_orientation = v;
     }
     if let Ok(Some(v)) = get_setting::<String>(conn, SETTING_MULTI_MONITOR_MODE) {
-        s.multi_monitor_mode = v;
+        // `settings_get` overlays onto the live settings without a full sanitize, so
+        // apply the same enum fallback as `sanitize_settings` here.
+        s.multi_monitor_mode = if matches!(v.as_str(), "independent" | "span" | "clone") {
+            v
+        } else {
+            "independent".into()
+        };
     }
 }
 
@@ -581,6 +599,53 @@ mod tests {
             .unwrap();
         overlay_photo_keys(&conn, &mut s);
         assert_eq!(s.max_photo_cache_bytes, MAX_PHOTO_CACHE_BYTES);
+    }
+
+    #[test]
+    fn overlay_falls_back_for_unknown_multi_monitor_mode() {
+        let conn = test_db();
+        truongpaper_core::set_setting(&conn, SETTING_MULTI_MONITOR_MODE, &"diagonal".to_string())
+            .unwrap();
+        let mut s = AppSettings {
+            multi_monitor_mode: "span".into(),
+            ..AppSettings::default()
+        };
+        overlay_photo_keys(&conn, &mut s);
+        assert_eq!(s.multi_monitor_mode, "independent");
+        for mode in ["independent", "span", "clone"] {
+            truongpaper_core::set_setting(&conn, SETTING_MULTI_MONITOR_MODE, &mode.to_string())
+                .unwrap();
+            overlay_photo_keys(&conn, &mut s);
+            assert_eq!(s.multi_monitor_mode, mode);
+        }
+    }
+
+    #[test]
+    fn merge_prefilters_whitespace_caption_keys_before_the_core_cap() {
+        // 70 distinct whitespace-only keys would fill core's 64-entry deserializer cap
+        // (they sort before real monitor ids) and crowd out the real entries.
+        let mut captions = serde_json::Map::new();
+        for n in 1..=70 {
+            captions.insert(
+                " ".repeat(n),
+                json!({"time": true, "album": true, "exif": true}),
+            );
+        }
+        captions.insert(
+            "MONITOR-1".into(),
+            json!({"time": true, "album": false, "exif": true}),
+        );
+        captions.insert(
+            "MONITOR-2".into(),
+            json!({"time": false, "album": true, "exif": false}),
+        );
+        let merged = merge_settings_patch(
+            &AppSettings::default(),
+            &json!({"photoCaptionByMonitor": captions}),
+        )
+        .unwrap();
+        let keys: Vec<&String> = merged.photo_caption_by_monitor.keys().collect();
+        assert_eq!(keys, vec!["MONITOR-1", "MONITOR-2"]);
     }
 
     #[test]

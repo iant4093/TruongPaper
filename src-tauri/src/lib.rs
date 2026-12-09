@@ -136,6 +136,32 @@ fn linux_status_notifier_likely_present() -> bool {
     })
 }
 
+/// Whether hiding the Studio window is safe, i.e. a visible tray exists to reopen it
+/// from. Set once during setup from the same computation that gates the native
+/// close-to-hide interception below (`tray_created` plus, on Linux, the
+/// StatusNotifier desktop-session signal above); `false` until setup runs.
+///
+/// Tauri's tray API has no visibility query (`TrayIcon` offers `set_visible` but no
+/// getter, and `AppHandle::tray_by_id` only proves the icon was built — on Linux that
+/// succeeds even with no StatusNotifier host displaying it), so this computed flag is
+/// the authoritative signal.
+///
+/// Frontend contract (the in-app close buttons in `WindowControls` call
+/// `window.hide()` directly and bypass the native `CloseRequested` gate entirely):
+/// when this is `false` the close button must NOT hide — it must close the window
+/// (`window.close()`, which the un-installed gate lets quit the app) or minimize
+/// instead. The frontend transport is the `tray_is_reopenable` command
+/// (`commands/runtime.rs`, registered in `generate_handler!`/`build.rs`/capabilities);
+/// `WindowControls` hides on `true` and closes for real on an explicit `false`
+/// (a failed command falls back to hide, preserving dev/mock behaviour).
+static TRAY_REOPENABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`TRAY_REOPENABLE`]: `true` only when closing/hiding Studio can be undone from
+/// a tray icon that is actually expected to be visible.
+pub fn tray_reopenable() -> bool {
+    TRAY_REOPENABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A critical startup step failed: log it, show it to the user (release GUI builds have no
 /// console to print to), and propagate so setup aborts with context instead of a bare panic.
 fn startup_fail(
@@ -341,6 +367,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // so close-to-hide additionally needs the desktop-session signal above.
     let tray_reopenable =
         tray_created && (!cfg!(target_os = "linux") || linux_status_notifier_likely_present());
+    TRAY_REOPENABLE.store(tray_reopenable, std::sync::atomic::Ordering::Relaxed);
     if tray_created && !tray_reopenable {
         tracing::warn!(
             "system tray created but no StatusNotifier host detected (Linux); \
@@ -528,6 +555,7 @@ pub fn run() {
             commands::updater::runtime_shutdown_for_update,
             commands::updater::restart_app_after_update,
             commands::runtime::runtime_get_memory_usage,
+            commands::runtime::tray_is_reopenable,
             commands::backup::backup_export,
             commands::backup::backup_import,
             commands::backup::playlist_export,

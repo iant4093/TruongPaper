@@ -38,9 +38,13 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   // not strand the roving tab stop on whatever now sits at the old index.
   const [focusKey, setFocusKey] = useState<string | null>(null);
   const pendingFocus = useRef<string | null>(null);
+  // True while focus is (or was last) on a tile in this grid: recovery may only
+  // reclaim focus that was lost from the grid, never steal it from elsewhere.
+  const hadFocusInGridRef = useRef(false);
   // Keyboard-jump target offset in the no-scroller case, kept apart from viewport.top so
   // a measure() pass cannot reset it to 0 and undo the jump before the tile renders.
   const jumpTopRef = useRef<number | null>(null);
+  const clearPendingFocus = () => { pendingFocus.current = null; jumpTopRef.current = null; };
   const [focusTick, setFocusTick] = useState(0);
 
   const cols = Math.max(1, Math.floor((width + COL_GAP) / (minColumn + COL_GAP)));
@@ -137,21 +141,49 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const wanted = pendingFocus.current;
     if (wanted === null) return;
     const target = tileForKey(wanted);
-    if (target) { pendingFocus.current = null; jumpTopRef.current = null; target.focus(); return; }
+    if (target) { clearPendingFocus(); target.focus(); return; }
     // The wanted tile was filtered out of the list: forget it instead of pending forever.
-    if (!items.some((item) => getKey(item) === wanted)) { pendingFocus.current = null; jumpTopRef.current = null; }
+    if (!items.some((item) => getKey(item) === wanted)) clearPendingFocus();
     // tileForKey reads the live DOM; re-check whenever the rendered window changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [start, end, items, focusTick]);
 
-  // A column-count change re-windows the grid and can unmount the focused tile: queue
-  // the focused key for recovery (the effect above refocuses it once it renders again).
+  // A column-count or row-height change re-windows the grid and can unmount the
+  // focused tile: queue the focused key for recovery (the effect above refocuses
+  // it once it renders again) and scroll its row into the window so it can render.
+  // Only reclaim focus that was in this grid and lost to <body> (or is still in
+  // the grid) — a stale focusKey after the user deliberately tabbed away (resize,
+  // tab return) must not steal focus back.
   const prevColsRef = useRef(cols);
+  const prevRowHeightRef = useRef(rowHeight);
   useEffect(() => {
-    if (prevColsRef.current === cols) return;
+    const rewindowed = prevColsRef.current !== cols || prevRowHeightRef.current !== rowHeight;
     prevColsRef.current = cols;
-    if (focusKey) { pendingFocus.current = focusKey; setFocusTick((t) => t + 1); }
-  }, [cols, focusKey]);
+    prevRowHeightRef.current = rowHeight;
+    if (!rewindowed || !focusKey || !hadFocusInGridRef.current) return;
+    const activeEl = document.activeElement;
+    const inGrid = activeEl instanceof Node && !!ref.current?.contains(activeEl);
+    if (activeEl !== document.body && !inGrid) return;
+    pendingFocus.current = focusKey;
+    // If the tile is not currently rendered, move the window/scroller to its row
+    // so the pending-focus effect can find it (mirrors move()'s jump path).
+    if (!tileForKey(focusKey) && windowed) {
+      const index = items.findIndex((item) => getKey(item) === focusKey);
+      if (index >= 0) {
+        const node = ref.current;
+        const scroller = scrollParent(node);
+        if (node && scroller) {
+          const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+          scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24;
+        } else {
+          jumpTopRef.current = Math.floor(index / cols) * rowHeight;
+          setViewport((v) => ({ ...v, top: jumpTopRef.current ?? 0 }));
+        }
+      }
+    }
+    setFocusTick((t) => t + 1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cols, rowHeight, focusKey]);
 
   const move = (to: number) => {
     const index = Math.min(lastIndex, Math.max(0, to));
@@ -160,7 +192,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const key = getKey(item);
     setFocusKey(key);
     const target = tileForKey(key);
-    if (target) { pendingFocus.current = null; target.focus(); target.scrollIntoView?.({ block: 'nearest' }); return; }
+    if (target) { clearPendingFocus(); target.focus(); target.scrollIntoView?.({ block: 'nearest' }); return; }
     pendingFocus.current = key;
     const node = ref.current;
     const scroller = scrollParent(node);
@@ -209,8 +241,14 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
         const cell = target.closest?.<HTMLElement>('[data-grid-index]');
         if (target.matches?.('[data-grid-select]') && cell) {
           const item = items[Number(cell.dataset.gridIndex)];
-          if (item) { pendingFocus.current = null; setFocusKey(getKey(item)); }
+          if (item) { clearPendingFocus(); hadFocusInGridRef.current = true; setFocusKey(getKey(item)); }
         }
+      }}
+      onBlurCapture={(event) => {
+        // Focus moving to a specific control outside the grid ends recovery rights;
+        // focus lost to <body> (tile unmounted) keeps them so recovery can reclaim it.
+        const next = event.relatedTarget as Node | null;
+        if (next && ref.current && !ref.current.contains(next)) hadFocusInGridRef.current = false;
       }}>
       {visible.map((item, i) => (
         <div key={getKey(item)} data-grid-index={start + i} data-grid-key={getKey(item)} style={{ display: 'contents' }}>

@@ -311,11 +311,14 @@ fn trim_decimal(v: f64) -> String {
 
 /// The caption line for a photo file, or `None` without EXIF.
 pub fn read_exif_line(path: &Path) -> Option<String> {
-    // Open first, then check the *opened* file: a path check followed by an open-by-path
-    // races a swap (a FIFO/device swapped in after `is_file` would block the open
-    // forever). On Unix the open is non-blocking so even that swap cannot wedge us —
-    // the fd metadata check then rejects anything that is not a regular file.
-    let file = open_nonblocking(path)?;
+    // Confine to the photo cache layout first (callers only pass cached photos under
+    // `<app_data>/wallpapers/photos/…`): a path outside it is never opened. The open
+    // itself is no-follow + non-blocking, and the *opened* file is fstat-checked — a
+    // path check followed by an open-by-path races a swap (a FIFO/device swapped in
+    // after `is_file` would block the open forever; the non-blocking open cannot wedge
+    // us, and the fd metadata check rejects anything that is not a regular file).
+    let confined = confined_cache_path(path)?;
+    let file = open_nonblocking(&confined)?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -324,19 +327,43 @@ pub fn read_exif_line(path: &Path) -> Option<String> {
     parse_jpeg_exif(&head).and_then(|s| s.line())
 }
 
-/// Opens `path` for reading; on Unix with `O_NONBLOCK` so opening a FIFO/device cannot
-/// block before the caller can fstat the descriptor (regular files ignore the flag).
+/// The canonical form of `path` when it lies inside a `wallpapers/photos/` cache root
+/// (the layout every caller passes: `app_data_dir.join(file_path)` with
+/// `file_path = wallpapers/photos/<id>.jpg`), else `None`. This function has no
+/// app-data parameter, so the cache root is derived from the layout itself — the same
+/// confinement `photo_preview` applies against its known root, expressed over the
+/// canonical path. Residual: a file planted anywhere under *a* `wallpapers/photos`
+/// directory is in bounds; the no-follow open still refuses a final-component symlink.
+fn confined_cache_path(path: &Path) -> Option<std::path::PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    let components: Vec<std::ffi::OsString> = canon
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let confined = components
+        .windows(2)
+        .any(|pair| pair[0] == "wallpapers" && pair[1] == "photos");
+    confined.then_some(canon)
+}
+
+/// Opens `path` for reading; on Unix with `O_NOFOLLOW | O_NONBLOCK` so a swapped-in
+/// symlink is refused rather than followed and opening a FIFO/device cannot block
+/// before the caller can fstat the descriptor (regular files ignore `O_NONBLOCK`).
 fn open_nonblocking(path: &Path) -> Option<std::fs::File> {
     #[cfg(target_os = "macos")]
     const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x0100;
     #[cfg(target_os = "linux")]
     const O_NONBLOCK: i32 = 0x0800;
+    #[cfg(target_os = "linux")]
+    const O_NOFOLLOW: i32 = 0x2_0000;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(O_NONBLOCK)
+            .custom_flags(O_NONBLOCK | O_NOFOLLOW)
             .open(path)
             .ok()
     }

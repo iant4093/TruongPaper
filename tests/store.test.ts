@@ -216,11 +216,14 @@ describe('store → invoke() contract', () => {
     useAppStore.setState({ settings: { fpsCap: 30 } as never });
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'settings_update') throw new Error('no');
-      if (cmd === 'settings_get') return { fpsCap: 30 };
+      // Distinct from both the pre-write value (30) and the optimistic one (99) on
+      // purpose: identical to the pre-write state would pass even if the re-read
+      // never landed and the rollback just kept the old object.
+      if (cmd === 'settings_get') return { fpsCap: 42, qualityPreset: 'backend' };
       return null;
     });
     await expect(useAppStore.getState().updateSettings({ fpsCap: 99 } as never)).rejects.toThrow('no');
-    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 30 });
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 42, qualityPreset: 'backend' });
   });
 
   it('a failed apply still refreshes the display list', async () => {
@@ -346,7 +349,7 @@ describe('shared display selection', () => {
 
     useAppStore.getState().selectMonitor('M2');
     expect(useAppStore.getState().selectedMonitorId).toBe('M2');
-    expect(emitMock).toHaveBeenCalledWith('ui://selected-monitor', { monitorId: 'M2' });
+    expect(emitMock).toHaveBeenCalledWith('ui://selected-monitor', expect.objectContaining({ monitorId: 'M2', seq: expect.any(Number) }));
     expect(JSON.parse(localStorage.getItem('truongpaper.selectedMonitor')!)).toBe('M2');
 
     emitMock.mockClear();
@@ -435,6 +438,12 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
       wallpapers: [{ wallpaperId: 'w1', userProperties: {}, adjustments: {} } as never],
     });
     useAppStore.getState().selectWallpaper('w1');
+    useAppStore.getState().selectPlaylist('a');
+    expect(useAppStore.getState()).toMatchObject({ selectedPlaylistId: 'a', selectedWallpaperId: null, selectedPhotoSource: false });
+    // The photo source is exclusive too: priming only via selectWallpaper would
+    // not catch selectPlaylist forgetting to clear selectedPhotoSource.
+    useAppStore.getState().selectPhotoSource();
+    expect(useAppStore.getState()).toMatchObject({ selectedPlaylistId: null, selectedWallpaperId: null, selectedPhotoSource: true });
     useAppStore.getState().selectPlaylist('a');
     expect(useAppStore.getState()).toMatchObject({ selectedPlaylistId: 'a', selectedWallpaperId: null, selectedPhotoSource: false });
     await useAppStore.getState().deletePlaylist('b');

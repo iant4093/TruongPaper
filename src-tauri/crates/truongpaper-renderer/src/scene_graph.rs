@@ -26,9 +26,9 @@ use std::collections::{HashMap, HashSet};
 use glam::{Mat4, Vec2, Vec3};
 use truongpaper_we_formats::{
     parse_scene_json, parse_tex, parse_user_properties, parse_vec2_or, parse_vec3_or,
-    parse_vec_components, resolve_bound_bool, resolve_bound_value, resolve_json_binding,
-    FlexibleVecString, SceneEffectRef, SceneFile, SceneObject, UserBoundValue, UserConditionSpec,
-    UserPropertyMap, WeVirtualFileSystem,
+    resolve_bound_bool, resolve_bound_value, resolve_json_binding, FlexibleVecString,
+    SceneEffectRef, SceneFile, SceneObject, UserBoundValue, UserConditionSpec, UserPropertyMap,
+    WeVirtualFileSystem,
 };
 
 use crate::diagnostics::DiagnosticsLog;
@@ -109,19 +109,46 @@ fn sane_ortho_size(width: f32, height: f32) -> (f32, f32) {
     )
 }
 
+/// `v` normalised via f64 (f32 `length_squared` overflows to infinity for huge
+/// components and underflows for tiny ones). `None` for a zero/non-finite vector.
+fn normalized_f64(v: Vec3) -> Option<Vec3> {
+    let (x, y, z) = (v.x as f64, v.y as f64, v.z as f64);
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 0.0 && len.is_finite() {
+        Some(Vec3::new(
+            (x / len) as f32,
+            (y / len) as f32,
+            (z / len) as f32,
+        ))
+    } else {
+        None
+    }
+}
+
+/// Squared length in f64, so huge eye/center coordinates do not overflow to infinity
+/// (which reads as "not degenerate" for the wrong reason) the way f32 did.
+fn length_squared_f64(v: Vec3) -> f64 {
+    let (x, y, z) = (v.x as f64, v.y as f64, v.z as f64);
+    x * x + y * y + z * z
+}
+
 /// An up vector `look_at_rh` can orthonormalise for the eye->center direction:
 /// finite, non-zero and not parallel to the view direction.
 fn sane_up(eye: Vec3, center: Vec3, up: Vec3) -> Vec3 {
     let up = finite_or_vec3(up, Vec3::Y);
-    let dir = center - eye;
-    let degenerate = up.length_squared() <= f32::EPSILON
-        || dir.length_squared() <= f32::EPSILON
-        || !dir.is_finite();
-    if degenerate {
+    let Some(dir_n) = normalized_f64(center - eye) else {
         return Vec3::Y;
-    }
-    let dir_n = dir / dir.length();
-    if up.normalize().dot(dir_n).abs() > 0.999 {
+    };
+    // A tiny/zero up must not simply become Y: when the view itself is (near-)vertical
+    // that is parallel to the direction and `look_at_rh` produces NaN.
+    let Some(up_n) = normalized_f64(up) else {
+        return if dir_n.y.abs() > 0.999 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+    };
+    if up_n.dot(dir_n).abs() > 0.999 {
         // View direction is (near-)vertical: use a horizontal up instead.
         if dir_n.y.abs() > 0.999 {
             Vec3::X
@@ -131,6 +158,43 @@ fn sane_up(eye: Vec3, center: Vec3, up: Vec3) -> Vec3 {
     } else {
         up
     }
+}
+
+/// A far plane past `nearz` even when `nearz * 2` would overflow f32.
+fn farz_fallback(nearz: f32) -> f32 {
+    let doubled = (nearz as f64 * 2.0).min(f32::MAX as f64) as f32;
+    let v = DEFAULT_PERSPECTIVE_FARZ.max(doubled);
+    if v > nearz {
+        v
+    } else {
+        f32::MAX
+    }
+}
+
+/// `origin + dir * dist` computed in f64, for a distance large enough that the offset
+/// survives f32 rounding at `origin`'s magnitude (a unit offset at 1e8 vanishes).
+fn point_along(origin: Vec3, dir: Vec3, mut dist: f64) -> Vec3 {
+    for _ in 0..8 {
+        let p = Vec3::new(
+            (origin.x as f64 + dir.x as f64 * dist) as f32,
+            (origin.y as f64 + dir.y as f64 * dist) as f32,
+            (origin.z as f64 + dir.z as f64 * dist) as f32,
+        );
+        if p.is_finite() || !origin.is_finite() {
+            return p;
+        }
+        dist *= 1e-3;
+    }
+    origin
+}
+
+fn surviving_distance(origin: Vec3) -> f64 {
+    let m = origin
+        .to_array()
+        .iter()
+        .map(|v| v.abs() as f64)
+        .fold(0.0f64, f64::max);
+    (m * 1e-3).max(1.0)
 }
 
 fn sane_perspective_params(
@@ -160,12 +224,12 @@ fn sane_perspective_params(
     let farz = if farz.is_finite() && farz > nearz {
         farz
     } else {
-        DEFAULT_PERSPECTIVE_FARZ.max(nearz * 2.0)
+        farz_fallback(nearz)
     };
     let eye = finite_or_vec3(eye, Vec3::new(0.0, 0.0, 1.0));
     let center = finite_or_vec3(center, Vec3::ZERO);
-    let center = if (center - eye).length_squared() <= f32::EPSILON {
-        eye + Vec3::NEG_Z
+    let center = if length_squared_f64(center - eye) <= f32::EPSILON as f64 {
+        point_along(eye, Vec3::NEG_Z, surviving_distance(eye))
     } else {
         center
     };
@@ -754,10 +818,20 @@ fn script_value_to_json(value: &str) -> Option<Value> {
     let parsed = Value::parse(t).unwrap_or_else(|_| Value::String(t.to_string()));
     match parsed {
         Value::Object(_) => {
-            let comps: Vec<Value> = [["x", "r"], ["y", "g"], ["z", "b"], ["w", "a"]]
+            // Missing components stay as null placeholders (trailing ones trimmed) so a
+            // later component does not shift into an earlier slot.
+            let mut comps: Vec<Value> = [["x", "r"], ["y", "g"], ["z", "b"], ["w", "a"]]
                 .iter()
-                .map_while(|keys| keys.iter().find_map(|k| parsed.get(k)).cloned())
+                .map(|keys| {
+                    keys.iter()
+                        .find_map(|k| parsed.get(k))
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                })
                 .collect();
+            while comps.last().is_some_and(Value::is_null) {
+                comps.pop();
+            }
             (!comps.is_empty()).then_some(Value::Array(comps))
         }
         Value::Null => None,
@@ -766,27 +840,46 @@ fn script_value_to_json(value: &str) -> Option<Value> {
 }
 
 fn parse_script_components(raw: &str) -> Vec<f32> {
+    // Every token/element advances exactly one slot: a bad or non-finite component
+    // becomes NaN (which `apply_components2/3` keeps the current value for) instead of
+    // being dropped and shifting later components into the wrong slots.
+    let slot = |n: f64| {
+        let f = n as f32;
+        if f.is_finite() {
+            f
+        } else {
+            f32::NAN
+        }
+    };
     let t = raw.trim();
     if t.starts_with('{') || t.starts_with('[') {
         if let Ok(v) = Value::parse(t) {
             if let Some(arr) = v.as_array() {
                 return arr
                     .iter()
-                    .filter_map(Value::as_f64)
-                    .map(|n| n as f32)
+                    .map(|e| e.as_f64().map_or(f32::NAN, slot))
                     .collect();
             }
-            let mut out = Vec::new();
-            for key in ["x", "y", "z", "w"] {
-                match v.get(key).and_then(Value::as_f64) {
-                    Some(n) => out.push(n as f32),
-                    None => break,
-                }
+            let mut out: Vec<f32> = ["x", "y", "z", "w"]
+                .iter()
+                .map(|key| v.get(key).and_then(Value::as_f64).map_or(f32::NAN, slot))
+                .collect();
+            while out.last().is_some_and(|v| v.is_nan()) {
+                out.pop();
             }
             return out;
         }
     }
-    parse_vec_components(t.trim_matches('"'))
+    t.trim_matches('"')
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or(f32::NAN)
+        })
+        .collect()
 }
 
 fn apply_components3(current: Vec3, comps: &[f32]) -> Vec3 {
@@ -809,6 +902,28 @@ fn apply_components2(current: Vec2, comps: &[f32]) -> Vec2 {
         }
     }
     Vec2::from_array(out)
+}
+
+/// Whether any property of `obj` carries a SceneScript, including effect-level scripts
+/// (`effects[].visible` and scripted pass `constantshadervalues`) whose output only
+/// reaches the scene through a layer for this object.
+fn object_has_script(obj: &SceneObject) -> bool {
+    obj.origin.script().is_some()
+        || obj.scale.script().is_some()
+        || obj.angles.script().is_some()
+        || obj.visible.script().is_some()
+        || obj.alpha.script().is_some()
+        || obj.color.script().is_some()
+        || obj.brightness.script().is_some()
+        || obj.size.as_ref().is_some_and(|s| s.script().is_some())
+        || obj.effects.iter().any(|e| {
+            e.visible.script().is_some()
+                || e.passes.iter().any(|p| {
+                    p.constantshadervalues
+                        .values()
+                        .any(|v| v.script().is_some())
+                })
+        })
 }
 
 fn resolve_transform(
@@ -1069,7 +1184,7 @@ impl SceneGraph {
                 nearz,
                 farz: raw_number(raw, "farz")
                     .filter(|v| *v > nearz)
-                    .unwrap_or_else(|| DEFAULT_PERSPECTIVE_FARZ.max(nearz * 2.0)),
+                    .unwrap_or_else(|| farz_fallback(nearz)),
                 eye: finite_or_vec3(
                     asset.map_or_else(
                         || parse_vec3_or(&cam.eye, Vec3::new(0.0, 0.0, 1.0)),
@@ -1182,10 +1297,11 @@ impl SceneGraph {
 
         for (i, obj) in objects.iter().enumerate() {
             let loaded = self.load_layer_kind(vfs, obj).or_else(|| {
-                // A payload-free object with keyframes still has to be a layer, or its
-                // animation never reaches its children.
-                self.animated_objects
-                    .contains(&i)
+                // A payload-free (or failed-to-load) object with keyframes or scripts
+                // still has to be a layer, or neither reaches it / its children. The
+                // scripted check must happen here too: `load_layer_kind` returns `None`
+                // for a broken image/particle before reaching its own scripted check.
+                (self.animated_objects.contains(&i) || object_has_script(obj))
                     .then_some((SceneLayerKind::Group, Vec2::ZERO))
             });
             let fallback_size = loaded.as_ref().map(|l| l.1).unwrap_or(Vec2::ZERO);
@@ -1379,15 +1495,7 @@ impl SceneGraph {
                 Vec2::ZERO,
             ));
         }
-        let scripted = obj.origin.script().is_some()
-            || obj.scale.script().is_some()
-            || obj.angles.script().is_some()
-            || obj.visible.script().is_some()
-            || obj.alpha.script().is_some()
-            || obj.color.script().is_some()
-            || obj.brightness.script().is_some()
-            || obj.size.as_ref().is_some_and(|s| s.script().is_some());
-        if scripted {
+        if object_has_script(obj) {
             return Some((SceneLayerKind::Group, Vec2::ZERO));
         }
         tracing::debug!("object '{label}' has no drawable payload; kept as a transform node");
@@ -1563,11 +1671,55 @@ impl SceneGraph {
         !self.animations.is_empty() || self.zoom_timeline.is_some()
     }
 
+    /// The bound base value a relative timeline's keys are offsets from, resolved from the
+    /// scene object (not the layer, whose fields the previous frame's animation overwrote).
+    fn animation_base(&self, li: usize, prop: ScriptProperty) -> Vec<f32> {
+        let Some(layer) = self.layers.get(li) else {
+            return Vec::new();
+        };
+        let Some(obj) = self.scene.objects.get(layer.object_index) else {
+            return Vec::new();
+        };
+        let props = &self.user_props;
+        match prop {
+            ScriptProperty::Origin => resolve_transform(obj, props, layer.fallback_size)
+                .origin
+                .to_array()
+                .to_vec(),
+            ScriptProperty::Scale => resolve_transform(obj, props, layer.fallback_size)
+                .scale
+                .to_array()
+                .to_vec(),
+            ScriptProperty::Angles => resolve_transform(obj, props, layer.fallback_size)
+                .angles
+                .to_array()
+                .to_vec(),
+            ScriptProperty::Size => resolve_transform(obj, props, layer.fallback_size)
+                .size
+                .to_array()
+                .to_vec(),
+            ScriptProperty::Color => {
+                parse_vec3_or(&resolve_bound_value(&obj.color, props), Vec3::ONE)
+                    .to_array()
+                    .to_vec()
+            }
+            ScriptProperty::Alpha => {
+                vec![finite_or(resolve_bound_value(&obj.alpha, props), 1.0)]
+            }
+            ScriptProperty::Brightness => {
+                vec![finite_or(resolve_bound_value(&obj.brightness, props), 1.0)]
+            }
+            ScriptProperty::Visible | ScriptProperty::Text => Vec::new(),
+        }
+    }
+
     /// Applies every keyframe animation at `seconds` after the scene started.
     pub fn step_animations(&mut self, seconds: f32) {
         if let Some(tl) = &self.zoom_timeline {
+            let zoom_bound = raw_bound(self.general_raw.get("zoom"), value_to_f32);
+            let zoom_base = opt_f32(&zoom_bound, &self.user_props, 1.0);
             if let Some(z) = tl
-                .sample(seconds)
+                .sample_with_base(seconds, &[zoom_base])
                 .first()
                 .copied()
                 .filter(|z| *z > 0.0 && z.is_finite())
@@ -1581,7 +1733,8 @@ impl SceneGraph {
         let mut transform_changed = false;
         let anims = std::mem::take(&mut self.animations);
         for (li, prop, tl) in &anims {
-            let comps = tl.sample(seconds);
+            let base = self.animation_base(*li, *prop);
+            let comps = tl.sample_with_base(seconds, &base);
             let value = comps
                 .iter()
                 .map(|c| c.to_string())
@@ -2082,7 +2235,9 @@ impl SceneGraph {
         match prop {
             ScriptProperty::Origin | ScriptProperty::Scale | ScriptProperty::Angles => {
                 let mut comps = parse_script_components(value);
-                if comps.is_empty() {
+                // Slot-preserving parse yields NaN placeholders for bad tokens; a value
+                // with no finite component at all applied nothing and reports failure.
+                if comps.is_empty() || comps.iter().all(|c| !c.is_finite()) {
                     return (false, false);
                 }
                 // A script returning a bare number for `scale` scales uniformly.
@@ -2099,7 +2254,7 @@ impl SceneGraph {
             }
             ScriptProperty::Size => {
                 let comps = parse_script_components(value);
-                if comps.is_empty() {
+                if comps.is_empty() || comps.iter().all(|c| !c.is_finite()) {
                     return (false, false);
                 }
                 layer.transform.size = apply_components2(layer.transform.size, &comps);
@@ -2107,7 +2262,7 @@ impl SceneGraph {
             }
             ScriptProperty::Color => {
                 let comps = parse_script_components(value);
-                if comps.is_empty() {
+                if comps.is_empty() || comps.iter().all(|c| !c.is_finite()) {
                     return (false, false);
                 }
                 layer.color = apply_components3(layer.color, &comps);
@@ -2133,9 +2288,11 @@ impl SceneGraph {
                 layer.visible = match raw {
                     "true" => true,
                     "false" => false,
-                    other => match other.parse::<f32>() {
-                        Ok(n) => n != 0.0,
-                        Err(_) => return (false, false),
+                    // NaN != 0.0 is true, so a non-finite script result would read as
+                    // visible; reject it like a parse failure instead.
+                    other => match other.parse::<f32>().ok().filter(|n| n.is_finite()) {
+                        Some(n) => n != 0.0,
+                        None => return (false, false),
                     },
                 };
             }
@@ -2263,13 +2420,19 @@ impl SceneGraph {
     /// converted into each layer's local space for cursor-bound control points.
     pub fn step_particles(&mut self, dt: f32, cursor_world: Vec2) {
         let cursor_world = finite_or_vec2(cursor_world, Vec2::ZERO);
-        for (li, inst) in &mut self.particles {
+        // Effective visibility (ancestors included), computed before the mutable borrow.
+        let visible: Vec<bool> = self
+            .particles
+            .iter()
+            .map(|(li, _)| self.effective_visible(*li))
+            .collect();
+        for ((li, inst), shown) in self.particles.iter_mut().zip(visible) {
+            if !shown {
+                continue;
+            }
             let Some(layer) = self.layers.get(*li) else {
                 continue;
             };
-            if !layer.visible {
-                continue;
-            }
             let inv = layer.world_matrix.inverse();
             let local = if inv.is_finite() {
                 inv.transform_point3(cursor_world.extend(0.0))
@@ -2328,4 +2491,40 @@ fn collect_render_bound_keys(scene: &SceneFile) -> HashSet<String> {
         .as_ref()
         .and_then(|b| b.user_property_name()));
     keys
+}
+
+#[cfg(test)]
+mod round2_tests {
+    use super::*;
+
+    #[test]
+    fn tiny_up_with_vertical_view_picks_a_horizontal_axis() {
+        // View straight down -Y with a zero up vector: Y would be parallel to the view.
+        let up = sane_up(Vec3::ZERO, Vec3::new(0.0, -10.0, 0.0), Vec3::ZERO);
+        assert_eq!(up, Vec3::X);
+        // Ordinary view keeps the given up.
+        let up = sane_up(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+        assert_eq!(up, Vec3::Y);
+    }
+
+    #[test]
+    fn farz_fallback_never_overflows() {
+        assert!(farz_fallback(0.01) > 0.01);
+        let v = farz_fallback(1e38);
+        assert!(v.is_finite() && v >= 1e38, "{v}");
+        assert!(farz_fallback(f32::MAX).is_finite());
+    }
+
+    #[test]
+    fn script_components_preserve_slots() {
+        let comps = parse_script_components("960 bogus 0");
+        assert_eq!(comps.len(), 3);
+        assert_eq!(comps[0], 960.0);
+        assert!(comps[1].is_nan());
+        assert_eq!(comps[2], 0.0);
+        let applied = apply_components3(Vec3::new(1.0, 2.0, 3.0), &comps);
+        assert_eq!(applied, Vec3::new(960.0, 2.0, 0.0));
+        let comps = parse_script_components("1 inf 3");
+        assert!(comps[1].is_nan());
+    }
 }

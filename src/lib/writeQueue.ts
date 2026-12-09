@@ -5,8 +5,9 @@
 // Writes run one at a time (never concurrently in flight): a write that becomes due while
 // another is running waits in a FIFO queue, and a rejection settles that write's waiters
 // without wedging the queue. `flush()` starts due writes immediately; `drain(prefix)`
-// resolves once the prefix's writes have settled, success or failure — the original
-// `schedule()` promises still carry the outcome for their callers.
+// resolves once the prefix's writes have settled, and rejects when the latest write for the
+// prefix failed — the original `schedule()` promises still carry the outcome for their
+// callers. Callers such as preset saving must not snapshot a value that never landed.
 
 type Waiter = { resolve: () => void; reject: (error: unknown) => void };
 interface Entry {
@@ -16,9 +17,11 @@ interface Entry {
   waiters: Waiter[];
   /** Sequence captured when this entry was scheduled, to spot superseded failures. */
   seq: number;
-  /** Resolves when this entry settles (or is coalesced into a newer write); never rejects. */
+  /** Settles when this entry settles (or is coalesced into a newer write). Rejects only
+   *  when this entry is the latest write for its key and it failed. */
   done: Promise<void>;
   settleDone: () => void;
+  failDone: (error: unknown) => void;
 }
 
 export class WriteQueue {
@@ -53,7 +56,14 @@ export class WriteQueue {
       }
       this.sequence.set(key, (this.sequence.get(key) ?? 0) + 1);
       let settleDone!: () => void;
-      const done = new Promise<void>((r) => { settleDone = r; });
+      let failDone!: (error: unknown) => void;
+      const done = new Promise<void>((resolvePromise, rejectPromise) => {
+        settleDone = resolvePromise;
+        failDone = rejectPromise;
+      });
+      // A failed write nobody drains must not surface as an unhandled rejection; drain()
+      // attaches its own handler and still observes the failure.
+      done.catch(() => {});
       const entry: Entry = {
         key,
         write,
@@ -61,6 +71,7 @@ export class WriteQueue {
         seq: this.sequence.get(key) as number,
         done,
         settleDone,
+        failDone,
       };
       entry.timer = setTimeout(() => this.run(key), this.delayMs);
       this.pending.set(key, entry);
@@ -78,17 +89,40 @@ export class WriteQueue {
     }
   }
 
-  /** Resolve when every write for `prefix` that is pending, queued or running has settled. */
-  drain(prefix = ''): Promise<void> {
-    const dones: Promise<void>[] = [];
-    for (const [key, entry] of this.pending) {
-      if (key.startsWith(prefix)) dones.push(entry.done);
+  /**
+   * Resolve when every write for `prefix` that is pending, queued or running has settled,
+   * including writes scheduled (coalescing over an in-flight one) while this drain was
+   * already waiting. Rejects when the latest write for the prefix failed, so callers do
+   * not snapshot a value that never landed.
+   */
+  async drain(prefix = ''): Promise<void> {
+    for (;;) {
+      const dones: Promise<void>[] = [];
+      for (const [key, entry] of this.pending) {
+        if (key.startsWith(prefix)) dones.push(entry.done);
+      }
+      if (this.running && this.running.key.startsWith(prefix)) dones.push(this.running.done);
+      for (const entry of this.queued) {
+        if (entry.key.startsWith(prefix)) dones.push(entry.done);
+      }
+      if (dones.length === 0) return;
+      await Promise.all(dones);
+      // A write scheduled while awaiting (often coalescing over one just awaited) is not
+      // in `dones`; loop and wait for it too instead of resolving early.
     }
-    if (this.running && this.running.key.startsWith(prefix)) dones.push(this.running.done);
+  }
+
+  /** Keys of writes for `prefix` that are debouncing, queued, or actually in flight. */
+  pendingKeys(prefix = ''): string[] {
+    const keys = new Set<string>();
+    if (this.running && this.running.key.startsWith(prefix)) keys.add(this.running.key);
     for (const entry of this.queued) {
-      if (entry.key.startsWith(prefix)) dones.push(entry.done);
+      if (entry.key.startsWith(prefix)) keys.add(entry.key);
     }
-    return Promise.all(dones).then(() => undefined);
+    for (const key of this.pending.keys()) {
+      if (key.startsWith(prefix)) keys.add(key);
+    }
+    return [...keys];
   }
 
   /** True while a write for `prefix` is debouncing, queued, or actually in flight. */
@@ -128,7 +162,10 @@ export class WriteQueue {
     if (this.running === entry) this.running = null;
     const superseded = this.sequence.get(entry.key) !== entry.seq;
     entry.waiters.forEach((w) => (!failed || superseded ? w.resolve() : w.reject(error)));
-    entry.settleDone();
+    // Only the latest write's failure rejects `done` (and therefore drain()); a failure
+    // superseded by a newer write resolves quietly, mirroring the waiters above.
+    if (failed && !superseded) entry.failDone(error);
+    else entry.settleDone();
     // Start the next queued write synchronously so flush() observes it immediately.
     const next = this.queued.shift();
     if (next) this.start(next);
@@ -138,4 +175,6 @@ export class WriteQueue {
 /** Shared by the store and the property inspector so both coalesce into the same slot. */
 export const wallpaperWrites = new WriteQueue(150);
 export const propertyWriteKey = (wallpaperId: string, propKey: string) => `prop:${wallpaperId}:${propKey}`;
-export const adjustmentWriteKey = (wallpaperId: string) => `adj:${wallpaperId}`;
+// Trailing separator so prefix matching cannot confuse `adj:workshop:123:` with
+// `adj:workshop:1234:` (property keys already carry the same separator).
+export const adjustmentWriteKey = (wallpaperId: string) => `adj:${wallpaperId}:`;

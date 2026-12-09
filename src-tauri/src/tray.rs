@@ -41,6 +41,8 @@ const CLICK_PAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5
 struct TrayClickPairing {
     pending: Option<(std::time::Instant, IRect)>,
     seen_down: bool,
+    /// When the press behind the most recently completed click went down.
+    last_completed_down: Option<std::time::Instant>,
 }
 
 impl TrayClickPairing {
@@ -54,7 +56,34 @@ impl TrayClickPairing {
         let Some((at, down_rect)) = self.pending.take() else {
             return !self.seen_down;
         };
-        now.duration_since(at) <= CLICK_PAIR_TIMEOUT && tray_rects_close(down_rect, rect)
+        let paired =
+            now.duration_since(at) <= CLICK_PAIR_TIMEOUT && tray_rects_close(down_rect, rect);
+        if paired {
+            self.last_completed_down = Some(at);
+        }
+        paired
+    }
+
+    /// Press time of the click completed by the last paired `Up`, if any.
+    fn paired_down_at(&self) -> Option<std::time::Instant> {
+        self.last_completed_down
+    }
+}
+
+/// Whether a blur-hide must suppress the toggle this click is about to perform. With a
+/// paired press the blur only counts when it happened *after* that press went down (the
+/// press blurred the popover, then its release arrives); a blur from an unrelated focus
+/// loss just before the press must not swallow a genuine tray click. Without a paired
+/// press (Up-only backends) the fixed recency window is all there is.
+fn blur_suppresses_toggle(
+    blur_at: std::time::Instant,
+    paired_down: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    let recent = now.saturating_duration_since(blur_at) < std::time::Duration::from_millis(300);
+    match paired_down {
+        Some(down) => recent && blur_at >= down,
+        None => recent,
     }
 }
 
@@ -62,6 +91,7 @@ static CLICK_PAIRING: parking_lot::Mutex<TrayClickPairing> =
     parking_lot::Mutex::new(TrayClickPairing {
         pending: None,
         seen_down: false,
+        last_completed_down: None,
     });
 
 /// `true` when two tray-icon rects describe the same icon (overlap allowing a few px of
@@ -244,15 +274,32 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                position,
                 rect,
                 ..
             } => {
+                // ksni (Linux) may report a zero/default rect: anchor the popover at the
+                // event's own position instead of the primary display's origin.
+                let raw = tray_rect_raw(&rect);
+                let rect = if raw.w == 0.0 && raw.h == 0.0 {
+                    Rect {
+                        position: Position::Physical(PhysicalPosition::new(
+                            position.x.round() as i32,
+                            position.y.round() as i32,
+                        )),
+                        size: rect.size,
+                    }
+                } else {
+                    rect
+                };
                 // Only a release that pairs with a press on the icon toggles the popover.
-                if CLICK_PAIRING
-                    .lock()
-                    .on_up(std::time::Instant::now(), tray_rect_raw(&rect))
-                {
-                    toggle_tray_popover(tray.app_handle(), rect);
+                let (paired, down_at) = {
+                    let mut pairing = CLICK_PAIRING.lock();
+                    let paired = pairing.on_up(std::time::Instant::now(), tray_rect_raw(&rect));
+                    (paired, paired.then(|| pairing.paired_down_at()).flatten())
+                };
+                if paired {
+                    toggle_tray_popover(tray.app_handle(), rect, down_at);
                 }
             }
             _ => {}
@@ -330,7 +377,7 @@ fn hide_popover(popover: &WebviewWindow) {
     });
 }
 
-fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
+fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std::time::Instant>) {
     if app
         .get_webview_window(POPOVER_LABEL)
         .is_some_and(|p| p.is_visible().unwrap_or(false))
@@ -341,10 +388,11 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
         return;
     }
     // On Windows a click on the tray icon first blurs the popover (which hides it), then
-    // arrives here: without this the click meant to close it would open it again.
+    // arrives here: without this the click meant to close it would open it again. The blur
+    // only suppresses when this click's own press caused it (see `blur_suppresses_toggle`).
     if LAST_BLUR_HIDE
         .lock()
-        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(300))
+        .is_some_and(|at| blur_suppresses_toggle(at, paired_down, std::time::Instant::now()))
     {
         return;
     }
@@ -398,8 +446,29 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
             (l.width * center_scale, l.height * center_scale)
         }
     };
+    // `monitor_from_point` takes physical coordinates on Windows/Linux but logical points
+    // on macOS (tao compares against `CGDisplayBounds`); convert per platform through the
+    // scale of the display the physical center sits on.
+    let (point_x, point_y) = {
+        #[cfg(target_os = "macos")]
+        {
+            let scale = monitors
+                .iter()
+                .find(|m| m.contains(icon_x + icon_w / 2.0, icon_y + icon_h / 2.0))
+                .map(|m| m.scale)
+                .unwrap_or(fallback_scale);
+            (
+                (icon_x + icon_w / 2.0) / scale,
+                (icon_y + icon_h / 2.0) / scale,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            (icon_x + icon_w / 2.0, icon_y + icon_h / 2.0)
+        }
+    };
     let monitor = app
-        .monitor_from_point(icon_x + icon_w / 2.0, icon_y + icon_h / 2.0)
+        .monitor_from_point(point_x, point_y)
         .ok()
         .flatten()
         .or_else(|| {
@@ -428,7 +497,6 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
         (POPOVER_WIDTH * scale).round() as u32,
         (POPOVER_HEIGHT * scale).round() as u32,
     );
-    let _ = popover.set_size(tauri::Size::Physical(popover_size));
     let (target_x, target_y) = match &monitor {
         Some(m) => {
             let (mp, ms) = (m.position(), m.size());
@@ -452,9 +520,29 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect) {
         ),
     };
 
-    let _ = popover.set_position(Position::Physical(PhysicalPosition::new(
-        target_x, target_y,
-    )));
+    // macOS converts both size and position through the scale of the screen the (hidden)
+    // popover currently sits on, so a Physical size/position computed for the target
+    // display would land scaled by the wrong factor. Logical values pass through that
+    // conversion untouched: size in points, position = target physical / target scale.
+    // Elsewhere Physical is exact in virtual-screen pixels.
+    #[cfg(target_os = "macos")]
+    {
+        let _ = popover.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+            POPOVER_WIDTH,
+            POPOVER_HEIGHT,
+        )));
+        let _ = popover.set_position(Position::Logical(tauri::LogicalPosition::new(
+            f64::from(target_x) / scale,
+            f64::from(target_y) / scale,
+        )));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = popover.set_size(tauri::Size::Physical(popover_size));
+        let _ = popover.set_position(Position::Physical(PhysicalPosition::new(
+            target_x, target_y,
+        )));
+    }
     POPOVER_SHOWN.fetch_add(1, Ordering::AcqRel);
     *LAST_SHOW.lock() = Some((std::time::Instant::now(), 0));
     let _ = popover.show();
@@ -647,6 +735,35 @@ mod tests {
         assert!(pairing.on_up(
             now + std::time::Duration::from_millis(80),
             IRect::new(102.0, 198.0, 24.0, 24.0)
+        ));
+    }
+
+    #[test]
+    fn blur_only_suppresses_the_toggle_its_own_press_caused() {
+        use std::time::Duration;
+        let down = std::time::Instant::now() - Duration::from_millis(120);
+        // Blur after the press, just before the release: this click's own blur hides.
+        assert!(blur_suppresses_toggle(
+            down + Duration::from_millis(60),
+            Some(down),
+            std::time::Instant::now(),
+        ));
+        // Blur from an unrelated focus loss right before the press: must not swallow it.
+        assert!(!blur_suppresses_toggle(
+            down - Duration::from_millis(10),
+            Some(down),
+            std::time::Instant::now(),
+        ));
+        // No paired press: the fixed recency window applies.
+        assert!(blur_suppresses_toggle(
+            std::time::Instant::now() - Duration::from_millis(100),
+            None,
+            std::time::Instant::now(),
+        ));
+        assert!(!blur_suppresses_toggle(
+            std::time::Instant::now() - Duration::from_secs(2),
+            None,
+            std::time::Instant::now(),
         ));
     }
 

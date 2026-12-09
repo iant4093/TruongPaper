@@ -58,6 +58,17 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
   useEffect(() => {
     if (open) panel.current?.scrollIntoView?.({ block: 'nearest' });
   }, [open]);
+  // Disabling closes the panel (its trigger is inert, so an open panel would be trapped).
+  useEffect(() => { if (disabled) setOpen(false); }, [disabled]);
+  // Resync the draft when the value changes underneath an open panel (e.g. a preset apply).
+  const previousCurrent = useRef(current);
+  useEffect(() => {
+    if (open && previousCurrent.current !== current) {
+      setDraft(current);
+      setHsl(hexToHsl(current));
+    }
+    previousCurrent.current = current;
+  }, [current, open]);
   const setChannel = (channel: keyof Hsl, value: number) => {
     const next = { ...hsl, [channel]: value };
     setHsl(next);
@@ -116,30 +127,30 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
         >
           <label className="color-picker-channel">
             Hue
-            <input type="range" min={0} max={359} value={Math.floor(hsl.hue)}
+            <input type="range" min={0} max={359} disabled={disabled} value={Math.floor(hsl.hue)}
               style={{ background: 'linear-gradient(to right, red, yellow, lime, cyan, blue, magenta, red)' }}
               onChange={(event) => setChannel('hue', Number(event.target.value))} />
           </label>
           <label className="color-picker-channel">
             Saturation
-            <input type="range" min={0} max={100} value={Math.round(hsl.saturation)}
+            <input type="range" min={0} max={100} disabled={disabled} value={Math.round(hsl.saturation)}
               style={{ background: `linear-gradient(to right, hsl(${hsl.hue} 0% ${hsl.lightness}%), hsl(${hsl.hue} 100% ${hsl.lightness}%))` }}
               onChange={(event) => setChannel('saturation', Number(event.target.value))} />
           </label>
           <label className="color-picker-channel">
             Lightness
-            <input type="range" min={0} max={100} value={Math.round(hsl.lightness)}
+            <input type="range" min={0} max={100} disabled={disabled} value={Math.round(hsl.lightness)}
               style={{ background: `linear-gradient(to right, black, hsl(${hsl.hue} ${hsl.saturation}% 50%), white)` }}
               onChange={(event) => setChannel('lightness', Number(event.target.value))} />
           </label>
           <label className="color-picker-hex">
             Hex
-            <input type="text" className="button" value={draft} maxLength={7} spellCheck={false}
+            <input type="text" className="button" value={draft} maxLength={7} spellCheck={false} disabled={disabled}
               aria-invalid={!valid} onChange={(event) => setHex(event.target.value)} />
           </label>
           <div className="color-picker-actions">
-            <button type="button" className="button" onClick={close}>Cancel</button>
-            <button type="submit" className="button button-primary" disabled={!valid}>Apply</button>
+            <button type="button" className="button" disabled={disabled} onClick={close}>Cancel</button>
+            <button type="submit" className="button button-primary" disabled={!valid || disabled}>Apply</button>
           </div>
         </form>
       )}

@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use truongpaper_we_formats::ParsedTex;
@@ -156,8 +156,8 @@ pub fn is_mp4_container(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && &bytes[4..8] == b"ftyp"
 }
 
-/// `<wallpaper_dir>/.cache/<sanitized name>.mp4` for a `.tex` virtual path such as
-/// `materials/videos/clip.tex` (-> `materials_videos_clip.mp4`).
+/// `<wallpaper_dir>/.cache/<sanitized name>-<path hash>.mp4` for a `.tex` virtual path
+/// such as `materials/videos/clip.tex` (-> `materials_videos_clip-<hash>.mp4`).
 ///
 /// The `.tex` extension is stripped, `/` and `\` become `_`, and `.`/empty segments are dropped.
 /// Returns `None` for an empty name or when any segment is `..`.
@@ -172,7 +172,13 @@ pub fn embedded_mp4_cache_path(wallpaper_dir: &Path, tex_virtual_path: &str) -> 
         }
     }
     let mut name = segments.join("_");
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".tex") {
+    // Char-boundary safe suffix check: `name[name.len() - 4..]` panics when byte
+    // len-4 falls inside a multibyte char at the end of the name.
+    if name.len() >= 4
+        && name
+            .get(name.len() - 4..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(".tex"))
+    {
         name.truncate(name.len() - 4);
     }
     // Keep the file name portable (Windows reserves these characters).
@@ -187,7 +193,28 @@ pub fn embedded_mp4_cache_path(wallpaper_dir: &Path, tex_virtual_path: &str) -> 
     if name.is_empty() || name.chars().all(|c| c == '.' || c == '_') {
         return None;
     }
-    Some(wallpaper_dir.join(".cache").join(format!("{name}.mp4")))
+    // The joined name alone is many-to-one (`a/b.tex`, `a_b.tex` and `a/b_c` all sanitize
+    // alike), so two different videos would share one cache file and thrash it. Suffix a
+    // stable FNV-1a hash of the full virtual path to disambiguate.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in tex_virtual_path.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let name = if name.len() > 120 {
+        let mut cut = 120;
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        name[..cut].to_string()
+    } else {
+        name
+    };
+    Some(
+        wallpaper_dir
+            .join(".cache")
+            .join(format!("{name}-{hash:016x}.mp4")),
+    )
 }
 
 /// Writes the MP4 container embedded in an `FIF_MP4` `.tex` to
@@ -223,24 +250,73 @@ pub fn extract_embedded_tex_mp4(
         )
     })?;
 
+    // The cache lives inside the (untrusted) wallpaper directory: a shipped `.cache`
+    // symlink, a symlinked cache file, or a pre-planted `.mp4.part` symlink must not
+    // redirect the extraction write outside it. Refuse symlinks at every step and
+    // create the temp file with O_EXCL (`create_new`) so it is never followed.
+    refuse_symlink(&path, "cache file")?;
+    if let Some(parent) = path.parent() {
+        match fs::symlink_metadata(parent) {
+            Ok(_) => refuse_symlink(parent, "cache directory")?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent)?;
+                refuse_symlink(parent, "cache directory")?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
     if cached_video_matches(&path, bytes) {
         return Ok(Some(path));
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let part = path.with_extension("mp4.part");
-    if let Err(err) = fs::write(&part, bytes).and_then(|_| fs::rename(&part, &path)) {
+    refuse_symlink(&part, "cache temp file")?;
+    let write_part = |part: &Path| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(part)?;
+        let result = file.write_all(bytes).and_then(|_| file.flush());
+        drop(file);
+        result
+    };
+    if let Err(err) = write_part(&part).and_then(|_| fs::rename(&part, &path)) {
+        // A stale regular `.part` from a crashed run blocks `create_new` once: clear it
+        // (only when it is a plain file, never a symlink) and retry.
+        let stale_regular =
+            fs::symlink_metadata(&part).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
         let _ = fs::remove_file(&part);
-        return Err(err);
+        if err.kind() == io::ErrorKind::AlreadyExists && stale_regular {
+            if let Err(err) = write_part(&part).and_then(|_| fs::rename(&part, &path)) {
+                let _ = fs::remove_file(&part);
+                return Err(err);
+            }
+        } else {
+            return Err(err);
+        }
     }
     tracing::debug!(path = %path.display(), bytes = bytes.len(), "extracted embedded tex mp4");
     Ok(Some(path))
 }
 
+fn refuse_symlink(path: &Path, what: &str) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to follow symlink {what}: {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Compare in bounded chunks rather than allocating a second copy of a large MP4.
 fn cached_video_matches(path: &Path, bytes: &[u8]) -> bool {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };

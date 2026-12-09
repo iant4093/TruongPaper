@@ -46,6 +46,11 @@ describe('PhotoSchemeColorControls', () => {
     rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#1e90ff' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
     expect(screen.getByRole('button', { name: 'Color' })).toBeTruthy();
+    // Applying a color in the picker sends that hex (normalized) as the custom color.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Color' })); });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Hex' }), { target: { value: '#12ab34' } });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply' })); });
+    expect(onChange).toHaveBeenLastCalledWith({ photoSchemeColor: '#12AB34' });
     await pick('Don’t change');
     expect(onChange).toHaveBeenLastCalledWith({ photoSchemeColor: '' });
   });

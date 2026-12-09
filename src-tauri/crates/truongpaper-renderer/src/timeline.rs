@@ -11,18 +11,48 @@
 //! `c0`, `c1`, `c2` are the x/y/z channels (scalars use `c0` only). While an animation exists the
 //! property's live value is the animation sample, not `value` (Wallpaper Engine shows `value` only
 //! in the editor). Semantics implemented here:
-//! - `mode`: `"loop"` wraps, `"mirror"` ping-pongs, `"single"` plays once and holds the last key.
+//! - `mode`: `"loop"` wraps, `"mirror"` ping-pongs, `"single"` plays once and holds the last key,
+//!   `"timeofday"` maps the local time of day onto the timeline length.
 //! - `startpaused`: the animation waits for a script `play()`, so it holds frame 0.
-//! - Between keys the value follows a cubic Bezier through each key's `front` / `back` handle
-//!   (`y` offsets in value units); disabled handles are flat.
+//! - Between keys the value follows a cubic Bezier through each key's `front` / `back` handle.
+//!   A handle's `y` is a value offset from its key; its `x` is a time-fraction offset from its
+//!   key toward the neighbouring key (front positive, back negative). Disabled handles lie on
+//!   the straight line between the keys, which makes the segment linear. The curve parameter
+//!   is solved numerically for the segment's time fraction.
+//! - `wraploop`: a looping segment blends the last key back into the first across the wrap.
+//! - `relative` (timeline option or per-key): key values are offsets from the property's bound
+//!   base value, applied by [`Timeline::sample_with_base`].
 use crate::json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Key {
     frame: f32,
     value: f32,
-    front: f32,
-    back: f32,
+    front_x: f32,
+    front_y: f32,
+    front_enabled: bool,
+    back_x: f32,
+    back_y: f32,
+    back_enabled: bool,
+    relative: bool,
+}
+
+impl Key {
+    /// A channel with no keys: samples as NaN so consumers keep that slot's current value
+    /// instead of shifting a later channel into it.
+    fn missing() -> Self {
+        Self {
+            frame: 0.0,
+            value: f32::NAN,
+            front_x: 0.0,
+            front_y: 0.0,
+            front_enabled: false,
+            back_x: 0.0,
+            back_y: 0.0,
+            back_enabled: false,
+            relative: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +60,7 @@ pub enum TimelineMode {
     Loop,
     Mirror,
     Single,
+    TimeOfDay,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,51 +71,82 @@ pub struct Timeline {
     pub length: f32,
     pub mode: TimelineMode,
     pub start_paused: bool,
+    /// Key values are offsets from the bound base value (see [`Timeline::sample_with_base`]).
+    pub relative: bool,
+    /// Loop mode blends the last key back into the first instead of jumping.
+    pub wrap_loop: bool,
 }
 
-fn handle_y(v: Option<&Value>) -> f32 {
+fn handle_parts(v: Option<&Value>) -> (bool, f32, f32) {
     match v {
-        Some(h) if h.get("enabled").and_then(Value::as_bool) != Some(false) => {
-            h.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32
-        }
-        _ => 0.0,
+        // A present handle without an `enabled` flag counts as enabled (older files).
+        Some(h) => (
+            h.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+            h.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            h.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+        ),
+        None => (false, 0.0, 0.0),
     }
+}
+
+fn bool_option(v: Option<&Value>, key: &str) -> bool {
+    v.and_then(|o| o.get(key))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 impl Timeline {
     /// Parses the `animation` object of a bound property; `None` when it has no usable keys.
     pub fn parse(anim: &Value) -> Option<Self> {
-        let mut channels = Vec::new();
+        let mut parsed: Vec<Option<Vec<Key>>> = Vec::new();
         for c in ["c0", "c1", "c2", "c3"] {
-            let Some(keys) = anim.get(c).and_then(Value::as_array) else {
-                break;
-            };
-            let mut keys: Vec<Key> = keys
-                .iter()
-                .filter_map(|k| {
-                    Some(Key {
-                        frame: k.get("frame")?.as_f64()? as f32,
-                        value: k.get("value")?.as_f64()? as f32,
-                        front: handle_y(k.get("front")),
-                        back: handle_y(k.get("back")),
+            let keys: Option<Vec<Key>> = anim.get(c).and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(|k| {
+                        let (front_enabled, front_x, front_y) = handle_parts(k.get("front"));
+                        let (back_enabled, back_x, back_y) = handle_parts(k.get("back"));
+                        Some(Key {
+                            frame: k.get("frame")?.as_f64()? as f32,
+                            value: k.get("value")?.as_f64()? as f32,
+                            front_x,
+                            front_y,
+                            front_enabled,
+                            back_x,
+                            back_y,
+                            back_enabled,
+                            relative: k.get("relative").and_then(Value::as_bool).unwrap_or(false),
+                        })
                     })
-                })
-                .filter(|k| {
-                    k.frame.is_finite()
-                        && k.value.is_finite()
-                        && k.front.is_finite()
-                        && k.back.is_finite()
-                })
-                .collect();
-            if keys.is_empty() {
-                break;
+                    .filter(|k| {
+                        k.frame.is_finite()
+                            && k.value.is_finite()
+                            && k.front_x.is_finite()
+                            && k.front_y.is_finite()
+                            && k.back_x.is_finite()
+                            && k.back_y.is_finite()
+                    })
+                    .collect()
+            });
+            match keys {
+                Some(mut keys) if !keys.is_empty() => {
+                    keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+                    parsed.push(Some(keys));
+                }
+                // A missing/empty channel does not end the parse: later channels keep
+                // their slots (padded with a NaN channel below).
+                _ => parsed.push(None),
             }
-            keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
-            channels.push(keys);
         }
-        if channels.is_empty() {
+        while parsed.last().is_some_and(Option::is_none) {
+            parsed.pop();
+        }
+        if parsed.is_empty() {
             return None;
         }
+        let channels: Vec<Vec<Key>> = parsed
+            .into_iter()
+            .map(|c| c.unwrap_or_else(|| vec![Key::missing()]))
+            .collect();
         let opts = anim.get("options");
         let num = |k: &str| {
             opts.and_then(|o| o.get(k))
@@ -97,11 +159,24 @@ impl Timeline {
             .filter_map(|c| c.last())
             .map(|k| k.frame)
             .fold(0.0f32, f32::max);
-        let mode = match opts.and_then(|o| o.get("mode")).and_then(Value::as_str) {
-            Some("single") => TimelineMode::Single,
-            Some("mirror") => TimelineMode::Mirror,
+        let mode_raw = opts
+            .and_then(|o| o.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mode_norm: String = mode_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let mode = match mode_norm.as_str() {
+            "single" => TimelineMode::Single,
+            "mirror" => TimelineMode::Mirror,
+            _ if mode_norm.contains("time") && mode_norm.contains("day") => TimelineMode::TimeOfDay,
+            _ if mode_norm == "timeofday" || mode_norm == "daytime" => TimelineMode::TimeOfDay,
             _ => TimelineMode::Loop,
         };
+        let relative = bool_option(opts, "relative") || bool_option(Some(anim), "relative");
+        let wrap_loop = bool_option(opts, "wraploop") || bool_option(Some(anim), "wraploop");
         Some(Self {
             channels,
             fps: num("fps").unwrap_or(30.0),
@@ -111,59 +186,252 @@ impl Timeline {
                 .and_then(|o| o.get("startpaused"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            relative,
+            wrap_loop,
         })
     }
 
     /// Timeline frame shown `seconds` after the scene started.
     pub fn frame_at(&self, seconds: f32) -> f32 {
-        if self.start_paused || !seconds.is_finite() {
+        self.frame_at_wall(seconds, None)
+    }
+
+    /// Like [`Self::frame_at`], with an explicit wall-clock seconds-of-day for
+    /// `TimeOfDay` timelines (the scene host passes its local clock when it has one).
+    pub fn frame_at_wall(&self, seconds: f32, wall_seconds_of_day: Option<f32>) -> f32 {
+        if self.start_paused {
             return 0.0;
         }
-        let f = seconds.max(0.0) * self.fps;
         let len = self.length.max(f32::EPSILON);
         match self.mode {
-            TimelineMode::Single => f.min(len),
-            TimelineMode::Loop => f.rem_euclid(len),
-            TimelineMode::Mirror => {
-                let p = f.rem_euclid(2.0 * len);
-                if p > len {
-                    2.0 * len - p
-                } else {
-                    p
+            TimelineMode::TimeOfDay => {
+                let secs = wall_seconds_of_day
+                    .filter(|s| s.is_finite())
+                    .map(|s| s.rem_euclid(86_400.0))
+                    .unwrap_or_else(system_time_of_day_seconds);
+                (secs / 86_400.0 * len).clamp(0.0, len)
+            }
+            _ => {
+                if !seconds.is_finite() {
+                    return 0.0;
+                }
+                let f = seconds.max(0.0) * self.fps;
+                match self.mode {
+                    TimelineMode::Single => f.min(len),
+                    TimelineMode::Loop => f.rem_euclid(len),
+                    TimelineMode::Mirror => {
+                        let p = f.rem_euclid(2.0 * len);
+                        if p > len {
+                            2.0 * len - p
+                        } else {
+                            p
+                        }
+                    }
+                    TimelineMode::TimeOfDay => unreachable!(),
                 }
             }
         }
     }
 
     /// Channel values (`[x]`, `[x, y]` or `[x, y, z]`) `seconds` after the scene started.
+    /// Relative timelines add their offsets to a zero base here; use
+    /// [`Self::sample_with_base`] when the bound base value is known.
     pub fn sample(&self, seconds: f32) -> Vec<f32> {
-        let frame = self.frame_at(seconds);
+        self.sample_at(seconds, None, None)
+    }
+
+    /// Like [`Self::sample`], adding `base[i]` to channel `i` for relative timelines/keys.
+    pub fn sample_with_base(&self, seconds: f32, base: &[f32]) -> Vec<f32> {
+        self.sample_at(seconds, Some(base), None)
+    }
+
+    /// [`Self::sample_with_base`] with an explicit wall-clock seconds-of-day.
+    pub fn sample_at(
+        &self,
+        seconds: f32,
+        base: Option<&[f32]>,
+        wall_seconds_of_day: Option<f32>,
+    ) -> Vec<f32> {
+        let frame = self.frame_at_wall(seconds, wall_seconds_of_day);
+        let wrap = self.wrap_loop && self.mode == TimelineMode::Loop;
         self.channels
             .iter()
-            .map(|keys| sample_channel(keys, frame))
+            .enumerate()
+            .map(|(i, keys)| {
+                let b = base
+                    .and_then(|b| b.get(i).copied())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                sample_channel(keys, frame, wrap, self.length, b, self.relative)
+            })
             .collect()
     }
 }
 
-fn sample_channel(keys: &[Key], frame: f32) -> f32 {
+/// UTC seconds of day. The crate has no local-timezone plumbing, so `TimeOfDay`
+/// timelines sampled through [`Timeline::frame_at`] follow UTC; hosts with a local
+/// clock should pass it via [`Timeline::frame_at_wall`].
+fn system_time_of_day_seconds() -> f32 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() % 86_400) as f32 + d.subsec_nanos() as f32 / 1e9,
+        Err(_) => 0.0,
+    }
+}
+
+fn effective_value(k: &Key, base: f64, timeline_relative: bool) -> f64 {
+    if timeline_relative || k.relative {
+        k.value as f64 + base
+    } else {
+        k.value as f64
+    }
+}
+
+fn clamp_f32(v: f64) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+    }
+}
+
+fn cubic(p0: f64, p1: f64, p2: f64, p3: f64, s: f64) -> f64 {
+    let u = 1.0 - s;
+    u * u * u * p0 + 3.0 * u * u * s * p1 + 3.0 * u * s * s * p2 + s * s * s * p3
+}
+
+fn cubic_deriv(p0: f64, p1: f64, p2: f64, p3: f64, s: f64) -> f64 {
+    let u = 1.0 - s;
+    3.0 * u * u * (p1 - p0) + 6.0 * u * s * (p2 - p1) + 3.0 * s * s * (p3 - p2)
+}
+
+/// Solves `x(s) = t` for the cubic Bezier parameter `s` in `[0, 1]` (Newton, with a
+/// scan+bisect fallback for non-monotonic control points).
+fn solve_bezier_param(x0: f64, x1: f64, x2: f64, x3: f64, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let mut s = t;
+    for _ in 0..16 {
+        let err = cubic(x0, x1, x2, x3, s) - t;
+        if err.abs() < 1e-6 {
+            return s;
+        }
+        let d = cubic_deriv(x0, x1, x2, x3, s);
+        if !d.is_finite() || d.abs() < 1e-9 {
+            break;
+        }
+        s = (s - err / d).clamp(0.0, 1.0);
+    }
+    if (cubic(x0, x1, x2, x3, s) - t).abs() < 1e-4 {
+        return s;
+    }
+    let steps = 32;
+    let mut prev = (0.0f64, cubic(x0, x1, x2, x3, 0.0) - t);
+    let mut best = (f64::INFINITY, s);
+    for i in 1..=steps {
+        let si = i as f64 / steps as f64;
+        let fi = cubic(x0, x1, x2, x3, si) - t;
+        if fi.abs() < best.0 {
+            best = (fi.abs(), si);
+        }
+        if prev.1 == 0.0 {
+            return prev.0;
+        }
+        if fi != 0.0 && prev.1.signum() != fi.signum() {
+            let (mut lo, mut hi) = (prev.0, si);
+            let mut flo = prev.1;
+            for _ in 0..32 {
+                let mid = (lo + hi) * 0.5;
+                let fm = cubic(x0, x1, x2, x3, mid) - t;
+                if flo.signum() == fm.signum() {
+                    lo = mid;
+                    flo = fm;
+                } else {
+                    hi = mid;
+                }
+            }
+            return (lo + hi) * 0.5;
+        }
+        prev = (si, fi);
+    }
+    best.1
+}
+
+/// Value on the segment `a -> b` at `frame`, through both keys' Bezier handles.
+fn sample_segment(a: &Key, b: &Key, frame: f64, base: f64, timeline_relative: bool) -> f32 {
+    let (a_frame, b_frame) = (a.frame as f64, b.frame as f64);
+    let span = b_frame - a_frame;
+    let (v0, v3) = (
+        effective_value(a, base, timeline_relative),
+        effective_value(b, base, timeline_relative),
+    );
+    if span <= 0.0 || !span.is_finite() {
+        return clamp_f32(v3);
+    }
+    let t = ((frame - a_frame) / span).clamp(0.0, 1.0);
+    // Control points in (time-fraction, value) space. All arithmetic is f64 so
+    // `value + handle` cannot overflow f32 the way the old f32 sum could; a non-finite
+    // result falls back to the linear interpolation between the keys.
+    let (x1, y1) = if a.front_enabled {
+        ((a.front_x as f64).clamp(-2.0, 3.0), v0 + a.front_y as f64)
+    } else {
+        (1.0 / 3.0, v0 + (v3 - v0) / 3.0)
+    };
+    let (x2, y2) = if b.back_enabled {
+        (
+            (1.0 + b.back_x as f64).clamp(-2.0, 3.0),
+            v3 + b.back_y as f64,
+        )
+    } else {
+        (2.0 / 3.0, v3 + (v0 - v3) / 3.0)
+    };
+    let s = solve_bezier_param(0.0, x1, x2, 1.0, t);
+    let y = cubic(v0, y1, y2, v3, s);
+    if y.is_finite() {
+        clamp_f32(y)
+    } else {
+        clamp_f32(v0 + (v3 - v0) * t)
+    }
+}
+
+fn sample_channel(
+    keys: &[Key],
+    frame: f32,
+    wrap_loop: bool,
+    length: f32,
+    base: f32,
+    timeline_relative: bool,
+) -> f32 {
     let first = keys[0];
-    if frame <= first.frame {
-        return first.value;
+    if first.value.is_nan() {
+        // Missing-channel placeholder (see `Key::missing`).
+        return f32::NAN;
+    }
+    let frame = frame as f64;
+    let len = length as f64;
+    if frame <= first.frame as f64 {
+        if wrap_loop && first.frame > 0.0 && len > 0.0 {
+            let mut a = *keys.last().unwrap();
+            a.frame = (a.frame as f64 - len) as f32;
+            if (a.frame as f64) < first.frame as f64 {
+                return sample_segment(&a, &first, frame, base as f64, timeline_relative);
+            }
+        }
+        return clamp_f32(effective_value(&first, base as f64, timeline_relative));
     }
     for pair in keys.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if frame <= b.frame {
-            let span = b.frame - a.frame;
-            if span <= f32::EPSILON {
-                return b.value;
-            }
-            let t = (frame - a.frame) / span;
-            let u = 1.0 - t;
-            let (p0, p1, p2, p3) = (a.value, a.value + a.front, b.value + b.back, b.value);
-            return u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3;
+        let (a, b) = (&pair[0], &pair[1]);
+        if frame <= b.frame as f64 {
+            return sample_segment(a, b, frame, base as f64, timeline_relative);
         }
     }
-    keys[keys.len() - 1].value
+    let last = keys[keys.len() - 1];
+    if wrap_loop && len > last.frame as f64 {
+        let mut b = first;
+        b.frame = (b.frame as f64 + len) as f32;
+        if (b.frame as f64) > last.frame as f64 {
+            return sample_segment(&last, &b, frame, base as f64, timeline_relative);
+        }
+    }
+    clamp_f32(effective_value(&last, base as f64, timeline_relative))
 }
 
 #[cfg(test)]
@@ -210,8 +478,9 @@ mod tests {
             r#"{{ {keys}, "options": {{ "fps": 10, "length": 10, "mode": "mirror" }} }}"#
         ));
         assert!((mi.sample(1.5)[0] - 5.0).abs() < 1e-3);
-        // Frame 18 mirrors to frame 2; flat handles ease: 3*0.8*0.2^2*10 + 0.2^3*10 = 1.04.
-        assert!((mi.sample(1.8)[0] - 1.04).abs() < 1e-3);
+        // No handles: disabled Bezier handles lie on the line, so the segment is linear
+        // (frame 2 of 0->10 over frames 0..10 is 2.0, not the old smoothstep 1.04).
+        assert!((mi.sample(1.8)[0] - 2.0).abs() < 1e-3);
     }
 
     #[test]
@@ -229,6 +498,79 @@ mod tests {
     }
 
     #[test]
+    fn enabled_handle_x_is_a_time_fraction() {
+        // Front handle at x=0.25 (a quarter of the segment in time) with a big y lift:
+        // early in the segment the lifted control point already dominates.
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0, "front": { "enabled": true, "x": 0.25, "y": 10 } },
+                         { "frame": 10, "value": 0 } ],
+            "options": { "fps": 10, "length": 10, "mode": "single" } }"#,
+        );
+        let early = t.sample(0.25)[0];
+        assert!(early > 3.0, "early handle lifts early: {early}");
+        assert_eq!(t.sample(0.0)[0], 0.0);
+        assert_eq!(t.sample(1.0)[0], 0.0);
+    }
+
+    #[test]
+    fn wraploop_blends_last_into_first() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 10 } ],
+            "options": { "fps": 10, "length": 20, "mode": "loop", "wraploop": true } }"#,
+        );
+        // Frame 15 is halfway from the last key (10 at frame 10) back to the first (0 at 20).
+        assert!(
+            (t.sample(1.5)[0] - 5.0).abs() < 1e-3,
+            "{}",
+            t.sample(1.5)[0]
+        );
+        let plain = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 10 } ],
+            "options": { "fps": 10, "length": 20, "mode": "loop" } }"#,
+        );
+        assert_eq!(plain.sample(1.5)[0], 10.0);
+    }
+
+    #[test]
+    fn relative_keys_add_the_base_value() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 1 }, { "frame": 10, "value": 3 } ],
+            "options": { "fps": 10, "length": 10, "mode": "single", "relative": true } }"#,
+        );
+        assert!((t.sample_with_base(0.5, &[100.0])[0] - 102.0).abs() < 1e-3);
+        assert!((t.sample(0.5)[0] - 2.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn time_of_day_uses_the_wall_clock_not_elapsed() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 10, "length": 100, "mode": "timeofday" } }"#,
+        );
+        assert_eq!(t.mode, TimelineMode::TimeOfDay);
+        // Noon is halfway through the day: frame 50 regardless of elapsed seconds.
+        let v = t.sample_at(9999.0, None, Some(43_200.0));
+        assert!((v[0] - 50.0).abs() < 1e-3, "{v:?}");
+    }
+
+    #[test]
+    fn missing_middle_channel_keeps_its_slot() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 1 }, { "frame": 10, "value": 1 } ],
+                "c2": [ { "frame": 0, "value": 7 }, { "frame": 10, "value": 7 } ],
+            "options": { "fps": 10, "length": 10, "mode": "single" } }"#,
+        );
+        let v = t.sample(0.5);
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0], 1.0);
+        assert!(
+            v[1].is_nan(),
+            "missing channel must not shift c2 into y: {v:?}"
+        );
+        assert_eq!(v[2], 7.0);
+    }
+
+    #[test]
     fn overflowing_bezier_handle_drops_the_key() {
         // 1e39 is a finite f64 but overflows f32 in the handle cast: the key must be
         // dropped instead of poisoning every later sample with infinity.
@@ -242,6 +584,20 @@ mod tests {
         )
         .expect("second key remains");
         assert!(t.sample(0.5).iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn value_plus_handle_overflow_falls_back_finite() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 3e38, "front": { "enabled": true, "x": 0.5, "y": 3e38 } },
+                        { "frame": 10, "value": 0 } ],
+            "options": { "fps": 10, "length": 10, "mode": "single" } }"#,
+        );
+        assert!(
+            t.sample(0.5).iter().all(|v| v.is_finite()),
+            "{:?}",
+            t.sample(0.5)
+        );
     }
 
     #[test]

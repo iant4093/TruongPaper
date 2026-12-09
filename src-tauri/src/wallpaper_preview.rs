@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tauri::http::{header, Method, Request, Response, StatusCode};
+use tokio::io::AsyncReadExt;
 
 pub const SCHEME: &str = "wallpaper-preview";
 /// Longest edge of a cached preview, in pixels.
@@ -131,15 +132,41 @@ fn cache_file(cache_dir: &Path, key: &str) -> PathBuf {
     cache_dir.join(format!("{:016x}.jpg", fnv1a(key)))
 }
 
-/// What identifies one version of a wallpaper's preview source: its canonical path, size and
-/// modification time. A replaced, resized or relocated preview yields a different
-/// fingerprint — and therefore a different cache file and ETag — even when the replacement
-/// kept the old file's mtime (as a timestamp-preserving copy would).
-fn preview_fingerprint(source: &Path, len: u64, modified: SystemTime) -> String {
+/// What identifies one version of a wallpaper's preview source: its canonical path, size,
+/// modification time and a hash of its (bounded) contents. A replaced, resized, relocated
+/// or same-size/same-mtime preview yields a different fingerprint — and therefore a
+/// different cache file and ETag.
+fn preview_fingerprint(source: &Path, len: u64, modified: SystemTime, content_hash: u64) -> String {
     let nanos = modified
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!("{}|{len}|{nanos}", source.display())
+    format!("{}|{len}|{nanos}|{content_hash:016x}", source.display())
+}
+
+fn fnv1a_bytes(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// FNV-1a over the source contents, read in bounded chunks (never more than
+/// [`MAX_SOURCE_BYTES`] + 1): two sources with the same path, size and mtime but different
+/// bytes must not share a fingerprint.
+async fn content_hash(source: &Path) -> anyhow::Result<u64> {
+    let mut file = tokio::fs::File::open(source).await?;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        anyhow::ensure!(total <= MAX_SOURCE_BYTES, "preview file is too large");
+        hash = fnv1a_bytes(hash, &buf[..n]);
+    }
+    Ok(hash)
 }
 
 /// Strong ETag for a fingerprint.
@@ -165,20 +192,24 @@ async fn load(
         "preview is outside its wallpaper folder"
     );
     let meta = tokio::fs::metadata(&source).await?;
+    // Only regular files: the decoder opens this path under the generation lock, and a
+    // FIFO/device there would wedge every later preview behind it forever.
+    anyhow::ensure!(meta.is_file(), "preview is not a regular file");
     anyhow::ensure!(meta.len() <= MAX_SOURCE_BYTES, "preview file is too large");
     let modified = meta.modified()?;
-    let fingerprint = preview_fingerprint(&source, meta.len(), modified);
+    let hash = content_hash(&source).await?;
+    let fingerprint = preview_fingerprint(&source, meta.len(), modified, hash);
     let etag = etag_for(&fingerprint);
-    // Keyed by id + fingerprint: an updated source misses this file and regenerates, instead
-    // of the old `cached_mtime >= source_modified` guess serving the stale JPEG forever
-    // when the update preserved timestamps.
+    // Keyed by id + fingerprint: an updated source misses this file and regenerates. The
+    // fingerprint (path + size + mtime + content hash) is the freshness test itself, so a
+    // future-dated source hits its cache file like any other.
     let cached = cache_file(cache_dir, &format!("{id}\0{fingerprint}"));
-    if let Some(bytes) = fresh(&cached, modified).await {
+    if let Some(bytes) = fresh(&cached).await {
         return Ok(LoadedPreview { bytes, etag });
     }
     // One decode at a time keeps a burst of new tiles from spiking memory.
     let _one = GENERATE.lock().await;
-    if let Some(bytes) = fresh(&cached, modified).await {
+    if let Some(bytes) = fresh(&cached).await {
         return Ok(LoadedPreview { bytes, etag });
     }
     let cache_dir = cache_dir.to_path_buf();
@@ -201,15 +232,21 @@ async fn load(
     Ok(LoadedPreview { bytes, etag })
 }
 
-async fn fresh(path: &Path, source_modified: SystemTime) -> Option<Vec<u8>> {
+/// The cached preview for one exact fingerprint: it exists only under that fingerprint's
+/// file name, so presence (within the size bound) is the hit test. Reads are capped at
+/// bound + 1, so a file that grows after the metadata check is refused, not read whole.
+async fn fresh(path: &Path) -> Option<Vec<u8>> {
     let meta = tokio::fs::symlink_metadata(path).await.ok()?;
     if !meta.is_file() || meta.len() > MAX_PREVIEW_BYTES {
         return None;
     }
-    if meta.modified().ok()? >= source_modified {
-        return tokio::fs::read(path).await.ok();
-    }
-    None
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PREVIEW_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    (bytes.len() as u64 <= MAX_PREVIEW_BYTES).then_some(bytes)
 }
 
 /// Oldest-first eviction plan for `(path, size, modified)` entries over both bounds.
@@ -271,6 +308,9 @@ fn evict_cache_dir_with_limits(cache_dir: &Path, keep: &Path, max_bytes: u64, ma
 
 /// First frame, scaled to fit `PREVIEW_EDGE`, as a JPEG.
 fn encode(source: &Path) -> anyhow::Result<Vec<u8>> {
+    // Re-checked here too: this runs under the generation lock, where a non-regular file
+    // (FIFO, device) would block the open indefinitely.
+    anyhow::ensure!(source.is_file(), "preview is not a regular file");
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
@@ -317,20 +357,25 @@ mod tests {
     fn fingerprint_changes_when_the_source_changes() {
         let source = Path::new("/wallpapers/1/preview.gif");
         let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
-        let a = preview_fingerprint(source, 1000, at);
+        let a = preview_fingerprint(source, 1000, at, 0x1111);
         // Same path, same mtime, different size (a same-timestamp replacement): new key+ETag.
-        let b = preview_fingerprint(source, 2000, at);
+        let b = preview_fingerprint(source, 2000, at, 0x1111);
         assert_ne!(a, b);
         assert_ne!(etag_for(&a), etag_for(&b));
         assert_ne!(
             cache_file(Path::new("/c"), &format!("id\0{a}")),
             cache_file(Path::new("/c"), &format!("id\0{b}"))
         );
+        // Same path, size and mtime but different bytes (same-timestamp rewrite): the
+        // content hash still separates them.
+        let c = preview_fingerprint(source, 1000, at, 0x2222);
+        assert_ne!(a, c);
+        assert_ne!(etag_for(&a), etag_for(&c));
         // Same fingerprint is stable, and a relocated source differs too.
-        assert_eq!(a, preview_fingerprint(source, 1000, at));
+        assert_eq!(a, preview_fingerprint(source, 1000, at, 0x1111));
         assert_ne!(
             a,
-            preview_fingerprint(Path::new("/wallpapers/2/preview.gif"), 1000, at)
+            preview_fingerprint(Path::new("/wallpapers/2/preview.gif"), 1000, at, 0x1111)
         );
     }
 

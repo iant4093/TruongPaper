@@ -110,11 +110,17 @@ impl StderrPromptScanner {
     }
 }
 
+/// Retained QR lines cap (a real terminal QR is a few dozen rows).
+const MAX_QR_LINES: usize = 256;
+/// Retained QR bytes cap, so a never-terminating QR-like stream cannot grow without bound.
+const MAX_QR_BYTES: usize = 64 * 1024;
+
 /// Line-oriented stdout state machine (QR block, saved username, progress percent).
 #[derive(Debug, Default)]
 pub struct StdoutParser {
     in_qr: bool,
     qr_lines: Vec<String>,
+    qr_bytes: usize,
 }
 
 impl StdoutParser {
@@ -129,6 +135,7 @@ impl StdoutParser {
             )));
         }
         self.qr_lines.clear();
+        self.qr_bytes = 0;
         self.in_qr = false;
     }
 
@@ -140,18 +147,33 @@ impl StdoutParser {
         if line.contains(QR_HEADER) {
             self.in_qr = true;
             self.qr_lines.clear();
+            self.qr_bytes = 0;
             return out;
         }
         if self.in_qr {
             if is_qr_line(line) {
-                self.qr_lines.push(line.to_string());
+                // Bound retained QR state: drop oldest lines past the caps instead of
+                // accumulating whatever the child prints forever.
+                while !self.qr_lines.is_empty()
+                    && (self.qr_lines.len() >= MAX_QR_LINES
+                        || self.qr_bytes + line.len() > MAX_QR_BYTES)
+                {
+                    let dropped = self.qr_lines.remove(0);
+                    self.qr_bytes -= dropped.len();
+                }
+                if line.len() <= MAX_QR_BYTES {
+                    self.qr_lines.push(line.to_string());
+                    self.qr_bytes += line.len();
+                }
                 // DepotDownloader 3.4 prints a square QR and immediately waits for
                 // authentication, without a blank terminator or closing stdout.
                 // Each character is two vertical pixels (half blocks); the full
                 // block renderer uses two characters per module horizontally.
-                let width = self.qr_lines[0].chars().count();
-                if self.qr_lines.len() * 2 >= width {
-                    self.flush_qr(&mut out);
+                if !self.qr_lines.is_empty() {
+                    let width = self.qr_lines[0].chars().count();
+                    if self.qr_lines.len() * 2 >= width {
+                        self.flush_qr(&mut out);
+                    }
                 }
                 return out;
             } else if !self.qr_lines.is_empty() {
@@ -291,7 +313,11 @@ where
             }
         }
         if pending.len() > MAX_PENDING_LINE {
-            pending.clear();
+            // Retain a tail overlap instead of clearing: the password prompt may start
+            // inside the retained tail (split across the cap boundary), and the tail is
+            // also the final line's content scanned at EOF.
+            let keep = (MAX_PENDING_LINE / 16).min(pending.len());
+            pending.drain(..pending.len() - keep);
         }
     }
     if !pending.is_empty() {
@@ -304,13 +330,23 @@ where
     Ok(failure)
 }
 
+/// Closes the child's stdin so a child blocked reading a code/password gets EOF and can
+/// exit instead of holding the run open after the prompt can no longer be answered.
+async fn shutdown_stdin<W: AsyncWrite + Unpin>(stdin: &Mutex<W>) {
+    let mut w = stdin.lock().await;
+    let _ = w.flush().await;
+    let _ = w.shutdown().await;
+}
+
 /// Reads `stderr` in raw chunks. On a 2FA prompt, emits `Need2Fa`, waits for a code on
-/// `two_fa_rx`, and writes `"<code>\n"` to `stdin`.
+/// `two_fa_rx`, and writes `"<code>\n"` to `stdin`. With `codes_enabled` false the prompt
+/// is never emitted (nobody can answer it); stdin is shut down so the child unblocks.
 pub async fn pump_stderr<R, W>(
     mut stderr: R,
     stdin: &Mutex<W>,
     two_fa_rx: &mut mpsc::Receiver<String>,
     event_tx: &mpsc::Sender<SidecarEvent>,
+    codes_enabled: bool,
 ) -> Option<&'static str>
 where
     R: AsyncRead + Unpin,
@@ -324,78 +360,170 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+        // Scan the chunk itself first (a hit below clears the scanner window), then the
+        // retained window (catches phrases split across chunks).
+        failure = failure.or_else(|| download_failure(&String::from_utf8_lossy(&buf[..n])));
         let prompt = scanner.push(&buf[..n]);
-        failure = failure.or_else(|| download_failure(&String::from_utf8_lossy(&scanner.window)));
-        let Some(prompt) = prompt else { continue };
-        // Wait for a valid code from the UI. Invalid codes re-prompt instead of wedging the
-        // pump (the child is blocked waiting for input and may print nothing more).
-        let mut code = None;
-        loop {
-            let _ = event_tx
-                .send(SidecarEvent::Need2Fa {
-                    kind: prompt.kind,
-                    prompt: prompt.prompt.clone(),
-                })
-                .await;
-            // Wait for the code, but stop if the process closes stderr (exited) meanwhile.
-            // Interim stderr is still scanned/recorded, not discarded.
-            let received = loop {
-                tokio::select! {
-                    biased;
-                    code = two_fa_rx.recv() => break code,
-                    r = stderr.read(&mut buf) => {
-                        match r {
-                            Ok(0) | Err(_) => break None,
-                            Ok(n) => {
-                                let _ = scanner.push(&buf[..n]);
-                                failure = failure.or_else(|| {
-                                    download_failure(&String::from_utf8_lossy(&scanner.window))
-                                });
+        if failure.is_none() {
+            failure = download_failure(&String::from_utf8_lossy(&scanner.window));
+        }
+        let Some(mut prompt) = prompt else { continue };
+        if !codes_enabled {
+            // No codes channel: emitting Need2Fa would strand the UI prompt with nobody
+            // able to answer, and the open stdin would block the child forever.
+            shutdown_stdin(stdin).await;
+            break;
+        }
+        // A prompt detected in interim output while waiting for a code is handled next,
+        // not discarded with the scanner window.
+        let mut stop_all = false;
+        'prompt: loop {
+            // Wait for a valid code from the UI. Invalid codes re-prompt instead of wedging the
+            // pump (the child is blocked waiting for input and may print nothing more).
+            let mut code = None;
+            let mut interim_prompt: Option<TwoFaPrompt> = None;
+            loop {
+                let _ = event_tx
+                    .send(SidecarEvent::Need2Fa {
+                        kind: prompt.kind,
+                        prompt: prompt.prompt.clone(),
+                    })
+                    .await;
+                // Wait for the code, but stop if the process closes stderr (exited) meanwhile.
+                // Interim stderr is still scanned for prompts/failures, not discarded.
+                let received = loop {
+                    tokio::select! {
+                        biased;
+                        code = two_fa_rx.recv() => break code,
+                        r = stderr.read(&mut buf) => {
+                            match r {
+                                Ok(0) | Err(_) => break None,
+                                Ok(n) => {
+                                    failure = failure.or_else(|| {
+                                        download_failure(&String::from_utf8_lossy(&buf[..n]))
+                                    });
+                                    if let Some(p) = scanner.push(&buf[..n]) {
+                                        interim_prompt = Some(p);
+                                    }
+                                    if failure.is_none() {
+                                        failure = download_failure(
+                                            &String::from_utf8_lossy(&scanner.window),
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
+                };
+                match received {
+                    Some(text) if is_valid_guard_code(text.trim()) => {
+                        code = Some(text.trim().to_string());
+                        break;
+                    }
+                    Some(_) => continue,
+                    None => break,
                 }
-            };
-            match received {
-                Some(text) if is_valid_guard_code(text.trim()) => {
-                    code = Some(text.trim().to_string());
-                    break;
+            }
+            match code {
+                Some(code) => {
+                    let line = format!("{code}\n");
+                    let mut w = stdin.lock().await;
+                    let _ = w.write_all(line.as_bytes()).await;
+                    let _ = w.flush().await;
+                    drop(w);
+                    if let Some(next) = interim_prompt.take() {
+                        prompt = next;
+                        continue 'prompt;
+                    }
+                    break 'prompt;
                 }
-                Some(_) => continue,
-                None => break,
+                None => {
+                    shutdown_stdin(stdin).await;
+                    stop_all = true;
+                    break 'prompt;
+                }
             }
         }
-        match code {
-            Some(code) => {
-                let line = format!("{code}\n");
-                let mut w = stdin.lock().await;
-                let _ = w.write_all(line.as_bytes()).await;
-                let _ = w.flush().await;
-            }
-            None => break,
+        if stop_all {
+            break;
         }
     }
     failure
 }
 
-/// Kills the child (and, on Unix, its whole process group: the sidecar is spawned as a group
-/// leader) so descendants holding inherited pipe FDs cannot outlive the run.
-async fn kill_tree(child: &mut tokio::process::Child) {
+/// Kills a process group by the pgid captured right after spawn (on Unix the sidecar is
+/// spawned as a group leader, so pgid == pid; captured eagerly because `Child::id()` is
+/// `None` after the leader has been reaped). The kill result is checked and logged, not
+/// discarded. On Windows there is no process group, so the whole tree under the pid goes.
+fn kill_process_group(pgid: Option<u32>, pid: Option<u32>) {
+    #[cfg(not(windows))]
+    let _ = pid;
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        let _ = std::process::Command::new("kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .status();
+    if let Some(group) = pgid {
+        match std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{group}")])
+            .status()
+        {
+            Ok(status) if status.success() => return,
+            Ok(status) => {
+                tracing::warn!("sidecar process-group kill exited with {status}");
+            }
+            Err(err) => {
+                tracing::warn!("could not run kill for sidecar process group: {err}");
+            }
+        }
     }
+    #[cfg(windows)]
+    if let Some(target) = pid.or(pgid) {
+        match std::process::Command::new("taskkill")
+            .args(["/PID", &target.to_string(), "/T", "/F"])
+            .status()
+        {
+            Ok(status) if status.success() => return,
+            Ok(status) => {
+                tracing::warn!("sidecar taskkill exited with {status}");
+            }
+            Err(err) => {
+                tracing::warn!("could not run taskkill for sidecar: {err}");
+            }
+        }
+    }
+}
+
+/// Kills the child (and its whole spawned tree/group) so descendants holding inherited
+/// pipe FDs cannot outlive the run.
+async fn kill_tree(child: &mut tokio::process::Child, pgid: Option<u32>) {
+    kill_process_group(pgid, child.id());
     let _ = child.kill().await;
 }
 
+/// Synchronous kill-on-abort guard: `kill_on_drop(false)` on the child means a dropped/
+/// cancelled run future would otherwise leak the sidecar. Dropping this guard (abort,
+/// panic, or early return) kills the captured process group; normal paths disarm it
+/// after the child has been reaped.
+struct KillOnAbort {
+    pgid: Option<u32>,
+    armed: bool,
+}
+
+impl Drop for KillOnAbort {
+    fn drop(&mut self) {
+        if self.armed {
+            kill_process_group(self.pgid, self.pgid);
+        }
+    }
+}
+
 /// Races pipe draining against child exit: a child that exits while a descendant retains an
-/// inherited pipe FD would otherwise block EOF (and the kill path) forever. On exit the pipes
-/// get a short grace period to finish on their own.
+/// inherited pipe FD would otherwise block EOF (and the kill path) forever. On exit the
+/// leader's process group/tree is killed first (by the pgid captured at spawn — after
+/// `wait()` reaps the leader, `Child::id()` is `None`), then the pumps are drained until
+/// they actually finish (bounded by the pipe closure the kill causes), instead of a fixed
+/// grace timeout that turned successful runs into errors.
 async fn race_child_exit<F>(
     streams: F,
     child: &mut tokio::process::Child,
+    pgid: Option<u32>,
 ) -> (
     anyhow::Result<Option<&'static str>>,
     Option<std::io::Result<std::process::ExitStatus>>,
@@ -407,9 +535,8 @@ where
     tokio::select! {
         res = &mut streams => (res, None),
         waited = child.wait() => {
-            let drained = tokio::time::timeout(Duration::from_secs(2), &mut streams)
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("sidecar output did not close after the process exited")));
+            kill_process_group(pgid, pgid);
+            let drained = (&mut streams).await;
             (drained, Some(waited))
         }
     }
@@ -429,10 +556,29 @@ where
     E: AsyncRead + Unpin,
     I: AsyncWrite + Unpin,
 {
+    drive_streams_inner(stdout, stderr, stdin, password, two_fa_rx, event_tx, true).await
+}
+
+/// `drive_streams` with an explicit prompt policy: `codes_enabled` false (no 2FA codes
+/// channel wired) suppresses `Need2Fa` emission and shuts stdin down on a prompt.
+async fn drive_streams_inner<O, E, I>(
+    stdout: O,
+    stderr: E,
+    stdin: I,
+    password: Option<&str>,
+    two_fa_rx: &mut mpsc::Receiver<String>,
+    event_tx: &mpsc::Sender<SidecarEvent>,
+    codes_enabled: bool,
+) -> std::io::Result<Option<&'static str>>
+where
+    O: AsyncRead + Unpin,
+    E: AsyncRead + Unpin,
+    I: AsyncWrite + Unpin,
+{
     let stdin = Mutex::new(stdin);
     let (out, err) = tokio::join!(
         pump_stdout(stdout, event_tx, password, &stdin),
-        pump_stderr(stderr, &stdin, two_fa_rx, event_tx)
+        pump_stderr(stderr, &stdin, two_fa_rx, event_tx, codes_enabled)
     );
     Ok(out?.or(err))
 }
@@ -465,7 +611,9 @@ pub async fn run_depot_downloader_sidecar(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        // kill_on_drop would only kill the leader, bypassing the tree/group kill and
+        // leaving descendants behind; the KillOnAbort guard below handles aborts.
+        .kill_on_drop(false);
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -473,6 +621,10 @@ pub async fn run_depot_downloader_sidecar(
     cmd.process_group(0);
 
     let mut child = cmd.spawn()?;
+    // Capture the pgid NOW: after `wait()` reaps the leader, `Child::id()` is None and
+    // the group kill would be skipped.
+    let pgid = child.id();
+    let mut abort_guard = KillOnAbort { pgid, armed: true };
     let stdin = child.stdin.take();
     let stdout = child
         .stdout
@@ -492,18 +644,21 @@ pub async fn run_depot_downloader_sidecar(
             (Some(stdin), None) => {
                 let (unused, mut codes) = mpsc::channel(1);
                 drop(unused);
-                drive_streams(stdout, stderr, stdin, pw, &mut codes, &stream_tx).await
+                // No codes channel: never emit Need2Fa; pump_stderr shuts stdin down on
+                // a prompt so the blocked child can exit instead of hanging the run.
+                drive_streams_inner(stdout, stderr, stdin, pw, &mut codes, &stream_tx, false).await
             }
             (None, _) => {
                 let (unused, mut codes) = mpsc::channel(1);
                 drop(unused);
-                drive_streams(
+                drive_streams_inner(
                     stdout,
                     stderr,
                     tokio::io::sink(),
                     pw,
                     &mut codes,
                     &stream_tx,
+                    false,
                 )
                 .await
             }
@@ -512,7 +667,7 @@ pub async fn run_depot_downloader_sidecar(
     };
     let (outcome, exit_status) = match timeout {
         Some(limit) => {
-            match tokio::time::timeout(limit, race_child_exit(streams, &mut child)).await {
+            match tokio::time::timeout(limit, race_child_exit(streams, &mut child, pgid)).await {
                 Ok(pair) => pair,
                 Err(_) => (
                     Err(anyhow::anyhow!("Steam sign-in timed out. Try again.")),
@@ -520,15 +675,20 @@ pub async fn run_depot_downloader_sidecar(
                 ),
             }
         }
-        None => race_child_exit(streams, &mut child).await,
+        None => race_child_exit(streams, &mut child, pgid).await,
     };
     drop(password);
 
     let failure = match outcome {
         Ok(failure) => failure,
         Err(err) => {
-            kill_tree(&mut child).await;
+            kill_tree(&mut child, pgid).await;
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            // Still armed on purpose if the wait timed out: dropping the guard kills the
+            // group. Disarm only when the leader is confirmed reaped.
+            if child.try_wait().is_ok_and(|s| s.is_some()) {
+                abort_guard.armed = false;
+            }
             return Err(err);
         }
     };
@@ -538,7 +698,7 @@ pub async fn run_depot_downloader_sidecar(
         None => match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
             Ok(status) => status?,
             Err(_) => {
-                kill_tree(&mut child).await;
+                kill_tree(&mut child, pgid).await;
                 match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
                     Ok(status) => status?,
                     Err(_) => anyhow::bail!("sidecar did not exit after being killed"),
@@ -547,6 +707,8 @@ pub async fn run_depot_downloader_sidecar(
         },
     };
     let _ = child.kill().await;
+    // Leader reaped (status obtained above): disarm the abort guard.
+    abort_guard.armed = false;
     if let Some(failure) = failure {
         anyhow::bail!("{failure}");
     }
@@ -683,7 +845,7 @@ mod tests {
         code_tx.send(" 123456 ".to_string()).await.unwrap();
         let stdin = Mutex::new(Vec::<u8>::new());
 
-        pump_stderr(TOTP.as_bytes(), &stdin, &mut code_rx, &event_tx).await;
+        pump_stderr(TOTP.as_bytes(), &stdin, &mut code_rx, &event_tx, true).await;
 
         assert_eq!(*stdin.lock().await, b"123456\n");
         match event_rx.recv().await.unwrap() {
@@ -697,7 +859,7 @@ mod tests {
         let (event_tx, _event_rx) = mpsc::channel(8);
         let (_code_tx, mut code_rx) = mpsc::channel::<String>(1); // sender kept alive, never used
         let stdin = Mutex::new(Vec::<u8>::new());
-        pump_stderr(EMAIL.as_bytes(), &stdin, &mut code_rx, &event_tx).await;
+        pump_stderr(EMAIL.as_bytes(), &stdin, &mut code_rx, &event_tx, true).await;
         assert!(stdin.lock().await.is_empty());
     }
 

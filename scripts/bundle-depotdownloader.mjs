@@ -4,7 +4,7 @@
 // the zip digest gates the download, and the extracted-executable digest gates
 // the copy into src-tauri/bin/ — both verified before anything is executed.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -20,20 +20,29 @@ const target = process.env.TAURI_ENV_TARGET_TRIPLE || host;
 
 // pinForTarget throws for unconfigured targets (fail closed, no download).
 const { zipName, zipSha256, exeName, exeSha256 } = pinForTarget(target);
-const windows = target.includes('windows');
+const windows = target ? target.includes('windows') : false; // pinForTarget above already threw for an unknown target
 
 const outDir = join(root, 'src-tauri', 'bin');
 const downloadsDir = join(outDir, 'downloads');
 mkdirSync(downloadsDir, { recursive: true });
 
 const destBinary = join(outDir, `DepotDownloader-${target}${windows ? '.exe' : ''}`);
+let alreadyBundled = false;
 if (existsSync(destBinary)) {
   // Was: exit 0 unverified. Now the already-bundled binary must match the pin.
+  // The license files are still fetched/checked below (ensureLicenses), so an
+  // already-bundled tree without its licenses cannot pass as complete.
   assertFileSha256(destBinary, exeSha256, 'already-bundled DepotDownloader sidecar');
+  alreadyBundled = true;
   console.log(`[depotdownloader] Already bundled and verified: ${destBinary}`);
-  process.exit(0);
 }
 
+/**
+ * @param {string} url
+ * @param {string} destPath
+ * @param {string} [expectedSha256]
+ * @returns {Promise<void>}
+ */
 async function downloadFile(url, destPath, expectedSha256) {
   if (existsSync(destPath)) {
     if (!expectedSha256) return;
@@ -59,6 +68,21 @@ async function downloadFile(url, destPath, expectedSha256) {
   renameSync(tmpPath, destPath);
 }
 
+/** Fetch the GPL license text unless a non-empty copy is already on disk. */
+async function ensureLicenses() {
+  const licensesDir = join(outDir, 'licenses');
+  mkdirSync(licensesDir, { recursive: true });
+  const licensePath = join(licensesDir, 'DepotDownloader-LICENSE.txt');
+  if (existsSync(licensePath) && statSync(licensePath).size > 0) return;
+  // A zero-length file is a truncated earlier write, not a license: refetch it.
+  if (existsSync(licensePath)) unlinkSync(licensePath);
+  await downloadFile(
+    `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
+    licensePath,
+  );
+}
+
+if (!alreadyBundled) {
 const zipPath = join(downloadsDir, `DepotDownloader_${version}_${zipName}`);
 const releaseUrl = `https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_${version}/${zipName}`;
 await downloadFile(releaseUrl, zipPath, zipSha256);
@@ -81,12 +105,7 @@ assertFileSha256(extractedExe, exeSha256, 'extracted DepotDownloader executable'
 copyFileSync(extractedExe, destBinary);
 chmodSync(destBinary, 0o755);
 const digest = assertFileSha256(destBinary, exeSha256, 'bundled DepotDownloader sidecar');
-
-const licensesDir = join(outDir, 'licenses');
-mkdirSync(licensesDir, { recursive: true });
-await downloadFile(
-  `https://raw.githubusercontent.com/SteamRE/DepotDownloader/DepotDownloader_${version}/LICENSE`,
-  join(licensesDir, 'DepotDownloader-LICENSE.txt'),
-);
-
 console.log(`[depotdownloader] Bundled DepotDownloader ${version} for ${target} (sha256: ${digest})`);
+}
+
+await ensureLicenses();

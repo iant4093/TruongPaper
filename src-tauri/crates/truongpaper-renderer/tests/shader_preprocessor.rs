@@ -713,3 +713,104 @@ fn grouped_uniform_and_sampler_declarators_are_all_reflected() {
         t.fragment_glsl450
     );
 }
+
+#[test]
+fn invalid_combo_names_are_not_emitted_as_defines() {
+    let tmp = TempDir::new("bad-combo");
+    tmp.write("wall/shaders/a.vert", "void main() {}\n");
+    let vfs = mount(&tmp);
+    let combos: HashMap<String, i32> = [
+        ("GOOD_NAME".to_string(), 1),
+        ("bad-name".to_string(), 1),
+        ("1BAD".to_string(), 1),
+        ("EVIL\n#define PWNED 1".to_string(), 1),
+        ("semi;colon".to_string(), 1),
+    ]
+    .into_iter()
+    .collect();
+    let v = pp(
+        &vfs,
+        "shaders/a.vert",
+        WeShaderStage::Vertex,
+        &combos,
+        None,
+        &NO_SLOTS,
+    );
+    assert!(v.contains("#define GOOD_NAME 1\n"), "{v}");
+    assert!(!v.contains("bad-name"), "{v}");
+    assert!(!v.contains("#define 1BAD"), "{v}");
+    assert!(!v.contains("PWNED"), "{v}");
+    assert!(!v.contains("semi;colon"), "{v}");
+}
+
+#[test]
+fn include_with_trailing_comment_resolves() {
+    let tmp = TempDir::new("include-comment");
+    tmp.write(
+        "wall/shaders/helper.h",
+        "float helperValue() { return 1.0; }\n",
+    );
+    tmp.write(
+        "wall/shaders/a.frag",
+        "#include \"helper.h\" // blur helpers\nvoid main() { gl_FragColor = vec4(helperValue()); }\n",
+    );
+    let vfs = mount(&tmp);
+    let f = pp(
+        &vfs,
+        "shaders/a.frag",
+        WeShaderStage::Fragment,
+        &HashMap::new(),
+        None,
+        &NO_SLOTS,
+    );
+    assert!(f.contains("helperValue() { return 1.0; }"), "{f}");
+    assert!(!f.contains("#include"), "{f}");
+}
+
+#[test]
+fn deeply_nested_includes_error_instead_of_leaking_raw_source() {
+    let tmp = TempDir::new("include-deep");
+    // h0 includes h1 ... h19 includes h20: past the depth cap, each file distinct so
+    // the cycle check cannot save us.
+    tmp.write("wall/shaders/h0.h", "#include \"h1.h\"\n");
+    for i in 1..20 {
+        tmp.write(
+            &format!("wall/shaders/h{i}.h"),
+            &format!("#include \"h{}.h\"\n", i + 1),
+        );
+    }
+    tmp.write("wall/shaders/h20.h", "float deep() { return 0.0; }\n");
+    tmp.write(
+        "wall/shaders/a.frag",
+        "#include \"h0.h\"\nvoid main() { gl_FragColor = vec4(1.0); }\n",
+    );
+    let vfs = mount(&tmp);
+    let err = preprocess_we_shader(
+        &vfs,
+        "shaders/a.frag",
+        WeShaderStage::Fragment,
+        &HashMap::new(),
+        None,
+        &NO_SLOTS,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("include"), "{err}");
+}
+
+#[test]
+fn nonstandard_sampler_names_get_distinct_slots_past_the_standard_range() {
+    let tmp = TempDir::new("extra-sampler");
+    let vert = "attribute vec3 a_Position;\nattribute vec2 a_TexCoord;\nvarying vec2 v_TexCoord;\nvoid main() { gl_Position = vec4(a_Position, 1.0); v_TexCoord = a_TexCoord; }\n";
+    let frag = "varying vec2 v_TexCoord;\nuniform sampler2D g_Texture0;\nuniform sampler2D g_MyMask;\nvoid main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord) + texSample2D(g_MyMask, v_TexCoord); }\n";
+    let t = translate_pair(&tmp, vert, frag).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        t.fragment_glsl450.contains("binding = 16") && t.fragment_glsl450.contains("binding = 24"),
+        "{}",
+        t.fragment_glsl450
+    );
+    assert_eq!(
+        truongpaper_renderer::scene_renderer::reflect_texture_slots(&[vert, frag]),
+        vec![0, 16],
+        "reflected slots must match the emitted bindings"
+    );
+}

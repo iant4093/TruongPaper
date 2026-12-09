@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // tests/propertyInspectorComponent.test.tsx — dynamic project.json controls
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 const invokeMock = vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => null);
 const dialogOpenMock = vi.fn(async (_opts: unknown): Promise<string | null> => '/Users/ian/Pictures/logo.png');
@@ -42,20 +42,20 @@ const project: ProjectJsonSchema = {
 beforeEach(() => invokeMock.mockClear());
 afterEach(cleanup);
 
-function renderInspector(values: Record<string, string | number | boolean>) {
+function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project) {
   const onPropertyChange = vi.fn();
   const onAdjustmentChange = vi.fn();
-  render(
+  const { container } = render(
     <PropertyInspector
       wallpaperId="workshop:1"
-      project={project}
+      project={usedProject}
       values={values}
       adjustments={adjustments}
       onPropertyChange={onPropertyChange}
       onAdjustmentChange={onAdjustmentChange}
     />
   );
-  return { onPropertyChange, onAdjustmentChange };
+  return { onPropertyChange, onAdjustmentChange, container };
 }
 
 describe('<PropertyInspector />', () => {
@@ -80,11 +80,45 @@ describe('<PropertyInspector />', () => {
     expect(screen.getByRole('combobox', { name: 'Mode' }).textContent).toContain('Clear');
     expect(screen.getByText('#FF0000')).toBeTruthy();
     expect(screen.queryByText('Caption')).toBeNull();
-    cleanup();
-    // With the controlling bool stored on, the slider itself falls back to its default 1.
-    renderInspector({ enable_rain: true });
+    // The condition-gated slider shows from defaults alone: enable_rain's
+    // project.json default is true, so with nothing stored the Rain Speed
+    // slider appears at its own default of 1.
     expect(screen.getByText('Rain Speed')).toBeTruthy();
     expect(screen.getByText('1.00')).toBeTruthy();
+  });
+
+  it('orders controls by their order field, not by fixture insertion order', () => {
+    const props = project.general!.properties!;
+    // Same properties, same order values — inserted in reverse. If rendering
+    // followed object insertion order, every label below would come out backwards.
+    const shuffled: ProjectJsonSchema = {
+      ...project,
+      general: {
+        ...project.general,
+        properties: Object.fromEntries(Object.entries(props).reverse()),
+      },
+    };
+    const { container } = renderInspector({ enable_rain: true, mode: 0 }, shuffled);
+    const text = container.textContent ?? '';
+    const labels = ['Weather', 'Enable Rain', 'Rain Speed', 'Mode', 'Scheme Color', 'Logo'];
+    const positions = labels.map((label) => text.indexOf(label));
+    for (const position of positions) expect(position).toBeGreaterThanOrEqual(0);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+  });
+
+  it('sends the combo option numeric value when Storm is chosen', async () => {
+    const { onPropertyChange } = renderInspector({ enable_rain: true, mode: 0 });
+    const mode = screen.getByRole('combobox', { name: 'Mode' });
+    fireEvent.keyDown(mode, { key: 'ArrowDown' });
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Storm' })); });
+    // Numeric 2 (the option's value), not the dropdown's string form '2'.
+    expect(onPropertyChange).toHaveBeenCalledWith('mode', 2);
+    expect(typeof onPropertyChange.mock.calls.at(-1)![1]).toBe('number');
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1',
+      propKey: 'mode',
+      propValue: 2,
+    });
   });
 
   it('hides dependent controls when the controlling bool is off', () => {
@@ -157,7 +191,11 @@ describe('color conversion edge cases', () => {
     expect(weColorToHex('')).toBe('#ffffff');
     expect(weColorToHex('#zzz')).toBe('#ffffff');
     expect(weColorToHex('  0.14902   0.45098 0.85098 ')).toBe('#2673d9');
-    expect(hexToWeColor('#fff')).toBe('1.00000 1.00000 1.00000');
+    // 3-digit hex expands per digit (like normalizeHex/#fff -> #ffffff in
+    // weColorToHex); '#f00' distinguishes expansion (red only) from the
+    // white fallback a malformed value gets.
+    expect(hexToWeColor('#f00')).toBe('1.00000 0.00000 0.00000');
+    expect(hexToWeColor('#0f8')).toBe('0.00000 1.00000 0.53333');
     expect(hexToWeColor('000000')).toBe('0.00000 0.00000 0.00000');
     expect(hexToWeColor('#38BDF8')).toBe('0.21961 0.74118 0.97255');
   });

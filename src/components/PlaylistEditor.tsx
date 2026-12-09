@@ -1,11 +1,16 @@
 // The playlist form, shared by the Playlists page and the details drawer.
-import React from 'react';
+import React, { useRef } from 'react';
+
+type PlaylistItem = Playlist['items'][number];
 import { Check } from 'lucide-react';
 import { ROTATION_INTERVALS, TRANSITION_LABEL, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
 import type { Playlist, TransitionType } from '../types/ipc';
 import { Dropdown } from './Dropdown';
 import { SegmentedControl, Thumb } from './ui';
+
+/** The backend rejects playlist names past 128 characters. */
+export const MAX_PLAYLIST_NAME_LENGTH = 128;
 
 /** "Same as photos" uses the Photography transition. */
 type TransitionChoice = 'photos' | TransitionType;
@@ -18,7 +23,9 @@ export const PlaylistEditor: React.FC<{
   onChange: (next: Playlist) => void;
   /** Narrow layout for the details drawer. */
   compact?: boolean;
-}> = ({ value: draft, onChange, compact }) => {
+  /** A save is in flight in the host: the whole form is inert. */
+  disabled?: boolean;
+}> = ({ value: draft, onChange, compact, disabled = false }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
   const photoSeconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
   const workshopItems = wallpapers.filter((w) => w.type !== 'photo');
@@ -31,47 +38,67 @@ export const PlaylistEditor: React.FC<{
       ? draft.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
       : [...draft.items, { kind: 'workshop', wallpaperId }],
   });
+  // Picks of the other kind survive mode toggles: stash them (per playlist) instead of
+  // destructively rewriting items when the mode changes.
+  const stash = useRef<{ playlistId: string; workshop: PlaylistItem[]; photos: PlaylistItem[] } | null>(null);
+  if (stash.current === null || stash.current.playlistId !== draft.playlistId) {
+    stash.current = {
+      playlistId: draft.playlistId,
+      workshop: draft.items.filter((i) => i.kind === 'workshop'),
+      photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
+    };
+  }
+  const switchMode = (mode: Playlist['mode']) => {
+    const currentWorkshop = draft.items.filter((i) => i.kind === 'workshop');
+    const currentPhotos = draft.items.filter((i) => i.kind === 'photo_api_draw');
+    const workshop = currentWorkshop.length > 0 ? currentWorkshop : stash.current!.workshop;
+    const photos = currentPhotos.length > 0 ? currentPhotos : stash.current!.photos;
+    stash.current = { playlistId: draft.playlistId, workshop, photos };
+    const items: PlaylistItem[] = mode === 'photos_only'
+      ? (photos.length > 0 ? photos : [{ kind: 'photo_api_draw' }])
+      : mode === 'workshop_only'
+        ? workshop
+        : [...(photos.length > 0 ? photos : [{ kind: 'photo_api_draw' as const }]), ...workshop];
+    onChange({ ...draft, mode, items });
+  };
 
   return (
     <div className={`playlist-editor${compact ? ' is-compact' : ''}`}>
       <label className="settings-field">
         <span>Name</span>
-        <input type="text" className="text-input" aria-label="Playlist name" value={draft.name}
-          onChange={(e) => onChange({ ...draft, name: e.target.value })} />
+        <input type="text" className="text-input" aria-label="Playlist name" value={draft.name} maxLength={MAX_PLAYLIST_NAME_LENGTH}
+          disabled={disabled}
+          onChange={(e) => onChange({ ...draft, name: [...e.target.value].slice(0, MAX_PLAYLIST_NAME_LENGTH).join('') })} />
       </label>
 
       <div className="settings-field">
         <span>Shows</span>
         <SegmentedControl
+          label="Playlist shows"
           value={draft.mode}
           options={[
             ['photos_only', 'Photos'],
             ['workshop_only', 'Wallpapers'],
             ['mixed', 'Both'],
           ]}
-          onChange={(mode) => onChange({
-            ...draft,
-            mode,
-            items: mode === 'photos_only'
-              ? [{ kind: 'photo_api_draw' }]
-              : mode === 'workshop_only'
-                ? draft.items.filter((i) => i.kind === 'workshop')
-                : draft.items.some((i) => i.kind === 'photo_api_draw') ? draft.items : [{ kind: 'photo_api_draw' }, ...draft.items],
-          })}
+          disabled={disabled}
+          onChange={switchMode}
         />
       </div>
 
       <div className="playlist-editor-row">
         <div className="settings-field">
           <span>Change every</span>
-          <Dropdown<number> label="Change every" value={draft.intervalSeconds}
-            options={ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)}
+          <Dropdown<number> label="Change every" value={draft.intervalSeconds} disabled={disabled}
+            options={ROTATION_INTERVALS.some((r) => r.seconds === draft.intervalSeconds)
+              ? ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const)
+              : [...ROTATION_INTERVALS.map((r) => [r.seconds, r.label] as const), [draft.intervalSeconds, `${draft.intervalSeconds}s (custom)`] as const]}
             onChange={(intervalSeconds) => onChange({ ...draft, intervalSeconds })} />
         </div>
         {draft.mode === 'mixed' && (
           <label className="settings-field">
             <span>Photos per round</span>
-            <input type="number" className="text-input" min={0} max={10} value={photoDraws} aria-label="Photos per round"
+            <input type="number" className="text-input" min={0} max={10} value={photoDraws} aria-label="Photos per round" disabled={disabled}
               onChange={(e) => {
                 const n = Math.max(0, Math.min(10, Number(e.target.value) || 0));
                 onChange({
@@ -89,8 +116,8 @@ export const PlaylistEditor: React.FC<{
       <div className="playlist-editor-row">
         <div className="settings-field">
           <span>Transition</span>
-          <Dropdown<TransitionChoice> label="Playlist transition" value={transition}
-            options={[['photos', 'Same as Photography'], ...(Object.keys(TRANSITION_LABEL) as TransitionType[]).map((k) => [k, TRANSITION_LABEL[k]] as const)]}
+          <Dropdown<TransitionChoice> label="Playlist transition" value={transition} disabled={disabled}
+            options={[['photos', 'Same as Photography'], ...(Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const)]}
             onChange={(choice) => onChange({
               ...draft,
               transition: choice === 'photos' ? undefined : { type: choice, durationSeconds: draft.transition?.durationSeconds ?? photoSeconds },
@@ -99,8 +126,10 @@ export const PlaylistEditor: React.FC<{
         {draft.transition && (
           <div className="settings-field">
             <span>Effect length</span>
-            <Dropdown<number> label="Playlist effect length" value={nearestLength(draft.transition.durationSeconds)}
-              options={TRANSITION_LENGTHS}
+            <Dropdown<number> label="Playlist effect length" value={draft.transition.durationSeconds} disabled={disabled}
+              options={TRANSITION_LENGTHS.some(([s]) => s === draft.transition!.durationSeconds)
+                ? TRANSITION_LENGTHS
+                : [...TRANSITION_LENGTHS, [draft.transition.durationSeconds, `${draft.transition.durationSeconds} s (custom)`] as const]}
               onChange={(durationSeconds) => onChange({ ...draft, transition: { ...draft.transition!, durationSeconds } })} />
           </div>
         )}
@@ -118,7 +147,7 @@ export const PlaylistEditor: React.FC<{
                 return (
                   <button key={w.wallpaperId} type="button" className={`playlist-pick${on ? ' is-on' : ''}`}
                     aria-pressed={on} aria-label={`${on ? 'Remove' : 'Add'} ${w.title}`} title={w.title}
-                    onClick={() => toggle(w.wallpaperId)}>
+                    disabled={disabled} onClick={() => toggle(w.wallpaperId)}>
                     <span className="playlist-pick-thumb">
                       <Thumb src={wallpaperPreviewSrc(w)} alt="" height="auto" lazy />
                       <span className="playlist-pick-check" aria-hidden="true">{on && <Check size={12} strokeWidth={3} />}</span>
@@ -136,9 +165,8 @@ export const PlaylistEditor: React.FC<{
   );
 };
 
-function nearestLength(seconds: number): number {
-  return TRANSITION_LENGTHS.reduce((best, [s]) => (Math.abs(s - seconds) < Math.abs(best - seconds) ? s : best), 1);
-}
-
 /** True when the playlist can be saved. */
-export const playlistIsValid = (p: Playlist) => p.items.length > 0 && !!p.name.trim();
+export const playlistIsValid = (p: Playlist) => {
+  const name = p.name.trim();
+  return p.items.length > 0 && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
+};

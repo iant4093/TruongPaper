@@ -732,6 +732,37 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
     rotate_photo_targets(app, state, targets, mix_favorites).await
 }
 
+/// Whether a cached row still matches `filter`, mirroring the SQL `filter_clause`
+/// (featured / orientation / normalized album slugs). Used to re-validate a picked photo
+/// after the decode window against the *current* filter.
+fn cached_row_matches_filter(row: &CachedPhotoRow, filter: &PhotoFilter) -> bool {
+    if filter.matches_nothing() {
+        return false;
+    }
+    if filter.featured_only && !row.featured {
+        return false;
+    }
+    if let Some(required) = filter.orientation() {
+        if row.orientation != required.as_str() {
+            return false;
+        }
+    }
+    if !filter.album_slugs.is_empty() {
+        let Some(slug) = parse_album_slug(&row.album_slug) else {
+            return false;
+        };
+        if !filter
+            .album_slugs
+            .iter()
+            .filter_map(|s| parse_album_slug(s))
+            .any(|s| s == slug)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn photo_rotation_allowed(source: &WallpaperSource, explicit: bool, photo_runtime: bool) -> bool {
     matches!(source, WallpaperSource::PhotoApi)
         || (explicit && photo_runtime && matches!(source, WallpaperSource::Playlist { .. }))
@@ -779,14 +810,19 @@ async fn rotate_photo_targets(
         )
         .await;
         // Pick, decode and record under the lock, reading what other displays show now.
+        // Reload the *filter* here too, not just the on-screen ids: it may have changed
+        // during the refill await above, and picking with the stale pre-refill filter
+        // would show photos the user just filtered out.
         let _rotating = state.rotation_mutex.lock().await;
-        let (_, _, _, on_screen) = state.load_active_filter(None)?;
+        let (_, mut active_filter, _, on_screen) = state.load_active_filter(None)?;
+        active_filter.image_width = base_filter.image_width;
+        active_filter.required_orientation = base_filter.required_orientation.clone();
         for id in on_screen {
             if !displayed_ids.contains(&id) {
                 displayed_ids.push(id);
             }
         }
-        let mut item = pick_for_rotation(state, &base_filter, &displayed_ids, prefer_favorite)?;
+        let mut item = pick_for_rotation(state, &active_filter, &displayed_ids, prefer_favorite)?;
 
         let mut attempts = 0;
         while let Some(chosen) = item.take() {
@@ -800,14 +836,20 @@ async fn rotate_photo_targets(
                     displayed_ids.push(chosen.id.clone());
                     attempts += 1;
                     if attempts < MAX_DECODE_ATTEMPTS {
-                        item = state.rotation_candidate(&base_filter, &displayed_ids, false)?;
+                        item = state.rotation_candidate(&active_filter, &displayed_ids, false)?;
                     }
                     continue;
                 }
             };
             {
-                // Revalidate under the lock after the decode window: the photo may have been
-                // blacklisted, evicted, or assigned to another display meanwhile.
+                // Revalidate after the decode window against the current filter (reloaded
+                // here, before taking the DB lock — `load_active_filter` locks it itself):
+                // the photo may also have been filtered out meanwhile.
+                let (_, mut post_filter, _, _) = state.load_active_filter(None)?;
+                post_filter.image_width = active_filter.image_width;
+                post_filter.required_orientation = active_filter.required_orientation.clone();
+                active_filter = post_filter;
+                // ...and under the DB lock: blacklisted, evicted, or assigned elsewhere.
                 let mut conn = state.db.lock();
                 let blacklisted: bool = conn
                     .query_row(
@@ -818,7 +860,9 @@ async fn rotate_photo_targets(
                     .unwrap_or(false);
                 let eligible = get_cached_photo(&conn, &chosen.id)
                     .map_err(e)?
-                    .is_some_and(|row| row.file_present)
+                    .is_some_and(|row| {
+                        row.file_present && cached_row_matches_filter(&row, &active_filter)
+                    })
                     && !blacklisted
                     && !current_photo_by_monitor(&conn, &state.app_data_dir)
                         .map_err(e)?
@@ -834,7 +878,7 @@ async fn rotate_photo_targets(
                     displayed_ids.push(chosen.id.clone());
                     attempts += 1;
                     if attempts < MAX_DECODE_ATTEMPTS {
-                        item = state.rotation_candidate(&base_filter, &displayed_ids, false)?;
+                        item = state.rotation_candidate(&active_filter, &displayed_ids, false)?;
                     }
                     continue;
                 }
@@ -848,7 +892,7 @@ async fn rotate_photo_targets(
         refill_needed |= needs_deck_refill(
             &state.db.lock(),
             &state.app_data_dir,
-            &base_filter,
+            &active_filter,
             &displayed_ids,
             QUEUE_REFILL_THRESHOLD,
             QUEUE_TARGET_UNUSED,
@@ -1014,6 +1058,16 @@ pub async fn photo_retry_now(
     trigger_refill(&app, &state, true, true).await
 }
 
+/// Resets `is_refilling` on drop, so a panic/aborted refill task cannot leave the status
+/// stuck on "refilling" — the manual store after the await was skipped on unwind.
+struct RefillingGuard(Arc<AtomicBool>);
+
+impl Drop for RefillingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Body of [`photo_trigger_refill`] (callable without a `State` guard).
 /// `wait` = explicit user request: queue behind a running refill instead of silently
 /// dropping the request (background callers coalesce with `try_lock`).
@@ -1032,6 +1086,7 @@ pub(crate) async fn trigger_refill(
         }
     };
     state.is_refilling.store(true, Ordering::Relaxed);
+    let refilling_guard = RefillingGuard(Arc::clone(&state.is_refilling));
     state.emit_status(app);
 
     let res = async {
@@ -1068,7 +1123,9 @@ pub(crate) async fn trigger_refill(
     }
     .await;
 
-    state.is_refilling.store(false, Ordering::Relaxed);
+    // Drop before emitting, so the emitted status already reports `is_refilling = false`
+    // (on unwind the guard still resets the flag, just without an emit).
+    drop(refilling_guard);
     state.emit_status(app);
     if res.is_ok() {
         show_photos_on_empty_displays(app);
@@ -1227,6 +1284,23 @@ pub async fn photo_add_album(
     })
 }
 
+/// Canonical album slug for toggle/remove: the slug is normalized with the same parser the
+/// add path uses (URLs, case, whitespace), never matched verbatim.
+fn canonical_album_slug(input: &str) -> Result<String, String> {
+    parse_album_slug(input).ok_or_else(|| "Invalid album slug".to_string())
+}
+
+/// Whether a saved album row exists for `slug` (the core enable/remove helpers ignore
+/// rows-affected, so "no such album" must be detected by the caller).
+fn saved_album_exists(conn: &Connection, slug: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM saved_albums WHERE album_slug = ?1)",
+        rusqlite::params![slug],
+        |r| r.get(0),
+    )
+    .map_err(e)
+}
+
 /// `photo_list_albums`: the saved albums, oldest first.
 #[tauri::command]
 pub async fn photo_list_albums(
@@ -1234,7 +1308,23 @@ pub async fn photo_list_albums(
 ) -> Result<Vec<SavedAlbum>, String> {
     let conn = state.db.lock();
     let rows = list_saved_albums(&conn).map_err(e)?;
-    Ok(rows.iter().map(SavedAlbum::from).collect())
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let mut album = SavedAlbum::from(row);
+            // Canonicalize on read: legacy rows may carry a verbatim (even hostile)
+            // `album_url`; rebuild it from the canonical slug instead of returning the
+            // stored value to a shell-open sink. Unparseable slugs get no URL at all.
+            match parse_album_slug(&row.album_slug) {
+                Some(slug) => {
+                    album.album_url = format!("https://iantruongphotography.com/album/{slug}");
+                    album.album_slug = slug;
+                }
+                None => album.album_url = String::new(),
+            }
+            album
+        })
+        .collect())
 }
 
 /// 6. `photo_toggle_album`
@@ -1245,9 +1335,13 @@ pub async fn photo_toggle_album(
     album_slug: String,
     enabled: bool,
 ) -> Result<(), String> {
+    let slug = canonical_album_slug(&album_slug)?;
     {
         let conn = state.db.lock();
-        set_album_enabled(&conn, &album_slug, enabled).map_err(e)?;
+        if !saved_album_exists(&conn, &slug)? {
+            return Err(format!("Album '{slug}' is not saved"));
+        }
+        set_album_enabled(&conn, &slug, enabled).map_err(e)?;
     }
     let _ = photo_trigger_refill(app, state).await;
     Ok(())
@@ -1260,9 +1354,13 @@ pub async fn photo_remove_album(
     state: State<'_, PhotoServiceState>,
     album_slug: String,
 ) -> Result<(), String> {
+    let slug = canonical_album_slug(&album_slug)?;
     {
         let conn = state.db.lock();
-        remove_saved_album(&conn, &album_slug).map_err(e)?;
+        if !saved_album_exists(&conn, &slug)? {
+            return Err(format!("Album '{slug}' is not saved"));
+        }
+        remove_saved_album(&conn, &slug).map_err(e)?;
     }
     state.emit_status(&app);
     Ok(())
@@ -1328,6 +1426,24 @@ pub async fn photo_apply_favorite(
         if !still_available {
             return Err("This favorite is no longer available on disk".into());
         }
+        // Re-checked in this transaction (after the decode window): a photo another
+        // display is currently showing must not be silently stolen by this apply.
+        use rusqlite::OptionalExtension as _;
+        let assigned_elsewhere: String = tx
+            .query_row(
+                "SELECT monitor_id FROM monitor_assignments
+                 WHERE current_photo_id = ?1 AND monitor_id != ?2 LIMIT 1",
+                rusqlite::params![photo_id, monitor_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(e)?
+            .unwrap_or_default();
+        if !assigned_elsewhere.is_empty() {
+            return Err(format!(
+                "This favorite is already showing on another display ({assigned_elsewhere})"
+            ));
+        }
         crate::db::set_monitor_source(&tx, &monitor_id, &WallpaperSource::PhotoApi)?;
         mark_photo_shown_in_transaction(&tx, &photo_id).map_err(e)?;
         assign_photo_to_monitor(&tx, &monitor_id, &photo_id).map_err(e)?;
@@ -1365,19 +1481,31 @@ pub async fn photo_blacklist_and_skip(
     }
 
     for mid in affected_monitors {
+        // Generation of the runtime still showing the blacklisted photo, captured before
+        // the replacement attempt; used to avoid clobbering a newer apply below.
+        let generation_before = app
+            .try_state::<AppState>()
+            .and_then(|s| s.host.monitor(&mid).map(|rt| rt.generation));
         if photo_rotate_next(app.clone(), state.clone(), Some(mid.clone()))
             .await
             .is_err()
         {
             // No replacement arrived: clear the host runtime so the blacklisted photo is
-            // not left on screen.
+            // not left on screen — but only under this monitor's apply lock and only if the
+            // runtime is still the one captured above. A user apply that landed in the
+            // meantime (newer generation) must not be clobbered to `None`.
             if let Some(app_state) = app.try_state::<AppState>() {
-                app_state.host.set_runtime(
-                    &mid,
-                    crate::host::ActiveRuntime::None,
-                    crate::models::UniversalAdjustments::default(),
-                    false,
-                );
+                let _apply = lock_monitor_apply(&mid).await;
+                let unchanged = generation_before.is_some()
+                    && app_state.host.monitor(&mid).map(|rt| rt.generation) == generation_before;
+                if unchanged {
+                    app_state.host.set_runtime(
+                        &mid,
+                        crate::host::ActiveRuntime::None,
+                        crate::models::UniversalAdjustments::default(),
+                        false,
+                    );
+                }
             }
         }
     }
@@ -1393,6 +1521,9 @@ pub async fn photo_set_cache_limit(
     state: State<'_, PhotoServiceState>,
     max_bytes: u64,
 ) -> Result<(), String> {
+    // Clamp once here: `save_max_cache_bytes` clamps for the DB, but the in-memory settings
+    // mirror and the eviction below used the raw value, diverging from the stored budget.
+    let max_bytes = truongpaper_core::clamp_max_cache_bytes(max_bytes);
     let displayed_ids = {
         let conn = state.db.lock();
         save_max_cache_bytes(&conn, max_bytes).map_err(e)?;
@@ -1426,9 +1557,27 @@ pub async fn photo_clear_cache(
     };
 
     for (id, full_path) in files_to_remove {
+        // Re-check under the DB lock immediately before deleting: the initial plan is
+        // stale by now if the photo was favorited or assigned to a display meanwhile.
+        // Claiming `file_present = 0` in the same guarded UPDATE makes check-and-claim
+        // atomic against `photo_set_favorite`/assignment writers (both need this lock and
+        // an evicted row is no longer a rotation candidate). Only claimed rows lose files.
+        let claimed = {
+            let conn = state.db.lock();
+            conn.execute(
+                "UPDATE photos_cache SET file_present = 0
+                 WHERE id = ?1 AND file_present = 1 AND is_favorite = 0
+                   AND id NOT IN (SELECT current_photo_id FROM monitor_assignments
+                                  WHERE current_photo_id IS NOT NULL)",
+                rusqlite::params![id],
+            )
+            .map_err(e)?
+                > 0
+        };
+        if !claimed {
+            continue;
+        }
         let _ = tokio::task::spawn_blocking(move || remove_cached_photo_files(&full_path)).await;
-        let conn = state.db.lock();
-        let _ = mark_file_evicted(&conn, &id);
     }
 
     state.emit_status(&app);

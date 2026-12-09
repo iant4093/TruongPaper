@@ -71,7 +71,54 @@ pub fn find_default_steam_roots() -> Vec<PathBuf> {
 /// Parses the text of `steamapps/libraryfolders.vdf` and returns every library root path in
 /// numeric key order. Handles the modern format (`"0" { "path" "..." ... }`) and the legacy
 /// format (`"1" "D:\\SteamLibrary"`). Invalid input yields an empty list.
+/// Maximum VDF nesting accepted before parsing: the recursive parser has no depth
+/// limit of its own, so a deeply nested document could overflow the stack.
+const MAX_VDF_DEPTH: usize = 32;
+
+/// Lexical brace-depth scan (string/comment aware); `None` when nesting exceeds the cap.
+fn vdf_within_depth_limit(vdf_text: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = vdf_text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '/' if chars.peek() == Some(&'/') => {
+                // Line comment: skip to newline.
+                for c2 in chars.by_ref() {
+                    if c2 == '\n' {
+                        break;
+                    }
+                }
+            }
+            '{' => {
+                depth += 1;
+                if depth > MAX_VDF_DEPTH {
+                    return false;
+                }
+            }
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
+}
+
 pub fn parse_library_folders_vdf(vdf_text: &str) -> Vec<PathBuf> {
+    if !vdf_within_depth_limit(vdf_text) {
+        return Vec::new();
+    }
     let Ok(vdf) = keyvalues_parser::parse(vdf_text) else {
         return Vec::new();
     };
@@ -117,6 +164,18 @@ pub fn library_key(path: &Path) -> String {
     }
 }
 
+/// Reads a text file only if its actual contents fit `cap_bytes` (reads at most cap+1
+/// bytes, so a file growing between stat and read cannot exceed the cap).
+pub(crate) fn read_text_file_capped(path: &Path, cap_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    file.take(cap_bytes.saturating_add(1))
+        .read_to_string(&mut buf)
+        .ok()?;
+    (buf.len() as u64 <= cap_bytes).then_some(buf)
+}
+
 pub fn discover_all_steam_libraries() -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut libraries = Vec::new();
@@ -126,11 +185,10 @@ pub fn discover_all_steam_libraries() -> Vec<PathBuf> {
             libraries.push(root.clone());
         }
         let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
-        // Bounded read: a planted/huge VDF must not consume unbounded memory per discovery.
-        let vdf_text = std::fs::metadata(&vdf_path)
-            .ok()
-            .filter(|m| m.is_file() && m.len() <= 5 * 1024 * 1024)
-            .and_then(|_| std::fs::read_to_string(&vdf_path).ok());
+        // Bounded read: a planted/huge VDF must not consume unbounded memory per
+        // discovery. The cap is enforced on bytes actually read (take), not on a
+        // stat taken before the read, which a growing file could race past.
+        let vdf_text = read_text_file_capped(&vdf_path, 5 * 1024 * 1024);
         if let Some(vdf_text) = vdf_text {
             for lib_path in parse_library_folders_vdf(&vdf_text) {
                 if lib_path.is_dir() && seen.insert(library_key(&lib_path)) {
@@ -195,10 +253,15 @@ pub fn scan_workshop_roots(roots: &[PathBuf]) -> Vec<DiscoveredWorkshopWallpaper
             continue;
         };
         for entry in entries.flatten() {
-            let dir_path = entry.path();
-            if !dir_path.is_dir() {
+            // DirEntry::file_type does not follow links: a symlinked item folder would
+            // otherwise index content outside the scanned root.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() || !kind.is_dir() {
                 continue;
             }
+            let dir_path = entry.path();
             let folder_name = entry.file_name().to_string_lossy().into_owned();
             if let Some(found) = read_item_dir(&dir_path, &folder_name) {
                 by_workshop_id.insert(folder_name, found);
@@ -212,13 +275,8 @@ pub fn scan_workshop_roots(roots: &[PathBuf]) -> Vec<DiscoveredWorkshopWallpaper
 /// Reads `<dir>/project.json` into a discovered wallpaper whose id is `workshop:<folder_name>`.
 pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWorkshopWallpaper> {
     let project_path = dir_path.join("project.json");
-    let meta = std::fs::metadata(&project_path).ok()?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 {
-        return None;
-    }
-    let Ok(raw_json) = std::fs::read_to_string(&project_path) else {
-        return None;
-    };
+    // Bounded by bytes actually read (cap+1), not a prior stat a growing file races past.
+    let raw_json = read_text_file_capped(&project_path, 1024 * 1024)?;
     // Workshop files may start with a UTF-8 BOM.
     let Ok(project_json) =
         serde_json::from_str::<serde_json::Value>(raw_json.trim_start_matches('\u{feff}'))
@@ -378,26 +436,67 @@ impl PathDebouncer {
     }
 }
 
-/// Watches `roots` recursively (missing directories are skipped) and sends every changed
-/// `project.json` path on `changed_tx`, debounced by path. Keep the returned watcher alive to
-/// keep watching.
+/// How often the watcher thread retries roots that did not exist (or could not be
+/// watched) at spawn, so libraries/content folders created later get watched too.
+const WATCH_RETRY_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Watches `roots` recursively and sends every changed `project.json` path on
+/// `changed_tx`, debounced by path. Roots missing at spawn are retried periodically
+/// by the watcher thread (a Steam library created after launch still gets watched).
+/// Keep the returned watcher alive to keep watching; dropping `changed_tx`'s receiver
+/// ends the thread (and the real watcher it owns).
 pub fn spawn_workshop_watcher(
     roots: &[PathBuf],
     changed_tx: mpsc::UnboundedSender<PathBuf>,
 ) -> anyhow::Result<RecommendedWatcher> {
     let (raw_tx, raw_rx) = std::sync::mpsc::channel::<PathBuf>();
+    let roots = roots.to_vec();
+    // The real watcher lives on the debounce thread: only that thread can call
+    // `watch(&mut self)` for the periodic retry, and `RecommendedWatcher` cannot be
+    // shared back out. The returned watcher is a keep-alive token for callers.
+    let mut watcher = RecommendedWatcher::new(
+        move |res: Result<Event, notify::Error>| {
+            if let Ok(event) = res {
+                for path in workshop_event_paths(&event) {
+                    let _ = raw_tx.send(path);
+                }
+            }
+        },
+        Config::default(),
+    )?;
     std::thread::spawn(move || {
         let mut debouncer = PathDebouncer::default();
+        let mut unwatched: Vec<PathBuf> = roots;
+        let mut next_retry = Instant::now();
         loop {
+            // Watch any root that has appeared since the last attempt.
+            if Instant::now() >= next_retry {
+                next_retry = Instant::now() + WATCH_RETRY_INTERVAL;
+                let mut still_unwatched = Vec::new();
+                for dir in unwatched.drain(..) {
+                    if dir.is_dir() {
+                        match watcher.watch(&dir, RecursiveMode::Recursive) {
+                            Ok(()) => {}
+                            Err(err) => {
+                                tracing::warn!("failed to watch {}: {err}", dir.display());
+                                still_unwatched.push(dir);
+                            }
+                        }
+                    } else {
+                        still_unwatched.push(dir);
+                    }
+                }
+                unwatched = still_unwatched;
+            }
+            let retry_wait = next_retry.saturating_duration_since(Instant::now());
             let wait = debouncer
                 .next_deadline()
-                .map(|d| d.saturating_duration_since(Instant::now()));
-            let received = match wait {
-                Some(wait) => raw_rx.recv_timeout(wait),
-                None => raw_rx
-                    .recv()
-                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
-            };
+                .map(|d| d.saturating_duration_since(Instant::now()))
+                .map_or(retry_wait, |d| d.min(retry_wait));
+            let received = raw_rx.recv_timeout(
+                wait.min(Duration::from_secs(1))
+                    .max(Duration::from_millis(1)),
+            );
             match received {
                 Ok(path) => debouncer.push(path, Instant::now()),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -410,23 +509,8 @@ pub fn spawn_workshop_watcher(
             }
         }
     });
-    let mut watcher = RecommendedWatcher::new(
-        move |res: Result<Event, notify::Error>| {
-            if let Ok(event) = res {
-                for path in workshop_event_paths(&event) {
-                    let _ = raw_tx.send(path);
-                }
-            }
-        },
-        Config::default(),
-    )?;
-
-    for dir in roots.iter().filter(|d| d.is_dir()) {
-        if let Err(err) = watcher.watch(dir, RecursiveMode::Recursive) {
-            tracing::warn!("failed to watch {}: {err}", dir.display());
-        }
-    }
-    Ok(watcher)
+    // Keep-alive token: the working watcher is owned by the thread above.
+    Ok(RecommendedWatcher::new(|_| {}, Config::default())?)
 }
 
 /// Watches every local `steamapps/workshop/content/431960` folder.

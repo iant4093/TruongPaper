@@ -78,13 +78,11 @@ pub fn handle_wpe_protocol_request<V: WpeAssetSource + ?Sized>(
             .header(header::CONTENT_LENGTH, "0")
             .body(Cow::Borrowed(&b""[..]))
             .expect("static 204 response headers are valid"),
-        http::Method::GET => serve(vfs, &request),
-        http::Method::HEAD => {
-            let mut served = serve(vfs, &request);
-            *served.body_mut() = Cow::Borrowed(&b""[..]);
-            served
-        }
-        _ => error_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed"),
+        http::Method::GET => serve(vfs, &request, true),
+        // HEAD answers from the same stat/range logic (status + headers identical
+        // to GET) but `serve` skips reading the body bytes entirely.
+        http::Method::HEAD => serve(vfs, &request, false),
+        _ => error_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed", true),
     };
     if let Some(origin) = origin {
         let headers = response.headers_mut();
@@ -111,7 +109,10 @@ pub fn allowed_origin(origin: &str) -> Option<&'static str> {
 fn serve<V: WpeAssetSource + ?Sized>(
     vfs: &V,
     request: &Request<Vec<u8>>,
+    include_body: bool,
 ) -> Response<Cow<'static, [u8]>> {
+    // HEAD: error bodies are suppressed too (headers are unaffected).
+    let err = |status: StatusCode, body: &'static [u8]| error_response(status, body, include_body);
     let uri_path = percent_encoding::percent_decode_str(request.uri().path())
         .decode_utf8_lossy()
         .into_owned();
@@ -120,18 +121,18 @@ fn serve<V: WpeAssetSource + ?Sized>(
     // of whether the backing source sanitizes on its own.
     let rel_path = match WallpaperVfs::sanitize_virtual_path(&uri_path) {
         Ok(p) => p,
-        Err(_) => return error_response(StatusCode::FORBIDDEN, b"Forbidden"),
+        Err(_) => return err(StatusCode::FORBIDDEN, b"Forbidden"),
     };
     if rel_path.is_empty() {
-        return error_response(StatusCode::NOT_FOUND, b"Not Found");
+        return err(StatusCode::NOT_FOUND, b"Not Found");
     }
 
     let asset = match vfs.open_asset(&rel_path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            return error_response(StatusCode::FORBIDDEN, b"Forbidden");
+            return err(StatusCode::FORBIDDEN, b"Forbidden");
         }
-        Err(_) => return error_response(StatusCode::NOT_FOUND, b"Not Found"),
+        Err(_) => return err(StatusCode::NOT_FOUND, b"Not Found"),
     };
 
     let total_len = asset.size();
@@ -146,8 +147,13 @@ fn serve<V: WpeAssetSource + ?Sized>(
         if let Some((start, end)) = parse_http_byte_range(range_val, total_len) {
             let end = end.min(start.saturating_add(MAX_RESPONSE_CHUNK - 1));
             let chunk_len = end - start + 1;
-            let Ok(slice) = asset.read(start..end + 1) else {
-                return error_response(StatusCode::NOT_FOUND, b"Not Found");
+            let body: Cow<'static, [u8]> = if include_body {
+                let Ok(slice) = asset.read(start..end + 1) else {
+                    return err(StatusCode::NOT_FOUND, b"Not Found");
+                };
+                Cow::Owned(slice)
+            } else {
+                Cow::Borrowed(&b""[..])
             };
             return Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
@@ -158,7 +164,7 @@ fn serve<V: WpeAssetSource + ?Sized>(
                     header::CONTENT_RANGE,
                     format!("bytes {start}-{end}/{total_len}"),
                 )
-                .body(Cow::Owned(slice))
+                .body(body)
                 .expect("static 206 response headers are valid");
         }
         if is_well_formed_byte_range(range_val) {
@@ -178,38 +184,57 @@ fn serve<V: WpeAssetSource + ?Sized>(
         // Too large to hold in memory: answer with the first chunk and let the player
         // continue with `Range` requests.
         let end = MAX_RESPONSE_CHUNK - 1;
-        let Ok(slice) = asset.read(0..end + 1) else {
-            return error_response(StatusCode::NOT_FOUND, b"Not Found");
+        let (chunk_len, body): (usize, Cow<'static, [u8]>) = if include_body {
+            let Ok(slice) = asset.read(0..end + 1) else {
+                return err(StatusCode::NOT_FOUND, b"Not Found");
+            };
+            let len = slice.len();
+            (len, Cow::Owned(slice))
+        } else {
+            (end + 1, Cow::Borrowed(&b""[..]))
         };
         return Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_TYPE, mime)
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, slice.len().to_string())
+            .header(header::CONTENT_LENGTH, chunk_len.to_string())
             .header(header::CONTENT_RANGE, format!("bytes 0-{end}/{total_len}"))
-            .body(Cow::Owned(slice))
+            .body(body)
             .expect("static 206 response headers are valid");
     }
     if !is_media && total_len > MAX_FULL_RESPONSE {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, b"Payload Too Large");
+        return err(StatusCode::PAYLOAD_TOO_LARGE, b"Payload Too Large");
     }
-    let Ok(bytes) = asset.read(0..total_len) else {
-        return error_response(StatusCode::NOT_FOUND, b"Not Found");
+    let body: Cow<'static, [u8]> = if include_body {
+        let Ok(bytes) = asset.read(0..total_len) else {
+            return err(StatusCode::NOT_FOUND, b"Not Found");
+        };
+        Cow::Owned(bytes)
+    } else {
+        Cow::Borrowed(&b""[..])
     };
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, total_len.to_string())
-        .body(Cow::Owned(bytes))
+        .body(body)
         .expect("static 200 response headers are valid")
 }
 
-fn error_response(status: StatusCode, body: &'static [u8]) -> Response<Cow<'static, [u8]>> {
+fn error_response(
+    status: StatusCode,
+    body: &'static [u8],
+    include_body: bool,
+) -> Response<Cow<'static, [u8]>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Cow::Borrowed(body))
+        .body(if include_body {
+            Cow::Borrowed(body)
+        } else {
+            Cow::Borrowed(&b""[..])
+        })
         .expect("static error response headers are valid")
 }
 
@@ -231,10 +256,22 @@ fn is_well_formed_byte_range(header_val: &str) -> bool {
         return false;
     }
     // RFC 9110 14.1.1: `last-pos < first-pos` makes the range invalid (ignored), not unsatisfiable.
-    match (start.parse::<u128>(), end.parse::<u128>()) {
-        (Ok(s), Ok(e)) => s <= e,
-        _ => true,
+    // Compare as decimal strings (by length, then lexicographically) so values beyond
+    // u128/usize still classify correctly instead of falling back to "well-formed".
+    // Open-ended (`bytes=10-`) and suffix (`bytes=-5`) forms have no pair to compare.
+    if start.is_empty() || end.is_empty() {
+        return true;
     }
+    fn norm_digits(s: &str) -> &str {
+        let t = s.trim_start_matches('0');
+        if t.is_empty() {
+            "0"
+        } else {
+            t
+        }
+    }
+    let (s, e) = (norm_digits(start), norm_digits(end));
+    s.len() < e.len() || (s.len() == e.len() && s <= e)
 }
 
 /// Maps a file extension to the `Content-Type` served over `wpe://`.
@@ -388,6 +425,54 @@ mod tests {
         let empty = handle_wpe_protocol_request(&sample(), req("/empty.bin", Some("bytes=0-")));
         assert_eq!(empty.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert_eq!(hdr(&empty, header::CONTENT_RANGE), "bytes */0");
+    }
+
+    #[test]
+    fn overflow_range_end_and_suffix_clamp_to_206_not_416() {
+        let huge = "9999999999999999999999999999999999999999";
+        for r in [
+            format!("bytes=0-{huge}"),
+            format!("bytes=-{huge}"),
+            format!("bytes=8-{huge}"),
+        ] {
+            let res = handle_wpe_protocol_request(&sample(), req("/video.mp4", Some(&r)));
+            assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT, "{r}");
+        }
+        let clamped = handle_wpe_protocol_request(
+            &sample(),
+            req("/video.mp4", Some(&format!("bytes=8-{huge}"))),
+        );
+        assert_eq!(hdr(&clamped, header::CONTENT_RANGE), "bytes 8-9/10");
+        assert_eq!(clamped.body().as_ref(), b"89");
+    }
+
+    #[test]
+    fn head_returns_get_headers_without_body() {
+        let head_req = |path: &str, range: Option<&str>| {
+            let mut b = Request::builder()
+                .method("HEAD")
+                .uri(format!("wpe://localhost{path}"));
+            if let Some(r) = range {
+                b = b.header(header::RANGE, r);
+            }
+            b.body(Vec::new()).unwrap()
+        };
+        // Full HEAD: same status/headers as GET, empty body.
+        let res = handle_wpe_protocol_request(&sample(), head_req("/video.mp4", None));
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(hdr(&res, header::CONTENT_LENGTH), "10");
+        assert_eq!(hdr(&res, header::CONTENT_TYPE), "video/mp4");
+        assert!(res.body().is_empty());
+        // Range HEAD: 206 headers describe the chunk GET would have returned.
+        let res = handle_wpe_protocol_request(&sample(), head_req("/video.mp4", Some("bytes=2-5")));
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(hdr(&res, header::CONTENT_RANGE), "bytes 2-5/10");
+        assert_eq!(hdr(&res, header::CONTENT_LENGTH), "4");
+        assert!(res.body().is_empty());
+        // Missing HEAD: 404 with an empty (but header-identical) body.
+        let res = handle_wpe_protocol_request(&sample(), head_req("/nope.mp4", None));
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert!(res.body().is_empty());
     }
 
     #[test]

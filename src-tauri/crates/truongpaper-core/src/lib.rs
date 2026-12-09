@@ -440,15 +440,101 @@ pub fn open_and_initialize_db(db_path: &Path) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+/// Upper bound for a non-zero rotation interval (24 h, the UI's largest preset). `0` keeps
+/// its "never (manual only)" meaning; anything larger is clamped so a stored/IPC value
+/// cannot overflow the scheduler's `checked_add` and silently never rotate.
+pub const MAX_ROTATION_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
+
+/// Clamps a rotation interval: `0` preserved, everything else capped at
+/// [`MAX_ROTATION_INTERVAL_SECONDS`].
+pub fn clamp_rotation_interval_seconds(seconds: u64) -> u64 {
+    if seconds == 0 {
+        0
+    } else {
+        seconds.min(MAX_ROTATION_INTERVAL_SECONDS)
+    }
+}
+
+fn de_rotation_interval<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_rotation_interval_seconds(u64::deserialize(
+        deserializer,
+    )?))
+}
+
+fn de_max_cache_bytes<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(clamp_max_cache_bytes(u64::deserialize(deserializer)?))
+}
+
+/// Most per-monitor caption entries retained (realistic display counts are single digits).
+pub const MAX_PHOTO_CAPTION_MONITORS: usize = 64;
+/// Longest monitor id retained in `photo_caption_by_monitor`.
+pub const MAX_PHOTO_CAPTION_KEY_CHARS: usize = 256;
+
+/// Drops caption entries with empty/overlong/control-character keys and any beyond
+/// [`MAX_PHOTO_CAPTION_MONITORS`], so an unbounded stored map cannot grow without limit.
+pub fn sanitize_photo_caption_by_monitor(
+    map: std::collections::BTreeMap<String, PhotoCaptionParts>,
+) -> std::collections::BTreeMap<String, PhotoCaptionParts> {
+    map.into_iter()
+        .filter(|(k, _)| {
+            !k.is_empty()
+                && k.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
+                && !k.chars().any(char::is_control)
+        })
+        .take(MAX_PHOTO_CAPTION_MONITORS)
+        .collect()
+}
+
+fn de_photo_caption_by_monitor<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, PhotoCaptionParts>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Visitor;
+    struct CappedMap;
+    impl<'de> Visitor<'de> for CappedMap {
+        type Value = std::collections::BTreeMap<String, PhotoCaptionParts>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of monitor id to caption parts")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut access: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut map = std::collections::BTreeMap::new();
+            while let Some((key, value)) = access.next_entry::<String, PhotoCaptionParts>()? {
+                if map.len() < MAX_PHOTO_CAPTION_MONITORS
+                    && !key.is_empty()
+                    && key.chars().count() <= MAX_PHOTO_CAPTION_KEY_CHARS
+                    && !key.chars().any(char::is_control)
+                {
+                    map.insert(key, value);
+                }
+            }
+            Ok(map)
+        }
+    }
+    deserializer.deserialize_map(CappedMap)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(deserialize_with = "de_rotation_interval")]
     pub rotation_interval_seconds: u64,
     pub transition_type: String,
     pub transition_duration_seconds: f32,
     pub skip_mismatched_orientation: bool,
     pub default_fit_mode: String,
     pub exhaustion_auto_reset: bool,
+    #[serde(deserialize_with = "de_max_cache_bytes")]
     pub max_photo_cache_bytes: u64,
     pub fps_cap: serde_json::Value,
     pub quality_preset: String,
@@ -492,7 +578,7 @@ pub struct AppSettings {
     pub photo_show_exif: bool,
     /// Photo caption per display (`monitor id -> parts`). A display without an entry uses
     /// `photo_show_time` / `photo_show_album` / `photo_show_exif`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_photo_caption_by_monitor")]
     pub photo_caption_by_monitor: std::collections::BTreeMap<String, PhotoCaptionParts>,
     /// Windows accent color while the primary display shows photos (with
     /// `adjust_windows_color` on): `""` leaves it alone, `"auto"` matches each photo, or a
@@ -583,6 +669,19 @@ impl Default for AppSettings {
             photo_caption_by_monitor: Default::default(),
             photo_scheme_color: String::new(),
         }
+    }
+}
+
+impl AppSettings {
+    /// Applies the core-owned bounds that deserialization also enforces, for values built
+    /// as struct literals (which bypass serde): rotation-interval cap, cache-budget clamp,
+    /// and the per-monitor caption caps.
+    pub fn sanitize(&mut self) {
+        self.rotation_interval_seconds =
+            clamp_rotation_interval_seconds(self.rotation_interval_seconds);
+        self.max_photo_cache_bytes = clamp_max_cache_bytes(self.max_photo_cache_bytes);
+        self.photo_caption_by_monitor =
+            sanitize_photo_caption_by_monitor(std::mem::take(&mut self.photo_caption_by_monitor));
     }
 }
 

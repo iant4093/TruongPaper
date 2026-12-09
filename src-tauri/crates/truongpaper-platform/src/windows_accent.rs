@@ -9,8 +9,13 @@
 
 use crate::accent::{abgr, accent_palette, accent_palette_bytes, argb};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
-use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, WPARAM,
+};
+use windows::Win32::System::Registry::{
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD,
+    RRF_RT_ANY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
@@ -58,23 +63,98 @@ fn set_binary(key: PCWSTR, name: PCWSTR, value: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Makes `rgb` the Windows accent color. Blocks for up to about a second while windows
-/// handle the broadcast; call it off the UI thread.
-pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
-    let palette = accent_palette(rgb);
-    // Disable "pick accent from my background automatically" FIRST and propagate failure:
-    // if it stays on, Windows may overwrite the accent below from its own wallpaper, so a
-    // partial color write would be a lie about what is pinned.
-    set_dword(DESKTOP_KEY, w!("AutoColorization"), 0)?;
-    set_binary(ACCENT_KEY, w!("AccentPalette"), &accent_palette_bytes(rgb))?;
-    set_dword(ACCENT_KEY, w!("AccentColorMenu"), abgr(rgb))?;
-    set_dword(ACCENT_KEY, w!("StartColorMenu"), abgr(palette[4]))?;
-    set_dword(DWM_KEY, w!("AccentColor"), abgr(rgb))?;
-    set_dword(DWM_KEY, w!("ColorizationColor"), argb(rgb, 0xC4))?;
-    set_dword(DWM_KEY, w!("ColorizationAfterglow"), argb(rgb, 0xC4))?;
+/// Previous raw value of one registry entry, snapshotted before any write so a
+/// failed `set_accent_color` can be rolled back best-effort.
+enum PrevValue {
+    Bytes(Vec<u8>),
+    Missing,
+    Unreadable,
+}
+
+fn snapshot_value(key: PCWSTR, name: PCWSTR) -> PrevValue {
+    let mut buf = vec![0u8; 512];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf`/`len` outlive the call; sizes are passed alongside.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            name,
+            RRF_RT_ANY,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    if status == ERROR_SUCCESS {
+        buf.truncate((len as usize).min(buf.len()));
+        PrevValue::Bytes(buf)
+    } else if status == ERROR_FILE_NOT_FOUND {
+        PrevValue::Missing
+    } else {
+        PrevValue::Unreadable
+    }
+}
+
+enum NewValue {
+    Dword(u32),
+    Binary(Vec<u8>),
+}
+
+struct AccentEntry {
+    key: PCWSTR,
+    name: PCWSTR,
+    value: NewValue,
+}
+
+impl AccentEntry {
+    fn write_new(&self) -> Result<(), String> {
+        match &self.value {
+            NewValue::Dword(v) => set_dword(self.key, self.name, *v),
+            NewValue::Binary(b) => set_binary(self.key, self.name, b),
+        }
+    }
+
+    /// Best-effort restore of this entry's previous value (errors logged, not fatal).
+    fn rollback(&self, prev: &PrevValue) {
+        let result = match prev {
+            PrevValue::Bytes(bytes) => match &self.value {
+                NewValue::Dword(_) if bytes.len() == 4 => set_dword(
+                    self.key,
+                    self.name,
+                    u32::from_le_bytes(bytes.try_into().unwrap()),
+                ),
+                _ => set_binary(self.key, self.name, bytes),
+            },
+            PrevValue::Missing => {
+                // SAFETY: plain registry value deletion by key/name constants.
+                let status = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, self.key, self.name) };
+                if status == ERROR_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(format!("registry delete failed ({})", status.0))
+                }
+            }
+            PrevValue::Unreadable => {
+                tracing::warn!(
+                    "accent rollback: previous value could not be read; leaving new value"
+                );
+                return;
+            }
+        };
+        if let Err(err) = result {
+            tracing::warn!("accent rollback failed for one registry value: {err}");
+        }
+    }
+}
+
+/// Broadcasts `WM_SETTINGCHANGE("ImmersiveColorSet")`. A zero return from
+/// `SendMessageTimeoutW` is a failure/timeout and is propagated, not discarded.
+fn broadcast_setting_change() -> Result<(), String> {
     let topic = w!("ImmersiveColorSet");
+    let mut result: usize = 0;
     // SAFETY: broadcast with a static, NUL-terminated string; hung windows are skipped.
-    unsafe {
+    let ret = unsafe {
         SendMessageTimeoutW(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,
@@ -82,8 +162,82 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
             LPARAM(topic.as_ptr() as isize),
             SMTO_ABORTIFHUNG,
             500,
-            None,
-        );
+            Some(&mut result as *mut usize),
+        )
+    };
+    if ret.0 == 0 {
+        // SAFETY: reads the error set by the failed call above.
+        let error = unsafe { GetLastError() }.0;
+        return Err(format!(
+            "WM_SETTINGCHANGE broadcast failed (result {result}, GetLastError {error})"
+        ));
+    }
+    Ok(())
+}
+
+/// Makes `rgb` the Windows accent color. Blocks for up to about a second while windows
+/// handle the broadcast; call it off the UI thread.
+///
+/// All previous registry values are snapshotted first; if any write (or the
+/// broadcast) fails, the touched values are rolled back best-effort before the
+/// error is returned, so the user's accent is never left half-updated.
+pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
+    let palette = accent_palette(rgb);
+    // Disable "pick accent from my background automatically" FIRST and propagate failure:
+    // if it stays on, Windows may overwrite the accent below from its own wallpaper, so a
+    // partial color write would be a lie about what is pinned.
+    let entries = vec![
+        AccentEntry {
+            key: DESKTOP_KEY,
+            name: w!("AutoColorization"),
+            value: NewValue::Dword(0),
+        },
+        AccentEntry {
+            key: ACCENT_KEY,
+            name: w!("AccentPalette"),
+            value: NewValue::Binary(accent_palette_bytes(rgb).to_vec()),
+        },
+        AccentEntry {
+            key: ACCENT_KEY,
+            name: w!("AccentColorMenu"),
+            value: NewValue::Dword(abgr(rgb)),
+        },
+        AccentEntry {
+            key: ACCENT_KEY,
+            name: w!("StartColorMenu"),
+            value: NewValue::Dword(abgr(palette[4])),
+        },
+        AccentEntry {
+            key: DWM_KEY,
+            name: w!("AccentColor"),
+            value: NewValue::Dword(abgr(rgb)),
+        },
+        AccentEntry {
+            key: DWM_KEY,
+            name: w!("ColorizationColor"),
+            value: NewValue::Dword(argb(rgb, 0xC4)),
+        },
+        AccentEntry {
+            key: DWM_KEY,
+            name: w!("ColorizationAfterglow"),
+            value: NewValue::Dword(argb(rgb, 0xC4)),
+        },
+    ];
+    let previous: Vec<PrevValue> = entries
+        .iter()
+        .map(|e| snapshot_value(e.key, e.name))
+        .collect();
+    let attempt = || -> Result<(), String> {
+        for entry in &entries {
+            entry.write_new()?;
+        }
+        broadcast_setting_change()
+    };
+    if let Err(err) = attempt() {
+        for (entry, prev) in entries.iter().zip(&previous) {
+            entry.rollback(prev);
+        }
+        return Err(err);
     }
     Ok(())
 }

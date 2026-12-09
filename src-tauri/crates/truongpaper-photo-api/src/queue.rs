@@ -83,9 +83,10 @@ use truongpaper_core::{
     classify_candidate, count_eligible_in_deck, count_unused_in_queue,
     evict_old_cached_files_preserving_history_unlocked, invalidate_photo_deck, local_day,
     next_deck_candidates, now_ms, parse_album_slug, photo_deck_count, photo_deck_refreshed_at,
-    prune_other_width_decks, record_photo_download, reset_exhausted_filter_history,
-    set_cached_photo_shuffle_order, sync_photo_deck, update_deck_photo_dimensions,
-    upsert_cached_photo, CandidateStatus, DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
+    prune_other_width_decks, record_photo_download, refresh_cached_photo_metadata,
+    reset_exhausted_filter_history, set_cached_photo_shuffle_order, sync_photo_deck,
+    update_deck_photo_dimensions, upsert_cached_photo, CandidateStatus, DeckPhotoEntry,
+    NewCachedPhoto, Orientation, PhotoFilter,
 };
 
 /// Largest image the refill loop will accept. The API serves display-sized JPEGs (quality 92,
@@ -433,6 +434,16 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
         let mut all_ready = true;
         for cand in &candidates {
             if cand.already_on_disk {
+                // No download needed, but the cached row's album/featured metadata must
+                // still follow the freshly synced deck entry.
+                let conn = db.lock();
+                refresh_cached_photo_metadata(
+                    &conn,
+                    &cand.entry.id,
+                    &cand.entry.album_slug,
+                    &cand.entry.album_url,
+                    cand.entry.featured,
+                )?;
                 continue;
             }
             if downloads >= max_downloads {
@@ -578,6 +589,7 @@ async fn fetch_deck_entries<T: PhotoTransport>(
     let mut entries = Vec::new();
     for query in &queries {
         let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut finished = false;
         for _page in 0..MAX_PHOTO_LIST_PAGES {
             if !limiter.try_acquire() {
@@ -604,7 +616,9 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                     }
                     match page.next_cursor {
                         Some(next) if !next.is_empty() => {
-                            if cursor.as_deref() == Some(next.as_str()) {
+                            // Any repeated cursor (not just the immediately previous one)
+                            // means the server is cycling; bail instead of looping.
+                            if !seen_cursors.insert(next.clone()) {
                                 return Err(PhotoApiError::Rejected(
                                     "photo list pagination did not progress".into(),
                                 ));
@@ -619,6 +633,14 @@ async fn fetch_deck_entries<T: PhotoTransport>(
                 }
                 Err(PhotoApiError::EndpointNotFound) => return Ok(DeckFetch::Unsupported),
                 Err(PhotoApiError::NoPhotos) => {
+                    // NoPhotos is only a legitimate finish on the first page (empty pool).
+                    // On a later page the sync is incomplete: syncing the partial entries
+                    // would delete the un-fetched tail and stamp the deck fresh.
+                    if cursor.is_some() {
+                        return Err(PhotoApiError::Rejected(
+                            "photo list pagination ended early (incomplete sync)".into(),
+                        ));
+                    }
                     finished = true;
                     break;
                 }
@@ -689,9 +711,9 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         Ok(m) => m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64,
         Err(_) => false,
     };
-    if final_path.exists() && !reusable {
-        let _ = tokio::fs::remove_file(&final_path).await;
-    }
+    // A non-reusable leftover (zero-byte/oversized) is NOT deleted yet: it is only removed
+    // once a replacement download has been secured (just before the rename below), so a
+    // throttled/offline/rejected attempt leaves the previous file untouched.
     let mut did_download = false;
     if !reusable {
         // Take the token right before the request.
@@ -737,6 +759,11 @@ async fn download_and_cache_photo<T: PhotoTransport>(
             }
         };
 
+        // Replacement secured: now the non-reusable leftover may go (rename would replace
+        // it on Unix, but remove first so Windows rename semantics match too).
+        if !reusable && final_path.exists() {
+            let _ = tokio::fs::remove_file(&final_path).await;
+        }
         // Commit order: rename into place first, insert the DB row next, and only then evict
         // and charge the budgets — a failed rename/insert must neither burn a daily download
         // slot nor cost the user already-cached photos.
@@ -799,11 +826,13 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         }
     }
     // Evict after the commit: the new row is in place (and not itself evictable), and a
-    // failed eviction only leaves the cache temporarily over its limit.
+    // failed eviction only leaves the cache temporarily over its limit. Incoming bytes are
+    // 0 here: the row just inserted already counts toward the current total, so passing
+    // `on_disk_bytes` again would double-count it and evict one photo too many.
     if let Err(e) = evict_old_cached_files_preserving_history_unlocked(
         db,
         app_data_dir,
-        on_disk_bytes,
+        0,
         max_cache_bytes,
         currently_displayed_ids,
     ) {

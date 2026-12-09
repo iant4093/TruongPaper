@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Import link classification and Workshop preview dispatch.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
 const invokeMock = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({
@@ -11,6 +11,8 @@ vi.mock('@tauri-apps/api/core', () => ({
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
 
 import { WorkshopImport } from '../src/components/WorkshopImport';
+import { WorkshopBrowser } from '../src/components/WorkshopBrowser';
+import { PhotosApiView } from '../src/components/views/PhotosApiView';
 import { parseImportLink } from '../src/lib/importLinks';
 import { useAppStore } from '../src/store/useAppStore';
 
@@ -70,5 +72,46 @@ describe('<WorkshopImport />', () => {
     expect(evt.defaultPrevented).toBe(false);
     expect(invokeMock).not.toHaveBeenCalled();
     expect(useAppStore.getState().authModalOpen).toBe(false);
+  });
+
+  it('dispatches a pasted Workshop link submitted in Discover to the preview', async () => {
+    const item = { workshopId: '2841928371', title: 'Neon Rain City' };
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'steam_browse_workshop'
+        ? { items: [], page: 1, totalPages: 1, totalItems: 0, tagGroups: [] }
+        : cmd === 'steam_inspect_url'
+          ? item
+          : cmd === 'steam_guest_availability'
+            ? {}
+            : null);
+    render(<WorkshopBrowser />);
+    const input = await screen.findByRole('searchbox', { name: 'Search Steam Workshop' });
+    const pasted = 'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371';
+    // The paste itself (jsdom does not insert clipboard text, so set the
+    // resulting value the way a real paste would), then submit the form.
+    fireEvent.paste(input, { clipboardData: { getData: () => pasted } });
+    fireEvent.change(input, { target: { value: pasted } });
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock).toHaveBeenCalledWith('steam_inspect_url', { urlOrId: '2841928371' });
+    expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: '2841928371' });
+    expect(useAppStore.getState().authModalOpen).toBe(false);
+  });
+
+  it('dispatches a pasted album link submitted in Photography to addAlbum', async () => {
+    invokeMock.mockImplementation(async (cmd: string) =>
+      cmd === 'photo_add_album'
+        ? { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://iantruongphotography.com/album/cape-horn-11-7', isEnabled: true, addedAt: 1 }
+        : cmd === 'photo_list_albums'
+          ? []
+          : null);
+    render(<PhotosApiView />);
+    const input = screen.getByRole('textbox', { name: 'Ian Truong Photography album link or slug' });
+    const pasted = 'https://iantruongphotography.com/album/cape-horn-11-7';
+    fireEvent.paste(input, { clipboardData: { getData: () => pasted } });
+    fireEvent.change(input, { target: { value: pasted } });
+    await act(async () => { fireEvent.submit(input.closest('form')!); });
+    expect(invokeMock).toHaveBeenCalledWith('photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: undefined });
+    expect(useAppStore.getState().savedAlbums.map((a) => a.albumSlug)).toEqual(['cape-horn-11-7']);
+    expect((input as HTMLInputElement).value).toBe('');
   });
 });

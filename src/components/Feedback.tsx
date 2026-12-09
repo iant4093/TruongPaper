@@ -2,8 +2,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useModalFocus } from '../lib/useModalFocus';
-import { TOAST_ERROR_MS, TOAST_MS, toast, useFeedback, type Toast } from '../store/feedback';
-import { useAppStore } from '../store/useAppStore';
+import { TOAST_ERROR_MS, TOAST_MS, toast, useFeedback, type ConfirmRequest, type Toast } from '../store/feedback';
+import { useAppStore, type PendingUntrustedApplication } from '../store/useAppStore';
 
 /** At most this many toasts on screen; the rest wait their turn in the queue below. */
 const MAX_VISIBLE_TOASTS = 3;
@@ -36,14 +36,12 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
   );
 };
 
-const ConfirmDialog: React.FC = () => {
-  const request = useFeedback((s) => s.confirm);
+const ConfirmDialogContent: React.FC<{ request: ConfirmRequest }> = ({ request }) => {
   const answer = useFeedback((s) => s.answer);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   // Shared modal behaviour: focus moves to Cancel, Tab stays inside, Escape cancels, focus returns.
-  useModalFocus(!!request, dialogRef, () => answer(false), cancelRef);
-  if (!request) return null;
+  useModalFocus(true, dialogRef, () => answer(false), cancelRef);
   return (
     <div className="modal-backdrop" onClick={() => answer(false)}>
       <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title"
@@ -59,36 +57,56 @@ const ConfirmDialog: React.FC = () => {
   );
 };
 
+/** Keyed by request identity, so a replaced confirm dialog remounts and refocuses Cancel. */
+const ConfirmDialog: React.FC = () => {
+  const request = useFeedback((s) => s.confirm);
+  if (!request) return null;
+  return <ConfirmDialogContent key={request.id} request={request} />;
+};
+
 /**
  * Consent prompt for an Application wallpaper the store parked in
  * `pendingUntrustedApplication` (a direct apply the backend refused until trusted).
  * "Trust and run" records trust through the store and replays the apply; Cancel drops it.
  */
-export const UntrustedApplicationPrompt: React.FC = () => {
-  const pending = useAppStore((s) => s.pendingUntrustedApplication);
+const trustIdentity = (p: PendingUntrustedApplication): string =>
+  `${p.wallpaperId}|${p.monitorId}|${p.source.kind}|${'wallpaperId' in p.source ? p.source.wallpaperId : 'playlistId' in p.source ? p.source.playlistId : ''}`;
+
+const UntrustedApplicationPromptContent: React.FC<{
+  pending: PendingUntrustedApplication;
+  externalConfirming: boolean;
+  errorText: string | null;
+  onConfirmingChange: (pending: PendingUntrustedApplication | null) => void;
+  onError: (identity: string, message: string) => void;
+}> = ({ pending, externalConfirming, errorText, onConfirmingChange, onError }) => {
   const confirmTrust = useAppStore((s) => s.confirmApplicationTrust);
   const dismiss = useAppStore((s) => s.dismissUntrustedApplication);
-  const title = useAppStore((s) => {
-    const p = s.pendingUntrustedApplication;
-    return p ? s.wallpapers.find((w) => w.wallpaperId === p.wallpaperId)?.title : undefined;
-  });
+  const title = useAppStore((s) => s.wallpapers.find((w) => w.wallpaperId === pending.wallpaperId)?.title);
   const [confirming, setConfirming] = useState(false);
+  const busy = confirming || externalConfirming;
   const dialogRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => { setConfirming(false); }, [pending?.wallpaperId]);
-  useModalFocus(!!pending && !confirming, dialogRef, () => { if (!confirming) dismiss(); }, cancelRef);
-  if (!pending) return null;
+  // Modal focus stays armed while confirming: the prompt must not vanish or lose its
+  // place before the backend work it started has settled.
+  useModalFocus(true, dialogRef, () => { if (!busy) dismiss(); }, cancelRef);
   const name = title ?? 'Application wallpaper';
   const run = () => {
-    if (confirming) return;
+    if (busy) return;
     setConfirming(true);
+    // The store clears the pending slot as soon as confirming starts; reporting the
+    // pending apply up lets the wrapper keep this prompt mounted until it settles.
+    onConfirmingChange(pending);
     void confirmTrust(pending.wallpaperId)
       .then(() => toast.success(`Now showing ${name}`))
-      .catch((err) => toast.error(err, `Could not run ${name}`))
-      .finally(() => setConfirming(false));
+      .catch((err) => {
+        // Inline error too: the tray popover has no toast host, so a toast alone is invisible there.
+        onError(trustIdentity(pending), err instanceof Error ? err.message : String(err));
+        toast.error(err, `Could not run ${name}`);
+      })
+      .finally(() => { setConfirming(false); onConfirmingChange(null); });
   };
   return (
-    <div className="modal-backdrop" onClick={() => { if (!confirming) dismiss(); }}>
+    <div className="modal-backdrop" onClick={() => { if (!busy) dismiss(); }}>
       <div ref={dialogRef} className="panel confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="trust-title"
         aria-describedby="trust-message" onClick={(e) => e.stopPropagation()}>
         <h3 id="trust-title">Run “{name}”?</h3>
@@ -96,14 +114,38 @@ export const UntrustedApplicationPrompt: React.FC = () => {
           This Application wallpaper is a program and runs with your account’s access to your files.
           Only trust it if you got it from a source you trust. You’ll be asked again if the program changes.
         </p>
+        {errorText && <p role="alert" style={{ color: 'var(--danger-text)', fontSize: 12 }}>{errorText}</p>}
         <div className="confirm-actions">
-          <button type="button" ref={cancelRef} className="button" disabled={confirming} onClick={() => dismiss()}>Cancel</button>
-          <button type="button" className="button button-primary" disabled={confirming} onClick={run}>
-            {confirming ? 'Running…' : 'Trust and run'}
+          <button type="button" ref={cancelRef} className="button" disabled={busy} onClick={() => dismiss()}>Cancel</button>
+          <button type="button" className="button button-primary" disabled={busy} onClick={run}>
+            {busy ? 'Running…' : 'Trust and run'}
           </button>
         </div>
       </div>
     </div>
+  );
+};
+
+export const UntrustedApplicationPrompt: React.FC = () => {
+  const pending = useAppStore((s) => s.pendingUntrustedApplication);
+  const confirmOpen = useFeedback((s) => !!s.confirm);
+  // Kept while a confirm is in flight (the store clears its slot immediately), and the
+  // inline error outlives the prompt's unmount/remount across that gap.
+  const [confirmingPending, setConfirmingPending] = useState<PendingUntrustedApplication | null>(null);
+  const [error, setError] = useState<{ identity: string; message: string } | null>(null);
+  const displayed = pending ?? confirmingPending;
+  // One modal at a time: a generic confirm dialog takes priority and this prompt waits.
+  if (!displayed || confirmOpen) return null;
+  const identity = trustIdentity(displayed);
+  return (
+    <UntrustedApplicationPromptContent
+      key={identity}
+      pending={displayed}
+      externalConfirming={!!confirmingPending && trustIdentity(confirmingPending) === identity}
+      errorText={error?.identity === identity ? error.message : null}
+      onConfirmingChange={(next) => { setConfirmingPending(next); if (next) setError(null); }}
+      onError={(id, message) => setError({ identity: id, message })}
+    />
   );
 };
 
@@ -150,25 +192,40 @@ export const FeedbackHost: React.FC<{ floatingToasts?: boolean }> = ({ floatingT
 export const StatusBanner: React.FC = () => {
   const latest = useFeedback((s) => s.toasts[s.toasts.length - 1]);
   const dismiss = useFeedback((s) => s.dismiss);
+  // Each toast is shown here at most once: only an id newer than every id already shown
+  // may become the banner. When the newest is dismissed, its (older) predecessors in the
+  // store list must not resurrect with a fresh timer.
+  const maxShownRef = useRef(latest?.id ?? 0);
+  const [shownId, setShownId] = useState<number | null>(latest?.id ?? null);
   useEffect(() => {
-    if (!latest) return;
-    const timer = window.setTimeout(() => dismiss(latest.id),
-      latest.tone === 'error' ? TOAST_ERROR_MS : latest.undo ? TOAST_MS : STATUS_MS);
+    if (!latest) { setShownId(null); return; }
+    if (latest.id > maxShownRef.current) {
+      maxShownRef.current = latest.id;
+      setShownId(latest.id);
+    } else if (latest.id !== shownId) {
+      setShownId(null);
+    }
+  }, [latest, shownId]);
+  const shown = latest && latest.id === shownId ? latest : null;
+  useEffect(() => {
+    if (!shown) return;
+    const timer = window.setTimeout(() => dismiss(shown.id),
+      shown.tone === 'error' ? TOAST_ERROR_MS : shown.undo ? TOAST_MS : STATUS_MS);
     return () => window.clearTimeout(timer);
-  }, [latest, dismiss]);
+  }, [shown, dismiss]);
   return (
     <div className="status-banner-slot" aria-live="polite">
-      {latest && (
-        <div key={latest.id} className={`status-banner status-${latest.tone}`} role={latest.tone === 'error' ? 'alert' : 'status'}
-          title={latest.message}>
-          <span className="status-banner-text">{latest.message}</span>
-          {latest.undo && (
+      {shown && (
+        <div key={shown.id} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
+          title={shown.message}>
+          <span className="status-banner-text">{shown.message}</span>
+          {shown.undo && (
             <button type="button" className="status-banner-undo"
-              onClick={() => { const undo = latest.undo; dismiss(latest.id); void Promise.resolve(undo?.()).catch(() => {}); }}>
+              onClick={() => { const undo = shown.undo; dismiss(shown.id); void Promise.resolve(undo?.()).catch(() => {}); }}>
               Undo
             </button>
           )}
-          <button type="button" className="status-banner-close" aria-label="Dismiss message" onClick={() => dismiss(latest.id)}><X size={12} /></button>
+          <button type="button" className="status-banner-close" aria-label="Dismiss message" onClick={() => dismiss(shown.id)}><X size={12} /></button>
         </div>
       )}
     </div>

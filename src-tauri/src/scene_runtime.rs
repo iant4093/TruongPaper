@@ -41,6 +41,16 @@ pub fn cursor_screen_position(cursor_norm: [f32; 2], monitor_size: [f32; 2]) -> 
     [x * monitor_size[0], y * monitor_size[1]]
 }
 
+/// Boolean reading of a stringified script return (`"true"`/`"false"` or a number, the
+/// forms `apply_script_output` accepts for `visible`).
+fn slot_bool_value(value: &str) -> bool {
+    match value.trim().trim_matches('"') {
+        "true" => true,
+        "false" => false,
+        other => other.parse::<f32>().is_ok_and(|n| n != 0.0),
+    }
+}
+
 fn finite_cursor(c: [f32; 2]) -> [f32; 2] {
     let f = |v: f32| if v.is_finite() { v } else { 0.5 };
     [f(c[0]), f(c[1])]
@@ -171,6 +181,15 @@ fn plain_properties_json(json: &str) -> String {
     serde_json::Value::Object(plain).to_string()
 }
 
+/// Real per-frame inputs of the last [`SceneRuntime::step`] call.
+#[derive(Clone, Copy)]
+struct LastInputs {
+    cursor_norm: [f32; 2],
+    left_down: bool,
+    left_64: [f32; 64],
+    right_64: [f32; 64],
+}
+
 pub struct SceneRuntime {
     graph: SceneGraph,
     engine: SceneScriptEngine,
@@ -192,6 +211,18 @@ pub struct SceneRuntime {
     /// Something other than a slot result may have written graph properties since the slots
     /// were last applied (user properties, script layer writes, animations, load).
     reapply_all: bool,
+    /// Layer fields a script has written through `thisLayer` (pulled): user-property
+    /// re-resolution must not push those fields back over the script's accumulated state.
+    script_owned_fields: HashSet<(String, &'static str)>,
+    /// Last `effectvisible.*` value applied per `(layer key, effect index)`.
+    effect_visibility: HashMap<(String, usize), bool>,
+    /// Bumped whenever an `effectvisible.*` result changes the graph: the renderer bakes
+    /// effect visibility into its plan, and the host reloads when either the graph's
+    /// `render_epoch` or this counter moves (see `desktop_host`, debounced there).
+    effect_epoch: u64,
+    /// The most recent real inputs seen by [`Self::step`], replayed by the settle step
+    /// instead of fabricated cursor/silence values.
+    last_inputs: Option<LastInputs>,
     /// `render_epoch` seen at the last apply.
     applied_epoch: u64,
     elapsed: f32,
@@ -279,6 +310,10 @@ impl SceneRuntime {
             slot_values: HashMap::new(),
             failed_slots: Vec::new(),
             reapply_all: true,
+            script_owned_fields: HashSet::new(),
+            effect_visibility: HashMap::new(),
+            effect_epoch: 0,
+            last_inputs: None,
             applied_epoch: 0,
             registered_slots: Vec::new(),
             skipped_slots: Vec::new(),
@@ -307,7 +342,31 @@ impl SceneRuntime {
         }
 
         let mut init_outputs = Vec::new();
-        let mut pre_visible: HashMap<String, bool> = HashMap::new();
+        // Graph values before any `init` runs: afterwards, a slot whose bound property was
+        // written through `thisLayer` by `init` shows the pulled value here, and the init
+        // output below must not overwrite it with the stale initial return value. Covered
+        // for every pulled property (brightness has no `thisLayer` counterpart).
+        let mut pre_pulled: HashMap<String, String> = HashMap::new();
+        for slot in rt.graph.property_scripts() {
+            let Some(prop) = ScriptProperty::parse(&slot.property) else {
+                continue;
+            };
+            if prop == ScriptProperty::Brightness {
+                continue;
+            }
+            let layer_key = slot
+                .slot_key
+                .rsplit_once('/')
+                .map_or(slot.layer_name.as_str(), |(k, _)| k);
+            let li = if prop == ScriptProperty::Text {
+                rt.graph.find_text_layer(layer_key)
+            } else {
+                rt.graph.find_layer(layer_key)
+            };
+            if let Some(value) = li.and_then(|li| rt.graph.property_value_string(li, prop)) {
+                pre_pulled.insert(slot.slot_key.clone(), value);
+            }
+        }
         for slot in rt.graph.property_scripts() {
             let layer_key = slot
                 .slot_key
@@ -324,11 +383,6 @@ impl SceneRuntime {
             } else {
                 slot.initial_value.clone()
             };
-            if prop == Some(ScriptProperty::Visible) {
-                if let Ok(Some(st)) = rt.engine.layer_state(&layer_key) {
-                    pre_visible.insert(slot.slot_key.clone(), st.visible);
-                }
-            }
             match rt.engine.register_property_script_with_props(
                 &slot.slot_key,
                 &layer_key,
@@ -354,21 +408,37 @@ impl SceneRuntime {
             rt.pull_layers()?;
         }
         for (slot, mut value) in init_outputs {
-            // `init` assigning `thisLayer.visible` writes the bound property itself; `update`
-            // then receives that value, so it must not be overwritten by the stale initial one.
-            if slot.ends_with("/visible") {
-                if let Some(layer_key) = slot.rsplit_once('/').map(|(k, _)| k) {
-                    if let Ok(Some(st)) = rt.engine.layer_state(layer_key) {
-                        if pre_visible.get(&slot).is_some_and(|b| *b != st.visible) {
-                            value = st.visible.to_string();
-                            if let Err(err) = rt.engine.set_slot_bool(&slot, st.visible) {
-                                tracing::warn!("scene {scene_path}: {slot}: {err}");
+            // `init` assigning a bound property through `thisLayer` writes the property
+            // itself; `update` then receives that value, so it must not be overwritten by
+            // the stale initial return. Covers every pulled property, not just `visible`:
+            // the pull above already applied the written values to the graph.
+            if let Some((layer_key, prop_name)) = slot.rsplit_once('/') {
+                if let Some(prop) = ScriptProperty::parse(prop_name) {
+                    if prop != ScriptProperty::Brightness && pre_pulled.contains_key(&slot) {
+                        let li = if prop == ScriptProperty::Text {
+                            rt.graph.find_text_layer(layer_key)
+                        } else {
+                            rt.graph.find_layer(layer_key)
+                        };
+                        if let Some(current) =
+                            li.and_then(|li| rt.graph.property_value_string(li, prop))
+                        {
+                            if pre_pulled.get(&slot) != Some(&current) {
+                                value = current.clone();
+                                if prop == ScriptProperty::Visible {
+                                    if let Err(err) =
+                                        rt.engine.set_slot_bool(&slot, current == "true")
+                                    {
+                                        tracing::warn!("scene {scene_path}: {slot}: {err}");
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
-            rt.graph.apply_script_output(&slot, &value);
+            rt.slot_values.insert(slot.clone(), value.clone());
+            rt.apply_slot_output(&slot, &value);
         }
         // Scripts only exist now: give each its `applyUserProperties(all values)` call, as
         // Wallpaper Engine does at load, so saved origin/scale/... settings take effect.
@@ -392,15 +462,35 @@ impl SceneRuntime {
         Ok(rt)
     }
 
+    /// Whether the engine should step at all: while any slot is registered, and also while
+    /// only breaker-disabled slots remain — a slot disabled for throwing keeps its timers
+    /// running in the engine, and gating on `registered_slots` alone would stop them (and
+    /// the engine) for good when it was the sole slot.
+    fn wants_script_frames(&self) -> bool {
+        !self.registered_slots.is_empty() || !self.failed_slots.is_empty()
+    }
+
     /// Runs one zero-length script frame so `update` outputs (text, origin, visibility) are in
     /// the graph before anything is drawn: a text layer must never show its editor placeholder.
+    /// Skipped while paused (a property change must not run scripts a paused scene froze,
+    /// the next real frame re-applies everything anyway) and keyed to the last real inputs
+    /// seen by [`Self::step`] instead of a fabricated center cursor and silence; only before
+    /// the first real frame (at load) does it fall back to those defaults.
     fn settle_scripts(&mut self) {
-        if self.registered_slots.is_empty() {
+        if !self.wants_script_frames() || self.paused {
             return;
         }
-        let cursor = [0.5, 0.5];
+        let (cursor, left_down, left, right) = match &self.last_inputs {
+            Some(inputs) => (
+                inputs.cursor_norm,
+                inputs.left_down,
+                inputs.left_64,
+                inputs.right_64,
+            ),
+            None => ([0.5, 0.5], false, [0.0; 64], [0.0; 64]),
+        };
         let world = cursor_world_position(cursor, self.scene_size());
-        if let Err(err) = self.step_scripts(0.0, cursor, world, false, &[0.0; 64], &[0.0; 64]) {
+        if let Err(err) = self.step_scripts(0.0, cursor, world, left_down, &left, &right) {
             tracing::warn!(
                 "scene {}: SceneScript settle failed: {err}",
                 self.graph.scene_path
@@ -502,9 +592,15 @@ impl SceneRuntime {
         }
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         self.elapsed += dt;
+        self.last_inputs = Some(LastInputs {
+            cursor_norm,
+            left_down,
+            left_64: *left_64,
+            right_64: *right_64,
+        });
         let world = cursor_world_position(cursor_norm, self.scene_size());
         self.graph.step_animations(self.elapsed);
-        if !self.registered_slots.is_empty() {
+        if self.wants_script_frames() {
             let started = std::time::Instant::now();
             if let Err(err) =
                 self.step_scripts(dt, cursor_norm, world, left_down, left_64, right_64)
@@ -552,13 +648,17 @@ impl SceneRuntime {
         });
         self.drop_disabled_slots();
         let out = stepped?;
-        self.apply_pulled(out.layers);
         let mut changed: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(out.slots.len());
         for (slot, value) in out.slots {
             changed.insert(slot.clone());
             self.slot_values.insert(slot, value);
         }
+        // Pulled `thisLayer` writes are applied after the reported slot values and sync the
+        // corresponding `slot_values` (see `apply_pulled`): a script that writes its bound
+        // property through `thisLayer` and returns the old value must not have the write
+        // overwritten by the re-apply below.
+        self.apply_pulled(out.layers);
         // Registration order keeps multiple slots on one layer deterministic. Slot results
         // must keep winning over other writers (animations, script layer state, user
         // properties), so every slot is re-applied whenever one of those may have written the
@@ -568,12 +668,12 @@ impl SceneRuntime {
             || self.graph.has_animations()
             || epoch != self.applied_epoch;
         self.applied_epoch = epoch;
-        for slot in &self.registered_slots {
-            if !all && !changed.contains(slot) {
+        for slot in self.registered_slots.clone() {
+            if !all && !changed.contains(&slot) {
                 continue;
             }
-            if let Some(value) = self.slot_values.get(slot) {
-                self.graph.apply_script_output(slot, value);
+            if let Some(value) = self.slot_values.get(&slot).cloned() {
+                self.apply_slot_output(&slot, &value);
             }
         }
         Ok(())
@@ -606,6 +706,56 @@ impl SceneRuntime {
         }
     }
 
+    /// Applies one slot result to the graph. `effectvisible.<n>` results used to be discarded
+    /// (`apply_script_output` knows only layer properties and `effect.*` constants): they now
+    /// set the effect's visibility in the graph, which the renderer's plan reads on reload.
+    fn apply_slot_output(&mut self, slot: &str, value: &str) -> bool {
+        if let Some((layer_key, prop_name)) = slot.rsplit_once('/') {
+            if let Some(effect_index) = prop_name
+                .strip_prefix("effectvisible.")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                let visible = slot_bool_value(value);
+                return self.apply_effect_visible(layer_key, effect_index, visible);
+            }
+        }
+        self.graph.apply_script_output(slot, value)
+    }
+
+    fn apply_effect_visible(
+        &mut self,
+        layer_key: &str,
+        effect_index: usize,
+        visible: bool,
+    ) -> bool {
+        let Some(li) = self.graph.find_layer(layer_key) else {
+            return false;
+        };
+        if self
+            .graph
+            .layers
+            .get(li)
+            .is_none_or(|l| effect_index >= l.effects.len())
+        {
+            return false;
+        }
+        let key = (layer_key.to_string(), effect_index);
+        if self.effect_visibility.get(&key) == Some(&visible) {
+            return true;
+        }
+        self.effect_visibility.insert(key, visible);
+        self.graph.layers[li].effects[effect_index].visible =
+            truongpaper_we_formats::scene_schema::UserBoundValue::Plain(visible);
+        self.effect_epoch = self.effect_epoch.wrapping_add(1);
+        true
+    }
+
+    /// Bumped whenever an `effectvisible.*` result changes effect visibility. The host
+    /// reloads the scene renderer (debounced) when this or the graph's `render_epoch` moves.
+    pub fn effect_render_epoch(&self) -> u64 {
+        self.effect_epoch
+    }
+
     /// Forwards a desktop cursor event (`cursorMove/Down/Up/Click`) to every script.
     pub fn dispatch_cursor(
         &mut self,
@@ -618,13 +768,58 @@ impl SceneRuntime {
         let world = cursor_world_position(cursor_norm, self.scene_size());
         if !self.engine.has_cursor_handler(kind) {
             // No script listens: only the cursor input changes, no layer traffic.
-            return self.engine.dispatch_cursor_event(kind, world[0], world[1]);
+            let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
+            self.drop_disabled_slots();
+            return result;
         }
         self.push_layers()?;
-        self.engine
-            .dispatch_cursor_event(kind, world[0], world[1])?;
+        let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
+        // A handler that overran its budget is disabled by the engine during dispatch:
+        // drop it here too, not only in the frame step.
+        self.drop_disabled_slots();
+        result?;
         self.pull_layers()?;
         Ok(())
+    }
+
+    /// Re-applies script-owned layer fields (see `script_owned_fields`) from the last synced
+    /// script state after user-property re-resolution rewrote the graph layer. Fields no
+    /// script wrote keep their newly resolved values, so property-bound changes still land.
+    fn preserve_script_owned_layers(&mut self) {
+        if self.script_owned_fields.is_empty() {
+            return;
+        }
+        let owned: Vec<(String, &'static str)> = self
+            .script_owned_fields
+            .iter()
+            .map(|(layer, field)| (layer.clone(), *field))
+            .collect();
+        for (layer, field) in owned {
+            let Some(state) = self.synced.get(&layer).cloned() else {
+                continue;
+            };
+            match field {
+                "text" => {
+                    self.graph.apply_layer_text(&layer, &state.text);
+                }
+                _ => {
+                    let Some(li) = self.graph.find_layer(&layer) else {
+                        continue;
+                    };
+                    let target = &mut self.graph.layers[li];
+                    match field {
+                        "origin" => target.transform.origin = state.origin.into(),
+                        "scale" => target.transform.scale = state.scale.into(),
+                        "angles" => target.transform.angles = state.angles.into(),
+                        "size" => target.transform.size = state.size.into(),
+                        "color" => target.color = state.color.into(),
+                        "alpha" => target.alpha = state.alpha,
+                        "visible" => target.visible = state.visible,
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     /// Applies changed user properties (JSON object of `key: value`) to the scene graph (bound
@@ -634,6 +829,11 @@ impl SceneRuntime {
         self.reapply_all = true;
         self.reenable_disabled_slots();
         self.graph.apply_user_properties(&changed_json)?;
+        // The graph re-resolution above rewrites bound layer values from the scene's
+        // bindings; fields a script accumulated through `thisLayer` must keep the script's
+        // state, or the push below would overwrite the script context with the re-resolved
+        // values and lose those writes for good.
+        self.preserve_script_owned_layers();
         // Instance-level `scriptproperties` bound to the changed properties.
         for slot in self.graph.property_scripts() {
             if slot.script_properties_json != "{}" && self.registered_slots.contains(&slot.slot_key)
@@ -649,22 +849,64 @@ impl SceneRuntime {
         Ok(())
     }
 
-    /// Sound layers ready for `SceneSoundPlayer::play_plans` (same rules as
-    /// `truongpaper_audio::plan_scene_sounds`: hidden objects, empty lists and unreadable files
-    /// are skipped; `volume` and `visible` resolve against the current user properties).
+    /// Sound layers ready for `SceneSoundPlayer::play_plans`. Delegates file/mode handling to
+    /// `truongpaper_audio::plan_scene_sounds`, but on the graph's terms: only objects whose
+    /// layer is *effectively* visible (own `visible` and every ancestor's, script writes
+    /// included) are planned — the crate's user-property resolution alone would play layers a
+    /// script hid — and each plan's layer volume is replaced with the graph sound layer's
+    /// resolved volume.
     pub fn sound_plans(
         &self,
         vfs: &WeVirtualFileSystem,
         master_volume: f32,
         rng: &mut SoundRng,
     ) -> Vec<SoundLayerPlan> {
-        truongpaper_audio::plan_scene_sounds(
+        let objects: Vec<truongpaper_we_formats::scene_schema::SceneObject> = self
+            .graph
+            .scene
+            .objects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, obj)| {
+                if obj.sound.is_none() {
+                    return None;
+                }
+                let visible = self
+                    .graph
+                    .layers
+                    .iter()
+                    .position(|l| l.object_index == index)
+                    .map_or_else(
+                        || {
+                            truongpaper_we_formats::scene_schema::resolve_bound_bool(
+                                &obj.visible,
+                                &self.graph.user_props,
+                            )
+                        },
+                        |li| self.graph.effective_visible(li),
+                    );
+                visible.then(|| obj.clone())
+            })
+            .collect();
+        let mut plans = truongpaper_audio::plan_scene_sounds(
             vfs,
-            &self.graph.scene.objects,
+            &objects,
             &self.graph.user_props,
             master_volume,
             rng,
-        )
+        );
+        for plan in &mut plans {
+            if plan.object_name.is_empty() {
+                continue;
+            }
+            if let Some(li) = self.graph.find_layer(&plan.object_name) {
+                if let SceneLayerKind::Sound { volume, .. } = &self.graph.layers[li].kind {
+                    plan.layer_volume = *volume;
+                    plan.volume = truongpaper_audio::effective_volume(*volume, master_volume);
+                }
+            }
+        }
+        plans
     }
 
     fn scene_size(&self) -> [f32; 2] {
@@ -819,13 +1061,39 @@ impl SceneRuntime {
     }
 
     /// Applies script-side layer changes to the graph; layers equal to the synced copy are
-    /// skipped (compared in place).
+    /// skipped (compared in place). Fields the script actually changed versus the last synced
+    /// copy are marked script-owned (see `preserve_script_owned_layers`), and the bound slot
+    /// of each changed field is re-synced from the graph: a script writing its own bound
+    /// property through `thisLayer` does not change the engine's returned slot value, so
+    /// without this the slot re-apply would overwrite the pulled write with the stale value.
     fn apply_pulled(&mut self, layers: Vec<LayerState>) -> usize {
         let mut applied = 0;
         self.reapply_all |= !layers.is_empty();
         for s in layers {
             if self.synced.get(&s.name) == Some(&s) {
                 continue;
+            }
+            let previous = self.synced.get(&s.name).cloned();
+            let mut changed_props: Vec<ScriptProperty> = Vec::new();
+            if let Some(prev) = &previous {
+                let mut mark = |field: &'static str, prop: ScriptProperty, changed: bool| {
+                    if changed {
+                        self.script_owned_fields.insert((s.name.clone(), field));
+                        changed_props.push(prop);
+                    }
+                };
+                mark("origin", ScriptProperty::Origin, s.origin != prev.origin);
+                mark("scale", ScriptProperty::Scale, s.scale != prev.scale);
+                mark("angles", ScriptProperty::Angles, s.angles != prev.angles);
+                mark("size", ScriptProperty::Size, s.size != prev.size);
+                mark("color", ScriptProperty::Color, s.color != prev.color);
+                mark("alpha", ScriptProperty::Alpha, s.alpha != prev.alpha);
+                mark(
+                    "visible",
+                    ScriptProperty::Visible,
+                    s.visible != prev.visible,
+                );
+                mark("text", ScriptProperty::Text, s.text != prev.text);
             }
             if self.graph.apply_layer_state(
                 &s.name,
@@ -841,9 +1109,24 @@ impl SceneRuntime {
             }
             self.graph.apply_layer_text(&s.name, &s.text);
             match self.synced.get_mut(&s.name) {
-                Some(cur) => *cur = s,
+                Some(cur) => *cur = s.clone(),
                 None => {
-                    self.synced.insert(s.name.clone(), s);
+                    self.synced.insert(s.name.clone(), s.clone());
+                }
+            }
+            // Sync only the fields this pull changed, from the graph values just applied.
+            for prop in changed_props {
+                let slot_key = format!("{}/{}", s.name, prop.as_str());
+                if !self.registered_slots.contains(&slot_key) {
+                    continue;
+                }
+                let li = if prop == ScriptProperty::Text {
+                    self.graph.find_text_layer(&s.name)
+                } else {
+                    self.graph.find_layer(&s.name)
+                };
+                if let Some(value) = li.and_then(|li| self.graph.property_value_string(li, prop)) {
+                    self.slot_values.insert(slot_key, value);
                 }
             }
         }
@@ -1625,6 +1908,103 @@ mod tests {
             .diagnostics()
             .iter()
             .any(|d| d.contains("threw on every frame")));
+    }
+
+    #[test]
+    fn pulled_thislayer_write_to_own_bound_property_survives_reapply() {
+        let t = TempDir::new("pulled-visible");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Gate", "image": "models/solid.json", "origin": "0 0 0",
+                "visible": { "script": "export function update(v) { thisLayer.visible = false; return v; }", "value": true } }
+            ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        step(&mut rt);
+        assert!(!layer(&rt, "Gate").visible, "pulled write applies");
+        step(&mut rt);
+        assert!(
+            !layer(&rt, "Gate").visible,
+            "slot re-apply must not overwrite the pulled write with the stale return value"
+        );
+    }
+
+    #[test]
+    fn settle_skips_scripts_while_paused() {
+        let t = TempDir::new("paused-settle");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Count", "image": "models/solid.json", "origin": "0 0 0",
+                "alpha": { "script": "let n = 0; export function update(v) { n += 1; return n; }", "value": 1 } }
+            ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        step(&mut rt);
+        assert_eq!(layer(&rt, "Count").alpha, 2.0);
+        rt.set_paused(true);
+        rt.apply_user_properties("{}").unwrap();
+        // The property change re-resolved the bound alpha to its scene value (1); a settle
+        // frame would have run the script again and left 3 there.
+        assert_eq!(
+            layer(&rt, "Count").alpha,
+            1.0,
+            "paused settle must not fabricate a frame"
+        );
+        rt.set_paused(false);
+        step(&mut rt);
+        assert_eq!(
+            layer(&rt, "Count").alpha,
+            3.0,
+            "exactly one more update ran"
+        );
+    }
+
+    #[test]
+    fn effectvisible_results_apply_to_graph_effect_visibility() {
+        let t = TempDir::new("fxvisible");
+        t.write(
+            "models/solid.json",
+            br#"{ "solidlayer": true, "width": 100, "height": 50 }"#,
+        );
+        t.write(
+            "scene.json",
+            br#"{
+            "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } },
+            "objects": [
+              { "name": "Fx", "image": "models/solid.json", "origin": "0 0 0",
+                "effects": [ { "file": "effects/fx.json",
+                  "visible": { "script": "export function update(v) { return false; }", "value": true } } ] }
+            ]
+        }"#,
+        );
+        let mut rt = SceneRuntime::load(&t.vfs(), "scene.json", None, MONITOR).unwrap();
+        step(&mut rt);
+        let fx = layer(&rt, "Fx");
+        assert_eq!(fx.effects.len(), 1);
+        assert!(
+            !fx.effects[0].visible.default_value(),
+            "effectvisible result must reach the graph, not be discarded"
+        );
+        assert!(
+            rt.effect_render_epoch() > 0,
+            "the host must learn to reload the renderer"
+        );
     }
 
     #[test]

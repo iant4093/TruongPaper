@@ -65,7 +65,8 @@ export const TrayApp: React.FC = () => {
         if (focused) {
           // Only what changes while the popover is closed; library and settings arrive by event.
           refreshLive().then(() => setActionError(null)).catch((error) => setActionError(String(error)));
-          nextRef.current?.focus();
+          // Never move focus behind a pending trust prompt: it owns focus while open.
+          if (!useAppStore.getState().pendingUntrustedApplication) nextRef.current?.focus();
         }
       })
       .then((fn) => {
@@ -235,6 +236,7 @@ export const TrayApp: React.FC = () => {
           )}
           {loadFailure && activeMonitorId && (
             <LoadErrorCard className="tray-load-error" title={failedTitle} message={loadFailure.message}
+              monitorName={monitors.length > 1 ? activeMonitor?.name : undefined}
               onRetry={retryLoad} onDismiss={() => dismissWallpaperError(activeMonitorId)} />
           )}
           {actionError && <div className="tray-wallpaper-error" role="alert" title={actionError}>{actionError}</div>}

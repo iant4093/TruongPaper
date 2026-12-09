@@ -1,6 +1,6 @@
 // Details-drawer panels for the Photography source and for playlists, so their settings can be
 // changed right there instead of on another page.
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { SkipForward, Trash2 } from 'lucide-react';
 import { FIT_MODE_HINT, FIT_MODE_LABEL, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, TRANSITION_LABEL, plural } from '../lib/format';
 import { useAppStore } from '../store/useAppStore';
@@ -16,6 +16,7 @@ const saved = (action: Promise<unknown>) => action.then(() => toast.success('Sav
 export const PhotoTransitionControls: React.FC = () => {
   const rawType = useAppStore((s) => s.settings?.transitionType ?? 'liquid_glass');
   const type = (Object.keys(TRANSITION_LABEL) as TransitionType[]).includes(rawType) ? rawType : 'liquid_glass';
+  const typeOptions = (Object.keys(TRANSITION_LABEL) as Array<keyof typeof TRANSITION_LABEL>).map((k) => [k, TRANSITION_LABEL[k]] as const);
   const seconds = useAppStore((s) => s.settings?.transitionDurationSeconds ?? 1.2);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const nearest = TRANSITION_LENGTHS.reduce((best, [s]) => (Math.abs(s - seconds) < Math.abs(best - seconds) ? s : best), 1);
@@ -24,7 +25,7 @@ export const PhotoTransitionControls: React.FC = () => {
       <div className="settings-field">
         <span>Transition</span>
         <Dropdown<TransitionType> label="Photo transition" value={type}
-          options={(Object.keys(TRANSITION_LABEL) as TransitionType[]).map((k) => [k, TRANSITION_LABEL[k]] as const)}
+          options={typeOptions}
           onChange={(transitionType) => void saved(updateSettings({ transitionType }))} />
       </div>
       <div className="settings-field">
@@ -43,6 +44,10 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   const albumCount = useAppStore((s) => s.savedAlbums.filter((a) => a.isEnabled).length);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setPhotoFilter = useAppStore((s) => s.setPhotoFilter);
+  // The derived status flag is forced in All/Featured modes; remember the albums-mode
+  // preference so switching modes does not overwrite it with the derived value.
+  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState(featuredOnly);
+  useEffect(() => { if (mode === 'albums') setAlbumsFeaturedOnly(featuredOnly); }, [mode, featuredOnly]);
   const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
   const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)
@@ -54,7 +59,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
         <span>Photos from</span>
         {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
         <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS}
-          onChange={(next) => void saved(setPhotoFilter(next, next === 'featured' ? true : featuredOnly))} />
+          onChange={(next) => void saved(setPhotoFilter(next, next === 'featured' ? true : albumsFeaturedOnly))} />
         {mode === 'albums' && (
           <span className="view-subtitle">{albumCount ? plural(albumCount, 'album') + ' turned on.' : 'No albums turned on yet.'}</span>
         )}
@@ -92,15 +97,20 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   });
   const [draft, setDraft] = useState<Playlist>(playlist);
   const [saving, setSaving] = useState(false);
-  // A different playlist, or a save from elsewhere, resets the form.
-  useEffect(() => setDraft(playlist), [playlist]);
+  const savingRef = useRef(false);
+  // A different playlist, or a save from elsewhere, resets the form — but never while a
+  // save is in flight: the store publishing the saved copy mid-flight would discard
+  // edits made after the save started. The saved draft wins; the reset applies after.
+  useEffect(() => { if (!savingRef.current) setDraft(playlist); }, [playlist]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(playlist);
 
   const save = async () => {
+    if (savingRef.current) return;
+    savingRef.current = true;
     setSaving(true);
     try { await savePlaylist(draft); toast.success(`Saved “${draft.name}”`); }
     catch (err) { toast.error(err, 'Could not save the playlist'); }
-    finally { setSaving(false); }
+    finally { savingRef.current = false; setSaving(false); }
   };
   const remove = async () => {
     if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
@@ -118,7 +128,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           Next in playlist<SkipForward size={14} />
         </button>
       )}
-      <PlaylistEditor value={draft} onChange={setDraft} compact />
+      <PlaylistEditor value={draft} onChange={setDraft} compact disabled={saving} />
       <div className="inspector-buttons">
         <button type="button" className="button button-primary" disabled={!dirty || saving || !playlistIsValid(draft)} onClick={() => void save()}>
           {saving ? 'Saving…' : 'Save changes'}

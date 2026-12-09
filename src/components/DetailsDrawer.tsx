@@ -120,7 +120,7 @@ export const DetailsDrawer: React.FC<{
           <PresetBar key={`presets:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId} />
           <PropertyInspector key={`properties:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId}
             project={selected.projectJson} installDir={selected.installDir} values={selected.userProperties} adjustments={selected.adjustments}
-            onWriteError={(error) => void recoverFromWriteError(error)}
+            onWriteError={(error) => void recoverFromWriteError(error, selected.wallpaperId)}
             onPropertyChange={(k, v) => setLocalWallpaperProperty(selected.wallpaperId, k, v)}
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
           <div className="inspector-danger">

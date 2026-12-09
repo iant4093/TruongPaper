@@ -40,6 +40,7 @@ pub async fn playlist_delete(
         db::delete_playlist(&conn, &playlist_id)?
     };
     crate::scheduler::invalidate_playlist_cache();
+    let mut first_error: Option<String> = None;
     for monitor_id in affected {
         let res = {
             let _apply = lock_monitor_apply(&monitor_id).await;
@@ -69,10 +70,23 @@ pub async fn playlist_delete(
             )
             .await
         };
-        if let Err(err) = res {
-            tracing::warn!("playlist_delete: cannot refresh {monitor_id}: {err}");
+        match res {
+            Ok(()) => {
+                // Only a successful refresh restarts the monitor's rotation timer/playlist
+                // position; noting a failed one would hide the failure behind a reset.
+                crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+            }
+            Err(err) => {
+                tracing::warn!("playlist_delete: cannot refresh {monitor_id}: {err}");
+                first_error
+                    .get_or_insert_with(|| format!("a display could not switch to photos: {err}"));
+            }
         }
-        crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
     }
-    Ok(())
+    match first_error {
+        // The playlist row is already deleted and persisted sources already fall back to
+        // photos; surface the refresh failure instead of claiming full success.
+        Some(err) => Err(format!("Playlist deleted, but {err}")),
+        None => Ok(()),
+    }
 }

@@ -39,11 +39,27 @@ pub(crate) fn new_budget() -> Arc<AtomicUsize> {
     Arc::new(AtomicUsize::new(MAX_TREE_INSTANCES))
 }
 
-fn finite_or_zero(v: Vec3) -> Vec3 {
-    if v.is_finite() {
+/// Per-component fallback: a non-finite component keeps `fallback`'s component instead
+/// of discarding the whole vector (the old all-or-nothing zeroing teleported anchors).
+fn finite_or_per_component(v: Vec3, fallback: Vec3) -> Vec3 {
+    Vec3::new(
+        if v.x.is_finite() { v.x } else { fallback.x },
+        if v.y.is_finite() { v.y } else { fallback.y },
+        if v.z.is_finite() { v.z } else { fallback.z },
+    )
+}
+
+/// Largest sane child draw scale: beyond this a crafted `scale` is treated as absent
+/// and the parent's scale is retained.
+const MAX_CHILD_DRAW_SCALE: f32 = 1024.0;
+/// Largest sane sprite-sequence multiplier (cycles per lifetime).
+const MAX_SEQUENCE_MULTIPLIER: f32 = 1024.0;
+
+fn sane_draw_scale(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v > 0.0 && v <= MAX_CHILD_DRAW_SCALE {
         v
     } else {
-        Vec3::ZERO
+        fallback
     }
 }
 
@@ -114,13 +130,9 @@ impl ParticleSystemInstance {
         let mut inst = ParticleSystemInstance::new_unwarmed(Arc::clone(file));
         static NEXT_SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         inst.instance_seed = NEXT_SEED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        inst.anchor = finite_or_zero(anchor);
-        let scale = self.draw_scale * spec.scale.x;
-        inst.draw_scale = if scale.is_finite() {
-            scale
-        } else {
-            self.draw_scale
-        };
+        inst.anchor = finite_or_per_component(anchor, self.anchor);
+        let parent_scale = sane_draw_scale(self.draw_scale, 1.0);
+        inst.draw_scale = sane_draw_scale(parent_scale * spec.scale.x, parent_scale);
         inst.overrides = self.overrides;
         inst.budget = self.budget.clone();
         if burst {
@@ -163,7 +175,9 @@ impl ParticleSystemInstance {
                         }
                     }
                     if let Some(first) = g.instances.first_mut() {
-                        first.inst.anchor = finite_or_zero(self.anchor + spec.origin);
+                        let prev = first.inst.anchor;
+                        first.inst.anchor =
+                            finite_or_per_component(self.anchor + spec.origin, prev);
                     }
                 }
                 ParticleChildKind::EventFollow => {
@@ -182,7 +196,8 @@ impl ParticleSystemInstance {
                                 } else {
                                     self.anchor + p.position
                                 };
-                                ci.inst.anchor = finite_or_zero(pos + spec.origin);
+                                let prev = ci.inst.anchor;
+                                ci.inst.anchor = finite_or_per_component(pos + spec.origin, prev);
                             }
                             None => {
                                 ci.orphan = true;
@@ -302,8 +317,12 @@ impl ParticleSystemInstance {
                         s,
                     )
                 } else {
-                    let seq = if self.spec.sequence_multiplier.is_finite() {
-                        self.spec.sequence_multiplier
+                    // Finite-but-astronomical multipliers overflow `norm_age * seq` to
+                    // inf/NaN; clamp to a sane range (negative counts as absent).
+                    let seq = if self.spec.sequence_multiplier.is_finite()
+                        && self.spec.sequence_multiplier >= 0.0
+                    {
+                        self.spec.sequence_multiplier.min(MAX_SEQUENCE_MULTIPLIER)
                     } else {
                         1.0
                     };

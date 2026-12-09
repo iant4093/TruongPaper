@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import { toAssetUrl } from '../lib/format';
 
@@ -28,10 +28,54 @@ export const Thumb: React.FC<{
         : <div className="thumbnail-placeholder" aria-hidden="true"><ImageIcon size={22} strokeWidth={1.2} /></div>}
   </div>;
 };
-export const ToggleRow: React.FC<{ label: string; description?: string; checked: boolean; disabled?: boolean; onChange: (next: boolean) => void }> = ({ label, description, checked, disabled = false, onChange }) => (
-  <label className="toggle-row"><span>{label}{description && <div className="toggle-description">{description}</div>}</span><input className="toggle-switch" type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} /></label>
-);
-export function SegmentedControl<T extends string>({ value, options, onChange, disabled = false }: { value: T; options: ReadonlyArray<readonly [T, string]>; onChange: (next: T) => void; disabled?: boolean }) {
-  return <div className="segmented-control" role="group">{options.map(([key, label]) => <button key={key} type="button" className="button" aria-pressed={value === key} disabled={disabled} onClick={() => onChange(key)}>{label}</button>)}</div>;
+export const ToggleRow: React.FC<{ label: string; description?: string; checked: boolean; disabled?: boolean; onChange: (next: boolean) => void }> = ({ label, description, checked, disabled = false, onChange }) => {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const hadFocusRef = useRef(false);
+  const wasDisabledRef = useRef(disabled);
+  // Native `disabled` drops focus to <body> while a save is in flight; when the control
+  // is re-enabled, give focus back to the toggle the user was on.
+  useEffect(() => {
+    const wasDisabled = wasDisabledRef.current;
+    wasDisabledRef.current = disabled;
+    if (wasDisabled && !disabled && hadFocusRef.current) inputRef.current?.focus();
+  }, [disabled]);
+  return (
+    <label className="toggle-row">
+      <span>{label}{description && <div className="toggle-description">{description}</div>}</span>
+      <input ref={inputRef} className="toggle-switch" type="checkbox" checked={checked} disabled={disabled}
+        onFocus={() => { hadFocusRef.current = true; }}
+        onBlur={(e) => { if (!e.currentTarget.parentElement?.contains(e.relatedTarget as Node)) hadFocusRef.current = false; }}
+        onChange={(e) => onChange(e.target.checked)} />
+    </label>
+  );
+};
+export function SegmentedControl<T extends string>({ value, options, onChange, disabled = false, label }: { value: T; options: ReadonlyArray<readonly [T, string]>; onChange: (next: T) => void; disabled?: boolean; label?: string }) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const pendingRefocusRef = useRef<string | null>(null);
+  const wasDisabledRef = useRef(disabled);
+  useEffect(() => {
+    const wasDisabled = wasDisabledRef.current;
+    wasDisabledRef.current = disabled;
+    if (!wasDisabled || disabled) return;
+    const wanted = pendingRefocusRef.current;
+    if (wanted === null) return;
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(wanted) : wanted.replace(/["\\]/g, '\\$&');
+    containerRef.current?.querySelector<HTMLElement>(`[data-segment-value="${escaped}"]`)?.focus();
+  }, [disabled]);
+  return (
+    <div ref={containerRef} className="segmented-control" role="group" aria-label={label}
+      onFocusCapture={(e) => {
+        const target = e.target as HTMLElement;
+        pendingRefocusRef.current = target.dataset?.segmentValue ?? null;
+      }}
+      onBlurCapture={(e) => {
+        if (!containerRef.current?.contains(e.relatedTarget as Node)) pendingRefocusRef.current = null;
+      }}>
+      {options.map(([key, optionLabel]) => (
+        <button key={key} type="button" className="button" data-segment-value={key}
+          aria-pressed={value === key} disabled={disabled} onClick={() => onChange(key)}>{optionLabel}</button>
+      ))}
+    </div>
+  );
 }
 export const cardGrid: React.CSSProperties = { display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 200px), 1fr))', gap: 16 };

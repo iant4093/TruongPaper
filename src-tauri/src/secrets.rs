@@ -111,7 +111,20 @@ impl<S: Store> Vault<S> {
         if matches!(*cache, Some(Err(_))) {
             *cache = None;
         }
-        let mut map = self.load_map(&mut cache)?;
+        let mut map = match self.load_map(&mut cache) {
+            Ok(map) => map,
+            Err(err) => {
+                // A corrupt (non-JSON) vault entry would fail decode on every retry and
+                // permanently block sign-in. Distinguish that from a keychain read failure
+                // (denied/locked): if the raw read succeeds but decode fails, start from an
+                // empty map — the write below replaces the corrupt entry. A genuine read
+                // error still propagates so we never clobber unreadable secrets blindly.
+                match self.store.read() {
+                    Ok(raw) => Self::decode(raw).unwrap_or_default(),
+                    Err(_) => return Err(err),
+                }
+            }
+        };
         match value.map(str::trim).filter(|s| !s.is_empty()) {
             Some(v) => {
                 map.insert(key.to_string(), v.to_string());
@@ -275,6 +288,20 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::Relaxed);
         vault.clear_all().unwrap();
         assert_eq!(vault.get("steam_username").unwrap(), None);
+    }
+
+    #[test]
+    fn put_replaces_a_corrupt_vault_entry_instead_of_failing_forever() {
+        let vault = Vault::new(MemoryStore::default());
+        *vault.store.value.lock().unwrap() = Some("not json at all {{{".into());
+        // Reads still surface the corruption...
+        assert!(vault.get("steam_username").is_err());
+        // ...but a fresh sign-in (`put`) replaces the corrupt entry.
+        vault.put("steam_username", Some("ian")).unwrap();
+        assert_eq!(vault.get("steam_username").unwrap().as_deref(), Some("ian"));
+        let raw = vault.store.value.lock().unwrap().clone().unwrap();
+        let map: BTreeMap<String, String> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(map.get("steam_username").map(String::as_str), Some("ian"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { MonitorOff, Pause, Play, SkipForward } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
@@ -62,6 +62,12 @@ export const PlaybackBar: React.FC = () => {
   const info = usePlaybackInfo();
   const setPlaybackPaused = useAppStore((s) => s.setPlaybackPaused);
   const playbackNext = useAppStore((s) => s.playbackNext);
+  const [pending, setPending] = useState(false);
+  const runOnce = (action: () => Promise<unknown>) => {
+    if (pending) return;
+    setPending(true);
+    void Promise.resolve(action()).finally(() => setPending(false));
+  };
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const none = info.kind === 'none';
   const state = none ? 'System wallpaper' : info.paused ? 'Paused' : info.autoPaused ? 'Auto-paused' : 'Playing';
@@ -90,14 +96,16 @@ export const PlaybackBar: React.FC = () => {
           onClick={removeWallpaper}>
           <MonitorOff size={14} />No wallpaper
         </button>
-        <button type="button" className="button playback-control" disabled={!info.monitorId || none}
+        <button type="button" className="button playback-control" disabled={!info.monitorId || none || pending}
+          aria-busy={pending}
           title={info.paused ? 'Resume playback on this display' : 'Pause playback on this display'}
-          onClick={() => setPlaybackPaused(!info.paused, info.monitorId).catch((err) => toast.error(err, 'Could not change playback'))}>
+          onClick={() => { if (info.monitorId) runOnce(() => setPlaybackPaused(!info.paused, info.monitorId).catch((err) => toast.error(err, 'Could not change playback'))); }}>
           {info.paused ? <Play size={14} /> : <Pause size={14} />}{info.paused ? 'Resume' : 'Pause'}
         </button>
-        <button type="button" className="button playback-control" disabled={!info.canRotate || !info.monitorId}
+        <button type="button" className="button playback-control" disabled={!info.canRotate || !info.monitorId || pending}
           aria-describedby={info.canRotate ? undefined : 'next-photo-hint'}
-          onClick={() => { if (info.monitorId) playbackNext(info.monitorId).catch((err) => toast.error(err, 'Could not go to the next one')); }}>
+          aria-busy={pending}
+          onClick={() => { if (info.monitorId) runOnce(() => playbackNext(info.monitorId).catch((err) => toast.error(err, 'Could not go to the next one'))); }}>
           {nextLabel}<SkipForward size={14} />
         </button>
       </footer>

@@ -3,6 +3,7 @@
 // opened at http://localhost:1420 without the Tauri shell and implements every
 // command with in-memory sample data so the whole studio is interactive.
 import { mockIPC, mockWindows } from '@tauri-apps/api/mocks';
+import { parseSteamWorkshopId } from '../lib/importLinks';
 import type {
   AppSettings,
   FilterMode,
@@ -307,11 +308,20 @@ export function createMockBackend(
   let currentByMonitor: Record<string, PhotoItem | null> = { 'DISPLAY-1': current1, 'DISPLAY-2': current2 };
   let filterMode: FilterMode = 'featured';
   let featuredOnly = true;
-  let historyCount = 14;
+  // Shown-photo history per album (the backend resets it per album or all at once).
+  const historyByAlbum = new Map<string, number>([
+    ['bald-mountain-11-1', 3],
+    ['cape-horn-11-7', 3],
+    ['seattle-street-night', 3],
+    ['husky-stadium-sports', 3],
+    ['mt-rainier-astro', 2],
+  ]);
+  const totalHistory = () => [...historyByAlbum.values()].reduce((sum, n) => sum + n, 0);
   let blacklistCount = 0;
   let isRefilling = false;
   let rateLimitRemaining = 98;
   let cachedBytes = 92 * MB;
+  let downloadsToday = 0;
 
   const catalog: PublicCatalogAlbum[] = [
     ['bald-mountain-11-1', 'Bald Mountain 11/1', 'Landscape', 41, '#f97316', '#7c3aed'],
@@ -346,6 +356,8 @@ export function createMockBackend(
 
   let wallpapers = initialWallpapers();
   const trustedApplications = new Set<string>();
+  /** In-flight Workshop downloads by workshop id; cancelling stops their scheduled steps. */
+  const activeDownloads = new Map<string, { cancelled: boolean }>();
   let steamAccount: string | null = null;
   let cancelSteamLogin: (() => void) | null = null;
   let finishSteamLogin: (() => void) | null = null;
@@ -389,6 +401,8 @@ export function createMockBackend(
     },
   ];
   const presets: WallpaperPreset[] = [];
+  /** Current item index per monitor showing a playlist (for `playback_next`). */
+  const playlistIndexByMonitor = new Map<string, number>();
 
   const photoStatus = (): PhotoStatus => ({
     filterMode,
@@ -398,12 +412,18 @@ export function createMockBackend(
     currentPhotoByMonitor: currentByMonitor,
     cachedBytes,
     maxCacheBytes: settings.maxPhotoCacheBytes,
-    historyCount,
+    historyCount: totalHistory(),
     blacklistCount,
     isRefilling,
     rateLimitRemaining,
     offline: false,
     showingCachedOnly: false,
+    downloadsToday,
+    downloadsPerDay: settings.photoDownloadsPerDay ?? 48,
+    albumTitles: {
+      ...Object.fromEntries(catalog.map((c) => [c.slug, c.title])),
+      ...Object.fromEntries(savedAlbums.map((a) => [a.albumSlug, a.displayName])),
+    },
   });
 
   const updatePhoto = (id: string, patch: Partial<PhotoItem>) => {
@@ -418,17 +438,28 @@ export function createMockBackend(
       const p = makePhoto();
       queue = [...queue, p];
       cachedBytes += p.bytes;
+      downloadsToday += 1;
       rateLimitRemaining = Math.max(0, rateLimitRemaining - 1);
     }
   };
 
   const rotate = (monitorId: string): PhotoItem => {
+    // Existence + source matter: rotating a photo onto a Workshop/none display (or a
+    // monitor that is not connected) must fail like the backend, not silently show.
+    const monitor = monitors.find((m) => m.monitorId === monitorId);
+    if (!monitor) throw new Error(`Monitor '${monitorId}' is not connected`);
+    if (monitor.activeSource.kind === 'workshop') {
+      throw new Error('This display shows a single wallpaper: nothing to advance');
+    }
+    if (monitor.activeSource.kind === 'none') {
+      throw new Error('This display has no wallpaper: nothing to advance');
+    }
     if (queue.length === 0) refillQueue();
     const [next, ...rest] = queue;
     queue = rest;
     const shown = { ...next, lastShownAt: Date.now() };
     currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
-    historyCount += 1;
+    historyByAlbum.set(shown.albumSlug, (historyByAlbum.get(shown.albumSlug) ?? 0) + 1);
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
     emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
     // Background refill once the queue drops to <= 2.
@@ -444,11 +475,14 @@ export function createMockBackend(
     return shown;
   };
 
+  // Mirrors the backend `workshop_id.rs` exactly (via the shared frontend parser):
+  // exact steamcommunity hosts, filedetails paths, 6–12 digit ids only — no digit
+  // run plucked from an unrelated host or a 13-digit number.
   const parseWorkshopId = (urlOrId: unknown): string => {
     const raw = String(urlOrId ?? '');
-    const m = raw.match(/(\d{6,12})/);
-    if (!m) throw new Error(`Not a Steam Workshop URL or ID: ${raw}`);
-    return m[1];
+    const id = parseSteamWorkshopId(raw);
+    if (!id) throw new Error(`Not a Steam Workshop URL or ID: ${raw}`);
+    return id;
   };
 
   const previewFor = (workshopId: string): WorkshopPreview => {
@@ -468,6 +502,102 @@ export function createMockBackend(
     const w = wallpapers.find((x) => x.wallpaperId === wallpaperId);
     if (!w) throw new Error(`Unknown wallpaper: ${String(wallpaperId)}`);
     return w;
+  };
+
+  const playlistItemAllowed = (playlist: Playlist, item: Playlist['items'][number]): boolean =>
+    playlist.mode === 'photos_only' ? item.kind !== 'workshop'
+      : playlist.mode === 'workshop_only' ? item.kind === 'workshop'
+        : true;
+
+  const playlistItemPlayable = (item: Playlist['items'][number]): boolean => {
+    if (item.kind !== 'workshop') return true;
+    const w = wallpapers.find((x) => x.wallpaperId === item.wallpaperId);
+    return !!w && (w.type !== 'application' || trustedApplications.has(item.wallpaperId));
+  };
+
+  const firstPlayablePlaylistIndex = (playlist: Playlist): number =>
+    playlist.items.findIndex((item) => playlistItemAllowed(playlist, item) && playlistItemPlayable(item));
+
+  /** Show playlist item `index` on a monitor. A photo item draws a fresh photo only when advancing. */
+  const showPlaylistItem = (monitorId: string, playlist: Playlist, index: number, drawPhoto: boolean) => {
+    const item = playlist.items[index];
+    playlistIndexByMonitor.set(monitorId, index);
+    const source: WallpaperSource = { kind: 'playlist', playlistId: playlist.playlistId };
+    if (item.kind === 'workshop') {
+      const wallpaper = findWallpaper(item.wallpaperId);
+      monitors = monitors.map((m) => (m.monitorId === monitorId
+        ? { ...m, activeSource: source, activeWallpaperId: item.wallpaperId } : m));
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: wallpaper, transitionUsed: settings.transitionType });
+      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: item.wallpaperId });
+      return wallpaper;
+    }
+    monitors = monitors.map((m) => (m.monitorId === monitorId
+      ? { ...m, activeSource: source, activeWallpaperId: null } : m));
+    if (drawPhoto) return rotate(monitorId);
+    const current = currentByMonitor[monitorId] ?? null;
+    emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
+    emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+    return current;
+  };
+
+  /** Mirror of the backend hotkey validation (parse + modifier rule), without OS registration. */
+  const validateAccelerator = (raw: string): void => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    if ([...trimmed].length > 64) throw new Error('Shortcut is too long (64 characters maximum)');
+    const parts = trimmed.split('+').map((p) => p.trim());
+    if (parts.some((p) => !p)) throw new Error(`'${raw}' is not a valid shortcut`);
+    const modifiers = parts.slice(0, -1).map((p) => p.toLowerCase());
+    const key = parts[parts.length - 1];
+    const allowedModifiers = new Set(['ctrl', 'control', 'alt', 'shift', 'cmd', 'command', 'cmdorctrl', 'super', 'meta']);
+    if (modifiers.some((m) => !allowedModifiers.has(m)) || /\s/.test(key)) {
+      throw new Error(`'${raw}' is not a valid shortcut`);
+    }
+    const bareOk = /^f([1-9]|[12]\d|3[0-5])$/i.test(key) || /^(media|audio)/i.test(key);
+    if (!bareOk && modifiers.every((m) => m === 'shift')) {
+      throw new Error(`'${raw}' is not a valid shortcut: it needs a Ctrl, Alt or Cmd modifier`);
+    }
+  };
+
+  /** Mirror of the backend `sanitize_settings` normalization. */
+  const sanitizeMockSettings = (input: AppSettings): AppSettings => {
+    const s = { ...input };
+    if (s.rotationIntervalSeconds !== 0) {
+      s.rotationIntervalSeconds = Math.min(24 * 3600, Math.max(5 * 60, s.rotationIntervalSeconds));
+    }
+    s.maxPhotoCacheBytes = Math.min(10 * 1024 * MB, Math.max(100 * MB, s.maxPhotoCacheBytes));
+    s.transitionDurationSeconds = Number.isFinite(s.transitionDurationSeconds)
+      ? Math.min(3, Math.max(0.3, s.transitionDurationSeconds)) : 1.2;
+    if (!['fill', 'fit_blur', 'fit_black', 'stretch'].includes(s.defaultFitMode)) s.defaultFitMode = 'fill';
+    if (!['crossfade', 'smooth_crossfade', 'blur_dissolve', 'liquid_glass', 'liquid_glass_morph'].includes(s.transitionType)) {
+      s.transitionType = 'liquid_glass';
+    }
+    if (s.fpsCap !== 'display_native' && ![30, 60, 120].includes(s.fpsCap)) s.fpsCap = 60;
+    s.nextHotkey = s.nextHotkey.trim().slice(0, 64);
+    s.pauseHotkey = s.pauseHotkey.trim().slice(0, 64);
+    if (!['low', 'medium', 'high', 'ultra'].includes(s.qualityPreset)) s.qualityPreset = 'high';
+    if (!['continue_playing', 'pause_animations', 'switch_to_photo'].includes(s.batteryPolicy)) {
+      s.batteryPolicy = 'pause_animations';
+    }
+    if (!['independent', 'span', 'clone'].includes(s.multiMonitorMode)) s.multiMonitorMode = 'independent';
+    if (s.photoDownloadsPerDay != null && s.photoDownloadsPerDay > 0) {
+      s.photoDownloadsPerDay = Math.min(50, s.photoDownloadsPerDay);
+    }
+    const gpu = s.renderGpu.trim();
+    const gpuValid = ['auto', 'integrated', 'dedicated'].includes(gpu)
+      || (gpu.startsWith('adapter:') && gpu.slice('adapter:'.length).trim().length > 0);
+    if (!gpuValid) s.renderGpu = 'auto';
+    if (s.photoSchemeColor != null
+      && s.photoSchemeColor !== '' && s.photoSchemeColor !== 'auto'
+      && !/^#[0-9a-fA-F]{6}$/.test(s.photoSchemeColor)) {
+      s.photoSchemeColor = '';
+    }
+    if (s.photoCaptionByMonitor) {
+      s.photoCaptionByMonitor = Object.fromEntries(
+        Object.entries(s.photoCaptionByMonitor).filter(([k]) => k.trim().length > 0),
+      );
+    }
+    return s;
   };
 
   const handlers: Record<Exclude<IpcCommand, ExtraCommand>, (args: Args) => unknown> = {
@@ -495,6 +625,8 @@ export function createMockBackend(
       const slug = tail.split(/[?#]/)[0].trim().toLowerCase();
       if (!slug || !/^[a-z0-9-]+$/.test(slug)) throw new Error('Invalid album URL or slug');
       const known = catalog.find((c) => c.slug === slug);
+      // The backend proves the album exists (a sample photo for the slug) before saving.
+      if (!known) throw new Error(`Album '${slug}' not found or has no public photos`);
       const wantedName = args.displayName ? String(args.displayName).trim() : '';
       const created: SavedAlbum = {
         albumSlug: slug,
@@ -555,7 +687,11 @@ export function createMockBackend(
       favorites.delete(id);
       queue = queue.filter((p) => p.id !== id);
       for (const [monitorId, p] of Object.entries(currentByMonitor)) {
-        if (p?.id === id) rotate(monitorId);
+        if (p?.id !== id) continue;
+        const showing = monitors.find((m) => m.monitorId === monitorId);
+        if (showing && showing.activeSource.kind !== 'workshop' && showing.activeSource.kind !== 'none') {
+          rotate(monitorId);
+        }
       }
       return null;
     },
@@ -569,8 +705,10 @@ export function createMockBackend(
       cachedBytes = [...new Map(kept.map((p) => [p.id, p])).values()].reduce((sum, p) => sum + p.bytes, 0);
       return null;
     },
-    photo_reset_history: () => {
-      historyCount = 0;
+    photo_reset_history: (args) => {
+      const slug = typeof args.albumSlug === 'string' && args.albumSlug.trim() ? args.albumSlug : null;
+      if (slug) historyByAlbum.delete(slug);
+      else historyByAlbum.clear();
       return null;
     },
 
@@ -598,9 +736,12 @@ export function createMockBackend(
       const workshopId = parseWorkshopId(args.urlOrId);
       const preview = previewFor(workshopId);
       const wallpaperId = `workshop:${workshopId}`;
+      const record = { cancelled: false };
+      activeDownloads.set(workshopId, record);
       const steps = [0, 12, 27, 42, 58, 73, 88, 100];
       steps.forEach((pct, i) => {
         schedule(() => {
+          if (record.cancelled || activeDownloads.get(workshopId) !== record) return;
           if (pct === 100 && !wallpapers.some((w) => w.workshopId === workshopId)) {
             wallpapers = [
               ...wallpapers,
@@ -627,6 +768,7 @@ export function createMockBackend(
             progressPercent: pct,
             state: pct === 100 ? 'completed' : 'downloading',
           });
+          if (pct === 100) activeDownloads.delete(workshopId);
         }, 350 * (i + 1));
       });
       return wallpaperId;
@@ -647,17 +789,47 @@ export function createMockBackend(
       });
     },
     steam_submit_2fa_code: (args) => {
-      if (!/^[A-Za-z0-9]{5}$/.test(String(args.code ?? ''))) throw new Error('Invalid Steam Guard code');
+      if (!/^[A-Za-z0-9]{4,10}$/.test(String(args.code ?? '').trim())) throw new Error('Invalid Steam Guard code');
       schedule(() => finishSteamLogin?.(), 200);
       return null;
     },
     steam_logout: () => { steamAccount = null; return null; },
-    steam_cancel_download: () => true,
+    steam_cancel_download: (args) => {
+      const workshopId = parseWorkshopId(args.urlOrId);
+      const record = activeDownloads.get(workshopId);
+      if (!record) return false;
+      record.cancelled = true;
+      activeDownloads.delete(workshopId);
+      emitEvent('steam-download://progress', {
+        workshopId,
+        title: previewFor(workshopId).title,
+        progressPercent: 0,
+        state: 'cancelled',
+        error: 'Download cancelled.',
+      });
+      return true;
+    },
     gpu_list_adapters: () => [
       { name: 'AMD Radeon(TM) Graphics', kind: 'integrated', recommended: false, inUse: settings.renderGpu === 'integrated' || settings.renderGpu === 'adapter:AMD Radeon(TM) Graphics' },
       { name: 'NVIDIA GeForce RTX 4080', kind: 'dedicated', recommended: true, inUse: settings.renderGpu !== 'integrated' && settings.renderGpu !== 'adapter:AMD Radeon(TM) Graphics' },
     ],
-    playlist_export: () => null,
+    playlist_export: (args) => {
+      // Mirror check_playlist_export: a chosen file and our export format are required.
+      const path = String(args.path ?? '');
+      const contents = String(args.contents ?? '');
+      if (!path.trim()) throw new Error('Choose a file for the playlists');
+      if (contents.length > 10 * 1024 * 1024) throw new Error('Playlist export is larger than 10 MB');
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(contents);
+      } catch {
+        throw new Error('Not a playlist export');
+      }
+      if (!parsed || typeof parsed !== 'object' || (parsed as { format?: unknown }).format !== 'truongpaper-playlists') {
+        throw new Error('Not a playlist export');
+      }
+      return null;
+    },
     steam_cancel_login: () => { cancelSteamLogin?.(); cancelSteamLogin = null; return null; },
     steam_account: () => steamAccount,
     steam_sync_local_folders: () => wallpapers,
@@ -711,20 +883,49 @@ export function createMockBackend(
     monitor_apply_wallpaper: (args) => {
       const source = args.source as WallpaperSource;
       const monitorId = String(args.monitorId);
-      const wallpaperId = source.kind === 'workshop' ? source.wallpaperId : null;
-      // Mirror the backend choke point: an Application wallpaper's program refuses to run
-      // until the user trusted it via application_set_trusted.
-      if (wallpaperId) {
-        const target = wallpapers.find((w) => w.wallpaperId === wallpaperId);
-        if (target?.type === 'application' && !trustedApplications.has(wallpaperId)) {
+      // Validate everything before mutating any monitor, like the backend.
+      if (!source || !['photo_api', 'workshop', 'playlist', 'none'].includes(source.kind)) {
+        throw new Error('Invalid wallpaper source');
+      }
+      if (!monitors.some((m) => m.monitorId === monitorId)) {
+        throw new Error(`Monitor '${monitorId}' is not connected`);
+      }
+      if (source.kind === 'workshop') {
+        const target = findWallpaper(source.wallpaperId);
+        // Mirror the backend choke point: an Application wallpaper's program refuses to run
+        // until the user trusted it via application_set_trusted.
+        if (target.type === 'application' && !trustedApplications.has(target.wallpaperId)) {
           throw new Error(`Application wallpaper '${target.title}' has not been trusted to run its program yet`);
         }
+        monitors = monitors.map((m) => m.monitorId === monitorId
+          ? { ...m, activeSource: source, activeWallpaperId: source.wallpaperId } : m);
+        playlistIndexByMonitor.delete(monitorId);
+        emitEvent('wallpaper://changed', { monitorId, source, currentItem: target, transitionUsed: settings.transitionType });
+        emitEvent('wallpaper://loaded', { monitorId, wallpaperId: source.wallpaperId });
+        return null;
       }
+      if (source.kind === 'playlist') {
+        const playlist = playlists.find((p) => p.playlistId === source.playlistId);
+        if (!playlist) throw new Error(`Playlist '${source.playlistId}' not found`);
+        if (playlist.items.length === 0) throw new Error(`Playlist '${playlist.name}' has no items`);
+        const index = firstPlayablePlaylistIndex(playlist);
+        if (index < 0) {
+          const anyAllowed = playlist.items.some((item) => playlistItemAllowed(playlist, item));
+          throw new Error(anyAllowed
+            ? `Playlist '${playlist.name}' has no playable items`
+            : `Playlist '${playlist.name}' has no items allowed by its mode`);
+        }
+        showPlaylistItem(monitorId, playlist, index, false);
+        return null;
+      }
+      // photo_api shows the current photo; none shows no wallpaper (currentItem null,
+      // never a stale photo misresolved as the item for a playlist/none apply).
+      const item = source.kind === 'photo_api' ? currentByMonitor[monitorId] ?? null : null;
       monitors = monitors.map((m) => m.monitorId === monitorId
-        ? { ...m, activeSource: source, activeWallpaperId: wallpaperId } : m);
-      const item = wallpaperId ? findWallpaper(wallpaperId) : currentByMonitor[monitorId] ?? null;
+        ? { ...m, activeSource: source, activeWallpaperId: null } : m);
+      playlistIndexByMonitor.delete(monitorId);
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: item, transitionUsed: settings.transitionType });
-      emitEvent('wallpaper://loaded', { monitorId, wallpaperId });
+      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       return null;
     },
     wallpaper_set_lock_screen: () => null,
@@ -759,11 +960,10 @@ export function createMockBackend(
     },
     wallpaper_apply_preset: (args) => {
       const preset = presets.find((p) => p.presetId === args.presetId && p.wallpaperId === args.wallpaperId);
-      if (preset) {
-        wallpapers = wallpapers.map((x) =>
-          x.wallpaperId === preset.wallpaperId ? { ...x, userProperties: { ...preset.properties }, adjustments: { ...preset.adjustments } } : x
-        );
-      }
+      if (!preset) throw new Error(`Preset '${String(args.presetId)}' not found for wallpaper '${String(args.wallpaperId)}'`);
+      wallpapers = wallpapers.map((x) =>
+        x.wallpaperId === preset.wallpaperId ? { ...x, userProperties: { ...preset.properties }, adjustments: { ...preset.adjustments } } : x
+      );
       return null;
     },
     playback_set_paused: (args) => {
@@ -777,8 +977,26 @@ export function createMockBackend(
       const monitor = monitors.find((m) => m.monitorId === String(args.monitorId));
       if (!monitor) throw new Error(`Monitor '${String(args.monitorId)}' is not connected`);
       if (monitor.activeSource.kind === 'workshop') throw new Error('This display shows a single wallpaper: nothing to advance');
+      if (monitor.activeSource.kind === 'none') throw new Error('This display has no wallpaper: nothing to advance');
       if (monitor.activeSource.kind === 'photo_api') return rotate(monitor.monitorId);
-      return null;
+      if (monitor.activeSource.kind !== 'playlist') throw new Error('This display has no wallpaper: nothing to advance');
+      // Playlist: advance to the next playable item (wrapping), like the backend —
+      // never a silent no-op success.
+      const playlistId = monitor.activeSource.playlistId;
+      const playlist = playlists.find((p) => p.playlistId === playlistId);
+      if (!playlist) throw new Error(`Playlist '${playlistId}' not found`);
+      const len = playlist.items.length;
+      const current = playlistIndexByMonitor.get(monitor.monitorId) ?? 0;
+      let next = -1;
+      for (let step = 1; step <= len; step += 1) {
+        const idx = (current + step) % len;
+        const item = playlist.items[idx];
+        if (playlistItemAllowed(playlist, item) && playlistItemPlayable(item)) { next = idx; break; }
+      }
+      if (next < 0 || (next === current && playlist.items[next].kind === 'workshop')) {
+        throw new Error('This playlist has nothing to advance');
+      }
+      return showPlaylistItem(monitor.monitorId, playlist, next, true);
     },
 
     monitor_set_volume: (args) => {
@@ -836,7 +1054,55 @@ export function createMockBackend(
     },
     settings_get: () => settings,
     settings_update: (args) => {
-      settings = { ...settings, ...(args.settings as Partial<AppSettings>) };
+      // Mirror merge_settings_patch + sanitize_settings: unknown keys ignored, wrong
+      // types rejected, overlong/duplicate/invalid hotkeys reject the whole update.
+      const patch = args.settings as Record<string, unknown> | null;
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw new Error('settings must be an object');
+      }
+      const integerKeys = new Set(['rotationIntervalSeconds', 'maxPhotoCacheBytes', 'photoDownloadsPerDay']);
+      const merged: AppSettings = { ...settings };
+      for (const [key, value] of Object.entries(patch)) {
+        if (!Object.hasOwn(settings, key)) continue;
+        const current = settings[key as keyof AppSettings];
+        if (key === 'fpsCap') {
+          if (typeof value !== 'string' && typeof value !== 'number') {
+            throw new Error('Invalid settings: fpsCap must be a number or string');
+          }
+        } else if (key === 'photoCaptionByMonitor') {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) {
+            throw new Error('Invalid settings: photoCaptionByMonitor must be an object');
+          }
+          for (const parts of Object.values(value as Record<string, unknown>)) {
+            if (!parts || typeof parts !== 'object' || Array.isArray(parts)) {
+              throw new Error('Invalid settings: photoCaptionByMonitor values must be objects');
+            }
+            const p = parts as Record<string, unknown>;
+            if (typeof p.time !== 'boolean' || typeof p.album !== 'boolean' || typeof p.exif !== 'boolean') {
+              throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
+            }
+          }
+        } else if (typeof value !== typeof current) {
+          throw new Error(`Invalid settings: ${key} must be a ${typeof current}`);
+        } else if (typeof value === 'number' && !Number.isFinite(value)) {
+          throw new Error(`Invalid settings: ${key} must be finite`);
+        } else if (integerKeys.has(key) && typeof value === 'number' && (!Number.isInteger(value) || value < 0)) {
+          throw new Error(`Invalid settings: ${key} must be a non-negative integer`);
+        }
+        (merged as unknown as Record<string, unknown>)[key] = value;
+      }
+      if ([...String(merged.nextHotkey)].length > 64 || [...String(merged.pauseHotkey)].length > 64) {
+        throw new Error('Shortcut is too long (64 characters maximum)');
+      }
+      const hotkeysChanged = merged.nextHotkey !== settings.nextHotkey || merged.pauseHotkey !== settings.pauseHotkey;
+      if (hotkeysChanged) {
+        validateAccelerator(String(merged.nextHotkey));
+        validateAccelerator(String(merged.pauseHotkey));
+        const next = String(merged.nextHotkey).trim().toLowerCase();
+        const pause = String(merged.pauseHotkey).trim().toLowerCase();
+        if (next !== '' && next === pause) throw new Error('Next and Pause cannot use the same shortcut');
+      }
+      settings = sanitizeMockSettings(merged);
       emitEvent('settings://changed', settings);
       return null;
     },
@@ -880,6 +1146,7 @@ export function createMockBackend(
       if (!String(args.path ?? '')) throw new Error('Choose a backup file.');
       return {
         settings: true,
+        hotkeysSkipped: false,
         playlists: playlists.length,
         favorites: wallpapers.filter((w) => w.isFavorite).length + favorites.size,
         wallpapers: wallpapers.length,

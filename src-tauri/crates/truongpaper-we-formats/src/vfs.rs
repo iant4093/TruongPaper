@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Cursor, Error, ErrorKind, Read, Result as IoResult, Seek, SeekFrom};
 use std::ops::Range;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 static BUNDLED_ASSETS_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -317,35 +317,45 @@ impl WeVirtualFileSystem {
     }
 
     /// Normalizes a Wallpaper Engine virtual path and rejects any `..` traversal component.
+    /// Leading separators keep their existing meaning (stripped: virtual paths are always
+    /// relative to a VFS root); redundant separators, `.` segments, and a trailing slash
+    /// are collapsed so `./a//b/` and `a/b` resolve to the same entry.
     pub fn sanitize_virtual_path(raw: &str) -> IoResult<String> {
-        let normalized = raw
-            .trim()
-            .trim_start_matches(['/', '\\'])
-            .replace('\\', "/");
-        for comp in Path::new(&normalized).components() {
-            if matches!(
-                comp,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            ) {
-                return Err(Error::new(
-                    ErrorKind::PermissionDenied,
-                    format!("Rejected path traversal in VFS: {raw}"),
-                ));
+        let rejected = || {
+            Error::new(
+                ErrorKind::PermissionDenied,
+                format!("Rejected path traversal in VFS: {raw}"),
+            )
+        };
+        let normalized = raw.trim().replace('\\', "/");
+        // A Windows prefix (`C:`) or a rooted path keeps its traversal semantics below:
+        // only literal separators at the very start are stripped (existing behavior).
+        let normalized = normalized.trim_start_matches('/');
+        let mut segments: Vec<&str> = Vec::new();
+        for seg in normalized.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
             }
             // Windows DOS normalization strips trailing spaces/dots per segment, so a
             // segment like `.. ` or `.. .` would become `..` at open time: reject any
-            // segment ending in a space or dot (other than "." itself) on every platform.
-            if let Component::Normal(seg) = comp {
-                let seg = seg.to_string_lossy();
-                if seg.len() > 1 && (seg.ends_with(' ') || seg.ends_with('.')) {
-                    return Err(Error::new(
-                        ErrorKind::PermissionDenied,
-                        format!("Rejected path traversal in VFS: {raw}"),
-                    ));
-                }
+            // segment ending in a space or dot (other than "." itself, dropped above)
+            // on every platform, plus any remaining `..`/prefix segment.
+            if seg == ".."
+                || seg.ends_with(':')
+                || (seg.len() > 1 && (seg.ends_with(' ') || seg.ends_with('.')))
+            {
+                return Err(rejected());
             }
+            segments.push(seg);
         }
-        Ok(normalized)
+        // Drive-relative forms like `C:foo` carry a prefix in the first segment.
+        if segments
+            .first()
+            .is_some_and(|s| s.len() >= 2 && s.as_bytes()[1] == b':')
+        {
+            return Err(rejected());
+        }
+        Ok(segments.join("/"))
     }
 
     /// Resolves a virtual path across all 4 VFS layers in strict priority order.
@@ -593,8 +603,10 @@ mod tests {
         bytes.truncate(bytes.len() - 2); // entry now extends past EOF
         let path = tmp.0.join("scene.pkg");
         fs::write(&path, bytes).unwrap();
-        let pkg = MappedPkg::open(&path).unwrap();
-        assert!(pkg.read_entry("x.bin").is_none());
+        // Entry ranges are validated against the file length at index parse time, so
+        // a truncated archive is rejected outright instead of yielding a slice that
+        // reaches past the mapping.
+        assert!(MappedPkg::open(&path).is_err());
     }
 
     #[cfg(unix)]

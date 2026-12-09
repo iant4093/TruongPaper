@@ -33,6 +33,27 @@ fn u64_field(details: &serde_json::Value, key: &str) -> Option<u64> {
     })
 }
 
+/// Recognized `banned` encodings: bool, any nonzero number (`1`, `1.0`, `-1`), or a
+/// trimmed string (`"true"`/`"false"`/`"1"`/`"0"`/numeric). Anything else is `None`.
+fn recognized_banned_flag(value: &serde_json::Value) -> Option<bool> {
+    match value {
+        serde_json::Value::Bool(b) => Some(*b),
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .map(|f| f != 0.0)
+            .filter(|_| n.as_f64().is_some_and(|f| f.is_finite())),
+        serde_json::Value::String(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            match t.as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => t.parse::<i64>().ok().map(|n| n != 0),
+            }
+        }
+        _ => None,
+    }
+}
+
 fn str_field(details: &serde_json::Value, key: &str) -> Option<String> {
     details.get(key).and_then(|v| v.as_str()).map(String::from)
 }
@@ -54,14 +75,15 @@ pub fn parse_published_file_details(
     if result != 1 {
         bail!("Workshop item #{workshop_id} was not found (Steam result code {result})");
     }
-    // Banned items answer `result: 1` with `banned: 1`.
-    let banned = details.get("banned").and_then(|v| {
-        v.as_bool()
-            .map(|b| if b { 1 } else { 0 })
-            .or_else(|| v.as_u64())
-            .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
-    });
-    if banned.is_some_and(|b| b != 0) {
+    // Banned items answer `result: 1` with `banned: 1`. Like `result` above, the flag
+    // must be present in a recognizable form (bool, number incl. `1.0`/negatives, or a
+    // padded `"true"`/`"1"`/`"false"`/`"0"`/numeric string): missing or unrecognized
+    // fails closed instead of silently treating the item as not banned.
+    let banned = details.get("banned").and_then(recognized_banned_flag);
+    let Some(banned) = banned else {
+        bail!("Steam response for #{workshop_id} has no recognizable banned flag");
+    };
+    if banned {
         bail!("Workshop item #{workshop_id} is banned on Steam");
     }
 
@@ -160,6 +182,7 @@ mod tests {
         json!({"response": {"result": 1, "resultcount": 1, "publishedfiledetails": [{
             "publishedfileid": "2841928371",
             "result": 1,
+            "banned": 0,
             "consumer_app_id": consumer,
             "creator_app_id": consumer,
             "title": "Neon City",
@@ -215,6 +238,42 @@ mod tests {
             .unwrap()
             .remove("result");
         assert!(parse_published_file_details("2841928371", &no_result).is_err());
+        // Banned encodings fail closed: float 1.0, "true", negatives, padded strings,
+        // and a missing/unrecognized flag are all rejected; "0"/false pass.
+        for bad in [
+            json!(1.0),
+            json!(-1),
+            json!("true"),
+            json!(" 1 "),
+            json!("yes"),
+        ] {
+            let mut b = sample(431960);
+            b["response"]["publishedfiledetails"][0]["banned"] = bad.clone();
+            assert!(
+                parse_published_file_details("2841928371", &b).is_err(),
+                "banned={bad} must be rejected"
+            );
+        }
+        for good in [
+            json!(0),
+            json!(0.0),
+            json!(false),
+            json!("0"),
+            json!(" false "),
+        ] {
+            let mut b = sample(431960);
+            b["response"]["publishedfiledetails"][0]["banned"] = good.clone();
+            assert!(
+                parse_published_file_details("2841928371", &b).is_ok(),
+                "banned={good} must pass"
+            );
+        }
+        let mut missing_banned = sample(431960);
+        missing_banned["response"]["publishedfiledetails"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("banned");
+        assert!(parse_published_file_details("2841928371", &missing_banned).is_err());
         // A consumer_app_id that only aliases 431960 after u32 truncation is rejected.
         let mut alias = sample(431960);
         alias["response"]["publishedfiledetails"][0]["consumer_app_id"] =

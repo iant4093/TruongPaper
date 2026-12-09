@@ -1237,13 +1237,27 @@ mod platform {
                     return;
                 };
                 let screens = NSScreen::screens(mtm);
+                // Screen frames are Cocoa (bottom-left); the target rect is Quartz
+                // (top-left), so match on the converted rect — origin.y included, or a
+                // display stacked above/below the primary could match the wrong screen.
+                let primary_h = screens.iter().next().map_or(0.0, |s| s.frame().size.height);
                 let picked = target
                     .and_then(|t| {
                         screens.iter().find(|s| {
                             let f = s.frame();
-                            (f.origin.x - t.x).abs() <= 2.0
-                                && (f.size.width - t.width).abs() <= 2.0
-                                && (f.size.height - t.height).abs() <= 2.0
+                            let q = truongpaper_platform::cursor::cocoa_rect_to_quartz(
+                                ScreenRect::new(
+                                    f.origin.x,
+                                    f.origin.y,
+                                    f.size.width,
+                                    f.size.height,
+                                ),
+                                primary_h,
+                            );
+                            (q.x - t.x).abs() <= 2.0
+                                && (q.y - t.y).abs() <= 2.0
+                                && (q.width - t.width).abs() <= 2.0
+                                && (q.height - t.height).abs() <= 2.0
                         })
                     })
                     .or_else(|| screens.iter().next());
@@ -1279,8 +1293,10 @@ mod platform {
     const POSITION_CHECK_EVERY: Duration = Duration::from_secs(1);
 
     pub struct DesktopSurfaces {
-        /// Monitor id, window, and the display rectangle (virtual screen) it must cover.
-        hwnds: Vec<(String, HWND, RECT)>,
+        /// Monitor id, window, the display rectangle (virtual screen) it must cover, and
+        /// whether it is intentionally hidden (the drift repair in `pump` re-attaches with
+        /// `WS_VISIBLE`, so hidden windows must be re-hidden after a repair).
+        hwnds: Vec<(String, HWND, RECT, bool)>,
         events: Receiver<DesktopLifecycleEvent>,
         /// `TaskbarCreated` arrived: every window must be attached to the new desktop.
         explorer_restarted: bool,
@@ -1342,7 +1358,7 @@ mod platform {
             geoms: &[MonitorGeometry],
             keep: &[String],
         ) -> Vec<SurfaceTarget> {
-            self.hwnds.retain(|(id, hwnd, _)| {
+            self.hwnds.retain(|(id, hwnd, _, _)| {
                 if keep.contains(id) {
                     return true;
                 }
@@ -1360,7 +1376,7 @@ mod platform {
         pub fn take_rebuild_required(&mut self) -> bool {
             let restarted = std::mem::take(&mut self.explorer_restarted);
             // SAFETY: read-only checks of window handles.
-            let lost = self.hwnds.iter().any(|(_, hwnd, _)| unsafe {
+            let lost = self.hwnds.iter().any(|(_, hwnd, _, _)| unsafe {
                 !IsWindow(Some(*hwnd)).as_bool()
                     || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
             });
@@ -1398,11 +1414,18 @@ mod platform {
                     let r = m.monitor_rect;
                     if keep.contains(&m.monitor_id) {
                         // Still drawing: only follow the desktop layer if it moved.
-                        if let Some((_, hwnd, rect)) =
-                            self.hwnds.iter_mut().find(|(id, _, _)| *id == m.monitor_id)
+                        if let Some((_, hwnd, rect, hidden)) = self
+                            .hwnds
+                            .iter_mut()
+                            .find(|(id, _, _, _)| *id == m.monitor_id)
                         {
                             win_desktop::attach_hwnd_to_desktop(*hwnd, &desktop, r);
                             *rect = r;
+                            // Attach forces WS_VISIBLE: re-hide windows that are hidden on
+                            // purpose (macOS's own wallpaper showing through).
+                            if *hidden {
+                                let _ = ShowWindow(*hwnd, SW_HIDE);
+                            }
                         }
                         continue;
                     }
@@ -1460,7 +1483,7 @@ mod platform {
                         Ok(surface) => {
                             // Only windows with a live surface are retained: an orphaned
                             // visible desktop window with no owner must never survive.
-                            self.hwnds.push((m.monitor_id.clone(), hwnd, r));
+                            self.hwnds.push((m.monitor_id.clone(), hwnd, r, false));
                             out.push(SurfaceTarget {
                                 monitor_id: m.monitor_id.clone(),
                                 surface,
@@ -1510,7 +1533,7 @@ mod platform {
             // Something else (a Windows wallpaper or slideshow change on 24H2) can destroy the
             // desktop layer under the windows without any display or Explorer event.
             // SAFETY: read-only checks of window handles.
-            let lost = self.hwnds.iter().any(|(_, hwnd, _)| unsafe {
+            let lost = self.hwnds.iter().any(|(_, hwnd, _, _)| unsafe {
                 !IsWindow(Some(*hwnd)).as_bool()
                     || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
             });
@@ -1527,12 +1550,19 @@ mod platform {
                 }
                 return;
             }
-            for (id, hwnd, rect) in &self.hwnds {
+            for (id, hwnd, rect, hidden) in &self.hwnds {
                 // SAFETY: windows created by this thread in `create`.
                 if unsafe { win_desktop::keep_over_monitor(*hwnd, self.desktop.as_ref(), *rect) } {
                     tracing::info!(
                         "wallpaper window of {id} had moved off its display; moved back"
                     );
+                    // The repair re-attaches with WS_VISIBLE: a window hidden on purpose
+                    // (system wallpaper showing through) must stay hidden, or it would
+                    // repaint its stale surface over Explorer's desktop until the loop's
+                    // next visibility pass.
+                    if *hidden {
+                        let _ = ShowWindow(*hwnd, SW_HIDE);
+                    }
                 }
             }
         }
@@ -1540,10 +1570,11 @@ mod platform {
         /// Shows or hides the surface window of one display. Hidden, Explorer's desktop
         /// window behind it paints the Windows wallpaper.
         pub fn set_visible(&mut self, _app: &AppHandle, monitor_id: &str, visible: bool) {
-            for (id, hwnd, _) in &self.hwnds {
+            for (id, hwnd, _, hidden) in &mut self.hwnds {
                 if id != monitor_id {
                     continue;
                 }
+                *hidden = !visible;
                 // SAFETY: a window created by this thread in `create`.
                 unsafe {
                     let _ = ShowWindow(*hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -1565,7 +1596,7 @@ mod platform {
         }
 
         pub fn teardown(&mut self, _app: &AppHandle) {
-            for (_, hwnd, _) in self.hwnds.drain(..) {
+            for (_, hwnd, _, _) in self.hwnds.drain(..) {
                 // SAFETY: windows created by this thread in `create`.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
@@ -1576,7 +1607,7 @@ mod platform {
         /// Destroys the surface window of one display (call after dropping its surface, e.g.
         /// when its renderer setup failed: no orphan blank window may survive).
         pub fn teardown_monitor(&mut self, _app: &AppHandle, monitor_id: &str) {
-            self.hwnds.retain(|(id, hwnd, _)| {
+            self.hwnds.retain(|(id, hwnd, _, _)| {
                 if id != monitor_id {
                     return true;
                 }
@@ -1987,7 +2018,20 @@ impl PhotoWorker {
                     let mut batch = vec![first];
                     batch.extend(job_rx.try_iter());
                     for job in coalesce_jobs(batch) {
-                        if done_tx.send(run_photo_job(job)).is_err() {
+                        // Mirror the scene load worker: a panicking decode (a corrupt image
+                        // reaching a decoder edge) must neither kill this thread for good
+                        // nor strand the monitor's `awaiting_photo` — deliver an error done
+                        // for the job so the render thread clears its load-pending marker.
+                        let (monitor_id, generation, preview) =
+                            (job.monitor_id.clone(), job.generation, job.preview);
+                        let done = catch_unwind(AssertUnwindSafe(|| run_photo_job(job)))
+                            .unwrap_or_else(|_| PhotoDone {
+                                monitor_id: monitor_id.clone(),
+                                generation,
+                                preview,
+                                result: Err("photo decode panicked".into()),
+                            });
+                        if done_tx.send(done).is_err() {
                             return;
                         }
                         host.wake();
@@ -2272,6 +2316,9 @@ struct SceneState {
     diag: DiagState,
     /// `SceneGraph::render_epoch` at the last `SceneRenderer::load`.
     loaded_epoch: u64,
+    /// `SceneRuntime::effect_render_epoch` at the last `SceneRenderer::load` (script-driven
+    /// `effectvisible.*` changes ride the same debounced reload).
+    loaded_effect_epoch: u64,
     /// When the last property-triggered reload ran (for the debounce).
     last_reload: Option<Instant>,
     /// An epoch change is waiting for the debounce to elapse.
@@ -2314,7 +2361,8 @@ impl SceneState {
     /// `true` while a reload is still waiting (the host keeps ticking until it ran).
     fn flush_pending_reload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let epoch = self.runtime.graph().render_epoch();
-        if epoch == self.loaded_epoch {
+        let effect_epoch = self.runtime.effect_render_epoch();
+        if epoch == self.loaded_epoch && effect_epoch == self.loaded_effect_epoch {
             self.reload_pending = false;
             return false;
         }
@@ -2325,6 +2373,7 @@ impl SceneState {
         }
         self.reload_pending = false;
         self.loaded_epoch = epoch;
+        self.loaded_effect_epoch = effect_epoch;
         self.last_reload = Some(now);
         let warnings = self
             .renderer
@@ -2401,12 +2450,19 @@ impl SceneState {
             0.0
         };
         if self.sound_volume != Some(volume) {
+            // First volume for this player (owner just gained): start the plans. Later
+            // changes only retune the master volume live — stopping and re-playing every
+            // layer on a volume drag restarted looped sounds from their first sample.
+            let first = self.sound_volume.is_none();
             self.sound_volume = Some(volume);
             if let Some(sounds) = &mut self.sounds {
-                sounds.stop_all();
-                let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
-                sounds.play_plans(plans);
-                sounds.set_paused(self.paused);
+                if first {
+                    let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
+                    sounds.play_plans(plans);
+                    sounds.set_paused(self.paused);
+                } else {
+                    sounds.set_master_volume(volume);
+                }
             }
         }
         self.speed = truongpaper_renderer::clamp_playback_speed(adj.playback_speed);
@@ -2665,6 +2721,7 @@ impl MonitorRenderer {
         workers: (&PhotoWorker, &SceneLoadWorker),
         max_display: (u32, u32),
         rt: Option<&MonitorRuntime>,
+        span_size: Option<[f32; 2]>,
     ) {
         let (worker, scene_worker) = workers;
         let generation = rt.map_or(0, |r| r.generation);
@@ -2754,11 +2811,9 @@ impl MonitorRenderer {
                 scene_worker.submit(SceneJob {
                     monitor_id: self.monitor_id.clone(),
                     generation,
-                    monitor_size: scene_monitor_size(
-                        self.config.width,
-                        self.config.height,
-                        self.scale_factor,
-                    ),
+                    monitor_size: span_size.unwrap_or_else(|| {
+                        scene_monitor_size(self.config.width, self.config.height, self.scale_factor)
+                    }),
                     desc,
                 });
             }
@@ -2831,7 +2886,17 @@ impl MonitorRenderer {
             finish_scene_gpu(device, queue, cpu, &desc, rt).map_err(|err| err.to_string())
         });
         match loaded {
-            Ok(state) => {
+            Ok(mut state) => {
+                // Property changes that arrived while this scene was loading were not
+                // delivered to it (the render-event pass only reaches loaded scenes), and
+                // the worker loaded the descriptor snapshot from submit time. The host
+                // descriptor carries every merged change, so replay it onto the fresh scene
+                // when it moved on since submit.
+                if let Some(ActiveRuntime::Scene(fresh)) = rt.map(|r| &r.active) {
+                    if fresh.user_properties_json != desc.user_properties_json {
+                        state.apply_properties(device, queue, &fresh.user_properties_json);
+                    }
+                }
                 self.content = Content::Scene(Box::new(state));
                 release_free_memory();
                 tracing::debug!(
@@ -2940,6 +3005,10 @@ impl MonitorRenderer {
             self.dirty = true;
         }
         self.was_rendering = should_render;
+        // Recompute `stalled` every pass: it is only rewritten by `acquire`, and a monitor
+        // that skips acquire while hidden/paused would otherwise keep a stale `true` and
+        // hold the loop in its fast retry wait (50 ms full passes) indefinitely.
+        self.stalled = false;
         let mut base = rt.map(|r| r.uniforms).unwrap_or_default();
         if let Some(span) = span {
             base.span_offset_x = span.offset[0];
@@ -3180,6 +3249,11 @@ impl MonitorRenderer {
                 left_down: false,
             });
             scene.runtime.step(dt, c.pos, c.left_down, &left, &right);
+            // Advance sound layers (loop/random/single sequencing between files) once per
+            // stepped frame; paused scenes skip this block, matching their frozen runtime.
+            if let Some(sounds) = &mut scene.sounds {
+                sounds.tick();
+            }
             for v in &mut scene.videos {
                 if let Some(frame) = v.source.latest_frame() {
                     scene.renderer.upload_video_frame(queue, &v.path, &frame);
@@ -3341,8 +3415,10 @@ fn finish_scene_gpu(
         videos_started.elapsed()
     );
     let loaded_epoch = runtime.graph().render_epoch();
+    let loaded_effect_epoch = runtime.effect_render_epoch();
     let mut state = SceneState {
         loaded_epoch,
+        loaded_effect_epoch,
         last_reload: None,
         reload_pending: false,
         wallpaper_id: rt.and_then(|r| r.wallpaper_id.clone()),
@@ -3681,16 +3757,27 @@ fn run_renderer(
         let loop_start = Instant::now();
         desktop.pump();
         let mut platform_event = false;
+        // Geometry to consider rebuilding for: a platform display event, or the periodic
+        // safety-net refresh finding a change the event path missed. Both go through the
+        // same rebuild below; a refresh that only swaps rects under live surfaces (the old
+        // behavior) left added displays black and removed ones drawing to dead surfaces.
+        let mut pending_geoms: Option<Vec<MonitorGeometry>> = None;
         if desktop.take_changed() {
             platform_event = true;
             invalidate_live_monitors();
-            let next = monitor_geometries(app);
+            pending_geoms = Some(monitor_geometries(app));
+        } else if geoms_at.elapsed() >= GEOMETRY_REFRESH {
+            invalidate_live_monitors();
+            pending_geoms = Some(monitor_geometries(app));
+        }
+        if let Some(next) = pending_geoms {
             // Windows must rebuild on Explorer restart (or lost windows) even when geometry is
             // unchanged. Other notifications (a fullscreen game changing display mode on
             // Alt+Tab, work area updates) must not tear down live windows: that showed the
             // system wallpaper for a moment.
             let rebuild_all = desktop.take_rebuild_required();
             if rebuild_all || surface_geometry_changed(&surface_geoms, &next) {
+                platform_event = true;
                 let diff = GeometryDiff::between(&surface_geoms, &next);
                 let keep = windows_to_keep(
                     platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS,
@@ -3724,8 +3811,17 @@ fn run_renderer(
                 // Only displays that still had a renderer keep their window.
                 let keep: Vec<String> = kept.iter().map(|m| m.monitor_id.clone()).collect();
                 geoms = next;
-                surface_geoms = geoms.clone();
                 geoms_at = Instant::now();
+                // `surface_geoms` (the last successfully built set) only advances after the
+                // recreation below covers every display: marking it before creating made a
+                // transient failure (Explorer still starting, a surface that would not
+                // configure) look identical to the failed target set, so nothing retried
+                // and that display stayed black. A partial failure now differs from
+                // `surface_geoms` and the next refresh rebuilds it.
+                // Let queued work finish before windows are destroyed, as at shutdown:
+                // destroying a swapchain with a present in flight is what the shutdown
+                // poll protects against, and the in-loop rebuild destroys windows too.
+                let _ = gpu.device.poll(wgpu::Maintain::Wait);
                 let targets = if keep.is_empty() {
                     desktop.teardown(app);
                     desktop.create(app, instance, &geoms)
@@ -3755,6 +3851,19 @@ fn run_renderer(
                         .position(|g| g.id == m.monitor_id)
                         .unwrap_or(usize::MAX)
                 });
+                let rebuilt_all = geoms
+                    .iter()
+                    .all(|g| monitors.iter().any(|m| m.monitor_id == g.id));
+                if rebuilt_all {
+                    surface_geoms = geoms.clone();
+                } else {
+                    tracing::warn!(
+                        "desktop surfaces cover only {}/{} displays after recreation; \
+                         surface_geoms stays behind so the next refresh retries",
+                        monitors.len(),
+                        geoms.len()
+                    );
+                }
                 if !geoms.is_empty() {
                     let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
                     host.retain_monitors(&ids);
@@ -3778,6 +3887,9 @@ fn run_renderer(
                 }
             } else {
                 tracing::debug!("ignored display notification with unchanged geometry");
+                geoms = next;
+                geoms_at = Instant::now();
+                refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
             }
         }
         #[cfg(target_os = "macos")]
@@ -3786,12 +3898,6 @@ fn run_renderer(
             for monitor in &mut monitors {
                 monitor.dirty = true;
             }
-        }
-        if geoms_at.elapsed() >= GEOMETRY_REFRESH {
-            invalidate_live_monitors();
-            geoms = monitor_geometries(app);
-            geoms_at = Instant::now();
-            refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
         }
 
         // Decoded photos delivered by the worker.
@@ -3895,6 +4001,20 @@ fn run_renderer(
                 span_rt,
             )
         };
+        // Scene jobs in span mode load against the union canvas (in the span source's
+        // logical points), not the submitting display's own size: scripts sizing from the
+        // screen resolution must see the whole spanned scene, whose slice each display draws.
+        let span_size = (span_on && geoms.len() > 1).then(|| {
+            let (w, h) = photo_display_cap(&geoms, true);
+            let scale = span_source_monitor(&geoms)
+                .and_then(|id| geoms.iter().find(|g| g.id == id))
+                .and_then(|g| {
+                    (g.logical.width > 0.0)
+                        .then_some((f64::from(g.physical.2) / g.logical.width) as f32)
+                })
+                .unwrap_or(1.0);
+            scene_monitor_size(w, h, scale)
+        });
         let playing = |id: &str| !suspended && host.monitor_should_render(id);
         let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
         for m in &mut monitors {
@@ -3912,6 +4032,7 @@ fn run_renderer(
                 (&worker, &scene_worker),
                 max_display,
                 rt,
+                span_size,
             );
             m.finish_scene(&gpu.device, &gpu.queue, rt);
             if let Content::Scene(scene) = &mut m.content {
@@ -3990,19 +4111,27 @@ fn run_renderer(
                 overlay.as_ref(),
             );
             if let Some(rt) = rt {
+                // A spanned display presents the span source's generation, which the host
+                // only ever records (and accepts) under the span source's own identity:
+                // presenting under this display's id matched no runtime generation there.
+                let presented_id = if spanned {
+                    span_source_id.as_deref().unwrap_or(&m.monitor_id)
+                } else {
+                    &m.monitor_id
+                };
                 if m.generation == Some(rt.generation)
                     && rt.presented_generation != rt.generation
                     && !m.dirty
                     && m.awaiting_photo.is_none()
                     && (matches!(m.content, Content::Scene(_))
                         || matches!(m.content, Content::Photo) && m.to.is_some())
-                    && host.note_presented(&m.monitor_id, rt.generation)
+                    && host.note_presented(presented_id, rt.generation)
                 {
                     emit_loaded(app, &m.monitor_id, rt.wallpaper_id.clone());
                 } else if m.load_failed && m.generation == Some(rt.generation) {
                     // Nothing will be presented; release the outgoing Web/Video window so the
                     // error card is not hidden behind the old wallpaper.
-                    host.note_presented(&m.monitor_id, rt.generation);
+                    host.note_presented(presented_id, rt.generation);
                 }
             }
             if let Some(err) = m.pending_error.take() {

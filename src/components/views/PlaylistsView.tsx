@@ -31,48 +31,120 @@ const newPlaylistId = () =>
 const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === 'object' && !Array.isArray(v);
 
+/** Import caps: a playlist export is small; anything past these is not one of ours. */
+export const MAX_PLAYLIST_IMPORT_BYTES = 5 * 1024 * 1024;
+const MAX_IMPORT_PLAYLISTS = 1000;
+const MAX_IMPORT_PRESETS = 1000;
+const MAX_IMPORT_ALBUMS = 1000;
+const MAX_PLAYLIST_ITEMS = 1000;
+const MAX_NAME_CHARS = 128;
+const MAX_ID_CHARS = 512;
+const charCount = (s: string) => [...s].length;
+
+/** Adjustment ranges as documented on `UniversalAdjustments` (backend-clamped there). */
+const ADJUSTMENT_RANGES: Record<string, readonly [number, number]> = {
+  volume: [0, 1], audioSensitivity: [0, 5], playbackSpeed: [0.1, 2], zoom: [0.5, 2],
+  offsetX: [-1, 1], offsetY: [-1, 1], brightness: [-0.5, 0.5], contrast: [0.5, 2],
+  saturation: [0, 2], hueShift: [-Math.PI, Math.PI],
+};
+const FIT_MODES = ['fill', 'fit_blur', 'fit_black', 'stretch'];
+
+/** Fully validate adjustments before any live write: known keys only, finite in-range numbers. */
+const isValidAdjustments = (a: unknown): boolean => {
+  if (!isPlainRecord(a)) return false;
+  const allowed = new Set([...Object.keys(ADJUSTMENT_RANGES), 'muted', 'fitMode']);
+  if (!Object.keys(a).every((k) => allowed.has(k))) return false;
+  if ('muted' in a && typeof a.muted !== 'boolean') return false;
+  if ('fitMode' in a && !FIT_MODES.includes(a.fitMode as string)) return false;
+  return Object.entries(ADJUSTMENT_RANGES).every(([key, [lo, hi]]) =>
+    !(key in a) || (typeof a[key] === 'number' && Number.isFinite(a[key]) && (a[key] as number) >= lo && (a[key] as number) <= hi));
+};
+
+/** Mirror the backend's scalar property rules (`validate_property_update`) so a bad entry
+ *  is dropped up front instead of failing after earlier live writes have landed. */
+const isValidPropertyValue = (key: string, v: unknown): boolean => {
+  const trimmed = key.trim();
+  if (trimmed === '' || charCount(trimmed) > MAX_NAME_CHARS) return false;
+  if (typeof v === 'string') return charCount(v) <= 4096;
+  if (typeof v === 'boolean') return true;
+  return typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 3.4028235e38;
+};
+
 const isValidPlaylist = (p: unknown): p is Playlist =>
   isPlainRecord(p) &&
-  typeof p.playlistId === 'string' && p.playlistId.trim() !== '' &&
-  typeof p.name === 'string' && p.name.trim() !== '' &&
+  typeof p.playlistId === 'string' && p.playlistId.trim() !== '' && charCount(p.playlistId.trim()) <= MAX_ID_CHARS &&
+  typeof p.name === 'string' && p.name.trim() !== '' && charCount(p.name.trim()) <= MAX_NAME_CHARS &&
   ['photos_only', 'workshop_only', 'mixed'].includes(p.mode as string) &&
   typeof p.intervalSeconds === 'number' && Number.isFinite(p.intervalSeconds) && p.intervalSeconds >= 0 &&
-  Array.isArray(p.items) && p.items.length > 0 &&
+  Array.isArray(p.items) && p.items.length > 0 && p.items.length <= MAX_PLAYLIST_ITEMS &&
   p.items.every((i) =>
     isPlainRecord(i) &&
-    (i.kind === 'photo_api_draw' || (i.kind === 'workshop' && typeof i.wallpaperId === 'string' && (i.wallpaperId as string).trim() !== '')),
-  );
+    (i.kind === 'photo_api_draw' || (i.kind === 'workshop' && typeof i.wallpaperId === 'string' && (i.wallpaperId as string).trim() !== '' && charCount((i.wallpaperId as string).trim()) <= MAX_ID_CHARS)),
+  ) &&
+  (p.transition === undefined || (isPlainRecord(p.transition) &&
+    ['crossfade', 'blur_dissolve', 'liquid_glass'].includes(p.transition.type as string) &&
+    typeof p.transition.durationSeconds === 'number' && Number.isFinite(p.transition.durationSeconds)));
 
 const isValidPreset = (p: unknown): p is WallpaperPreset =>
   isPlainRecord(p) &&
   typeof p.presetId === 'string' && p.presetId.trim() !== '' &&
   typeof p.wallpaperId === 'string' && p.wallpaperId.trim() !== '' &&
-  typeof p.name === 'string' && p.name.trim() !== '' &&
+  typeof p.name === 'string' && p.name.trim() !== '' && charCount(p.name.trim()) <= MAX_NAME_CHARS &&
   isPlainRecord(p.properties) &&
-  Object.values(p.properties).every((v) => ['string', 'number', 'boolean'].includes(typeof v)) &&
-  isPlainRecord(p.adjustments);
+  Object.entries(p.properties).every(([k, v]) => isValidPropertyValue(k, v)) &&
+  isValidAdjustments(p.adjustments);
+
+/** Slug form used everywhere albums are compared: trimmed and lower-cased. */
+export const normalizeAlbumSlug = (slug: string): string => slug.trim().toLowerCase();
 
 export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const data = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<PlaylistExportFile>;
   if (data.format !== 'truongpaper-playlists' || !Array.isArray(data.playlists)) {
     throw new Error('Not a TruongPaper playlist export file');
   }
-  const playlists = data.playlists.filter(isValidPlaylist);
+  if (data.playlists.length > MAX_IMPORT_PLAYLISTS) throw new Error(`Too many playlists in the file (limit ${MAX_IMPORT_PLAYLISTS})`);
+  if (Array.isArray(data.presets) && data.presets.length > MAX_IMPORT_PRESETS) throw new Error(`Too many presets in the file (limit ${MAX_IMPORT_PRESETS})`);
+  if (Array.isArray(data.albumSlugs) && data.albumSlugs.length > MAX_IMPORT_ALBUMS) throw new Error(`Too many albums in the file (limit ${MAX_IMPORT_ALBUMS})`);
+  // Normalize ids/names the way the backend trims them, and dedupe by trimmed playlist id.
+  const seenIds = new Set<string>();
+  const playlists: Playlist[] = [];
+  for (const p of data.playlists.filter(isValidPlaylist)) {
+    const playlistId = p.playlistId.trim();
+    if (seenIds.has(playlistId)) continue;
+    seenIds.add(playlistId);
+    playlists.push({
+      ...p,
+      playlistId,
+      name: p.name.trim(),
+      items: p.items.map((i) => (i.kind === 'workshop' ? { kind: 'workshop' as const, wallpaperId: i.wallpaperId.trim() } : i)),
+    });
+  }
   const rawPresets = Array.isArray(data.presets) ? data.presets : [];
   const presets = rawPresets.filter(isValidPreset);
+  const seenSlugs = new Set<string>();
+  const albumSlugs = (Array.isArray(data.albumSlugs) ? data.albumSlugs : [])
+    .filter((s): s is string => typeof s === 'string')
+    .map(normalizeAlbumSlug)
+    .filter((s) => s !== '' && !seenSlugs.has(s) && (seenSlugs.add(s), true));
   return {
     format: 'truongpaper-playlists',
     version: 1,
     exportedAt: Number(data.exportedAt ?? Date.now()),
     playlists,
     presets,
-    albumSlugs: Array.isArray(data.albumSlugs) ? data.albumSlugs.filter((s) => typeof s === 'string') : [],
+    albumSlugs,
     droppedPlaylists: data.playlists.length - playlists.length,
     droppedPresets: rawPresets.length - presets.length,
   };
 }
 
-export const PlaylistsView: React.FC = () => {
+export interface PlaylistsDraftState { draft: Playlist | null; original: Playlist | null }
+
+export const PlaylistsView: React.FC<{
+  /** Draft lifted into App, so leaving this tab does not discard a dirty draft. */
+  draftState?: PlaylistsDraftState | null;
+  onDraftStateChange?: (state: PlaylistsDraftState | null) => void;
+}> = ({ draftState = null, onDraftStateChange }) => {
   const loaded = useAppStore((s) => s.loaded);
   const loadFailed = useAppStore((s) => s.loadFailed);
   const monitors = useAppStore((s) => s.monitors);
@@ -91,8 +163,14 @@ export const PlaylistsView: React.FC = () => {
   const usedBy = (playlistId: string) =>
     monitors.filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === playlistId).map((m) => m.name);
 
-  const [draft, setDraft] = useState<Playlist | null>(null);
-  const [draftOriginal, setDraftOriginal] = useState<Playlist | null>(null);
+  // Leaving the Playlists tab unmounts this view; the draft is lifted into App (which
+  // stays mounted), so returning does not discard the user's edits.
+  const [draft, setDraft] = useState<Playlist | null>(() => draftState?.draft ?? null);
+  const [draftOriginal, setDraftOriginal] = useState<Playlist | null>(() => draftState?.original ?? null);
+  const [savingDraft, setSavingDraft] = useState(false);
+  React.useEffect(() => {
+    onDraftStateChange?.(draft ? { draft, original: draftOriginal } : null);
+  }, [draft, draftOriginal, onDraftStateChange]);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const draftDirty = !!draft && !!draftOriginal && JSON.stringify(draft) !== JSON.stringify(draftOriginal);
@@ -124,13 +202,16 @@ export const PlaylistsView: React.FC = () => {
   };
 
   const saveDraft = async () => {
-    if (!draft) return;
+    if (!draft || savingDraft) return;
+    setSavingDraft(true);
     try {
       const saved = await savePlaylist(draft);
       closeDraft();
       toast.success(`Saved playlist “${saved.name}”. Set it from Library.`);
     } catch (err) {
       toast.error(err);
+    } finally {
+      setSavingDraft(false);
     }
   };
 
@@ -172,36 +253,62 @@ export const PlaylistsView: React.FC = () => {
     } catch (err) { toast.error(err, 'Could not save the playlists'); }
   };
 
-  /** Restore one preset: temporarily apply its values, save it, then put the wallpaper back. */
+  /** Restore one preset: temporarily apply its values, save it, then put the wallpaper back.
+   *  The rollback snapshot covers only the imported keys: previously-set keys get their old
+   *  value back and newly-introduced keys get their project default (the backend has no
+   *  property-delete, so a default is the precise behavioural restore available). */
   const restorePreset = async (preset: WallpaperPreset): Promise<boolean> => {
     const state = useAppStore.getState();
     const wallpaper = state.wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
     if (!wallpaper) return false;
     if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return false;
-    const snapshotProps = { ...wallpaper.userProperties };
+    const importedKeys = Object.keys(preset.properties);
+    const rollbackProps: Record<string, string | number | boolean> = {};
+    for (const key of importedKeys) {
+      const prior = wallpaper.userProperties[key];
+      if (prior !== undefined) rollbackProps[key] = prior;
+      else {
+        const fallback = wallpaper.projectJson.general?.properties?.[key]?.value;
+        if (fallback !== undefined && ['string', 'number', 'boolean'].includes(typeof fallback)) rollbackProps[key] = fallback;
+      }
+    }
     const snapshotAdjustments = { ...wallpaper.adjustments };
     const writeProps = async (props: Record<string, string | number | boolean>) => {
       for (const [propKey, propValue] of Object.entries(props)) {
         await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue });
       }
     };
+    const rollback = async (): Promise<boolean> => {
+      try {
+        await writeProps(rollbackProps);
+        await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: snapshotAdjustments });
+        return true;
+      } catch {
+        return false;
+      }
+    };
     try {
       await writeProps(preset.properties);
       await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: preset.adjustments });
       await savePreset(preset.wallpaperId, preset.name);
-      await writeProps(snapshotProps).catch(() => {});
-      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: snapshotAdjustments }).catch(() => {});
-      return true;
     } catch (err) {
-      await writeProps(snapshotProps).catch(() => {});
-      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: snapshotAdjustments }).catch(() => {});
+      await rollback();
       throw err;
     }
+    // A failed rollback leaves the wallpaper showing the imported values: report the
+    // preset as not cleanly restored instead of claiming success.
+    return rollback();
   };
 
   const importPlaylists = async (fileList: FileList | null) => {
     const file = fileList?.[0];
     if (!file) return;
+    if (file.size > MAX_PLAYLIST_IMPORT_BYTES) {
+      toast.error(new Error(`That file is too large (limit ${Math.round(MAX_PLAYLIST_IMPORT_BYTES / (1024 * 1024))} MB).`), 'Could not load the playlist file');
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
+    const draftIdAtImport = draft?.playlistId.trim();
     let parsed: PlaylistExportFile;
     try {
       parsed = parsePlaylistExport(await file.text());
@@ -211,7 +318,7 @@ export const PlaylistsView: React.FC = () => {
       return;
     }
     try {
-      const overwrites = parsed.playlists.filter((p) => playlists.some((existing) => existing.playlistId === p.playlistId));
+      const overwrites = parsed.playlists.filter((p) => playlists.some((existing) => existing.playlistId.trim() === p.playlistId.trim()));
       if (overwrites.length > 0) {
         const names = overwrites.map((p) => `“${p.name}”`).join(', ');
         if (!await confirmAction(
@@ -236,10 +343,14 @@ export const PlaylistsView: React.FC = () => {
       }
       let savedAlbumsCount = 0;
       for (const slug of parsed.albumSlugs) {
-        if (savedAlbums.some((a) => a.albumSlug === slug)) continue;
-        try { await addAlbum(slug); savedAlbumsCount += 1; }
+        const normalized = normalizeAlbumSlug(slug);
+        // Judge against the live store (addAlbum updates it), not the list captured at click.
+        if (useAppStore.getState().savedAlbums.some((a) => normalizeAlbumSlug(a.albumSlug) === normalized)) continue;
+        try { await addAlbum(normalized); savedAlbumsCount += 1; }
         catch (err) { failures.push(err); }
       }
+      // An imported playlist that overwrites the one open as a draft invalidates that draft.
+      if (draftIdAtImport && parsed.playlists.some((p) => p.playlistId.trim() === draftIdAtImport)) closeDraft();
       if (restoredPresets > 0) await refreshAll().catch(() => {});
       const problems: string[] = [];
       if (parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'invalid playlist')} skipped`);
@@ -338,15 +449,15 @@ export const PlaylistsView: React.FC = () => {
 
       {draft && (
         <div className="card" style={{ padding: 16, marginTop: 12 }}>
-          <PlaylistEditor value={draft} onChange={setDraft} />
+          <PlaylistEditor value={draft} onChange={setDraft} disabled={savingDraft} />
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <button
               type="button"
               className="button button-primary"
-              disabled={!playlistIsValid(draft)}
+              disabled={!playlistIsValid(draft) || savingDraft}
               onClick={() => void saveDraft()}
             >
-              <Save size={14} /> Save playlist
+              <Save size={14} /> {savingDraft ? 'Saving…' : 'Save playlist'}
             </button>
             <button type="button" className="button" onClick={() => void cancelDraft()}>
               Cancel

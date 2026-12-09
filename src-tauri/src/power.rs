@@ -14,12 +14,19 @@ static APP: OnceLock<AppHandle> = OnceLock::new();
 static SYSTEM_ASLEEP: AtomicBool = AtomicBool::new(false);
 static DISPLAY_ASLEEP: AtomicBool = AtomicBool::new(false);
 static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+/// Console session disconnected (user switch / fast user switching on Windows): the desktop
+/// is hidden, but the session is not locked — unlocking must not clear this, only the
+/// matching reconnect does.
+static CONSOLE_DISCONNECTED: AtomicBool = AtomicBool::new(false);
+/// Session taken over by a Remote Desktop client: likewise hidden, cleared only by the
+/// matching remote disconnect.
+static REMOTE_DISCONNECTED: AtomicBool = AtomicBool::new(false);
 static WAKE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct PowerEvent {
     pub kind: &'static str,   // "pause" | "resume"
-    pub reason: &'static str, // "sleep" | "display" | "lock"
+    pub reason: &'static str, // "sleep" | "display" | "lock" | "console_disconnect" | "remote_disconnect"
 }
 
 /// Flag affected by a `reason`, or `None` for unknown reasons.
@@ -28,6 +35,8 @@ fn flag_for(reason: &str) -> Option<&'static AtomicBool> {
         "sleep" => Some(&SYSTEM_ASLEEP),
         "display" => Some(&DISPLAY_ASLEEP),
         "lock" => Some(&SESSION_LOCKED),
+        "console_disconnect" => Some(&CONSOLE_DISCONNECTED),
+        "remote_disconnect" => Some(&REMOTE_DISCONNECTED),
         _ => None,
     }
 }
@@ -55,6 +64,8 @@ pub fn rendering_suspended() -> bool {
     SYSTEM_ASLEEP.load(Ordering::Relaxed)
         || DISPLAY_ASLEEP.load(Ordering::Relaxed)
         || SESSION_LOCKED.load(Ordering::Relaxed)
+        || CONSOLE_DISCONNECTED.load(Ordering::Relaxed)
+        || REMOTE_DISCONNECTED.load(Ordering::Relaxed)
 }
 
 fn emit(kind: &'static str, reason: &'static str) {
@@ -186,7 +197,7 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{emit, SESSION_LOCKED};
+    use super::{emit, REMOTE_DISCONNECTED};
     use std::sync::atomic::Ordering;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
@@ -207,18 +218,21 @@ mod platform {
         match msg {
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_LOCK => emit("pause", "lock"),
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_UNLOCK => emit("resume", "lock"),
-            // Switching user or moving the session to Remote Desktop hides this desktop too.
+            // Switching user hides this desktop too, but it is not a lock: tracked under its
+            // own reason so an unlock cannot clear it (only the reconnect does).
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_CONSOLE_DISCONNECT => {
-                emit("pause", "lock")
+                emit("pause", "console_disconnect")
             }
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_CONSOLE_CONNECT => {
-                emit("resume", "lock")
+                emit("resume", "console_disconnect")
             }
             // A Remote Desktop client connecting hides the console desktop the same way;
-            // disconnecting returns the session to the console.
-            WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_REMOTE_CONNECT => emit("pause", "lock"),
+            // disconnecting returns the session to the console. Own reason, as above.
+            WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_REMOTE_CONNECT => {
+                emit("pause", "remote_disconnect")
+            }
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_REMOTE_DISCONNECT => {
-                emit("resume", "lock")
+                emit("resume", "remote_disconnect")
             }
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMSUSPEND => emit("pause", "sleep"),
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
@@ -240,14 +254,21 @@ mod platform {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    /// Seeds the locked flag when this session already runs over Remote Desktop at startup
-    /// (see [`super::start`]); the console desktop is hidden then, exactly as after a
-    /// console disconnect.
-    pub fn seed_initial_state() {
+    /// Seeds the remote-session flag from the current system metric: this session already
+    /// running over Remote Desktop at startup hides the console desktop, exactly as after a
+    /// remote connect (see [`super::start`]). Locked / console-disconnected have no metric
+    /// equivalent; those states arrive as WTS events once registration succeeds, and the
+    /// retry loop below re-seeds this one on every attempt so a remote connect that happens
+    /// inside the retry window is still picked up.
+    fn seed_remote_state() {
         // SAFETY: read-only system metric.
         if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
-            SESSION_LOCKED.store(true, Ordering::Relaxed);
+            REMOTE_DISCONNECTED.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub fn seed_initial_state() {
+        seed_remote_state();
     }
 
     pub fn start() {
@@ -276,12 +297,23 @@ mod platform {
                 Some(hinstance.into()),
                 None,
             ) {
+                // Register for display-power changes first: it does not depend on Terminal
+                // Services, and registering only after the (up to a minute long) session
+                // retry below would miss display on/off transitions in that window.
+                let _ = RegisterPowerSettingNotification(
+                    HANDLE(hwnd.0),
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    REGISTER_NOTIFICATION_FLAGS(0), // DEVICE_NOTIFY_WINDOW_HANDLE == 0
+                );
                 // At login (autostart) Terminal Services may not be ready yet and this fails
                 // (RPC_S_INVALID_BINDING); without it lock/unlock is never seen. Retry for a
-                // minute: 0.5 s, 1 s, 2 s, 4 s ... capped at 8 s.
+                // minute: 0.5 s, 1 s, 2 s, 4 s ... capped at 8 s. Each attempt re-seeds the
+                // remote-session state so a connect inside the window is not missed merely
+                // because no event could be delivered yet.
                 let mut delay = std::time::Duration::from_millis(500);
                 let mut waited = std::time::Duration::ZERO;
                 while let Err(err) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+                    seed_remote_state();
                     if waited >= std::time::Duration::from_secs(60) {
                         tracing::warn!("lock/unlock detection unavailable: {err}");
                         break;
@@ -290,11 +322,7 @@ mod platform {
                     waited += delay;
                     delay = (delay * 2).min(std::time::Duration::from_secs(8));
                 }
-                let _ = RegisterPowerSettingNotification(
-                    HANDLE(hwnd.0),
-                    &GUID_CONSOLE_DISPLAY_STATE,
-                    REGISTER_NOTIFICATION_FLAGS(0), // DEVICE_NOTIFY_WINDOW_HANDLE == 0
-                );
+                seed_remote_state();
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = DispatchMessageW(&msg);
@@ -338,6 +366,23 @@ mod tests {
             wake_generation(),
             wake0 + 1,
             "duplicate resume is not a wake"
+        );
+        // Lock, console disconnect and remote disconnect are independent flags: clearing
+        // one must not clear another (the old shared lock flag let an unlock "resume" a
+        // session that was actually disconnected / remote).
+        record("pause", "console_disconnect");
+        record("pause", "lock");
+        record("resume", "lock");
+        assert!(rendering_suspended(), "still console-disconnected");
+        record("pause", "remote_disconnect");
+        record("resume", "console_disconnect");
+        assert!(rendering_suspended(), "still remote-disconnected");
+        record("resume", "remote_disconnect");
+        assert!(!rendering_suspended());
+        assert_eq!(
+            wake_generation(),
+            wake0 + 2,
+            "the final resume makes the desktop visible again"
         );
         record("pause", "bogus");
         assert!(!rendering_suspended());

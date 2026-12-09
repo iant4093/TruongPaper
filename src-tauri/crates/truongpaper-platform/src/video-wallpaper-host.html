@@ -130,16 +130,28 @@
         if (video.paused) showHeldFrame();
       });
       video.addEventListener('waiting', () => {
+        // Refresh the held canvas from the last decoded frame while stalled: on
+        // non-macOS the held frame was previously only refreshed at load/pause, so
+        // a stall after seeking/looping showed a stale frame.
+        if (!mac) rememberFrame();
         if (hasFrame && revealed) held.hidden = false;
         awaitingFrame = true;
         resumedAt = video.currentTime;
         if (frameRequest === undefined) frameRequest = video.requestVideoFrameCallback?.(showFreshFrame);
       });
+      video.addEventListener('playing', () => {
+        // Playback resumed (e.g. after a stall): capture the fresh frame for the
+        // held canvas before revealing the live video again.
+        if (!mac) rememberFrame();
+        if (awaitingFrame) showFreshFrame();
+      });
       video.addEventListener('timeupdate', () => {
         if (awaitingFrame && video.currentTime !== resumedAt) showFreshFrame();
         if (video.paused || hiddenBySpace) return;
         const now = performance.now();
-        if (mac && now - lastSnapshot >= 500) rememberFrame();
+        // macOS snapshots continuously; other platforms only while awaiting a
+        // fresh frame (stall), so the held canvas never goes stale there either.
+        if ((mac || awaitingFrame) && now - lastSnapshot >= 500) rememberFrame();
         if (adjustments.fitMode === 'fit_blur' && now - lastBackdrop >= 83) {
           if (snapshot(backdrop, 192)) lastBackdrop = now;
         }

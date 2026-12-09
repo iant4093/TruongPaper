@@ -49,6 +49,31 @@ fn clear_marker(new_dir: &Path) {
     let _ = std::fs::remove_file(marker_path(new_dir));
 }
 
+/// Whether a marker's recorded old folder is the one this launch expects to migrate from.
+/// Path equality is component-wise; Windows additionally ignores case. A marker naming any
+/// other folder is not this migration's resume state and must not drive the move.
+fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
+    if marker_old == expected_old {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        marker_old
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected_old.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Entries still sitting in the old folder (a failed move rolls its renames back). The
+/// migration marker must stay while any remain, or the next launch would never retry them.
+fn has_leftover_entries(old_dir: &Path) -> bool {
+    std::fs::read_dir(old_dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
 /// Folds the WAL into the main database file (`wal_checkpoint(TRUNCATE)`), so the `.db` file
 /// alone is a complete snapshot. Errs when SQLite reports the checkpoint could not finish
 /// (busy), leaving the WAL in place rather than pretending the main file is current. Callers
@@ -93,8 +118,23 @@ pub fn choose_and_migrate(
 ) -> (PathBuf, Option<PathBuf>) {
     // A marker means a previous launch died somewhere in the move/rewrite sequence. Resume
     // from exactly that state instead of looking only at whether the new folder has a
-    // database (the crash-after-database-rename case used to skip the path rewrite).
-    if let Some(marker_old) = read_marker_old(new_dir) {
+    // database (the crash-after-database-rename case used to skip the path rewrite). The
+    // marker is only trusted when it names the folder this launch expects to migrate from:
+    // a marker for some other move (stale, hand-edited, or from a reconfigured install) is
+    // ignored and cleared rather than moving that folder's contents blindly.
+    if let Some(marker_old) = read_marker_old(new_dir).filter(|old| {
+        if marker_matches(old, old_dir) {
+            true
+        } else {
+            tracing::warn!(
+                "ignoring app data migration marker for {} (this launch migrates from {})",
+                old.display(),
+                old_dir.display()
+            );
+            clear_marker(new_dir);
+            false
+        }
+    }) {
         let old_has_db = marker_old.join(db_name).is_file();
         let new_has_db = new_dir.join(db_name).is_file();
         if old_has_db && !new_has_db {
@@ -113,11 +153,14 @@ pub fn choose_and_migrate(
         }
         if new_has_db {
             // Database already in place, rewrite still pending: move any leftover entries
-            // (best effort) and report the old folder again so the caller re-runs the
-            // idempotent rewrite, which also clears the marker.
+            // and report the old folder again so the caller re-runs the idempotent rewrite.
+            // If the leftover move failed, the rewrite keeps the marker (it checks for
+            // entries still in the old folder before clearing), so the next launch retries
+            // instead of stranding them.
             if let Err(err) = move_contents(&marker_old, new_dir, db_name) {
                 tracing::warn!(
-                    "moving leftover app data from {} to {} failed: {err}",
+                    "moving leftover app data from {} to {} failed: {err}; the migration \
+                     marker is kept so the move is retried on the next launch",
                     marker_old.display(),
                     new_dir.display()
                 );
@@ -298,11 +341,26 @@ pub fn rewrite_moved_paths(
         )?;
     }
     tx.commit()?;
+    // Checkpoint before clearing the marker: while the marker stands a crash or a failed
+    // checkpoint simply re-runs this idempotent rewrite next launch. Clearing it first (or
+    // despite a failed checkpoint) would strand the committed rows only in the WAL if the
+    // main file were later copied on its own. For the same reason the marker also stays
+    // while the old folder still holds entries a failed move rolled back (see
+    // `choose_and_migrate`): the next launch retries the move, then this rewrite.
     if let Err(err) = wal_checkpoint(conn) {
-        // Committed rows are durable in the WAL either way; this only folds them into the
-        // main file. Leaving the marker would just re-run the (no-op) rewrite next launch,
-        // so warn and carry on.
-        tracing::warn!("WAL checkpoint after the data-folder rewrite failed: {err}");
+        tracing::warn!(
+            "WAL checkpoint after the data-folder rewrite failed: {err}; keeping the \
+             migration marker so the rewrite is retried on the next launch"
+        );
+        return Ok(changed);
+    }
+    if has_leftover_entries(old_dir) {
+        tracing::warn!(
+            "app data move leftovers remain in {}; keeping the migration marker so the \
+             move is retried on the next launch",
+            old_dir.display()
+        );
+        return Ok(changed);
     }
     clear_marker(new_dir);
     Ok(changed)
@@ -452,6 +510,36 @@ mod tests {
         let (dir, moved) = choose_and_migrate(&old, &new, "truongpaper.db");
         assert_eq!(dir, new);
         assert_eq!(moved.as_deref(), Some(old.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_marker_for_another_old_folder_is_ignored() {
+        let root = temp("foreign-marker");
+        let (old, new) = (root.join("Roaming"), root.join("Local"));
+        let (other, other_new) = (root.join("Elsewhere"), root.join("ElsewhereLocal"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&other_new).unwrap();
+        wal_db(&other.join("truongpaper.db"));
+        std::fs::write(other.join("other.txt"), "other").unwrap();
+        wal_db(&old.join("truongpaper.db"));
+        std::fs::write(old.join("mine.txt"), "mine").unwrap();
+        // A marker naming some other folder must not drive this launch's move.
+        write_marker(&new, &other).unwrap();
+
+        let (dir, moved) = choose_and_migrate(&old, &new, "truongpaper.db");
+        assert_eq!(dir, new);
+        assert_eq!(
+            moved.as_deref(),
+            Some(old.as_path()),
+            "migrates the expected folder"
+        );
+        assert!(new.join("mine.txt").is_file());
+        assert!(new.join("truongpaper.db").is_file());
+        assert!(!new.join("other.txt").exists(), "foreign folder untouched");
+        assert!(other.join("truongpaper.db").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 

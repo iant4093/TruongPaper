@@ -17,7 +17,31 @@ pub const WEB_AUDIO_FRAME_LEN: usize = 128;
 pub const WEB_AUDIO_BINS_PER_CHANNEL: usize = WEB_AUDIO_FRAME_LEN / 2;
 
 /// Path of the built-in video player page served by the `wpe://` protocol.
+///
+/// RESERVED NAME: a wallpaper shipping a root `__video_host__.html` must never shadow
+/// this page. The VFS currently resolves its in-memory built-in layer *last* (after the
+/// loose wallpaper dir and packages), so such a file would win today. The fix belongs
+/// cross-crate: `WeVirtualFileSystem::open_asset` (truongpaper-we-formats) or the
+/// `wpe://` handler (truongpaper-platform / app protocol) must consult the built-in
+/// reserved names before the wallpaper layers. [`is_reserved_video_host_path`] is the
+/// predicate for that check; this crate only builds the URL and cannot enforce it.
 pub const VIDEO_HOST_PAGE: &str = "__video_host__.html";
+
+/// `true` when a request path (query/fragment allowed) is exactly the reserved
+/// [`VIDEO_HOST_PAGE`] at the root, for the protocol/VFS layer to serve from the
+/// built-in copy before any wallpaper file of the same name.
+pub fn is_reserved_video_host_path(request_path: &str) -> bool {
+    let path = request_path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .replace('\\', "/");
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    segments.len() == 1 && segments[0].eq_ignore_ascii_case(VIDEO_HOST_PAGE)
+}
 
 fn sanitize_bin(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 {

@@ -83,8 +83,17 @@ describe('Steam sign-in form', () => {
 
   it('disables the form and shows progress while signing in', async () => {
     await openPasswordTab();
-    await act(async () => { useAppStore.setState({ steamSigningIn: true }); });
-    expect((screen.getByLabelText('Steam username') as HTMLInputElement).disabled).toBe(true);
+    const user = screen.getByLabelText('Steam username') as HTMLInputElement;
+    const pass = screen.getByLabelText('Steam password') as HTMLInputElement;
+    fireEvent.change(user, { target: { value: 'ian' } });
+    fireEvent.change(pass, { target: { value: 'secret' } });
+    // Drive the real submit: steam_login_credentials stays pending (the mock
+    // never resolves it), so the store is left in its signing-in state with
+    // no state injected by the test.
+    await act(async () => { fireEvent.submit(pass.closest('form')!); });
+    expect(invokeMock).toHaveBeenCalledWith('steam_login_credentials', { username: 'ian', password: 'secret' });
+    expect(useAppStore.getState().steamSigningIn).toBe(true);
+    expect(user.disabled).toBe(true);
     const button = screen.getByRole('button', { name: 'Signing in…' }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
   });
@@ -116,7 +125,22 @@ describe('Playlist export', () => {
   const playlist = { playlistId: 'pl1', name: 'Mix', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] };
 
   it('writes through the save dialog and a backend command', async () => {
-    useAppStore.setState({ playlists: [playlist as never] });
+    // A workshop item makes workshop:1 (but not workshop:2) referenced, so the
+    // export must include only workshop:1's presets, plus every saved album slug.
+    const withRef = {
+      ...playlist,
+      items: [{ kind: 'photo_api_draw' }, { kind: 'workshop', wallpaperId: 'workshop:1' }],
+    };
+    const referenced = { presetId: 'keep-1', wallpaperId: 'workshop:1', name: 'Night', properties: { rain: 1 }, adjustments: {} };
+    const unreferenced = { presetId: 'drop-1', wallpaperId: 'workshop:2', name: 'Other', properties: {}, adjustments: {} };
+    useAppStore.setState({
+      playlists: [withRef as never],
+      presetsByWallpaper: { 'workshop:1': [referenced as never], 'workshop:2': [unreferenced as never] },
+      savedAlbums: [
+        { albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: '', isEnabled: true, addedAt: 0 } as never,
+        { albumSlug: 'bald-mountain-11-1', displayName: 'Bald Mountain', albumUrl: '', isEnabled: false, addedAt: 0 } as never,
+      ],
+    });
     render(<PlaylistsView />);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Save playlists to a file/ })); });
     expect(saveMock).toHaveBeenCalled();
@@ -124,7 +148,10 @@ describe('Playlist export', () => {
     expect(call).toBeTruthy();
     const args = call![1] as { path: string; contents: string };
     expect(args.path).toBe('/tmp/playlists.json');
-    expect(JSON.parse(args.contents)).toMatchObject({ format: 'truongpaper-playlists', playlists: [{ playlistId: 'pl1' }] });
+    const exported = JSON.parse(args.contents);
+    expect(exported).toMatchObject({ format: 'truongpaper-playlists', playlists: [{ playlistId: 'pl1' }] });
+    expect(exported.presets).toEqual([referenced]);
+    expect(exported.albumSlugs).toEqual(['cape-horn-11-7', 'bald-mountain-11-1']);
   });
 
   it('does nothing when the dialog is cancelled', async () => {

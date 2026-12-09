@@ -15,6 +15,15 @@ import { readFileSync } from 'node:fs';
 
 export const DEPOTDOWNLOADER_VERSION = '3.4.0';
 
+/**
+ * @typedef {object} DepotDownloaderPin
+ * @property {string} zipName
+ * @property {string} zipSha256
+ * @property {string} exeName
+ * @property {string} exeSha256
+ */
+
+/** @type {Record<string, DepotDownloaderPin>} */
 export const ASSETS_BY_TARGET = {
   'aarch64-apple-darwin': {
     zipName: 'DepotDownloader-macos-arm64.zip',
@@ -42,7 +51,12 @@ export const ASSETS_BY_TARGET = {
   },
 };
 
-/** Target triple for the host platform/arch, or null when unsupported. */
+/**
+ * Target triple for the host platform/arch, or null when unsupported.
+ * @param {string} [platform]
+ * @param {string} [arch]
+ * @returns {string | null}
+ */
 export function hostTargetTriple(platform = process.platform, arch = process.arch) {
   if (platform === 'darwin' && arch === 'arm64') return 'aarch64-apple-darwin';
   if (platform === 'darwin' && arch === 'x64') return 'x86_64-apple-darwin';
@@ -51,7 +65,11 @@ export function hostTargetTriple(platform = process.platform, arch = process.arc
   return null;
 }
 
-/** Assert `target` is a pinned target and return its asset entry. Throws otherwise. */
+/**
+ * Assert `target` is a pinned target and return its asset entry. Throws otherwise.
+ * @param {string | null | undefined} target
+ * @returns {DepotDownloaderPin}
+ */
 export function pinForTarget(target) {
   const pin = target ? ASSETS_BY_TARGET[target] : undefined;
   if (!pin) {
@@ -63,10 +81,12 @@ export function pinForTarget(target) {
   return pin;
 }
 
+/** @param {Buffer | Uint8Array} bytes @returns {string} */
 export function sha256Bytes(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+/** @param {string} path @returns {string} */
 export function sha256File(path) {
   return sha256Bytes(readFileSync(path));
 }
@@ -74,13 +94,17 @@ export function sha256File(path) {
 /**
  * Fail closed unless the file at `path` hashes to `expectedSha256`.
  * Returns the observed digest. Throws with both digests on mismatch.
+ * @param {string} path
+ * @param {string} expectedSha256
+ * @param {string} label
+ * @returns {string}
  */
 export function assertFileSha256(path, expectedSha256, label) {
   let observed;
   try {
     observed = sha256File(path);
   } catch (err) {
-    throw new Error(`[depotdownloader] Cannot read ${label} at ${path}: ${err?.message ?? err}`);
+    throw new Error(`[depotdownloader] Cannot read ${label} at ${path}: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (observed !== expectedSha256) {
     throw new Error(

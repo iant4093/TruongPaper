@@ -4,11 +4,36 @@
 //! file; [`rasterize`] draws white glyph coverage into the alpha channel (the layer color,
 //! brightness and alpha are applied by the GPU when the bitmap is composited).
 
-use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontRef, FontVec, PxScale, ScaleFont};
 use truongpaper_we_formats::WeVirtualFileSystem;
 
 /// Largest bitmap side in pixels; larger layers are scaled by the sampler.
 pub const MAX_TEXT_BITMAP_DIMENSION: u32 = 4096;
+/// Largest bitmap area in pixels (4096x4096). The per-side cap alone allowed the full
+/// 16.7 Mpx on every text layer; the aggregate cap scales oversized boxes down.
+pub const MAX_TEXT_BITMAP_PIXELS: u64 = 4096 * 4096;
+
+/// Scales `(width, height)` down proportionally until the area fits
+/// [`MAX_TEXT_BITMAP_PIXELS`] (never below 1x1).
+fn cap_bitmap_dims(width: u32, height: u32) -> (u32, u32) {
+    let (mut w, mut h) = (width.max(1) as u64, height.max(1) as u64);
+    if w * h <= MAX_TEXT_BITMAP_PIXELS {
+        return (w as u32, h as u32);
+    }
+    let scale = (MAX_TEXT_BITMAP_PIXELS as f64 / (w * h) as f64).sqrt();
+    w = ((w as f64 * scale).floor() as u64).max(1);
+    h = ((h as f64 * scale).floor() as u64).max(1);
+    while w * h > MAX_TEXT_BITMAP_PIXELS {
+        if w >= h && w > 1 {
+            w -= 1;
+        } else if h > 1 {
+            h -= 1;
+        } else {
+            break;
+        }
+    }
+    (w as u32, h as u32)
+}
 /// Point size used when the scene gives none.
 pub const DEFAULT_POINT_SIZE: f32 = 32.0;
 
@@ -232,7 +257,7 @@ impl<'a> FontMetrics<'a> {
 }
 
 /// `ab_glyph` scale (ascent-to-descent height in units) for `pointsize`.
-pub fn text_px_scale(font: &FontVec, pointsize: f32) -> f32 {
+pub fn text_px_scale<F: Font>(font: &F, pointsize: f32) -> f32 {
     let pointsize = if pointsize.is_finite() && pointsize > 0.0 {
         pointsize
     } else {
@@ -287,6 +312,7 @@ pub struct TextBitmap {
 
 impl TextBitmap {
     pub fn blank(width: u32, height: u32) -> Self {
+        let (width, height) = cap_bitmap_dims(width.max(1), height.max(1));
         let len = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
@@ -340,7 +366,7 @@ pub fn bitmap_size(font: &FontVec, text: &str, style: &TextStyle, layer: (f32, f
     if valid(w) && valid(h) {
         let ((gw, gh), _) =
             grow_text_box(&FontMetrics::new(font, style.pointsize), text, style, layer);
-        return (clamp(gw), clamp(gh));
+        return cap_bitmap_dims(clamp(gw), clamp(gh));
     }
     if !valid(w) || !valid(h) {
         let (mw, mh) = measure_text(
@@ -355,7 +381,7 @@ pub fn bitmap_size(font: &FontVec, text: &str, style: &TextStyle, layer: (f32, f
             h = mh;
         }
     }
-    (clamp(w), clamp(h))
+    cap_bitmap_dims(clamp(w), clamp(h))
 }
 
 /// Draws `text` into a `width` x `height` bitmap.
@@ -366,6 +392,7 @@ pub fn rasterize(
     height: u32,
     style: &TextStyle,
 ) -> TextBitmap {
+    let (width, height) = cap_bitmap_dims(width.max(1), height.max(1));
     let mut bitmap = TextBitmap::blank(width, height);
     let metrics = FontMetrics::new(font, style.pointsize);
     let scaled = font.as_scaled(metrics.scale);
@@ -436,19 +463,32 @@ const CJK_FALLBACK_FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
 ];
 
-/// The `idx`th fallback font, read from disk on first use and then shared. `None` when the
-/// file is missing or unreadable.
-fn cjk_fallback_font(idx: usize) -> Option<&'static FontVec> {
-    static FONTS: [std::sync::OnceLock<Option<FontVec>>; CJK_FALLBACK_FONTS.len()] =
+/// Every face of a font file (`.ttc` collections included), sharing one leaked copy of
+/// the bytes. Face 0 of a collection often lacks glyphs other faces carry (e.g. Hangul
+/// in a later Hiragino/PingFang face), so fallback lookup must try them all.
+fn font_faces_from_bytes(bytes: Vec<u8>) -> Vec<FontRef<'static>> {
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    let mut faces = Vec::new();
+    for index in 0..64u32 {
+        match FontRef::try_from_slice_and_index(leaked, index) {
+            Ok(face) => faces.push(face),
+            Err(_) => break,
+        }
+    }
+    faces
+}
+
+/// All faces of the `idx`th fallback font file, read from disk on first use and shared.
+fn cjk_fallback_fonts(idx: usize) -> &'static [FontRef<'static>] {
+    static FONTS: [std::sync::OnceLock<Vec<FontRef<'static>>>; CJK_FALLBACK_FONTS.len()] =
         [const { std::sync::OnceLock::new() }; CJK_FALLBACK_FONTS.len()];
-    FONTS
-        .get(idx)?
-        .get_or_init(|| {
+    match FONTS.get(idx) {
+        Some(slot) => slot.get_or_init(|| {
             std::fs::read(CJK_FALLBACK_FONTS[idx])
-                .ok()
-                .and_then(font_from_bytes)
-        })
-        .as_ref()
+                .map_or_else(|_| Vec::new(), font_faces_from_bytes)
+        }),
+        None => &[],
+    }
 }
 
 /// True for characters worth a fallback lookup (not whitespace, controls or ASCII).
@@ -456,8 +496,8 @@ fn wants_fallback(c: char) -> bool {
     !c.is_ascii() && !c.is_whitespace() && !c.is_control()
 }
 
-/// A system font that has a glyph for `c`, when `font` has none.
-fn fallback_font_for(font: &FontVec, c: char) -> Option<&'static FontVec> {
+/// A system font face that has a glyph for `c`, when `font` has none.
+pub(crate) fn fallback_font_for(font: &FontVec, c: char) -> Option<&'static FontRef<'static>> {
     if !wants_fallback(c) || font.glyph_id(c).0 != 0 {
         return None;
     }
@@ -470,9 +510,10 @@ fn fallback_font_for(font: &FontVec, c: char) -> Option<&'static FontVec> {
     {
         return None;
     }
-    // Later fonts are only read when the earlier ones lack the glyph.
+    // Later fonts (and later faces within a collection) are only read when the earlier
+    // ones lack the glyph.
     let found = (0..CJK_FALLBACK_FONTS.len())
-        .filter_map(cjk_fallback_font)
+        .flat_map(cjk_fallback_fonts)
         .find(|f| f.glyph_id(c).0 != 0);
     if found.is_none() {
         if let Ok(mut m) = MISSING.lock() {
@@ -908,12 +949,13 @@ mod tests {
 
     #[test]
     fn fallback_fonts_are_lazy_and_shared() {
-        assert!(cjk_fallback_font(CJK_FALLBACK_FONTS.len()).is_none());
+        assert!(cjk_fallback_fonts(CJK_FALLBACK_FONTS.len()).is_empty());
         for i in 0..CJK_FALLBACK_FONTS.len() {
-            let (a, b) = (cjk_fallback_font(i), cjk_fallback_font(i));
-            assert_eq!(
-                a.map(|f| f as *const FontVec),
-                b.map(|f| f as *const FontVec)
+            let a = cjk_fallback_fonts(i);
+            let b = cjk_fallback_fonts(i);
+            assert!(
+                std::ptr::eq(a, b),
+                "faces of fallback {i} must be shared, not re-read"
             );
         }
         // ASCII never triggers a fallback lookup.
@@ -923,7 +965,10 @@ mod tests {
     #[test]
     fn cjk_text_falls_back_to_a_system_font() {
         assert!(!wants_fallback('a') && !wants_fallback(' ') && wants_fallback('\u{3042}'));
-        let Some(cjk) = (0..CJK_FALLBACK_FONTS.len()).find_map(cjk_fallback_font) else {
+        let Some(cjk) = (0..CJK_FALLBACK_FONTS.len())
+            .flat_map(cjk_fallback_fonts)
+            .next()
+        else {
             return; // no CJK system font on this machine
         };
         if cjk.glyph_id('\u{3042}').0 == 0 {
@@ -943,5 +988,15 @@ mod tests {
         let (w, h) = bitmap_size(&font, "\u{3042}\u{3044}", &style, (0.0, 0.0));
         let bmp = rasterize(&font, "\u{3042}\u{3044}", w, h, &style);
         assert!(bmp.rgba.chunks_exact(4).any(|p| p[3] > 128));
+    }
+
+    #[test]
+    fn bitmap_dims_respect_the_aggregate_area_cap() {
+        assert_eq!(cap_bitmap_dims(8192, 8192), (4096, 4096));
+        let (w, h) = cap_bitmap_dims(8192, 1024);
+        assert!(u64::from(w) * u64::from(h) <= MAX_TEXT_BITMAP_PIXELS);
+        let bmp = TextBitmap::blank(16384, 16384);
+        assert!(u64::from(bmp.width) * u64::from(bmp.height) <= MAX_TEXT_BITMAP_PIXELS);
+        assert_eq!(bmp.rgba.len(), bmp.width as usize * bmp.height as usize * 4);
     }
 }

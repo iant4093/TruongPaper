@@ -28,6 +28,11 @@ export async function ensureApplicationTrusted(
       + 'Only trust it if you got it from a source you trust. You’ll be asked again if the program changes.',
   );
   if (!ok) return false;
+  // Consent is bound to the executable's current fingerprint, so never act on the
+  // pre-prompt answer alone: recheck right before recording trust (another window may
+  // have trusted meanwhile, or the program may have changed during the prompt), and
+  // verify afterwards that the recorded fingerprint is still the current one.
+  if (await isApplicationTrusted(wallpaper.wallpaperId)) return true;
   await invoke('application_set_trusted', { wallpaperId: wallpaper.wallpaperId });
-  return true;
+  return isApplicationTrusted(wallpaper.wallpaperId);
 }

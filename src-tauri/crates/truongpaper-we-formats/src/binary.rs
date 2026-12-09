@@ -135,6 +135,15 @@ pub fn parse_pkg_index<R: Read + Seek>(reader: &mut R) -> IoResult<PkgArchive> {
         let offset = data_start
             .checked_add(rel_offset)
             .ok_or_else(|| invalid("PKG entry offset overflow"))?;
+        // The entry's byte range must lie inside the file.
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| invalid("PKG entry offset overflow"))?;
+        if end > file_len as usize {
+            return Err(invalid(format!(
+                "PKG entry {full_path:?} range {offset}..{end} exceeds file length {file_len}"
+            )));
+        }
         entries.insert(
             full_path.to_lowercase(),
             PkgEntry {
@@ -154,6 +163,13 @@ pub fn parse_pkg_index<R: Read + Seek>(reader: &mut R) -> IoResult<PkgArchive> {
 
 /// `FIF_MP4` in Wallpaper Engine's extended FreeImage format enumeration.
 pub const FIF_MP4: i32 = 35;
+/// Embedded WEBP image, as resolved by the TEXB0004 parser.
+///
+/// Raw FreeImage `FIF_WEBP` is also 35, which Wallpaper Engine overloads with MP4; the
+/// TEXB0004 `is_video_mp4` flag disambiguates (35 + flag = MP4 video, 35 without = WEBP
+/// image). The parser stores this distinct marker for the WEBP case so `is_mp4()` and
+/// the RGBA decoder can tell them apart. It is a resolved value, never read from disk.
+pub const FIF_WEBP: i32 = 36;
 /// `FIF_UNKNOWN`: pixels are raw / block-compressed, not an embedded image container.
 pub const FIF_UNKNOWN: i32 = -1;
 
@@ -283,6 +299,18 @@ impl ParsedTex {
     }
 }
 
+/// Validates a raw FreeImage format value from disk: `FIF_UNKNOWN` (-1) or the known
+/// FreeImage enumeration range (0 = BMP … 35 = WEBP/MP4-overloaded). Anything else
+/// (other negatives, huge values) is rejected instead of being classified inconsistently
+/// downstream (`< 0` as raw in one place, `!= UNKNOWN` as embedded in another).
+fn validate_fif(fmt: i32) -> IoResult<i32> {
+    if fmt == FIF_UNKNOWN || (0..=35).contains(&fmt) {
+        Ok(fmt)
+    } else {
+        Err(invalid(format!("Unknown FreeImage format: {fmt}")))
+    }
+}
+
 /// Resolves the TEXB container magic. Returns `(effective_version, free_image_format)`.
 ///
 /// RePKG rule (pitfall #4): `TEXB0004` whose resolved format is not `FIF_MP4` (35) uses the
@@ -291,12 +319,16 @@ fn read_container<R: Read + Seek>(r: &mut R, magic: &str) -> IoResult<(u32, i32)
     match magic {
         "TEXB0001" => Ok((1, FIF_UNKNOWN)),
         "TEXB0002" => Ok((2, FIF_UNKNOWN)),
-        "TEXB0003" => Ok((3, r.read_i32_le()?)),
+        "TEXB0003" => Ok((3, validate_fif(r.read_i32_le()?)?)),
         "TEXB0004" => {
-            let fmt = r.read_i32_le()?;
+            let fmt = validate_fif(r.read_i32_le()?)?;
             let is_video_mp4 = r.read_i32_le()? == 1;
+            // Honour the video flag: raw 35 with the flag clear is a WEBP image (FreeImage
+            // FIF_WEBP), NOT an MP4 — routing it to the video path loses the picture.
             let fif = if fmt == FIF_UNKNOWN && is_video_mp4 {
                 FIF_MP4
+            } else if fmt == FIF_MP4 && !is_video_mp4 {
+                FIF_WEBP
             } else {
                 fmt
             };
@@ -527,6 +559,19 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
 ///
 /// For an embedded image container the returned buffer uses the decoded image's own dimensions,
 /// which may differ from `mipmap.width/height`.
+/// Decodes a mipmap of an already-parsed texture, honouring the legacy MP4 detection
+/// (`ParsedTex::is_mp4`: TEXB0003 + video flag + `ftyp` payload) that the bare
+/// format-based entry point cannot see.
+pub fn decode_parsed_tex_mipmap_to_rgba8(tex: &ParsedTex, mipmap: &TexMipmap) -> IoResult<Vec<u8>> {
+    if tex.is_mp4() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "MP4 textures carry video and cannot be decoded to RGBA8",
+        ));
+    }
+    decode_tex_mipmap_to_rgba8(tex.header.format, tex.free_image_format, mipmap)
+}
+
 pub fn decode_tex_mipmap_to_rgba8(
     format: TexFormat,
     free_image_format: i32,
@@ -538,14 +583,24 @@ pub fn decode_tex_mipmap_to_rgba8(
             "FIF_MP4 textures carry video and cannot be decoded to RGBA8",
         ));
     }
+    // Legacy TEXB0003 exports carry MP4 payloads with FIF_UNKNOWN; an ISO-BMFF `ftyp`
+    // box at the payload start identifies them here (the flag-aware check lives in
+    // `decode_parsed_tex_mipmap_to_rgba8`/`ParsedTex::is_mp4`).
+    if free_image_format == FIF_UNKNOWN && mipmap.raw_bytes.get(4..8) == Some(b"ftyp".as_slice()) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "MP4 textures carry video and cannot be decoded to RGBA8",
+        ));
+    }
 
     // 1. Embedded standard image container (PNG / JPEG / BMP / GIF / WEBP).
     if free_image_format != FIF_UNKNOWN {
         // Downloaded files can declare huge sizes, so cap them before decoding.
+        const MAX_RGBA_BYTES: u64 = 256 * 1024 * 1024;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(16_384);
         limits.max_image_height = Some(16_384);
-        limits.max_alloc = Some(256 * 1024 * 1024);
+        limits.max_alloc = Some(MAX_RGBA_BYTES);
         let mut reader = image::ImageReader::new(std::io::Cursor::new(&mipmap.raw_bytes))
             .with_guessed_format()
             .map_err(|e| invalid(format!("FreeImage decode failed: {e}")))?;
@@ -553,6 +608,17 @@ pub fn decode_tex_mipmap_to_rgba8(
         let img = reader
             .decode()
             .map_err(|e| invalid(format!("FreeImage decode failed: {e}")))?;
+        // `to_rgba8()` materializes a fresh RGBA buffer: a decoded L8/RGB image at the
+        // dimension caps could expand to ~1 GiB past the decode allocation cap. Bound
+        // the conversion by the decoded dimensions before allocating it.
+        let rgba_bytes = u64::from(img.width())
+            .checked_mul(u64::from(img.height()))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if !rgba_bytes.is_some_and(|bytes| bytes <= MAX_RGBA_BYTES) {
+            return Err(invalid(
+                "Decoded image too large to convert to RGBA8 within the size cap",
+            ));
+        }
         return Ok(img.to_rgba8().into_raw());
     }
 

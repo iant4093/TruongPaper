@@ -11,7 +11,7 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "allowJs": true,
-    "checkJs": false,
+    "checkJs": true,
     "types": [
       "node"
     ]
@@ -19,6 +19,9 @@
   "include": [
     "vite.config.ts",
     "vitest.config.ts",
-    "scripts/**/*.mjs"
+    "scripts/depotdownloader-pins.mjs",
+    "scripts/bundle-depotdownloader.mjs",
+    "scripts/verify-depotdownloader.mjs",
+    "scripts/release.mjs"
   ]
 }

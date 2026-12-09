@@ -47,6 +47,17 @@ pub struct ModelMaterial {
     pub depth_write: bool,
 }
 
+/// `a * b` computed in f64 and saturated to the finite f32 range (two large finite
+/// material constants must not multiply to an infinite emissive/tint uniform).
+fn saturated_mul(a: f32, b: f32) -> f32 {
+    let v = a as f64 * b as f64;
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+    }
+}
+
 fn floats(v: &Value) -> Option<Vec<f32>> {
     // A non-finite component (an `"inf"` string token, or a huge JSON number that
     // overflows f32) rejects the whole value so the caller falls back to its default
@@ -92,7 +103,14 @@ impl ModelMaterial {
             color: vec3("color", Vec3::ONE),
             brightness: scalar("brightness", 1.0),
             alpha: scalar("alpha", 1.0),
-            emissive: vec3("emissivecolor", Vec3::ONE) * emissive_brightness,
+            emissive: {
+                let e = vec3("emissivecolor", Vec3::ONE);
+                Vec3::new(
+                    saturated_mul(e.x, emissive_brightness),
+                    saturated_mul(e.y, emissive_brightness),
+                    saturated_mul(e.z, emissive_brightness),
+                )
+            },
             blend: match pass.blending.as_str() {
                 // `normal` is plain alpha blending in Wallpaper Engine (opaque only when the
                 // texture is); `none`/`opaque` disable blending.
@@ -442,7 +460,23 @@ impl ModelResources {
             .iter()
             .map(|v| ModelVertex {
                 position: finite3(v.position, [0.0; 3]),
-                normal: finite3(v.normal, [0.0, 1.0, 0.0]),
+                // Zero (or overflowing-length) normals normalise to NaN in the shader;
+                // replace them with the fallback, and unit-normalise the rest in f64.
+                normal: {
+                    let n = finite3(v.normal, [0.0, 1.0, 0.0]);
+                    let len =
+                        ((n[0] as f64).powi(2) + (n[1] as f64).powi(2) + (n[2] as f64).powi(2))
+                            .sqrt();
+                    if len > 0.0 && len.is_finite() {
+                        [
+                            (n[0] as f64 / len) as f32,
+                            (n[1] as f64 / len) as f32,
+                            (n[2] as f64 / len) as f32,
+                        ]
+                    } else {
+                        [0.0, 1.0, 0.0]
+                    }
+                },
                 uv: if v.uv.iter().all(|x| x.is_finite()) {
                     v.uv
                 } else {
@@ -518,9 +552,12 @@ impl ModelResources {
         frame: &ModelFrame,
     ) {
         let m = &model.material;
-        let tint = frame.tint
-            * Vec4::new(m.color.x, m.color.y, m.color.z, m.alpha)
-            * Vec4::new(m.brightness, m.brightness, m.brightness, 1.0);
+        let tint = Vec4::new(
+            saturated_mul(saturated_mul(frame.tint.x, m.color.x), m.brightness),
+            saturated_mul(saturated_mul(frame.tint.y, m.color.y), m.brightness),
+            saturated_mul(saturated_mul(frame.tint.z, m.color.z), m.brightness),
+            saturated_mul(frame.tint.w, m.alpha),
+        );
         let uniforms = ModelUniforms {
             mvp: frame.mvp.to_cols_array_2d(),
             model: frame.model.to_cols_array_2d(),
@@ -623,6 +660,20 @@ mod tests {
         assert_eq!(m.color, Vec3::ONE);
         // The bad emissive colour falls back to white, scaled by the (finite) brightness.
         assert_eq!(m.emissive, Vec3::splat(2.0));
+    }
+
+    #[test]
+    fn emissive_product_saturates_instead_of_overflowing() {
+        let m = ModelMaterial::from_pass(&pass(
+            r#"{
+            "shader": "generic4",
+            "constantshadervalues": {
+                "emissivebrightness": 3e38,
+                "emissivecolor": "3e38 1 -2"
+            } }"#,
+        ));
+        assert!(m.emissive.is_finite(), "{}", m.emissive);
+        assert_eq!(m.emissive.x, f32::MAX);
     }
 
     #[test]

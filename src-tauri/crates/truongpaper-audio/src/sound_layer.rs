@@ -286,13 +286,27 @@ impl<B: Backend> SceneSoundPlayer<B> {
 
     fn sample_delay(plan: &SoundLayerPlan) -> std::time::Duration {
         use rand::Rng;
-        let (min, max) = (plan.min_delay_s, plan.max_delay_s.max(plan.min_delay_s));
+        // Clamp to a sane range first: scene-supplied mintime/maxtime can be huge
+        // finite f32s (1e30) on which `Duration::from_secs_f32` panics, and NaN would
+        // poison the range. Inter-sound delays beyond a day are never meaningful.
+        const MAX_DELAY_S: f32 = 86_400.0;
+        let sanitize = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, MAX_DELAY_S)
+            } else {
+                0.0
+            }
+        };
+        let (min, max) = (
+            sanitize(plan.min_delay_s),
+            sanitize(plan.max_delay_s).max(sanitize(plan.min_delay_s)),
+        );
         let secs = if max > min {
             rand::thread_rng().gen_range(min..=max)
         } else {
             min
         };
-        std::time::Duration::from_secs_f32(secs.max(0.0))
+        std::time::Duration::from_secs_f32(secs.clamp(0.0, MAX_DELAY_S))
     }
 
     /// Advances finished layers: `Loop` walks the candidate list in order (wrapping),
@@ -372,10 +386,14 @@ impl<B: Backend> SceneSoundPlayer<B> {
     }
 
     pub fn set_paused(&mut self, paused: bool) {
-        // Prune naturally finished layers first so pause/resume never touches dead sounds,
-        // and remember the state so sounds started while paused begin paused.
-        self.layers
-            .retain(|l| l.handle.state() != kira::sound::PlaybackState::Stopped);
+        // Prune naturally finished Single layers first so pause/resume never touches
+        // dead sounds. Loop/Random layers in their inter-delay gap are also Stopped,
+        // but they are NOT finished: dropping them here would silently end a loop
+        // that should resume, so they are kept (tick advances them when due).
+        self.layers.retain(|l| {
+            l.plan.mode != SoundPlaybackMode::Single
+                || l.handle.state() != kira::sound::PlaybackState::Stopped
+        });
         self.paused = paused;
         for layer in &mut self.layers {
             if paused {

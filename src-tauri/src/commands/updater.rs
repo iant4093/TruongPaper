@@ -35,8 +35,19 @@ pub async fn update_feed_status(app: tauri::AppHandle) -> String {
 
 #[tauri::command]
 pub async fn runtime_shutdown_for_update(
+    app: tauri::AppHandle,
     state: tauri::State<'_, crate::AppState>,
 ) -> Result<(), String> {
+    // Stop hotkey-triggered rotations first: applying empty accelerators unregisters every
+    // global shortcut, so a stray Next/Pause press during the install window cannot
+    // respawn a wallpaper host the updater is about to tear down.
+    if let Err(err) = crate::controls::apply_hotkeys(&app, "", "") {
+        tracing::warn!("runtime_shutdown_for_update: could not unregister hotkeys: {err}");
+    }
+    // Stop timer-driven rotations next: the scheduler loop exits on its next tick and
+    // its supervisor treats that as final, so no due rotation can respawn a wallpaper
+    // host between this shutdown and the installer overwriting the binary.
+    crate::scheduler::stop();
     // 1. Terminate any active Windows Application (.exe) JobObjects or DepotDownloader sidecars
     // 2. Detach any desktop child HWNDs from Progman/WorkerW so NSIS can overwrite TruongPaper.exe cleanly
     state.shutdown_all_wallpaper_hosts().await;

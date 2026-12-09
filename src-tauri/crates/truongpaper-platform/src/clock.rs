@@ -59,12 +59,176 @@ pub fn pattern_is_24_hour(pattern: &str) -> bool {
     false
 }
 
-/// Regions whose default clock is 12-hour (used on macOS when the user has not forced either).
+/// Regions whose default clock is 12-hour (CLDR preferred hour cycle `h`; used on macOS
+/// when the user has not forced either). Covers the full CLDR `h` territory list (e.g.
+/// `AE`, `HK`, `KW`, `QA`, and the Latin-America generic region `419`), except where a
+/// language+region locale overrides it (see [`locale_defaults_to_12_hour`]: `fr_CA` is
+/// 24-hour even though `CA` defaults to 12-hour).
 pub fn region_defaults_to_12_hour(region: &str) -> bool {
     matches!(
         region.to_ascii_uppercase().as_str(),
-        "US" | "CA" | "AU" | "NZ" | "IN" | "PH" | "PK" | "BD" | "EG" | "SA" | "MY" | "CO" | "MX"
+        // CLDR supplementalData <hours preferred="h"> region codes.
+        "419"
+            | "AE"
+            | "AG"
+            | "AL"
+            | "AS"
+            | "AU"
+            | "BB"
+            | "BD"
+            | "BH"
+            | "BM"
+            | "BN"
+            | "BO"
+            | "BS"
+            | "BT"
+            | "CA"
+            | "CO"
+            | "CR"
+            | "CU"
+            | "CY"
+            | "DJ"
+            | "DM"
+            | "DO"
+            | "DZ"
+            | "EC"
+            | "EG"
+            | "EH"
+            | "ER"
+            | "ET"
+            | "FJ"
+            | "FM"
+            | "GD"
+            | "GH"
+            | "GM"
+            | "GR"
+            | "GT"
+            | "GU"
+            | "GY"
+            | "HK"
+            | "HN"
+            | "IN"
+            | "IQ"
+            | "JM"
+            | "JO"
+            | "KH"
+            | "KI"
+            | "KN"
+            | "KP"
+            | "KR"
+            | "KW"
+            | "KY"
+            | "LB"
+            | "LC"
+            | "LR"
+            | "LS"
+            | "LY"
+            | "MH"
+            | "MO"
+            | "MP"
+            | "MR"
+            | "MW"
+            | "MX"
+            | "MY"
+            | "NA"
+            | "NI"
+            | "NZ"
+            | "OM"
+            | "PA"
+            | "PE"
+            | "PG"
+            | "PH"
+            | "PK"
+            | "PR"
+            | "PS"
+            | "PW"
+            | "QA"
+            | "SA"
+            | "SB"
+            | "SD"
+            | "SG"
+            | "SL"
+            | "SO"
+            | "SS"
+            | "SV"
+            | "SY"
+            | "SZ"
+            | "TC"
+            | "TD"
+            | "TN"
+            | "TO"
+            | "TT"
+            | "TW"
+            | "UM"
+            | "US"
+            | "VC"
+            | "VE"
+            | "VG"
+            | "VI"
+            | "VU"
+            | "WS"
+            | "YE"
+            | "ZM"
     )
+}
+
+/// Extracts the `@rg=` region override (e.g. `en_US@rg=GBZZ` or
+/// `en@calendar=gregorian;rg=USZZ`) from an `AppleLocale` string. The value is the
+/// 2-letter (or 3-digit) region followed by `ZZ`; only the region prefix is used.
+fn region_override(locale: &str) -> Option<String> {
+    let variant = locale.split_once('@')?.1;
+    for part in variant.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("rg") {
+            continue;
+        }
+        let value = value.trim();
+        let region = if value.len() >= 3 && value.as_bytes()[..3].iter().all(|b| b.is_ascii_digit())
+        {
+            &value[..3]
+        } else if value.len() >= 2
+            && value.as_bytes()[..2]
+                .iter()
+                .all(|b| b.is_ascii_alphabetic())
+        {
+            &value[..2]
+        } else {
+            continue;
+        };
+        return Some(region.to_ascii_uppercase());
+    }
+    None
+}
+
+/// Whether a macOS locale (`en_US`, `zh_Hans_US`, `en_US@rg=GBZZ`, ...) defaults to
+/// 12-hour time. An `@rg=` region override wins over the locale's region subtag, and
+/// language+region entries win over the bare region (CLDR: `fr_CA` prefers `H`
+/// although `CA` prefers `h`, and `en_001` prefers `h` although `001` prefers `H`).
+pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
+    // Language+region preferred-hour-cycle overrides that contradict the bare region.
+    fn locale_override(language: &str, region: &str) -> Option<bool> {
+        match (language, region) {
+            ("fr", "CA") => Some(false),
+            ("en", "001") => Some(true),
+            _ => None,
+        }
+    }
+    let base = locale.split('@').next().unwrap_or_default();
+    let mut subtags = base.split(['_', '-']);
+    let language = subtags.next().unwrap_or_default().to_ascii_lowercase();
+    let region_from_subtag = subtags.find(|sub| {
+        (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit()))
+    });
+    let region = region_override(locale)
+        .or_else(|| region_from_subtag.map(|r| r.to_ascii_uppercase()))
+        .unwrap_or_else(|| "US".to_string());
+    if let Some(is_12) = locale_override(&language, &region) {
+        return is_12;
+    }
+    region_defaults_to_12_hour(&region)
 }
 
 #[cfg(target_os = "windows")]
@@ -132,19 +296,11 @@ fn read_system_setting() -> bool {
         return false;
     }
     let locale = read("AppleLocale").unwrap_or_default();
-    // Region = first subtag after the language that looks like one (2 ASCII letters or
-    // 3 digits), ignoring any `@variant`: `zh_Hans_US` -> US, `pa_Guru_IN` -> IN.
-    let locale = locale.split('@').next().unwrap_or_default();
-    let region = locale
-        .split(['_', '-'])
-        .skip(1)
-        .find(|sub| {
-            (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
-                || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .unwrap_or("US")
-        .to_string();
-    !region_defaults_to_12_hour(&region)
+    // `@rg=` region override wins over the region subtag; language+region entries
+    // (e.g. `fr_CA` -> `H`) win over the bare region. See
+    // [`locale_defaults_to_12_hour`]: `zh_Hans_US` -> US, `pa_Guru_IN` -> IN,
+    // `en_US@rg=GBZZ` -> GB, `fr_CA` -> 24-hour.
+    !locale_defaults_to_12_hour(&locale)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -172,6 +328,29 @@ mod tests {
         assert!(region_defaults_to_12_hour("US"));
         assert!(!region_defaults_to_12_hour("DE"));
         assert!(!region_defaults_to_12_hour("gb"));
+        // CLDR `h` regions that were missing from the old short table.
+        for r in ["AE", "HK", "419", "KW", "QA", "SA", "EG", "KR", "MX", "PH"] {
+            assert!(region_defaults_to_12_hour(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn locale_lookup_honours_rg_override_and_language_region() {
+        // `@rg=` region override beats the locale's own region (previously discarded
+        // by split('@')).
+        assert!(!locale_defaults_to_12_hour("en_US@rg=GBZZ"));
+        assert!(locale_defaults_to_12_hour("en_GB@rg=USZZ"));
+        assert!(!locale_defaults_to_12_hour("en@calendar=gregorian;rg=DEZZ"));
+        assert!(locale_defaults_to_12_hour("es@rg=419ZZ"));
+        assert_eq!(region_override("en_US@rg=GBZZ").as_deref(), Some("GB"));
+        assert_eq!(region_override("en_US").as_deref(), None);
+        // Language+region preferred cycle wins over the bare region: fr_CA is `H`.
+        assert!(!locale_defaults_to_12_hour("fr_CA"));
+        assert!(locale_defaults_to_12_hour("en_CA"));
+        assert!(!locale_defaults_to_12_hour("fr_FR"));
+        // Script subtags are skipped when looking for the region.
+        assert!(locale_defaults_to_12_hour("zh_Hans_US"));
+        assert!(!locale_defaults_to_12_hour("de_DE"));
     }
 
     #[test]

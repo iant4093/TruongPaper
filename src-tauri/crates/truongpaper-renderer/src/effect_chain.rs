@@ -377,19 +377,11 @@ impl EffectChainPlan {
             diagnostics: Vec::new(),
         };
         let mut current = RenderTargetId::FboA;
+        // Only effects that are visible and actually load count against the cap:
+        // an invisible or broken effect must not starve a later runnable one.
+        let mut runnable_effects = 0usize;
 
         for (effect_index, effect_ref) in layer.effects.iter().enumerate() {
-            if effect_index >= MAX_EFFECTS_PER_LAYER {
-                plan.warn(format!(
-                    "layer {}: effects past the first {MAX_EFFECTS_PER_LAYER} skipped",
-                    layer.key()
-                ));
-                plan.diagnostics.push(format!(
-                    "Layer '{}': effects past the first {MAX_EFFECTS_PER_LAYER} skipped",
-                    layer.key()
-                ));
-                break;
-            }
             if !resolve_bound_bool(&effect_ref.visible, user_props) {
                 continue;
             }
@@ -408,6 +400,18 @@ impl EffectChainPlan {
                     continue;
                 }
             };
+            if runnable_effects >= MAX_EFFECTS_PER_LAYER {
+                plan.warn(format!(
+                    "layer {}: effects past the first {MAX_EFFECTS_PER_LAYER} skipped",
+                    layer.key()
+                ));
+                plan.diagnostics.push(format!(
+                    "Layer '{}': effects past the first {MAX_EFFECTS_PER_LAYER} skipped",
+                    layer.key()
+                ));
+                break;
+            }
+            runnable_effects += 1;
             for fbo in &effect.fbos {
                 let (w, h) = fbo_size(width, height, fbo.scale);
                 plan.fbos.push(FboDesc {

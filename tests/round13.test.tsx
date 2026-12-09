@@ -81,8 +81,20 @@ describe('store', () => {
 
   it('cancelWorkshopDownload reports whether a download was found', async () => {
     invokeMock.mockResolvedValueOnce(false);
-    await expect(useAppStore.getState().cancelWorkshopDownload('1')).resolves.toBe(false);
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(false);
     invokeMock.mockResolvedValueOnce(true);
-    await expect(useAppStore.getState().cancelWorkshopDownload('1')).resolves.toBe(true);
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(true);
+    // Only an explicit false means "not found": a backend that returns
+    // nothing (undefined/null) counts as found/cancelled (the !== false rule).
+    invokeMock.mockResolvedValueOnce(undefined);
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(true);
+    invokeMock.mockResolvedValueOnce(null);
+    await expect(useAppStore.getState().cancelWorkshopDownload('2841928371')).resolves.toBe(true);
+    expect(invokeMock.mock.calls).toEqual([
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
+      ['steam_cancel_download', { urlOrId: '2841928371' }],
+    ]);
   });
 });

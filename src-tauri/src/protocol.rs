@@ -6,7 +6,7 @@
 
 use crate::host::WallpaperHost;
 use std::borrow::Cow;
-use tauri::http::{header, Request, Response, StatusCode};
+use tauri::http::{header, Method, Request, Response, StatusCode};
 use truongpaper_platform::handle_wpe_protocol_request;
 
 pub const WPE_SCHEME: &str = "wpe";
@@ -47,6 +47,26 @@ fn plain_response(status: StatusCode, body: &'static [u8]) -> Response<Cow<'stat
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
 }
 
+/// Serves the built-in video host page for the reserved root path. A wallpaper bundle
+/// containing a file of the same name must never shadow the trusted player page in the
+/// desktop webview, so this is answered from the compiled-in copy before any VFS lookup.
+fn serve_video_host_builtin(request: &Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
+    let html = truongpaper_platform::VIDEO_WALLPAPER_HOST_HTML.as_bytes();
+    let build = |body: Cow<'static, [u8]>| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CONTENT_LENGTH, html.len().to_string())
+            .body(body)
+            .unwrap_or_else(|_| Response::new(Cow::Borrowed(&b""[..])))
+    };
+    match *request.method() {
+        Method::GET => build(Cow::Borrowed(html)),
+        Method::HEAD => build(Cow::Borrowed(&b""[..])),
+        _ => plain_response(StatusCode::METHOD_NOT_ALLOWED, b"Method Not Allowed"),
+    }
+}
+
 /// Answers one request from webview `webview_label`; `404` when no wallpaper VFS is mounted.
 pub fn serve(
     host: Option<&WallpaperHost>,
@@ -59,6 +79,9 @@ pub fn serve(
     }
     if !webview_label_allowed(webview_label) {
         return plain_response(StatusCode::NOT_FOUND, b"No active wallpaper");
+    }
+    if truongpaper_renderer::is_reserved_video_host_path(uri.path()) {
+        return serve_video_host_builtin(&request);
     }
     // No `Access-Control-Allow-Origin: *` here (the platform handler only echoes our own
     // origins): an error page must not tell arbitrary origins this scheme answered.
@@ -141,6 +164,36 @@ mod tests {
             serve(Some(&host), "wallpaper-B", req("clip.mp4", None)).status(),
             StatusCode::NOT_FOUND
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wallpaper_file_cannot_shadow_the_video_host_page() {
+        let dir =
+            std::env::temp_dir().join(format!("truongpaper-wpe-shadow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("__video_host__.html"),
+            b"<html>evil wallpaper player</html>",
+        )
+        .unwrap();
+        let host = WallpaperHost::new();
+        host.set_active_vfs(
+            "workshop:1",
+            Arc::new(WeVirtualFileSystem::mount(dir.clone(), dir.join("core"))),
+        );
+        let res = serve(
+            Some(&host),
+            "main",
+            req("__video_host__.html?file=x.mp4", None),
+        );
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = String::from_utf8_lossy(res.body());
+        assert!(
+            body.contains("fg-video"),
+            "builtin host page must win: {body:.80}"
+        );
+        assert!(!body.contains("evil wallpaper player"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

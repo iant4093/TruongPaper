@@ -81,6 +81,13 @@ export function Dropdown<T extends string | number>({
     if (open) menu.current?.children[active]?.scrollIntoView?.({ block: 'nearest' });
   }, [active, open]);
 
+  // Keep open/active reconciled with the options and disabled state: shrinking options
+  // clamp the active index, empty/disabled options close the menu.
+  useEffect(() => {
+    if (disabled || options.length === 0) { setOpen(false); return; }
+    setActive((current) => Math.min(current, options.length - 1));
+  }, [options, disabled]);
+
   const onKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     const { key } = event;
     const last = options.length - 1;
@@ -102,10 +109,23 @@ export function Dropdown<T extends string | number>({
       choose(active);
     } else if (key.length === 1 && key !== ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
       const now = Date.now();
+      const letter = key.toLocaleLowerCase();
       const previous = now - search.current.time < 650 ? search.current.prefix : '';
-      const prefix = previous + key.toLocaleLowerCase();
+      const prefix = previous + letter;
       search.current = { prefix, time: now };
-      const match = options.findIndex(([, text]) => text.toLocaleLowerCase().startsWith(prefix));
+      // Standard type-ahead: repeating the same letter cycles through its matches
+      // instead of accumulating an unmatchable prefix like "aaa".
+      const repeated = prefix.length > 1 && [...prefix].every((c) => c === letter);
+      const term = repeated ? letter : prefix;
+      let match = -1;
+      if (repeated && options.length > 0) {
+        for (let step = 1; step <= options.length; step += 1) {
+          const idx = (active + step) % options.length;
+          if (options[idx][1].toLocaleLowerCase().startsWith(term)) { match = idx; break; }
+        }
+      } else {
+        match = options.findIndex(([, text]) => text.toLocaleLowerCase().startsWith(term));
+      }
       if (match >= 0) {
         event.preventDefault();
         setActive(match);

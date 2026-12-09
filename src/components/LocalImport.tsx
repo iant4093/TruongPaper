@@ -1,19 +1,52 @@
 // "Import from computer…": copies a Wallpaper Engine item folder or a video file into the
 // library through `library_import_local`, then selects the new item. The two choices live in a
 // small menu so opening it never shifts the page layout.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { FolderInput } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useAppStore } from '../store/useAppStore';
+import type { WallpaperItem } from '../types/ipc';
 
 const VIDEO_FILTER = [{ name: 'Video', extensions: ['mp4', 'webm', 'mov', 'mkv'] }];
 
-export const LocalImport: React.FC<{ onStatus?: (message: string | null) => void; label?: string }> = ({ onStatus, label = 'Import from computer…' }) => {
+/** Busy is shared by every LocalImport instance (the Library shows two at once in its
+ *  empty state): one import makes all of them inert, however they were started. */
+let sharedBusy = false;
+const busyListeners = new Set<() => void>();
+const setSharedBusy = (value: boolean) => {
+  if (sharedBusy === value) return;
+  sharedBusy = value;
+  busyListeners.forEach((listener) => listener());
+};
+const subscribeBusy = (listener: () => void) => {
+  busyListeners.add(listener);
+  return () => { busyListeners.delete(listener); };
+};
+const useSharedBusy = () => useSyncExternalStore(subscribeBusy, () => sharedBusy, () => sharedBusy);
+
+export const LocalImport: React.FC<{
+  onStatus?: (message: string | null) => void;
+  /** Error channel: when given, failures go here instead of through onStatus. */
+  onError?: (message: string) => void;
+  /** Called with the imported item after a successful import. */
+  onImported?: (item: WallpaperItem) => void;
+  label?: string;
+}> = ({ onStatus, onError, onImported, label = 'Import from computer…' }) => {
   const importLocalWallpaper = useAppStore((s) => s.importLocalWallpaper);
   const [choosing, setChoosing] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const busy = useSharedBusy();
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const root = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+
+  const reportError = (message: string) => { if (onError) onError(message); else onStatus?.(message); };
+  // Focus only once the trigger is enabled again (the busy render disables it).
+  const refocusTrigger = () => {
+    const focus = () => triggerRef.current?.focus();
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus);
+    else window.setTimeout(focus, 0);
+  };
 
   useEffect(() => {
     if (!choosing) return;
@@ -21,12 +54,23 @@ export const LocalImport: React.FC<{ onStatus?: (message: string | null) => void
     const key = (event: KeyboardEvent) => {
       if (event.key === 'Escape') { event.stopPropagation(); setChoosing(false); triggerRef.current?.focus(); }
     };
+    const focusOut = (event: FocusEvent) => {
+      // Tabbing past the last item (or focus leaving the popover any other way) closes it,
+      // so aria-expanded never reports an open menu that focus has already left.
+      if (root.current && !(event.relatedTarget instanceof Node && root.current.contains(event.relatedTarget))) setChoosing(false);
+    };
     document.addEventListener('pointerdown', away);
     document.addEventListener('keydown', key, true);
-    return () => { document.removeEventListener('pointerdown', away); document.removeEventListener('keydown', key, true); };
+    document.addEventListener('focusout', focusOut);
+    return () => {
+      document.removeEventListener('pointerdown', away);
+      document.removeEventListener('keydown', key, true);
+      document.removeEventListener('focusout', focusOut);
+    };
   }, [choosing]);
 
   const pick = async (kind: 'folder' | 'video') => {
+    if (busyRef.current) return;
     setChoosing(false);
     let selected: string | string[] | null;
     try {
@@ -34,22 +78,23 @@ export const LocalImport: React.FC<{ onStatus?: (message: string | null) => void
         ? await open({ directory: true, multiple: false, title: 'Choose a Wallpaper Engine item folder' })
         : await open({ directory: false, multiple: false, filters: VIDEO_FILTER, title: 'Choose a video' });
     } catch (err) {
-      onStatus?.(err instanceof Error ? err.message : String(err));
+      reportError(err instanceof Error ? err.message : String(err));
       triggerRef.current?.focus();
       return;
     }
     const path = Array.isArray(selected) ? selected[0] : selected;
     if (!path) { triggerRef.current?.focus(); return; }
-    setBusy(true);
+    setSharedBusy(true);
     onStatus?.('Copying into your library…');
     try {
       const item = await importLocalWallpaper(path);
+      onImported?.(item);
       onStatus?.(`Imported “${item.title}”.`);
     } catch (err) {
-      onStatus?.(err instanceof Error ? err.message : String(err));
+      reportError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
-      triggerRef.current?.focus();
+      setSharedBusy(false);
+      refocusTrigger();
     }
   };
 

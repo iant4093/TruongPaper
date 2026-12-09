@@ -31,32 +31,52 @@ interface FeedbackState {
   push: (toast: Omit<Toast, 'id' | 'tone'> & { tone?: ToastTone }) => number;
   dismiss: (id: number) => void;
   ask: (request: Omit<ConfirmRequest, 'id' | 'resolve'>) => Promise<boolean>;
-  answer: (ok: boolean) => void;
+  answer: (ok: boolean, id?: number) => void;
 }
 
 let nextId = 1;
 const MAX_TOASTS = 3;
 
-export const useFeedback = create<FeedbackState>((set, get) => ({
+export const useFeedback = create<FeedbackState>((set, get) => {
+  // Questions waiting for the visible confirm to be answered, in arrival order.
+  const confirmQueue: ConfirmRequest[] = [];
+  return {
   toasts: [],
   confirm: null,
   push: (toast) => {
     const id = nextId++;
-    set((state) => ({ toasts: [...state.toasts, { ...toast, tone: toast.tone ?? 'info', id }].slice(-MAX_TOASTS) }));
+    set((state) => {
+      const toasts = [...state.toasts, { ...toast, tone: toast.tone ?? 'info', id }];
+      // Evict the oldest plain toasts first. A toast carrying an Undo is never evicted to
+      // make room: in production (`floatingToasts={false}`) the status banner is the only
+      // surface, and an evicted Undo could never be pressed again.
+      while (toasts.length > MAX_TOASTS) {
+        const at = toasts.findIndex((t) => !t.undo);
+        if (at === -1) break;
+        toasts.splice(at, 1);
+      }
+      return { toasts };
+    });
     return id;
   },
   dismiss: (id) => set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) })),
   ask: (request) => new Promise<boolean>((resolve) => {
-    // A second question replaces the first, which counts as "no".
-    get().confirm?.resolve(false);
-    set({ confirm: { ...request, id: nextId++, resolve } });
+    const entry: ConfirmRequest = { ...request, id: nextId++, resolve };
+    // Never replace the visible question: it resolves false today, and a click or Enter
+    // aimed at it could land on the replacement. Queue behind it instead.
+    if (get().confirm) confirmQueue.push(entry);
+    else set({ confirm: entry });
   }),
-  answer: (ok) => {
+  answer: (ok, id) => {
     const current = get().confirm;
-    set({ confirm: null });
-    current?.resolve(ok);
+    if (!current) return;
+    // An answer aimed at a specific prompt must not resolve a different (newer) one.
+    if (id !== undefined && id !== current.id) return;
+    set({ confirm: confirmQueue.shift() ?? null });
+    current.resolve(ok);
   },
-}));
+  };
+});
 
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 

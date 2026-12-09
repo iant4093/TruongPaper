@@ -114,13 +114,16 @@ pub fn decide_occlusion_win32(
         }
     }
 
-    // 2. Any visible normal window covering >= 92% of the monitor work area
+    // 2. Any visible normal window covering >= 92% of the monitor work area.
+    // Whole-monitor-covering windows are excluded: they are fullscreen-class
+    // (handled above when that pref is on), not maximized.
     if prefs.pause_on_maximized {
         let work_area = work_area_rect.area();
         if work_area > 0.0
             && normal_windows.iter().any(|w| {
-                w.intersection_area(&work_area_rect) * 100.0
-                    >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
+                !w.covers(&monitor_rect)
+                    && w.intersection_area(&work_area_rect) * 100.0
+                        >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
             })
         {
             return MonitorPlaybackPolicy::PausedMaximized;
@@ -131,24 +134,34 @@ pub fn decide_occlusion_win32(
 }
 
 /// Pure macOS decision (spec 6, `evaluate_monitor_occlusion_macos`). `monitor` and
-/// `window_rects` are in Quartz top-left space. The first window that crosses a threshold wins.
+/// `window_rects` are in Quartz top-left space. All windows are scanned so a later
+/// fullscreen window wins over an earlier merely-maximized one (fullscreen
+/// precedence, as on Windows); fullscreen-class windows (>= `MACOS_FULLSCREEN_COVERAGE`)
+/// are excluded from the maximized classification.
 pub fn decide_occlusion_by_coverage(
     monitor: ScreenRect,
     window_rects: &[ScreenRect],
     prefs: OcclusionPrefs,
 ) -> MonitorPlaybackPolicy {
     let monitor_area = monitor.area().max(1.0);
+    let mut fullscreen = false;
+    let mut maximized = false;
     for w in window_rects {
         let inter_area = monitor.intersection_area(w);
         if inter_area <= 0.0 {
             continue;
         }
-        if prefs.pause_on_fullscreen && inter_area >= monitor_area * MACOS_FULLSCREEN_COVERAGE {
-            return MonitorPlaybackPolicy::PausedFullscreen;
+        if inter_area >= monitor_area * MACOS_FULLSCREEN_COVERAGE {
+            fullscreen = true;
+        } else if inter_area >= monitor_area * MACOS_MAXIMIZED_COVERAGE {
+            maximized = true;
         }
-        if prefs.pause_on_maximized && inter_area >= monitor_area * MACOS_MAXIMIZED_COVERAGE {
-            return MonitorPlaybackPolicy::PausedMaximized;
-        }
+    }
+    if prefs.pause_on_fullscreen && fullscreen {
+        return MonitorPlaybackPolicy::PausedFullscreen;
+    }
+    if prefs.pause_on_maximized && maximized {
+        return MonitorPlaybackPolicy::PausedMaximized;
     }
     MonitorPlaybackPolicy::Playing
 }
@@ -357,10 +370,13 @@ pub fn decide_occlusion_snapshot(
     }
     if prefs.pause_on_maximized {
         let work_area = work_area_rect.area();
+        // Whole-monitor-covering windows are fullscreen-class (handled above), not
+        // maximized — even when the fullscreen pref is off.
         if work_area > 0.0
             && snapshot.windows.iter().any(|w| {
-                w.rect.intersection_area(&work_area_rect) * 100.0
-                    >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
+                !w.rect.covers(&monitor_rect)
+                    && w.rect.intersection_area(&work_area_rect) * 100.0
+                        >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
             })
         {
             return MonitorPlaybackPolicy::PausedMaximized;
@@ -616,6 +632,52 @@ mod tests {
         );
         assert_eq!(
             decide_occlusion_by_coverage(other, &[other], BOTH),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+    }
+
+    #[test]
+    fn whole_monitor_windows_are_not_maximized_and_macos_scans_all() {
+        const MAX_ONLY: OcclusionPrefs = OcclusionPrefs {
+            pause_on_fullscreen: false,
+            pause_on_maximized: true,
+        };
+        let m = primary();
+        let full = primary();
+        let zoomed = ScreenRect::new(0.0, 25.0, 1920.0, 1080.0 - 25.0 - 70.0);
+        // macOS: earlier maximized + later fullscreen -> fullscreen wins.
+        assert_eq!(
+            decide_occlusion_by_coverage(m, &[zoomed, full], BOTH),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        // macOS: a fullscreen-class window alone is not "maximized".
+        assert_eq!(
+            decide_occlusion_by_coverage(m, &[full], MAX_ONLY),
+            MonitorPlaybackPolicy::Playing
+        );
+        assert_eq!(
+            decide_occlusion_by_coverage(m, &[zoomed], MAX_ONLY),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        // Windows (pure + snapshot): whole-monitor windows excluded from maximized.
+        assert_eq!(
+            decide_occlusion_win32(m, primary_work(), None, &[full], MAX_ONLY),
+            MonitorPlaybackPolicy::Playing
+        );
+        let snapshot = WindowSnapshot {
+            foreground: None,
+            windows: vec![SnapshotWindow {
+                rect: full,
+                zoomed: false,
+            }],
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &snapshot, MAX_ONLY),
+            MonitorPlaybackPolicy::Playing
+        );
+        // ...but with both prefs on they still classify as fullscreen via snapshot.
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &snapshot, BOTH),
             MonitorPlaybackPolicy::PausedFullscreen
         );
     }

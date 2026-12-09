@@ -407,7 +407,7 @@ input.button { cursor: text; }
 .tray-actions { display: flex; flex-direction: column; gap: 8px; margin-top: auto; }
 .tray-actions .button { min-height: 32px; font-size: 12px; }
 .tray-display { max-width: 100%; }
-.tray-wallpaper-preview { min-height: 160px; }
+.tray-wallpaper-preview { min-height: 0; }
 .tray-offline { display: flex; align-items: center; justify-content: center; gap: 6px; }
 
 /* Sidebar status line (replaces floating toasts in Studio). */

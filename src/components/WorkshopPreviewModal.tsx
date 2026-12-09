@@ -12,14 +12,26 @@ import { toast } from '../store/feedback';
 import { ensureApplicationTrusted } from './applicationTrust';
 import type { WorkshopDownloadSource } from '../types/ipc';
 
+/** Hosts the backend accepts preview images from (`trusted_image_url` in truongpaper-steam). */
+const TRUSTED_PREVIEW_HOSTS = ['steamusercontent.com', 'steamstatic.com', 'akamaihd.net'];
+
 /**
- * A Workshop preview is a remote image: only web-safe schemes may load. Anything else
- * (local file paths, unknown schemes) becomes the neutral placeholder instead.
+ * A Workshop preview is a remote image. Mirror the backend rule exactly: https only, no
+ * credentials, and a trusted Steam CDN host (or a subdomain of one). Anything else —
+ * http, blob:, data: (including SVG), local paths, look-alike hosts — becomes the
+ * neutral placeholder instead.
  */
 export function safeWorkshopPreviewUrl(url: string | null | undefined): string | undefined {
   if (!url) return undefined;
   const trimmed = url.trim();
-  return /^(https?:|blob:)/i.test(trimmed) || /^data:image\//i.test(trimmed) ? trimmed : undefined;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const trusted = TRUSTED_PREVIEW_HOSTS.some((domain) => host === domain || host.endsWith(`.${domain}`));
+    return parsed.protocol === 'https:' && trusted && parsed.username === '' && parsed.password === '' ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export const WorkshopPreviewModal: React.FC = () => {
@@ -41,9 +53,19 @@ export const WorkshopPreviewModal: React.FC = () => {
   const openAuth = useAppStore((s) => s.openSteamAuthModal);
   const [starting, setStarting] = useState<WorkshopDownloadSource | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
-  React.useEffect(() => { setDownloadError(null); setStarting(null); setCancelling(false); }, [preview?.workshopId]);
+  const [applying, setApplying] = useState(false);
+  React.useEffect(() => { setDownloadError(null); setStarting(null); setCancelling(false); setApplying(false); }, [preview?.workshopId]);
   React.useEffect(() => {
-    if (preview) void loadGuestAvailability([preview.workshopId]);
+    if (!preview) return;
+    // A cached "unavailable" is never rechecked by the store loader, so drop the cached
+    // entry first: reopening this preview rechecks GGNetwork availability fresh.
+    const workshopId = preview.workshopId;
+    useAppStore.setState((state) => {
+      if (!(workshopId in state.guestAvailability)) return state;
+      const { [workshopId]: _cached, ...rest } = state.guestAvailability;
+      return { guestAvailability: rest };
+    });
+    void loadGuestAvailability([workshopId]);
   }, [preview?.workshopId, loadGuestAvailability]);
   const progressState = preview ? downloadsById[preview.workshopId]?.state : undefined;
   // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
@@ -56,15 +78,20 @@ export const WorkshopPreviewModal: React.FC = () => {
       .catch((e) => { setCancelling(false); toast.error(e, 'Could not cancel the download'); });
   };
   const startDownload = async (source: WorkshopDownloadSource) => {
-    if (!preview) return;
+    if (!preview || starting) return;
+    const startedFor = preview.workshopId;
+    const stillCurrent = () => useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
     setStarting(source); setDownloadError(null);
     try { await download(preview.workshopId, source); }
     catch (err) {
+      if (!stillCurrent()) return;
       if (isCancelMessage(err)) return; // the user stopped it
       const message = errorMessage(err);
       setDownloadError(message);
       if (source === 'steam' && /^(sign in to steam|steam login required)/i.test(message)) openAuth();
-    } finally { setStarting(null); setCancelling(false); }
+    } finally {
+      if (stillCurrent()) { setStarting(null); setCancelling(false); }
+    }
   };
 
   const open = !!preview && !authModalOpen;
@@ -129,7 +156,7 @@ export const WorkshopPreviewModal: React.FC = () => {
             )}
 
             <div style={{ marginTop: 16 }}>
-              {!installed && progress?.state !== 'downloading' && progress?.state !== 'completed' && (
+              {!installed && progress?.state !== 'downloading' && (
                 <div className="workshop-download-actions">
                   {workshopTypeFromTags(preview.tags) !== 'Application' && (
                     <button className="button button-primary" disabled={!!starting || guestStatus === 'unavailable'} onClick={() => void startDownload('ggnetwork')}>
@@ -146,7 +173,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                   )}
                 </div>
               )}
-              {!installed && progress?.state !== 'downloading' && progress?.state !== 'completed' && workshopTypeFromTags(preview.tags) !== 'Application' && (
+              {!installed && progress?.state !== 'downloading' && workshopTypeFromTags(preview.tags) !== 'Application' && (
                 <p style={{ fontSize: 11, color: 'var(--text-muted)', margin: '10px 0 0' }}>
                   GGNetwork is a third-party mirror, not run by Steam or TruongPaper. Downloading with Steam needs your own Steam account.
                 </p>
@@ -174,26 +201,35 @@ export const WorkshopPreviewModal: React.FC = () => {
                   </div>
                 </>
               )}
-              {(installed || progress?.state === 'completed') && (
+              {installed && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                   <span style={{ fontSize: 12, color: 'var(--accent-cyan)', flex: 1 }}>Added to your library</span>
-                  {installed && monitorId && (
+                  {monitorId && (
                     <button
                       type="button"
                       className="button button-primary"
+                      disabled={applying}
+                      aria-busy={applying}
                       onClick={() => {
-                        selectWallpaper(installed.wallpaperId);
+                        if (applying) return;
+                        const applyingFor = installed.workshopId;
+                        setApplying(true);
                         void (async () => {
                           if (installed.type === 'application' && !await ensureApplicationTrusted(installed)) {
                             toast.info(`“${installed.title}” was not run — it needs your trust first.`);
                             return;
                           }
+                          // Select only once trust passes, so declining leaves selection untouched.
+                          selectWallpaper(installed.wallpaperId);
                           await applyMonitorSource(monitorId, { kind: 'workshop', wallpaperId: installed.wallpaperId });
-                          closeWorkshopPreview();
-                        })().catch((err) => toast.error(err, 'Could not set the wallpaper'));
+                          // Close only if this preview is still the open one.
+                          if (useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) closeWorkshopPreview();
+                        })()
+                          .catch((err) => toast.error(err, 'Could not set the wallpaper'))
+                          .finally(() => { if (useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) setApplying(false); });
                       }}
                     >
-                      <MonitorSmartphone size={14} /> Apply Now
+                      <MonitorSmartphone size={14} /> {applying ? 'Applying…' : 'Apply Now'}
                     </button>
                   )}
                 </div>

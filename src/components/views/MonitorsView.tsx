@@ -1,6 +1,6 @@
 // src/components/views/MonitorsView.tsx
 // View 4: "Monitors & Fit" View
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Copy, Lock } from 'lucide-react';
 import { currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore';
@@ -14,9 +14,10 @@ import { ensureApplicationTrusted, isApplicationTrusted } from '../applicationTr
 
 /** Display name with a stable fallback when the backend sends an empty one. */
 export const monitorLabel = (m: MonitorInfo) => m.name?.trim() || m.monitorId || 'Display';
-/** Real panel refresh rate (“165 Hz”), or null when the backend does not report one. */
+/** The primary display's measured refresh rate (“165 Hz”), or null when none is reported.
+ *  The backend sends the primary's rate on every monitor, so only the primary row may show it. */
 export const refreshRateLabel = (m: MonitorInfo) =>
-  Number.isFinite(m.refreshRateHz) && m.refreshRateHz > 0 ? `${Math.round(m.refreshRateHz)} Hz` : null;
+  m.isPrimary && Number.isFinite(m.refreshRateHz) && m.refreshRateHz > 0 ? `${Math.round(m.refreshRateHz)} Hz` : null;
 
 export function describeSource(
   source: WallpaperSource,
@@ -37,7 +38,7 @@ export function describeSource(
 const DIAGRAM_HEIGHT = 170;
 
 /** Per-display volume: updates the store on every tick, debounces the backend write. */
-const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) => void }> = ({ monitor, onError }) => {
+const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) => void; onSuccess?: () => void }> = ({ monitor, onError, onSuccess }) => {
   const { monitorId } = monitor;
   const key = `monitor-volume:${monitorId}`;
   useEffect(() => () => wallpaperWrites.flush(key), [key]);
@@ -48,9 +49,11 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     }));
     wallpaperWrites
       .schedule(key, () => invoke('monitor_set_volume', { monitorId, volume }))
-      .catch((error) => {
+      .then(() => onSuccess?.(), (error) => {
         onError(error instanceof Error ? error.message : String(error));
-        void useAppStore.getState().refreshAll().catch(() => {});
+        // Targeted recovery only: refreshLive re-reads displays/photo status and keeps any
+        // still-pending optimistic volume, instead of a full reload clobbering newer ticks.
+        void useAppStore.getState().refreshLive().catch(() => {});
       });
   };
   const flush = () => wallpaperWrites.flush(key);
@@ -81,12 +84,20 @@ export const MonitorsView: React.FC = () => {
   const [msg, setMsg] = useState<string | null>(null);
   // Application wallpapers the backend has not trusted yet (current executable fingerprint).
   const [untrustedApps, setUntrustedApps] = useState<ReadonlySet<string>>(new Set());
+  // Bumped when trust is granted locally, so a still-pending pre-trust check started before
+  // the grant cannot resurrect the resolved "not trusted" label afterwards.
+  const trustCheckSeq = useRef(0);
+  const forgetUntrusted = (wallpaperId: string) => {
+    trustCheckSeq.current += 1;
+    setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaperId); return next; });
+  };
   useEffect(() => {
     let alive = true;
+    const seq = ++trustCheckSeq.current;
     const apps = wallpapers.filter((w) => w.type === 'application');
     if (apps.length === 0) { setUntrustedApps(new Set()); return; }
     void Promise.allSettled(apps.map((w) => isApplicationTrusted(w.wallpaperId))).then((results) => {
-      if (!alive) return;
+      if (!alive || seq !== trustCheckSeq.current) return;
       setUntrustedApps(new Set(apps.filter((_, i) => { const r = results[i]; return !r || r.status !== 'fulfilled' || r.value === false; }).map((w) => w.wallpaperId)));
     });
     return () => { alive = false; };
@@ -110,7 +121,7 @@ export const MonitorsView: React.FC = () => {
             toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
             return;
           }
-          setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaper.wallpaperId); return next; });
+          forgetUntrusted(wallpaper.wallpaperId);
         } catch (err) {
           toast.error(err, `Could not check trust for ${wallpaper.title}`);
           return;
@@ -130,9 +141,13 @@ export const MonitorsView: React.FC = () => {
   const active = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0] ?? null;
   const { wallpaper, photo } = currentWallpaperForMonitor(active ?? undefined, wallpapers, photoStatus);
   // Span only stretches photos and scenes; the backend runs video/web/application per display
-  // and reports it once per load. Keep that visible here while span is on.
-  const spanUnsupported = settings?.multiMonitorMode === 'span' && monitors.length > 1 && !!active
-    && !!wallpaper && (wallpaper.type === 'video' || wallpaper.type === 'web' || wallpaper.type === 'application');
+  // and reports it once per load. Derive the warning from every display's source (not just
+  // the selected one's) and name the first display that cannot span.
+  const spanOffender = settings?.multiMonitorMode === 'span' && monitors.length > 1
+    ? monitors.map((m) => ({ monitor: m, item: currentWallpaperForMonitor(m, wallpapers, photoStatus).wallpaper }))
+      .find(({ item }) => !!item && (item.type === 'video' || item.type === 'web' || item.type === 'application'))
+    : undefined;
+  const spanUnsupported = !!spanOffender;
   const mac = /Mac/.test(navigator.platform);
   const windows = /Win/.test(navigator.platform);
   const lookup = {
@@ -147,9 +162,13 @@ export const MonitorsView: React.FC = () => {
   });
   const maxLogicalH = Math.max(1, ...monitors.map((m) => logical(m).h));
 
+  const [cloning, setCloning] = useState(false);
   const cloneToAll = async () => {
-    if (!active) return;
+    if (!active || cloning) return;
+    // Snapshot the source and target list at click time; neither may drift mid-clone.
+    const activeId = active.monitorId;
     const activeSource = active.activeSource;
+    const targets = monitors.map((m) => m.monitorId);
     if (activeSource.kind === 'workshop') {
       const wallpaper = wallpapers.find((w) => w.wallpaperId === activeSource.wallpaperId);
       if (wallpaper?.type === 'application') {
@@ -157,18 +176,24 @@ export const MonitorsView: React.FC = () => {
         try { trusted = await ensureApplicationTrusted(wallpaper); }
         catch (err) { toast.error(err, `Could not check trust for ${wallpaper.title}`); return; }
         if (!trusted) { toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`); return; }
-        setUntrustedApps((set) => { const next = new Set(set); next.delete(wallpaper.wallpaperId); return next; });
+        forgetUntrusted(wallpaper.wallpaperId);
       }
     }
+    setCloning(true);
     try {
-      for (const m of monitors) {
-        if (m.monitorId !== active.monitorId) await applyMonitorSource(m.monitorId, active.activeSource);
+      for (const monitorId of targets) {
+        if (monitorId !== activeId) await applyMonitorSource(monitorId, activeSource);
       }
-      toast.success(`Showing ${describeSource(active.activeSource, lookup)} on all displays`);
+      toast.success(`Showing ${describeSource(activeSource, lookup)} on all displays`);
     } catch (err) {
       toast.error(err, 'Could not show it on every display');
+    } finally {
+      setCloning(false);
     }
   };
+  // A lock-screen result belongs to the monitor/wallpaper it was produced for.
+  useEffect(() => { setLockScreenStatus(null); }, [active?.monitorId, wallpaper?.wallpaperId, photo?.id]);
+
   const report = (action: Promise<unknown>) => {
     setMsg(null);
     action.then(() => toast.success('Saved'), (err) => toast.error(err));
@@ -255,7 +280,7 @@ export const MonitorsView: React.FC = () => {
                   )}
                 </div>
                 <Dropdown label={`Shows on ${monitorLabel(m)}`} className="shows-picker" value={sourceKey(m.activeSource)}
-                  options={showsOptions} placeholder="Choose what to show" onChange={(key) => void setShows(m, key)} />
+                  options={showsOptions} placeholder="Choose what to show" disabled={cloning} onChange={(key) => void setShows(m, key)} />
               </div>
             ))}
           </div>
@@ -266,7 +291,7 @@ export const MonitorsView: React.FC = () => {
         <>
           <SectionTitle>{monitorLabel(active)}</SectionTitle>
           <div className="card" style={{ padding: 16 }}>
-            <VolumeSlider key={active.monitorId} monitor={active} onError={setMsg} />
+            <VolumeSlider key={active.monitorId} monitor={active} onError={setMsg} onSuccess={() => setMsg(null)} />
           </div>
         </>
       )}
@@ -311,10 +336,10 @@ export const MonitorsView: React.FC = () => {
             <div className="view-subtitle" style={{ marginTop: -6 }}>Works for photos and scenes. Videos and web wallpapers show on each display.</div>
           </div>
         )}
-        {spanUnsupported && wallpaper && (
+        {spanUnsupported && spanOffender && (
           <div role="alert" className="offline-notice" style={{ marginTop: 4 }}>
             <span>
-              Span is on, but “{wallpaper.title}” can’t span displays — {monitorLabel(active!)} keeps showing it on its own.
+              Span is on, but “{spanOffender.item!.title}” can’t span displays — {monitorLabel(spanOffender.monitor)} keeps showing it on its own.
               Turn off Span above to stretch photos and scenes across every display.
             </span>
           </div>
@@ -322,10 +347,11 @@ export const MonitorsView: React.FC = () => {
         <button
           type="button"
           className="button button-primary"
-          disabled={!active || monitors.length < 2}
+          disabled={!active || monitors.length < 2 || cloning}
+          aria-busy={cloning}
           onClick={() => void cloneToAll()}
         >
-          <Copy size={14} /> Show the same on all displays
+          <Copy size={14} /> {cloning ? 'Showing on all displays…' : 'Show the same on all displays'}
         </button>
       </div>
     </div>

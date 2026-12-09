@@ -18,8 +18,8 @@ export const LoadErrorCard: React.FC<{
       </details>
     </div>
     <div className="load-error-actions">
-      <button type="button" className="button" onClick={onRetry}>Try again</button>
-      <button type="button" className="button" onClick={onDismiss}>Dismiss</button>
+      <button type="button" className="button" aria-label={`Try again: ${title}${monitorName ? ` on ${monitorName}` : ''}`} onClick={onRetry}>Try again</button>
+      <button type="button" className="button" aria-label={`Dismiss: ${title}${monitorName ? ` on ${monitorName}` : ''}`} onClick={onDismiss}>Dismiss</button>
     </div>
   </div>
 );

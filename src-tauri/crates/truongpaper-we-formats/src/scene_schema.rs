@@ -17,13 +17,29 @@ use std::collections::HashMap;
 /// property object (`{ "type": "slider", "value": 0.5 }`) is also accepted; its `value` is used.
 pub type UserPropertyMap = HashMap<String, serde_json::Value>;
 
+/// `condition` accepts scalar forms, not only strings: `"2"`, `2`, `2.0`, `true`.
+/// Numbers/bools are normalized to their string form for `condition_matches`.
+fn de_condition<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum UserConditionSpec {
     PropertyName(String),
     Conditional {
         name: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_condition")]
         condition: Option<String>,
     },
 }
@@ -68,42 +84,126 @@ pub enum UserBoundValue<T> {
     Plain(T),
 }
 
+/// True when a converted value is a non-finite float poisoned by an out-of-range JSON
+/// number (`1e39` into `f32`): serde_json serializes ±inf/NaN floats as `null`, which a
+/// legitimate conversion of a non-null input never produces for our value types.
+fn is_nonfinite_poison<T: Serialize>(value: &T, original: &serde_json::Value) -> bool {
+    matches!(original, serde_json::Value::Number(_))
+        && serde_json::to_value(value)
+            .map(|j| j.is_null())
+            .unwrap_or(false)
+}
+
+/// Converts a plain/bound `value` into `T`, falling back to `fallback()` on a
+/// wrong-typed or non-finite-poisoned input.
+fn bound_value_or<T, F>(value: &serde_json::Value, fallback: F) -> T
+where
+    T: DeserializeOwned + Default + Serialize,
+    F: FnOnce() -> T,
+{
+    match serde_json::from_value::<T>(value.clone()) {
+        Ok(v) if !is_nonfinite_poison(&v, value) => v,
+        _ => fallback(),
+    }
+}
+
+/// Parses a bound or plain value, using `fallback()` (the field's own default, or
+/// `T::default()` for context-free parses) for null/wrong-typed/non-finite inputs.
+fn parse_bound<T, F>(value: serde_json::Value, fallback: F) -> UserBoundValue<T>
+where
+    T: DeserializeOwned + Default + Serialize,
+    F: FnOnce() -> T,
+{
+    match value {
+        serde_json::Value::Null => UserBoundValue::Plain(fallback()),
+        serde_json::Value::Object(obj)
+            if obj.contains_key("user")
+                || obj.contains_key("script")
+                || obj.contains_key("value") =>
+        {
+            UserBoundValue::Bound {
+                user: obj
+                    .get("user")
+                    .and_then(|u| serde_json::from_value(u.clone()).ok()),
+                script: obj
+                    .get("script")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                scriptproperties: obj
+                    .get("scriptproperties")
+                    .and_then(|p| serde_json::from_value(p.clone()).ok()),
+                value: match obj.get("value") {
+                    Some(v) => bound_value_or(v, fallback),
+                    None => fallback(),
+                },
+            }
+        }
+        other => UserBoundValue::Plain(bound_value_or(&other, fallback)),
+    }
+}
+
 /// Tolerant deserialization: one malformed bound field (explicit `null`, a binding without
 /// `value`, a wrong-typed `value`) falls back to `T::default()` instead of failing the whole
-/// scene/effect/material parse. Well-formed bindings parse exactly as before.
+/// scene/effect/material parse. Fields with their own defaults use the per-field
+/// `deserialize_with` helpers below so e.g. a null `alpha` yields 1.0, not 0.0.
+/// Well-formed bindings parse exactly as before.
 impl<'de, T> Deserialize<'de> for UserBoundValue<T>
 where
-    T: DeserializeOwned + Default,
+    T: DeserializeOwned + Default + Serialize,
 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let plain_or_default = |v: &serde_json::Value| {
-            serde_json::from_value::<T>(v.clone()).unwrap_or_else(|_| T::default())
-        };
-        Ok(match value {
-            serde_json::Value::Null => Self::Plain(T::default()),
-            serde_json::Value::Object(obj)
-                if obj.contains_key("user")
-                    || obj.contains_key("script")
-                    || obj.contains_key("value") =>
-            {
-                Self::Bound {
-                    user: obj
-                        .get("user")
-                        .and_then(|u| serde_json::from_value(u.clone()).ok()),
-                    script: obj
-                        .get("script")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
-                    scriptproperties: obj
-                        .get("scriptproperties")
-                        .and_then(|p| serde_json::from_value(p.clone()).ok()),
-                    value: obj.get("value").map_or_else(T::default, plain_or_default),
-                }
-            }
-            other => Self::Plain(plain_or_default(&other)),
-        })
+        Ok(parse_bound(
+            serde_json::Value::deserialize(deserializer)?,
+            T::default,
+        ))
     }
+}
+
+/// Per-field bound deserializer whose fallback is the field's documented default
+/// (alpha/brightness 1.0, visible true, origin "0 0 0", scale/color "1 1 1", …),
+/// applied to missing-value, null, and wrong-typed inputs alike.
+macro_rules! bound_default_field {
+    ($name:ident, $t:ty, $def:expr) => {
+        fn $name<'de, D>(deserializer: D) -> Result<UserBoundValue<$t>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            Ok(parse_bound(
+                serde_json::Value::deserialize(deserializer)?,
+                || $def,
+            ))
+        }
+    };
+}
+bound_default_field!(de_bound_visible, bool, true);
+bound_default_field!(de_bound_alpha, f32, 1.0);
+bound_default_field!(de_bound_zero_vec, String, "0 0 0".to_string());
+bound_default_field!(de_bound_one_vec, String, "1 1 1".to_string());
+
+/// `Option<UserBoundValue<T>>` fields: null or a wrong-typed plain value is the field
+/// default (`None`), while well-formed bindings/plain values parse as before.
+fn bound_option<'de, D, T>(deserializer: D) -> Result<Option<UserBoundValue<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned + Default + Serialize,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(match value {
+        serde_json::Value::Object(ref obj)
+            if obj.contains_key("user")
+                || obj.contains_key("script")
+                || obj.contains_key("value") =>
+        {
+            Some(parse_bound(value, T::default))
+        }
+        other => match serde_json::from_value::<T>(other.clone()) {
+            Ok(v) if !is_nonfinite_poison(&v, &other) => Some(UserBoundValue::Plain(v)),
+            _ => None,
+        },
+    })
 }
 
 impl<T: Clone> UserBoundValue<T> {
@@ -168,7 +268,15 @@ fn user_prop_value<'a>(
 pub fn condition_matches(actual: &serde_json::Value, condition: &str) -> bool {
     let cond = condition.trim();
     match actual {
-        serde_json::Value::String(s) => s.trim() == cond,
+        // Numeric strings compare numerically ("2.0" matches condition "2"), so a
+        // combo value stored as text does not silently miss its condition.
+        serde_json::Value::String(s) => {
+            let a = s.trim();
+            match (a.parse::<f64>(), cond.parse::<f64>()) {
+                (Ok(av), Ok(cv)) if av.is_finite() && cv.is_finite() => (av - cv).abs() < 1e-9,
+                _ => a == cond,
+            }
+        }
         serde_json::Value::Bool(b) => {
             let truthy = matches!(cond, "1" | "true");
             let falsy = matches!(cond, "0" | "false");
@@ -192,7 +300,15 @@ pub fn resolve_json_binding(
     let Some(obj) = raw.as_object().filter(|o| o.contains_key("user")) else {
         return raw.clone();
     };
-    let default = obj.get("value").cloned().unwrap_or(serde_json::Value::Null);
+    // A stored null is "no value" on both sides: a null binding default does not
+    // shadow a real default, and a null user-property value falls back to the binding
+    // default — aligned with `resolve_bound_*`, where null fails conversion and the
+    // bound default wins.
+    let default = obj
+        .get("value")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
     let spec: Option<UserConditionSpec> = serde_json::from_value(obj["user"].clone()).ok();
     match spec {
         Some(UserConditionSpec::PropertyName(key))
@@ -200,12 +316,14 @@ pub fn resolve_json_binding(
             name: key,
             condition: None,
         }) => user_prop_value(user_props, &key)
+            .filter(|v| !v.is_null())
             .cloned()
             .unwrap_or(default),
         Some(UserConditionSpec::Conditional {
             name,
             condition: Some(cond),
         }) => user_prop_value(user_props, &name)
+            .filter(|v| !v.is_null())
             .map(|v| serde_json::Value::Bool(condition_matches(v, &cond)))
             .unwrap_or(default),
         None => default,
@@ -261,7 +379,7 @@ pub fn resolve_bound_bool(bound: &UserBoundValue<bool>, user_props: &UserPropert
 /// `"0.5"` are also accepted for numeric `T`); otherwise the scene's default `value` is returned.
 /// Conditional bindings only affect booleans, so for other types they resolve like a plain
 /// property-name binding when no `condition` is set, and to the default otherwise.
-pub fn resolve_bound_value<T: Clone + DeserializeOwned>(
+pub fn resolve_bound_value<T: Clone + DeserializeOwned + Serialize>(
     bound: &UserBoundValue<T>,
     user_props: &UserPropertyMap,
 ) -> T {
@@ -286,24 +404,24 @@ pub fn resolve_bound_value<T: Clone + DeserializeOwned>(
     let Some(actual) = user_prop_value(user_props, key) else {
         return value.clone();
     };
-    // A finite f64 beyond f32 range (or a string like "1e400") must fall back to the scene
-    // default instead of deserializing to ±inf as f32 and poisoning downstream math.
-    let numeric_overflow = match actual {
-        serde_json::Value::Number(n) => n
-            .as_f64()
-            .is_some_and(|v| !v.is_finite() || v.abs() > f32::MAX as f64),
-        serde_json::Value::String(s) => s
-            .trim()
-            .parse::<f64>()
-            .is_ok_and(|v| !v.is_finite() || v.abs() > f32::MAX as f64),
-        _ => false,
-    };
-    if !numeric_overflow {
-        if let Ok(v) = serde_json::from_value::<T>(actual.clone()) {
-            return v;
-        }
-        if let serde_json::Value::String(s) = actual {
-            if let Ok(v) = serde_json::from_str::<T>(s.trim()) {
+    // Convert, then guard the RESULT: the overflow check is scoped to numeric
+    // conversions (where an out-of-range input becomes ±inf in an f32, caught by
+    // `is_nonfinite_poison` / the null-serialization check below) instead of rejecting
+    // every value whose text parses beyond f32 range — a `"inf"`/`"1e39"` string is a
+    // legitimate String/bound-value result for non-f32 targets, and a finite f64 target
+    // keeps `1e39` exactly.
+    let converted = serde_json::from_value::<T>(actual.clone())
+        .ok()
+        .filter(|v| !is_nonfinite_poison(v, actual));
+    if let Some(v) = converted {
+        return v;
+    }
+    if let serde_json::Value::String(s) = actual {
+        if let Ok(v) = serde_json::from_str::<T>(s.trim()) {
+            let poisoned = serde_json::to_value(&v)
+                .map(|j| j.is_null())
+                .unwrap_or(false);
+            if !poisoned {
                 return v;
             }
         }
@@ -312,11 +430,19 @@ pub fn resolve_bound_value<T: Clone + DeserializeOwned>(
 }
 
 /// Splits a Wallpaper Engine vector string (`"0.5 1.0 0"`) into components. Commas are treated
-/// as separators; unparsable and non-finite components are dropped from the returned list.
+/// as separators; every token keeps its slot — an unparsable or non-finite token yields
+/// `NaN` in its slot instead of being dropped (dropping would shift later components
+/// into the wrong slots; callers such as `apply_components*` keep the current value
+/// for non-finite slots).
 pub fn parse_vec_components(raw: &str) -> Vec<f32> {
     raw.split(|c: char| c.is_whitespace() || c == ',')
         .filter(|s| !s.is_empty())
-        .filter_map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .map(|s| {
+            s.parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or(f32::NAN)
+        })
         .collect()
 }
 
@@ -396,23 +522,59 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Camera vector strings: null or wrong-typed values take the field default instead of
+/// aborting the whole scene parse.
+macro_rules! string_default_field {
+    ($name:ident, $def:expr) => {
+        fn $name<'de, D>(deserializer: D) -> Result<String, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let v = serde_json::Value::deserialize(deserializer)?;
+            Ok(match v {
+                serde_json::Value::String(s) => s,
+                _ => $def.to_string(),
+            })
+        }
+    };
+}
+string_default_field!(de_camera_center, "0 0 0");
+string_default_field!(de_camera_eye, "0 0 1");
+string_default_field!(de_camera_up, "0 1 0");
+
+/// Object `effects`: null/wrong-typed → empty; malformed entries are skipped
+/// individually instead of aborting the scene (like a missing effect file).
+fn effects_or_empty<'de, D>(deserializer: D) -> Result<Vec<SceneEffectRef>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|e| serde_json::from_value(e.clone()).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub camera: SceneCamera,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub general: SceneGeneral,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub objects: Vec<SceneObject>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneCamera {
-    #[serde(default = "default_zero_vec3")]
+    #[serde(default = "default_zero_vec3", deserialize_with = "de_camera_center")]
     pub center: String,
-    #[serde(default = "default_eye_vec3")]
+    #[serde(default = "default_eye_vec3", deserialize_with = "de_camera_eye")]
     pub eye: String,
-    #[serde(default = "default_up_vec3")]
+    #[serde(default = "default_up_vec3", deserialize_with = "de_camera_up")]
     pub up: String,
 }
 fn default_zero_vec3() -> String {
@@ -463,23 +625,26 @@ impl Default for OrthogonalProjection {
 pub struct SceneGeneral {
     #[serde(default, deserialize_with = "null_as_default")]
     pub orthogonalprojection: OrthogonalProjection,
-    #[serde(default = "default_clear_color")]
+    #[serde(
+        default = "default_clear_color",
+        deserialize_with = "de_bound_zero_vec"
+    )]
     pub clearcolor: UserBoundValue<String>,
     #[serde(default, deserialize_with = "unbound")]
     pub clearenabled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub cameraparallax: Option<UserBoundValue<bool>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub cameraparallaxamount: Option<UserBoundValue<f32>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub cameraparallaxdelay: Option<UserBoundValue<f32>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub cameraparallaxmouseinfluence: Option<UserBoundValue<f32>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub bloom: Option<UserBoundValue<bool>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub bloomstrength: Option<UserBoundValue<f32>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub bloomthreshold: Option<UserBoundValue<f32>>,
     #[serde(default, deserialize_with = "unbound")]
     pub ambientcolor: Option<String>,
@@ -517,15 +682,15 @@ pub struct SceneObject {
     pub parent: Option<i32>,
     #[serde(default)]
     pub name: String,
-    #[serde(default = "default_visible")]
+    #[serde(default = "default_visible", deserialize_with = "de_bound_visible")]
     pub visible: UserBoundValue<bool>,
-    #[serde(default = "default_origin")]
+    #[serde(default = "default_origin", deserialize_with = "de_bound_zero_vec")]
     pub origin: UserBoundValue<String>,
-    #[serde(default = "default_scale")]
+    #[serde(default = "default_scale", deserialize_with = "de_bound_one_vec")]
     pub scale: UserBoundValue<String>,
-    #[serde(default = "default_angles")]
+    #[serde(default = "default_angles", deserialize_with = "de_bound_zero_vec")]
     pub angles: UserBoundValue<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub size: Option<UserBoundValue<String>>,
     #[serde(default, deserialize_with = "unbound")]
     pub alignment: Option<String>,
@@ -533,11 +698,11 @@ pub struct SceneObject {
     /// from transparent (only the child layers are captured).
     #[serde(default, deserialize_with = "unbound")]
     pub copybackground: Option<bool>,
-    #[serde(default = "default_alpha")]
+    #[serde(default = "default_alpha", deserialize_with = "de_bound_alpha")]
     pub alpha: UserBoundValue<f32>,
-    #[serde(default = "default_brightness")]
+    #[serde(default = "default_brightness", deserialize_with = "de_bound_alpha")]
     pub brightness: UserBoundValue<f32>,
-    #[serde(default = "default_color")]
+    #[serde(default = "default_color", deserialize_with = "de_bound_one_vec")]
     pub color: UserBoundValue<String>,
     #[serde(default, rename = "colorBlendMode", deserialize_with = "unbound")]
     pub color_blend_mode: Option<i32>,
@@ -552,20 +717,20 @@ pub struct SceneObject {
     pub model: Option<String>,
     #[serde(default, deserialize_with = "unbound")]
     pub particle: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub sound: Option<Vec<String>>,
     #[serde(default, deserialize_with = "unbound")]
     pub playbackmode: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub volume: Option<UserBoundValue<f32>>,
     #[serde(default, deserialize_with = "unbound")]
     pub mintime: Option<f32>,
     #[serde(default, deserialize_with = "unbound")]
     pub maxtime: Option<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub text: Option<UserBoundValue<String>>,
     /// Text layers: font size in scene units.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub pointsize: Option<UserBoundValue<f32>>,
     /// Text layers: `systemfont_*` name or a VFS path to a `.ttf`/`.otf`.
     #[serde(default, deserialize_with = "unbound")]
@@ -581,7 +746,7 @@ pub struct SceneObject {
     pub anchor: Option<String>,
     /// Text layers: inner margin in scene units, usually `"x y"` (like `origin`/`scale`), but
     /// some scenes store a single scalar number applied to every component.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "bound_option")]
     pub padding: Option<UserBoundValue<FlexibleVecString>>,
     #[serde(
         default,
@@ -589,7 +754,7 @@ pub struct SceneObject {
         deserialize_with = "null_as_default"
     )]
     pub animation_layers: Vec<ScenePuppetAnimation>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "effects_or_empty")]
     pub effects: Vec<SceneEffectRef>,
     /// Particle layers: per-instance overrides (`count`, `rate`, `size`, `alpha`, `lifetime`,
     /// `speed`, `colorn`, `brightness`); values may be bound to user properties.
@@ -601,11 +766,11 @@ pub struct SceneObject {
 pub struct ScenePuppetAnimation {
     #[serde(default)]
     pub animation: i32,
-    #[serde(default = "default_visible")]
+    #[serde(default = "default_visible", deserialize_with = "de_bound_visible")]
     pub visible: UserBoundValue<bool>,
-    #[serde(default = "default_alpha")]
+    #[serde(default = "default_alpha", deserialize_with = "de_bound_alpha")]
     pub blend: UserBoundValue<f32>,
-    #[serde(default = "default_alpha")]
+    #[serde(default = "default_alpha", deserialize_with = "de_bound_alpha")]
     pub rate: UserBoundValue<f32>,
     #[serde(default)]
     pub additive: bool,
@@ -634,22 +799,25 @@ fn default_color() -> UserBoundValue<String> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneEffectRef {
+    // A missing effect file no longer aborts the scene: the entry carries an empty
+    // file (and is skipped by tolerant `effects` parsing if malformed otherwise).
+    #[serde(default)]
     pub file: String,
     #[serde(default)]
     pub name: String,
-    #[serde(default = "default_visible")]
+    #[serde(default = "default_visible", deserialize_with = "de_bound_visible")]
     pub visible: UserBoundValue<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub passes: Vec<ScenePassOverride>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScenePassOverride {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub combos: HashMap<String, i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub constantshadervalues: HashMap<String, UserBoundValue<serde_json::Value>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub textures: Vec<Option<String>>,
 }
 
@@ -673,9 +841,9 @@ pub struct ModelJsonFile {
 pub struct EffectFile {
     #[serde(default)]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fbos: Vec<EffectFboSpec>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub passes: Vec<EffectPassSpec>,
 }
 
@@ -713,6 +881,7 @@ pub struct EffectBindSlot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaterialFile {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub passes: Vec<MaterialPassSpec>,
 }
 
@@ -727,11 +896,11 @@ pub struct MaterialPassSpec {
     pub depthwrite: String,
     #[serde(default = "default_cull_nocull")]
     pub cullmode: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub textures: Vec<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub combos: HashMap<String, i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub constantshadervalues: HashMap<String, serde_json::Value>,
 }
 fn default_blending() -> String {
@@ -927,6 +1096,90 @@ mod tests {
         assert_eq!(o.color_blend_mode, Some(2));
         assert_eq!(o.font, None);
         assert_eq!(auto_proj.general.orthogonalprojection.height, 1080.0);
+    }
+
+    #[test]
+    fn null_and_wrong_typed_bound_fields_take_field_defaults() {
+        // null alpha/visible/origin must give the FIELD defaults (1.0/true/"0 0 0"),
+        // not T::default (0.0/false/"").
+        let scene = parse_scene_json(
+            r#"{ "camera": null, "general": null, "objects": [ { "name": "x",
+                "alpha": null, "visible": null, "origin": null,
+                "brightness": "bogus", "scale": 42,
+                "effects": [ { "name": "no-file", "passes": null },
+                              { "file": "effects/a/effect.json", "passes": [ { "combos": null, "constantshadervalues": null, "textures": null } ] } ] } ] }"#,
+        )
+        .unwrap();
+        assert_eq!(scene.camera.eye, "0 0 1");
+        let o = &scene.objects[0];
+        assert_eq!(*o.alpha.default_value(), 1.0);
+        assert!(*o.visible.default_value());
+        assert_eq!(o.origin.default_value(), "0 0 0");
+        assert_eq!(*o.brightness.default_value(), 1.0);
+        assert_eq!(o.scale.default_value(), "1 1 1");
+        assert_eq!(o.effects.len(), 2);
+        assert_eq!(o.effects[0].file, "");
+        assert!(o.effects[0].passes.is_empty());
+        assert!(o.effects[1].passes[0].combos.is_empty());
+        assert!(o.effects[1].passes[0].textures.is_empty());
+        // Null top-level sections parse as defaults.
+        let empty =
+            parse_scene_json(r#"{ "camera": null, "general": null, "objects": null }"#).unwrap();
+        assert!(empty.objects.is_empty());
+        assert_eq!(empty.general.orthogonalprojection.width, 1920.0);
+        // 1e39 into an f32 bound falls back to the field default, not inf.
+        let huge =
+            parse_scene_json(r#"{ "general": {}, "objects": [ { "name": "x", "alpha": 1e39 } ] }"#)
+                .unwrap();
+        assert_eq!(*huge.objects[0].alpha.default_value(), 1.0);
+    }
+
+    #[test]
+    fn scalar_conditions_and_numeric_string_matching() {
+        // Numeric/bool condition scalars are accepted.
+        let bound: UserBoundValue<bool> = serde_json::from_value(
+            json!({ "user": { "name": "mode", "condition": 2 }, "value": true }),
+        )
+        .unwrap();
+        let props = parse_user_properties(r#"{ "mode": 2 }"#).unwrap();
+        assert!(resolve_bound_bool(&bound, &props));
+        let bound: UserBoundValue<bool> = serde_json::from_value(
+            json!({ "user": { "name": "flag", "condition": true }, "value": false }),
+        )
+        .unwrap();
+        let props = parse_user_properties(r#"{ "flag": true }"#).unwrap();
+        assert!(resolve_bound_bool(&bound, &props));
+        // Numeric strings normalize: "2.0" matches condition "2".
+        assert!(condition_matches(&json!("2.0"), "2"));
+        assert!(condition_matches(&json!("2"), "2.0"));
+        assert!(!condition_matches(&json!("3.0"), "2"));
+        // "inf" as a String value resolves for String targets (not rejected as overflow),
+        // while an f32 target falls back to the bound default.
+        let text_bound: UserBoundValue<String> =
+            serde_json::from_value(json!({ "user": "label", "value": "d" })).unwrap();
+        let props = parse_user_properties(r#"{ "label": "inf" }"#).unwrap();
+        assert_eq!(resolve_bound_value(&text_bound, &props), "inf");
+        let num_bound: UserBoundValue<f32> =
+            serde_json::from_value(json!({ "user": "k", "value": 0.5 })).unwrap();
+        let props = parse_user_properties(r#"{ "k": "inf" }"#).unwrap();
+        assert_eq!(resolve_bound_value(&num_bound, &props), 0.5);
+        let props = parse_user_properties(r#"{ "k": 1e39 }"#).unwrap();
+        assert_eq!(resolve_bound_value(&num_bound, &props), 0.5);
+        // f64 targets keep 1e39 exactly (finite).
+        let wide: UserBoundValue<f64> =
+            serde_json::from_value(json!({ "user": "k", "value": 0.5 })).unwrap();
+        assert_eq!(resolve_bound_value(&wide, &props), 1e39);
+        // Null user value falls back to the JSON binding default.
+        let props = parse_user_properties(r#"{ "label": null }"#).unwrap();
+        assert_eq!(
+            resolve_json_binding(&json!({ "user": "label", "value": "dflt" }), &props),
+            json!("dflt")
+        );
+        // Slot-preserving vector parsing: bogus middle token stays NaN in its slot.
+        let comps = parse_vec_components("960 bogus 0");
+        assert_eq!(comps[0], 960.0);
+        assert!(comps[1].is_nan());
+        assert_eq!(comps[2], 0.0);
     }
 
     #[test]

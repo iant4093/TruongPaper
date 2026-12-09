@@ -584,6 +584,14 @@ fn property_scripts_and_script_output() {
     assert_eq!(g.layers[0].transform.origin, Vec3::new(5.0, 6.0, 7.0));
     assert!(g.apply_script_output("Spark/origin", "\"8 9\""));
     assert_eq!(g.layers[0].transform.origin, Vec3::new(8.0, 9.0, 7.0));
+    // A bad middle component keeps its slot instead of shifting the last one into it.
+    assert!(g.apply_script_output("Spark/origin", "20 bogus 40"));
+    assert_eq!(g.layers[0].transform.origin, Vec3::new(20.0, 9.0, 40.0));
+    // Non-finite visibility results are rejected, not read as true.
+    assert!(!g.apply_script_output("42/visible", "NaN"));
+    assert!(g.layers[1].visible);
+    assert!(!g.apply_script_output("42/visible", "inf"));
+    assert!(g.layers[1].visible);
     assert!(g.apply_script_output("Spark/alpha", "0.25"));
     assert_eq!(g.layers[0].alpha, 0.25);
     assert!(g.apply_script_output("42/visible", "false"));
@@ -893,4 +901,81 @@ fn deep_parent_chain_world_matrices_match_manual_composition() {
     assert!(g.apply_script_output("C/origin", "[1e300, 7, 0]"));
     let c = &g.layers[g.find_layer("C").unwrap()];
     assert_eq!(c.transform.origin, Vec3::new(1.0, 7.0, 0.0));
+}
+
+#[test]
+fn scripted_objects_with_broken_payloads_are_promoted_to_groups() {
+    let t = TempDir::new("sg-broken-scripted");
+    write_image_assets(&t);
+    // The parent's image model is missing, so its payload load fails; its origin
+    // script must still promote it to a group layer so the child moves with it.
+    let mut g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "id": 7, "name": "Broken", "image": "models/missing.json",
+              "origin": { "script": "export function update(v) { return v; }", "value": "10 0 0" } },
+            { "name": "Child", "image": "models/img.json", "parent": 7, "origin": "5 0 0" }
+        ] }"#,
+        None,
+    );
+    let broken = g
+        .find_layer("Broken")
+        .expect("broken scripted parent is a layer");
+    assert!(matches!(g.layers[broken].kind, SceneLayerKind::Group));
+    let child_before = g.layers[g.find_layer("Child").unwrap()]
+        .world_matrix
+        .w_axis
+        .x;
+    assert!(g.apply_script_output("Broken/origin", "110 0 0"));
+    let child_after = g.layers[g.find_layer("Child").unwrap()]
+        .world_matrix
+        .w_axis
+        .x;
+    assert!(
+        (child_after - child_before - 100.0).abs() < 1e-3,
+        "{child_before} -> {child_after}"
+    );
+
+    // A payload-free object whose only script is an effect's visibility (or a scripted
+    // effect constant) is likewise promoted instead of vanishing.
+    let g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "name": "FxOnly", "effects": [ { "file": "effects/x/effect.json",
+                "visible": { "script": "export function update(v) { return v; }", "value": true } } ] },
+            { "name": "FxConst", "effects": [ { "file": "effects/y/effect.json",
+                "passes": [ { "constantshadervalues": { "g_Speed": { "script": "export function update(v) { return v; }", "value": 1.0 } } } ] } ] }
+        ] }"#,
+        None,
+    );
+    for name in ["FxOnly", "FxConst"] {
+        let li = g
+            .find_layer(name)
+            .unwrap_or_else(|| panic!("{name} promoted"));
+        assert!(matches!(g.layers[li].kind, SceneLayerKind::Group), "{name}");
+    }
+}
+
+#[test]
+fn relative_animation_offsets_the_bound_base_value() {
+    let t = TempDir::new("sg-relative");
+    write_image_assets(&t);
+    let mut g = load(
+        &t,
+        r#"{ "general": { "orthogonalprojection": { "width": 1920, "height": 1080 } }, "objects": [
+            { "name": "Rel", "image": "models/img.json", "origin": { "value": "100 0 0",
+                "animation": { "c0": [ { "frame": 0, "value": 0 }, { "frame": 10, "value": 10 } ],
+                               "options": { "fps": 10, "length": 10, "mode": "single", "relative": true } } } }
+        ] }"#,
+        None,
+    );
+    let li = g.find_layer("Rel").unwrap();
+    // Halfway: base 100 + relative midpoint 5.
+    g.step_animations(0.5);
+    let x = g.layers[li].transform.origin.x;
+    assert!((x - 105.0).abs() < 1e-3, "origin x {x}");
+    // Stepping again must not accumulate onto the animated value.
+    g.step_animations(0.5);
+    let x = g.layers[li].transform.origin.x;
+    assert!((x - 105.0).abs() < 1e-3, "origin x {x}");
 }

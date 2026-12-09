@@ -20,6 +20,16 @@ const HEADINGS: Record<string, RegExp> = {
   settings: /^Settings$/,
 };
 
+/** A body-content marker per tab: the heading alone is not proof the view rendered. */
+const BODY_MARKERS: Record<string, () => Promise<unknown>> = {
+  all: () => screen.findByRole('textbox', { name: 'Search library' }),
+  photos: () => screen.findByRole('combobox', { name: 'Change photo every' }),
+  workshop: () => screen.findByRole('searchbox', { name: 'Search Steam Workshop' }),
+  playlists: () => screen.findByRole('button', { name: 'New playlist' }),
+  monitors: () => screen.findByRole('combobox', { name: /Shows on Monitor 1/ }),
+  settings: () => screen.findByRole('button', { name: /Save backup/ }),
+};
+
 const initial = useAppStore.getState();
 
 beforeAll(() => {
@@ -52,6 +62,8 @@ describe('Main studio window', () => {
       });
       const heading = await screen.findByRole('heading', { level: 2, name: HEADINGS[key] }, { timeout: 2000 });
       expect(heading).toBeTruthy();
+      // Body content, not just the header: each tab must render its own controls/data.
+      expect(await BODY_MARKERS[key]()).toBeTruthy();
       const discoverSearch = screen.queryByRole('searchbox', { name: 'Search Steam Workshop' });
       expect(!!discoverSearch).toBe(key === 'workshop');
       // The old second link field must be gone everywhere.
@@ -84,8 +96,21 @@ describe('Main studio window', () => {
     expect(screen.queryByRole('button', { name: 'Details for Lo-fi Train Window' })).toBeNull();
     // Clicking a tile does nothing: the highlight stays on the wallpaper that is on screen.
     const tile = tileEls().find((t) => t.getAttribute('aria-label')?.startsWith('Neon Rain City'))!;
+    const before = useAppStore.getState();
+    const selectionBefore = {
+      activeSource: before.monitors[0]?.activeSource,
+      selectedWallpaperId: before.selectedWallpaperId,
+      selectedPhotoSource: before.selectedPhotoSource,
+      selectedPlaylistId: before.selectedPlaylistId,
+    };
     await act(async () => { fireEvent.click(tile); });
     expect(screen.queryByRole('complementary', { name: 'Wallpaper details' })).toBeNull();
+    // ...and the click changes neither what is showing nor the selection.
+    const after = useAppStore.getState();
+    expect(after.monitors[0]?.activeSource).toEqual(selectionBefore.activeSource);
+    expect(after.selectedWallpaperId).toBe(selectionBefore.selectedWallpaperId);
+    expect(after.selectedPhotoSource).toBe(selectionBefore.selectedPhotoSource);
+    expect(after.selectedPlaylistId).toBe(selectionBefore.selectedPlaylistId);
     // The i button opens that wallpaper; the top button then offers the current one.
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
     expect(screen.getByRole('complementary', { name: 'Wallpaper details' })).toBeTruthy();
@@ -224,7 +249,10 @@ describe('Main studio window', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
     });
     const favorites = await screen.findByRole('region', { name: /^Favorites/ });
-    const preview = within(favorites).getByRole('img', { name: before.albumSlug.replace(/-/g, ' ') });
+    // The tile alt is the album's real title when the backend sends one (albumTitles),
+    // falling back to the humanized slug.
+    const expectedAlt = useAppStore.getState().photoStatus?.albumTitles?.[before.albumSlug] ?? before.albumSlug.replace(/-/g, ' ');
+    const preview = within(favorites).getByRole('img', { name: expectedAlt });
     const tile = within(preview.closest('article')!);
     await act(async () => { fireEvent.click(tile.getByRole('button', { name: 'Apply' })); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).toBe(before.id);
@@ -248,21 +276,26 @@ describe('Tray popover', () => {
   });
 
   it('updates an open popover when Studio applies a video and can switch back to photos', async () => {
-    await act(async () => { render(<TrayApp />); });
-    await screen.findByRole('button', { name: 'Next photo' });
+    // Drive the real Studio apply path (Library tile -> AllWallpapersView.apply
+    // -> store.applyMonitorSource -> monitor_apply_wallpaper), not the backend
+    // command directly: the popover must follow what the user does in Studio.
+    const studio = await act(async () => render(<App />));
+    const tray = await act(async () => render(<TrayApp />));
+    const studioUi = within(studio.container);
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const before = useAppStore.getState().monitors[0].activeSource;
+    try {
+      await act(async () => { fireEvent.click(await studioUi.findByRole('button', { name: 'Set as wallpaper: Lo-fi Train Window' })); });
+      await vi.waitFor(() => expect(trayUi.getByText('Lo-fi Train Window')).toBeTruthy());
+      expect(trayUi.getByText(/^Video ·/)).toBeTruthy();
+      expect(trayUi.queryByRole('button', { name: /Favorite/ })).toBeNull();
 
-    await act(async () => {
-      await invoke('monitor_apply_wallpaper', {
-        monitorId: 'DISPLAY-1',
-        source: { kind: 'workshop', wallpaperId: 'workshop:1966389027' },
-      });
-    });
-    expect(screen.getByText('Lo-fi Train Window')).toBeTruthy();
-    expect(screen.getByText(/^Video ·/)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: /Favorite/ })).toBeNull();
-
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos' })); });
-    expect(screen.queryByText('Lo-fi Train Window')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Next photo' })).toBeTruthy();
+      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Use photos' })); });
+      expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
+      expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy();
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
   });
 });

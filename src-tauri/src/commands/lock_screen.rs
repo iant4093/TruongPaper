@@ -1,7 +1,7 @@
 //! Publish a still of the selected wallpaper through the system personalization API.
 
 use crate::commands::library::is_strictly_within;
-use crate::commands::monitor::{lock_monitor_apply, validate_monitor_id};
+use crate::commands::monitor::{lock_monitor_applies, validate_monitor_id};
 use crate::host::ActiveRuntime;
 use crate::{db, AppState};
 use std::fs;
@@ -71,12 +71,15 @@ mod sync {
         let Some(monitor) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
             return Ok(());
         };
-        let Some((generation, source)) = capture_source(state, &monitor.id).await? else {
+        let Some((effective_id, generation, source)) = capture_source(state, &monitor.id).await?
+        else {
             // Some wallpapers have no local still. Leave the last usable image in place.
             // (Unexpected failures — e.g. the DB read — propagate and are logged by the caller.)
             return Ok(());
         };
-        let key = (monitor.id, generation);
+        // Keyed by the routed (span-source) monitor: in span mode the primary's own
+        // runtime may be empty while the shown wallpaper lives on the source monitor.
+        let key = (effective_id, generation);
         if last.as_ref() == Some(&key) {
             return Ok(());
         }
@@ -97,6 +100,16 @@ mod sync {
             let _ = tokio::fs::remove_file(&output).await;
             return Err(error);
         }
+        // Changed again while the OS call ran: the wallpaper-changed event queues another
+        // pass that applies the correct still, so do not record this stale generation as
+        // done (and leave its file for that pass to replace/prune).
+        if state
+            .host
+            .monitor(&key.0)
+            .is_none_or(|rt| rt.generation != key.1)
+        {
+            return Ok(());
+        }
         *last = Some(key);
         // Keep the image Windows currently references; replace it with a new filename each time.
         if let Ok(mut files) = tokio::fs::read_dir(folder).await {
@@ -111,19 +124,25 @@ mod sync {
     }
 }
 
-#[cfg(target_os = "windows")]
+/// Exact generated-still name: `wallpaper-<pid>-<millis>-<counter>.jpg` (see
+/// `prepare_output`) — three all-digit segments, nothing else. A loose prefix/suffix
+/// check would also match (and delete) look-alike user files in the folder.
 fn is_generated_still(path: &Path) -> bool {
-    path.file_name()
+    let Some(name) = path
+        .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("wallpaper-")?.strip_suffix(".jpg"))
-        .map(|name| {
-            let mut parts = name.split('-');
-            (
-                parts.next().unwrap_or_default(),
-                parts.next().unwrap_or_default(),
-            )
-        })
-        .is_some_and(|(pid, millis)| pid.parse::<u32>().is_ok() && millis.parse::<u64>().is_ok())
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = name.split('-').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        && parts[0].parse::<u32>().is_ok()
+        && parts[1].parse::<u64>().is_ok()
+        && parts[2].parse::<u64>().is_ok()
 }
 
 #[cfg(target_os = "windows")]
@@ -162,45 +181,89 @@ pub async fn wallpaper_set_lock_screen(
 ) -> Result<(), String> {
     validate_monitor_id(&monitor_id)?;
     let _setting = SET_LOCK_SCREEN.lock().await;
-    let Some((generation, source)) = capture_source(&state, &monitor_id).await? else {
-        return Err("This wallpaper has no preview image to use as a still".into());
-    };
     let folder = state.app_data_dir.join("lock-screen");
-    let output = prepare_output(source, folder.clone()).await?;
-    // Encoding is slow: if the wallpaper changed meanwhile, this still is stale.
-    if state
-        .host
-        .monitor(&monitor_id)
-        .is_none_or(|rt| rt.generation != generation)
-    {
-        let _ = tokio::fs::remove_file(&output).await;
-        return Err("The wallpaper changed while the still was being prepared; try again".into());
-    }
-    if let Err(error) = apply_still(app, output.clone()).await {
-        let _ = tokio::fs::remove_file(&output).await;
-        return Err(error);
-    }
-    #[cfg(target_os = "windows")]
-    if let Ok(mut files) = tokio::fs::read_dir(&folder).await {
-        while let Ok(Some(file)) = files.next_entry().await {
-            let path = file.path();
-            if path != output && is_generated_still(&path) {
-                let _ = tokio::fs::remove_file(path).await;
+    let still_current = |effective_id: &str, generation: u64| {
+        state
+            .host
+            .monitor(effective_id)
+            .is_some_and(|rt| rt.generation == generation)
+    };
+    // Encoding and the OS call are both slow and run without the apply lock held, so the
+    // generation is re-checked before *and after* applying. If it changed during the OS
+    // call, redo once from a fresh capture instead of leaving a stale still behind.
+    for attempt in 0..2 {
+        let Some((effective_id, generation, source)) = capture_source(&state, &monitor_id).await?
+        else {
+            return Err("This wallpaper has no preview image to use as a still".into());
+        };
+        let output = prepare_output(source, folder.clone()).await?;
+        if !still_current(&effective_id, generation) {
+            let _ = tokio::fs::remove_file(&output).await;
+            if attempt == 1 {
+                return Err(
+                    "The wallpaper changed while the still was being prepared; try again".into(),
+                );
+            }
+            continue;
+        }
+        if let Err(error) = apply_still(app.clone(), output.clone()).await {
+            let _ = tokio::fs::remove_file(&output).await;
+            return Err(error);
+        }
+        if !still_current(&effective_id, generation) {
+            if attempt == 1 {
+                return Err(
+                    "The wallpaper changed while the still was being applied; try again".into(),
+                );
+            }
+            // Keep `output` (the OS now references it) until the redo's prune removes it.
+            continue;
+        }
+        // Prune superseded stills on every platform (macOS included): retention is the
+        // single file just applied, so the folder stays bounded instead of growing a
+        // full-size JPEG per lock-screen set.
+        if let Ok(mut files) = tokio::fs::read_dir(&folder).await {
+            while let Ok(Some(file)) = files.next_entry().await {
+                let path = file.path();
+                if path != output && is_generated_still(&path) {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
             }
         }
+        return Ok(());
     }
-    Ok(())
+    Err("The wallpaper changed while the still was being prepared; try again".into())
 }
 
-/// The still source for a monitor. `Ok(None)` = benign "no local still" (no active
-/// wallpaper, no preview, preview outside the install dir); unexpected failures (DB errors)
-/// propagate as `Err` so callers can log them instead of mistaking them for "no still".
+/// The still source for a monitor, as `(effective_monitor_id, generation, path)`.
+/// `Ok(None)` = benign "no local still" (no active wallpaper, no preview, preview outside
+/// the install dir); unexpected failures (DB errors) propagate as `Err` so callers can log
+/// them instead of mistaking them for "no still".
+///
+/// In span mode a photo/scene apply for a secondary display lands on the span source
+/// monitor (see `WallpaperHost::route_apply`), so capture reads — and locks — the routed
+/// monitor, exactly like applies do; reading the target's own runtime would return the
+/// stale/empty secondary entry and a generation that never matches the shown wallpaper.
 async fn capture_source(
     state: &AppState,
     monitor_id: &str,
-) -> Result<Option<(u64, PathBuf)>, String> {
-    let _apply = lock_monitor_apply(monitor_id).await;
-    let Some(runtime) = state.host.monitor(monitor_id) else {
+) -> Result<Option<(String, u64, PathBuf)>, String> {
+    loop {
+        let routed = state.host.route_apply(monitor_id, true);
+        let _locks = lock_monitor_applies([monitor_id, routed.as_str()]).await;
+        if state.host.route_apply(monitor_id, true) != routed {
+            // Span source changed while locking: retry with the new routing.
+            continue;
+        }
+        return capture_source_locked(state, routed);
+    }
+}
+
+fn capture_source_locked(
+    state: &AppState,
+    routed: String,
+) -> Result<Option<(String, u64, PathBuf)>, String> {
+    let Some(runtime) = state.host.monitor(&routed) else {
         return Ok(None);
     };
     let path = match runtime.active {
@@ -222,7 +285,7 @@ async fn capture_source(
             path
         }
     };
-    Ok(Some((runtime.generation, path)))
+    Ok(Some((routed, runtime.generation, path)))
 }
 
 static STILL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -284,7 +347,14 @@ async fn apply_still(app: AppHandle, output: PathBuf) -> Result<(), String> {
     app.run_on_main_thread(move || {
         let result = objc2::MainThreadMarker::new()
             .ok_or_else(|| "Could not access the macOS wallpaper settings".into())
-            .map(|mtm| truongpaper_platform::mac_desktop::reveal_system_wallpaper(mtm, &output));
+            .and_then(|mtm| {
+                if truongpaper_platform::mac_desktop::reveal_system_wallpaper_checked(mtm, &output)
+                {
+                    Ok(())
+                } else {
+                    Err("Could not reveal the lock-screen image in Finder".into())
+                }
+            });
         let _ = send.send(result);
     })
     .map_err(|err| err.to_string())?;
@@ -327,4 +397,28 @@ async fn apply_still(_: AppHandle, output: PathBuf) -> Result<(), String> {
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 async fn apply_still(_: AppHandle, _: PathBuf) -> Result<(), String> {
     Err("System wallpaper integration is available on macOS and Windows".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_still_names_are_exact() {
+        assert!(is_generated_still(Path::new(
+            "/lock/wallpaper-1234-1730000000000-7.jpg"
+        )));
+        for bad in [
+            "wallpaper-1-2.jpg",      // missing counter
+            "wallpaper-1-2-3-4.jpg",  // extra segment
+            "wallpaper-1-2-evil.jpg", // non-numeric counter
+            "wallpaper-1-2-+3.jpg",   // signed counter
+            "wallpaper-a-2-3.jpg",    // non-numeric pid
+            "wallpaper-1-2-3.png",    // wrong suffix
+            "other-1-2-3.jpg",        // wrong prefix
+            "wallpaper-1--3.jpg",     // empty segment
+        ] {
+            assert!(!is_generated_still(Path::new(bad)), "{bad}");
+        }
+    }
 }

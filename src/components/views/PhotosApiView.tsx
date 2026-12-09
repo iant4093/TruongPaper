@@ -1,6 +1,7 @@
 // src/components/views/PhotosApiView.tsx
 // View 1: "Ian's Photos API" Studio View
 import React, { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { open as openExternal } from '@tauri-apps/plugin-shell';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
@@ -20,7 +21,7 @@ import { confirmAction, toast } from '../../store/feedback';
 import { parseImportLink } from '../../lib/importLinks';
 import { ALL_DISPLAYS, captionFor, captionOverrides, captionPatch, followDefaultCaptionPatch, hasOwnCaption } from '../../lib/photoCaption';
 import { FIT_MODE_HINT, FIT_MODE_LABEL, GB, MB, OFFLINE_NOTICE, PHOTO_POOL_OPTIONS, PHOTO_ROTATION_INTERVALS, formatBytes, formatOfflinePhotoCount, offlinePhotosForDisplay, photoAlbumTitle, photoPreviewSrc, plural, safeAlbumUrl } from '../../lib/format';
-import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem } from '../../types/ipc';
+import type { AppSettings, FitMode, MonitorInfo, PhotoCaptionParts, PhotoItem, SavedAlbum } from '../../types/ipc';
 import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, cardGrid } from '../ui';
 import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
@@ -48,19 +49,20 @@ const photoDims = (p: PhotoItem) =>
 /** Album titles from the latest photo status (read where a tile renders). */
 const photoAlbumName = (photo: PhotoItem) => photoAlbumTitle(photo, useAppStore.getState().photoStatus?.albumTitles);
 
-const PhotoBadges: React.FC<{ photo: PhotoItem }> = ({ photo }) => (
-  <div className="photo-badges" title={photoAlbumName(photo)}>
-    <Badge>{photoAlbumName(photo)}</Badge>
+const PhotoBadges: React.FC<{ photo: PhotoItem; title?: string }> = ({ photo, title }) => (
+  <div className="photo-badges" title={title ?? photoAlbumName(photo)}>
+    <Badge>{title ?? photoAlbumName(photo)}</Badge>
     {photo.featured && <Badge tone="warn">Featured</Badge>}
   </div>
 );
 
-/** Photo status events replace every photo object, so compare by what the tile shows. */
+/** Photo status events replace every photo object, so compare by what the tile shows —
+ *  including dimensions, file and the resolved album title. */
 const PhotoTileMedia = React.memo(
-  ({ photo }: { photo: PhotoItem }) => (
+  ({ photo, albumTitle }: { photo: PhotoItem; albumTitle: string }) => (
     <>
-      <Thumb src={photoPreviewSrc(photo)} alt={photoAlbumName(photo)} height={112} lazy contain />
-      <PhotoBadges photo={photo} />
+      <Thumb src={photoPreviewSrc(photo)} alt={albumTitle} height={112} lazy contain />
+      <PhotoBadges photo={photo} title={albumTitle} />
       <div className="photo-meta">{photoDims(photo)} · {formatBytes(photo.bytes)}</div>
     </>
   ),
@@ -68,12 +70,17 @@ const PhotoTileMedia = React.memo(
     a.photo.id === b.photo.id &&
     a.photo.featured === b.photo.featured &&
     a.photo.bytes === b.photo.bytes &&
-    a.photo.albumSlug === b.photo.albumSlug,
+    a.photo.albumSlug === b.photo.albumSlug &&
+    a.photo.width === b.photo.width &&
+    a.photo.height === b.photo.height &&
+    a.photo.downloadedAt === b.photo.downloadedAt &&
+    a.photo.filePath === b.photo.filePath &&
+    a.albumTitle === b.albumTitle,
 );
 
 const PhotoTile: React.FC<{ photo: PhotoItem; children: React.ReactNode }> = ({ photo, children }) => (
   <article className="card photo-tile">
-    <PhotoTileMedia photo={photo} />
+    <PhotoTileMedia photo={photo} albumTitle={photoAlbumName(photo)} />
     <div className="photo-actions">{children}</div>
   </article>
 );
@@ -214,6 +221,23 @@ export const PhotosApiView: React.FC = () => {
   const [queueShown, setQueueShown] = useState(TILE_PAGE);
   const favoritesSection = useRef<HTMLElement>(null);
   const catalogSection = useRef<HTMLDivElement>(null);
+  // The albums-mode "featured only" preference, remembered while the derived status flag
+  // (forced false in All mode, true in Featured mode) must not overwrite it.
+  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState(false);
+  const [albumSubmitting, setAlbumSubmitting] = useState(false);
+  const catalogSeq = useRef(0);
+  const pendingCacheWrite = useRef<number | null>(null);
+  // 'ready' only after photo_list_albums succeeds: an empty list from a failed soft load
+  // must not be presented as "no saved albums".
+  const [albumsLoadState, setAlbumsLoadState] = useState<'unknown' | 'ready' | 'failed'>('unknown');
+  const [albumsRetry, setAlbumsRetry] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    invoke<SavedAlbum[]>('photo_list_albums')
+      .then((list) => { if (alive) { useAppStore.setState({ savedAlbums: list }); setAlbumsLoadState('ready'); } })
+      .catch(() => { if (alive) setAlbumsLoadState('failed'); });
+    return () => { alive = false; };
+  }, [albumsRetry]);
 
   // Unknown/legacy enum values fall back to a choice that exists, so pickers never look empty.
   const mode = PHOTO_POOL_OPTIONS.some(([key]) => key === photoStatus?.filterMode) ? photoStatus!.filterMode : 'all';
@@ -227,6 +251,7 @@ export const PhotosApiView: React.FC = () => {
     ? DOWNLOADS_PER_DAY
     : [...DOWNLOADS_PER_DAY, [downloadsPerDay, downloadsPerDay === 0 ? 'Unlimited' : `${downloadsPerDay} a day`] as const];
   const featuredOnly = photoStatus?.featuredOnly ?? false;
+  useEffect(() => { if (mode === 'albums') setAlbumsFeaturedOnly(featuredOnly); }, [mode, featuredOnly]);
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];
@@ -252,7 +277,9 @@ export const PhotosApiView: React.FC = () => {
   useEffect(() => {
     if (cacheDraft === null) return;
     const value = cacheDraft;
+    pendingCacheWrite.current = value;
     const t = window.setTimeout(() => {
+      pendingCacheWrite.current = null;
       setCacheLimit(value)
         .catch((error) => toast.error(error, 'Could not change the storage limit'))
         // A newer drag position may be waiting: only clear the draft this write sent.
@@ -261,18 +288,28 @@ export const PhotosApiView: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [cacheDraft, setCacheLimit]);
 
+  // A drag still inside its debounce window when the view unmounts must not be discarded.
+  useEffect(() => () => {
+    catalogSeq.current += 1;
+    const pending = pendingCacheWrite.current;
+    pendingCacheWrite.current = null;
+    if (pending !== null) void setCacheLimit(pending).catch((error) => toast.error(error, 'Could not change the storage limit'));
+  }, [setCacheLimit]);
+
   const loadCatalog = async () => {
+    const seq = ++catalogSeq.current;
     setCatalogError(null);
     try {
       await fetchPublicCatalog();
     } catch (err) {
-      setCatalogError(err instanceof Error ? err.message : String(err));
+      if (seq === catalogSeq.current) setCatalogError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const openCatalog = async () => {
     const next = !catalogOpen;
     setCatalogOpen(next);
+    if (!next) catalogSeq.current += 1;
     if (next) {
       requestAnimationFrame(() => catalogSection.current?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }));
       await loadCatalog();
@@ -297,26 +334,35 @@ export const PhotosApiView: React.FC = () => {
 
   const submitAlbum = async (e: React.FormEvent) => {
     e.preventDefault();
-    const parsed = parseImportLink(albumInput);
+    if (albumSubmitting) return;
+    const submittedInput = albumInput;
+    const parsed = parseImportLink(submittedInput);
     if (!parsed || parsed.kind !== 'photo_album') {
       setAlbumMsg('Enter an iantruongphotography.com album URL or slug');
       return;
     }
+    setAlbumSubmitting(true);
     try {
       const saved = await addAlbum(parsed.albumSlug);
       setAlbumMsg(null);
+      setAlbumsLoadState('ready');
       toast.success(`Saved “${saved.displayName}”`);
-      setAlbumInput('');
+      // Clear only the text that was submitted; text typed during the flight stays.
+      setAlbumInput((current) => (current === submittedInput ? '' : current));
     } catch (err) {
       setAlbumMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAlbumSubmitting(false);
     }
   };
 
   const savedSlugs = new Set(savedAlbums.map((a) => a.albumSlug));
-  const noSavedAlbums = savedAlbums.length === 0;
-  const noAlbumsEnabled = !noSavedAlbums && !savedAlbums.some((a) => a.isEnabled);
-  const displayedCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, cacheDraft ?? maxCache));
-  const storagePercent = maxCache > 0 ? Math.min(100, Math.max(0, (cached / maxCache) * 100)) : 0;
+  const albumsConfirmed = albumsLoadState === 'ready';
+  const noSavedAlbums = albumsConfirmed && savedAlbums.length === 0;
+  const noAlbumsEnabled = albumsConfirmed && savedAlbums.length > 0 && !savedAlbums.some((a) => a.isEnabled);
+  const effectiveMaxCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, maxCache));
+  const displayedCache = Math.min(MAX_CACHE, Math.max(MIN_CACHE, cacheDraft ?? effectiveMaxCache));
+  const storagePercent = effectiveMaxCache > 0 ? Math.min(100, Math.max(0, (cached / effectiveMaxCache) * 100)) : 0;
 
   return (
     <div>
@@ -392,17 +438,24 @@ export const PhotosApiView: React.FC = () => {
       <div className="card" style={{ padding: 16, marginTop: 16 }}>
         <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>Photo source</div>
         <SegmentedControl
+          label="Photo source"
           value={mode}
           options={PHOTO_POOL_OPTIONS}
-          onChange={(next) => void runPhotoAction(() => setPhotoFilter(next, next === 'featured' ? true : featuredOnly))}
+          onChange={(next) => void runPhotoAction(() => setPhotoFilter(next, next === 'featured' ? true : albumsFeaturedOnly))}
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>
             <ToggleRow
               label="Featured only"
               checked={featuredOnly}
-              onChange={(next) => void runPhotoAction(() => setPhotoFilter('albums', next))}
+              onChange={(next) => { setAlbumsFeaturedOnly(next); void runPhotoAction(() => setPhotoFilter('albums', next)); }}
             />
+          </div>
+        )}
+        {mode === 'albums' && albumsLoadState === 'failed' && (
+          <div role="alert" className="offline-notice" style={{ marginTop: 12, marginBottom: 0 }}>
+            <span>Your saved albums could not be loaded.</span>
+            <button type="button" className="button" onClick={() => { setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button>
           </div>
         )}
         {mode === 'albums' && noSavedAlbums && (
@@ -503,12 +556,13 @@ export const PhotosApiView: React.FC = () => {
           type="text"
           aria-label="Ian Truong Photography album link or slug"
           value={albumInput}
+          disabled={albumSubmitting}
           onChange={(e) => setAlbumInput(e.target.value)}
           placeholder="Paste an album link or slug"
           className="button"
         />
-        <button type="submit" className="button">
-          <Plus size={14} /> Add
+        <button type="submit" className="button" disabled={albumSubmitting}>
+          <Plus size={14} /> {albumSubmitting ? 'Adding…' : 'Add'}
         </button>
       </form>
       {albumMsg && <div role="alert" style={{ fontSize: 12, color: 'var(--danger-text)', marginBottom: 8 }}>{albumMsg}</div>}
@@ -525,7 +579,7 @@ export const PhotosApiView: React.FC = () => {
             </label>
             <div className="album-actions">
               <button type="button" className="icon-button" title="Open on the website" aria-label={`Open ${album.displayName} on the website`}
-                onClick={() => void openExternal(album.albumUrl)}>
+                onClick={() => void openExternal(safeAlbumUrl(album))}>
                 <ExternalLink size={14} />
               </button>
               <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`}
@@ -535,7 +589,11 @@ export const PhotosApiView: React.FC = () => {
             </div>
           </div>
         ))}
-      </div> : <p className="saved-album-hint">No saved albums yet.</p>}
+      </div> : albumsLoadState === 'failed'
+        ? <p className="saved-album-hint" role="alert">Your saved albums could not be loaded. <button type="button" className="button" onClick={() => { setAlbumsLoadState('unknown'); setAlbumsRetry((n) => n + 1); }}>Retry</button></p>
+        : albumsConfirmed
+          ? <p className="saved-album-hint">No saved albums yet.</p>
+          : <p className="saved-album-hint">Loading saved albums…</p>}
 
       <section ref={favoritesSection} className="photo-favorites" aria-labelledby="photo-favorites-title">
         <h3 className="section-title" id="photo-favorites-title">Favorites{favorites.length ? ` · ${favorites.length}` : ''}</h3>
@@ -604,7 +662,7 @@ export const PhotosApiView: React.FC = () => {
         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 6 }}>
           <span>Photo storage</span>
           <span>
-            {formatBytes(cached)} / {formatBytes(maxCache)}
+            {formatBytes(cached)} / {formatBytes(effectiveMaxCache)}
           </span>
         </div>
         <div
@@ -613,7 +671,7 @@ export const PhotosApiView: React.FC = () => {
           aria-valuenow={Math.round(storagePercent)}
           aria-valuemin={0}
           aria-valuemax={100}
-          aria-valuetext={`${formatBytes(cached)} of ${formatBytes(maxCache)} used`}
+          aria-valuetext={`${formatBytes(cached)} of ${formatBytes(effectiveMaxCache)} used`}
           style={{ height: 8, borderRadius: 999, background: 'rgba(255,255,255,0.12)', overflow: 'hidden' }}
         >
           <div
@@ -653,8 +711,8 @@ export const PhotosApiView: React.FC = () => {
             options={downloadsOptions}
             onChange={(photoDownloadsPerDay) => void runPhotoAction(() => updateSettings({ photoDownloadsPerDay }), 'Saved')} />
           <span className="view-subtitle">
-            {photoStatus?.downloadsPerDay
-              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus.downloadsToday ?? 0} of ${photoStatus.downloadsPerDay} today.`
+            {downloadsPerDay > 0
+              ? `New photos downloaded per day; after that, photos on disk keep rotating. ${photoStatus?.downloadsToday ?? 0} of ${downloadsPerDay} today.`
               : 'Every rotation can download a new photo. Unlimited uses more of the photographer’s bandwidth.'}
           </span>
           <span className="view-subtitle">

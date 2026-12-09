@@ -164,7 +164,9 @@ fn required_u64(value: &Value, field: &str) -> Result<u64> {
         }
     }
     if let Some(f) = value.as_f64() {
-        if f >= 0.0 && f.fract() == 0.0 && f <= u64::MAX as f64 {
+        // Strict < 2^64: `u64::MAX as f64` rounds UP to exactly 2^64, which would
+        // saturate-cast to u64::MAX and admit an out-of-range value.
+        if f >= 0.0 && f.fract() == 0.0 && f < 18446744073709551616.0 {
             return Ok(f as u64);
         }
     }
@@ -173,6 +175,16 @@ fn required_u64(value: &Value, field: &str) -> Result<u64> {
 
 fn string(value: &Value) -> String {
     value.as_str().unwrap_or_default().to_owned()
+}
+
+/// Truthy flags as Steam encodes them across endpoints: `true`, `1`/`1.0`, `"true"`, `"1"`.
+fn is_truthy_flag(value: &Value) -> bool {
+    match value {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1"),
+        _ => false,
+    }
 }
 
 fn decoded(value: &Value) -> Result<Value> {
@@ -206,12 +218,19 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // Tolerant extraction: id attribute with either quote style /name case, start-tag end
     // found while skipping quoted attribute values, case-insensitive close tag.
     let lower = html.to_ascii_lowercase();
+    // Require an actual `id="valve-ssr-data"` / `id='…'` attribute (optional spaces around
+    // `=`), not any stray "id" substring in the 24 bytes before the marker, which could
+    // shadow the real script tag. Byte-prefix checks via `ends_with` are also
+    // char-boundary safe (no slicing inside a multibyte character).
+    let id_attr_prefixes = [
+        "id=\"", "id='", "id= \"", "id= '", "id =\"", "id ='", "id = \"", "id = '",
+    ];
     let marker = lower
         .match_indices("valve-ssr-data")
         .map(|(at, _)| at)
         .find(|&at| {
-            let before = &lower[at.saturating_sub(24)..at];
-            before.contains("id")
+            let before = &lower[..at];
+            id_attr_prefixes.iter().any(|p| before.ends_with(p))
         })
         .context(
             "Steam changed its Workshop page format. Try again later or import a direct link.",
@@ -272,10 +291,16 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         if number(&result["consumer_appid"]) != u64::from(WALLPAPER_ENGINE_APP_ID) {
             continue;
         }
-        let workshop_id = string(&result["publishedfileid"]);
-        if workshop_id.is_empty() || !workshop_id.bytes().all(|b| b.is_ascii_digit()) {
+        // Canonical Workshop id only (6–12 digits, leading zeros stripped, zero rejected),
+        // whether Steam sent it as a string or a number.
+        let raw_id = result["publishedfileid"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| result["publishedfileid"].as_u64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        let Some(workshop_id) = crate::workshop_id::normalize_workshop_id(&raw_id) else {
             continue;
-        }
+        };
         let tags = result["tags"]
             .as_array()
             .map(|tags| {
@@ -316,11 +341,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     {
                         continue;
                     }
-                    let tags = group["tags"]
+                    let tags: Vec<WorkshopTag> = group["tags"]
                         .as_array()
                         .map(|tags| {
                             tags.iter()
-                                .filter(|tag| tag["admin_only"] != true)
+                                .filter(|tag| !is_truthy_flag(&tag["admin_only"]))
                                 .filter_map(|tag| {
                                     let name = tag["name"].as_str()?;
                                     Some(WorkshopTag {
@@ -334,6 +359,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    // A group left with no usable tags must not satisfy the non-empty
+                    // tag_groups check below.
+                    if tags.is_empty() {
+                        continue;
+                    }
                     tag_groups.push(WorkshopTagGroup { name, tags });
                 }
             }
@@ -343,12 +373,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         !tag_groups.is_empty(),
         "Steam changed its Workshop page format. Try again later or import a direct link."
     );
-    let page = required_u64(&data["current_page"], "current page")? as u32;
+    // Range-check as u64 BEFORE narrowing: casting first would truncate values like
+    // 2^32+2 into the valid range.
+    let page_raw = required_u64(&data["current_page"], "current page")?;
     let total_pages_raw = required_u64(&data["total_pages"], "total pages")?;
     let total_count = required_u64(&data["total_count"], "total count")?;
-    if !(1..=1000).contains(&page) {
+    if !(1..=1000).contains(&page_raw) {
         bail!("Steam returned an invalid page");
     }
+    let page = page_raw as u32;
     if total_count > 0 && total_pages_raw == 0 {
         bail!("Steam returned an invalid page count");
     }

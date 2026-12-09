@@ -6,7 +6,7 @@ use serde::Deserialize;
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::OnceLock,
     time::{Duration, Instant},
@@ -263,6 +263,10 @@ async fn download_from_cdn<F: Fn(f32) + Sync>(
     let mut file = tokio::fs::File::create(archive_path).await?;
     let mut received = 0u64;
     let mut last_report = 0.0;
+    // First bytes buffered to validate the ZIP magic before this mirror is accepted:
+    // an empty or non-ZIP 200 (error page) must fall through to the next mirror instead
+    // of failing later at unpack with healthy mirrors untried.
+    let mut magic_prefix: Vec<u8> = Vec::with_capacity(4);
     while let Some(chunk) = tokio::time::timeout(CDN_IDLE_TIMEOUT, response.chunk())
         .await
         .map_err(|_| anyhow::anyhow!("The GGNetwork download stopped responding."))?
@@ -270,6 +274,10 @@ async fn download_from_cdn<F: Fn(f32) + Sync>(
     {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("Download cancelled.");
+        }
+        if magic_prefix.len() < 4 {
+            let take = (4 - magic_prefix.len()).min(chunk.len());
+            magic_prefix.extend_from_slice(&chunk[..take]);
         }
         received += chunk.len() as u64;
         ensure!(
@@ -290,6 +298,10 @@ async fn download_from_cdn<F: Fn(f32) + Sync>(
     ensure!(
         expected.is_none_or(|total| total == received),
         "The GGNetwork download was incomplete."
+    );
+    ensure!(
+        received >= 4 && magic_prefix == b"PK\x03\x04",
+        "GGNetwork server {host} did not return a ZIP archive."
     );
     Ok(())
 }
@@ -454,7 +466,22 @@ fn unpack_archive(
             .write(true)
             .create_new(true)
             .open(path)?;
-        let count = io::copy(&mut entry.take(remaining + 1), &mut file)?;
+        // Chunked copy with a cancellation check inside large entries (not only between
+        // entries), still bounded by `remaining + 1` so an oversized entry aborts.
+        let mut count = 0u64;
+        let mut limited = entry.take(remaining + 1);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                bail!("Download cancelled.");
+            }
+            let read = limited.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buf[..read])?;
+            count += read as u64;
+        }
         ensure!(
             count == size && count <= remaining,
             "The wallpaper archive contains an invalid file size."

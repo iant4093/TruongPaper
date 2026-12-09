@@ -3,7 +3,8 @@
 export type FilterMode = 'all' | 'featured' | 'albums';
 export type WallpaperType = 'photo' | 'scene' | 'video' | 'web' | 'application';
 export type FitMode = 'fill' | 'fit_blur' | 'fit_black' | 'stretch';
-export type TransitionType = 'crossfade' | 'blur_dissolve' | 'liquid_glass';
+/** Includes the legacy spellings the backend renderer still parses (`smooth_crossfade`, `liquid_glass_morph`). */
+export type TransitionType = 'crossfade' | 'smooth_crossfade' | 'blur_dissolve' | 'liquid_glass' | 'liquid_glass_morph';
 
 export interface RuntimeMemoryUsage {
   residentBytes: number;
@@ -249,10 +250,10 @@ export interface AppSettings {
   qualityPreset: 'low' | 'medium' | 'high' | 'ultra';
   pauseOnFullscreen: boolean;
   pauseOnMaximized: boolean;
-  batteryPolicy: 'continue' | 'pause_animations' | 'switch_to_photo';
+  batteryPolicy: 'continue_playing' | 'pause_animations' | 'switch_to_photo';
   launchAtLogin: boolean;
   syncLockScreen: boolean;
-  multiMonitorMode: 'independent' | 'span';
+  multiMonitorMode: 'independent' | 'span' | 'clone';
   /** Global shortcut (Tauri accelerator, e.g. `CmdOrCtrl+Alt+Right`) for Next wallpaper; empty = disabled. */
   nextHotkey: string;
   /** Global shortcut for Pause / Resume all displays; empty = disabled. */
@@ -420,6 +421,7 @@ export interface WallpaperLoadedPayload {
 /** Result of `backup_import`. */
 export interface BackupImportSummary {
   settings: boolean;
+  hotkeysSkipped: boolean;
   playlists: number;
   favorites: number;
   wallpapers: number;

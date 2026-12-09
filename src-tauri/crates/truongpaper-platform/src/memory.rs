@@ -32,22 +32,52 @@ pub fn resident_memory_bytes() -> anyhow::Result<u64> {
     // SAFETY: pseudo-handle refers to this process.
     let own = unsafe { working_set(GetCurrentProcess()) }?;
     let me = unsafe { GetCurrentProcessId() };
-    let children: u64 = descendant_pids(&process_parents()?, me)
-        .into_iter()
-        .filter_map(|pid| {
-            use windows::Win32::Foundation::CloseHandle;
-            use windows::Win32::System::Threading::{
-                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let mut children: u64 = 0;
+    let mut inaccessible = 0usize;
+    let mut exited = 0usize;
+    for pid in descendant_pids(&process_parents()?, me) {
+        // SAFETY: the handle is closed below; a process that exited just fails to open.
+        unsafe {
+            let h = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(h) => h,
+                Err(_) => {
+                    // ERROR_INVALID_PARAMETER = no such process (exited between the
+                    // snapshot and the open): expected, not an error. Anything else
+                    // (access denied, ...) means the reading under-reports.
+                    if GetLastError() == ERROR_INVALID_PARAMETER {
+                        exited += 1;
+                    } else {
+                        inaccessible += 1;
+                    }
+                    continue;
+                }
             };
-            // SAFETY: the handle is closed below; a process that exited just fails to open.
-            unsafe {
-                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-                let bytes = working_set(h).ok();
-                let _ = CloseHandle(h);
-                bytes
+            match working_set(h) {
+                Ok(bytes) => children += bytes,
+                Err(_) => {
+                    if GetLastError() == ERROR_INVALID_PARAMETER {
+                        exited += 1;
+                    } else {
+                        inaccessible += 1;
+                    }
+                }
             }
-        })
-        .sum();
+            let _ = CloseHandle(h);
+        }
+    }
+    if inaccessible > 0 {
+        // Per the existing contract a *snapshot*/own-process failure is a hard
+        // error, but one unreadable descendant (e.g. elevated/protected) must not
+        // fail the whole reading — surface it loudly instead of silently
+        // under-reporting, and let the caller see the total is a floor.
+        tracing::warn!(
+            "resident memory: {inaccessible} descendant process(es) could not be read \
+             ({exited} already exited); total {total} is a lower bound",
+            total = own + children
+        );
+    }
     Ok(own + children)
 }
 
@@ -76,21 +106,36 @@ fn process_parents() -> anyhow::Result<Vec<(u32, u32)>> {
     let mut out = Vec::new();
     // SAFETY: snapshot handle closed below; the entry carries its own size.
     unsafe {
+        use windows::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES};
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
         let mut e = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
         let first = Process32FirstW(snap, &mut e);
+        let mut failure: Option<windows::core::Error> = None;
         if first.is_ok() {
             loop {
                 out.push((e.th32ProcessID, e.th32ParentProcessID));
-                if Process32NextW(snap, &mut e).is_err() {
-                    break;
+                match Process32NextW(snap, &mut e) {
+                    Ok(()) => {}
+                    Err(err) => {
+                        // ERROR_NO_MORE_FILES is the normal end of the snapshot;
+                        // any other error is real and must propagate (treating it
+                        // as EOF would silently truncate the descendant tree).
+                        if GetLastError() == ERROR_NO_MORE_FILES {
+                            break;
+                        }
+                        failure = Some(err);
+                        break;
+                    }
                 }
             }
         }
         let _ = CloseHandle(snap);
+        if let Some(err) = failure {
+            return Err(err.into());
+        }
         first?;
     }
     Ok(out)

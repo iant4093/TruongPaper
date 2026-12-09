@@ -63,7 +63,7 @@ export const SteamAuthModal: React.FC = () => {
         }
       }
     }
-  }, [qrMatrix]);
+  }, [qrMatrix, tab, authModalOpen]);
 
   if (!authModalOpen) return null;
 
@@ -85,6 +85,7 @@ export const SteamAuthModal: React.FC = () => {
             ref={firstRef}
             className={`button ${tab === 'qr' ? 'button-primary' : ''}`}
             aria-pressed={tab === 'qr'}
+            disabled={steamSigningIn}
             style={{ flex: 1 }}
             onClick={() => setTab('qr')}
           >
@@ -94,6 +95,7 @@ export const SteamAuthModal: React.FC = () => {
             type="button"
             className={`button ${tab === 'password' ? 'button-primary' : ''}`}
             aria-pressed={tab === 'password'}
+            disabled={steamSigningIn}
             style={{ flex: 1 }}
             onClick={() => setTab('password')}
           >

@@ -47,7 +47,7 @@ describe('wallpaper load errors', () => {
     // The raw backend message sits behind "Show details".
     expect(card.closest('.load-error-card')!.querySelector('details')!.open).toBe(false);
     expect(screen.getByText('Missing scene.pkg')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Dismiss:/ }));
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
 
     await fail('again');
@@ -75,7 +75,7 @@ describe('wallpaper load errors', () => {
       await emit('wallpaper://changed', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' }, currentItem: null, transitionUsed: 'crossfade' });
     });
     expect(screen.getByText(/couldn.t be set as wallpaper/)).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Try again:/ })); });
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
     expect(useAppStore.getState().monitors.find((m) => m.monitorId === 'DISPLAY-2')?.activeWallpaperId).toBe(NEON);
   });
@@ -87,8 +87,8 @@ describe('wallpaper load errors', () => {
     await act(async () => { await emit('wallpaper://error', { monitorId: 'DISPLAY-2', wallpaperId: NEON, message: 'GPU lost' }); });
     expect(screen.getByText(/Neon Rain City couldn.t be set as wallpaper/)).toBeTruthy();
     expect(screen.getByText('GPU lost')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.getByRole('button', { name: /^Try again:/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /^Dismiss:/ }));
     expect(screen.queryByText(/couldn.t be set as wallpaper/)).toBeNull();
   });
 });

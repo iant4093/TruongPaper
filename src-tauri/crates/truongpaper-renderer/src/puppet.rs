@@ -151,13 +151,15 @@ impl<'a> Reader<'a> {
         Ok(f32::from_bits(self.u32(what)?))
     }
 
-    fn vec3(&mut self, what: &'static str) -> Result<Vec3, PuppetError> {
-        // Frame data with NaN/inf components would poison every pose built from it.
-        let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
+    fn vec3(&mut self, what: &'static str, fallback: Vec3) -> Result<Vec3, PuppetError> {
+        // Frame data with NaN/inf components would poison every pose built from it; each
+        // bad component takes the field's neutral value (scale's is 1.0, not 0.0, which
+        // would collapse the bone).
+        let sane = |v: f32, fb: f32| if v.is_finite() { v } else { fb };
         Ok(Vec3::new(
-            sane(self.f32(what)?),
-            sane(self.f32(what)?),
-            sane(self.f32(what)?),
+            sane(self.f32(what)?, fallback.x),
+            sane(self.f32(what)?, fallback.y),
+            sane(self.f32(what)?, fallback.z),
         ))
     }
 
@@ -387,9 +389,9 @@ fn parse_mdla(
             let mut frames = Vec::with_capacity(n);
             for _ in 0..n {
                 frames.push(PuppetFrame {
-                    position: r.vec3("frame position")?,
-                    angle: r.vec3("frame angle")?,
-                    scale: r.vec3("frame scale")?,
+                    position: r.vec3("frame position", Vec3::ZERO)?,
+                    angle: r.vec3("frame angle", Vec3::ZERO)?,
+                    scale: r.vec3("frame scale", Vec3::ONE)?,
                 });
             }
             bone_frames.push(frames);
@@ -499,13 +501,23 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     Some(p)
 }
 
+fn sane_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
 /// `m.inverse()`, or identity when `m` is singular or the result is not finite (a bone scaled
 /// to zero would otherwise fill the mesh with NaN).
 fn safe_inverse(m: &Mat4) -> Mat4 {
     let det = m.determinant();
     // Relative to the column lengths (Hadamard's bound), so a small uniform scale is still
     // invertible while a collapsed axis is not.
-    let bound: f32 = [m.x_axis, m.y_axis, m.z_axis, m.w_axis]
+    // Linear part only: the w axis is the translation, and a bone far from the origin
+    // has a huge w length that would wrongly reject its (perfectly conditioned) inverse.
+    let bound: f32 = [m.x_axis, m.y_axis, m.z_axis]
         .iter()
         .map(|c| c.length())
         .product();
@@ -619,6 +631,11 @@ impl PuppetAnimator {
         if dt.is_finite() && self.rate.is_finite() {
             self.time += dt * self.rate;
         }
+        // A pre-seeded inf/NaN time (or an overflowing advance) would stick forever:
+        // `animation_frame_pair` rejects non-finite times, so every later pose is rest.
+        if !self.time.is_finite() {
+            self.time = 0.0;
+        }
         let n = skeleton.bones.len();
         let Some(anim) = self.animation_id.and_then(|id| skeleton.animation(id)) else {
             return vec![Mat4::IDENTITY; n];
@@ -645,7 +662,9 @@ impl PuppetAnimator {
             let local = if local.is_finite() {
                 local
             } else {
-                Mat4::IDENTITY
+                // Fall back to this bone's bind transform, not identity (which would
+                // teleport the bone to its parent's origin).
+                bone.transform
             };
             world.push(parent * local);
         }
@@ -783,7 +802,7 @@ pub fn layered_bone_matrices(
         let local = if local.is_finite() {
             local
         } else {
-            Mat4::IDENTITY
+            bone.transform
         };
         world.push(parent * local);
     }
@@ -817,7 +836,15 @@ impl PuppetDeformer {
             .iter()
             .enumerate()
             .map(|(vi, v)| {
-                let mut p = Vec3::from_array(v.position);
+                // Pre-morph vertex, sanitised per component. Morph products/sums are
+                // checked one by one: an overflowing morph is skipped (keeping the
+                // accumulated finite result) instead of poisoning the vertex to origin.
+                let pre = Vec3::new(
+                    sane_or(v.position[0], 0.0),
+                    sane_or(v.position[1], 0.0),
+                    sane_or(v.position[2], 0.0),
+                );
+                let mut delta = Vec3::ZERO;
                 for (w, deltas) in morphs {
                     if !w.is_finite() {
                         continue;
@@ -825,17 +852,19 @@ impl PuppetDeformer {
                     if let Some(d) = deltas.get(vi) {
                         let d = Vec3::from_array(*d);
                         if d.is_finite() {
-                            p += d * *w;
+                            let step = d * *w;
+                            let next = delta + step;
+                            if step.is_finite() && next.is_finite() {
+                                delta = next;
+                            }
                         }
                     }
                 }
+                let p = pre + delta;
+                let p = if p.is_finite() { p } else { pre };
                 let weight_sum: f32 = v.blend_weights.iter().sum();
                 if weight_sum == 0.0 || !weight_sum.is_finite() {
-                    return if p.is_finite() {
-                        p.to_array()
-                    } else {
-                        [0.0, 0.0, 0.0]
-                    };
+                    return p.to_array();
                 }
                 let p4 = Vec4::new(p.x, p.y, p.z, 1.0);
                 let mut acc = Vec4::ZERO;
@@ -957,6 +986,54 @@ mod tests {
     fn regular_bone_keeps_its_inverse() {
         let m = Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0));
         assert!(safe_inverse(&m).abs_diff_eq(m.inverse(), 1e-6));
+    }
+
+    #[test]
+    fn safe_inverse_bound_ignores_translation_length() {
+        // Far-from-origin bone: the w axis length must not poison the Hadamard bound.
+        let m = Mat4::from_scale_rotation_translation(
+            Vec3::splat(2.0),
+            Quat::IDENTITY,
+            Vec3::new(1e8, 0.0, 0.0),
+        );
+        assert!(safe_inverse(&m).abs_diff_eq(m.inverse(), 1e-6));
+    }
+
+    #[test]
+    fn animator_time_is_sanitised_after_advance() {
+        let skeleton = PuppetSkeleton {
+            version: 0,
+            bones: vec![PuppetBone {
+                name: "root".into(),
+                parent: None,
+                transform: Mat4::IDENTITY,
+            }],
+            animations: Vec::new(),
+            offsets: vec![Mat4::IDENTITY],
+        };
+        let mut animator = PuppetAnimator {
+            time: f32::INFINITY,
+            rate: 1.0,
+            animation_id: None,
+        };
+        let _ = animator.bone_matrices(&skeleton, 0.016);
+        assert!(animator.time.is_finite(), "{}", animator.time);
+        animator.time = f32::NAN;
+        animator.rate = f32::INFINITY;
+        let _ = animator.bone_matrices(&skeleton, 0.016);
+        assert!(animator.time.is_finite(), "{}", animator.time);
+    }
+
+    #[test]
+    fn deform_overflowing_morph_keeps_the_premorph_vertex() {
+        let v = MdlPuppetVertex {
+            position: [1.0, 2.0, 3.0],
+            blend_indices: [0; 4],
+            blend_weights: [0.0; 4],
+            uv: [0.0; 2],
+        };
+        let out = PuppetDeformer::deform(&[v], &[], &[(1e38, &[[1e38, 0.0, 0.0]])]);
+        assert_eq!(out, vec![[1.0, 2.0, 3.0]]);
     }
 
     #[test]

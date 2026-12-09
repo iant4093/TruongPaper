@@ -25,21 +25,14 @@ fn fnv1a(text: &str) -> u32 {
     })
 }
 
-/// 128-bit import identity: two domain-separated FNV-1a-64 hashes of the canonical source
-/// path, hex-encoded. Distinct sources colliding into the same folder (and silently
-/// replacing each other) needed a 32-bit birthday collision; 128 bits puts it out of reach.
+/// 128-bit import identity: the first 16 bytes of SHA-256 over the canonical source
+/// path, hex-encoded. (Two FNV-1a-64 hashes are not a 128-bit hash: their combined
+/// collision resistance is far below the nominal width. SHA-256 truncated to 128 bits
+/// keeps the previous folder-name length while being collision-resistant.)
 fn import_hash128(canonical_source: &str) -> String {
-    fn fnv1a64(bytes: &[u8], seed: u64) -> u64 {
-        bytes.iter().fold(seed, |hash, &b| {
-            (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-        })
-    }
-    let h1 = fnv1a64(canonical_source.as_bytes(), 0xcbf2_9ce4_8422_2325);
-    let mut suffixed = canonical_source.as_bytes().to_vec();
-    suffixed.push(0xff);
-    suffixed.extend_from_slice(b"truongpaper-local-import");
-    let h2 = fnv1a64(&suffixed, 0x8422_2325_cbf2_9ce4);
-    format!("{h1:016x}{h2:016x}")
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(canonical_source.as_bytes());
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn slugify(name: &str) -> String {
@@ -82,12 +75,32 @@ fn folder_for_source(canonical: &Path) -> String {
 
 /// The `local:<folder>` id `import_local(source)` would produce, without importing: callers
 /// (the app layer) can release the currently-showing copy's files before the copy starts.
+/// Validates like `import_local`'s prechecks (symlink, project.json for folders,
+/// video type/size for files) so a path import would reject yields `None` here too,
+/// instead of the caller releasing files for an import that then fails.
 pub fn planned_local_import_id(source: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(source).ok()?;
     if meta.file_type().is_symlink() {
         return None;
     }
     let canonical = source.canonicalize().ok()?;
+    if meta.is_dir() {
+        let project = canonical.join("project.json");
+        let project_meta = fs::symlink_metadata(&project).ok()?;
+        if !project_meta.is_file() || project_meta.len() > MAX_PROJECT_BYTES {
+            return None;
+        }
+        let raw = crate::local_sync::read_text_file_capped(&project, MAX_PROJECT_BYTES)?;
+        serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok()?;
+        // Same tree limits as import (symlinks anywhere / oversize / too many entries).
+        measure(&canonical, 0, &mut 0).ok()?;
+    } else if meta.is_file() {
+        if !is_video(&canonical) || meta.len() == 0 || meta.len() > MAX_IMPORT_BYTES {
+            return None;
+        }
+    } else {
+        return None;
+    }
     Some(format!(
         "{LOCAL_ID_PREFIX}{}",
         folder_for_source(&canonical)
@@ -125,6 +138,30 @@ fn measure(dir: &Path, depth: usize, entries: &mut usize) -> Result<u64> {
     Ok(total)
 }
 
+/// Copies one file counting bytes as they are written and aborting the moment the
+/// running total passes [`MAX_IMPORT_BYTES`] — the cap is enforced during the copy,
+/// not after a whole (possibly grown-since-measure) file has already landed.
+fn copy_file_counted(from: &Path, to: &Path, total: &mut u64) -> Result<()> {
+    use std::io::{Read, Write};
+    let mut src = fs::File::open(from)?;
+    let mut dst = fs::File::create(to)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = src.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        *total += read as u64;
+        ensure!(
+            *total <= MAX_IMPORT_BYTES,
+            "That folder is larger than 4 GB."
+        );
+        dst.write_all(&buf[..read])?;
+    }
+    dst.flush()?;
+    Ok(())
+}
+
 fn copy_tree(from: &Path, to: &Path, total: &mut u64, entries: &mut usize) -> Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
@@ -138,13 +175,9 @@ fn copy_tree(from: &Path, to: &Path, total: &mut u64, entries: &mut usize) -> Re
         } else if kind.is_dir() {
             copy_tree(&entry.path(), &target, total, entries)?;
         } else if kind.is_file() {
-            // Count bytes actually copied (not the earlier measure): a file swapped or
-            // grown between measure and copy cannot blow past the total cap.
-            *total += fs::copy(entry.path(), &target)?;
-            ensure!(
-                *total <= MAX_IMPORT_BYTES,
-                "That folder is larger than 4 GB."
-            );
+            // Bytes are counted during the copy (not the earlier measure): a file
+            // swapped or grown between measure and copy aborts mid-copy over the cap.
+            copy_file_counted(&entry.path(), &target, total)?;
         }
     }
     Ok(())
@@ -155,7 +188,14 @@ fn copy_tree(from: &Path, to: &Path, total: &mut u64, entries: &mut usize) -> Re
 /// way (a file still in use on screen on Windows) and leave a broken wallpaper.
 fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
     let dest = local_root.join(folder);
+    // Crash marker written BEFORE the destination is moved aside: `scan_local_root`
+    // may only restore a stranded `.previous` when the marker proves the delete was
+    // ours (an interrupted install). Without it, a `.previous` left by a completed
+    // install whose cleanup failed — and a destination the user later deleted on
+    // purpose — is discarded, not resurrected.
+    let marker = local_root.join(format!(".{folder}.installing"));
     let previous = if dest.exists() {
+        let _ = fs::write(&marker, b"installing");
         let aside = local_root.join(format!(".{folder}.previous"));
         let _ = fs::remove_dir_all(&aside);
         fs::rename(&dest, &aside).context(
@@ -169,8 +209,11 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
         if let Some(aside) = &previous {
             let _ = fs::rename(aside, &dest);
         }
+        let _ = fs::remove_file(&marker);
         return Err(err).context("Could not finish the import");
     }
+    // New copy in place: the install is no longer "in progress".
+    let _ = fs::remove_file(&marker);
     if let Some(aside) = previous {
         // The new copy is in place; a failed cleanup leaves a hidden `.previous` folder
         // that the next scan retries (and restores from if the destination ever vanishes).
@@ -246,7 +289,9 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
             .to_ascii_lowercase();
         let file_name = format!("{}.{ext}", slugify(&name));
         fs::create_dir_all(&staged)?;
-        fs::copy(&canonical, staged.join(&file_name))?;
+        // Counted during the copy too: the pre-check measured the old size, a video
+        // growing mid-copy must abort over the cap rather than land whole.
+        copy_file_counted(&canonical, &staged.join(&file_name), &mut 0)?;
         let project = serde_json::json!({ "type": "video", "file": file_name, "title": name });
         fs::write(
             staged.join("project.json"),
@@ -260,11 +305,47 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
     finish(&dest, &folder)
 }
 
+/// Removes `.import-*` staging folders stranded by a crashed import (the tempdir
+/// cleanup never ran). Only stale entries go: a fresh one may belong to an import
+/// running right now in this process.
+fn sweep_stale_import_staging(local_root: &Path) {
+    const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+    let Ok(entries) = fs::read_dir(local_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".import-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|modified| {
+                std::time::SystemTime::now()
+                    .duration_since(modified)
+                    .is_ok_and(|age| age > STALE_AFTER)
+            });
+        if stale {
+            let path = entry.path();
+            if let Err(err) = fs::remove_dir_all(&path) {
+                tracing::warn!(
+                    "could not remove stale import staging {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 /// Lists the imported items under `local_root` (ids `local:<folder>`).
 pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
-    // Recover a stranded `.previous`: if an install crashed after moving the old folder
-    // aside but before the new one landed, put the old copy back; if the new copy is in
-    // place, finish removing the aside folder.
+    sweep_stale_import_staging(local_root);
+    // Recover a stranded `.previous` ONLY when our crash marker (`.<folder>.installing`,
+    // written before the destination was moved aside) is present: an install that
+    // crashed mid-swap gets the old copy back. With no marker, a missing destination
+    // means the user deleted it on purpose and the aside folder is discarded — never
+    // resurrected. A present destination always wins: finish removing the aside folder.
     if let Ok(entries) = fs::read_dir(local_root) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -276,6 +357,7 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
             };
             let aside = entry.path();
             let dest = local_root.join(folder);
+            let marker = local_root.join(format!(".{folder}.installing"));
             if dest.exists() {
                 if let Err(err) = fs::remove_dir_all(&aside) {
                     tracing::warn!(
@@ -283,11 +365,31 @@ pub fn scan_local_root(local_root: &Path) -> Vec<DiscoveredWorkshopWallpaper> {
                         aside.display()
                     );
                 }
-            } else if let Err(err) = fs::rename(&aside, &dest) {
+            } else if marker.exists() {
+                if let Err(err) = fs::rename(&aside, &dest) {
+                    tracing::warn!(
+                        "could not restore stranded previous import {}: {err}",
+                        aside.display()
+                    );
+                }
+            } else if let Err(err) = fs::remove_dir_all(&aside) {
                 tracing::warn!(
-                    "could not restore stranded previous import {}: {err}",
+                    "could not discard unmarked previous import {}: {err}",
                     aside.display()
                 );
+            }
+            let _ = fs::remove_file(&marker);
+        }
+        // Clear orphaned markers whose install finished without leaving a `.previous`.
+        for entry in fs::read_dir(local_root).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(folder) = name
+                .strip_prefix('.')
+                .and_then(|n| n.strip_suffix(".installing"))
+            {
+                if local_root.join(folder).exists() {
+                    let _ = fs::remove_file(entry.path());
+                }
             }
         }
     }
@@ -399,6 +501,47 @@ mod tests {
         assert_eq!(project["file"], "clip-one.mp4");
         assert!(Path::new(&item.install_dir).join("clip-one.mp4").is_file());
         assert!(video.is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn previous_recovery_needs_our_marker_and_planned_id_validates() {
+        let base = tmp("previous");
+        let root = base.join("local");
+        // Unmarked `.previous` with no destination: discarded, not resurrected.
+        let aside = root.join(".my-item-abc.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        assert!(scan_local_root(&root).is_empty());
+        assert!(!aside.exists(), "unmarked aside discarded");
+        // Marked `.previous` (interrupted install): restored.
+        let aside = root.join(".my-item-abc.previous");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(
+            aside.join("project.json"),
+            r#"{"title":"Old","type":"scene"}"#,
+        )
+        .unwrap();
+        fs::write(root.join(".my-item-abc.installing"), b"installing").unwrap();
+        let found = scan_local_root(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].title, "Old");
+        assert!(!root.join(".my-item-abc.installing").exists());
+
+        // planned_local_import_id mirrors import prechecks.
+        let no_project = base.join("empty");
+        fs::create_dir_all(&no_project).unwrap();
+        assert_eq!(planned_local_import_id(&no_project), None);
+        let video = base.join("clip.mp4");
+        fs::write(&video, [0u8; 4]).unwrap();
+        assert!(planned_local_import_id(&video).is_some());
+        let text = base.join("notes.txt");
+        fs::write(&text, "x").unwrap();
+        assert_eq!(planned_local_import_id(&text), None);
         let _ = fs::remove_dir_all(&base);
     }
 

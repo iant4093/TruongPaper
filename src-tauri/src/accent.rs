@@ -112,8 +112,12 @@ mod imp {
     use tauri::{AppHandle, Manager};
     use truongpaper_renderer::RgbaImageData;
 
-    /// Last color written, so re-applying the same wallpaper does not rebroadcast.
+    /// Last color successfully written, so re-applying the same wallpaper does not
+    /// rebroadcast. Recorded only after the broadcast succeeds (see [`apply`]).
     static LAST: Mutex<Option<[u8; 3]>> = Mutex::new(None);
+    /// Bumped for every accent request: broadcast threads run unordered, so a thread only
+    /// writes (and only records `LAST`) while its sequence is still the newest request.
+    static APPLY_SEQ: AtomicU64 = AtomicU64::new(0);
     /// Bumped for every photo color request, so a slow background decode does not set the
     /// color of a photo that is no longer on screen.
     static PHOTO_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -123,23 +127,42 @@ mod imp {
     }
 
     fn apply(rgb: [u8; 3]) {
-        {
-            let mut last = LAST.lock();
-            if *last == Some(rgb) {
-                return;
-            }
-            *last = Some(rgb);
+        if *LAST.lock() == Some(rgb) {
+            return;
         }
+        let seq = APPLY_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         // The broadcast can wait on slow windows: keep it off the async runtime.
         let spawned = std::thread::Builder::new()
             .name("truongpaper-accent".into())
             .spawn(move || {
-                if let Err(err) = truongpaper_platform::win_accent::set_accent_color(rgb) {
-                    tracing::warn!("could not set the Windows accent color: {err}");
-                    *LAST.lock() = None;
+                // A newer request superseded this one while the thread was starting:
+                // writing now would land a stale color after the newer one.
+                if APPLY_SEQ.load(Ordering::Acquire) != seq {
+                    return;
+                }
+                match truongpaper_platform::win_accent::set_accent_color(rgb) {
+                    Ok(()) => {
+                        // Record only while still the newest request: a newer request may
+                        // have succeeded meanwhile, and recording this older color would
+                        // make a later re-apply of it skip the broadcast wrongly.
+                        if APPLY_SEQ.load(Ordering::Acquire) == seq {
+                            *LAST.lock() = Some(rgb);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!("could not set the Windows accent color: {err}");
+                        // Clear only our own record: a newer request that already succeeded
+                        // must keep its `LAST`.
+                        let mut last = LAST.lock();
+                        if *last == Some(rgb) {
+                            *last = None;
+                        }
+                    }
                 }
             });
         if let Err(err) = spawned {
+            // Nothing was recorded for this request, so `LAST` still describes the color
+            // actually on screen; the next apply of `rgb` retries the broadcast.
             tracing::warn!("accent color thread: {err}");
         }
     }
@@ -230,6 +253,10 @@ mod imp {
 
     /// Re-reads the primary display's wallpaper (after a property or settings change).
     pub fn refresh(app: &AppHandle) {
+        // Every refresh supersedes photo colors still being decoded, including the early
+        // returns below (disabled, no primary, nothing showing): without this a slow decode
+        // from before the change could land its color afterwards.
+        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };

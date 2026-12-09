@@ -48,6 +48,18 @@ impl LibraryCache {
             }
         }
         let value = db::read_project_json(install_dir)?;
+        // The metadata check above is only a fast path (TOCTOU): `db::read_project_json`
+        // reads bounded (cap + 1) and refuses oversize, so oversize is `None` here too.
+        // Re-stat after the read and only cache when the file was stable across it —
+        // otherwise the cached `(mtime, len)` key would describe different bytes than the
+        // cached value.
+        let after = std::fs::metadata(&path).ok()?;
+        if after.len() > db::MAX_PROJECT_JSON_BYTES
+            || after.len() != len
+            || after.modified().ok() != modified
+        {
+            return None;
+        }
         self.projects.lock().insert(
             install_dir.to_path_buf(),
             CachedProject {
@@ -81,6 +93,11 @@ impl LibraryCache {
         self.allowed_previews.lock().insert(preview.to_path_buf())
     }
 
+    /// Forgets the local dedup entry so a later listing can re-grant. Tauri's asset scope
+    /// has no "un-allow": `forbid_file` would revoke, but irreversibly for this process
+    /// (a re-imported wallpaper reusing the same preview path could then never be granted
+    /// again until restart). Grants are therefore kept exact-file and image-type-only (see
+    /// `library_list_wallpapers`) instead of forbidding on forget.
     fn forget_preview(&self, preview: &Path) {
         self.allowed_previews.lock().remove(preview);
     }
@@ -169,6 +186,20 @@ pub fn is_direct_child(child: &Path, parent: &Path) -> bool {
     }
 }
 
+/// `true` for preview files that are actually images. The asset-protocol grant in
+/// [`library_list_wallpapers`] is exact-file, but without a type check a `preview_path`
+/// pointing at e.g. an `.exe`/`.html` inside the wallpaper folder would also be granted.
+fn is_preview_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "avif" | "tga"
+            )
+        })
+}
+
 #[tauri::command]
 pub async fn library_list_wallpapers(
     app: AppHandle,
@@ -184,6 +215,7 @@ pub async fn library_list_wallpapers(
         // grant) is retried on the next listing instead of being remembered as done.
         if preview.as_os_str().is_empty()
             || !preview.is_file()
+            || !is_preview_image_path(preview)
             || !is_strictly_within(preview, Path::new(&item.install_dir))
             || !state.library.mark_preview_allowed(preview)
         {
@@ -213,21 +245,41 @@ pub async fn library_import_local(
     // Re-importing the item currently on screen replaces its folder: release (and later
     // restore) its files first, like the Workshop download path — Windows cannot rename a
     // folder with open/memory-mapped files.
-    let showing = match truongpaper_steam::local_import::planned_local_import_id(&source) {
-        Some(id) => release_wallpaper_files(&app, &state, &id).await,
+    let planned_id = truongpaper_steam::local_import::planned_local_import_id(&source);
+    let showing = match &planned_id {
+        Some(id) => release_wallpaper_files(&app, &state, id).await,
         None => Vec::new(),
     };
-    let found = tokio::task::spawn_blocking(move || {
+    let found = match tokio::task::spawn_blocking(move || {
         truongpaper_steam::local_import::import_local(&source, &root)
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+    .and_then(|r| r.map_err(|e| e.to_string()))
+    {
+        Ok(found) => found,
+        Err(err) => {
+            // The release above switched showing monitors to photos: put them back even
+            // though the import failed, instead of leaving them released.
+            if let Some(id) = &planned_id {
+                reapply_wallpaper(&app, &state, id, &showing).await;
+            }
+            return Err(err);
+        }
+    };
     reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
     let fit = default_fit(&state);
     let row = {
         let conn = state.db.lock();
         upsert_local(&conn, &found)?;
+        // A successful (re)import into this folder is a legit recreate: clear any
+        // pending-delete tombstone for it, or the new item stays hidden by `list_items`.
+        if let Err(err) = db::remove_pending_delete_dir(&conn, &found.install_dir) {
+            tracing::warn!(
+                "imported {} but could not clear its pending-delete record: {err}",
+                found.install_dir
+            );
+        }
         db::get_wallpaper(&conn, &found.wallpaper_id)?
     };
     state.library.invalidate(Path::new(&found.install_dir));
@@ -247,17 +299,26 @@ pub async fn library_delete_wallpaper(
     let switched = switch_monitors_off(&app, &state, &wallpaper_id, true).await;
     // Record the pending folder deletion before the DB row goes: if file removal then fails
     // (or the app exits), the startup sweep retries it and the folder cannot resurrect.
+    // This tombstones *every* folder, including Steam-managed ones (whose files are left
+    // for Steam below): without a record a sync would rediscover the folder and resurrect
+    // the library row the user just deleted. The sweep keeps non-owned tombstones (it only
+    // deletes files for app-owned folders) and sync/listings honor them.
     let pending_dir = {
         let conn = state.db.lock();
         let row = db::get_wallpaper(&conn, &wallpaper_id)?;
         match &row {
-            Some(row)
-                if is_strictly_within(Path::new(&row.install_dir), &state.workshop_dir())
-                    || is_direct_child(Path::new(&row.install_dir), &local_dir(&state)) =>
-            {
-                let _ = db::add_pending_delete_dir(&conn, &row.install_dir);
-                Some(row.install_dir.clone())
-            }
+            Some(row) => match db::add_pending_delete_dir(&conn, &row.install_dir) {
+                Ok(()) => Some(row.install_dir.clone()),
+                Err(err) => {
+                    // Do not proceed as if tombstoned: surface the failure and leave
+                    // `pending_dir` unset so no later cleanup pretends a record exists.
+                    tracing::error!(
+                        "could not record pending delete for {}: {err}",
+                        row.install_dir
+                    );
+                    None
+                }
+            },
             _ => None,
         }
     };
@@ -275,6 +336,8 @@ pub async fn library_delete_wallpaper(
     }
     let workshop_root = state.workshop_dir();
     let local_root = local_dir(&state);
+    let owned = is_strictly_within(&install_dir, &workshop_root)
+        || is_direct_child(&install_dir, &local_root);
     // The render thread releases the scene (and its mmap of scene.pkg) a moment after the
     // monitor switched; give it that moment before the first attempt.
     let first_delay = if switched {
@@ -283,9 +346,7 @@ pub async fn library_delete_wallpaper(
         Duration::ZERO
     };
     let removed = tokio::task::spawn_blocking(move || {
-        if is_strictly_within(&install_dir, &workshop_root)
-            || is_direct_child(&install_dir, &local_root)
-        {
+        if owned {
             std::thread::sleep(first_delay);
             remove_dir_all_with_retry(&install_dir, DELETE_RETRY_DELAYS, |p| {
                 std::fs::remove_dir_all(p)
@@ -297,9 +358,16 @@ pub async fn library_delete_wallpaper(
     })
     .await
     .map_err(|e| e.to_string())?;
-    if removed.is_ok() {
+    // Only clear the tombstone when the files were actually deleted (app-owned). For a
+    // Steam-managed folder the files stay, so the tombstone must stay too, or the next
+    // sync resurrects the row.
+    if removed.is_ok() && owned {
         if let Some(dir) = &pending_dir {
-            let _ = db::remove_pending_delete_dir(&state.db.lock(), dir);
+            if let Err(err) = db::remove_pending_delete_dir(&state.db.lock(), dir) {
+                tracing::warn!(
+                    "deleted {dir} but could not clear its pending-delete record: {err}"
+                );
+            }
         }
     }
     removed
@@ -307,6 +375,8 @@ pub async fn library_delete_wallpaper(
 
 /// Startup sweep for [`db::pending_delete_dirs`]: retries folder removals that a crash or a
 /// failed delete left behind, for app-owned folders only. Clears entries whose folder is gone.
+/// Non-owned (Steam-managed) tombstones are *kept*: their files are Steam's to delete, and
+/// the record is what stops a sync from resurrecting the deleted library row.
 pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
     let dirs = db::pending_delete_dirs(conn).unwrap_or_default();
     if dirs.is_empty() {
@@ -319,8 +389,8 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
         let owned =
             is_strictly_within(&path, &workshop_root) || is_direct_child(&path, &local_root);
         if !owned {
-            tracing::warn!("pending delete '{dir}' is not app-owned; dropping the record");
-            let _ = db::remove_pending_delete_dir(conn, &dir);
+            // Steam-managed folder: never delete its files here, and keep the tombstone so
+            // syncs/listings continue to hide the deleted row (see `library_delete_wallpaper`).
             continue;
         }
         match remove_dir_all_with_retry(&path, DELETE_RETRY_DELAYS, |p| std::fs::remove_dir_all(p))
@@ -499,15 +569,20 @@ async fn switch_monitors_off(
                 tracing::warn!("could not switch {monitor_id} off {wallpaper_id}: {err}");
                 if playlist_source.is_some() {
                     // Nothing playable remains in the playlist: fall back to photos so the
-                    // files can be released.
-                    let _ = crate::commands::monitor::apply_source(
+                    // files can be released. A successful fallback is a switch too, so the
+                    // caller applies the renderer settle delay before deleting files.
+                    if crate::commands::monitor::apply_source(
                         app,
                         state,
                         &photo,
                         &monitor_id,
                         &crate::models::WallpaperSource::PhotoApi,
                     )
-                    .await;
+                    .await
+                    .is_ok()
+                    {
+                        switched = true;
+                    }
                 }
             }
         }
@@ -710,6 +785,28 @@ mod tests {
         assert!(!is_strictly_within(&std::env::temp_dir(), &root));
         assert!(!is_strictly_within(&root.join("missing"), &root));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn preview_grants_are_image_types_only() {
+        for ok in [
+            "preview.jpg",
+            "preview.JPG",
+            "preview.png",
+            "preview.webp",
+            "p.gif",
+        ] {
+            assert!(is_preview_image_path(Path::new(ok)), "{ok}");
+        }
+        for bad in [
+            "evil.exe",
+            "page.html",
+            "preview",
+            "preview.jpg.exe",
+            "data.json",
+        ] {
+            assert!(!is_preview_image_path(Path::new(bad)), "{bad}");
+        }
     }
 
     #[test]

@@ -14,6 +14,26 @@
   let masterVolume = 0;
   let nextId = 0;
   let paused = false;
+  // Host controls below are token-gated: the token lives only in this closure and is handed
+  // over by the backend (via the non-enumerable setter) after the page loads, so wallpaper
+  // script naming `__truongpaper_set_paused(false)` etc. cannot drive them. Best effort:
+  // the setter's name is guessable by a page that overwrites it first, but such a page is
+  // the wallpaper's own script and only loses its own handshake.
+  let hostToken = null;
+  try {
+    Object.defineProperty(window, '__truongpaper_set_host_token', {
+      configurable: true, writable: true, enumerable: false,
+      value: (token) => { if (typeof token === 'string' && token) hostToken = token; },
+    });
+  } catch {}
+  function defineHostControl(name, fn) {
+    try {
+      Object.defineProperty(window, name, { configurable: true, writable: true, enumerable: false, value: fn });
+    } catch {
+      window[name] = fn;
+    }
+    return fn;
+  }
 
   // Preserve the wallpaper's own mix. Multiply media levels and Web Audio's
   // final output by the user's master level instead of replacing the mix.
@@ -84,6 +104,12 @@
             if (context.state === 'closed') masterNodes.delete(context);
           });
         }
+        // A context created or resumed while paused must not sound: suspend it now (the
+        // pause-time sweep over masterNodes only sees contexts that existed back then).
+        if (paused && context.state === 'running') {
+          suspendedContexts.add(context);
+          context.suspend().catch(() => {});
+        }
         connect.call(this, master, ...ports);
         return destination;
       }
@@ -94,15 +120,34 @@
       return master ? disconnect.call(this, master, ...ports) : disconnect.apply(this, arguments);
     };
   }
+  // Contexts constructed while paused start suspended (and are resumed on unpause with the
+  // others), instead of only being caught if they ever connect to the destination.
+  for (const name of ['AudioContext', 'webkitAudioContext']) {
+    const Ctor = window[name];
+    if (typeof Ctor !== 'function') continue;
+    try {
+      const wrapped = function (...args) {
+        const ctx = new Ctor(...args);
+        if (paused && ctx.state === 'running') {
+          suspendedContexts.add(ctx);
+          ctx.suspend().catch(() => {});
+        }
+        return ctx;
+      };
+      wrapped.prototype = Ctor.prototype;
+      window[name] = wrapped;
+    } catch {}
+  }
   function syncMasterNodes() {
     for (const master of masterNodes.values()) master.gain.value = paused ? 0 : masterVolume;
   }
-  window.__truongpaper_set_volume = (level) => {
+  defineHostControl('__truongpaper_set_volume', (token, level) => {
+    if (token !== hostToken) return;
     masterVolume = Math.min(1, Math.max(0, Number(level) || 0));
     for (const element of activeMedia) syncMedia(element);
     document.querySelectorAll('video, audio').forEach(syncMedia);
     syncMasterNodes();
-  };
+  });
 
   function schedule(id, frame) {
     frame.handle = requestFrame((time) => {
@@ -145,6 +190,23 @@
     }
   }
 
+  // Animations created through WAAPI while paused would start running (the pause-time
+  // sweep and the animationstart listener only catch CSS-driven ones): pause them on
+  // creation and let the resume path play them again.
+  if (typeof Element !== 'undefined' && typeof Element.prototype.animate === 'function') {
+    const animate = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      const animation = animate.apply(this, args);
+      if (paused && animation && animation.playState === 'running') {
+        try {
+          animation.pause();
+          runningAnimations.add(animation);
+        } catch {}
+      }
+      return animation;
+    };
+  }
+
   document.addEventListener('play', (event) => {
     if (!(event.target instanceof HTMLMediaElement)) return;
     trackMedia(event.target);
@@ -177,31 +239,89 @@
   let realBase = 0;
   let dateBase = realDateNow();
   let dateRealBase = dateBase;
-  const pageClock = (real) => clockBase + (real - realBase) * rate;
+  // Paused stretches do not advance the page clocks: the effective real time subtracts the
+  // accumulated paused duration (and the current stretch), identically for the performance
+  // and the Date timelines (elapsed durations are timeline-independent).
+  let pausedAccum = 0;
+  let pausedSincePerf = null;
+  let pausedSinceDate = null;
+  const effectivePerf = (real) => real - pausedAccum - (pausedSincePerf === null ? 0 : real - pausedSincePerf);
+  const effectiveDate = (real) => real - pausedAccum - (pausedSinceDate === null ? 0 : real - pausedSinceDate);
+  const pageClock = (real) => clockBase + (effectivePerf(real) - realBase) * rate;
+  const pageDateNow = () => Math.floor(dateBase + (effectiveDate(realDateNow()) - dateRealBase) * rate);
   try {
     Object.defineProperty(performance, 'now', { configurable: true, writable: true, value: () => pageClock(realPerfNow()) });
   } catch {}
-  Date.now = () => Math.floor(dateBase + (realDateNow() - dateRealBase) * rate);
-  const scaleDelay = (delay) => {
-    const ms = Number(delay) || 0;
-    return rate === 1 || !(ms > 0) ? delay : ms / rate;
-  };
-  for (const name of ['setTimeout', 'setInterval']) {
-    const real = window[name];
-    if (typeof real !== 'function') continue;
-    window[name] = function (handler, delay, ...args) {
-      return real.call(window, handler, scaleDelay(delay), ...args);
-    };
+  Date.now = pageDateNow;
+  // Timers run on the page clock and freeze with it: each entry tracks its due time in page
+  // milliseconds, the underlying real timer is cancelled while paused, and remaining time
+  // (due - pageNow, scaled by rate) is re-armed on resume. Ids are ours, so clear* is wrapped
+  // to match.
+  const realSetTimeout = window.setTimeout;
+  const realClearTimeout = window.clearTimeout;
+  const pendingTimers = new Map();
+  let nextTimerId = 0;
+  function scheduleTimer(entry) {
+    if (entry.handle !== null || paused) return;
+    const remainingReal = Math.max(0, (entry.duePage - pageClock(realPerfNow())) / rate);
+    entry.handle = realSetTimeout(() => fireTimer(entry), remainingReal);
   }
-  window.__truongpaper_apply_web_adjustments = (adj) => {
+  function fireTimer(entry) {
+    entry.handle = null;
+    if (!pendingTimers.has(entry.id)) return;
+    if (entry.intervalMs === null) {
+      pendingTimers.delete(entry.id);
+    } else {
+      entry.duePage = Math.max(entry.duePage + entry.intervalMs, pageClock(realPerfNow()) + entry.intervalMs);
+    }
+    if (typeof entry.handler === 'function') entry.handler(...entry.args);
+    else if (typeof entry.handler === 'string') (0, eval)(entry.handler);
+    if (entry.intervalMs !== null && pendingTimers.has(entry.id)) scheduleTimer(entry);
+  }
+  function addTimer(handler, delay, intervalMs, args) {
+    const id = ++nextTimerId;
+    const ms = Math.max(0, Number(delay) || 0);
+    const entry = { id, handler, args, intervalMs, duePage: pageClock(realPerfNow()) + ms, handle: null };
+    pendingTimers.set(id, entry);
+    scheduleTimer(entry);
+    return id;
+  }
+  function freezeTimers() {
+    for (const entry of pendingTimers.values()) {
+      if (entry.handle !== null) {
+        realClearTimeout(entry.handle);
+        entry.handle = null;
+      }
+    }
+  }
+  function thawTimers() {
+    for (const entry of pendingTimers.values()) scheduleTimer(entry);
+  }
+  if (typeof realSetTimeout === 'function') {
+    window.setTimeout = (handler, delay, ...args) => addTimer(handler, delay, null, args);
+    window.setInterval = (handler, delay, ...args) => {
+      const ms = Math.max(1, Number(delay) || 0);
+      return addTimer(handler, ms, ms, args);
+    };
+    const clearTimer = (id) => {
+      const entry = pendingTimers.get(Number(id));
+      if (!entry) return;
+      if (entry.handle !== null) realClearTimeout(entry.handle);
+      pendingTimers.delete(entry.id);
+    };
+    window.clearTimeout = clearTimer;
+    window.clearInterval = clearTimer;
+  }
+  defineHostControl('__truongpaper_apply_web_adjustments', (token, adj) => {
+    if (token !== hostToken) return;
     const next = Math.min(3, Math.max(0.1, Number(adj?.playbackSpeed ?? 1) || 1));
     if (next !== rate) {
       const now = realPerfNow();
       const dateNow = realDateNow();
       clockBase = pageClock(now);
-      realBase = now;
-      dateBase = dateBase + (dateNow - dateRealBase) * rate;
-      dateRealBase = dateNow;
+      realBase = effectivePerf(now);
+      dateBase = dateBase + (effectiveDate(dateNow) - dateRealBase) * rate;
+      dateRealBase = effectiveDate(dateNow);
       rate = next;
       document.querySelectorAll('video, audio').forEach(syncRate);
       for (const element of activeMedia) syncRate(element);
@@ -222,13 +342,17 @@
     root.style.transform = zoom === 1 && x === 0 && y === 0 ? '' : `scale(${zoom}) translate(${x}vw, ${y}vh)`;
     root.style.filter = brightness === 1 && contrast === 1 && saturation === 1 && hue === 0
       ? '' : `brightness(${brightness}) contrast(${contrast}) saturate(${saturation}) hue-rotate(${hue}rad)`;
-  };
+  });
 
-  window.__truongpaper_set_paused = (next) => {
+  defineHostControl('__truongpaper_set_paused', (token, next) => {
+    if (token !== hostToken) return;
     if (paused === next) return;
     paused = next;
     syncMasterNodes();
     if (paused) {
+      pausedSincePerf = realPerfNow();
+      pausedSinceDate = realDateNow();
+      freezeTimers();
       for (const context of masterNodes.keys()) {
         if (context.state === 'running') {
           suspendedContexts.add(context);
@@ -243,6 +367,10 @@
       document.querySelectorAll('video, audio').forEach(pauseMedia);
       pauseAnimations();
     } else {
+      if (pausedSincePerf !== null) pausedAccum += realPerfNow() - pausedSincePerf;
+      pausedSincePerf = null;
+      pausedSinceDate = null;
+      thawTimers();
       for (const context of suspendedContexts) context.resume().catch(() => {});
       suspendedContexts.clear();
       for (const [id, frame] of frames) schedule(id, frame);
@@ -255,5 +383,5 @@
       }
       runningAnimations.clear();
     }
-  };
+  });
 })();

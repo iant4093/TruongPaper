@@ -334,6 +334,10 @@ impl Parser<'_> {
             .get(self.pos..self.pos + 4)
             .and_then(|b| std::str::from_utf8(b).ok())
             .ok_or_else(|| self.err("truncated \\u escape"))?;
+        // `from_str_radix` alone accepts a leading `+`, so `\u+123` would slip through.
+        if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(self.err("invalid \\u escape"));
+        }
         let v = u32::from_str_radix(s, 16).map_err(|_| self.err("invalid \\u escape"))?;
         self.pos += 4;
         Ok(v)
@@ -403,12 +407,45 @@ impl Parser<'_> {
     }
 
     fn parse_number(&mut self) -> Result<Value, JsonError> {
+        // Strict JSON grammar: -?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)? — the old scan accepted
+        // leading zeros (`01`), `1.`, `1e`, stray signs, anything `f64::parse` tolerated.
         let start = self.pos;
-        while matches!(
-            self.peek(),
-            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-        ) {
+        let invalid = |p: &Parser<'_>| JsonError {
+            message: "invalid number".to_string(),
+            offset: p.pos,
+        };
+        if self.peek() == Some(b'-') {
             self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(invalid(self)),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(invalid(self));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(invalid(self));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
         let parsed: Result<f64, _> = s.parse();
@@ -465,5 +502,26 @@ mod tests {
         assert!(Value::parse("[1,2").is_err());
         assert!(Value::parse("1 2").is_err());
         assert!(Value::parse(&"[".repeat(500)).is_err());
+    }
+
+    #[test]
+    fn rejects_non_json_number_and_escape_forms() {
+        for bad in [
+            "01", "[01]", "[-]", "[1.]", "[1e]", "[1e+]", "[.5]", "[+1]", "00", "-01",
+        ] {
+            assert!(Value::parse(bad).is_err(), "{bad}");
+        }
+        assert!(Value::parse(r#""\u+123""#).is_err());
+        assert!(Value::parse(r#""\u12g4""#).is_err());
+        for good in [
+            "0",
+            "-0",
+            "10",
+            "-1.5e-3",
+            "1E+10",
+            "[0.25,9007199254740993]",
+        ] {
+            assert!(Value::parse(good).is_ok(), "{good}");
+        }
     }
 }

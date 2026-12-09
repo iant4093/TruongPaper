@@ -156,6 +156,10 @@ describe('Library cards', () => {
     await openApp();
     fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'neon' } });
     expect(JSON.parse(localStorage.getItem('truongpaper.library')!)).not.toHaveProperty('query');
+    // Unmount and remount (a relaunch): the search box starts empty again.
+    cleanup();
+    await openApp();
+    expect((screen.getByRole('textbox', { name: 'Search library' }) as HTMLInputElement).value).toBe('');
   });
 
   it('guides an empty library to the Workshop', async () => {
@@ -413,6 +417,12 @@ describe('Settings: backup & restore', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })); });
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
     expect(useAppStore.getState().steamAccount).toBe('ian');
+    // Confirming actually signs out.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign out' })); });
+    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Sign out' })); });
+    await waitFor(() => expect(useAppStore.getState().steamAccount).toBeNull());
+    expect(await screen.findByText('Signed out of Steam')).toBeTruthy();
+    useAppStore.setState({ steamAccount: 'ian' });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Match display' })); });
     expect(await screen.findByText('Saved')).toBeTruthy();
     expect(useAppStore.getState().settings!.fpsCap).toBe('display_native');
@@ -466,9 +476,12 @@ describe('Photography page', () => {
 
   it('confirms before removing a saved album', async () => {
     await openApp();
-    useAppStore.setState({ savedAlbums: [{ albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://x', isEnabled: true, addedAt: 0 }] });
     await goto('Photography', /^Ian Truong Photography$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Cape Horn' })); });
+    // The view loads saved albums on mount; wait for that load, then install
+    // the album under test so the load cannot overwrite it afterwards.
+    await screen.findByRole('button', { name: 'Remove Bald Mountain 11/1' });
+    await act(async () => { useAppStore.setState({ savedAlbums: [{ albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://x', isEnabled: true, addedAt: 0 }] }); });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Remove Cape Horn' })); });
     expect(screen.getByRole('alertdialog')).toBeTruthy();
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
     expect(useAppStore.getState().savedAlbums.length).toBe(1);
@@ -548,8 +561,10 @@ describe('Workshop page', () => {
     expect(screen.getByText('Disk full')).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
     expect(attempts).toEqual(['77']);
-    // Retry clears the failed card first (the mock's progress steps arrive later, on timers).
-    expect(useAppStore.getState().downloadsById['77']).toBeUndefined();
+    // Retry keeps the failed card until the new attempt reports progress (the mock's
+    // progress steps arrive later, on timers), so a retry that fails before its first
+    // progress event does not lose the error.
+    expect(useAppStore.getState().downloadsById['77']).toMatchObject({ state: 'error', error: 'Disk full' });
     useAppStore.setState({ downloadWorkshopItem: realDownload });
     await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;
@@ -634,6 +649,22 @@ describe('status banner and photo timer', () => {
     expect(PHOTO_ROTATION_INTERVALS.every((r) => r.seconds === 0 || r.seconds >= 300)).toBe(true);
   });
 
+  it('offers the short rotation intervals in the playlist editor', async () => {
+    await openApp();
+    await goto('Playlists', /^Playlists$/);
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 5000 })); });
+    const interval = await screen.findByRole('combobox', { name: 'Change every' }, { timeout: 5000 });
+    fireEvent.click(interval);
+    const { ROTATION_INTERVALS } = await import('../src/lib/format');
+    const options = screen.getAllByRole('option').map((o) => o.textContent);
+    // The editor offers the full ROTATION_INTERVALS list (including 1 min),
+    // unlike the Photography picker tested above.
+    expect(options).toEqual(ROTATION_INTERVALS.map((r) => r.label));
+    expect(options).toContain('1 min');
+    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '1 min' })); });
+    expect(interval.textContent).toBe('1 min');
+  });
+
   it('downloads 48 new photos a day by default and keeps Unlimited as a choice', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
@@ -654,7 +685,7 @@ describe('playlist form', () => {
   it('picks wallpapers from picture tiles and saves an own transition', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /New playlist|Create your first playlist/ })); });
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 5000 })); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Wallpapers' })); });
     const picks = within(screen.getByRole('group', { name: 'Wallpapers in this playlist' }));
     const first = picks.getAllByRole('button')[0];

@@ -22,9 +22,9 @@ const TYPE_FILTERS = [
   ['application', 'Applications'],
 ] as const satisfies ReadonlyArray<readonly [WallpaperType, string]>;
 
-export type LibrarySort = 'recent' | 'name' | 'size' | 'type';
+export type LibrarySort = 'title_desc' | 'name' | 'size' | 'type';
 const SORT_OPTIONS = [
-  ['recent', 'Recently added'],
+  ['title_desc', 'Title Z–A'],
   ['name', 'Name'],
   ['size', 'Size'],
   ['type', 'Type'],
@@ -38,14 +38,17 @@ interface LibraryPrefs { filter: LibraryFilter; sort: LibrarySort }
 
 // The search text is deliberately not remembered: a leftover query makes the library look empty.
 function loadPrefs(): LibraryPrefs {
-  const defaults: LibraryPrefs = { filter: 'all', sort: 'recent' };
+  const defaults: LibraryPrefs = { filter: 'all', sort: 'title_desc' };
   try {
-    const raw = JSON.parse(localStorage.getItem(LIBRARY_PREFS_KEY) ?? 'null') as Partial<LibraryPrefs> | null;
+    const raw = JSON.parse(localStorage.getItem(LIBRARY_PREFS_KEY) ?? 'null') as Partial<LibraryPrefs> & { sort?: string } | null;
     if (!raw) return defaults;
     const FILTERS: LibraryFilter[] = ['all', 'favorites', 'playlists', 'photo', 'scene', 'video', 'web', 'application'];
+    const rawSort: string | undefined = raw.sort;
     return {
       filter: FILTERS.includes(raw.filter as LibraryFilter) ? (raw.filter as LibraryFilter) : defaults.filter,
-      sort: SORT_OPTIONS.some(([key]) => key === raw.sort) ? (raw.sort as LibrarySort) : defaults.sort,
+      // 'recent' was the old name for this same title-reverse order.
+      sort: rawSort === 'recent' ? 'title_desc'
+        : SORT_OPTIONS.some(([key]) => key === rawSort) ? (rawSort as LibrarySort) : defaults.sort,
     };
   } catch {
     return defaults;
@@ -59,7 +62,8 @@ export function matchesLibrarySearch(w: WallpaperItem, search: string): boolean 
     .some((field) => field.toLowerCase().includes(search));
 }
 
-/** The backend lists wallpapers oldest first, so "recent" reverses that order. */
+/** No timestamp exists on library items, so the default order is honestly title Z–A:
+ *  the backend lists titles A–Z and this reverses that order. */
 export function sortLibrary(items: WallpaperItem[], sort: LibrarySort): WallpaperItem[] {
   const byName = (a: WallpaperItem, b: WallpaperItem) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
   switch (sort) {
@@ -135,17 +139,12 @@ export const AllWallpapersView: React.FC<{
   const search = deferredQuery.trim().toLowerCase();
   const favoriteCount = useMemo(() => wallpapers.filter((w) => w.isFavorite).length, [wallpapers]);
 
-  const entries = useMemo<Entry[]>(() => {
+  // The sorted wallpaper/playlist/photos entries do not depend on download progress, so
+  // they are memoized separately from the downloads overlay (which changes every percent).
+  const baseEntries = useMemo<Entry[]>(() => {
     const matching = filter === 'playlists' ? [] : wallpapers.filter((w) =>
       (filter === 'all' || (filter === 'favorites' ? w.isFavorite : w.type === filter)) && matchesLibrarySearch(w, search));
     const list: Entry[] = sortLibrary(matching, sort).map((item) => ({ id: item.wallpaperId, kind: 'wallpaper', item }));
-    // Downloads still running (or failed) come first among the wallpapers, grayed out.
-    if (filter === 'all') {
-      const downloads = Object.values(downloadsById)
-        .filter((d) => d.state !== 'completed' && (!search || d.title.toLowerCase().includes(search) || d.workshopId.includes(search)))
-        .map((download): Entry => ({ id: DOWNLOAD_PREFIX + download.workshopId, kind: 'download', download }));
-      list.unshift(...downloads);
-    }
     // Playlists sit right after Photography, so they are easy to set like any wallpaper.
     if (filter === 'all' || filter === 'playlists') {
       const lists = playlists
@@ -155,7 +154,19 @@ export const AllWallpapersView: React.FC<{
     }
     if (filter === 'all' && 'ian truong photography photos'.includes(search)) list.unshift({ id: PHOTOS_ID, kind: 'photos' });
     return list;
-  }, [wallpapers, playlists, downloadsById, filter, search, sort]);
+  }, [wallpapers, playlists, filter, search, sort]);
+
+  const entries = useMemo<Entry[]>(() => {
+    if (filter !== 'all') return baseEntries;
+    // Downloads still running (or failed) come first among the wallpapers, grayed out.
+    const downloads = Object.values(downloadsById)
+      .filter((d) => d.state !== 'completed' && (!search || d.title.toLowerCase().includes(search) || d.workshopId.includes(search)))
+      .map((download): Entry => ({ id: DOWNLOAD_PREFIX + download.workshopId, kind: 'download', download }));
+    if (downloads.length === 0) return baseEntries;
+    const prefixEnd = baseEntries.findIndex((e) => e.kind === 'wallpaper');
+    const at = prefixEnd === -1 ? baseEntries.length : prefixEnd;
+    return [...baseEntries.slice(0, at), ...downloads, ...baseEntries.slice(at)];
+  }, [baseEntries, downloadsById, filter, search]);
 
   // A finished or cancelled download forgets its "Cancelling…" mark.
   useEffect(() => {
@@ -177,9 +188,14 @@ export const AllWallpapersView: React.FC<{
         toast.error(e, 'Could not cancel the download');
       });
   }, [cancelWorkshopDownload]);
+  const [retryingDownloads, setRetryingDownloads] = useState<ReadonlySet<string>>(new Set());
   const retryDownload = useCallback((workshopId: string) => {
-    downloadWorkshopItem(workshopId).catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); });
-  }, [downloadWorkshopItem]);
+    if (retryingDownloads.has(workshopId)) return;
+    setRetryingDownloads((set) => new Set(set).add(workshopId));
+    downloadWorkshopItem(workshopId)
+      .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
+      .finally(() => setRetryingDownloads((set) => { const next = new Set(set); next.delete(workshopId); return next; }));
+  }, [downloadWorkshopItem, retryingDownloads]);
 
   const applySeq = useRef(0);
   const apply = useCallback(async (id: string) => {
@@ -200,6 +216,8 @@ export const AllWallpapersView: React.FC<{
         if (seq === applySeq.current) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
         return;
       }
+      // A newer click may have won while the trust check was in flight.
+      if (seq !== applySeq.current) return;
       await applyMonitorSource(activeMonitorId, source);
       if (seq === applySeq.current) toast.success(`Now showing ${title}`);
     } catch (err) { if (seq === applySeq.current) toast.error(err, `Could not set ${title}`); }
@@ -223,13 +241,20 @@ export const AllWallpapersView: React.FC<{
   const loadFailed = useAppStore((s) => s.loadFailed);
   const emptyLibrary = loaded && wallpapers.length === 0
     && !Object.values(downloadsById).some((d) => d.state !== 'completed');
+  // When the empty state unmounts (e.g. after an import from it), focus would fall to
+  // <body>; move it to the search box instead.
+  const wasEmptyLibrary = useRef(false);
+  useEffect(() => {
+    if (wasEmptyLibrary.current && !emptyLibrary) searchRef.current?.focus();
+    wasEmptyLibrary.current = emptyLibrary;
+  }, [emptyLibrary]);
 
   // Stable across renders that don't change what a tile shows, so memoized cards can skip.
   const renderEntry = useCallback((entry: Entry, cell: { index: number; tabIndex: 0 | -1 }) => entry.kind === 'download' ? (
     <DownloadCard workshopId={entry.download.workshopId} title={entry.download.title || `Workshop item ${entry.download.workshopId}`}
       preview={entry.download.previewUrl} percent={entry.download.progressPercent}
       failed={entry.download.state === 'error'} error={entry.download.error}
-      cancelling={cancelling.has(entry.download.workshopId)} tabIndex={cell.tabIndex}
+      cancelling={cancelling.has(entry.download.workshopId)} retrying={retryingDownloads.has(entry.download.workshopId)} tabIndex={cell.tabIndex}
       onCancel={cancelDownload} onRetry={retryDownload} onDismiss={dismissDownload} />
   ) : entry.kind === 'playlist' ? (
     <WallpaperCard id={entry.id} title={entry.playlist.name} preview={playlistPreviews.get(entry.playlist.playlistId)}
@@ -248,12 +273,12 @@ export const AllWallpapersView: React.FC<{
       active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === entry.id}
       canApply={canApply} applying={applying === entry.id} tabIndex={cell.tabIndex}
       onApply={apply} onDetails={details} onFavorite={favorite} />
-  ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownload, favorite, apply, photoPreview, playlistPreviews, retryDownload]);
+  ), [activeSource, applying, canApply, cancelling, cancelDownload, details, dismissDownload, favorite, apply, photoPreview, playlistPreviews, retryDownload, retryingDownloads]);
 
   return (
     <div>
       <ViewHeader title="Library" subtitle="Your wallpapers, all in one place."
-        actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} />} />
+        actions={<LocalImport onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />} />
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
@@ -271,7 +296,7 @@ export const AllWallpapersView: React.FC<{
         <div className="library-sort"><Dropdown<LibrarySort> label="Sort library" value={sort} options={SORT_OPTIONS} onChange={setSort} /></div>
       </div>
       <div className="library-filters">
-        <SegmentedControl<LibraryFilter> value={filter}
+        <SegmentedControl<LibraryFilter> label="Library filter" value={filter}
           options={[['all', 'All'], ['favorites', favoriteCount ? `Favorites (${favoriteCount})` : 'Favorites'],
             ...(playlists.length ? [['playlists', `Playlists (${playlists.length})`] as const] : []), ...filters]} onChange={setFilter} />
       </div>
@@ -281,7 +306,7 @@ export const AllWallpapersView: React.FC<{
           <div>Your library is empty besides Photography.</div>
           <div className="empty-actions">
             <button type="button" className="button button-primary" onClick={() => onNavigate('workshop')}>Browse Workshop</button>
-            <LocalImport label="Import a video or folder" onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} />
+            <LocalImport label="Import a video or folder" onStatus={(m) => { if (m && !/^Copying/.test(m)) toast.info(m); }} onError={(m) => toast.error(m)} onImported={() => { setQuery(''); setFilter('all'); }} />
           </div>
         </div>
       )}
@@ -295,7 +320,7 @@ export const AllWallpapersView: React.FC<{
         )
         : <div className="view-loading" role="status">Loading…</div>)}
       <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers" renderItem={renderEntry} />
-      {!emptyLibrary && !entries.some((e) => e.kind === 'wallpaper') && entries.length <= 1 && (search || filter !== 'all') && (
+      {!emptyLibrary && entries.length === 0 && (search || filter !== 'all') && (
         <div className="empty-state" role="status">
           {filter === 'favorites' && !search
             ? <>No favorites yet. Press the star on a wallpaper to keep it here.</>

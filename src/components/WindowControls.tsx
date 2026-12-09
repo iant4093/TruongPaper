@@ -2,7 +2,7 @@
 // Window controls for the frameless (decorations: false) studio window: Windows-style caption
 // buttons (minimize, maximize/restore, close) on Windows, "traffic lights" elsewhere. macOS uses
 // its native overlay title bar and shows neither.
-import React, { useEffect, useState } from 'react';
+import React, { useLayoutEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 
 export const isWindowsPlatform = () => /Win/.test(navigator.platform);
@@ -24,8 +24,10 @@ const dot = (color: string): React.CSSProperties => ({
 });
 
 export const WindowControls: React.FC = () => {
-  const [maximized, setMaximized] = useState(false);
-  useEffect(() => {
+  // Unknown until the first sync lands; the sync runs in a layout effect so the correct
+  // label/glyph is in place before the first paint wherever possible.
+  const [maximized, setMaximized] = useState<boolean | null>(null);
+  useLayoutEffect(() => {
     let alive = true;
     let unlisten: (() => void) | undefined;
     const sync = () => { void getCurrentWindow().isMaximized().then((m) => { if (alive) setMaximized(m); }).catch(() => {}); };
@@ -36,7 +38,7 @@ export const WindowControls: React.FC = () => {
   return (
     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
       {/* Closing the studio only hides it; TruongPaper keeps running in the menu bar / system tray. */}
-      <button type="button" aria-label="Close window" title="Close" style={dot('#ff5f57')} onClick={run((w) => w.hide())} />
+      <button type="button" aria-label="Hide window" title="Close (hide to tray)" style={dot('#ff5f57')} onClick={run((w) => w.hide())} />
       <button type="button" aria-label="Minimize window" title="Minimize" style={dot('#febc2e')} onClick={run((w) => w.minimize())} />
       <button type="button" aria-label={maximized ? 'Restore window' : 'Maximize window'} title={maximized ? 'Restore Down' : 'Maximize'}
         style={dot('#28c840')} onClick={run(async (w) => { await w.toggleMaximize(); setMaximized(await w.isMaximized()); })} />
@@ -57,8 +59,8 @@ const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' }> =
 
 /** Windows 11 caption buttons for the top-right corner of the studio window. */
 export const WindowsCaptionButtons: React.FC = () => {
-  const [maximized, setMaximized] = useState(false);
-  useEffect(() => {
+  const [maximized, setMaximized] = useState<boolean | null>(null);
+  useLayoutEffect(() => {
     let alive = true;
     let unlisten: (() => void) | undefined;
     const sync = () => { void getCurrentWindow().isMaximized().then((m) => { if (alive) setMaximized(m); }).catch(() => {}); };
@@ -76,7 +78,7 @@ export const WindowsCaptionButtons: React.FC = () => {
         <Glyph kind={maximized ? 'restore' : 'maximize'} />
       </button>
       {/* Closing the studio only hides it; TruongPaper keeps running in the system tray. */}
-      <button type="button" className="caption-button caption-close" aria-label="Close window" title="Close"
+      <button type="button" className="caption-button caption-close" aria-label="Hide window" title="Close (hide to tray)"
         onClick={run((w) => w.hide())}><Glyph kind="close" /></button>
     </div>
   );

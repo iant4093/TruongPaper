@@ -86,6 +86,8 @@ export interface DownloadCardProps {
   failed?: boolean;
   error?: string | null;
   cancelling?: boolean;
+  /** A retry is already running: its button is inert until it settles. */
+  retrying?: boolean;
   tabIndex?: 0 | -1;
   onCancel: (workshopId: string) => void;
   onRetry: (workshopId: string) => void;
@@ -94,7 +96,7 @@ export interface DownloadCardProps {
 
 /** A Workshop download in the library grid: grayed out, with a progress bar until it is installed. */
 const DownloadCardBase: React.FC<DownloadCardProps> = ({
-  workshopId, title, preview, percent, failed, error, cancelling, tabIndex = 0, onCancel, onRetry, onDismiss,
+  workshopId, title, preview, percent, failed, error, cancelling, retrying, tabIndex = 0, onCancel, onRetry, onDismiss,
 }) => {
   const pct = Math.max(0, Math.min(100, Math.round(percent)));
   return (
@@ -123,7 +125,7 @@ const DownloadCardBase: React.FC<DownloadCardProps> = ({
         <div className="wallpaper-actions">
           {failed ? (
             <>
-              <button type="button" className="button wallpaper-apply" onClick={() => onRetry(workshopId)}>Retry</button>
+              <button type="button" className="button wallpaper-apply" disabled={retrying} aria-busy={retrying} onClick={() => onRetry(workshopId)}>{retrying ? 'Retrying…' : 'Retry'}</button>
               <button type="button" className="button" onClick={() => onDismiss(workshopId)}>Dismiss</button>
             </>
           ) : (

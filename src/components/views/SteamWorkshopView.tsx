@@ -98,6 +98,7 @@ const DownloadsList: React.FC = () => {
   const dismissDownload = useAppStore((s) => s.dismissDownload);
   const cancelWorkshopDownload = useAppStore((s) => s.cancelWorkshopDownload);
   const [cancelling, setCancelling] = useState<Set<string>>(new Set());
+  const [retrying, setRetrying] = useState<Set<string>>(new Set());
   // A finished or cancelled card forgets its "Cancelling…" mark, so a new download starts clean.
   useEffect(() => {
     setCancelling((set) => {
@@ -131,10 +132,15 @@ const DownloadsList: React.FC = () => {
             <>
               <div className="download-error">{d.error}</div>
               <div className="download-actions">
-                <button type="button" className="button" onClick={() => {
-                  dismissDownload(d.workshopId);
-                  downloadWorkshopItem(d.workshopId).catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); });
-                }}>Retry</button>
+                <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-busy={retrying.has(d.workshopId)} onClick={() => {
+                  if (retrying.has(d.workshopId)) return;
+                  setRetrying((set) => new Set(set).add(d.workshopId));
+                  // Keep the failed card until the retry makes progress (or fails again):
+                  // the store replaces it with the downloading state on the first progress event.
+                  downloadWorkshopItem(d.workshopId)
+                    .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
+                    .finally(() => setRetrying((set) => { const next = new Set(set); next.delete(d.workshopId); return next; }));
+                }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
                 <button type="button" className="button" onClick={() => dismissDownload(d.workshopId)}>Dismiss</button>
               </div>
             </>
@@ -164,6 +170,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const [filter, setFilter] = useState<WorkshopFilter>('all');
   const [query, setQuery] = useState('');
   const [syncing, setSyncing] = useState(false);
+  const [applyingId, setApplyingId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   useSlashToFocus(searchRef);
 
@@ -183,9 +190,10 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     } finally { setSyncing(false); }
   };
   const apply = useCallback((id: string) => {
-    if (!activeMonitorId) return;
+    if (!activeMonitorId || applyingId) return;
     const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === id);
     const title = wallpaper?.title ?? 'Wallpaper';
+    setApplyingId(id);
     void (async () => {
       if (wallpaper?.type === 'application' && !await ensureApplicationTrusted(wallpaper)) {
         toast.info(`“${title}” was not run — it needs your trust first.`);
@@ -193,8 +201,10 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       }
       await applyMonitorSource(activeMonitorId, { kind: 'workshop', wallpaperId: id });
       toast.success(`Now showing ${title}`);
-    })().catch((err) => toast.error(err, `Could not set ${title}`));
-  }, [activeMonitorId, applyMonitorSource]);
+    })()
+      .catch((err) => toast.error(err, `Could not set ${title}`))
+      .finally(() => setApplyingId((current) => (current === id ? null : current)));
+  }, [activeMonitorId, applyMonitorSource, applyingId]);
   const details = useCallback((id: string) => { selectWallpaper(id); onOpenDetails(); }, [selectWallpaper, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
     setWallpaperFavorite(id, next).catch((err) => toast.error(err, 'Could not update favorites'));
@@ -205,7 +215,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       <div className="workshop-installed-summary">{workshopCount} {workshopCount === 1 ? 'wallpaper' : 'wallpapers'}</div>
       <DownloadsList />
       <div className="library-filters">
-        <SegmentedControl value={filter} options={FILTERS} onChange={setFilter} />
+        <SegmentedControl label="Workshop filter" value={filter} options={FILTERS} onChange={setFilter} />
       </div>
       <div className="library-toolbar">
         <label className="field-box library-search">
@@ -224,6 +234,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             kind={WALLPAPER_TYPE_LABEL[w.type]} badge={isLocalSteamItem(w) ? 'Steam app' : w.windowsOnly ? 'Windows only' : undefined}
             audioReactive={w.audioReactive}
             active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === w.wallpaperId}
+            applying={applyingId === w.wallpaperId}
             favorite={!!w.isFavorite} canApply={!!activeMonitorId} tabIndex={cell.tabIndex}
             onApply={apply} onDetails={details} onFavorite={favorite} />
         )} />
@@ -253,10 +264,15 @@ export const SteamWorkshopView: React.FC<{ onOpenDetails?: () => void }> = ({ on
     setTabState(next);
     try { localStorage.setItem(WORKSHOP_TAB_KEY, next); } catch { /* preferences just reset next launch */ }
   };
+  // Both tab contents stay mounted (hidden) once visited, so switching tabs preserves the
+  // Installed filter/search and any syncing/cancelling state instead of discarding them.
+  const [visited, setVisited] = useState<ReadonlySet<'discover' | 'installed'>>(() => new Set([loadWorkshopTab()]));
+  useEffect(() => { setVisited((set) => (set.has(tab) ? set : new Set(set).add(tab))); }, [tab]);
   return <div>
     <ViewHeader title="Workshop" subtitle="Find your next wallpaper." actions={<WorkshopImport />} />
     <SteamStatusLine />
-    <div className="workshop-tabs"><SegmentedControl value={tab} options={[["discover", "Discover"], ["installed", "Installed"]]} onChange={setTab} /></div>
-    {tab === 'discover' ? <WorkshopBrowser /> : <InstalledWorkshopView onBrowse={() => setTab('discover')} onOpenDetails={onOpenDetails} />}
+    <div className="workshop-tabs"><SegmentedControl label="Workshop section" value={tab} options={[["discover", "Discover"], ["installed", "Installed"]]} onChange={setTab} /></div>
+    {visited.has('discover') && <div hidden={tab !== 'discover'}><WorkshopBrowser /></div>}
+    {visited.has('installed') && <div hidden={tab !== 'installed'}><InstalledWorkshopView onBrowse={() => setTab('discover')} onOpenDetails={onOpenDetails} /></div>}
   </div>;
 };

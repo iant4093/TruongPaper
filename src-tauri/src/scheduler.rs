@@ -201,6 +201,10 @@ pub struct PlannedRotation {
     pub source: WallpaperSource,
     pub trigger: RotationTrigger,
     pub action: RotationAction,
+    /// The action resumes the already-displayed item (reconnect / hotplug / launch
+    /// restore) instead of advancing: a Photo API draw must show the persisted photo
+    /// again rather than consuming a new draw.
+    pub resumed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +449,11 @@ impl RotationScheduler {
                 let id = &m.monitor_id;
                 self.retries.retain(|(p, _)| &p.monitor_id != id);
                 self.failures.remove(id);
+                // The pre-advance position a dropped retry would roll back to is stale
+                // once the user/manual path took over this display; keeping it would
+                // let a later unrelated failure "roll back" to an item that was never
+                // superseded by the failed rotation.
+                self.position_prev.remove(id);
             }
             let playable_ids = self.playable_workshop_ids.as_ref();
             let s = self
@@ -489,10 +498,11 @@ impl RotationScheduler {
                 };
                 s.restore_pending = false;
                 let rotate = launch && m.interval_secs > 0 && m.renderable;
-                let action = rotate
+                let rotated = rotate
                     .then(|| rotation_action(s, m, true, playable_ids))
-                    .flatten()
-                    .unwrap_or(restore);
+                    .flatten();
+                let resumed = rotated.is_none();
+                let action = rotated.unwrap_or(restore);
                 s.last_rotation = now;
                 s.wake_pending = false;
                 out.push(PlannedRotation {
@@ -500,10 +510,17 @@ impl RotationScheduler {
                     source: m.source.clone(),
                     trigger: RotationTrigger::AppLaunch,
                     action,
+                    resumed,
                 });
                 continue;
             }
             if forced.contains(&m.monitor_id) {
+                // An explicit user "next" supersedes any pending retry for this monitor:
+                // the retry was planned against the pre-press state and must not fire
+                // afterwards (the retry loop would also drop it against this plan, losing
+                // the rollback bookkeeping).
+                self.retries.retain(|(p, _)| p.monitor_id != m.monitor_id);
+                self.failures.remove(&m.monitor_id);
                 // User-requested "next": advance now, even while paused or set to "Never".
                 // Repeated presses within one tick each count: advance that many steps and
                 // show the final item (the Photo API branch draws once per request).
@@ -523,6 +540,7 @@ impl RotationScheduler {
                         source: m.source.clone(),
                         trigger: RotationTrigger::Manual,
                         action,
+                        resumed: false,
                     });
                 }
                 continue;
@@ -532,6 +550,19 @@ impl RotationScheduler {
                 continue;
             }
             if !m.renderable {
+                continue;
+            }
+            // While a retry of this monitor's last rotation is pending, do not plan the
+            // next automatic rotation. With an interval shorter than `RETRY_DELAY` the
+            // timer would otherwise advance the playlist again (and overwrite
+            // `position_prev`), so the pending retry is dropped at its due tick against
+            // the newer plan and the rollback base desyncs from what is displayed. The
+            // retry loop below emits the retry when due and restarts the timer there.
+            if self
+                .retries
+                .iter()
+                .any(|(p, _)| p.monitor_id == m.monitor_id)
+            {
                 continue;
             }
             let trigger = if s.wake_pending {
@@ -549,6 +580,7 @@ impl RotationScheduler {
                     source: m.source.clone(),
                     trigger,
                     action,
+                    resumed: false,
                 });
             }
         }
@@ -571,6 +603,7 @@ impl RotationScheduler {
         }
 
         // Failed rotations whose retry is due. A newer plan or a changed source supersedes them.
+        let playable_ids = self.playable_workshop_ids.as_ref();
         let mut waiting = Vec::new();
         for (retry, due) in std::mem::take(&mut self.retries) {
             let Some(m) = monitors.iter().find(|m| m.monitor_id == retry.monitor_id) else {
@@ -583,7 +616,36 @@ impl RotationScheduler {
             }
             if due <= now {
                 if m.renderable {
-                    out.push(retry);
+                    // The retry was planned against an older snapshot: revalidate it
+                    // against the current playlist (mode + playability + item identity)
+                    // and fall through to the current playable item when it no longer
+                    // fits, instead of executing the stored plan blindly.
+                    let plan = match revalidated_retry(&retry, m, playable_ids) {
+                        Some(plan) => plan,
+                        None => {
+                            let Some(schedule) = self.monitors.get_mut(&retry.monitor_id) else {
+                                self.failures.remove(&retry.monitor_id);
+                                continue;
+                            };
+                            let Some(action) = restored_playlist_action(schedule, m, playable_ids)
+                            else {
+                                self.failures.remove(&retry.monitor_id);
+                                continue;
+                            };
+                            PlannedRotation {
+                                action,
+                                resumed: true,
+                                ..retry.clone()
+                            }
+                        }
+                    };
+                    if let Some(s) = self.monitors.get_mut(&plan.monitor_id) {
+                        // The retry is this rotation's execution: restart the timer here
+                        // so a short interval does not fire again immediately after it.
+                        s.last_rotation = now;
+                        s.wake_pending = false;
+                    }
+                    out.push(plan);
                 } else {
                     waiting.push((retry, now + NOT_RENDERABLE_RECHECK));
                 }
@@ -645,9 +707,42 @@ fn item_playable_in(
     }
 }
 
+/// Revalidates a stored retry plan against the playlist snapshot of the tick that is
+/// about to execute it. The playlist may have been edited (mode changed, item removed or
+/// replaced, wallpaper deleted/untrusted) during the retry delay; executing the stored
+/// item blindly would show a disallowed/unplayable wallpaper or the wrong slot.
+/// Non-playlist actions only rely on the source check the caller already did.
+fn revalidated_retry(
+    retry: &PlannedRotation,
+    m: &MonitorTick,
+    playable_ids: Option<&std::collections::HashSet<String>>,
+) -> Option<PlannedRotation> {
+    match &retry.action {
+        RotationAction::ShowPlaylistItem {
+            playlist_id,
+            index,
+            item,
+        } => {
+            let playlist = m.playlist.as_ref()?;
+            if playlist.playlist_id != *playlist_id {
+                return None;
+            }
+            let current = playlist.items.get(*index)?;
+            if current != item
+                || !playlist_item_allowed(playlist.mode, current)
+                || !item_playable_in(current, playable_ids)
+            {
+                return None;
+            }
+            Some(retry.clone())
+        }
+        _ => Some(retry.clone()),
+    }
+}
+
 /// Reconnects resume the current playlist item without consuming another draw/position.
 fn restored_playlist_action(
-    s: &MonitorSchedule,
+    s: &mut MonitorSchedule,
     m: &MonitorTick,
     playable_ids: Option<&std::collections::HashSet<String>>,
 ) -> Option<RotationAction> {
@@ -664,6 +759,10 @@ fn restored_playlist_action(
             playlist_item_allowed(playlist.mode, item) && item_playable_in(item, playable_ids)
         })?
     };
+    // Persist the fallback in memory too: the position loop at the end of `plan` only
+    // writes `s.playlist_index`, so leaving the stale index here would re-save the
+    // (possibly deleted/disallowed) item as the display's position.
+    s.playlist_index = index;
     Some(RotationAction::ShowPlaylistItem {
         playlist_id: playlist_id.clone(),
         index,
@@ -719,6 +818,19 @@ fn rotation_action(
 
 static REPLAN: AtomicBool = AtomicBool::new(true);
 static PLAYLIST_CACHE: Mutex<Option<Arc<Vec<Playlist>>>> = parking_lot::const_mutex(None);
+/// Set by [`stop`] (updater shutdown): the loop exits on its next tick and the
+/// supervisor treats that clean return as final (no restart), so no timer-driven
+/// rotation can respawn wallpaper hosts while the installer overwrites the binary.
+/// A rotation already executing inside a tick may still finish; the updater's host
+/// shutdown runs after this and clears whatever it applied.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Stops the rotation scheduler for good (process-lifetime; used before an app update
+/// replaces the binary). Idempotent.
+pub fn stop() {
+    STOPPED.store(true, Ordering::Relaxed);
+    REPLAN.store(true, Ordering::Relaxed);
+}
 
 /// Asks the runtime loop for a full tick on its next second.
 pub fn request_replan() {
@@ -794,6 +906,26 @@ fn take_disconnected() -> Vec<String> {
     std::mem::take(&mut *DISCONNECTED.lock())
 }
 
+static DETACHED_OUTCOMES: parking_lot::Mutex<Vec<(PlannedRotation, PlanOutcome)>> =
+    parking_lot::const_mutex(Vec::new());
+
+/// Records the eventual outcome of a rotation that outlived [`PLAN_TIMEOUT`] and kept
+/// running detached, so the scheduler can retry/fail it instead of dropping its result.
+/// The next tick drains it (see `run_tick`); [`request_replan`] makes that tick prompt.
+fn queue_detached_outcome(plan: PlannedRotation, outcome: PlanOutcome) {
+    let mut outcomes = DETACHED_OUTCOMES.lock();
+    if outcomes.len() >= MAX_PENDING_MANUAL_NOTES {
+        outcomes.remove(0);
+    }
+    outcomes.push((plan, outcome));
+    drop(outcomes);
+    request_replan();
+}
+
+fn take_detached_outcomes() -> Vec<(PlannedRotation, PlanOutcome)> {
+    std::mem::take(&mut *DETACHED_OUTCOMES.lock())
+}
+
 /// Whether the source persisted for a monitor right now (`None` = unassigned = Photo API) is
 /// still the one a rotation was planned for.
 pub fn planned_source_is_current(
@@ -837,7 +969,7 @@ async fn run_loop(app: AppHandle, first_start: bool, launched: std::sync::Arc<At
             tokio::time::sleep(LAUNCH_DELAY).await;
         }
         let mut scheduler = RotationScheduler::new(crate::power::wake_generation());
-        if launched.swap(true, Ordering::Relaxed) {
+        if launched.load(Ordering::Relaxed) {
             scheduler.launched = true;
         }
         if let Some(state) = app.try_state::<AppState>() {
@@ -856,6 +988,9 @@ async fn run_loop(app: AppHandle, first_start: bool, launched: std::sync::Arc<At
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
+            if STOPPED.load(Ordering::Relaxed) {
+                return;
+            }
             let mut needed = false;
             if refresh_in == 0 {
                 let fresh: Vec<String> = live_monitors(&app).into_iter().map(|m| m.id).collect();
@@ -884,6 +1019,13 @@ async fn run_loop(app: AppHandle, first_start: bool, launched: std::sync::Arc<At
             last_interval = settings_interval;
             last_full = now;
             run_tick(&app, &mut scheduler, &live).await;
+            // Only now is the launch rotation durably done: a panic in the first tick
+            // (before this point) must let the supervisor restart with `launched`
+            // still false so "Rotate on App Launch" is replayed, not lost. A tick
+            // that saw no monitors leaves `scheduler.launched` false and replays too.
+            if scheduler.launched {
+                launched.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -936,6 +1078,9 @@ async fn run_tick(app: &AppHandle, scheduler: &mut RotationScheduler, live: &[St
     for id in take_forced_next() {
         scheduler.note_force_next(&id);
     }
+    for (plan, outcome) in take_detached_outcomes() {
+        note_outcome(scheduler, plan, outcome, Instant::now());
+    }
     let plans = scheduler.plan(
         Instant::now(),
         &monitors,
@@ -959,8 +1104,10 @@ async fn run_tick(app: &AppHandle, scheduler: &mut RotationScheduler, live: &[St
 }
 
 /// Feeds one plan's outcome back to the scheduler. A rotation that is still running after its
-/// time limit is neither a failure nor a success: it is not retried (the retry would rotate
-/// again as soon as the first one finishes).
+/// time limit is neither a failure nor a success yet: it is not retried now (the retry would
+/// rotate again as soon as the first one finishes), but its detached task reports the real
+/// outcome later via [`queue_detached_outcome`], which is then fed through here and retried
+/// on failure like any other.
 fn note_outcome(
     scheduler: &mut RotationScheduler,
     plan: PlannedRotation,
@@ -1031,7 +1178,7 @@ async fn execute(
         // per-monitor plan); its failure is fed back to the clone plans so they retry
         // instead of being recorded as successes with their timers already reset.
         let app2 = app.clone();
-        let task = tokio::spawn(async move {
+        let mut task = tokio::spawn(async move {
             let Some(photo) = app2.try_state::<PhotoServiceState>() else {
                 return Err("photo service unavailable".to_string());
             };
@@ -1039,21 +1186,60 @@ async fn execute(
         });
         let draw_failed;
         let draw_still_running;
-        match wait_bounded("cloned-photo", PLAN_TIMEOUT, task).await {
-            Bounded::Done(Ok(_)) => {
+        match tokio::time::timeout(PLAN_TIMEOUT, &mut task).await {
+            Ok(Ok(Ok(_))) => {
                 draw_failed = false;
                 draw_still_running = false;
             }
-            Bounded::Done(Err(err)) => {
+            Ok(Ok(Err(err))) => {
                 tracing::warn!("rotation scheduler: cloned photo rotation failed: {err}");
                 draw_failed = true;
                 draw_still_running = false;
             }
-            Bounded::Failed => {
+            Ok(Err(err)) => {
+                tracing::warn!("rotation scheduler: cloned photo rotation failed: {err}");
                 draw_failed = true;
                 draw_still_running = false;
             }
-            Bounded::StillRunning => {
+            Err(_) => {
+                tracing::warn!(
+                    "rotation scheduler: cloned photo rotation still running after {PLAN_TIMEOUT:?}; its outcome is recorded when it finishes"
+                );
+                // Watcher (as in `run_plan_with_timeout`): report the draw's real
+                // outcome to every clone plan that asked for it, so a detached
+                // failure is retried instead of dropped.
+                let cloned_plans: Vec<PlannedRotation> = results
+                    .iter()
+                    .filter(|(_, outcome)| outcome.cloned_draw)
+                    .map(|(plan, _)| plan.clone())
+                    .collect();
+                tokio::spawn(async move {
+                    let failed = match task.await {
+                        Ok(Ok(_)) => false,
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                "rotation scheduler: detached cloned photo rotation failed: {err}"
+                            );
+                            true
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "rotation scheduler: detached cloned photo rotation failed: {err}"
+                            );
+                            true
+                        }
+                    };
+                    for plan in cloned_plans {
+                        queue_detached_outcome(
+                            plan,
+                            PlanOutcome {
+                                cloned_draw: true,
+                                failed,
+                                still_running: false,
+                            },
+                        );
+                    }
+                });
                 draw_failed = false;
                 draw_still_running = true;
             }
@@ -1082,16 +1268,41 @@ async fn run_plan_with_timeout(
         tracing::warn!("rotation scheduler: {id} stayed busy for {LOCK_WAIT_TIMEOUT:?}");
         return PLAN_FAILED;
     };
-    let (app, plan) = (app.clone(), plan.clone());
-    let task = tokio::spawn(async move {
-        let outcome = execute_plan(&app, plan, clone_photos).await;
+    let (app, task_plan) = (app.clone(), plan.clone());
+    let watcher_plan = plan.clone();
+    let mut task = tokio::spawn(async move {
+        let outcome = execute_plan(&app, task_plan, clone_photos).await;
         drop(guard);
         outcome
     });
-    match wait_bounded(&id, PLAN_TIMEOUT, task).await {
-        Bounded::Done(outcome) => outcome,
-        Bounded::Failed => PLAN_FAILED,
-        Bounded::StillRunning => PLAN_STILL_RUNNING,
+    match tokio::time::timeout(PLAN_TIMEOUT, &mut task).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(err)) => {
+            tracing::warn!("rotation scheduler: rotation of {id} failed: {err}");
+            PLAN_FAILED
+        }
+        Err(_) => {
+            tracing::warn!(
+                "rotation scheduler: rotation of {id} still running after {PLAN_TIMEOUT:?}; it keeps going and its outcome is recorded when it finishes"
+            );
+            // Watcher: the rotation is never cancelled, and its eventual result is fed
+            // back to the scheduler (retry on failure) instead of being dropped with
+            // the JoinHandle.
+            tokio::spawn(async move {
+                let outcome = match task.await {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::warn!(
+                            "rotation scheduler: detached rotation of {} failed: {err}",
+                            watcher_plan.monitor_id
+                        );
+                        PLAN_FAILED
+                    }
+                };
+                queue_detached_outcome(watcher_plan, outcome);
+            });
+            PLAN_STILL_RUNNING
+        }
     }
 }
 
@@ -1102,7 +1313,9 @@ async fn lock_within(id: &str, limit: Duration) -> Option<tokio::sync::OwnedMute
         .ok()
 }
 
-/// How a bounded wait for a spawned rotation ended.
+/// How a bounded wait for a spawned rotation ended. (Test-only now: production waits
+/// inline so a timeout can hand the task to a detached-outcome watcher.)
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 enum Bounded<T> {
     Done(T),
@@ -1114,6 +1327,7 @@ enum Bounded<T> {
 
 /// Waits for a spawned rotation at most `limit`. On timeout the task is left running (never
 /// cancelled midway) and [`Bounded::StillRunning`] is returned.
+#[cfg(test)]
 async fn wait_bounded<T>(
     id: &str,
     limit: Duration,
@@ -1181,7 +1395,11 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
         RotationAction::NextPhoto => show_photo(app, state, photo, id, true).await,
         RotationAction::ShowPlaylistItem {
             playlist_id, item, ..
-        } => show_playlist_item(app, state, photo, id, playlist_id, item, true).await,
+        } => {
+            // A resumed item (reconnect/hotplug/launch restore) re-shows the persisted
+            // photo; only an advancing rotation draws a new one.
+            show_playlist_item(app, state, photo, id, playlist_id, item, !p.resumed).await
+        }
     };
     let failed = res.is_err();
     if let Err(err) = res {
@@ -1276,6 +1494,7 @@ mod tests {
             source: WallpaperSource::PhotoApi,
             trigger: RotationTrigger::Timer,
             action: RotationAction::NextPhoto,
+            resumed: false,
         }
     }
 
@@ -1971,5 +2190,126 @@ mod tests {
         let mut never = RotationScheduler::new(0);
         never.plan(t0, &[photo_tick("A", 0)], 0, false);
         assert_eq!(never.next_wake(), None);
+    }
+
+    #[test]
+    fn reconnect_fallback_updates_persisted_playlist_index() {
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("EXT", &p)];
+        let mut sch = RotationScheduler::new(0);
+        sch.plan(t0, &ticks, 0, false);
+        sch.plan(secs(t0, 60), &ticks, 0, false);
+        assert_eq!(sch.playlist_index("EXT"), Some(2));
+        sch.take_position_changes();
+        sch.plan(secs(t0, 61), &[], 0, false);
+        // "c" was removed while disconnected: restore falls back to the first playable
+        // item, and the in-memory (hence persisted) index must move with it.
+        let edited = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b")]);
+        let plans = sch.plan(secs(t0, 120), &[playlist_tick("EXT", &edited)], 0, false);
+        assert!(
+            matches!(&plans[0].action, RotationAction::ShowPlaylistItem { index: 0, item, .. } if item == &ws("a")),
+            "{plans:?}"
+        );
+        assert!(plans[0].resumed, "a reconnect restore resumes, never draws");
+        assert_eq!(sch.playlist_index("EXT"), Some(0));
+        assert!(sch
+            .take_position_changes()
+            .contains(&("EXT".into(), "p1".into(), 0)));
+    }
+
+    #[test]
+    fn short_interval_does_not_rotate_past_a_pending_retry() {
+        let t0 = Instant::now();
+        let mut p = playlist(
+            PlaylistMode::Mixed,
+            vec![ws("a"), ws("b"), ws("c"), ws("d"), ws("e"), ws("f")],
+        );
+        p.interval_seconds = 10;
+        let ticks = [playlist_tick("A", &p)];
+        let mut sch = RotationScheduler::new(0);
+        let launch = sch.plan(t0, &ticks, 0, false);
+        assert_eq!(sch.playlist_index("A"), Some(1));
+        sch.note_failed(launch[0].clone(), t0);
+        // Timer fires every 10 s, but the retry (due at +45 s) owns this monitor until then.
+        for at in [10, 20, 30, 40] {
+            assert!(
+                sch.plan(secs(t0, at), &ticks, 0, false).is_empty(),
+                "no rotation while retry pending at +{at}s"
+            );
+            assert_eq!(sch.playlist_index("A"), Some(1));
+        }
+        let retried = sch.plan(secs(t0, 45), &ticks, 0, false);
+        assert_eq!(retried.len(), 1);
+        assert!(matches!(
+            &retried[0].action,
+            RotationAction::ShowPlaylistItem { index: 1, .. }
+        ));
+        // The retry restarted the timer: nothing at +50 s, next advance at +55 s.
+        assert!(sch.plan(secs(t0, 50), &ticks, 0, false).is_empty());
+        let plans = sch.plan(secs(t0, 55), &ticks, 0, false);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(sch.playlist_index("A"), Some(2));
+    }
+
+    #[test]
+    fn due_retry_is_revalidated_against_the_edited_playlist() {
+        let t0 = Instant::now();
+        // Stored retry shows "b"; the playlist was edited to remove it during the delay.
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let mut sch = RotationScheduler::new(0);
+        let launch = sch.plan(t0, &[playlist_tick("A", &p)], 0, false);
+        sch.note_failed(launch[0].clone(), t0);
+        let edited = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("c")]);
+        let plans = sch.plan(secs(t0, 45), &[playlist_tick("A", &edited)], 0, false);
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].resumed);
+        assert!(
+            matches!(&plans[0].action, RotationAction::ShowPlaylistItem { index: 1, item, .. } if item == &ws("c")),
+            "{plans:?}"
+        );
+
+        // Mode edited so the stored item is now disallowed: fall through to the first
+        // item the new mode allows.
+        let p = playlist(
+            PlaylistMode::Mixed,
+            vec![PlaylistItem::PhotoApiDraw, ws("a")],
+        );
+        let mut sch = RotationScheduler::new(0);
+        let launch = sch.plan(t0, &[playlist_tick("A", &p)], 0, false);
+        sch.note_failed(launch[0].clone(), t0);
+        let edited = playlist(
+            PlaylistMode::PhotosOnly,
+            vec![PlaylistItem::PhotoApiDraw, ws("a")],
+        );
+        let plans = sch.plan(secs(t0, 45), &[playlist_tick("A", &edited)], 0, false);
+        assert_eq!(plans.len(), 1);
+        assert!(matches!(
+            &plans[0].action,
+            RotationAction::ShowPlaylistItem {
+                index: 0,
+                item: PlaylistItem::PhotoApiDraw,
+                ..
+            }
+        ));
+        assert_eq!(sch.playlist_index("A"), Some(0));
+    }
+
+    #[test]
+    fn a_detached_rotations_late_failure_is_recorded_and_retried() {
+        let t0 = Instant::now();
+        let mut sch = RotationScheduler::new(0);
+        // The initial still-running outcome is (correctly) not retried yet...
+        note_outcome(&mut sch, photo_plan("m"), PLAN_STILL_RUNNING, t0);
+        assert!(sch.retries.is_empty());
+        // ...but when the detached task finishes failing, that outcome is recorded.
+        queue_detached_outcome(photo_plan("m"), PLAN_FAILED);
+        let drained = take_detached_outcomes();
+        assert_eq!(drained.len(), 1);
+        for (plan, outcome) in drained {
+            note_outcome(&mut sch, plan, outcome, t0);
+        }
+        assert_eq!(sch.retries.len(), 1);
+        assert_eq!(sch.next_wake(), Some(t0 + RETRY_DELAY));
     }
 }

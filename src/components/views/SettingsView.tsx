@@ -29,9 +29,17 @@ const FPS_OPTIONS = [
 // No "Picture quality" control: the preset was never wired to the renderers, so Settings
 // does not offer it (the backend field remains for compatibility).
 const BATTERY_OPTIONS = [
-  ['continue', 'Keep playing'],
+  ['continue_playing', 'Keep playing'],
   ['pause_animations', 'Freeze the picture'],
 ] as const satisfies ReadonlyArray<readonly [AppSettings['batteryPolicy'], string]>;
+
+/**
+ * The picker value for a stored policy, including legacy spellings: 'continue' is the old
+ * keep-playing value, and the removed 'switch_to_photo' paused the live wallpaper on
+ * battery (it swaps to a still) — its effective remaining choice is 'pause_animations'.
+ */
+const effectiveBatteryPolicy = (value: string): AppSettings['batteryPolicy'] =>
+  value === 'continue' || value === 'continue_playing' ? 'continue_playing' : 'pause_animations';
 
 const parseFps = (v: string): AppSettings['fpsCap'] =>
   v === 'display_native' ? 'display_native' : (Number(v) as 30 | 60 | 120);
@@ -40,13 +48,13 @@ const parseFps = (v: string): AppSettings['fpsCap'] =>
 const HOTKEY_SHIFT = /Win/.test(navigator.platform) ? 'Shift+' : '';
 
 /** Two accelerator fields saved together. */
-const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string }> = ({ nextHotkey, pauseHotkey }) => {
+const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disabled?: boolean }> = ({ nextHotkey, pauseHotkey, disabled = false }) => {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const [next, setNext] = useState(nextHotkey);
   const [pause, setPause] = useState(pauseHotkey);
   const [status, setStatus] = useState<{ error: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
-  const dirty = next !== nextHotkey || pause !== pauseHotkey;
+  const dirty = next.trim() !== nextHotkey.trim() || pause.trim() !== pauseHotkey.trim();
   /** True once the user typed; a settings event then must not overwrite the draft. */
   const editedRef = useRef(false);
   useEffect(() => { if (!editedRef.current) { setNext(nextHotkey); setPause(pauseHotkey); } }, [nextHotkey, pauseHotkey]);
@@ -72,17 +80,17 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string }> = (
       <form className="card" style={{ padding: 16 }} onSubmit={(e) => void save(e)}>
         <label className="settings-field">
           <span>Next wallpaper</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} disabled={saving} onChange={(e) => { editedRef.current = true; setNext(e.target.value); }} />
+          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} disabled={saving || disabled} onChange={(e) => { editedRef.current = true; setNext(e.target.value); }} />
         </label>
         <label className="settings-field">
           <span>Pause / resume</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} disabled={saving} onChange={(e) => { editedRef.current = true; setPause(e.target.value); }} />
+          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} disabled={saving || disabled} onChange={(e) => { editedRef.current = true; setPause(e.target.value); }} />
         </label>
         <div className="view-subtitle" style={{ marginBottom: 10 }}>
           For example CmdOrCtrl+Alt+{HOTKEY_SHIFT}Right. Leave empty to turn off.
         </div>
         <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-          <button type="submit" className="button" disabled={!dirty || saving}>{saving ? 'Saving…' : 'Save shortcuts'}</button>
+          <button type="submit" className="button" disabled={!dirty || saving || disabled}>{saving ? 'Saving…' : 'Save shortcuts'}</button>
           {status && <span role={status.error ? 'alert' : 'status'} style={{ fontSize: 12, color: status.error ? '#e3b1b1' : 'var(--text-secondary)' }}>{status.text}</span>}
         </div>
       </form>
@@ -144,7 +152,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
 const BACKUP_FILTER = [{ name: 'TruongPaper backup', extensions: ['json'] }];
 
 /** Save everything to one file, or restore it on this or another computer. */
-const BackupSection: React.FC = () => {
+const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void }> = ({ onBusyChange }) => {
   const exportBackup = useAppStore((s) => s.exportBackup);
   const importBackup = useAppStore((s) => s.importBackup);
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
@@ -152,6 +160,7 @@ const BackupSection: React.FC = () => {
   const busy = busyAction !== null;
   const [downloadingMissing, setDownloadingMissing] = useState(false);
   const [summary, setSummary] = useState<BackupImportSummary | null>(null);
+  useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
 
   const doExport = async () => {
     setBusyAction('export');
@@ -170,8 +179,13 @@ const BackupSection: React.FC = () => {
       const path = Array.isArray(picked) ? picked[0] : picked;
       if (!path) return;
       if (!await confirmAction('Restore from this backup?', 'Restore', 'Your current settings and playlists are replaced by the ones in the file.')) return;
-      setSummary(await importBackup(path));
-      toast.success('Backup restored');
+      const restored = await importBackup(path);
+      setSummary(restored);
+      const skipped: string[] = [];
+      if (!restored.settings) skipped.push('settings were not restored');
+      if ((restored as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped) skipped.push('keyboard shortcuts were skipped');
+      if (skipped.length > 0) toast.error(new Error(`Backup restored, but ${skipped.join(' and ')}.`), 'Partial restore');
+      else toast.success('Backup restored');
     } catch (err) { toast.error(err, 'Could not restore the backup'); }
     finally { setBusyAction(null); }
   };
@@ -182,12 +196,20 @@ const BackupSection: React.FC = () => {
     toast.info(`Downloading ${plural(summary.missingWorkshopIds.length, 'wallpaper')}. Progress shows in Library.`);
     let done = 0;
     let failure: unknown = null;
+    const downloaded = new Set<string>();
     try {
-      for (const id of summary.missingWorkshopIds) {
-        try { await downloadWorkshopItem(id); done += 1; }
+      // Start them all together: each resolves only when its download finishes, and
+      // progress for every one shows in Library meanwhile.
+      await Promise.all(summary.missingWorkshopIds.map(async (id) => {
+        try { await downloadWorkshopItem(id); done += 1; downloaded.add(id); }
         catch (err) { if (!isCancelMessage(err)) failure = err; }
+      }));
+    } finally {
+      setDownloadingMissing(false);
+      if (downloaded.size > 0) {
+        setSummary((prev) => (prev ? { ...prev, missingWorkshopIds: prev.missingWorkshopIds.filter((id) => !downloaded.has(id)) } : prev));
       }
-    } finally { setDownloadingMissing(false); }
+    }
     if (done) toast.success(`Downloaded ${plural(done, 'wallpaper')}`);
     if (failure) toast.error(failure, 'Some wallpapers could not be downloaded');
   };
@@ -206,6 +228,8 @@ const BackupSection: React.FC = () => {
         {summary && (
           <div className="backup-summary" role="status">
             <div>Restored {summary.settings ? 'settings, ' : ''}{plural(summary.playlists, 'playlist')}, {plural(summary.favorites, 'favorite')} and {plural(summary.wallpapers, 'wallpaper')}.</div>
+            {!summary.settings && <div>Settings were not restored from this backup.</div>}
+            {(summary as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped && <div>Keyboard shortcuts could not be registered and were skipped.</div>}
             {summary.missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
                 <span>{plural(summary.missingWorkshopIds.length, 'Workshop wallpaper')} {summary.missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.</span>
@@ -226,6 +250,9 @@ export const SettingsView: React.FC = () => {
   const store = useAppStore((s) => s.updateSettings);
   const [savingCount, setSavingCount] = useState(0);
   const saving = savingCount > 0;
+  // A backup restore replaces settings wholesale, so nothing else may write settings meanwhile.
+  const [backupBusy, setBackupBusy] = useState(false);
+  const controlsDisabled = saving || backupBusy;
   /** Every change says it was saved, or why it was not. Controls stay disabled while it saves. */
   const updateSettings = (partial: Partial<AppSettings>) => {
     setSavingCount((n) => n + 1);
@@ -296,12 +323,13 @@ export const SettingsView: React.FC = () => {
         <div style={{ fontSize: 13, marginBottom: 2 }}>Animation smoothness</div>
         <div className="view-subtitle" style={{ marginTop: 0, marginBottom: 8 }}>Higher uses more power.</div>
         <SegmentedControl
+          label="Animation smoothness"
           value={String(settings.fpsCap)}
           options={FPS_OPTIONS}
-          disabled={saving}
+          disabled={controlsDisabled}
           onChange={(next) => void updateSettings({ fpsCap: parseFps(next) })}
         />
-        <GpuPicker value={settings.renderGpu ?? 'auto'} disabled={saving} onChange={(next) => void updateSettings({ renderGpu: next })} />
+        <GpuPicker value={settings.renderGpu ?? 'auto'} disabled={controlsDisabled} onChange={(next) => void updateSettings({ renderGpu: next })} />
       </div>
 
       <SectionTitle>Smart pause</SectionTitle>
@@ -309,23 +337,23 @@ export const SettingsView: React.FC = () => {
         <ToggleRow
           label="Pause when a fullscreen app or game is active"
           checked={settings.pauseOnFullscreen}
-          disabled={saving}
+          disabled={controlsDisabled}
           onChange={(next) => void updateSettings({ pauseOnFullscreen: next })}
         />
         <ToggleRow
           label="Pause when a window is maximized"
           checked={settings.pauseOnMaximized}
-          disabled={saving}
+          disabled={controlsDisabled}
           onChange={(next) => void updateSettings({ pauseOnMaximized: next })}
         />
         <div style={{ fontSize: 13, marginBottom: 2 }}>When on battery or in Low Power Mode</div>
 
         <SegmentedControl
-          // Older settings may still carry the removed "switch_to_photo" value; show the
-          // closest remaining choice instead of leaving nothing selected.
-          value={BATTERY_OPTIONS.some(([key]) => key === settings.batteryPolicy) ? settings.batteryPolicy : 'continue'}
+          label="When on battery or in Low Power Mode"
+          // Legacy values map to their effective policy (see effectiveBatteryPolicy).
+          value={effectiveBatteryPolicy(settings.batteryPolicy)}
           options={BATTERY_OPTIONS}
-          disabled={saving}
+          disabled={controlsDisabled}
           onChange={(next) => void updateSettings({ batteryPolicy: next })}
         />
       </div>
@@ -336,7 +364,7 @@ export const SettingsView: React.FC = () => {
           <ToggleRow
             label="Match the accent color to the wallpaper"
             checked={settings.adjustWindowsColor ?? true}
-            disabled={saving}
+            disabled={controlsDisabled}
             onChange={(next) => void updateSettings({ adjustWindowsColor: next })}
           />
         </div>
@@ -347,25 +375,25 @@ export const SettingsView: React.FC = () => {
         <ToggleRow
           label="Launch TruongPaper at login"
           checked={settings.launchAtLogin}
-          disabled={saving}
+          disabled={controlsDisabled}
           onChange={(next) => void updateSettings({ launchAtLogin: next })}
         />
       </div>
 
-      <GlobalShortcuts nextHotkey={settings.nextHotkey} pauseHotkey={settings.pauseHotkey} />
+      <GlobalShortcuts nextHotkey={settings.nextHotkey} pauseHotkey={settings.pauseHotkey} disabled={backupBusy} />
 
-      <BackupSection />
+      <BackupSection onBusyChange={setBackupBusy} />
 
       <SectionTitle>Steam account</SectionTitle>
       <div className="card" style={{ padding: 16, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
         <div style={{ flex: '1 1 100%', fontSize: 13, color: 'var(--text-secondary)' }}>
           {steamAccount ? `Signed in as ${steamAccount}.` : 'Not signed in.'}
         </div>
-        <button type="button" className="button" onClick={openSteamAuthModal}>
+        <button type="button" className="button" disabled={backupBusy} onClick={openSteamAuthModal}>
           <LogIn size={14} /> {steamAccount ? 'Switch account' : 'Sign in to Steam'}
         </button>
         {steamAccount && (
-          <button type="button" className="button" onClick={async () => {
+          <button type="button" className="button" disabled={backupBusy} onClick={async () => {
             if (!await confirmAction('Sign out of Steam?', 'Sign out', 'You will need to sign in again to download Workshop wallpapers.')) return;
             try { await steamLogout(); toast.success('Signed out of Steam'); } catch (err) { toast.error(err); }
           }}>
@@ -377,11 +405,11 @@ export const SettingsView: React.FC = () => {
       <SectionTitle>Updates</SectionTitle>
       <div className="card" style={{ padding: 16 }}>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <button type="button" className="button" disabled={checking} onClick={() => void runCheck()}>
+          <button type="button" className="button" disabled={checking || backupBusy} onClick={() => void runCheck()}>
             <RefreshCw size={14} /> {checking ? 'Checking…' : 'Check for Updates'}
           </button>
           {update && (
-            <button type="button" className="button button-primary" disabled={!!progress} onClick={() => void runInstall()}>
+            <button type="button" className="button button-primary" disabled={!!progress || backupBusy} onClick={() => void runInstall()}>
               <Download size={14} /> Install {update.version} & Restart
             </button>
           )}

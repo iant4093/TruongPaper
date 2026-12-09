@@ -21,6 +21,16 @@ pub const SETTING_MULTI_MONITOR_MODE: &str = "multi_monitor_mode";
 /// rotation may download a new photo from the photographer's site, so it is minutes, not
 /// seconds; playlists keep their own (10 s) minimum.
 pub const MIN_PHOTO_ROTATION_INTERVAL_SECONDS: u64 = 5 * 60;
+/// Largest Photo API rotation interval (24 h, the UI's maximum preset; `0` = manual only).
+pub const MAX_PHOTO_ROTATION_INTERVAL_SECONDS: u64 = 24 * 60 * 60;
+/// Photo cache bounds matching the UI slider contract (100 MB .. 10 GB).
+pub const MIN_PHOTO_CACHE_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_PHOTO_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+/// Caps for the per-display caption overrides in [`sanitize_settings`]: real installs have
+/// a handful of displays, and monitor ids are well under this length, so a stored blob
+/// cannot force unbounded map/string retention.
+pub const MAX_PHOTO_CAPTION_MONITORS: usize = 64;
+pub const MAX_PHOTO_CAPTION_MONITOR_ID_LEN: usize = 256;
 
 pub struct AppState {
     pub settings: Arc<Mutex<AppSettings>>,
@@ -122,9 +132,33 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     // 0 is the UI's "Never (Manual Only)"; any other value is at least the minimum (stored
     // values from builds that offered shorter intervals are raised when loaded).
     if s.rotation_interval_seconds != 0 {
-        s.rotation_interval_seconds = s
-            .rotation_interval_seconds
-            .max(MIN_PHOTO_ROTATION_INTERVAL_SECONDS);
+        s.rotation_interval_seconds = s.rotation_interval_seconds.clamp(
+            MIN_PHOTO_ROTATION_INTERVAL_SECONDS,
+            MAX_PHOTO_ROTATION_INTERVAL_SECONDS,
+        );
+    }
+    s.max_photo_cache_bytes = s
+        .max_photo_cache_bytes
+        .clamp(MIN_PHOTO_CACHE_BYTES, MAX_PHOTO_CACHE_BYTES);
+    if s.photo_caption_by_monitor.len() > MAX_PHOTO_CAPTION_MONITORS
+        || s.photo_caption_by_monitor
+            .keys()
+            .any(|k| k.trim().is_empty() || k.chars().count() > MAX_PHOTO_CAPTION_MONITOR_ID_LEN)
+    {
+        s.photo_caption_by_monitor.retain(|k, _| {
+            !k.trim().is_empty() && k.chars().count() <= MAX_PHOTO_CAPTION_MONITOR_ID_LEN
+        });
+        while s.photo_caption_by_monitor.len() > MAX_PHOTO_CAPTION_MONITORS {
+            let Some(last) = s
+                .photo_caption_by_monitor
+                .keys()
+                .next_back()
+                .map(|k| k.to_string())
+            else {
+                break;
+            };
+            s.photo_caption_by_monitor.remove(&last);
+        }
     }
     s.transition_duration_seconds =
         truongpaper_renderer::clamp_transition_duration(s.transition_duration_seconds);
@@ -472,6 +506,44 @@ mod tests {
             });
             assert_eq!(s.rotation_interval_seconds, expected, "{raw}");
         }
+        // Cache size is clamped to the UI slider contract (100 MB .. 10 GB), and the
+        // rotation interval to at most 24 h.
+        for (raw, expected) in [
+            (0, MIN_PHOTO_CACHE_BYTES),
+            (1234, MIN_PHOTO_CACHE_BYTES),
+            (500 * 1024 * 1024, 500 * 1024 * 1024),
+            (u64::MAX, MAX_PHOTO_CACHE_BYTES),
+        ] {
+            let s = sanitize_settings(AppSettings {
+                max_photo_cache_bytes: raw,
+                ..AppSettings::default()
+            });
+            assert_eq!(s.max_photo_cache_bytes, expected, "{raw}");
+        }
+        let huge = sanitize_settings(AppSettings {
+            rotation_interval_seconds: u64::MAX,
+            ..AppSettings::default()
+        });
+        assert_eq!(
+            huge.rotation_interval_seconds,
+            MAX_PHOTO_ROTATION_INTERVAL_SECONDS
+        );
+        // Per-display caption overrides are capped in count and key length.
+        {
+            let mut captions = std::collections::BTreeMap::new();
+            for i in 0..(MAX_PHOTO_CAPTION_MONITORS + 5) {
+                captions.insert(format!("MONITOR-{i}"), Default::default());
+            }
+            captions.insert(
+                "x".repeat(MAX_PHOTO_CAPTION_MONITOR_ID_LEN + 1),
+                Default::default(),
+            );
+            let s = sanitize_settings(AppSettings {
+                photo_caption_by_monitor: captions,
+                ..AppSettings::default()
+            });
+            assert_eq!(s.photo_caption_by_monitor.len(), MAX_PHOTO_CAPTION_MONITORS);
+        }
         assert_eq!(s.transition_duration_seconds, 3.0);
         assert_eq!(s.default_fit_mode, "fill");
         assert_eq!(s.transition_type, "liquid_glass");
@@ -515,11 +587,11 @@ mod tests {
         };
         persist_settings(&conn, &s).unwrap();
         // photo_set_cache_limit writes the key directly; it must win over the blob.
-        truongpaper_core::save_max_cache_bytes(&conn, 1234).unwrap();
+        truongpaper_core::save_max_cache_bytes(&conn, 500 * 1024 * 1024).unwrap();
         let loaded = load_settings(&conn);
         assert_eq!(loaded.rotation_interval_seconds, 900);
         assert!(!loaded.skip_mismatched_orientation);
-        assert_eq!(loaded.max_photo_cache_bytes, 1234);
+        assert_eq!(loaded.max_photo_cache_bytes, 500 * 1024 * 1024);
         assert_eq!(
             get_setting::<bool>(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION).unwrap(),
             Some(false)

@@ -57,7 +57,29 @@ pub fn camera_basis(origin: Vec3, angles: Vec3) -> (Vec3, Vec3, Vec3) {
     if up.dot(forward).abs() > 0.999 {
         up = rot * Vec3::X;
     }
-    (origin, origin + forward, up)
+    // The look-at point is `origin + forward` computed in f64, with the offset scaled up
+    // when `origin` is large: at |origin| ~ 1e8 an f32 unit offset rounds away entirely
+    // (`center == eye`), and even an exact f64 sum cast back to f32 loses it. look_at
+    // only uses the direction, so a longer baseline keeps that direction representable.
+    let max_abs = origin
+        .to_array()
+        .iter()
+        .map(|v| v.abs() as f64)
+        .fold(0.0f64, f64::max);
+    let mut dist = (max_abs * 1e-3).max(1.0);
+    let mut center = origin;
+    for _ in 0..8 {
+        center = Vec3::new(
+            (origin.x as f64 + forward.x as f64 * dist) as f32,
+            (origin.y as f64 + forward.y as f64 * dist) as f32,
+            (origin.z as f64 + forward.z as f64 * dist) as f32,
+        );
+        if center.is_finite() || !origin.is_finite() {
+            break;
+        }
+        dist *= 1e-3;
+    }
+    (origin, center, up)
 }
 
 fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
@@ -165,6 +187,18 @@ mod tests {
         assert!(eye.is_finite() && center.is_finite() && up.is_finite());
         let forward = (center - eye).normalize();
         assert!(up.dot(forward).abs() < 0.01, "up {up} vs forward {forward}");
+    }
+
+    #[test]
+    fn basis_keeps_its_direction_at_huge_origins() {
+        // At |origin| = 1e8 a unit offset rounds away in f32; the scaled baseline keeps
+        // center-eye pointing along -Z.
+        let (eye, center, _) = camera_basis(Vec3::splat(1e8), Vec3::ZERO);
+        let dir = (center - eye).normalize();
+        assert!(
+            (dir - Vec3::NEG_Z).length() < 1e-3,
+            "eye {eye} center {center} dir {dir}"
+        );
     }
 
     #[test]

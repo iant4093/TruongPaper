@@ -114,16 +114,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let _ = window.set_focus();
         }
     }
-    // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
-    if let Some(window) = app.get_webview_window("main") {
-        let studio = window.clone();
-        window.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = studio.hide();
-            }
-        });
-    }
+    // Closing Studio hides it — but only once the tray exists to reopen it from (see
+    // the tray setup below). Installing this before tray creation would strand a
+    // tray-less process with no visible window when tray creation fails.
     register_bundled_core_assets(app);
     let (app_data_dir, moved_from) =
         data_dir(app).map_err(|e| startup_fail(app, "find its data folder", e))?;
@@ -262,8 +255,27 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // UI asks for them.
     // Non-critical: a tray that cannot be created (e.g. no StatusNotifier on some Linux/macOS
     // setups) must not abort the whole app after the render threads have already started.
-    if let Err(err) = tray::setup_system_tray(app.handle()) {
-        tracing::warn!("system tray unavailable, continuing without it: {err}");
+    let tray_created = match tray::setup_system_tray(app.handle()) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                "system tray unavailable, continuing without it: {err}; \
+                 close-to-hide is disabled so the Studio window can still close the app"
+            );
+            false
+        }
+    };
+    if tray_created {
+        // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
+        if let Some(window) = app.get_webview_window("main") {
+            let studio = window.clone();
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = studio.hide();
+                }
+            });
+        }
     }
     controls::register_startup_hotkeys(app.handle(), &hotkeys.0, &hotkeys.1);
     power::start(app.handle());
@@ -449,7 +461,13 @@ pub fn run() {
         tauri::RunEvent::Reopen { .. } => tray::show_studio(handle),
         tauri::RunEvent::Exit => {
             if let Some(state) = handle.try_state::<AppState>() {
-                state.shutdown_now();
+                // Await the sidecar teardown: `shutdown_now` only aborts the
+                // DepotDownloader tasks, and a child killed via `kill_on_drop` at task
+                // teardown could outlive this process and collide with the next launch.
+                // This callback runs on the event-loop thread (not a runtime worker),
+                // so `block_on` is safe here; the wait itself is bounded per sidecar
+                // in `abort_all_and_wait`.
+                tauri::async_runtime::block_on(state.shutdown_all_wallpaper_hosts());
             }
         }
         _ => {}

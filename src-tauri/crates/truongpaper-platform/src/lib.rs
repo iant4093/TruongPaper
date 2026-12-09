@@ -66,6 +66,19 @@ pub const WEBVIEW2_WALLPAPER_BROWSER_ARGS: &str = "--autoplay-policy=no-user-ges
 /// (spec section 6.3). Also set `preferences.javaScriptCanOpenWindowsAutomatically = false`.
 pub const WK_AUDIOVISUAL_MEDIA_TYPE_NONE: usize = 0;
 
+/// Parses a decimal offset, saturating at `usize::MAX` on overflow instead of
+/// failing: a range end/suffix larger than any file simply clamps to the file
+/// length (206), and a start that large is unsatisfiable (416) — neither should
+/// fall through to the malformed/416 path merely because the number overflowed.
+fn parse_usize_saturating(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(s.bytes().fold(0usize, |acc, b| {
+        acc.saturating_mul(10).saturating_add((b - b'0') as usize)
+    }))
+}
+
 /// Parses an HTTP `Range: bytes=start-end` header into inclusive `(start, end)` byte offsets.
 pub fn parse_http_byte_range(range_header: &str, total_len: usize) -> Option<(usize, usize)> {
     let spec = range_header.strip_prefix("bytes=")?.trim();
@@ -73,21 +86,21 @@ pub fn parse_http_byte_range(range_header: &str, total_len: usize) -> Option<(us
     let (start_str, end_str) = range_part.split_once('-')?;
 
     if start_str.is_empty() {
-        let suffix_len: usize = end_str.parse().ok()?;
+        let suffix_len = parse_usize_saturating(end_str)?;
         if suffix_len == 0 || total_len == 0 {
             return None;
         }
         let start = total_len.saturating_sub(suffix_len);
         Some((start, total_len - 1))
     } else {
-        let start: usize = start_str.parse().ok()?;
+        let start = parse_usize_saturating(start_str)?;
         if start >= total_len {
             return None;
         }
         let end = if end_str.is_empty() {
             total_len - 1
         } else {
-            end_str.parse::<usize>().ok()?.min(total_len - 1)
+            parse_usize_saturating(end_str)?.min(total_len - 1)
         };
         if start <= end {
             Some((start, end))
@@ -122,6 +135,19 @@ mod tests {
         assert_eq!(parse_http_byte_range("bytes=0-0", 1), Some((0, 0)));
         // Suffix longer than the body returns the whole body.
         assert_eq!(parse_http_byte_range("bytes=-500", 10), Some((0, 9)));
+        // End/suffix beyond usize::MAX saturate and clamp to the last byte (206),
+        // instead of failing to parse and being misclassified as 416.
+        let huge = "9999999999999999999999999999999999999999";
+        assert_eq!(
+            parse_http_byte_range(&format!("bytes=0-{huge}"), 10),
+            Some((0, 9))
+        );
+        assert_eq!(
+            parse_http_byte_range(&format!("bytes=-{huge}"), 10),
+            Some((0, 9))
+        );
+        // A start beyond the body (even overflowing) stays unsatisfiable.
+        assert_eq!(parse_http_byte_range(&format!("bytes={huge}-"), 10), None);
         // Only the first range of a multi-range request is honored.
         assert_eq!(parse_http_byte_range("bytes=0-1, 4-5", 10), Some((0, 1)));
         assert_eq!(parse_http_byte_range("bytes= 2-3", 10), Some((2, 3)));

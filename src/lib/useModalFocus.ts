@@ -7,6 +7,33 @@ import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './escapeStack
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])';
 
+/** Actually tabbable right now: positive/zero tabIndex, not hidden, not inert. */
+function isTabbable(el: HTMLElement): boolean {
+  if (el.tabIndex < 0) return false;
+  if (el.hasAttribute('hidden')) return false;
+  if (el instanceof HTMLInputElement && el.type === 'hidden') return false;
+  if (el.closest('[inert]')) return false;
+  const checkable = el as HTMLElement & { checkVisibility?: (options?: { checkVisibilityCSS?: boolean }) => boolean };
+  if (typeof checkable.checkVisibility === 'function') {
+    try {
+      if (!checkable.checkVisibility({ checkVisibilityCSS: true })) return false;
+    } catch { /* keep the element */ }
+  } else if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+  }
+  return true;
+}
+
+/** Tabbable elements in tab order: positive tabIndex first (ascending), then document order. */
+function tabbableIn(root: HTMLElement): HTMLElement[] {
+  const items = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(isTabbable);
+  return items
+    .map((el, index) => ({ el, index, rank: el.tabIndex > 0 ? el.tabIndex : Number.POSITIVE_INFINITY }))
+    .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+    .map(({ el }) => el);
+}
+
 export function useModalFocus(
   active: boolean,
   dialogRef: RefObject<HTMLElement | null>,
@@ -20,7 +47,7 @@ export function useModalFocus(
     if (!active) return;
     const previous = document.activeElement as HTMLElement | null;
     const layer = pushEscapeLayer();
-    const focusable = () => [...(dialogRef.current?.querySelectorAll<HTMLElement>(FOCUSABLE) ?? [])];
+    const focusable = () => (dialogRef.current ? tabbableIn(dialogRef.current) : []);
     (initialFocusRef?.current ?? focusable()[0])?.focus();
     const onKey = (event: KeyboardEvent) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.

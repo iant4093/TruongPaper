@@ -284,6 +284,13 @@ fn helper_conversions() {
         Some(vec![4.0, 5.0])
     );
     assert_eq!(json_value_floats(&Value::Null), None);
+    // Bad components reject the whole value instead of shifting later slots.
+    assert_eq!(json_value_floats(&Value::String("1 bogus 3".into())), None);
+    assert_eq!(json_value_floats(&Value::String("1 inf 3".into())), None);
+    assert_eq!(
+        json_value_floats(&Value::parse(r#"[1, null, 3]"#).unwrap()),
+        None
+    );
     let mut s = [0.0f32; 64];
     s[0] = 2.0;
     s[1] = 4.0;

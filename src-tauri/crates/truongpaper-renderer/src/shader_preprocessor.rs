@@ -173,7 +173,11 @@ fn prepare_shader_stage(
     let mut sorted_combos: Vec<(&String, &i32)> = combos.iter().collect();
     sorted_combos.sort();
     for (k, v) in sorted_combos {
-        out.push_str(&format!("#define {k} {v}\n"));
+        // Combo names come from shader comments and pass data: anything that is not a
+        // plain identifier would corrupt the `#define` line (or inject extra directives).
+        if is_valid_define_name(k) {
+            out.push_str(&format!("#define {k} {v}\n"));
+        }
     }
 
     match stage {
@@ -243,6 +247,21 @@ fn expand_includes(vfs: &WallpaperVfs, source: &str) -> IoResult<String> {
     Ok(result)
 }
 
+/// The path token of an `#include` directive: "..." or <...> quoted, else the first
+/// whitespace-delimited token (so a trailing `// comment` is not glued onto the path).
+fn parse_include_path(rest: &str) -> Option<&str> {
+    let rest = rest.trim();
+    if let Some(q) = rest.strip_prefix('"') {
+        q.split('"').next().filter(|s| !s.is_empty())
+    } else if let Some(a) = rest.strip_prefix('<') {
+        a.split('>').next().filter(|s| !s.is_empty())
+    } else {
+        rest.split_whitespace()
+            .next()
+            .filter(|s| !s.is_empty() && !s.starts_with("//"))
+    }
+}
+
 fn expand_includes_recursive(
     vfs: &WallpaperVfs,
     source: &str,
@@ -251,8 +270,12 @@ fn expand_includes_recursive(
     result: &mut String,
 ) -> IoResult<()> {
     if depth > 16 {
-        result.push_str(source);
-        return Ok(());
+        // A deeper chain is a cycle/runaway include, not more source: pushing the raw text
+        // would both blow past the size cap and leave its `#include`s unexpanded.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "shader #include nesting exceeds 16 levels",
+        ));
     }
     for line in source.lines() {
         if result.len() > MAX_EXPANDED_SHADER_BYTES {
@@ -263,11 +286,9 @@ fn expand_includes_recursive(
         }
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("#include") {
-            let inc_path = rest
-                .trim()
-                .trim_matches('"')
-                .trim_matches('<')
-                .trim_matches('>');
+            // Parse the quoted token itself: trimming quotes from the whole remainder glued a
+            // trailing comment (or a second token) onto the path and the include never resolved.
+            let inc_path = parse_include_path(rest).unwrap_or_default();
             let full_inc = if inc_path.starts_with("shaders/") {
                 inc_path.to_string()
             } else {
@@ -390,52 +411,110 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
             continue;
         }
 
-        // Bare (compound) assignments to an upgraded varying. The operator is parsed
-        // properly: a comparison (`v_TexCoord == x;`) must never be rewritten as an
-        // assignment, and `+=`/`*=` with a vec2 operand need the same widening.
-        let mut modified_line = line.to_string();
-        for var_name in &upgraded_names {
-            let Some(rest) = trimmed.strip_prefix(var_name.as_str()) else {
+        // Bare (compound) assignments to an upgraded varying (anywhere a statement starts,
+        // not just at line start: compact `{ v_X = uv; }` shaders are common). The operator
+        // is parsed properly: a comparison (`v_TexCoord == x;`) must never be rewritten as
+        // an assignment, and `+=`/`*=` with a vec2 operand need the same widening.
+        out_lines.push(rewrite_linked_assignments(line, &upgraded_names));
+    }
+
+    out_lines.join("\n")
+}
+
+/// Widens bare assignments to an upgraded varying wherever a statement starts on the line
+/// (`{`, `}`, `;`, `(` or `else` before the name, or line start). Only the single statement's
+/// RHS (up to its top-level `;`) is wrapped; any trailing statements keep their text, so a
+/// compact line cannot turn into a syntax error. Comparisons, swizzled/indexed targets and
+/// declarations (`vec2 v_X = ...`, whose preceding text is a type) are left alone.
+fn rewrite_linked_assignments(line: &str, names: &[String]) -> String {
+    if names.is_empty() {
+        return line.to_string();
+    }
+    let (mut code, comment) = match line.split_once("//") {
+        Some((a, b)) => (a.to_string(), format!("//{b}")),
+        None => (line.to_string(), String::new()),
+    };
+    let mut changed = false;
+    for var_name in names {
+        let mut search_from = 0usize;
+        while let Some(rel) = code[search_from..].find(var_name.as_str()) {
+            let idx = search_from + rel;
+            search_from = idx + var_name.len();
+            let before_ok = code[..idx]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'));
+            if !before_ok {
                 continue;
-            };
-            // The name must end here: a longer identifier or a swizzle/index is a
-            // different target that GLSL handles natively.
-            if rest
+            }
+            let after_name = &code[idx + var_name.len()..];
+            if after_name
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '[')
             {
                 continue;
             }
-            let rest = rest.trim_start();
-            let (op, rhs_raw, suffix) = if let Some(r) = rest.strip_prefix("+=") {
-                ("+=", r, ", 0.0, 0.0")
-            } else if let Some(r) = rest.strip_prefix("-=") {
-                ("-=", r, ", 0.0, 0.0")
-            } else if let Some(r) = rest.strip_prefix("*=") {
-                ("*=", r, ", 1.0, 1.0")
-            } else if let Some(r) = rest.strip_prefix("/=") {
-                ("/=", r, ", 1.0, 1.0")
-            } else if let Some(r) = rest.strip_prefix('=').filter(|r| !r.starts_with('=')) {
-                ("=", r, ", 0.0, 1.0")
+            let before_trim = code[..idx].trim_end();
+            let ends_else = before_trim.strip_suffix("else").is_none_or(|pre| {
+                pre.chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            }) && before_trim.ends_with("else");
+            let stmt_start = before_trim.is_empty()
+                || before_trim.ends_with(['{', '}', ';', '(', ':'])
+                || ends_else;
+            if !stmt_start {
+                continue;
+            }
+            let rest = after_name.trim_start();
+            let (op, suffix) = if rest.starts_with("+=") {
+                ("+=", ", 0.0, 0.0")
+            } else if rest.starts_with("-=") {
+                ("-=", ", 0.0, 0.0")
+            } else if rest.starts_with("*=") {
+                ("*=", ", 1.0, 1.0")
+            } else if rest.starts_with("/=") {
+                ("/=", ", 1.0, 1.0")
+            } else if rest.starts_with('=')
+                && !rest[1..].starts_with('=')
+                && !rest[1..].starts_with('>')
+            {
+                ("=", ", 0.0, 1.0")
             } else {
                 continue;
             };
-            let (rhs_core, comment) = match rhs_raw.split_once("//") {
-                Some((a, b)) => (a, format!(" //{b}")),
-                None => (rhs_raw, String::new()),
-            };
-            let rhs = rhs_core.trim().trim_end_matches(';').trim();
+            let rhs_start = idx + var_name.len() + (after_name.len() - rest.len()) + op.len();
+            // The statement ends at the first top-level `;`.
+            let mut depth = 0i32;
+            let mut semi = None;
+            for (i, c) in code[rhs_start..].char_indices() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    ';' if depth <= 0 => {
+                        semi = Some(rhs_start + i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(semi) = semi else { continue };
+            let rhs = code[rhs_start..semi].trim();
             if rhs.is_empty() || rhs.starts_with("vec4(") || rhs.starts_with("CAST4(") {
                 continue;
             }
-            modified_line = format!("{indent}{var_name} {op} vec4({rhs}{suffix});{comment}");
-            break;
+            let replacement = format!("{var_name} {op} vec4({rhs}{suffix})");
+            code = format!("{}{}{}", &code[..idx], replacement, &code[semi..]);
+            search_from = idx + replacement.len();
+            changed = true;
         }
-        out_lines.push(modified_line);
     }
-
-    out_lines.join("\n")
+    if changed {
+        format!("{code}{comment}")
+    } else {
+        line.to_string()
+    }
 }
 
 /// Rule 5: When the fragment shader declares `varying vec4 v_TexCoord;` (or `vec3`)
@@ -460,6 +539,50 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
         .replace("v_TexCoord + vec2(", "v_TexCoord.xy + vec2(")
         .replace("v_TexCoord - vec2(", "v_TexCoord.xy - vec2(");
     truncate_arithmetic_texcoord(&replaced)
+}
+
+/// Whether an unmatched `(` enclosing the end of `src` belongs to a texture-sampling call
+/// (any spelling, at any nesting depth below the sampler).
+fn inside_sample_call(src: &str) -> bool {
+    const CALLS: &[&str] = &[
+        "texSample2D",
+        "texSample2DLod",
+        "texture",
+        "textureLod",
+        "textureProj",
+        "textureLodProj",
+    ];
+    let chars: Vec<char> = src.chars().collect();
+    let mut stack: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '(' {
+                stack.push(word);
+                i = j + 1;
+            }
+            continue;
+        }
+        match c {
+            '(' => stack.push(String::new()),
+            ')' => {
+                stack.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    stack.iter().any(|n| CALLS.contains(&n.as_str()))
 }
 
 /// HLSL truncates a wide `v_TexCoord` implicitly when it is an operand of vec2 arithmetic
@@ -491,12 +614,13 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             let prev = before.trim_end().chars().next_back();
             // `a - b` and unary minus both count; `a-- ` never occurs in shaders.
             let so_far = format!("{consumed}{before}");
-            let sampled = prev == Some(',')
-                && next == Some(')')
-                && so_far
-                    .rfind("texSample2D")
-                    .map(|i| &so_far[i..])
-                    .is_some_and(|seg| seg.matches('(').count() == seg.matches(')').count() + 1);
+            // A bare `v_TexCoord` that forms (part of) a sampling call's UV argument must
+            // truncate for every sample spelling (`texSample2DLod`/`textureLod` take a third
+            // argument, so the bare use is not always right before `)`), including when a
+            // wrapper call sits between it and the sampler (`tex(t, uvOf(v_TexCoord))`).
+            let sampled = matches!(prev, Some(',') | Some('('))
+                && matches!(next, Some(',') | Some(')'))
+                && inside_sample_call(&so_far);
             let arithmetic = next.is_some_and(is_op) || prev.is_some_and(is_op) || sampled;
             consumed.push_str(before);
             consumed.push_str(NAME);
@@ -526,16 +650,30 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
         let Some(decl) = decl else { continue };
         let decl = decl.split("//").next().unwrap_or(decl);
         let mut parts = decl.split_whitespace();
-        let (Some(ty), Some(name)) = (parts.next(), parts.next()) else {
-            continue;
-        };
+        let Some(ty) = parts.next() else { continue };
         let width = match ty {
             "vec2" | "float2" => 2,
             "vec3" | "float3" => 3,
             "vec4" | "float4" => 4,
             _ => continue,
         };
-        widths.insert(name.trim_end_matches(';').to_string(), width);
+        // Grouped declarators (`varying vec4 a, b;`): every name gets the width (taking
+        // only the first token recorded `a,` and dropped `b` entirely).
+        let rest = decl[ty.len()..].trim().trim_end_matches(';');
+        for segment in split_top_level_commas(rest) {
+            let Some(token) = segment.split_whitespace().next() else {
+                continue;
+            };
+            let name = token
+                .split(['[', '=', ';'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(',');
+            if is_ident(name) {
+                widths.insert(name.to_string(), width);
+            }
+        }
     }
     if widths.is_empty() {
         return src.to_string();
@@ -598,6 +736,14 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
 
 fn is_ident(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A name safe to emit after `#define`: an identifier that does not start with a digit.
+/// (Combo names arrive from shader metadata, so they are untrusted input here.)
+fn is_valid_define_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Whether `init` is exactly one `ty(...)` conversion call.
@@ -1197,6 +1343,44 @@ pub const WE_TEXTURE_SUFFIX: &str = "_WeTex";
 pub const WE_SAMPLER_SUFFIX: &str = "_WeSmp";
 /// Binding offset of the `sampler` half of `g_TextureN` within set 1.
 pub const WE_SAMPLER_BINDING_OFFSET: u32 = 8;
+/// First set-1 binding for a sampler that is not `g_Texture0`..`g_Texture7`. Bindings
+/// 0..=7 are the standard textures and 8..=15 their samplers, so extras start at 16
+/// (their sampler halves at 24+): a nonstandard name must never alias slot 0's bindings.
+/// The bind-group layout is built from the reflected slots, so these bindings are free
+/// unless a shader declares implausibly many extra samplers, which wgpu validation rejects.
+pub const WE_EXTRA_TEXTURE_BINDING_BASE: u32 = 16;
+
+/// Deterministic set-1 slots for every sampler name in `sources` that is not
+/// `g_Texture0`..`g_Texture7`, assigned from [`WE_EXTRA_TEXTURE_BINDING_BASE`] in sorted
+/// name order (so both stages agree regardless of declaration order).
+pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
+    let mut names: Vec<String> = Vec::new();
+    for src in sources {
+        for line in src.lines() {
+            let Some(rest) = line.trim().strip_prefix("uniform sampler2D ") else {
+                continue;
+            };
+            let decl = rest.split("//").next().unwrap_or(rest).trim();
+            for segment in split_top_level_commas(decl.trim_end_matches(';')) {
+                let name = segment.trim().split('[').next().unwrap_or("").trim();
+                let standard = (0..8).any(|s| name == format!("g_Texture{s}"));
+                if !name.is_empty()
+                    && is_ident(name)
+                    && !standard
+                    && !names.iter().any(|n| n == name)
+                {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| (n, WE_EXTRA_TEXTURE_BINDING_BASE + i as u32))
+        .collect()
+}
 
 fn upgrade_to_naga_glsl450(
     vert_src: &str,
@@ -1271,6 +1455,10 @@ fn upgrade_to_naga_glsl450(
             Some((name.to_string(), vec.to_string(), len))
         })
         .collect();
+
+    // Nonstandard sampler names get deterministic slots past the standard 0..15 range
+    // (shared by both stages); defaulting them to slot 0 collided with `g_Texture0`.
+    let extra_sampler_slots = we_extra_sampler_slots(&[vert_src, frag_src]);
 
     let rewrite_stage = |src: &str,
                          is_vert: bool,
@@ -1391,7 +1579,10 @@ fn upgrade_to_naga_glsl450(
                         }
                         let slot = (0..8)
                             .find(|s| name == format!("g_Texture{s}"))
-                            .unwrap_or(0);
+                            .map(|s| s as u32)
+                            .or_else(|| extra_sampler_slots.get(name).copied())
+                            // Unreachable for a name the pre-scan accepted; stay off slot 0.
+                            .unwrap_or(WE_EXTRA_TEXTURE_BINDING_BASE);
                         out.push_str(&format!(
                             "layout(set = 1, binding = {slot}) uniform texture2D {name}{WE_TEXTURE_SUFFIX};\n\
                              layout(set = 1, binding = {}) uniform sampler {name}{WE_SAMPLER_SUFFIX};\n\
@@ -1431,9 +1622,9 @@ fn std140_align_and_size(glsl_type: &str, raw_name: &str) -> (usize, usize) {
     }
     match glsl_type {
         "float" | "int" | "uint" | "bool" => (4, 4),
-        "vec2" | "ivec2" | "float2" => (8, 8),
-        "vec3" | "ivec3" | "float3" => (16, 12),
-        "vec4" | "ivec4" | "float4" => (16, 16),
+        "vec2" | "ivec2" | "uvec2" | "bvec2" | "float2" | "int2" | "uint2" | "bool2" => (8, 8),
+        "vec3" | "ivec3" | "uvec3" | "bvec3" | "float3" | "int3" | "uint3" | "bool3" => (16, 12),
+        "vec4" | "ivec4" | "uvec4" | "bvec4" | "float4" | "int4" | "uint4" | "bool4" => (16, 16),
         "mat2" | "mat2x2" => (16, 32),
         "mat3" | "mat3x3" => (16, 48),
         "mat4" | "mat4x4" => (16, 64),
@@ -1450,6 +1641,12 @@ fn normalize_glsl_type(ty: &str) -> &str {
         "int2" => "ivec2",
         "int3" => "ivec3",
         "int4" => "ivec4",
+        "uint2" => "uvec2",
+        "uint3" => "uvec3",
+        "uint4" => "uvec4",
+        "bool2" => "bvec2",
+        "bool3" => "bvec3",
+        "bool4" => "bvec4",
         other => other,
     }
 }
@@ -1768,6 +1965,63 @@ mod compat_tests {
         );
         assert!(out.contains("int a = int(step(p, q)), b;"), "{out}");
         assert!(out.contains("vec3 c = {1.0, 2.0, 3.0};"), "{out}");
+    }
+
+    #[test]
+    fn linked_varying_assignments_mid_line_and_trailing_statements() {
+        let vert = "varying vec2 v_TexCoord;\nvoid main() { v_TexCoord = a_TexCoord; x = 1.0; }\nvoid m2() { v_TexCoord += uv; y = 2.0; }\n";
+        let frag = "varying vec4 v_TexCoord;\n";
+        let out = apply_linked_varying_compatibility(vert, frag);
+        assert!(out.contains("varying vec4 v_TexCoord;"), "{out}");
+        assert!(
+            out.contains("{ v_TexCoord = vec4(a_TexCoord, 0.0, 1.0); x = 1.0; }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("{ v_TexCoord += vec4(uv, 0.0, 0.0); y = 2.0; }"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn texcoord_in_lod_and_nested_sample_args_is_truncated() {
+        let out = apply_fragment_texcoord_compatibility(
+            "varying vec4 v_TexCoord;\nvec4 a = texSample2DLod(t, v_TexCoord, 0.0);\nvec4 b = texture(t, uvOf(v_TexCoord));\n",
+        );
+        assert!(
+            out.contains("texSample2DLod(t, v_TexCoord.xy, 0.0)"),
+            "{out}"
+        );
+        assert!(out.contains("uvOf(v_TexCoord.xy)"), "{out}");
+    }
+
+    #[test]
+    fn truncating_assignment_records_grouped_declarators() {
+        let src = "varying vec4 v_TexCoord, v_Other;\nvarying vec2 v_NoiseCoord, v_Second;\nvoid main() {\n v_NoiseCoord = v_TexCoord;\n v_Second = v_Other;\n}\n";
+        let out = apply_truncating_assignment_compatibility(src);
+        assert!(out.contains("v_NoiseCoord = v_TexCoord.xy;"), "{out}");
+        assert!(out.contains("v_Second = v_Other.xy;"), "{out}");
+    }
+
+    #[test]
+    fn std140_covers_integer_and_bool_vector_spellings() {
+        for (ty, align, size) in [
+            ("ivec2", 8, 8),
+            ("uvec2", 8, 8),
+            ("bvec2", 8, 8),
+            ("int2", 8, 8),
+            ("ivec3", 16, 12),
+            ("uvec3", 16, 12),
+            ("bvec3", 16, 12),
+            ("uint3", 16, 12),
+            ("ivec4", 16, 16),
+            ("uvec4", 16, 16),
+            ("bvec4", 16, 16),
+        ] {
+            assert_eq!(std140_align_and_size(ty, "g_X"), (align, size), "{ty}");
+        }
+        assert_eq!(normalize_glsl_type("uint3"), "uvec3");
+        assert_eq!(normalize_glsl_type("bool2"), "bvec2");
     }
 
     #[test]

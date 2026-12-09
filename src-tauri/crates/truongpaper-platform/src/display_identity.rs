@@ -8,8 +8,17 @@
 //!
 //! Instead, each active GDI source is mapped (through `QueryDisplayConfig`) to the monitor
 //! connected to it: its device interface path, which encodes the EDID product code and the
-//! connector, and its EDID friendly name ("DELL U2720Q"). The path without the `\\?\` prefix
-//! and the trailing interface GUID becomes the monitor id.
+//! connector, and its EDID friendly name ("DELL U2720Q"). Only the panel-identifying part of
+//! the path (`DISPLAY#<manufacturer+product>`, derived from the EDID PnP id already present
+//! in the path; no EDID serial is exposed by `DISPLAYCONFIG_TARGET_DEVICE_NAME`) becomes
+//! the monitor id: the trailing instance/UID segments encode the connector/port/dock the
+//! panel happens to be plugged into and change when it moves, so they are used only as a
+//! tiebreak between two identical panels connected at once.
+//!
+//! Migration note: older builds keyed settings by the full device path
+//! (`DISPLAY#DEL41B8#5&...&UID4352`). Those stored ids no longer match the shortened
+//! base id, so each monitor's saved wallpaper/volume/playlist position is orphaned once
+//! after upgrading and then stays stable across ports/docks thereafter.
 //!
 //! On other platforms the OS display name is already stable and is used as is.
 
@@ -25,7 +34,11 @@ pub struct DisplayIdentity {
 }
 
 /// `\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}` ->
-/// `DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352`. `None` for an empty path.
+/// `DISPLAY#DEL41B8`. The `#<PnP id>` segment is the EDID manufacturer+product code
+/// (the panel), while the later `#<instance>#<UID>` segments encode the connector/port
+/// the panel is plugged into and change when it moves to another port/dock, so they
+/// are stripped here and used only as a tiebreak (see [`volatile_device_path_suffix`]).
+/// `None` for an empty path.
 pub fn stable_id_from_device_path(path: &str) -> Option<String> {
     let path = path.trim();
     let path = path.strip_prefix(r"\\?\").unwrap_or(path);
@@ -34,7 +47,38 @@ pub fn stable_id_from_device_path(path: &str) -> Option<String> {
         _ => path,
     };
     let path = path.trim_matches('#').trim();
-    (!path.is_empty()).then(|| path.to_string())
+    if path.is_empty() {
+        return None;
+    }
+    // Keep only `DISPLAY#<PnP id>`; the instance/UID tail is port-volatile.
+    let mut segments = path.split('#');
+    let first = segments.next().unwrap_or_default();
+    if first.eq_ignore_ascii_case("DISPLAY") {
+        if let Some(pnp) = segments.next().filter(|s| !s.is_empty()) {
+            return Some(format!("DISPLAY#{pnp}"));
+        }
+        return None;
+    }
+    Some(path.to_string())
+}
+
+/// The port-volatile tail of a device path (`5&1d5ab3f3&0&UID4352` for the example in
+/// [`stable_id_from_device_path`]), used only to tell two identical panels apart.
+/// `None` when the path has no such tail.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn volatile_device_path_suffix(path: &str) -> Option<String> {
+    let path = path.trim();
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let path = match path.rfind("#{") {
+        Some(i) if path.ends_with('}') => &path[..i],
+        _ => path,
+    };
+    let path = path.trim_matches('#').trim();
+    let mut segments = path.split('#');
+    segments.next()?;
+    segments.next()?;
+    let rest: Vec<&str> = segments.filter(|s| !s.is_empty()).collect();
+    (!rest.is_empty()).then(|| rest.join("#"))
 }
 
 /// Builds the user-facing names for a list of displays: the friendly name, `Display <n>`
@@ -119,9 +163,19 @@ mod windows_impl {
                 return list.clone();
             }
         }
-        let list = query();
-        *cache = Some((Instant::now(), list.clone()));
-        list
+        // Only a complete query refreshes the cache/timestamp: a failed or partial
+        // QueryDisplayConfig must be retried on the next call instead of being
+        // cached for the whole TTL (the previous value, if any, is kept stale).
+        match query() {
+            Some(list) => {
+                *cache = Some((Instant::now(), list.clone()));
+                list
+            }
+            None => cache
+                .as_ref()
+                .map(|(_, list)| list.clone())
+                .unwrap_or_default(),
+        }
     }
 
     pub(super) fn invalidate() {
@@ -133,11 +187,10 @@ mod windows_impl {
         String::from_utf16_lossy(&buf[..len])
     }
 
-    fn query() -> Vec<DisplayIdentity> {
-        let paths = match active_paths() {
-            Some(p) => p,
-            None => return Vec::new(),
-        };
+    /// `None` when the topology or any per-display lookup failed (partial result):
+    /// callers must not cache it (see `cached`).
+    fn query() -> Option<Vec<DisplayIdentity>> {
+        let paths = active_paths()?;
         let mut out: Vec<DisplayIdentity> = Vec::new();
         for path in &paths {
             // SAFETY: plain-data request packets sized by their own struct.
@@ -152,11 +205,14 @@ mod windows_impl {
                     ..Default::default()
                 };
                 if DisplayConfigGetDeviceInfo(&mut source.header) != ERROR_SUCCESS.0 as i32 {
-                    continue;
+                    return None;
                 }
                 wide(&source.viewGdiDeviceName)
             };
-            if gdi_name.is_empty() || out.iter().any(|d| d.gdi_name == gdi_name) {
+            if gdi_name.is_empty() {
+                return None;
+            }
+            if out.iter().any(|d| d.gdi_name == gdi_name) {
                 // A cloned (duplicated) display: the first target names the source.
                 continue;
             }
@@ -170,21 +226,23 @@ mod windows_impl {
                     },
                     ..Default::default()
                 };
-                if DisplayConfigGetDeviceInfo(&mut target.header) == ERROR_SUCCESS.0 as i32 {
-                    (
-                        wide(&target.monitorDevicePath),
-                        wide(&target.monitorFriendlyDeviceName),
-                    )
-                } else {
-                    (String::new(), String::new())
+                if DisplayConfigGetDeviceInfo(&mut target.header) != ERROR_SUCCESS.0 as i32 {
+                    return None;
                 }
+                (
+                    wide(&target.monitorDevicePath),
+                    wide(&target.monitorFriendlyDeviceName),
+                )
             };
-            let stable_id =
-                stable_id_from_device_path(&device_path).unwrap_or_else(|| gdi_name.clone());
-            // Two identical panels on the same connector type can never share a path (the UID
-            // differs), but keep ids unique if a driver ever reports one twice.
+            let stable_id = stable_id_from_device_path(&device_path)?;
+            // Two identical panels share the panel base id; only then disambiguate
+            // with the port-volatile tail of the path (instance/UID), and only as a
+            // last resort the volatile GDI name, so ids stay unique in this session.
             let stable_id = if out.iter().any(|d| d.stable_id == stable_id) {
-                gdi_name.clone()
+                let tiebreak = super::volatile_device_path_suffix(&device_path)
+                    .map(|suffix| format!("{stable_id}#{suffix}"))
+                    .filter(|c| !out.iter().any(|d| d.stable_id == *c));
+                tiebreak.unwrap_or_else(|| gdi_name.clone())
             } else {
                 stable_id
             };
@@ -195,7 +253,7 @@ mod windows_impl {
                 friendly_name: (!friendly.is_empty()).then_some(friendly),
             });
         }
-        out
+        Some(out)
     }
 
     fn active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
@@ -240,16 +298,34 @@ mod tests {
 
     #[test]
     fn device_path_becomes_a_short_stable_id() {
+        // Only the panel-identifying EDID PnP segment survives: the instance/UID
+        // tail encodes the port/dock and changes when the panel moves.
         assert_eq!(
             stable_id_from_device_path(
                 r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
             )
             .as_deref(),
-            Some("DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352")
+            Some("DISPLAY#DEL41B8")
         );
         assert_eq!(
             stable_id_from_device_path(r"DISPLAY#GSM5B7F#4&2b0d4c&0&UID256").as_deref(),
-            Some("DISPLAY#GSM5B7F#4&2b0d4c&0&UID256")
+            Some("DISPLAY#GSM5B7F")
+        );
+        // The same panel on a different port yields the same stable id; the volatile
+        // tail is kept separately for tiebreaking identical panels.
+        assert_eq!(
+            stable_id_from_device_path(
+                r"\\?\DISPLAY#DEL41B8#4&99&0&UID8192#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some("DISPLAY#DEL41B8")
+        );
+        assert_eq!(
+            volatile_device_path_suffix(
+                r"\\?\DISPLAY#DEL41B8#5&1d5ab3f3&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some("5&1d5ab3f3&0&UID4352")
         );
         assert_eq!(stable_id_from_device_path(""), None);
         assert_eq!(stable_id_from_device_path(r"\\?\"), None);

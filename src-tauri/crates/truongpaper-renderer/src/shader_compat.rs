@@ -54,6 +54,11 @@ pub fn fixup_hlsl_source(body: &str) -> String {
 
     let mut depth = 0i32;
     let mut conditionals = 0i32;
+    // Names turned into `#define`s by this pass (`const float k = ...` at global scope, the
+    // unsized-array alias below). A later `const` initializer mentioning one expands to the
+    // same non-constant expression, so it must be treated as non-constant too even though
+    // the token itself is neither a uniform nor `g_*`.
+    let mut macro_converted: HashSet<String> = HashSet::new();
     for line in body.lines() {
         let trimmed = line.trim_start();
         // A stray `#endif` / `#else` (the shader author's typo) is ignored by Wallpaper Engine.
@@ -70,6 +75,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         let mut l = line.to_string();
         if let Some(c) = re!(r"^(\s*)float\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;").captures(&l.clone())
         {
+            macro_converted.insert(c[2].to_string());
             l = format!("{}#define {} {}", &c[1], &c[2], &c[3]);
         } else if let Some(c) =
             re!(r"^(\s*#\s*define\s+\w+\s+[-+]?[0-9.]+f?)\s*;(.*)$").captures(&l.clone())
@@ -83,11 +89,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             re!(r"^(\s*)const\s+(\w+)\s+(\w+)\s*=\s*(.+?)\s*;\s*(?://.*)?$").captures(&l.clone())
         {
             let (indent, ty, name, rhs) = (&c[1], &c[2], &c[3], &c[4]);
-            if !is_constant_initializer(rhs, &uniforms) {
+            if !is_constant_initializer(rhs, &uniforms, &macro_converted) {
                 // GLSL (and naga) only allow constant expressions here; HLSL does not mind.
                 // A global becomes a macro so every function sees the value; a local loses
                 // its `const`.
                 l = if depth == 0 {
+                    macro_converted.insert(name.to_string());
                     format!("{indent}#define {name} ({rhs})")
                 } else {
                     format!("{indent}{ty} {name} = {rhs};")
@@ -106,20 +113,18 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 })
                 .into_owned();
         }
-        if let Some(c) =
-            re!(r"^(\s*)(\w+)\s*(\*=|\+=|-=)\s*([^;?]*(?:<|>|==|!=|&&|\|\|)[^;?]*);(.*)$")
-                .captures(&l.clone())
-        {
-            // `bar *= a > 0.0 && b < 1.0;` multiplies by a bool in HLSL.
-            if !c[4].trim_start().starts_with("float(") {
-                l = format!(
-                    "{}{} {} float({});{}",
-                    &c[1],
-                    &c[2],
-                    &c[3],
-                    c[4].trim(),
-                    &c[5]
-                );
+        if let Some(c) = re!(r"^(\s*)(\w+)\s*(\*=|\+=|-=)\s*(.+?)\s*;(.*)$").captures(&l.clone()) {
+            // `bar *= a > 0.0 && b < 1.0;` multiplies by a bool in HLSL. Only the
+            // comparison subexpression is wrapped: wrapping the whole RHS turns a vec2
+            // ternary/arithmetic RHS into `float(vec2)`, which collapses the value.
+            if re!(r"<|>|==|!=|&&|\|\|").is_match(&c[4]) {
+                let wrapped = wrap_compound_rhs(&c[4]);
+                if wrapped != c[4].trim() {
+                    l = format!("{}{} {} {};", &c[1], &c[2], &c[3], wrapped);
+                    if !c[5].trim().is_empty() {
+                        l.push_str(&c[5]);
+                    }
+                }
             }
         }
         if !l.trim_start().starts_with('#') {
@@ -178,6 +183,9 @@ fn prune_unused_blend_helpers(lines: &mut Vec<String>) {
 fn type_width(ty: &str) -> usize {
     match ty {
         "float" | "int" | "uint" | "bool" => 1,
+        // Matrices have no vector width: the trailing digit is their dimension, and
+        // recording e.g. `mat4` as width 4 made truncation append swizzles to matrices.
+        t if t.starts_with("mat") => 0,
         t if t.ends_with(|c: char| c.is_ascii_digit()) => t[t.len() - 1..].parse().unwrap_or(0),
         _ => 0,
     }
@@ -270,7 +278,7 @@ fn uniform_names(body: &str) -> HashSet<String> {
 /// `cond ? a : b` where `cond` is a bare identifier: HLSL accepts a float or int condition, GLSL
 /// needs a bool, so `outside ? a : b` becomes `bool(outside) ? a : b`.
 fn ternary_condition_bool(line: &str, bools: &HashSet<String>) -> String {
-    let ternary = re!(r"(^\s*|[=(,:?]\s*|\breturn\s+|&&\s*|\|\|\s*)([A-Za-z_]\w*)(\s*\?)");
+    let ternary = re!(r"(^\s*|[=(,:?\[]\s*|\breturn\s+|&&\s*|\|\|\s*)([A-Za-z_]\w*)(\s*\?)");
     ternary
         .replace_all(line, |c: &regex::Captures| {
             let name = &c[2];
@@ -304,15 +312,41 @@ fn for_loop_int_bounds(line: &str) -> String {
             format!("int({e})")
         }
     };
+    // The bound capture runs to the next `;`, so a compound condition
+    // (`i <= radius && flag`) would swallow `&& flag` into the `int(...)` cast. Split the
+    // bound at the first top-level `&&`/`||` and keep the rest of the condition intact.
+    let (bound, tail) = match top_level_logical_split(&c[6]) {
+        Some(at) => (c[6][..at].trim_end(), format!(" {};{}", &c[6][at..], &c[7])),
+        None => (c[6].trim(), format!(";{}", &c[7])),
+    };
     format!(
-        "{}{}; {} {} {};{}",
+        "{}{}; {} {} {}{}",
         &c[1],
         wrap(&c[3]),
         &c[4],
         &c[5],
-        wrap(&c[6]),
-        &c[7]
+        wrap(bound),
+        tail
     )
+}
+
+/// Byte index of the first top-level `&&`/`||` in `s` (not nested in brackets), if any.
+fn top_level_logical_split(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'&' | b'|' if depth <= 0 && i + 1 < bytes.len() && bytes[i + 1] == bytes[i] => {
+                return Some(i);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// HLSL converts a float to bool for `!x`; GLSL requires a bool operand. In value positions
@@ -336,6 +370,10 @@ fn negate_non_bool(line: &str) -> String {
         let before = line[..whole.start()].trim_end();
         let value_context = !bool_decl
             && (before.ends_with([',', '?', ':', '*', '+', '/', '-', '='])
+                // `a == !h` / `a != !h`: the trailing `=` belongs to the comparison, so
+                // this is a condition context, not an assignment/value context.
+                && !before.ends_with("==")
+                && !before.ends_with("!=")
                 && !before.ends_with("&&")
                 && !before.ends_with("||")
                 || (before.ends_with('(')
@@ -624,37 +662,162 @@ pub fn localize_fragment_varyings(vert: &str, frag: &str) -> String {
     };
     // The writable copies must be declared before every function that uses them, not
     // just before `main`: helper functions above `main` reference the locals too.
-    // Insert them right after a leading `#version` line (which must stay first).
-    let globals_at = if result.starts_with("#version") {
-        result.find('\n').map(|i| i + 1).unwrap_or(0)
-    } else {
-        0
-    };
+    // Insert them after the leading directive block (`#version` must stay first, and the
+    // preamble's `#define float2 vec2` aliases must precede a `float2 tp_local_...;`
+    // declaration), i.e. prefix slice, then globals, then the rest of the source.
+    let mut globals_at = 0usize;
+    for line in result.split_inclusive('\n') {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("precision ") {
+            globals_at += line.len();
+        } else {
+            break;
+        }
+    }
+    let globals_at = globals_at.min(at);
     format!(
-        "{globals}{}{}{init}{}",
-        &result[..globals_at.min(at)],
-        &result[globals_at.min(at)..at],
+        "{}{globals}{}{init}{}",
+        &result[..globals_at],
+        &result[globals_at..at],
         &result[at..]
     )
 }
 
 /// Whether a `const` initializer is a constant expression: no uniform and no function call other
 /// than type constructors.
-fn is_constant_initializer(rhs: &str, uniforms: &HashSet<String>) -> bool {
+fn is_constant_initializer(
+    rhs: &str,
+    uniforms: &HashSet<String>,
+    macro_converted: &HashSet<String>,
+) -> bool {
     const CONSTRUCTORS: &[&str] = &[
         "float", "int", "uint", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "mat2",
         "mat3", "mat4", "float2", "float3", "float4", "int2", "int3", "int4", "CAST2", "CAST3",
         "CAST4",
     ];
-    if re!(r"\w+")
-        .find_iter(rhs)
-        .any(|m| m.as_str().starts_with("g_") || uniforms.contains(m.as_str()))
-    {
+    if re!(r"\w+").find_iter(rhs).any(|m| {
+        m.as_str().starts_with("g_")
+            || uniforms.contains(m.as_str())
+            || macro_converted.contains(m.as_str())
+    }) {
         return false;
     }
     re!(r"(\w+)\s*\(")
         .captures_iter(rhs)
         .all(|c| CONSTRUCTORS.contains(&&c[1]))
+}
+
+/// Whether `s` contains a comparison or logical operator at bracket depth 0.
+fn has_top_level_comparison(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'<' | b'>' | b'&' | b'|' if depth <= 0 => return true,
+            b'=' | b'!' if depth <= 0 && i + 1 < b.len() && b[i + 1] == b'=' => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Byte index of the `)` matching the `(` at `open`, if any.
+fn matching_close_paren(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, c) in s.char_indices().skip_while(|&(i, _)| i < open) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The RHS of a compound assignment with its bool/comparison subexpression converted to
+/// float, and nothing else touched: a ternary wraps only its condition, a root-level
+/// comparison/logical wraps whole, and comparisons nested in grouping parens under an
+/// arithmetic root wrap in place (`float(a < b) * vec` stays a vec).
+fn wrap_compound_rhs(rhs: &str) -> String {
+    let rhs = rhs.trim();
+    if rhs.is_empty() {
+        return rhs.to_string();
+    }
+    // Ternary: wrap the condition (before the top-level `?`) only.
+    let mut depth = 0i32;
+    let mut question = None;
+    for (i, c) in rhs.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '?' if depth <= 0 => {
+                question = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if let Some(qi) = question {
+        let cond = rhs[..qi].trim();
+        if !has_top_level_comparison(cond) && !call_spans_whole_expression(cond) {
+            return rhs.to_string();
+        }
+        if cond.starts_with("float(") && call_spans_whole_expression(cond) {
+            return rhs.to_string();
+        }
+        let inner = if call_spans_whole_expression(cond) && cond.starts_with('(') {
+            cond[1..cond.len() - 1].trim()
+        } else {
+            cond
+        };
+        if !has_top_level_comparison(inner) {
+            // `(a < b)` with the comparison inside the parens.
+            if !(call_spans_whole_expression(cond) && has_top_level_comparison(cond)) {
+                return rhs.to_string();
+            }
+        }
+        return format!("float({inner}) {}", &rhs[qi..]);
+    }
+    if has_top_level_comparison(rhs) {
+        if rhs.starts_with("float(") && call_spans_whole_expression(rhs) {
+            return rhs.to_string();
+        }
+        return format!("float({rhs})");
+    }
+    // Comparisons only inside grouping parens: wrap those groups (not call arguments).
+    let bytes = rhs.as_bytes();
+    let mut out = String::with_capacity(rhs.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            let prev = rhs[..i].trim_end().chars().next_back();
+            let is_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+            if !is_call {
+                if let Some(close) = matching_close_paren(rhs, i) {
+                    let inner = &rhs[i + 1..close];
+                    if has_top_level_comparison(inner) && !inner.trim_start().starts_with("float(")
+                    {
+                        out.push_str(&format!("float({})", inner.trim()));
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch_len = rhs[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&rhs[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 /// `(a < b) * x` / `x * (a < b)` -> `float(a < b) * x`; HLSL converts the bool implicitly.
@@ -698,10 +861,15 @@ pub fn lax_builtin_overloads(source: &str) -> String {
     let mut defs = String::new();
     let mut routes = String::new();
     for &(name, arity) in FUNCTIONS {
-        let called = Regex::new(&format!(r"\b{name}\s*\("))
-            .map(|r| r.is_match(source))
-            .unwrap_or(false);
-        if !called {
+        let called = |spell: &str| {
+            Regex::new(&format!(r"\b{spell}\s*\("))
+                .map(|r| r.is_match(source))
+                .unwrap_or(false)
+        };
+        // `lerp` is the HLSL spelling of `mix` (the preamble aliases it), so a shader
+        // that only calls `lerp(...)` still needs the `tp_mix` overload set.
+        let lerp_called = name == "mix" && called("lerp");
+        if !called(name) && !lerp_called {
             continue;
         }
         let tp = format!("tp_{name}");
@@ -735,6 +903,9 @@ pub fn lax_builtin_overloads(source: &str) -> String {
             ));
         }
         routes.push_str(&format!("#undef {name}\n#define {name} {tp}\n"));
+        if lerp_called {
+            routes.push_str(&format!("#undef lerp\n#define lerp {tp}\n"));
+        }
     }
     format!("{defs}{routes}")
 }
@@ -774,6 +945,87 @@ mod tests {
             for_loop_int_bounds("for (int i = 0; i < 8; i++) {"),
             "for (int i = 0; i < 8; i++) {"
         );
+    }
+
+    #[test]
+    fn for_loop_bound_stops_at_logical_operators() {
+        assert_eq!(
+            for_loop_int_bounds("for (int i = 0; i <= radius && flag; i++) {"),
+            "for (int i = 0; i <= int(radius) && flag; i++) {"
+        );
+        assert_eq!(
+            for_loop_int_bounds("for (int i = -r; i < limit || done; i++) {"),
+            "for (int i = int(-r); i < int(limit) || done; i++) {"
+        );
+    }
+
+    #[test]
+    fn const_depending_on_a_macro_converted_const_becomes_a_macro() {
+        let out = fixup_hlsl_source(
+            "uniform float u_strength;\nconst float k = -u_strength * 0.1;\nconst float inv = 1.0 / k;\n",
+        );
+        assert!(out.contains("#define k (-u_strength * 0.1)"), "{out}");
+        assert!(out.contains("#define inv (1.0 / k)"), "{out}");
+        assert!(!out.contains("const float inv"), "{out}");
+    }
+
+    #[test]
+    fn matrices_have_no_vector_width() {
+        assert_eq!(type_width("mat4"), 0);
+        assert_eq!(type_width("mat2"), 0);
+        assert_eq!(type_width("vec4"), 4);
+        assert_eq!(type_width("ivec3"), 3);
+    }
+
+    #[test]
+    fn compound_assignment_wraps_only_the_comparison_subexpression() {
+        let out = fixup_hlsl_source(
+            "v *= x > 0.0 ? vec2(1.0) : vec2(0.0);\nw *= (a < b) * vec2(2.0);\nbar *= x > 0.0 && x < 1.0;\n",
+        );
+        assert!(
+            out.contains("v *= float(x > 0.0) ? vec2(1.0) : vec2(0.0);"),
+            "{out}"
+        );
+        assert!(out.contains("w *= float(a < b) * vec2(2.0);"), "{out}");
+        assert!(out.contains("bar *= float(x > 0.0 && x < 1.0);"), "{out}");
+    }
+
+    #[test]
+    fn negation_after_equality_is_a_condition_not_a_value() {
+        let out = fixup_hlsl_source("x = a == !h;\ny = b != !h;\n");
+        assert!(out.contains("a == !bool(h)"), "{out}");
+        assert!(out.contains("b != !bool(h)"), "{out}");
+    }
+
+    #[test]
+    fn ternary_after_index_open_bracket_gets_a_bool() {
+        let bools: HashSet<String> = HashSet::new();
+        assert_eq!(
+            ternary_condition_bool("x = arr[flag ? 0 : 1];", &bools),
+            "x = arr[bool(flag) ? 0 : 1];"
+        );
+    }
+
+    #[test]
+    fn localized_globals_come_after_version_and_alias_defines() {
+        let frag = "#version 330\n#define float2 vec2\nvarying float2 v_TexCoord;\nvoid main() {\n\tv_TexCoord.y = 1.0;\n}\n";
+        let out = localize_fragment_varyings("", frag);
+        let version_at = out.find("#version 330").expect("version");
+        let define_at = out.find("#define float2 vec2").expect("alias define");
+        let global_at = out.find("float2 tp_local_v_TexCoord;").expect("global");
+        assert!(version_at < define_at && define_at < global_at, "{out}");
+        assert!(out.starts_with("#version 330\n"), "{out}");
+    }
+
+    #[test]
+    fn lerp_calls_generate_mix_overloads() {
+        let out = lax_builtin_overloads("x = lerp(a, b, t);");
+        assert!(
+            out.contains("vec3 tp_mix(vec4 a0, vec3 a1, float a2)"),
+            "{out}"
+        );
+        assert!(out.contains("#define mix tp_mix"), "{out}");
+        assert!(out.contains("#define lerp tp_mix"), "{out}");
     }
 
     #[test]

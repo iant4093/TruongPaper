@@ -4,7 +4,7 @@
 //! worker and releases its capture backend. Demand starts a fresh worker on resume.
 
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use truongpaper_audio::AudioSpectrumFrame;
 
@@ -55,6 +55,12 @@ pub fn set_tick_hz(hz: f32) {
 
 static BRIDGE: Mutex<Option<AudioBridge>> = parking_lot::const_mutex(None);
 
+/// Bumped on every [`set_demand`] call. A `Some` caller that started its worker outside the
+/// lock only publishes when its sequence is still the latest demand: a concurrent `None`
+/// (demand withdrawn) or a newer `Some` bumped the counter while the start was in flight, so
+/// the stale bridge is dropped instead of resurrecting demand nobody wants any more.
+static DEMAND_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn start() -> Option<AudioBridge> {
     let all_paused = Arc::new(AtomicBool::new(false));
     let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
@@ -95,12 +101,14 @@ pub fn sensitivity_gain(sensitivity: f32) -> f32 {
 pub fn set_demand(demand: Option<f32>) {
     match demand {
         Some(sensitivity) => {
+            let seq = DEMAND_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
             let gain = sensitivity_gain(sensitivity).to_bits();
             let running = {
                 let current = BRIDGE.lock();
                 current.as_ref().map(|bridge| {
                     bridge.gain.store(gain, Ordering::Relaxed);
                     bridge.all_paused.store(false, Ordering::Relaxed);
+                    bridge._worker.resume();
                 })
             };
             if running.is_some() {
@@ -110,9 +118,22 @@ pub fn set_demand(demand: Option<f32>) {
                 return;
             };
             bridge.gain.store(gain, Ordering::Relaxed);
+            // Publish only if this demand is still the latest one: a concurrent `None` (or a
+            // `Some` that started its own worker) bumped `DEMAND_SEQ` while `start` ran
+            // outside the lock, and publishing unconditionally would resurrect withdrawn
+            // demand. When a winner already holds the slot and this call is still the latest
+            // demand, re-apply this call's gain (and the resume) to the winner before
+            // dropping our duplicate, so the loser's sensitivity is not lost.
             let loser = {
                 let mut current = BRIDGE.lock();
-                if current.is_none() {
+                if DEMAND_SEQ.load(Ordering::Acquire) != seq {
+                    Some(bridge)
+                } else if let Some(winner) = current.as_ref() {
+                    winner.gain.store(gain, Ordering::Relaxed);
+                    winner.all_paused.store(false, Ordering::Relaxed);
+                    winner._worker.resume();
+                    Some(bridge)
+                } else {
                     // Re-apply the requested tick under the lock: `start` read it before this
                     // point, and `set_tick_hz` only swaps it while holding `BRIDGE`, so this
                     // read is the latest one (no lost tick update).
@@ -121,14 +142,15 @@ pub fn set_demand(demand: Option<f32>) {
                         .set_tick_hz(f32::from_bits(TICK_HZ.load(Ordering::Relaxed)));
                     *current = Some(bridge);
                     None
-                } else {
-                    Some(bridge)
                 }
             };
-            // A concurrent caller won the race: stop our duplicate outside the lock.
+            // A concurrent caller won the race (or demand moved on): stop our duplicate
+            // outside the lock.
             drop(loser);
         }
         None => {
+            // Bump first, so a worker start already in flight fails its publish check.
+            DEMAND_SEQ.fetch_add(1, Ordering::AcqRel);
             let old = BRIDGE.lock().take();
             drop(old);
         }

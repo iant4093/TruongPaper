@@ -274,6 +274,13 @@ globalThis.__WEColor = {
     hsv2hex(c) { return globalThis.__WEColor.rgb2hex(globalThis.__WEColor.hsv2rgb(c)); },
 };
 (function () {
+    // Host capability token: Rust sets `__hostTokenTmp` immediately before evaluating
+    // this bootstrap (and the runtime), then it is deleted here and lives only in JS
+    // closures. Host-internal entry points below require it, so script code — which
+    // can see the function names but never the token — cannot call them to spoof blame
+    // or disable other slots.
+    const __tk = globalThis.__hostTokenTmp;
+    delete globalThis.__hostTokenTmp;
     const store = {};
     globalThis.localStorage = {
         get(k) { return store[k]; },
@@ -294,19 +301,37 @@ globalThis.__WEColor = {
     // getter below but writes are ignored, so a script cannot spoof overrun blame onto
     // another slot (or a fake one) by assigning `__curSlot`.
     let curSlot = undefined;
+    // Last slot that ran (kept even after clearing): drained promise continuations and
+    // host-side input/collect reads are attributed to it when no slot is current.
+    let lastSlot = undefined;
     Object.defineProperty(globalThis, '__curSlot', {
         get() { return curSlot; },
         set() {},
         configurable: false,
         enumerable: true,
     });
-    const setCurSlot = (v) => { curSlot = v; };
+    Object.defineProperty(globalThis, '__lastSlot', {
+        get() { return lastSlot; },
+        set() {},
+        configurable: false,
+        enumerable: false,
+    });
+    const setCurSlot = (v) => { curSlot = v; if (v !== undefined) lastSlot = v; };
     Object.defineProperty(globalThis, '__setCurSlot', {
-        value: setCurSlot, writable: false, configurable: false, enumerable: true,
+        value: (tk, v) => { if (tk === __tk) setCurSlot(v); },
+        writable: false, configurable: false, enumerable: false,
     });
     Object.defineProperty(globalThis, '__timersOffAdd', {
-        value: (k) => { timersOff.add(k); }, writable: false, configurable: false, enumerable: true,
+        value: (tk, k) => { if (tk === __tk) timersOff.add(k); },
+        writable: false, configurable: false, enumerable: false,
     });
+    // Descriptor-safe slot property read (no getters/Proxy traps): used wherever the
+    // host touches script-visible slot objects before attribution is established.
+    const ownSlot = (o, k) => {
+        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
+        const d = Object.getOwnPropertyDescriptor(o, k);
+        return d !== undefined && 'value' in d ? d.value : undefined;
+    };
     const safeStr = __tpSafeStr;
     let nextTimer = 1;
     const addTimer = (fn, ms, repeat) => {
@@ -326,7 +351,8 @@ globalThis.__WEColor = {
     globalThis.engine.clearInterval = clear;
     // Returns [slowSlots, failedSlots] so the host breaker can count timer misbehavior
     // against the owning slot instead of letting it stall every frame unattributed.
-    globalThis.__fireTimers = function () {
+    globalThis.__fireTimers = function (tk, keys) {
+        if (tk !== __tk) return [[], []];
         const slow = [], failed = [];
         const now = globalThis.engine.runtime;
         for (const [id, t] of [...timers]) {
@@ -334,8 +360,10 @@ globalThis.__WEColor = {
             // The script that set it was disabled for hanging or being slow: its timers stop
             // too. (A script disabled for throwing keeps them: they may still drive its layer.)
             if (t.slot !== undefined && timersOff.has(t.slot)) { timers.delete(id); continue; }
+            // Timers attributed to a slot Rust never registered are dropped, not fired.
+            if (t.slot !== undefined && Array.isArray(keys) && !keys.includes(t.slot)) { timers.delete(id); continue; }
             if (t.repeat) t.due = now + Math.max(t.delay, 0.001); else timers.delete(id);
-            curSlot = t.slot;
+            setCurSlot(t.slot);
             const started = __now();
             try { t.fn(); } catch (e) { failed.push(t.slot); __log('error', `[timer] ${safeStr(e)}`); }
             finally { curSlot = undefined; }
@@ -345,15 +373,22 @@ globalThis.__WEColor = {
     };
     // Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
     // must not take down the others. Returns [slowSlots, failedSlots] (see __fireTimers).
-    globalThis.__callAll = function (fname, arg) {
+    globalThis.__callAll = function (tk, fname, arg, keys) {
+        if (tk !== __tk) return [[], []];
         const outer = curSlot;
         const slow = [], failed = [];
-        for (const [k, slot] of Object.entries(globalThis.__scripts)) {
-            if (slot.disabled) continue;
-            curSlot = k;
+        // Iterate Rust's registered-slot snapshot, never a live enumeration of
+        // `__scripts` (script-added ghost entries must not absorb blame or run).
+        for (const k of keys || []) {
+            // Attribute BEFORE touching the slot object: a hanging getter/trap on
+            // `disabled`/`exports` then blames this slot, not the previous one.
+            setCurSlot(k);
+            const slot = ownSlot(globalThis.__scripts, k);
+            if (!slot || ownSlot(slot, 'disabled') === true) { curSlot = outer; continue; }
             const started = __now();
             try {
-                const f = slot.exports?.[fname];
+                const exports = ownSlot(slot, 'exports');
+                const f = exports ? ownSlot(exports, fname) : undefined;
                 if (typeof f !== 'function') continue;
                 f(arg);
             } catch (e) {
@@ -494,6 +529,29 @@ globalThis.__layerStubs = function () {
 pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
 (function () {
     const g = globalThis;
+    // Host capability token (see bootstrap): closure-only after this capture.
+    const __tk = g.__hostTokenTmp;
+    delete g.__hostTokenTmp;
+    // Breaker thresholds are closure-private: scripts can read them through the
+    // getters but writes are ignored, so they cannot raise __slowMs/__errFrames to
+    // evade the breaker or lower them to weaponize it against other slots. Rust
+    // adjusts them (tests) through the token-guarded __setLimits below.
+    let errLogMs = 60000, errDisableMs = 3000, errFrames = 60, slowMs = 100;
+    for (const [name, get] of [
+        ['__errLogMs', () => errLogMs], ['__errDisableMs', () => errDisableMs],
+        ['__errFrames', () => errFrames], ['__slowMs', () => slowMs]]) {
+        Object.defineProperty(g, name, { get, set() {}, configurable: false, enumerable: false });
+    }
+    g.__setLimits = function (tk, vals) {
+        if (tk !== __tk || !vals) return;
+        if (typeof vals.errLogMs === 'number' && Number.isFinite(vals.errLogMs)) errLogMs = vals.errLogMs;
+        if (typeof vals.errDisableMs === 'number' && Number.isFinite(vals.errDisableMs)) errDisableMs = vals.errDisableMs;
+        if (typeof vals.errFrames === 'number' && Number.isFinite(vals.errFrames)) errFrames = vals.errFrames;
+        if (typeof vals.slowMs === 'number' && Number.isFinite(vals.slowMs)) slowMs = vals.slowMs;
+    };
+    // Tombstones that do not depend on mutating script-visible slot objects (a script
+    // can freeze its slot): membership here is authoritative for skipping handlers.
+    const disabledSet = new Set();
     // Canonical host objects captured at init: a script replacing `globalThis.engine` /
     // `input` / `__audioBuffers` afterwards cannot redirect the per-frame writes below.
     const engineObj = g.engine, inputObj = g.input, audioBuffersObj = g.__audioBuffers;
@@ -536,16 +594,29 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         for (let i = 0; i < 16; i++) sn.a[i] = tmp[i];
         sn.text = textOf(l);
     };
-    // Appends every layer whose state differs from the last exchanged one.
-    const collect = (nums, strs) => {
+    // Appends every layer whose state differs from the last exchanged one. `keys` is
+    // Rust's registered-slot snapshot: a layer's owning slot (by `thisLayer` identity,
+    // else the `<layer>/…` slot-key prefix) is made current before the layer is read,
+    // so a hanging getter/Proxy trap during `own()` blames the owner, not nobody.
+    const collect = (nums, strs, keys) => {
+        const owners = new Map();
+        for (const sk of keys || []) {
+            const slot = own(g.__scripts, sk);
+            const tl = slot ? own(slot, 'thisLayer') : undefined;
+            if (tl && (typeof tl === 'object' || typeof tl === 'function')) owners.set(tl, sk);
+        }
         for (const k in g.__layers) {
             const l = g.__layers[k];
+            const owner = owners.get(l)
+                ?? (keys || []).find((sk) => sk.startsWith(k + '/'));
+            if (owner !== undefined) g.__setCurSlot(__tk, owner);
             // Name from the enumeration key (own string `name` override only): reading
             // `l.name` directly could invoke a script getter/toString after the slot loop.
             const rawName = own(l, 'name');
             const name = typeof rawName === 'string' ? rawName : k;
             readLayer(l, tmp);
             const text = textOf(l);
+            if (owner !== undefined) g.__setCurSlot(__tk, undefined);
             let sn = snaps.get(name);
             if (sn !== undefined && sn.text === text) {
                 let same = true;
@@ -558,7 +629,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             strs.push(name, text);
         }
     };
-    g.__collectLayers = function () { const nums = [], strs = []; collect(nums, strs); return [nums, strs]; };
+    g.__collectLayers = function (tk, keys) {
+        if (tk !== __tk) return [[], []];
+        const nums = [], strs = []; collect(nums, strs, keys); return [nums, strs];
+    };
     // Host -> script: writes packed layer states into the existing layer objects. Fields are
     // replaced as own data properties (defineProperty), never by assignment, so a setter a
     // script installed on its layer object is bypassed instead of invoked by the host sync.
@@ -604,7 +678,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const RES = [16, 32, 64];
     // p = [dt, runtime, cursorWorldX, cursorWorldY, hasInput, screenX, screenY, leftDown,
     //      timeOfDay (<0: local clock), ...left64, ...right64]
-    g.__step = function (p) {
+    g.__step = function (tk, p, keys) {
+        if (tk !== __tk) return [[], [], [], [], []];
         PENDING.length = 0;
         const e = engineObj, inp = inputObj;
         const dt = Math.min(Math.max(p[0] || 0, 0), 0.1);
@@ -613,7 +688,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             const now = __now();
             let s = ERR.get(k);
             if (!s) { s = { frames: 0, stepped: 0, logAt: now, n: 0 }; ERR.set(k, s); __log('error', `[${k}] update: ${safeStr(err)}`); }
-            else if (now - s.logAt >= g.__errLogMs) {
+            else if (now - s.logAt >= errLogMs) {
                 s.logAt = now;
                 __log('error', `[${k}] update: ${safeStr(err)} (${s.n} more failures since the last report)`);
                 s.n = 0;
@@ -623,32 +698,37 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             // sleep or a render-thread stall must not count towards the limit.
             s.frames++;
             s.stepped += dt;
-            if (s.frames >= g.__errFrames && s.stepped * 1000 >= g.__errDisableMs) failed.push(k);
+            if (s.frames >= errFrames && s.stepped * 1000 >= errDisableMs) failed.push(k);
         };
         // Pre-slot setup uses the captured canonical objects; a script that replaced
         // `engine`/`input`/audio buffers or broke a field (null cursor position, proxy
         // buffer) is repaired here instead of aborting every frame unattributed.
+        // Writes go through defineProperty (setters bypassed) with the last-running
+        // slot current, so a hanging setter/Proxy trap blames that slot (and the
+        // frame-budget interrupt in Rust records the strike) instead of escaping.
         try {
-            e.frametime = p[0]; e.runtime = p[1];
+            const inputOwner = g.__lastSlot;
+            if (inputOwner !== undefined) g.__setCurSlot(__tk, inputOwner);
+            setField(e, 'frametime', p[0]); setField(e, 'runtime', p[1]);
             if (p[4] !== 0) {
-                const sp = inp.cursorScreenPosition; sp.x = p[5]; sp.y = p[6];
-                inp.cursorLeftDown = p[7] !== 0;
+                const sp = inp.cursorScreenPosition; setField(sp, 'x', p[5]); setField(sp, 'y', p[6]);
+                setField(inp, 'cursorLeftDown', p[7] !== 0);
                 let t = p[8];
                 if (t < 0) {
                     const d = new Date();
                     t = (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
                 }
-                e.timeOfDay = t;
+                setField(e, 'timeOfDay', t);
             }
-            const timerResult = g.__fireTimers() || [[], []];
+            const timerResult = g.__fireTimers(__tk, keys) || [[], []];
             for (const k of timerResult[0]) slow.push(k);
-            for (const k of timerResult[1]) if (k !== undefined) noteErr(k, 'timer threw');
+            for (const k of timerResult[1] || []) if (k !== undefined) noteErr(k, 'timer threw');
             let w = inp.cursorWorldPosition;
             if (!w || typeof w !== 'object') {
                 w = new Vec3(0, 0, 0);
                 Object.defineProperty(inp, 'cursorWorldPosition', { value: w, writable: true, configurable: true, enumerable: true });
             }
-            w.x = p[2]; w.y = p[3];
+            setField(w, 'x', p[2]); setField(w, 'y', p[3]);
             for (const res of RES) {
                 const stride = 64 / res, buf = audioBuffersObj[res];
                 if (!buf || !buf.left || !buf.right || !buf.average) continue;
@@ -660,83 +740,119 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         } catch (err) {
             __log('error', `[host] input setup failed: ${safeStr(err)}`);
         }
+        g.__setCurSlot(__tk, undefined);
         let t = __now();
-        for (const k in g.__scripts) {
-            const slot = g.__scripts[k];
-            if (slot.disabled) continue;
-            g.__setCurSlot(k);
+        // Rust's registered-slot snapshot, never live `__scripts` enumeration: entries
+        // a script added there are ghosts and neither run nor absorb blame.
+        for (const k of keys || []) {
+            // Attribute BEFORE touching the slot: a hanging getter/trap on
+            // `disabled`/`exports` then counts against this slot.
+            g.__setCurSlot(__tk, k);
+            const slot = own(g.__scripts, k);
+            if (!slot || own(slot, 'disabled') === true || disabledSet.has(k)) continue;
             // Everything a script can influence (exports lookup, update call, result
             // stringification) is inside the per-slot try: a throwing toString/getter on
             // the returned value counts against THIS slot and never aborts the frame.
             let str = LAST.get(k) || '';
             try {
-                if (typeof slot.exports.update === 'function') {
-                    const next = slot.exports.update(slot.currentValue);
-                    if (next !== undefined) slot.currentValue = next;
+                const exports = own(slot, 'exports');
+                const updateFn = exports ? own(exports, 'update') : undefined;
+                if (typeof updateFn === 'function') {
+                    const next = updateFn.call(exports, own(slot, 'currentValue'));
+                    if (next !== undefined) setField(slot, 'currentValue', next);
                     // A text script may write `thisLayer.text` and return nothing (common clock
                     // scripts). The layer's text is then the property's value; keeping the old
                     // value would put the placeholder ("clock") back over the time.
-                    else if (k.endsWith('/text') && typeof slot.thisLayer?.text === 'string') slot.currentValue = slot.thisLayer.text;
+                    else if (k.endsWith('/text')) {
+                        const tl = own(slot, 'thisLayer');
+                        const tx = tl ? own(tl, 'text') : undefined;
+                        if (typeof tx === 'string') setField(slot, 'currentValue', tx);
+                    }
                     ERR.delete(k);
                 }
-                str = String(slot.currentValue);
+                str = String(own(slot, 'currentValue'));
             } catch (err) {
                 noteErr(k, err);
                 // Keep the slot's last committed value visible (a throwing update does not
                 // retract it); if even that cannot be stringified, keep the last sent text.
-                try { str = String(slot.currentValue); }
+                try { str = String(own(slot, 'currentValue')); }
                 catch { str = LAST.get(k) || ''; }
             }
             // Committed at the end of the frame: see __resetDiff.
             if (LAST.get(k) !== str) { PENDING.push(k, str); out.push(k, str); }
             const n = __now();
-            if (n - t > g.__slowMs) slow.push(k);
+            if (n - t > slowMs) slow.push(k);
             t = n;
         }
-        g.__setCurSlot(undefined);
+        g.__setCurSlot(__tk, undefined);
         const nums = [], strs = [];
-        collect(nums, strs);
+        collect(nums, strs, keys);
         for (let i = 0; i < PENDING.length; i += 2) LAST.set(PENDING[i], PENDING[i + 1]);
         PENDING.length = 0;
         return [out, nums, strs, slow, failed];
     };
     // A frame that failed may have handed out values the host never received: forget what was
     // reported so the next frame sends every slot again.
-    g.__resetDiff = function () { LAST.clear(); PENDING.length = 0; };
-    g.__errLogMs = 60000; g.__errDisableMs = 3000; g.__errFrames = 60; g.__slowMs = 100;
-    g.__disable = function (k, stopTimers) {
-        // Tombstone in place (the registry entry is non-configurable once created, so it
-        // cannot be deleted/replaced): the slot keeps its identity, runs no more handlers,
-        // and Rust verifies `disabled` actually stuck.
-        const s = g.__scripts[k];
-        if (s) { s.exports = {}; s.disabled = true; }
-        LAST.delete(k); ERR.delete(k);
-        if (stopTimers) g.__timersOffAdd(k);
-    };
-    g.__hasHandler = function (name) {
-        for (const k in g.__scripts) {
-            const slot = g.__scripts[k];
-            if (!slot.disabled && typeof slot.exports[name] === 'function') return true;
+    g.__resetDiff = function (tk) { if (tk === __tk) { LAST.clear(); PENDING.length = 0; } };
+    g.__disable = function (tk, k, stopTimers) {
+        if (tk !== __tk) return;
+        // Rust-side tombstone set first: authoritative even if the script froze its
+        // slot object so the in-place mutation below cannot stick.
+        disabledSet.add(k);
+        const s = own(g.__scripts, k);
+        if (s) {
+            try { setField(s, 'exports', {}); } catch {}
+            try { setField(s, 'disabled', true); } catch {}
         }
+        LAST.delete(k); ERR.delete(k);
+        if (stopTimers) g.__timersOffAdd(__tk, k);
+    };
+    g.__reenable = function (tk, k) {
+        if (tk !== __tk) return;
+        disabledSet.delete(k);
+        const s = own(g.__scripts, k);
+        if (s) { try { setField(s, 'disabled', false); } catch {} }
+    };
+    g.__hasHandler = function (tk, name, keys) {
+        for (const k of keys || []) {
+            g.__setCurSlot(__tk, k);
+            const slot = own(g.__scripts, k);
+            if (slot && own(slot, 'disabled') !== true && !disabledSet.has(k)) {
+                const exports = own(slot, 'exports');
+                if (exports && typeof own(exports, name) === 'function') {
+                    g.__setCurSlot(__tk, undefined);
+                    return true;
+                }
+            }
+        }
+        g.__setCurSlot(__tk, undefined);
         return false;
     };
     // mode: 0 keep the button state, 1 pressed, 2 released.
     // Returns __callAll's [slow, failed] when handlers ran, else [[], []].
-    g.__cursor = function (cb, x, y, mode, call) {
-        const w = inputObj.cursorWorldPosition; w.x = x; w.y = y;
-        if (mode === 1) inputObj.cursorLeftDown = true; else if (mode === 2) inputObj.cursorLeftDown = false;
-        if (call) return g.__callAll(cb, { x, y, worldPosition: new Vec3(x, y, 0) });
+    g.__cursor = function (tk, cb, x, y, mode, call, keys) {
+        if (tk !== __tk) return [[], []];
+        const w = inputObj.cursorWorldPosition; setField(w, 'x', x); setField(w, 'y', y);
+        if (mode === 1) setField(inputObj, 'cursorLeftDown', true);
+        else if (mode === 2) setField(inputObj, 'cursorLeftDown', false);
+        if (call) return g.__callAll(__tk, cb, { x, y, worldPosition: new Vec3(x, y, 0) }, keys);
         return [[], []];
     };
     // Lock the host internals (`__*`) only. Public globals (`shared`, `console`, `engine`,
     // `Vec3`, ...) stay writable: real Workshop scripts reassign them at module top level
     // (`shared = shared || {}`, `console = {...}`), which Wallpaper Engine allows.
+    // Token-guarded host entry points are also non-enumerable: scripts reaching them by
+    // name still cannot pass the capability check above.
+    const sensitive = new Set([
+        '__resetDiff', '__callAll', '__fireTimers', '__step', '__collectLayers',
+        '__disable', '__reenable', '__timersOffAdd', '__setCurSlot', '__setLimits',
+        '__hasHandler', '__cursor']);
     for (const n of [
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
-        '__disable', '__timersOffAdd', '__setCurSlot', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
+        '__disable', '__reenable', '__timersOffAdd', '__setCurSlot', '__setLimits', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
         const d = Object.getOwnPropertyDescriptor(g, n);
-        if (d) Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: d.enumerable });
+        if (d) Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
     }
     Object.freeze(g.__WEMath);
     Object.freeze(g.__WEColor);
@@ -1205,6 +1321,15 @@ fn js_num(v: f32) -> String {
     }
 }
 
+/// Formats an f64 as a JS numeric literal (`NaN`/`inf` become `0`).
+fn js_num_f64(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v}")
+    } else {
+        "0".to_string()
+    }
+}
+
 fn js_str(s: &str) -> String {
     // JSON string literals are valid JS string literals.
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
@@ -1254,6 +1379,38 @@ pub struct SceneScriptEngine {
     handlers: Cell<[Option<bool>; 4]>,
     /// Last value of every slot, for the all-slots view of [`Self::step_frame`].
     slot_values: RefCell<HashMap<String, String>>,
+    /// Per-context capability token for the token-guarded host entry points.
+    host_token: String,
+    /// Successfully registered slot keys in registration order: the snapshot Rust
+    /// passes to JS dispatch, so script-added `__scripts` entries never run or absorb
+    /// blame.
+    registered_order: RefCell<Vec<String>>,
+    /// Rust-side tombstones: authoritative even when a script froze its slot object
+    /// so the JS-side `disabled` mutation cannot stick.
+    rust_disabled: RefCell<std::collections::HashSet<String>>,
+}
+
+/// Generates an unguessable-enough per-context host token (two SipHash streams keyed
+/// from entropy/time/pid/counter). It is handed to the bootstrap/runtime JS once at
+/// init and never stored on a script-visible global afterwards.
+fn generate_host_token() -> String {
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    std::process::id().hash(&mut h1);
+    nanos.hash(&mut h1);
+    n.hash(&mut h1);
+    n.hash(&mut h2);
+    (nanos ^ u128::from(n)).hash(&mut h2);
+    std::process::id().hash(&mut h2);
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
 impl SceneScriptEngine {
@@ -1264,6 +1421,8 @@ impl SceneScriptEngine {
         runtime.set_interrupt_handler(Some(Box::new(
             move || matches!(*deadline_for_handler.lock(), Some(d) if Instant::now() > d),
         )));
+        let host_token = generate_host_token();
+        let host_token_for_init = host_token.clone();
 
         context.with(|ctx| -> anyhow::Result<()> {
             let limiter = Mutex::new(LogLimiter::default());
@@ -1293,6 +1452,11 @@ impl SceneScriptEngine {
             ctx.globals()
                 .set("__now", now)
                 .map_err(|e| js_err(&ctx, e))?;
+            // Token handoff: present only for the duration of each host eval below;
+            // the bootstrap/runtime capture it into closures and delete the global.
+            ctx.globals()
+                .set("__hostTokenTmp", host_token_for_init.clone())
+                .map_err(|e| js_err(&ctx, e))?;
             eval_js::<()>(&ctx, SCENESCRIPT_BOOTSTRAP_JS)?;
             eval_js::<()>(
                 &ctx,
@@ -1305,6 +1469,9 @@ impl SceneScriptEngine {
                     js_num(monitor_h)
                 ),
             )?;
+            ctx.globals()
+                .set("__hostTokenTmp", host_token_for_init)
+                .map_err(|e| js_err(&ctx, e))?;
             eval_js::<()>(&ctx, SCENESCRIPT_RUNTIME_JS)?;
             Ok(())
         })?;
@@ -1323,6 +1490,9 @@ impl SceneScriptEngine {
             breaker: RefCell::new(Breaker::default()),
             handlers: Cell::new([None; 4]),
             slot_values: RefCell::new(HashMap::new()),
+            host_token,
+            registered_order: RefCell::new(Vec::new()),
+            rust_disabled: RefCell::new(std::collections::HashSet::new()),
         })
     }
 
@@ -1342,6 +1512,16 @@ impl SceneScriptEngine {
         self.load_deadline.set(None);
     }
 
+    /// Registered slot keys in registration order (the snapshot passed to JS dispatch).
+    fn registered_slot_keys(&self) -> Vec<String> {
+        self.registered_order.borrow().clone()
+    }
+
+    /// The host token as a JS string literal, for Rust-built eval snippets.
+    fn token_js(&self) -> String {
+        js_str(&self.host_token)
+    }
+
     /// Slots disabled since the last call because they overran the frame budget
     /// [`OVERRUN_STRIKES`] frames in a row.
     pub fn take_disabled_slots(&self) -> Vec<String> {
@@ -1357,19 +1537,31 @@ impl SceneScriptEngine {
     /// Overrides how long a slot may throw on every frame (tests).
     pub fn set_error_disable_after(&self, after: Duration) {
         self.error_disable_after.set(after);
+        let token = self.token_js();
         let _ = self.guarded(INIT_BUDGET, |ctx| {
-            ctx.globals()
-                .set("__errDisableMs", after.as_secs_f64() * 1000.0)
-                .map_err(|e| js_err(ctx, e))
+            eval_js::<()>(
+                ctx,
+                format!(
+                    "globalThis.__setLimits({}, {{ errDisableMs: {} }});",
+                    token,
+                    js_num_f64(after.as_secs_f64() * 1000.0)
+                ),
+            )
         });
     }
 
     /// Overrides the minimum number of consecutive throwing frames (tests).
     pub fn set_error_disable_min_frames(&self, frames: u32) {
+        let token = self.token_js();
         let _ = self.guarded(INIT_BUDGET, |ctx| {
-            ctx.globals()
-                .set("__errFrames", f64::from(frames))
-                .map_err(|e| js_err(ctx, e))
+            eval_js::<()>(
+                ctx,
+                format!(
+                    "globalThis.__setLimits({}, {{ errFrames: {} }});",
+                    token,
+                    f64::from(frames)
+                ),
+            )
         });
     }
 
@@ -1412,10 +1604,41 @@ impl SceneScriptEngine {
     ) -> anyhow::Result<T> {
         let until = Instant::now() + budget;
         *self.deadline.lock() = Some(until);
-        let out = self.context.with(|ctx| {
+        let token = &self.host_token;
+        let out: anyhow::Result<T> = self.context.with(|ctx| {
             let out = f(&ctx);
             if out.is_ok() {
-                Self::drain_jobs(&ctx, until);
+                // Attribute drained continuations: `__step`/`__callAll` clear the
+                // current slot before returning, so jobs drained here would otherwise
+                // run (and set timers) with slot undefined — unattributed. Restore
+                // the last-running slot for the drain; timers they create then blame
+                // that slot, and a hang leaves it current for `blamed_slot`.
+                let cur = eval_js::<Option<String>>(&ctx, "globalThis.__curSlot")
+                    .ok()
+                    .flatten();
+                if cur.is_none() {
+                    if let Ok(Some(last)) = eval_js::<Option<String>>(&ctx, "globalThis.__lastSlot")
+                    {
+                        let _ = eval_js::<()>(
+                            &ctx,
+                            format!(
+                                "globalThis.__setCurSlot({}, {});",
+                                js_str(token),
+                                js_str(&last)
+                            ),
+                        );
+                    }
+                }
+                if Self::drain_jobs(&ctx, until) {
+                    // A hanging continuation is an overrun, not a success: propagate
+                    // Err so callers record a strike against the attributed slot
+                    // instead of clearing strikes with a swallowed Ok.
+                    return Err(anyhow::anyhow!("script job overran its budget"));
+                }
+                let _ = eval_js::<()>(
+                    &ctx,
+                    format!("globalThis.__setCurSlot({}, undefined);", js_str(token)),
+                );
             }
             out
         });
@@ -1423,10 +1646,28 @@ impl SceneScriptEngine {
         out
     }
 
-    fn drain_jobs(ctx: &Ctx<'_>, until: Instant) {
-        // The interrupt handler (deadline set by `guarded`) bounds a hanging job; a throwing
-        // job is consumed and dropped, like an unhandled rejection in WE.
-        while Instant::now() < until && ctx.execute_pending_job() {}
+    /// Drains pending jobs until the queue is empty. Returns `true` when the deadline
+    /// cut the drain short (a hanging job remains, interrupted by the deadline
+    /// handler). Throwing jobs within budget are consumed and dropped, like an
+    /// unhandled rejection in WE. Uses the ctx-level job API: the runtime-level one
+    /// would re-lock the runtime already held by `context.with` and deadlock.
+    fn drain_jobs(ctx: &Ctx<'_>, until: Instant) -> bool {
+        // UFCS on purpose: `ctx.execute_pending_job()` resolves to the *locking*
+        // `Runtime::execute_pending_job` (the runtime mutex is already held by the
+        // enclosing `Context::with`), which self-deadlocks every caller — seen live
+        // as all scene-runtime test threads parked in `Mut::lock`. The inherent
+        // `Ctx::execute_pending_job` runs the job directly without re-locking.
+        loop {
+            if Instant::now() >= until {
+                // One probe past the deadline: a still-pending job executes (and is
+                // immediately interrupted) returning true; an empty queue returns
+                // false. Either way this terminates.
+                return Ctx::execute_pending_job(ctx);
+            }
+            if !Ctx::execute_pending_job(ctx) {
+                return false;
+            }
+        }
     }
 
     /// Records the layer hierarchy (`(child key, parent key)`) for `getParent()/getChildren()`.
@@ -1577,12 +1818,14 @@ impl SceneScriptEngine {
     /// (sent by [`Self::sync_layer_states`] / registration, or returned by an earlier call or
     /// step). Only these cross the boundary.
     pub fn changed_layers(&self) -> anyhow::Result<Vec<LayerState>> {
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
         self.guarded(self.frame_budget.get(), |ctx| {
             let f: Function = ctx
                 .globals()
                 .get("__collectLayers")
                 .map_err(|e| js_err(ctx, e))?;
-            let arr: rquickjs::Array = f.call(()).map_err(|e| js_err(ctx, e))?;
+            let arr: rquickjs::Array = f.call((token, keys)).map_err(|e| js_err(ctx, e))?;
             let nums: Vec<f64> = arr.get(0).map_err(|e| js_err(ctx, e))?;
             let strs: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
             Ok(unpack_layers(&nums, strs))
@@ -1687,6 +1930,7 @@ impl SceneScriptEngine {
             None => INIT_BUDGET,
         };
         self.handlers.set([None; 4]);
+        let token_js = self.token_js();
         let res = self.guarded(budget, |ctx| {
             eval_js::<()>(
                 ctx,
@@ -1706,7 +1950,7 @@ impl SceneScriptEngine {
                             addFile(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
                             finish() {{ return __spStore; }}
                         }};
-                        globalThis.__setCurSlot({slot_key});
+                        globalThis.__setCurSlot({token}, {slot_key});
                         globalThis.__cur = {{
                             thisLayer: globalThis.__layers[{layer_name}] || {{}},
                             createScriptProperties() {{ return builder; }},
@@ -1715,6 +1959,7 @@ impl SceneScriptEngine {
                     }})()",
                     layer_name = js_str(layer_name),
                     slot_key = js_str(slot_key),
+                    token = token_js,
                 ),
             )?;
             let ns = load_script_module(ctx, unique, raw_es_script)?;
@@ -1733,20 +1978,26 @@ impl SceneScriptEngine {
                             if (r !== undefined) val = r;
                         }}
                         const __slotObj = {{ exports, thisLayer: cur.thisLayer, currentValue: val, scriptProperties: cur.store }};
+                        // Stringify BEFORE inserting/mutating the slot: a throwing
+                        // toString must fail registration atomically, not leave a live
+                        // slot behind with no Rust registration behind it.
+                        const __strVal = String(val);
                         const __existing = globalThis.__scripts[{slot_key}];
                         if (__existing) {{
-                            __existing.exports = exports;
-                            __existing.thisLayer = cur.thisLayer;
-                            __existing.currentValue = val;
-                            __existing.scriptProperties = cur.store;
-                            __existing.disabled = false;
+                            const __set = (k, v) => Object.defineProperty(__existing, k, {{ value: v, writable: true, configurable: true, enumerable: true }});
+                            __set('exports', exports);
+                            __set('thisLayer', cur.thisLayer);
+                            __set('currentValue', val);
+                            __set('scriptProperties', cur.store);
+                            globalThis.__reenable({token}, {slot_key});
                         }} else {{
                             Object.defineProperty(globalThis.__scripts, {slot_key}, {{ value: __slotObj, writable: false, configurable: false, enumerable: true }});
                         }}
-                        globalThis.__setCurSlot(undefined);
-                        return String(val);
+                        globalThis.__setCurSlot({token}, undefined);
+                        return __strVal;
                     }})()",
                     slot_key = js_str(slot_key),
+                    token = token_js,
                 ),
             )
         });
@@ -1770,6 +2021,11 @@ impl SceneScriptEngine {
             self.retained_bytes
                 .set(self.retained_bytes.get() + new_bytes);
             self.off_slots.borrow_mut().retain(|s| s != slot_key);
+            self.rust_disabled.borrow_mut().remove(slot_key);
+            let mut order = self.registered_order.borrow_mut();
+            if !order.iter().any(|s| s == slot_key) {
+                order.push(slot_key.to_string());
+            }
         }
         res
     }
@@ -1859,13 +2115,15 @@ impl SceneScriptEngine {
         if let Some(v) = cache[idx] {
             return v;
         }
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
         let found = self
             .guarded(INIT_BUDGET, |ctx| {
                 let f: Function = ctx
                     .globals()
                     .get("__hasHandler")
                     .map_err(|e| js_err(ctx, e))?;
-                f.call::<_, bool>((kind.callback(),))
+                f.call::<_, bool>((token, kind.callback(), keys))
                     .map_err(|e| js_err(ctx, e))
             })
             .unwrap_or(false);
@@ -1892,10 +2150,20 @@ impl SceneScriptEngine {
         // running out of it is disabled like an `update` that does.
         let budget = self.frame_budget.get();
         let started = Instant::now();
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
         let res = self.guarded(budget, |ctx| {
             let f: Function = ctx.globals().get("__cursor").map_err(|e| js_err(ctx, e))?;
             let arr: rquickjs::Array = f
-                .call((kind.callback(), num(world_x), num(world_y), mode, call))
+                .call((
+                    token,
+                    kind.callback(),
+                    num(world_x),
+                    num(world_y),
+                    mode,
+                    call,
+                    keys,
+                ))
                 .map_err(|e| js_err(ctx, e))?;
             let slow: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
             let failed: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
@@ -1925,7 +2193,11 @@ impl SceneScriptEngine {
                         self.slow_off.borrow_mut().insert(slot.clone());
                     }
                 }
-                if call && slow.is_empty() && failed.is_empty() {
+                if started.elapsed() >= budget {
+                    // Returned Ok only because the interrupt was caught inside JS;
+                    // it still burned the whole budget.
+                    self.record_cursor_overrun();
+                } else if call && slow.is_empty() && failed.is_empty() {
                     self.breaker.borrow_mut().cursor_ok();
                 }
             }
@@ -1942,24 +2214,27 @@ impl SceneScriptEngine {
     /// `mediaPropertiesChanged`, `mediaThumbnailChanged` (`hasThumbnail: false`, black colors)
     /// and `mediaTimelineChanged`. Scripts use these to hide album-art layers.
     pub fn dispatch_media_idle(&self) -> anyhow::Result<()> {
+        let token = self.token_js();
+        let keys = serde_json::to_string(&self.registered_slot_keys())?;
         self.guarded(INIT_BUDGET, |ctx| {
             eval_js::<()>(
                 ctx,
-                "(function() {
+                format!(
+                    "(function() {{
                     const black = () => new Vec3(0, 0, 0);
-                    __callAll('mediaStatusChanged', { enabled: false });
-                    __callAll('mediaPlaybackChanged', { state: 0 });
-                    __callAll('mediaPropertiesChanged', {
+                    __callAll({token}, 'mediaStatusChanged', {{ enabled: false }}, {keys});
+                    __callAll({token}, 'mediaPlaybackChanged', {{ state: 0 }}, {keys});
+                    __callAll({token}, 'mediaPropertiesChanged', {{
                         title: '', artist: '', subTitle: '', albumTitle: '',
                         albumArtist: '', genres: '', contentType: 0,
-                    });
-                    __callAll('mediaThumbnailChanged', {
+                    }}, {keys});
+                    __callAll({token}, 'mediaThumbnailChanged', {{
                         hasThumbnail: false, primaryColor: black(), secondaryColor: black(),
                         tertiaryColor: black(), textColor: black(), highContrastColor: black(),
-                    });
-                    __callAll('mediaTimelineChanged', { position: 0, duration: 0 });
-                })()"
-                    .to_string(),
+                    }}, {keys});
+                    __callAll({token}, 'mediaTimelineChanged', {{ position: 0, duration: 0 }}, {keys});
+                }})()"
+                ),
             )
         })
     }
@@ -1969,6 +2244,8 @@ impl SceneScriptEngine {
     pub fn apply_user_properties(&self, changed_props_json: &str) -> anyhow::Result<()> {
         let parsed: serde_json::Value = serde_json::from_str(changed_props_json)?;
         let canonical = serde_json::to_string(&parsed)?;
+        let token = self.token_js();
+        let keys = serde_json::to_string(&self.registered_slot_keys())?;
         let res = self.guarded(INIT_BUDGET, |ctx| {
             let arr: rquickjs::Array = eval_js(
                 ctx,
@@ -1976,7 +2253,7 @@ impl SceneScriptEngine {
                     "(function() {{
                         const props = {canonical};
                         Object.assign(engine.userProperties, props);
-                        return __callAll('applyUserProperties', props);
+                        return __callAll({token}, 'applyUserProperties', props, {keys});
                     }})()"
                 ),
             )?;
@@ -2047,9 +2324,11 @@ impl SceneScriptEngine {
 
         let budget = self.frame_budget.get();
         let started = Instant::now();
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
         let res = self.guarded(budget, |ctx| {
             let f: Function = ctx.globals().get("__step").map_err(|e| js_err(ctx, e))?;
-            let arr: rquickjs::Array = f.call((p,)).map_err(|e| js_err(ctx, e))?;
+            let arr: rquickjs::Array = f.call((token, p, keys)).map_err(|e| js_err(ctx, e))?;
             let slots: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
             let nums: Vec<f64> = arr.get(1).map_err(|e| js_err(ctx, e))?;
             let strs: Vec<String> = arr.get(2).map_err(|e| js_err(ctx, e))?;
@@ -2059,7 +2338,14 @@ impl SceneScriptEngine {
         });
         match res {
             Ok((slots, nums, strs, slow, failed)) => {
-                self.breaker.borrow_mut().frame_ok();
+                if started.elapsed() >= budget {
+                    // Ok only because the interrupt was caught inside JS (or a drained
+                    // continuation): still an overrun frame — strike the attributed
+                    // slot instead of clearing strikes via frame_ok.
+                    self.record_overrun();
+                } else {
+                    self.breaker.borrow_mut().frame_ok();
+                }
                 let tripped = self.breaker.borrow_mut().slow_frame(&slow);
                 for slot in tripped {
                     tracing::warn!(
@@ -2086,7 +2372,11 @@ impl SceneScriptEngine {
                 let mut it = slots.into_iter();
                 let mut changed = Vec::new();
                 while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                    changed.push((k, v));
+                    // Rust-side tombstones are authoritative even if the JS mutation
+                    // was defeated (frozen slot object).
+                    if !self.rust_disabled.borrow().contains(&k) {
+                        changed.push((k, v));
+                    }
                 }
                 Ok(FrameOutput {
                     slots: changed,
@@ -2095,12 +2385,13 @@ impl SceneScriptEngine {
             }
             Err(err) => {
                 // Values handed out by the failed frame never reached the host.
+                let token = self.host_token.clone();
                 let _ = self.guarded(INIT_BUDGET, |ctx| {
                     let f: Function = ctx
                         .globals()
                         .get("__resetDiff")
                         .map_err(|e| js_err(ctx, e))?;
-                    f.call::<_, ()>(()).map_err(|e| js_err(ctx, e))
+                    f.call::<_, ()>((token,)).map_err(|e| js_err(ctx, e))
                 });
                 if started.elapsed() >= budget {
                     self.record_overrun();
@@ -2110,10 +2401,22 @@ impl SceneScriptEngine {
         }
     }
 
-    /// The slot that was running when the budget ran out.
+    /// The slot that was running when the budget ran out: the current slot, or (after
+    /// `__step` cleared it) the last-running slot — drained continuations and host-side
+    /// setup/collect hangs attribute there. Clears the current slot after reading so
+    /// the attribution does not leak into the next host call.
     fn blamed_slot(&self) -> Option<String> {
+        let token = self.token_js();
         self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<Option<String>>(ctx, "globalThis.__curSlot")
+            let cur = eval_js::<Option<String>>(ctx, "globalThis.__curSlot")?;
+            let blamed = match cur {
+                Some(slot) => Some(slot),
+                None => eval_js::<Option<String>>(ctx, "globalThis.__lastSlot")
+                    .ok()
+                    .flatten(),
+            };
+            let _ = eval_js::<()>(ctx, format!("globalThis.__setCurSlot({token}, undefined);"));
+            Ok(blamed)
         })
         .ok()
         .flatten()
@@ -2151,9 +2454,13 @@ impl SceneScriptEngine {
 
     /// Removes a slot from the script runtime; `stop_timers` also stops the timers it set.
     fn disable_slot(&self, slot: &str, stop_timers: bool) {
+        // Rust-side tombstone first: authoritative even if the script froze its slot
+        // object so neither the JS `disabled` mutation nor `exports` clearing sticks.
+        self.rust_disabled.borrow_mut().insert(slot.to_string());
+        let token = self.host_token.clone();
         let _ = self.guarded(INIT_BUDGET, |ctx| {
             let f: Function = ctx.globals().get("__disable").map_err(|e| js_err(ctx, e))?;
-            f.call::<_, ()>((slot, stop_timers))
+            f.call::<_, ()>((token, slot, stop_timers))
                 .map_err(|e| js_err(ctx, e))
         });
         // Verify the tombstone stuck: a script that froze its slot object can defeat the
@@ -3267,6 +3574,88 @@ export function update(v) { return v; }",
         // Without a handler the event is still accepted.
         e.dispatch_cursor_event(CursorEventKind::Move, 9.0, 8.0)
             .unwrap();
+    }
+
+    #[test]
+    fn scripts_cannot_spoof_blame_disable_others_or_move_breaker_thresholds() {
+        let e = engine();
+        e.register_property_script(
+            "victim",
+            "L",
+            "export function update(v) { return String(Number(v) + 1); }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "attacker",
+            "L",
+            "export function update(v) {
+                try { globalThis.__disable('victim', true); } catch {}
+                try { globalThis.__setCurSlot('victim'); } catch {}
+                try { globalThis.__timersOffAdd('victim'); } catch {}
+                try { globalThis.__step([], []); } catch {}
+                try { globalThis.__slowMs = 999999999; } catch {}
+                try { globalThis.__errFrames = 999999999; } catch {}
+                try { globalThis.__errDisableMs = 999999999; } catch {}
+                return 'x';
+            }",
+            "0",
+        )
+        .unwrap();
+        let out = e.step_frame(0.016, 0.1, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out.get("attacker").map(String::as_str), Some("x"));
+        // Victim still runs on the next frame (not tombstoned by the attacker).
+        let out = e.step_frame(0.016, 0.2, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out.get("victim").map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    fn script_added_ghost_slots_never_run() {
+        let e = engine();
+        e.register_property_script(
+            "real",
+            "L",
+            "export function update(v) {
+                globalThis.__scripts.ghost = {
+                    exports: { update() { return 'boo'; } },
+                    disabled: false, currentValue: '', thisLayer: null,
+                };
+                return 'ok';
+            }",
+            "0",
+        )
+        .unwrap();
+        let out = e.step_frame(0.016, 0.1, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out.get("real").map(String::as_str), Some("ok"));
+        assert!(!out.contains_key("ghost"), "ghost slot ran: {out:?}");
+        let out = e.step_frame(0.016, 0.2, [0.0; 3], &Z64, &Z64).unwrap();
+        assert!(
+            !out.values().any(|v| v == "boo"),
+            "ghost output leaked: {out:?}"
+        );
+    }
+
+    #[test]
+    fn registration_with_throwing_tostring_fails_atomically() {
+        let e = engine();
+        let res = e.register_property_script(
+            "bad",
+            "L",
+            "export function init(v) { return { toString() { throw new Error('nope'); } }; }",
+            "0",
+        );
+        assert!(res.is_err(), "throwing String(val) must fail registration");
+        // No live slot was left behind: stepping works and never mentions it.
+        e.register_property_script(
+            "good",
+            "L",
+            "export function update(v) { return 'fine'; }",
+            "0",
+        )
+        .unwrap();
+        let out = e.step_frame(0.016, 0.1, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out.get("good").map(String::as_str), Some("fine"));
+        assert!(!out.contains_key("bad"));
     }
 
     #[test]

@@ -84,11 +84,22 @@ fn fields(b: &[u8]) -> Option<Vec<Field>> {
     Some(out)
 }
 
-/// Key (field 1) of a map entry.
+/// Key (field 1) of a map entry. Protobuf semantics are last-wins for repeated
+/// singular fields, so a duplicated key field resolves to its LAST occurrence.
 fn entry_key(entry: &[u8]) -> Option<String> {
     let f = fields(entry)?;
-    let key = f.iter().find(|f| f.number == 1)?.body.clone()?;
+    let key = f.iter().rev().find(|f| f.number == 1)?.body.clone()?;
     String::from_utf8(entry[key].to_vec()).ok()
+}
+
+/// Reads a store file bounded by bytes actually read (cap+1): `Ok(None)` when the
+/// contents exceed [`MAX_STORE_BYTES`], instead of a stat-then-unbounded-read that a
+/// growing file races past.
+fn read_store_bounded(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_STORE_BYTES + 1).read_to_end(&mut buf)?;
+    Ok((buf.len() as u64 <= MAX_STORE_BYTES).then_some(buf))
 }
 
 /// `store` without the entries of `account` in the maps `remove` (field numbers). `None` when
@@ -182,19 +193,19 @@ fn store_files(root: &Path) -> Vec<PathBuf> {
 
 /// Removes `account` from the DepotDownloader store at `path`. `Ok(true)` when it changed.
 fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result<bool> {
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > MAX_STORE_BYTES {
+    let Some(compressed) = read_store_bounded(path)? else {
         return Ok(false);
-    }
-    let compressed = std::fs::read(path)?;
+    };
     let Some(updated) = inflate(&compressed).and_then(|raw| without_account(&raw, account, remove))
     else {
         return Ok(false);
     };
     let packed = deflate(&updated)?;
     // Written next to the file and renamed over it, so a crash never leaves half a store. The
-    // temp name is unique per call and created without following symlinks, and the original
-    // file's permissions are carried over instead of the umask default.
+    // temp name is unique per call and created without following symlinks. The replacement
+    // is owner-only (0600 on Unix) ALWAYS — never the original file's mode, which may have
+    // been group/world-readable and would expose the remaining tokens. On Windows there is
+    // no mode bit to set; the file inherits the per-user IsolatedStorage ACLs instead.
     static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = path.with_extension(format!(
         "config.truongpaper-tmp{}-{}",
@@ -212,15 +223,7 @@ fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result
         let mut file = opts.open(&tmp)?;
         file.write_all(&packed)?;
         file.flush()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = meta.permissions().mode();
-            if mode & 0o777 != 0 {
-                let _ =
-                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode & 0o777));
-            }
-        }
+        file.sync_all()?;
         Ok(())
     })();
     if let Err(err) = write_result {
@@ -231,36 +234,66 @@ fn forget_in_file(path: &Path, account: &str, remove: &[u64]) -> std::io::Result
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
+    // fsync the parent directory so the rename itself survives a crash (best-effort on
+    // platforms that do not support directory sync).
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(true)
 }
 
-fn forget(account: &str, remove: &[u64]) -> usize {
+/// Outcome of a forget pass: how many stores changed, and which stores could not be
+/// updated (their tokens may still be present — callers that must fail closed, like the
+/// password sign-in path, check `failed_stores` and/or re-run [`has_login_token`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ForgetOutcome {
+    pub changed: usize,
+    pub failed_stores: Vec<PathBuf>,
+}
+
+fn forget(account: &str, remove: &[u64]) -> ForgetOutcome {
     let account = account.trim();
     if account.is_empty() {
-        return 0;
+        return ForgetOutcome::default();
     }
-    let mut changed = 0;
+    let mut outcome = ForgetOutcome::default();
     for root in isolated_storage_roots() {
         for file in store_files(&root) {
             match forget_in_file(&file, account, remove) {
-                Ok(true) => changed += 1,
+                Ok(true) => outcome.changed += 1,
                 Ok(false) => {}
-                Err(err) => tracing::warn!("could not update {}: {err}", file.display()),
+                Err(err) => {
+                    tracing::warn!("could not update {}: {err}", file.display());
+                    outcome.failed_stores.push(file);
+                }
             }
         }
     }
-    changed
+    outcome
 }
 
 /// Sign out: removes the remembered login token and Steam Guard data of `account`, so the
 /// next sign-in needs the password again. Returns how many stores changed.
 pub fn forget_account(account: &str) -> usize {
+    forget_account_checked(account).changed
+}
+
+/// [`forget_account`] with per-store failures reported for fail-closed callers.
+pub fn forget_account_checked(account: &str) -> ForgetOutcome {
     forget(account, &[LOGIN_TOKENS, GUARD_DATA])
 }
 
 /// Before a password sign-in: drops only the login token (Steam Guard data stays, so no extra
 /// code prompt), so DepotDownloader really checks the password instead of reusing the token.
 pub fn forget_login_token(account: &str) -> usize {
+    forget_login_token_checked(account).changed
+}
+
+/// [`forget_login_token`] with per-store failures reported for fail-closed callers.
+pub fn forget_login_token_checked(account: &str) -> ForgetOutcome {
     forget(account, &[LOGIN_TOKENS])
 }
 
@@ -274,20 +307,18 @@ pub fn has_login_token(account: &str) -> bool {
     }
     for root in isolated_storage_roots() {
         for file in store_files(&root) {
-            let Ok(meta) = std::fs::metadata(&file) else {
-                continue;
-            };
-            if meta.len() > MAX_STORE_BYTES {
-                return true;
-            }
-            let Ok(compressed) = std::fs::read(&file) else {
-                continue;
+            // Fail closed per the contract above: ANY store we cannot read, inflate, or
+            // parse (including oversized) counts as still holding a token, because
+            // `forget_login_token` cannot rewrite it either.
+            let compressed = match read_store_bounded(&file) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) | Err(_) => return true,
             };
             let Some(raw) = inflate(&compressed) else {
-                continue;
+                return true;
             };
             let Some(parsed) = fields(&raw) else {
-                continue;
+                return true;
             };
             if parsed.iter().any(|f| {
                 f.number == LOGIN_TOKENS

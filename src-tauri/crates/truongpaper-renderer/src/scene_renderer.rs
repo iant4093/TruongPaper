@@ -36,8 +36,8 @@ use ab_glyph::FontVec;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use truongpaper_we_formats::{
-    decode_tex_mipmap_to_rgba8, parse_mdl, parse_tex, parse_vec_components, resolve_bound_bool,
-    resolve_bound_value, MdlPuppetVertex, TexFormat, WeVirtualFileSystem, FIF_UNKNOWN,
+    decode_tex_mipmap_to_rgba8, parse_mdl, parse_tex, resolve_bound_bool, resolve_bound_value,
+    MdlPuppetVertex, TexFormat, WeVirtualFileSystem, FIF_UNKNOWN,
 };
 use wgpu::util::DeviceExt;
 
@@ -58,7 +58,8 @@ use crate::scene_graph::{CameraState, SceneGraph, SceneLayer, SceneLayerKind};
 use crate::scene_math::PassMatrices;
 use crate::shader_preprocessor::{
     compile_we_shader_pair, parse_uniform_comment_metadata, preprocess_we_shader_pair,
-    ReflectedUniformField, UniformCommentMetadata, WE_SAMPLER_BINDING_OFFSET,
+    we_extra_sampler_slots, ReflectedUniformField, UniformCommentMetadata,
+    WE_SAMPLER_BINDING_OFFSET,
 };
 use crate::sprite::{sprite_atlas_count, AtlasPacker, SpriteSheet};
 use crate::text::{
@@ -272,25 +273,38 @@ pub fn texture_bind_group_layout_entries(texture_slots: &[u32]) -> Vec<wgpu::Bin
     out
 }
 
-/// Texture slots `N` of every `uniform sampler2D g_TextureN` declared in `sources`, sorted.
+/// Texture slots of every `uniform sampler2D` declared in `sources`, sorted:
+/// `g_Texture0`..`g_Texture7` map to 0..7 and any other sampler name to its
+/// deterministic extra slot (see `we_extra_sampler_slots`), matching the bindings
+/// `translate_we_shader_pair` emits.
 pub fn reflect_texture_slots(sources: &[&str]) -> Vec<u32> {
     let mut slots = Vec::new();
+    let push = |n: u32, slots: &mut Vec<u32>| {
+        if !slots.contains(&n) {
+            slots.push(n);
+        }
+    };
     for src in sources {
         for line in src.lines() {
             let Some(rest) = line.trim().strip_prefix("uniform sampler2D ") else {
                 continue;
             };
-            let name = rest.split(['/', ';']).next().unwrap_or("").trim();
-            if let Some(n) = name
-                .strip_prefix("g_Texture")
-                .and_then(|d| d.parse::<u32>().ok())
-                .filter(|n| *n < 8)
-            {
-                if !slots.contains(&n) {
-                    slots.push(n);
+            let decl = rest.split("//").next().unwrap_or(rest);
+            for segment in decl.split(',') {
+                let name = segment.trim().trim_end_matches(';').trim();
+                let name = name.split_whitespace().next().unwrap_or("");
+                if let Some(n) = name
+                    .strip_prefix("g_Texture")
+                    .and_then(|d| d.parse::<u32>().ok())
+                    .filter(|n| *n < 8)
+                {
+                    push(n, &mut slots);
                 }
             }
         }
+    }
+    for slot in we_extra_sampler_slots(sources).values() {
+        push(*slot, &mut slots);
     }
     slots.sort_unstable();
     slots
@@ -502,7 +516,18 @@ pub fn json_value_floats(v: &Value) -> Option<Vec<f32>> {
         }
         Value::Bool(b) => Some(vec![if *b { 1.0 } else { 0.0 }]),
         Value::String(s) => {
-            let c = parse_vec_components(s);
+            // A bad/non-finite token rejects the whole value: dropping it (the old
+            // `parse_vec_components` behaviour) shifts later components into wrong slots.
+            let mut c = Vec::new();
+            for tok in s
+                .split(|ch: char| ch.is_whitespace() || ch == ',')
+                .filter(|t| !t.is_empty())
+            {
+                match tok.parse::<f32>() {
+                    Ok(v) if v.is_finite() => c.push(v),
+                    _ => return None,
+                }
+            }
             (!c.is_empty()).then_some(c)
         }
         Value::Array(a) => {
@@ -511,7 +536,7 @@ pub fn json_value_floats(v: &Value) -> Option<Vec<f32>> {
                 .filter_map(Value::as_f64)
                 .map(|n| n as f32)
                 .collect();
-            if c.is_empty() || c.iter().any(|v| !v.is_finite()) {
+            if c.len() != a.len() || c.is_empty() || c.iter().any(|v| !v.is_finite()) {
                 None
             } else {
                 Some(c)
@@ -1183,6 +1208,10 @@ pub struct SceneRenderer {
     predecoded: HashMap<String, Result<TexDecode, String>>,
     /// Paths `ensure_texture` was asked for since the last load started; `reload` drops the rest.
     used_textures: std::collections::HashSet<String>,
+    /// Paths whose decode/upload already failed (or blew the texture budget) during this
+    /// load, with the reason. Without this negative cache every layer naming the same bad
+    /// texture re-decoded it from disk on the render thread.
+    failed_textures: HashMap<String, String>,
     layers: Vec<Option<GpuLayer>>,
     /// Composition layer whose group each layer draws into (`None` = the scene).
     group_owner: Vec<Option<usize>>,
@@ -1334,6 +1363,16 @@ fn upload_texture(
     format: wgpu::TextureFormat,
     rgba: &[u8],
 ) -> (wgpu::Texture, wgpu::TextureView) {
+    // Clamp to the device limit like `create_target`: a native texture larger than
+    // `max_texture_dimension_2d` fails validation outright. The write below then copies
+    // only the top-left region out of the caller's full-size buffer.
+    let src_width = width;
+    let (width, height) = fit_extent(
+        width,
+        height,
+        device.limits().max_texture_dimension_2d,
+        MAX_TARGET_PIXELS,
+    );
     let size = wgpu::Extent3d {
         width,
         height,
@@ -1359,7 +1398,7 @@ fn upload_texture(
         rgba,
         wgpu::ImageDataLayout {
             offset: 0,
-            bytes_per_row: Some(4 * width),
+            bytes_per_row: Some(4 * src_width),
             rows_per_image: Some(height),
         },
         size,
@@ -1465,6 +1504,31 @@ fn scene_texture_paths(vfs: &WeVirtualFileSystem, graph: &SceneGraph) -> Vec<Str
     out
 }
 
+/// Estimated decoded RGBA bytes of a `.tex`, from its header dimensions (before any
+/// pixel decode expands it), used to reserve predecode budget up front.
+fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
+    if let Ok(tex) = parse_tex(bytes) {
+        let pick = |image: i32, texture: i32| -> u64 {
+            let v = if image > 0 { image } else { texture };
+            u64::try_from(v)
+                .unwrap_or(0)
+                .clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION as u64)
+        };
+        if tex.is_mp4() {
+            let h = &tex.header;
+            return pick(h.image_width, h.texture_width)
+                * pick(h.image_height, h.texture_height)
+                * 4;
+        }
+        let w = u64::try_from(tex.header.texture_width).unwrap_or(0);
+        let h = u64::try_from(tex.header.texture_height).unwrap_or(0);
+        if w > 0 && h > 0 {
+            return w.saturating_mul(h).saturating_mul(4);
+        }
+    }
+    (bytes.len() as u64).saturating_mul(4)
+}
+
 /// Decodes the scene's `.tex` assets into CPU RGBA buffers. Needs no GPU, so it can run on a
 /// loader thread; pass the result to [`SceneRenderer::load_with_decoded`]. Decoding fans out
 /// over a few threads. `should_continue` is polled between textures so a stale load stops early.
@@ -1489,18 +1553,43 @@ pub fn predecode_textures(
             if id >= limit && big.load(Ordering::Relaxed) {
                 break;
             }
-            // Over budget: the rest decodes on the render thread when it is needed.
-            if bytes.load(Ordering::Relaxed) >= PREDECODE_BUDGET_BYTES {
-                break;
-            }
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(path) = paths.get(i) else { break };
-            let decoded = vfs
-                .read_bytes(path)
-                .map_err(|e| e.to_string())
-                .and_then(|b| decode_tex_file(&b));
+            let file_bytes = match vfs.read_bytes(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Ok(mut map) = results.lock() {
+                        map.insert(path.clone(), Err(e.to_string()));
+                    }
+                    continue;
+                }
+            };
+            // Reserve the estimated decoded size atomically *before* decoding: charging
+            // after the decode let every worker start a huge decode concurrently, each
+            // unaware of the others' in-flight allocations.
+            let estimate = tex_estimated_rgba_bytes(&file_bytes);
+            let reserved = bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    if cur == 0 || cur.saturating_add(estimate) <= PREDECODE_BUDGET_BYTES {
+                        Some(cur.saturating_add(estimate))
+                    } else {
+                        None
+                    }
+                })
+                .is_ok();
+            if !reserved {
+                // Over budget: the rest decodes on the render thread when needed.
+                break;
+            }
+            let decoded = decode_tex_file(&file_bytes);
+            let actual = match &decoded {
+                Ok(TexDecode::Image(d)) => d.rgba.len() as u64,
+                _ => 0,
+            };
+            let _ = bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(estimate).saturating_add(actual))
+            });
             if let Ok(TexDecode::Image(d)) = &decoded {
-                bytes.fetch_add(d.rgba.len() as u64, Ordering::Relaxed);
                 if u64::from(d.width) * u64::from(d.height) > PREDECODE_BIG_PIXELS {
                     big.store(true, Ordering::Relaxed);
                 }
@@ -1551,6 +1640,28 @@ fn direct_tint(color: Vec3, brightness: f32, alpha: f32) -> Vec4 {
         .extend(finite_or0(alpha).clamp(0.0, 1.0))
 }
 
+/// Tint for layers drawn straight into the HDR scene (`Text`/`Solid`/`Particles`/`Model`):
+/// unlike the direct-draw FBO-equivalence path, values above 1 are intentional here (the
+/// half-float scene target is what makes bloom thresholds work), so only the poisonous
+/// cases are sanitised — NaN products become 0, negatives clamp to 0, and the product is
+/// computed in f64 and saturated at the half-float maximum instead of overflowing to inf.
+fn hdr_tint(color: Vec3, brightness: f32, alpha: f32) -> Vec4 {
+    let comp = |c: f32| {
+        let v = c as f64 * brightness as f64;
+        if v.is_nan() {
+            0.0
+        } else {
+            v.clamp(0.0, 65504.0) as f32
+        }
+    };
+    let a = if alpha.is_nan() {
+        0.0
+    } else {
+        alpha.clamp(0.0, 1.0)
+    };
+    Vec3::new(comp(color.x), comp(color.y), comp(color.z)).extend(a)
+}
+
 /// Copy size between two targets of possibly different extent (a budget-shrunk source).
 fn copy_extent(a: wgpu::Extent3d, b: wgpu::Extent3d) -> wgpu::Extent3d {
     wgpu::Extent3d {
@@ -1574,15 +1685,33 @@ const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
 
 /// Decodes a container image with size limits, so a tiny file cannot expand into gigabytes.
 fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
+    let make_reader = || {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+        limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+        limits.max_alloc = Some(MAX_IMAGE_ALLOC);
+        reader.limits(limits);
+        Ok::<_, String>(reader)
+    };
+    // Bound the *RGBA* size before decoding: `max_alloc` caps the decoder's native-format
+    // buffer, but `to_rgba8()` then expands e.g. RGB8/L8 into 4 bytes per pixel past the
+    // cap (a 16384x16384 L8 frame decodes in 256 MiB and converts to 1 GiB).
+    let (w, h) = make_reader()?
+        .into_dimensions()
         .map_err(|e| e.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_ALLOC);
-    reader.limits(limits);
-    Ok(reader.decode().map_err(|e| e.to_string())?.to_rgba8())
+    let rgba_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
+    if rgba_bytes > MAX_IMAGE_ALLOC {
+        return Err(format!(
+            "container image {w}x{h} would expand to {rgba_bytes} RGBA bytes, over the {MAX_IMAGE_ALLOC} byte cap"
+        ));
+    }
+    Ok(make_reader()?
+        .decode()
+        .map_err(|e| e.to_string())?
+        .to_rgba8())
 }
 
 fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
@@ -1916,6 +2045,7 @@ impl SceneRenderer {
             video_textures: HashMap::new(),
             predecoded: HashMap::new(),
             used_textures: std::collections::HashSet::new(),
+            failed_textures: HashMap::new(),
             layers: Vec::new(),
             group_owner: Vec::new(),
             layer_outputs: HashMap::new(),
@@ -2212,7 +2342,8 @@ impl SceneRenderer {
         (w, h)
     }
 
-    /// Loads a `.tex` asset into the cache. Returns `false` (and caches nothing) on failure.
+    /// Loads a `.tex` asset into the cache. Returns `false` on failure (the failure is
+    /// negative-cached for the rest of this load so repeat layers do not re-decode).
     fn ensure_texture(
         &mut self,
         device: &wgpu::Device,
@@ -2225,34 +2356,52 @@ impl SceneRenderer {
         if self.textures.contains_key(path) {
             return true;
         }
+        if self.failed_textures.contains_key(path) {
+            return false;
+        }
+        let in_use: u64 = self.textures.values().fold(0u64, |acc, t| {
+            acc.saturating_add(
+                u64::from(t.texture.width())
+                    .saturating_mul(u64::from(t.texture.height()))
+                    .saturating_mul(4),
+            )
+        });
+        let budget_err = format!(
+            "the scene's textures would need more than {} GB of memory",
+            MAX_SCENE_TEXTURE_BYTES >> 30
+        );
         let decoded = match self.predecoded.remove(path) {
             Some(done) => done,
             None => {
                 if !self.predecoded.is_empty() {
                     tracing::debug!("texture {path} was not predecoded; decoding on this thread");
                 }
-                vfs.read_bytes(path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|b| decode_tex_file(&b))
+                match vfs.read_bytes(path) {
+                    Err(e) => Err(e.to_string()),
+                    Ok(bytes) => {
+                        // Budget before decode, from the header estimate: decoding first
+                        // and rejecting afterwards wasted the full decode per layer.
+                        let estimate = tex_estimated_rgba_bytes(&bytes);
+                        if in_use.saturating_add(estimate) > MAX_SCENE_TEXTURE_BYTES {
+                            Err(budget_err.clone())
+                        } else {
+                            decode_tex_file(&bytes)
+                        }
+                    }
+                }
             }
         };
-        let in_use: u64 = self
-            .textures
-            .values()
-            .map(|t| u64::from(t.texture.width()) * u64::from(t.texture.height()) * 4)
-            .sum();
         let wanted = match &decoded {
-            Ok(TexDecode::Image(d)) => u64::from(d.width) * u64::from(d.height) * 4,
-            Ok(TexDecode::EmbeddedVideo { width, height, .. }) => {
-                u64::from(*width) * u64::from(*height) * 4
-            }
+            Ok(TexDecode::Image(d)) => u64::from(d.width)
+                .saturating_mul(u64::from(d.height))
+                .saturating_mul(4),
+            Ok(TexDecode::EmbeddedVideo { width, height, .. }) => u64::from(*width)
+                .saturating_mul(u64::from(*height))
+                .saturating_mul(4),
             Err(_) => 0,
         };
         let decoded = if in_use.saturating_add(wanted) > MAX_SCENE_TEXTURE_BYTES {
-            Err(format!(
-                "the scene's textures would need more than {} GB of memory",
-                MAX_SCENE_TEXTURE_BYTES >> 30
-            ))
+            Err(budget_err)
         } else {
             decoded
         };
@@ -2306,6 +2455,9 @@ impl SceneRenderer {
                 true
             }
             Err(e) => {
+                // Negative cache: later layers naming this texture reuse the failure
+                // instead of re-decoding it (the old code cached nothing on failure).
+                self.failed_textures.insert(path.to_string(), e.clone());
                 let msg = format!("texture {path}: {e}; using a fallback texture");
                 tracing::warn!("{msg}");
                 warnings.push(msg);
@@ -2509,7 +2661,10 @@ impl SceneRenderer {
         let mut entries = Vec::with_capacity(slots.len() * 2);
         for &slot in &slots {
             let b = bindings.get(&slot).unwrap_or(&white);
-            resolutions[slot as usize] = b.resolution;
+            // Extra (non-g_TextureN) sampler slots have no resolution-uniform slot.
+            if let Some(r) = resolutions.get_mut(slot as usize) {
+                *r = b.resolution;
+            }
             entries.push(wgpu::BindGroupEntry {
                 binding: slot,
                 resource: wgpu::BindingResource::TextureView(b.view),
@@ -2616,9 +2771,19 @@ impl SceneRenderer {
         let (w, h) = clamp_scene_size(device, graph.scene_size);
         // Free what the previous scene left behind; this scene reloads what it needs.
         self.used_textures.clear();
+        // Failures are retried on a fresh load/reload, but deduped within it.
+        self.failed_textures.clear();
         if !keep_textures {
             self.textures.clear();
             self.video_textures.clear();
+        } else {
+            // Evict now, not after the load: `ensure_texture`'s in-use byte sum would
+            // otherwise count stale textures this reload is about to drop and reject
+            // new textures against a budget that is actually free.
+            let needed: std::collections::HashSet<String> =
+                scene_texture_paths(vfs, graph).into_iter().collect();
+            retain_used(&mut self.textures, &needed);
+            retain_used(&mut self.video_textures, &needed);
         }
         self.fbo_bytes_left = MAX_FBO_BYTES;
         // The scene and full-frame targets count against the render-target budget too.
@@ -3215,14 +3380,15 @@ impl SceneRenderer {
         let is_composition = matches!(layer.kind, SceneLayerKind::Composition { .. });
         let fullscreen = matches!(&layer.kind, SceneLayerKind::Composition { model, model_path, .. }
             if model.fullscreen == Some(true) || model_path.eq_ignore_ascii_case("models/util/fullscreenlayer.json"));
+        // Only a primary (slot 0) input bound to another layer's output replaces the
+        // scene-copy base; auxiliary slot>=1 LayerOutput bindings (masks and the like)
+        // must not disable it.
         let samples_scene = is_composition
             && !plan.passes().any(|pass| {
-                pass.textures.values().any(|binding| {
-                    matches!(
-                        binding,
-                        TextureBinding::Target(RenderTargetId::LayerOutput(_))
-                    )
-                })
+                matches!(
+                    pass.textures.get(&0),
+                    Some(TextureBinding::Target(RenderTargetId::LayerOutput(_)))
+                )
             });
 
         // Phase 1 (mutable): textures and pipelines.
@@ -3668,13 +3834,14 @@ impl SceneRenderer {
         })
     }
 
-    fn build_bloom(&self, device: &wgpu::Device, plan: BloomPlan) -> GpuBloom {
+    fn build_bloom(&mut self, device: &wgpu::Device, plan: BloomPlan) -> GpuBloom {
         let mut targets = HashMap::new();
         for p in &plan.passes {
-            if p.target != RT_SCENE {
-                targets.entry(p.target).or_insert_with(|| {
-                    create_target(device, p.target, p.width, p.height, HDR_FORMAT)
-                });
+            if p.target != RT_SCENE && !targets.contains_key(p.target) {
+                // Bloom targets count against the render-target budget like every other
+                // target (they were ~200 MB of unbudgeted HDR at 4K before this).
+                let (w, h) = self.budget_fbo(device, p.width, p.height, HDR_FORMAT);
+                targets.insert(p.target, create_target(device, p.target, w, h, HDR_FORMAT));
             }
         }
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4130,6 +4297,10 @@ impl SceneRenderer {
             return;
         }
         let mut matrices = graph.layer_pass_matrices(li, camera);
+        // The un-premultiplied scene-clip MVP: composition captures sample the full-frame
+        // scene texture (scene clip space), so at nesting depth >= 2 the group-premultiplied
+        // MVP below would map the backdrop through the outer group's space instead.
+        let scene_mvp = matrices.model_view_projection;
         if pre != Mat4::IDENTITY {
             matrices.model_view_projection = pre * matrices.model_view_projection;
             matrices.model_view_projection_inverse =
@@ -4151,6 +4322,7 @@ impl SceneRenderer {
                     li,
                     fx,
                     &matrices,
+                    scene_mvp,
                     dest,
                 );
             }
@@ -4164,7 +4336,7 @@ impl SceneRenderer {
                     bytemuck::bytes_of(&SimpleUniforms::new(
                         matrices.model_view_projection
                             * Mat4::from_translation(t.quad_offset.extend(0.0)),
-                        (layer.color * layer.brightness).extend(layer.alpha),
+                        hdr_tint(layer.color, layer.brightness, layer.alpha),
                     )),
                 );
                 queue.write_buffer(
@@ -4196,7 +4368,7 @@ impl SceneRenderer {
                     &ModelFrame {
                         mvp: matrices.model_view_projection,
                         model: matrices.model,
-                        tint: (layer.color * layer.brightness).extend(layer.alpha),
+                        tint: hdr_tint(layer.color, layer.brightness, layer.alpha),
                         ambient: base_values.ambient_color + base_values.skylight_color,
                         light_dir: DEFAULT_LIGHT_DIR,
                         light_color: Vec3::splat(0.6),
@@ -4204,13 +4376,16 @@ impl SceneRenderer {
                 );
             }
             GpuLayer::Solid(solid) => {
+                if !graph.effective_visible(li) {
+                    return;
+                }
                 let draw = &solid.draw;
                 queue.write_buffer(
                     &draw.uniform,
                     0,
                     bytemuck::bytes_of(&SimpleUniforms::new(
                         matrices.model_view_projection,
-                        (layer.color * layer.brightness).extend(layer.alpha),
+                        hdr_tint(layer.color, layer.brightness, layer.alpha),
                     )),
                 );
                 {
@@ -4235,9 +4410,12 @@ impl SceneRenderer {
                 });
             }
             GpuLayer::Particles(ps) => {
+                if !graph.effective_visible(li) {
+                    return;
+                }
                 let uniforms = SimpleUniforms::new(
                     matrices.model_view_projection,
-                    (layer.color * layer.brightness).extend(layer.alpha),
+                    hdr_tint(layer.color, layer.brightness, layer.alpha),
                 );
                 for set in &ps.sets {
                     if set.index_count != 0 {
@@ -4378,6 +4556,7 @@ impl SceneRenderer {
         li: usize,
         fx: &GpuEffectLayer,
         matrices: &PassMatrices,
+        scene_mvp: Mat4,
         dest: &GpuTarget,
     ) {
         let layer = &graph.layers[li];
@@ -4411,11 +4590,7 @@ impl SceneRenderer {
         let local_inverse = local.inverse();
         if let Some(group) = &fx.group {
             if graph.effective_visible(li) {
-                let capture = composition_capture_matrix(
-                    fx.fullscreen,
-                    local,
-                    matrices.model_view_projection,
-                );
+                let capture = composition_capture_matrix(fx.fullscreen, local, scene_mvp);
                 run_pass(
                     encoder,
                     "scene_group_clear",
@@ -4546,11 +4721,7 @@ impl SceneRenderer {
                     } else if let Some(draw) = &fx.base_copy {
                         let (mvp, vb, color) = if fx.is_composition {
                             (
-                                composition_capture_matrix(
-                                    fx.fullscreen,
-                                    local,
-                                    matrices.model_view_projection,
-                                ),
+                                composition_capture_matrix(fx.fullscreen, local, scene_mvp),
                                 &self.fullscreen_quad,
                                 Vec4::ONE,
                             )

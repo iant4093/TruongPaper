@@ -33,8 +33,27 @@ pub fn parse_attachments(bytes: &[u8]) -> Vec<PuppetAttachment> {
         return Vec::new();
     };
     let mut pos = start + 9 + 4;
+    // The u32 after the version string is the section end offset. Honour it as a bound
+    // (relative to the section start, falling back to an absolute file offset) so a bogus
+    // count cannot read into whatever section follows. A zero/garbage value (some writers
+    // leave 0) falls back to the whole file, as before.
+    let raw_end = bytes
+        .get(start + 9..start + 13)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .unwrap_or(0);
+    let relative_end = start.checked_add(raw_end);
+    let section_end = if raw_end > 0 && relative_end.is_some_and(|e| e > pos && e <= bytes.len()) {
+        relative_end.unwrap()
+    } else if raw_end > pos && raw_end <= bytes.len() {
+        raw_end
+    } else {
+        bytes.len()
+    };
     let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
-        let s = bytes.get(*pos..pos.checked_add(n)?)?;
+        let s = bytes.get(*pos..(*pos).checked_add(n)?)?;
+        if *pos + n > section_end {
+            return None;
+        }
         *pos += n;
         Some(s)
     };
@@ -46,7 +65,7 @@ pub fn parse_attachments(bytes: &[u8]) -> Vec<PuppetAttachment> {
     for _ in 0..count {
         let Some(bone) = u16_at(&mut pos) else { break };
         let Some(end) = bytes
-            .get(pos..)
+            .get(pos..section_end)
             .and_then(|b| b.iter().position(|&c| c == 0))
         else {
             break;
@@ -86,7 +105,13 @@ pub fn attachment_point(
         world[i] = parent * b.transform;
     }
     let bone = world.get(a.bone)?;
-    let p = (*bone * a.local).w_axis.truncate();
+    let p4 = (*bone * a.local).w_axis;
+    // Perspective divide: a projective bind/local matrix puts the point at w != 1, and
+    // `truncate()` would silently drop that. A zero/non-finite w has no point: reject.
+    if !p4.w.is_finite() || p4.w == 0.0 {
+        return None;
+    }
+    let p = p4.truncate() / p4.w;
     p.is_finite().then_some(p)
 }
 
@@ -145,6 +170,58 @@ mod tests {
         let mut b = mdat(&[(1, "head", [0.0, 0.0])]);
         b.truncate(b.len() - 10);
         assert!(parse_attachments(&b).is_empty());
+    }
+
+    #[test]
+    fn reads_are_bounded_by_the_section_end_offset() {
+        // One real entry inside the section, a bogus second entry after its end:
+        // the count claims 2, but only the first may be read.
+        let entry = |bone: u16, name: &str, t: [f32; 2]| {
+            let mut e = bone.to_le_bytes().to_vec();
+            e.extend(name.as_bytes());
+            e.push(0);
+            for v in Mat4::from_translation(Vec3::new(t[0], t[1], 0.0)).to_cols_array() {
+                e.extend(v.to_le_bytes());
+            }
+            e
+        };
+        let first = entry(0, "head", [1.0, 2.0]);
+        let second = entry(0, "tail", [9.0, 9.0]);
+        let mut b = b"junkMDLS0004....".to_vec();
+        let start = b.len();
+        b.extend(b"MDAT0001\0");
+        b.extend(0u32.to_le_bytes()); // placeholder, patched below
+        b.extend(2u16.to_le_bytes()); // count claims two…
+        b.extend(&first);
+        let end = (b.len() - start) as u32; // …but the section ends here
+        b[start + 9..start + 13].copy_from_slice(&end.to_le_bytes());
+        b.extend(&second);
+        let a = parse_attachments(&b);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].name, "head");
+    }
+
+    #[test]
+    fn point_does_perspective_divide_and_rejects_zero_w() {
+        let bones = [bone(None, 0.0, 0.0)];
+        let mut local = Mat4::IDENTITY;
+        local.w_axis = glam::Vec4::new(2.0, 4.0, 6.0, 2.0);
+        let a = vec![PuppetAttachment {
+            name: "head".into(),
+            bone: 0,
+            local,
+        }];
+        assert_eq!(
+            attachment_point(&bones, &a, "head"),
+            Some(Vec3::new(1.0, 2.0, 3.0))
+        );
+        local.w_axis = glam::Vec4::new(2.0, 4.0, 6.0, 0.0);
+        let a = vec![PuppetAttachment {
+            name: "head".into(),
+            bone: 0,
+            local,
+        }];
+        assert_eq!(attachment_point(&bones, &a, "head"), None);
     }
 
     #[test]

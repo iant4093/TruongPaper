@@ -53,21 +53,34 @@ pub fn evaluate_tick(
     changes
 }
 
-/// Splits one tick's transitions into the ones to announce to the frontend. A monitor's first
-/// sighting since it (re)appeared is seeded silently — recorded in `seeded` and applied to the
-/// host by the caller, but not emitted: the initial `Playing` (or an already-paused state at
-/// launch) is not a transition, and there is no frontend-ready event to replay it after. Later
-/// transitions of a seeded monitor are announced. Pure; unit tested.
+/// Splits one tick's transitions into the ones to announce to the frontend. Only while
+/// `seed_new` (the launch pass) is a monitor's first sighting seeded silently — recorded in
+/// `seeded` and applied to the host by the caller, but not emitted: the initial `Playing`
+/// (or an already-paused state at launch) is not a transition, and there is no
+/// frontend-ready event to replay it after. A monitor that (re)appears after launch is a
+/// real transition (its display just changed), so its first policy is announced like any
+/// other; the frontend's own re-seed on `monitors://changed` is a separate concern. Pure;
+/// unit tested.
 pub fn transitions_to_announce(
     seeded: &mut std::collections::HashSet<String>,
     changes: Vec<PolicyStatePayload>,
     live: impl IntoIterator<Item = String>,
+    seed_new: bool,
 ) -> Vec<PolicyStatePayload> {
     let live: std::collections::HashSet<String> = live.into_iter().collect();
     seeded.retain(|id| live.contains(id));
     changes
         .into_iter()
-        .filter(|change| !seeded.insert(change.monitor_id.clone()))
+        .filter(|change| {
+            if seeded.contains(&change.monitor_id) {
+                true
+            } else if seed_new {
+                seeded.insert(change.monitor_id.clone());
+                false
+            } else {
+                true
+            }
+        })
         .collect()
 }
 
@@ -241,6 +254,8 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
             let mut on_battery = false;
             let mut refresh_at = std::time::Instant::now();
             let mut first = true;
+            // Only the first evaluated pass seeds silently (see `transitions_to_announce`).
+            let mut seeding = true;
             let mut stable_ticks: u32 = 0;
             loop {
                 if first || refresh_at.elapsed() >= SLOW_REFRESH {
@@ -268,7 +283,9 @@ pub fn spawn(app: AppHandle, settings: Arc<Mutex<AppSettings>>, host: Arc<Wallpa
                     &mut seeded,
                     changes.clone(),
                     occlusion.iter().map(|(id, _)| id.clone()),
+                    seeding,
                 );
+                seeding = false;
                 for change in &changes {
                     if let Some(policy) = pm.get(&change.monitor_id) {
                         host.set_policy(&change.monitor_id, policy);
@@ -328,11 +345,13 @@ mod tests {
             state,
         };
         let mut seeded = std::collections::HashSet::new();
-        // First sightings (initial Playing and already-paused alike) announce nothing.
+        // Launch-pass first sightings (initial Playing and already-paused alike) announce
+        // nothing.
         let first = transitions_to_announce(
             &mut seeded,
             vec![change("A", "playing"), change("B", "paused_fullscreen")],
             ["A".to_string(), "B".to_string()],
+            true,
         );
         assert!(first.is_empty());
         assert_eq!(seeded.len(), 2);
@@ -341,21 +360,29 @@ mod tests {
             &mut seeded,
             vec![change("A", "paused_maximized")],
             ["A".to_string(), "B".to_string()],
+            false,
         );
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].monitor_id, "A");
         assert_eq!(second[0].state, "paused_maximized");
-        // B unplugged and replugged: forgotten, so its next first sighting seeds silently.
-        let third =
-            transitions_to_announce(&mut seeded, vec![change("A", "playing")], ["A".to_string()]);
+        // B unplugged and replugged after launch: forgotten from `seeded`, but its next
+        // first sighting is a real transition and announces (no launch seeding any more).
+        let third = transitions_to_announce(
+            &mut seeded,
+            vec![change("A", "playing")],
+            ["A".to_string()],
+            false,
+        );
         assert_eq!(third.len(), 1, "A stayed seeded");
         assert!(!seeded.contains("B"));
         let fourth = transitions_to_announce(
             &mut seeded,
             vec![change("B", "paused_battery")],
             ["A".to_string(), "B".to_string()],
+            false,
         );
-        assert!(fourth.is_empty(), "reappeared monitor seeds silently again");
+        assert_eq!(fourth.len(), 1, "reappeared monitor announces after launch");
+        assert_eq!(fourth[0].monitor_id, "B");
     }
 
     #[test]

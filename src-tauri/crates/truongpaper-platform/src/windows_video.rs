@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use parking_lot::Mutex;
@@ -65,6 +65,9 @@ pub const MAX_VIDEO_RATE: f32 = 2.0;
 const PLAYING_POLL: Duration = Duration::from_millis(4);
 /// Poll interval while paused after a first frame, or after a failure (only commands matter).
 const IDLE_POLL: Duration = Duration::from_millis(100);
+/// Consecutive `next_frame` errors before the decoder latches `Failed` (before that,
+/// retries back off exponentially instead of spinning/log-spamming at poll rate).
+const MAX_FRAME_ERRORS: u32 = 30;
 /// Upper bound for engine creation in [`WinVideoDecoder::open`] (D3D11 device + engine).
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -500,10 +503,16 @@ impl Engine {
         let mut paused = true;
         let mut delivered = false;
         let mut failed = false;
+        let mut frame_errors: u32 = 0;
+        let mut backoff_until: Option<Instant> = None;
         let mut back: Vec<u8> = Vec::new();
         loop {
             let timeout = if failed || (paused && delivered) {
                 IDLE_POLL
+            } else if let Some(until) = backoff_until {
+                until
+                    .saturating_duration_since(Instant::now())
+                    .max(PLAYING_POLL)
             } else {
                 PLAYING_POLL
             };
@@ -529,6 +538,13 @@ impl Engine {
                             );
                         }
                         failed = true;
+                    } else if matches!(status, WinVideoStatus::Ready { .. }) {
+                        // A later Ready clears the Failed latch (and frame-error
+                        // backoff): the failure was transient (e.g. a format
+                        // change mid-load), not terminal.
+                        failed = false;
+                        frame_errors = 0;
+                        backoff_until = None;
                     }
                     *shared.status.lock() = status;
                 }
@@ -536,10 +552,15 @@ impl Engine {
             if failed {
                 continue;
             }
+            if backoff_until.is_some_and(|until| Instant::now() < until) {
+                continue;
+            }
 
             // SAFETY: the engine and device live on this thread (see `Engine::create`).
             match unsafe { self.next_frame(&mut back) } {
                 Ok(Some((width, height))) => {
+                    frame_errors = 0;
+                    backoff_until = None;
                     let mut slot = shared.slot.lock();
                     std::mem::swap(&mut slot.data, &mut back);
                     slot.width = width;
@@ -547,8 +568,33 @@ impl Engine {
                     slot.fresh = true;
                     delivered = true;
                 }
+                // No new frame (`S_FALSE` tick): neither success nor failure for
+                // backoff purposes — leave the error streak/backoff untouched.
                 Ok(None) => {}
-                Err(err) => tracing::debug!("video frame transfer for {}: {err}", path.display()),
+                Err(err) => {
+                    frame_errors += 1;
+                    if frame_errors >= MAX_FRAME_ERRORS {
+                        if !failed {
+                            tracing::warn!(
+                                "embedded video {} stays on its placeholder: video frame \
+                                 transfer failed {frame_errors}x in a row: {err}",
+                                path.display()
+                            );
+                            *shared.status.lock() = WinVideoStatus::Failed(format!(
+                                "video frame transfer failed repeatedly: {err}"
+                            ));
+                        }
+                        failed = true;
+                        backoff_until = None;
+                    } else {
+                        // Exponential backoff (25ms .. 400ms) instead of spinning
+                        // at poll rate on a persistent error.
+                        let shift = (frame_errors - 1).min(4);
+                        backoff_until =
+                            Some(Instant::now() + Duration::from_millis(25u64 << shift));
+                        tracing::debug!("video frame transfer for {}: {err}", path.display());
+                    }
+                }
             }
         }
     }
@@ -594,15 +640,18 @@ impl Engine {
                 param2
             )));
         }
-        if event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32
-            || event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 as u32
-        {
+        let is_loaded_metadata = event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32;
+        let is_format_change = event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 as u32;
+        if is_loaded_metadata || is_format_change {
             // SAFETY: engine queries on its own thread.
             unsafe {
                 if !self.engine.HasVideo().as_bool() {
-                    return Some(WinVideoStatus::Failed(
-                        "no decodable video stream".to_string(),
-                    ));
+                    // Loaded metadata with no video stream is terminal. A format
+                    // change reporting no video (audio-only switch mid-stream, or
+                    // a transient state before the video format settles) is not:
+                    // stay in the current state and let a later event decide.
+                    return is_loaded_metadata
+                        .then(|| WinVideoStatus::Failed("no decodable video stream".to_string()));
                 }
                 let (mut width, mut height) = (0u32, 0u32);
                 // A failed/zero size query is not Ready: stay Loading so a later

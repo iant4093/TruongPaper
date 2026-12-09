@@ -9,6 +9,16 @@ pub const DEFAULT_MAX_CACHE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// The default cache budget of earlier builds; installs still on it move to
 /// [`DEFAULT_MAX_CACHE_BYTES`] once.
 pub const LEGACY_DEFAULT_MAX_CACHE_BYTES: u64 = 250 * 1024 * 1024;
+/// Smallest cache budget the UI offers (100 MB).
+pub const MIN_MAX_CACHE_BYTES: u64 = 100 * 1024 * 1024;
+/// Largest cache budget the UI offers (10 GB).
+pub const MAX_MAX_CACHE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Clamps a cache budget to the UI contract ([`MIN_MAX_CACHE_BYTES`]..=[`MAX_MAX_CACHE_BYTES`]),
+/// so a stored or IPC-supplied value outside that range cannot disable or explode eviction.
+pub fn clamp_max_cache_bytes(bytes: u64) -> u64 {
+    bytes.clamp(MIN_MAX_CACHE_BYTES, MAX_MAX_CACHE_BYTES)
+}
 
 /// Parses either `https://iantruongphotography.com/album/bald-mountain-11-1` or
 /// `bald-mountain-11-1` into a normalized (lower-case) album slug.

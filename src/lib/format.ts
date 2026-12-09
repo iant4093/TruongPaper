@@ -7,15 +7,26 @@ export const GB = 1024 * MB;
 
 /** Album name for a photo: the real title when known, else the slug made readable. */
 export const photoAlbumTitle = (photo: { albumSlug: string }, titles?: Record<string, string>) =>
-  titles?.[photo.albumSlug] ?? photo.albumSlug.replace(/-/g, ' ');
+  // hasOwn: an absent slug like "toString" must not resolve through Object.prototype.
+  (titles && Object.hasOwn(titles, photo.albumSlug) ? titles[photo.albumSlug] : undefined)
+    ?? photo.albumSlug.replace(/-/g, ' ');
 
 const SITE = 'iantruongphotography.com';
 
-/** The album page to open: the API's link only when it points at the photography site. */
+/**
+ * The album page to open: only the canonical bare-host link the backend builds
+ * (`https://iantruongphotography.com/album/<slug>`, no credentials/port/query/
+ * fragment, path naming this very album) is used as-is; anything broader falls
+ * back to the canonical link built from the photo's own slug.
+ */
 export const safeAlbumUrl = (photo: { albumSlug: string; albumUrl: string }): string => {
   try {
     const url = new URL(photo.albumUrl);
-    if (url.protocol === 'https:' && (url.hostname === SITE || url.hostname.endsWith(`.${SITE}`))) return url.href;
+    if (url.protocol === 'https:' && url.hostname === SITE && url.port === ''
+      && url.username === '' && url.password === '' && url.search === '' && url.hash === ''
+      && url.pathname === `/album/${photo.albumSlug}`) {
+      return url.href;
+    }
   } catch { /* fall through */ }
   return `https://${SITE}/album/${encodeURIComponent(photo.albumSlug)}`;
 };
@@ -46,7 +57,15 @@ export function photoPreviewSrc(photo: PhotoItem | null | undefined): string | u
   if (!photo) return undefined;
   // The browser demo supplies inline previews and has no local photo cache.
   if (photo.filePath.startsWith('data:')) return photo.filePath;
-  return `${convertFileSrc(photo.id, 'photo-preview')}?v=${photo.downloadedAt}`;
+  // Guarded like `wallpaperPreviewSrc`/`toAssetUrl`: without the Tauri bridge,
+  // convertFileSrc throws instead of returning a usable URL.
+  try {
+    const internals = (window as unknown as { __TAURI_INTERNALS__?: { convertFileSrc?: unknown } }).__TAURI_INTERNALS__;
+    if (!internals || typeof internals.convertFileSrc !== 'function') return photo.filePath;
+    return `${convertFileSrc(photo.id, 'photo-preview')}?v=${photo.downloadedAt}`;
+  } catch {
+    return photo.filePath;
+  }
 }
 
 /**

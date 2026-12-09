@@ -101,15 +101,43 @@ fn parse_http_date_epoch_secs(value: &str) -> Option<i64> {
     if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
         return None;
     }
-    // Days from civil (Howard Hinnant's algorithm), epoch 1970-01-01.
+    // The day must exist in the given month (leap-aware) and the year must be a plausible
+    // 4-digit HTTP year; otherwise days-from-civil would silently roll into other months
+    // or overflow on absurd inputs.
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > days_in_month {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm), epoch 1970-01-01. Checked arithmetic:
+    // an out-of-range intermediate yields None instead of panicking/wrapping.
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
+    let yoe = y.checked_sub(era.checked_mul(400)?)?;
     let mp = (month + 9) % 12;
     let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    Some(days * 86400 + hour * 3600 + minute * 60 + second)
+    let doe = yoe
+        .checked_mul(365)?
+        .checked_add(yoe / 4)?
+        .checked_sub(yoe / 100)?
+        .checked_add(doy)?;
+    let days = era
+        .checked_mul(146097)?
+        .checked_add(doe)?
+        .checked_sub(719468)?;
+    days.checked_mul(86400)?
+        .checked_add(hour.checked_mul(3600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)
 }
 
 /// Host suffix every `imageUrl` must belong to.
@@ -121,11 +149,18 @@ pub fn is_allowed_image_url(url: &str) -> bool {
     let Ok(u) = Url::parse(url) else {
         return false;
     };
-    if u.scheme() != "https" || !u.username().is_empty() || u.password().is_some() {
+    // No credentials and no explicit non-default port (the API is served on 443 only).
+    if u.scheme() != "https"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.port().is_some()
+    {
         return false;
     }
     u.host_str().is_some_and(|h| {
+        // Normalize case and a trailing FQDN dot (`photos-api.…com.`) before comparing.
         let h = h.to_ascii_lowercase();
+        let h = h.strip_suffix('.').unwrap_or(&h);
         h == IMAGE_HOST_DOMAIN || h.ends_with(&format!(".{IMAGE_HOST_DOMAIN}"))
     })
 }
@@ -138,6 +173,27 @@ pub trait PhotoTransport: Send + Sync {
         url: &str,
         query: &[(&str, &str)],
     ) -> impl Future<Output = PhotoApiResult<HttpResponse>> + Send;
+
+    /// Like [`Self::fetch`] with a caller-chosen body cap (the default `fetch` cap brands
+    /// every body over it `Rejected` before status classification, which made the larger
+    /// in-memory image cap unreachable). Implementations should classify the status
+    /// first: an oversized non-2xx body keeps its status/`Retry-After`.
+    fn fetch_with_cap(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> impl Future<Output = PhotoApiResult<HttpResponse>> + Send {
+        async move {
+            let resp = self.fetch(url, query).await?;
+            if (200..=299).contains(&resp.status) && resp.body.len() > max_bytes {
+                return Err(PhotoApiError::Rejected(format!(
+                    "response larger than {max_bytes} bytes"
+                )));
+            }
+            Ok(resp)
+        }
+    }
 
     /// Downloads `url` into `dest`, refusing bodies larger than `max_bytes`. The default
     /// buffers through [`Self::fetch`]; `reqwest::Client` streams to disk with a running cap.
@@ -189,27 +245,59 @@ fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> 
 
 impl PhotoTransport for reqwest::Client {
     async fn fetch(&self, url: &str, query: &[(&str, &str)]) -> PhotoApiResult<HttpResponse> {
+        self.fetch_with_cap(url, query, MAX_JSON_BODY_BYTES).await
+    }
+
+    async fn fetch_with_cap(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> PhotoApiResult<HttpResponse> {
+        // Both the requested URL and the final URL after redirects must stay on the photo
+        // API domain: the endpoints live there, so a redirect elsewhere is never trusted.
+        if !is_allowed_image_url(url) {
+            return Err(PhotoApiError::Rejected(
+                "request to a non-photo-API host".into(),
+            ));
+        }
         let mut req = self.get(url);
         if !query.is_empty() {
             req = req.query(query);
         }
         let mut resp = req.send().await.map_err(transport_err)?;
+        if !is_allowed_image_url(resp.url().as_str()) {
+            return Err(PhotoApiError::Rejected(
+                "redirected to a non-photo-API host".into(),
+            ));
+        }
         let status = resp.status().as_u16();
         let retry_after = retry_after_header(resp.headers());
-        if resp
-            .content_length()
-            .is_some_and(|len| len as usize > MAX_JSON_BODY_BYTES)
+        let success = (200..=299).contains(&status);
+        if success
+            && resp
+                .content_length()
+                .is_some_and(|len| len as usize > max_bytes)
         {
             return Err(PhotoApiError::Rejected(format!(
-                "response larger than {MAX_JSON_BODY_BYTES} bytes"
+                "response larger than {max_bytes} bytes"
             )));
         }
         let mut body: Vec<u8> = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(transport_err)? {
-            if body.len() + chunk.len() > MAX_JSON_BODY_BYTES {
-                return Err(PhotoApiError::Rejected(format!(
-                    "response larger than {MAX_JSON_BODY_BYTES} bytes"
-                )));
+            if body.len() + chunk.len() > max_bytes {
+                if success {
+                    return Err(PhotoApiError::Rejected(format!(
+                        "response larger than {max_bytes} bytes"
+                    )));
+                }
+                // Non-2xx: classification (and Retry-After) outranks the body, which the
+                // caller does not need beyond the small route-error JSON.
+                return Ok(HttpResponse {
+                    status,
+                    body: Vec::new(),
+                    retry_after,
+                });
             }
             body.extend_from_slice(&chunk);
         }
@@ -228,7 +316,17 @@ impl PhotoTransport for reqwest::Client {
     ) -> PhotoApiResult<DownloadOutcome> {
         use tokio::io::AsyncWriteExt;
 
+        if !is_allowed_image_url(url) {
+            return Err(PhotoApiError::Rejected(
+                "download from a non-photo-API host".into(),
+            ));
+        }
         let mut resp = self.get(url).send().await.map_err(transport_err)?;
+        if !is_allowed_image_url(resp.url().as_str()) {
+            return Err(PhotoApiError::Rejected(
+                "redirected to a non-photo-API host".into(),
+            ));
+        }
         let status = resp.status().as_u16();
         let retry_after = retry_after_header(resp.headers());
         let mut outcome = DownloadOutcome {
@@ -238,11 +336,6 @@ impl PhotoTransport for reqwest::Client {
         };
         if !resp.status().is_success() {
             return Ok(outcome);
-        }
-        if !is_allowed_image_url(resp.url().as_str()) {
-            return Err(PhotoApiError::Rejected(
-                "redirected to a non-photo-API host".into(),
-            ));
         }
         if resp.content_length().is_some_and(|len| len > max_bytes) {
             return Err(PhotoApiError::Rejected(format!(
@@ -286,6 +379,15 @@ impl<T: PhotoTransport + ?Sized> PhotoTransport for &T {
         query: &[(&str, &str)],
     ) -> impl Future<Output = PhotoApiResult<HttpResponse>> + Send {
         (**self).fetch(url, query)
+    }
+
+    fn fetch_with_cap(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        max_bytes: usize,
+    ) -> impl Future<Output = PhotoApiResult<HttpResponse>> + Send {
+        (**self).fetch_with_cap(url, query, max_bytes)
     }
 
     fn download(
@@ -502,12 +604,13 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
     ) -> PhotoApiResult<Vec<ApiPhotoResponse>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
         for _ in 0..MAX_PHOTO_LIST_PAGES {
             let page = self.fetch_photo_list_page(query, cursor.as_deref()).await?;
             all.extend(page.items);
             match page.next_cursor {
                 Some(next) if !next.is_empty() => {
-                    if cursor.as_deref() == Some(next.as_str()) {
+                    if !seen_cursors.insert(next.clone()) {
                         return Err(PhotoApiError::Rejected(
                             "photo list pagination did not progress".into(),
                         ));
@@ -525,7 +628,15 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
     /// Downloads `imageUrl` bytes into memory. Counts against the same rate limit as
     /// `fetch_random`. Prefer [`Self::download_image_to`] for real photos.
     pub async fn download_image(&self, image_url: &str) -> PhotoApiResult<Vec<u8>> {
-        let resp = self.transport.fetch(image_url, &[]).await?;
+        if !is_allowed_image_url(image_url) {
+            return Err(PhotoApiError::Rejected(
+                "download from a non-photo-API host".into(),
+            ));
+        }
+        let resp = self
+            .transport
+            .fetch_with_cap(image_url, &[], MAX_IMAGE_DOWNLOAD_BYTES)
+            .await?;
         match resp.status {
             200..=299 => {
                 if resp.body.len() > MAX_IMAGE_DOWNLOAD_BYTES {
@@ -535,7 +646,7 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
                 }
                 Ok(resp.body)
             }
-            429 | 503 => Err(PhotoApiError::RateLimited {
+            429 | 500 | 502 | 503 | 504 => Err(PhotoApiError::RateLimited {
                 status: resp.status,
                 retry_after: resp.retry_after,
             }),
@@ -545,13 +656,18 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
 
     /// Streams `imageUrl` into `dest` (a temp path the caller renames), enforcing `max_bytes`
     /// while reading. HTTP 403 on an image is a rejection of that photo
-    /// (`UnexpectedStatus(403)`), not a global throttle; only 429 / 503 throttle.
+    /// (`UnexpectedStatus(403)`), not a global throttle; 429 and transient 5xx throttle.
     pub async fn download_image_to(
         &self,
         image_url: &str,
         dest: &Path,
         max_bytes: u64,
     ) -> PhotoApiResult<u64> {
+        if !is_allowed_image_url(image_url) {
+            return Err(PhotoApiError::Rejected(
+                "download from a non-photo-API host".into(),
+            ));
+        }
         let out = self.transport.download(image_url, dest, max_bytes).await?;
         match out.status {
             200..=299 => {
@@ -561,7 +677,10 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
                 }
                 Ok(out.bytes_written)
             }
-            429 | 503 => Err(PhotoApiError::RateLimited {
+            // Same transient statuses as `check_status` (500/502/504 included): a proxy
+            // shedding load must back off, not reject the photo. 403 stays a per-photo
+            // rejection (stale signed link), handled by the caller.
+            429 | 500 | 502 | 503 | 504 => Err(PhotoApiError::RateLimited {
                 status: out.status,
                 retry_after: out.retry_after,
             }),
@@ -596,12 +715,13 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
     pub async fn fetch_full_catalog(&self) -> PhotoApiResult<Vec<PublicCatalogAlbum>> {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors: std::collections::HashSet<String> = std::collections::HashSet::new();
         for _ in 0..MAX_CATALOG_PAGES {
             let page = self.fetch_catalog_page(cursor.as_deref()).await?;
             all.extend(page.items);
             match page.next_cursor {
                 Some(next) if !next.is_empty() => {
-                    if cursor.as_deref() == Some(next.as_str()) {
+                    if !seen_cursors.insert(next.clone()) {
                         return Err(PhotoApiError::Rejected(
                             "catalog pagination did not progress".into(),
                         ));
@@ -775,34 +895,43 @@ mod tests {
     async fn download_image_returns_bytes_and_maps_throttle() {
         let client = PhotoApiClient::new(FnTransport(|url: &str, _: &[(&str, &str)]| {
             Ok(match url {
-                "https://img/ok" => HttpResponse {
+                "https://photos-api.iantruongphotography.com/img/ok" => HttpResponse {
                     status: 200,
                     body: vec![1, 2, 3],
                     retry_after: None,
                 },
-                "https://img/throttled" => HttpResponse {
+                "https://photos-api.iantruongphotography.com/img/throttled" => HttpResponse {
                     status: 503,
                     body: vec![],
                     retry_after: Some(Duration::from_secs(7)),
                 },
-                "https://img/forbidden" => HttpResponse::json(403, ""),
+                "https://photos-api.iantruongphotography.com/img/forbidden" => {
+                    HttpResponse::json(403, "")
+                }
                 _ => HttpResponse::json(404, ""),
             })
         }));
         assert_eq!(
-            client.download_image("https://img/ok").await.unwrap(),
+            client
+                .download_image("https://photos-api.iantruongphotography.com/img/ok")
+                .await
+                .unwrap(),
             vec![1, 2, 3]
         );
         assert!(matches!(
-            client.download_image("https://img/throttled").await,
+            client.download_image("https://photos-api.iantruongphotography.com/img/throttled").await,
             Err(PhotoApiError::RateLimited { status: 503, retry_after: Some(d) }) if d == Duration::from_secs(7)
         ));
         assert!(matches!(
-            client.download_image("https://img/forbidden").await,
+            client
+                .download_image("https://photos-api.iantruongphotography.com/img/forbidden")
+                .await,
             Err(PhotoApiError::UnexpectedStatus(403))
         ));
         assert!(matches!(
-            client.download_image("https://img/missing").await,
+            client
+                .download_image("https://photos-api.iantruongphotography.com/img/missing")
+                .await,
             Err(PhotoApiError::UnexpectedStatus(404))
         ));
     }
@@ -905,13 +1034,17 @@ mod tests {
         let dest = dir.join("a.part");
         let client = PhotoApiClient::new(FnTransport(|url: &str, _: &[(&str, &str)]| {
             Ok(match url {
-                "https://img/ok" => HttpResponse {
+                "https://photos-api.iantruongphotography.com/img/ok" => HttpResponse {
                     status: 200,
                     body: vec![9; 10],
                     retry_after: None,
                 },
-                "https://img/empty" => HttpResponse::json(200, ""),
-                "https://img/forbidden" => HttpResponse::json(403, ""),
+                "https://photos-api.iantruongphotography.com/img/empty" => {
+                    HttpResponse::json(200, "")
+                }
+                "https://photos-api.iantruongphotography.com/img/forbidden" => {
+                    HttpResponse::json(403, "")
+                }
                 _ => HttpResponse {
                     status: 429,
                     body: vec![],
@@ -921,7 +1054,11 @@ mod tests {
         }));
         assert_eq!(
             client
-                .download_image_to("https://img/ok", &dest, 10)
+                .download_image_to(
+                    "https://photos-api.iantruongphotography.com/img/ok",
+                    &dest,
+                    10
+                )
                 .await
                 .unwrap(),
             10
@@ -929,24 +1066,38 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap().len(), 10);
         std::fs::remove_file(&dest).unwrap();
         assert!(matches!(
-            client.download_image_to("https://img/ok", &dest, 9).await,
+            client
+                .download_image_to(
+                    "https://photos-api.iantruongphotography.com/img/ok",
+                    &dest,
+                    9
+                )
+                .await,
             Err(PhotoApiError::Rejected(_))
         ));
         assert!(!dest.exists());
         assert!(matches!(
             client
-                .download_image_to("https://img/empty", &dest, 9)
+                .download_image_to(
+                    "https://photos-api.iantruongphotography.com/img/empty",
+                    &dest,
+                    9
+                )
                 .await,
             Err(PhotoApiError::Rejected(_))
         ));
         assert!(matches!(
             client
-                .download_image_to("https://img/forbidden", &dest, 9)
+                .download_image_to(
+                    "https://photos-api.iantruongphotography.com/img/forbidden",
+                    &dest,
+                    9
+                )
                 .await,
             Err(PhotoApiError::UnexpectedStatus(403))
         ));
         assert!(matches!(
-            client.download_image_to("https://img/x", &dest, 9).await,
+            client.download_image_to("https://photos-api.iantruongphotography.com/img/x", &dest, 9).await,
             Err(PhotoApiError::RateLimited { status: 429, retry_after: Some(d) }) if d == Duration::from_secs(30)
         ));
         let _ = std::fs::remove_dir_all(&dir);

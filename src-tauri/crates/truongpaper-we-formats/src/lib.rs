@@ -8,9 +8,9 @@ pub mod scene_schema;
 pub mod vfs;
 
 pub use binary::{
-    decode_tex_mipmap_to_rgba8, npot_uv_scale, parse_pkg_index, parse_tex, tex_flags, ParsedTex,
-    PkgArchive, PkgEntry, TexFormat, TexFrameInfo, TexHeader, TexMipmap, WeBinaryExt, FIF_MP4,
-    FIF_UNKNOWN,
+    decode_parsed_tex_mipmap_to_rgba8, decode_tex_mipmap_to_rgba8, npot_uv_scale, parse_pkg_index,
+    parse_tex, tex_flags, ParsedTex, PkgArchive, PkgEntry, TexFormat, TexFrameInfo, TexHeader,
+    TexMipmap, WeBinaryExt, FIF_MP4, FIF_UNKNOWN, FIF_WEBP,
 };
 pub use mdl::{
     parse_mdl, MdlPuppetVertex, MdlSection, ParsedMdlMesh, MDL_TRIANGLE_BYTES, MDL_VERTEX_STRIDE,
@@ -46,14 +46,23 @@ pub fn read_string_i32_size<R: Read>(r: &mut R) -> io::Result<String> {
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-/// Reads a null-terminated C-string (up to `max_bytes`) used in `.tex` (`TEXV`, `TEXI`, `TEXB`, `TEXS`) headers.
+/// Reads a null-terminated C-string (up to `max_bytes` of content) used in `.tex`
+/// (`TEXV`, `TEXI`, `TEXB`, `TEXS`) headers. Errors when no terminator arrives within
+/// the limit — same semantics as `WeBinaryExt::read_n_string` — instead of returning a
+/// truncated string with the stream misaligned for the next field.
 pub fn read_n_string<R: Read>(r: &mut R, max_bytes: usize) -> io::Result<String> {
     let mut bytes = Vec::with_capacity(16);
     let mut byte = [0u8; 1];
-    for _ in 0..max_bytes {
+    loop {
         r.read_exact(&mut byte)?;
         if byte[0] == 0 {
             break;
+        }
+        if bytes.len() >= max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Null-terminated string exceeds {max_bytes} bytes"),
+            ));
         }
         bytes.push(byte[0]);
     }

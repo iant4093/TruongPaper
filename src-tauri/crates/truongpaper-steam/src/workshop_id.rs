@@ -5,9 +5,22 @@ use anyhow::bail;
 /// Hosts accepted for `http(s)` Workshop links.
 const STEAM_COMMUNITY_HOSTS: [&str; 2] = ["steamcommunity.com", "www.steamcommunity.com"];
 
-fn is_workshop_id(s: &str) -> bool {
-    (6..=12).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit())
+/// Canonical numeric Workshop id: ASCII digits with leading zeros stripped, result
+/// 6–12 digits and non-zero (all-zero inputs are rejected). Steam's own ids are
+/// canonical, so normalizing keeps "0002841928371" and "2841928371" the same item.
+pub(crate) fn normalize_workshop_id(s: &str) -> Option<String> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let stripped = s.trim_start_matches('0');
+    if stripped.is_empty() || !(6..=12).contains(&stripped.len()) {
+        return None;
+    }
+    Some(stripped.to_string())
 }
+
+/// Recursion cap for nested `steam://openurl/steam://openurl/…` wrappers.
+const MAX_STEAM_URL_DEPTH: usize = 4;
 
 /// Extracts a numeric Steam Workshop `publishedfileid` from:
 /// - `https://steamcommunity.com/sharedfiles/filedetails/?id=<ID>` (also `/workshop/filedetails/`)
@@ -15,12 +28,19 @@ fn is_workshop_id(s: &str) -> bool {
 /// - `steam://openurl/<one of the above>`
 /// - a raw numeric ID (6 to 12 digits)
 pub fn parse_workshop_id(input: &str) -> Option<String> {
+    parse_workshop_id_depth(input, 0)
+}
+
+fn parse_workshop_id_depth(input: &str, depth: usize) -> Option<String> {
+    if depth > MAX_STEAM_URL_DEPTH {
+        return None;
+    }
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if is_workshop_id(trimmed) {
-        return Some(trimmed.to_string());
+    if let Some(normalized) = normalize_workshop_id(trimmed) {
+        return Some(normalized);
     }
 
     // Tolerate a pasted link without a scheme (host matching is case-insensitive).
@@ -56,15 +76,15 @@ pub fn parse_workshop_id(input: &str) -> Option<String> {
             }
             parsed
                 .query_pairs()
-                .find(|(k, v)| k == "id" && is_workshop_id(v))
-                .map(|(_, v)| v.into_owned())
+                .find(|(k, _)| k == "id")
+                .and_then(|(_, v)| normalize_workshop_id(&v))
         }
         "steam" => {
             let host = parsed.host_str()?.to_ascii_lowercase();
             match host.as_str() {
                 "url" => {
                     let mut segs = parsed.path_segments()?;
-                    if segs.next()? != "CommunityFilePage" {
+                    if !segs.next()?.eq_ignore_ascii_case("CommunityFilePage") {
                         return None;
                     }
                     let id = segs.next()?;
@@ -72,7 +92,7 @@ pub fn parse_workshop_id(input: &str) -> Option<String> {
                     if segs.any(|seg| !seg.is_empty()) {
                         return None;
                     }
-                    is_workshop_id(id).then(|| id.to_string())
+                    normalize_workshop_id(id)
                 }
                 "openurl" => {
                     // steam://openurl/https://steamcommunity.com/... (case-insensitive)
@@ -81,10 +101,13 @@ pub fn parse_workshop_id(input: &str) -> Option<String> {
                             && candidate[.."steam://openurl/".len()]
                                 .eq_ignore_ascii_case("steam://openurl/")
                     })?;
+                    // Trim before the nested-steam guard/recursion: padding must not
+                    // smuggle a nested `steam://` past the check.
+                    let rest = rest.trim();
                     if rest.to_ascii_lowercase().starts_with("steam://") {
                         return None;
                     }
-                    parse_workshop_id(rest)
+                    parse_workshop_id_depth(rest, depth + 1)
                 }
                 _ => None,
             }
@@ -171,6 +194,28 @@ mod tests {
             assert_eq!(parse_workshop_id(bad), None, "should reject {bad:?}");
             assert!(parse_workshop_url_or_id(bad).is_err());
         }
+    }
+
+    #[test]
+    fn normalizes_leading_zeros_and_case_and_caps_nesting() {
+        let id = Some("2841928371".to_string());
+        assert_eq!(parse_workshop_id("0002841928371"), id);
+        assert_eq!(
+            parse_workshop_id("steam://url/communityfilepage/2841928371"),
+            id
+        );
+        assert_eq!(parse_workshop_id("0000000000"), None);
+        assert_eq!(parse_workshop_id("000000"), None);
+        // Nested openurl wrappers beyond the depth cap are rejected, not recursed forever.
+        let nested = format!(
+            "steam://openurl/steam://openurl/steam://openurl/steam://openurl/steam://openurl/https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371"
+        );
+        assert_eq!(parse_workshop_id(&nested), None);
+        // Whitespace-padded nested steam:// is still caught by the guard.
+        assert_eq!(
+            parse_workshop_id("steam://openurl/  steam://url/CommunityFilePage/2841928371"),
+            None
+        );
     }
 
     #[test]

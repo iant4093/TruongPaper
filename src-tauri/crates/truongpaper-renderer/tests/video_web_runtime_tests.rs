@@ -179,22 +179,26 @@ fn detects_mp4_containers() {
 #[test]
 fn cache_path_is_sanitized_and_rejects_traversal() {
     let dir = std::path::Path::new("/wp/123");
-    assert_eq!(
-        embedded_mp4_cache_path(dir, "materials/videos/clip.tex"),
-        Some(dir.join(".cache").join("materials_videos_clip.mp4"))
+    // Names carry a hash of the full virtual path, so check the readable prefix/suffix.
+    let name_of = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    let p1 = embedded_mp4_cache_path(dir, "materials/videos/clip.tex").unwrap();
+    assert!(
+        name_of(&p1).starts_with("materials_videos_clip-") && name_of(&p1).ends_with(".mp4"),
+        "{p1:?}"
     );
-    assert_eq!(
-        embedded_mp4_cache_path(dir, "/materials\\Clip.TEX"),
-        Some(dir.join(".cache").join("materials_Clip.mp4"))
-    );
-    assert_eq!(
-        embedded_mp4_cache_path(dir, "./a/./b.tex"),
-        Some(dir.join(".cache").join("a_b.mp4"))
-    );
-    assert_eq!(
-        embedded_mp4_cache_path(dir, "noext"),
-        Some(dir.join(".cache").join("noext.mp4"))
-    );
+    let p2 = embedded_mp4_cache_path(dir, "/materials\\Clip.TEX").unwrap();
+    assert!(name_of(&p2).starts_with("materials_Clip-"), "{p2:?}");
+    let p3 = embedded_mp4_cache_path(dir, "./a/./b.tex").unwrap();
+    assert!(name_of(&p3).starts_with("a_b-"), "{p3:?}");
+    let p4 = embedded_mp4_cache_path(dir, "noext").unwrap();
+    assert!(name_of(&p4).starts_with("noext-"), "{p4:?}");
+    // Many-to-one sanitized names get distinct cache files via the path hash.
+    let pa = embedded_mp4_cache_path(dir, "a/b.tex").unwrap();
+    let pb = embedded_mp4_cache_path(dir, "a_b.tex").unwrap();
+    assert_ne!(pa, pb);
+    // A multibyte tail must not panic the `.tex` suffix check.
+    assert!(embedded_mp4_cache_path(dir, "vidéoé.tex").is_some());
+    assert!(embedded_mp4_cache_path(dir, "vidéé").is_some());
     for bad in [
         "",
         "/",
@@ -221,7 +225,10 @@ fn extracts_embedded_mp4_once() {
     let path = extract_embedded_tex_mp4(&tex, tmp.path(), "materials/clip.tex")
         .unwrap()
         .expect("mp4 tex extracts");
-    assert_eq!(path, tmp.path().join(".cache").join("materials_clip.mp4"));
+    assert_eq!(
+        path,
+        embedded_mp4_cache_path(tmp.path(), "materials/clip.tex").unwrap()
+    );
     assert_eq!(std::fs::read(&path).unwrap(), payload);
     assert!(!path.with_extension("mp4.part").exists());
 
@@ -257,6 +264,21 @@ fn extracts_embedded_mp4_once() {
     // Traversal is rejected as an error, nothing is written outside the wallpaper dir.
     let err = extract_embedded_tex_mp4(&tex, tmp.path(), "../evil.tex").unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[cfg(unix)]
+#[test]
+fn extraction_refuses_symlinked_cache_dir() {
+    let tmp = TempDir::new("video-tex-symlink");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("sentinel"), b"keep me").unwrap();
+    std::os::unix::fs::symlink(&outside, tmp.path().join(".cache")).unwrap();
+    let tex = tex_with(FIF_MP4, fake_mp4(256));
+    let err = extract_embedded_tex_mp4(&tex, tmp.path(), "materials/clip.tex").unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read(outside.join("sentinel")).unwrap(), b"keep me");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
 }
 
 #[test]

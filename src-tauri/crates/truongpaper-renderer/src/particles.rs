@@ -317,7 +317,10 @@ impl ParticleFile {
     fn resolve_children_cached(
         &mut self,
         read: &dyn Fn(&str) -> Option<String>,
-        cache: &mut std::collections::HashMap<String, Option<std::sync::Arc<ParticleFile>>>,
+        // Keyed by (name, depth): the same file first met at the depth cap resolves with
+        // truncated children, and reusing that Arc for a shallow reference would silently
+        // drop grandchildren the shallow reference could have resolved.
+        cache: &mut std::collections::HashMap<(String, u32), Option<std::sync::Arc<ParticleFile>>>,
         depth: u32,
     ) {
         self.child_files.clear();
@@ -326,7 +329,8 @@ impl ParticleFile {
             return;
         }
         for child in &self.children {
-            let loaded = match cache.get(&child.name) {
+            let key = (child.name.clone(), depth);
+            let loaded = match cache.get(&key) {
                 Some(hit) => hit.clone(),
                 None => {
                     let parsed = read(&child.name)
@@ -335,7 +339,7 @@ impl ParticleFile {
                             f.resolve_children_cached(read, cache, depth + 1);
                             std::sync::Arc::new(f)
                         });
-                    cache.insert(child.name.clone(), parsed.clone());
+                    cache.insert(key, parsed.clone());
                     parsed
                 }
             };
@@ -402,6 +406,9 @@ pub struct ParticleSystemInstance {
     pub control_points: [Vec3; 8],
     pub rng_state: u64,
     pub elapsed_time: f32,
+    /// Authoritative clock (the f32 field above is its mirror for API compatibility;
+    /// accumulating in f32 quantises `dt` away after long sessions).
+    pub(crate) elapsed_time_f64: f64,
     pub spawned_instantaneous: bool,
     /// Offset of this system's origin from the layer origin (non-zero for child systems).
     pub anchor: Vec3,
@@ -467,6 +474,7 @@ impl ParticleSystemInstance {
             control_points,
             rng_state: 0x853C_49E6_748F_EA9B,
             elapsed_time: 0.0,
+            elapsed_time_f64: 0.0,
             spawned_instantaneous: false,
             overrides: ParticleOverrides::default(),
             spec,
@@ -522,7 +530,17 @@ impl ParticleSystemInstance {
 
     #[inline]
     fn rand_range(&mut self, min: f32, max: f32) -> f32 {
-        min + (max - min) * self.rand01()
+        // In f64 with finite fallbacks: a range cast from a huge f64 JSON number arrives
+        // as ±inf/asymmetric f32 bounds, and `min + (max - min) * t` in f32 overflows to
+        // inf/NaN for legitimately large finite bounds (sphere radius, lifetime, rotation).
+        let min = if min.is_finite() { min as f64 } else { 0.0 };
+        let max = if max.is_finite() { max as f64 } else { min };
+        let v = min + (max - min) * self.rand01() as f64;
+        if v.is_finite() {
+            v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        } else {
+            min as f32
+        }
     }
 
     /// Steps this system, then its child systems.
@@ -537,7 +555,8 @@ impl ParticleSystemInstance {
         } else {
             Vec3::ZERO
         };
-        if !self.elapsed_time.is_finite() {
+        if !self.elapsed_time_f64.is_finite() {
+            self.elapsed_time_f64 = 0.0;
             self.elapsed_time = 0.0;
         }
         self.step_self(dt, cursor_layer_pos);
@@ -545,8 +564,14 @@ impl ParticleSystemInstance {
     }
 
     fn step_self(&mut self, dt: f32, cursor_layer_pos: Vec3) {
-        self.elapsed_time += dt;
-        if self.emit_until.is_some_and(|t| self.elapsed_time > t) {
+        self.elapsed_time_f64 += dt as f64;
+        self.elapsed_time = self
+            .elapsed_time_f64
+            .clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+        if self
+            .emit_until
+            .is_some_and(|t| self.elapsed_time_f64 > t as f64)
+        {
             self.emitting = false;
         }
 
@@ -564,7 +589,7 @@ impl ParticleSystemInstance {
         for (e_idx, emitter) in spec.emitter.iter().enumerate() {
             let mut to_spawn = 0usize;
             if !self.spawned_instantaneous && emitter.instantaneous > 0 {
-                to_spawn += emitter.instantaneous as usize;
+                to_spawn += (emitter.instantaneous as usize).min(max_count.max(1));
             }
             let add = emitter.rate * self.overrides.rate.max(0.0) * dt;
             if add.is_finite() && add > 0.0 {
@@ -573,9 +598,16 @@ impl ParticleSystemInstance {
             if !self.emit_accumulators[e_idx].is_finite() {
                 self.emit_accumulators[e_idx] = 0.0;
             }
+            // Cap the debt: an uncapped accumulator (huge rate x long frame) floors to a
+            // saturating `usize` and stays enormous for thousands of later frames.
+            let cap = max_count.max(1) as f32;
             let acc = self.emit_accumulators[e_idx];
-            let periodic = if acc > 0.0 { acc.floor() as usize } else { 0 };
-            self.emit_accumulators[e_idx] -= periodic as f32;
+            let periodic = if acc > 0.0 {
+                acc.floor().min(cap) as usize
+            } else {
+                0
+            };
+            self.emit_accumulators[e_idx] = (acc - periodic as f32).clamp(0.0, cap);
             to_spawn += periodic;
 
             if !self.emitting {
@@ -600,7 +632,11 @@ impl ParticleSystemInstance {
                 self.particles.push(p);
             }
         }
-        self.spawned_instantaneous = true;
+        // Only consume the one-shot instantaneous spawn when emission actually ran: a
+        // first step that lands past `emit_until` (emitting now false) must not burn it.
+        if self.emitting {
+            self.spawned_instantaneous = true;
+        }
 
         // 3. Run operators and integrate active particles
         let operators = self.spec.operators();
@@ -1327,7 +1363,57 @@ mod override_tests {
 
 #[cfg(test)]
 mod round13_tests {
-    use super::wrap_turbulence_time;
+    use super::*;
+
+    fn system(json: &str) -> ParticleSystemInstance {
+        ParticleSystemInstance::new_unwarmed(std::sync::Arc::new(
+            ParticleFile::from_json_str(json).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn emit_debt_is_clamped_and_instantaneous_survives_a_late_first_step() {
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":1000000000,"instantaneous":5}]}"#,
+        );
+        sys.step(10.0, Vec3::ZERO);
+        assert!(sys.particles.len() <= 10);
+        assert!(
+            sys.emit_accumulators[0] <= 10.0,
+            "accumulator debt must stay clamped: {}",
+            sys.emit_accumulators[0]
+        );
+
+        let mut late = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":5}]}"#,
+        );
+        late.emit_until = Some(0.001);
+        late.step(1.0, Vec3::ZERO);
+        assert!(!late.emitting);
+        assert!(
+            !late.spawned_instantaneous,
+            "late first step must not burn the burst"
+        );
+        assert!(late.particles.is_empty());
+        late.emit_until = None;
+        late.emitting = true;
+        late.step(0.016, Vec3::ZERO);
+        assert_eq!(late.particles.len(), 5);
+    }
+
+    #[test]
+    fn f64_clock_does_not_quantise_small_steps_and_ranges_stay_finite() {
+        let mut sys = system(r#"{"maxcount":10,"emitter":[]}"#);
+        sys.elapsed_time_f64 = 16_777_216.0; // 2^24: f32 spacing here is 2
+        for _ in 0..4 {
+            sys.step(0.5, Vec3::ZERO);
+        }
+        assert_eq!(sys.elapsed_time_f64, 16_777_218.0);
+        assert!(sys.rand_range(f32::INFINITY, f32::INFINITY).is_finite());
+        assert!(sys.rand_range(-1e38, 1e38).is_finite());
+        assert!(sys.rand_range(0.0, f32::INFINITY).is_finite());
+        assert!(sys.rand_range(f32::NAN, f32::NAN).is_finite());
+    }
 
     #[test]
     fn turbulence_time_wraps_without_changing_the_phase() {

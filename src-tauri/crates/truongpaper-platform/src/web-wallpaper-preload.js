@@ -22,8 +22,10 @@
 
   // Called by Rust backend at 60 Hz with a 128-element Array<number>
   window.__truongpaper_dispatch_audio = function (stereo128Array) {
-    for (let i = audioCallbacks.length - 1; i >= 0; i--) {
-      const cb = audioCallbacks[i];
+    // Iterate a snapshot copy: callbacks may register/unregister (or throw and be
+    // pruned) during dispatch, which would corrupt live-array index iteration.
+    const snapshot = audioCallbacks.slice().reverse();
+    for (const cb of snapshot) {
       try {
         cb(stereo128Array);
         audioErrorCounts.delete(cb);
@@ -33,7 +35,8 @@
         // new registrations and get their own budget.
         const n = (audioErrorCounts.get(cb) || 0) + 1;
         if (n >= 3) {
-          audioCallbacks.splice(i, 1);
+          const at = audioCallbacks.indexOf(cb);
+          if (at >= 0) audioCallbacks.splice(at, 1);
           audioErrorCounts.delete(cb);
           console.error('[TruongPaper WebBridge] Audio callback removed after repeated errors:', err);
         } else {
@@ -74,6 +77,55 @@
       }
     }
   };
+  // A page may assign the listener object first and attach `applyUserProperties`
+  // (or `applyGeneralProperties`) to that existing object only later; assignment-
+  // time replay alone would then never deliver the buffered payloads. Instrument
+  // both methods with accessor properties so attaching a method later also
+  // replays the corresponding buffered payload.
+  const instrumentPropertyListener = (listener) => {
+    if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
+    try {
+      if (listener.__truongpaperPropsInstrumented) return;
+      Object.defineProperty(listener, '__truongpaperPropsInstrumented', {
+        configurable: true,
+        value: true,
+      });
+    } catch (err) {
+      return; // frozen/non-extensible listener: assignment-time replay still applies
+    }
+    for (const name of ['applyUserProperties', 'applyGeneralProperties']) {
+      let current;
+      try {
+        current = listener[name];
+      } catch (err) {
+        continue;
+      }
+      try {
+        Object.defineProperty(listener, name, {
+          configurable: true,
+          enumerable: true,
+          get() { return current; },
+          set(fn) {
+            current = fn;
+            if (typeof fn !== 'function') return;
+            try {
+              if (name === 'applyUserProperties' && cachedProps) {
+                fn(cachedProps);
+              } else if (name === 'applyGeneralProperties' && cachedGeneral) {
+                fn(cachedGeneral);
+              }
+            } catch (err) {
+              console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
+            }
+          },
+        });
+      } catch (err) {
+        // Non-configurable method (e.g. on a prototype): leave it alone; the
+        // dispatch path checks whatever is currently installed on the object.
+      }
+    }
+  };
+
   Object.defineProperty(window, 'wallpaperPropertyListener', {
     configurable: true,
     enumerable: true,
@@ -81,6 +133,7 @@
     set(listener) {
       propertyListener = listener;
       if (listener) {
+        instrumentPropertyListener(listener);
         deliverProperties(cachedProps, cachedGeneral);
       }
     },

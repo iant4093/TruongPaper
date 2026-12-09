@@ -41,6 +41,15 @@ pub const MAX_MATERIAL_PASSES: usize = 64;
 pub const MAX_EFFECT_BINDS: usize = 16;
 /// Texture slots a material may name (`g_Texture0` .. `g_Texture7`).
 pub const MAX_TEXTURE_SLOTS: usize = 8;
+/// Most entries of one pass's `constantshadervalues` kept (stock materials use far fewer;
+/// the map is deep-cloned out of the parsed document, so an uncapped one doubles a huge
+/// crafted file's memory for nothing).
+pub const MAX_CONSTANT_VALUES: usize = 256;
+/// Most JSON nodes one constant value may hold.
+const MAX_CONSTANT_VALUE_NODES: usize = 1024;
+/// Largest FBO downscale divisor kept: an unbounded `scale` saturates to `u32::MAX` and
+/// silently collapses the target to 1x1.
+pub const MAX_FBO_SCALE: u32 = 64;
 
 fn check_len(what: &'static str, len: usize, max: usize) -> Result<(), SceneAssetError> {
     if len > max {
@@ -118,11 +127,26 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
     out
 }
 
+fn value_node_count(v: &Value, budget: &mut usize) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match v {
+        Value::Array(items) => items.iter().all(|i| value_node_count(i, budget)),
+        Value::Object(entries) => entries.iter().all(|(_, val)| value_node_count(val, budget)),
+        _ => true,
+    }
+}
+
 fn parse_constants(v: &Value) -> HashMap<String, Value> {
     let mut out = HashMap::new();
     if let Some(Value::Object(entries)) = v.get("constantshadervalues") {
-        for (k, val) in entries {
-            out.insert(k.clone(), val.clone());
+        for (k, val) in entries.iter().take(MAX_CONSTANT_VALUES) {
+            let mut budget = MAX_CONSTANT_VALUE_NODES;
+            if value_node_count(val, &mut budget) {
+                out.insert(k.clone(), val.clone());
+            }
         }
     }
     out
@@ -233,7 +257,8 @@ impl EffectFboSpec {
         Ok(Self {
             name: get_str(v, "name").ok_or(SceneAssetError::MissingField("effect fbo", "name"))?,
             scale: get_number(v, "scale")
-                .map(|n| n.max(0.0) as u32)
+                .filter(|n| n.is_finite())
+                .map(|n| n.clamp(1.0, MAX_FBO_SCALE as f64) as u32)
                 .unwrap_or(1),
             format: get_string_or(v, "format", ""),
         })
@@ -391,6 +416,35 @@ mod tests {
         );
         let m = MaterialFile::from_json_str(&src).unwrap();
         assert_eq!(m.passes[0].textures.len(), MAX_TEXTURE_SLOTS);
+    }
+
+    #[test]
+    fn fbo_scale_is_clamped_and_constants_are_capped() {
+        let f = EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": 100000 } ] }"#)
+            .unwrap();
+        assert_eq!(f.fbos[0].scale, MAX_FBO_SCALE);
+        let f =
+            EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": 0 } ] }"#).unwrap();
+        assert_eq!(f.fbos[0].scale, 1);
+
+        let entries = (0..400)
+            .map(|i| format!(r#""k{i}": {i}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let huge = "[".to_string() + &"1,".repeat(2000) + "1]";
+        let src = format!(
+            r#"{{ "passes": [{{ "shader": "s", "constantshadervalues": {{ {entries}, "huge": {huge} }} }}] }}"#
+        );
+        let m = MaterialFile::from_json_str(&src).unwrap();
+        assert!(m.passes[0].constantshadervalues.len() <= MAX_CONSTANT_VALUES);
+        assert!(!m.passes[0].constantshadervalues.contains_key("huge"));
+        // A single value past the node budget is dropped even under the entry cap.
+        let src = format!(
+            r#"{{ "passes": [{{ "shader": "s", "constantshadervalues": {{ "huge": {huge}, "ok": 1 }} }}] }}"#
+        );
+        let m = MaterialFile::from_json_str(&src).unwrap();
+        assert!(!m.passes[0].constantshadervalues.contains_key("huge"));
+        assert!(m.passes[0].constantshadervalues.contains_key("ok"));
     }
 
     #[test]

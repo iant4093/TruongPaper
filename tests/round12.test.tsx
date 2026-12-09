@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // tests/round12.test.tsx — download cancel, single-flight migration, light tray load, Escape layering.
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render } from '@testing-library/react';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import React, { useRef } from 'react';
 
 const invokeMock = vi.fn(async (_cmd: string, _args?: unknown): Promise<unknown> => null);
@@ -10,7 +10,17 @@ vi.mock('@tauri-apps/api/core', () => ({
   convertFileSrc: (p: string) => p,
 }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}), emit: vi.fn(async () => undefined) }));
+vi.mock('@tauri-apps/api/window', () => ({
+  getCurrentWindow: () => ({
+    minimize: vi.fn(async () => {}),
+    toggleMaximize: vi.fn(async () => {}),
+    isMaximized: vi.fn(async () => false),
+    hide: vi.fn(async () => {}),
+    onResized: vi.fn(async () => () => {}),
+  }),
+}));
 
+import { App } from '../src/App';
 import { FIRST_RENDER_CAP, VirtualGrid } from '../src/components/VirtualGrid';
 import { useModalFocus } from '../src/lib/useModalFocus';
 import {
@@ -24,6 +34,13 @@ import type { WallpaperItem } from '../src/types/ipc';
 
 const initial = useAppStore.getState();
 const item = (id: string, title = id) => ({ wallpaperId: id, title }) as unknown as WallpaperItem;
+
+beforeAll(() => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+    () =>
+      new Proxy({}, { get: (_t, prop) => (prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}) }) as never
+  );
+});
 
 beforeEach(() => {
   invokeMock.mockReset();
@@ -59,13 +76,33 @@ describe('replaceWallpaper', () => {
 });
 
 describe('load', () => {
-  it('light load skips playlists, albums, presets and the migration', async () => {
-    invokeMock.mockImplementation(async (cmd) => (cmd === 'monitors_list' || cmd === 'library_list_wallpapers' ? [] : {}));
+  it('light load fetches status, monitors, library and settings, and skips the rest', async () => {
+    const photoStatus = { filterMode: 'all', cachedBytes: 12345, marker: 'light-status' };
+    const monitors = [{ monitorId: 'M-light', name: 'Light Monitor', userPaused: false }];
+    const wallpapers = [{ wallpaperId: 'w-light', userProperties: {}, adjustments: {} }];
+    const settings = { fpsCap: 77, marker: 'light-settings' };
+    invokeMock.mockImplementation(async (cmd) => {
+      if (cmd === 'photo_get_status') return photoStatus;
+      if (cmd === 'monitors_list') return monitors;
+      if (cmd === 'library_list_wallpapers') return wallpapers;
+      if (cmd === 'settings_get') return settings;
+      return {};
+    });
+    localStorage.setItem('truongpaper.savedAlbums', JSON.stringify([{ albumSlug: 'never-migrated' }]));
     await useAppStore.getState().refreshAll({ light: true });
     const cmds = invokeMock.mock.calls.map((c) => c[0]);
+    // Positive: the four light fetches happen, and land in state.
+    expect(cmds).toEqual(expect.arrayContaining(['photo_get_status', 'monitors_list', 'library_list_wallpapers', 'settings_get']));
+    expect(useAppStore.getState().photoStatus).toBe(photoStatus);
+    expect(useAppStore.getState().monitors).toEqual(monitors);
+    expect(useAppStore.getState().selectedMonitorId).toBe('M-light');
+    expect(useAppStore.getState().wallpapers).toEqual(wallpapers);
+    expect(useAppStore.getState().settings).toBe(settings);
+    // Negative: no playlists, albums, presets — and no legacy migration writes.
     expect(cmds).not.toContain('playlist_list');
     expect(cmds).not.toContain('photo_list_albums');
     expect(cmds).not.toContain('wallpaper_list_presets');
+    expect(cmds).not.toContain('photo_add_album');
     expect(useAppStore.getState().loaded).toBe(true);
   });
 
@@ -95,19 +132,34 @@ describe('load', () => {
     const second = useAppStore.getState().refreshAll();
     await Promise.all([first, second]);
     release();
-    const adds = () => invokeMock.mock.calls.filter((c) => c[0] === 'photo_add_album');
-    await vi.waitFor(() => expect(adds()).toHaveLength(2)); // not 4: one migration only
-    expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBe('true');
+    // Settle first, then recount: the migration writes its flag only after
+    // every album is done, and the single-flight promise clears in the same
+    // microtask chain. Waiting for the flag plus one macrotask of settling
+    // means a duplicate (double-write) migration would already have issued
+    // its extra photo_add_album calls by the time we count — a transient
+    // "length is 2" poll could pass moments before the second write lands.
+    await vi.waitFor(() => expect(localStorage.getItem('truongpaper.backendListsMigrated')).toBe('true'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    const adds = invokeMock.mock.calls.filter((c) => c[0] === 'photo_add_album');
+    expect(adds.map((c) => (c[1] as { urlOrSlug: string }).urlOrSlug)).toEqual(['gone', 'ok']); // exactly one migration, no double-write
+    expect(localStorage.getItem('truongpaper.savedAlbums')).toBeNull();
   });
 });
 
 describe('VirtualGrid first render', () => {
-  it('mounts only a first screenful before it is measured', () => {
+  it('mounts exactly a first screenful before it is measured', () => {
     const items = Array.from({ length: 300 }, (_, i) => ({ id: `i${i}` }));
     const { container } = render(
       <VirtualGrid items={items} getKey={(i) => i.id} label="Big" renderItem={(i) => <div>{i.id}</div>} />,
     );
-    expect(container.querySelectorAll('[data-grid-index]').length).toBeLessThanOrEqual(FIRST_RENDER_CAP);
+    const cells = container.querySelectorAll('[data-grid-index]');
+    expect(cells.length).toBe(FIRST_RENDER_CAP);
+    expect(cells[0].getAttribute('data-grid-index')).toBe('0');
+    expect(cells[cells.length - 1].getAttribute('data-grid-index')).toBe(String(FIRST_RENDER_CAP - 1));
+    expect(container.textContent).toContain('i0');
+    expect(container.textContent).toContain(`i${FIRST_RENDER_CAP - 1}`);
+    expect(container.textContent).not.toContain(`i${FIRST_RENDER_CAP}`);
   });
 });
 
@@ -118,16 +170,62 @@ describe('Escape layering', () => {
     return <div ref={ref} role="dialog"><button type="button">ok</button></div>;
   };
 
-  it('does not reach a document bubble listener (the drawer) when a modal handles Escape', () => {
-    const onClose = vi.fn();
-    const drawer = vi.fn();
-    const listener = (e: KeyboardEvent) => { if (e.key === 'Escape' && !e.defaultPrevented) drawer(); };
-    document.addEventListener('keydown', listener);
-    const { getByText } = render(<Modal onClose={onClose} />);
-    fireEvent.keyDown(getByText('ok'), { key: 'Escape' });
-    document.removeEventListener('keydown', listener);
-    expect(onClose).toHaveBeenCalledTimes(1);
-    expect(drawer).not.toHaveBeenCalled();
+  it('does not reach the real App inspector when a modal handles Escape', async () => {
+    const photo = {
+      id: 'p-light', albumSlug: 'cape-horn-11-7', albumUrl: 'https://iantruongphotography.com/album/cape-horn-11-7',
+      filePath: '', width: 6000, height: 4000, bytes: 1024, featured: false, isFavorite: false,
+      downloadedAt: 0, lastShownAt: null,
+    };
+    const monitor = {
+      monitorId: 'DISPLAY-1', name: 'Monitor 1', width: 3840, height: 2160, scaleFactor: 2, refreshRateHz: 60,
+      isPrimary: true, isPortrait: false, userPaused: false,
+      activeSource: { kind: 'photo_api' }, activeWallpaperId: null, volume: 1,
+    };
+    const photoStatus = {
+      filterMode: 'all', featuredOnly: false, unusedQueue: [], favoritePhotos: [],
+      currentPhotoByMonitor: { 'DISPLAY-1': photo },
+      cachedBytes: 1024, maxCacheBytes: 2 * 1024 * 1024, historyCount: 1, blacklistCount: 0,
+      isRefilling: false, rateLimitRemaining: 100, offline: false, showingCachedOnly: false,
+      downloadsToday: 0, downloadsPerDay: 48, albumTitles: {},
+    };
+    const settings = {
+      rotationIntervalSeconds: 1800, transitionType: 'crossfade', transitionDurationSeconds: 1,
+      skipMismatchedOrientation: true, defaultFitMode: 'fill', exhaustionAutoReset: true,
+      maxPhotoCacheBytes: 2 * 1024 * 1024, fpsCap: 60, qualityPreset: 'high',
+      pauseOnFullscreen: true, pauseOnMaximized: false, batteryPolicy: 'pause_animations',
+      launchAtLogin: false, syncLockScreen: false, multiMonitorMode: 'independent',
+      nextHotkey: 'CmdOrCtrl+Alt+Right', pauseHotkey: 'CmdOrCtrl+Alt+P', renderGpu: 'auto',
+      adjustWindowsColor: true, photoDownloadsPerDay: 48,
+      photoShowTime: false, photoShowAlbum: false, photoShowExif: false, photoCaptionByMonitor: {}, photoSchemeColor: '',
+    };
+    useAppStore.setState({ monitors: [monitor as never], selectedMonitorId: 'DISPLAY-1', photoStatus: photoStatus as never, settings: settings as never });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'photo_get_status') return photoStatus;
+      if (cmd === 'monitors_list') return [monitor];
+      if (cmd === 'library_list_wallpapers') return [];
+      if (cmd === 'settings_get') return settings;
+      if (cmd === 'playlist_list' || cmd === 'photo_list_albums') return [];
+      if (cmd === 'wallpaper_list_presets') return {};
+      if (cmd === 'runtime_get_memory_usage') return { residentBytes: 16 * 1024 * 1024 };
+      return null;
+    });
+    render(<App />);
+    // Open the real inspector drawer from the header button.
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Current wallpaper' })); });
+    await waitFor(() => expect(document.querySelector('.inspector-scrim')).not.toBeNull());
+    // Open the real Steam sign-in modal over it.
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+    await screen.findByRole('dialog', { name: 'Sign in to Steam' });
+    expect(document.activeElement).not.toBe(document.body);
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' });
+    // The modal (capture listener) took the Escape; the drawer's App-level
+    // bubble listener must not also fire.
+    await waitFor(() => expect(useAppStore.getState().authModalOpen).toBe(false));
+    expect(screen.queryByRole('dialog', { name: 'Sign in to Steam' })).toBeNull();
+    expect(document.querySelector('.inspector-scrim')).not.toBeNull();
+    // A second Escape, with no modal open, reaches the App inspector and closes it.
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    await waitFor(() => expect(document.querySelector('.inspector-scrim')).toBeNull());
   });
 
   it('keeps focus when the caller passes a new onClose each render', () => {

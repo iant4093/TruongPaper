@@ -13,24 +13,29 @@
 // Every failure path exits nonzero: a failed release must never look successful.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostTargetTriple } from './depotdownloader-pins.mjs';
 
+/** @param {string} message @returns {never} */
 function fail(message) {
   console.error(`[release] ${message}`);
   process.exit(1);
 }
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+// Artifacts produced by this run must be newer than the run itself; an
+// archive left over from an earlier build (versioned or not) is stale.
+const startedAt = Date.now();
 const args = [...process.argv.slice(2)];
 
 // --- Argument parsing (validated; unknown shapes fail instead of being ignored) ---
 // `--notes` is release-only and is removed from the args forwarded to Tauri.
 // `--target`/`--config` stay in `args` (the Tauri CLI needs them); they are
 // only read here for validation.
+/** @param {string} flag @returns {string | undefined} */
 function peekValueFlag(flag) {
   const eq = args.find((a) => a.startsWith(`${flag}=`));
   if (eq !== undefined) return eq.slice(flag.length + 1);
@@ -43,6 +48,7 @@ function peekValueFlag(flag) {
   return value;
 }
 
+/** @param {string} flag */
 function removeFlag(flag) {
   const eq = args.findIndex((a) => a.startsWith(`${flag}=`));
   if (eq >= 0) {
@@ -57,6 +63,7 @@ const notes = peekValueFlag('--notes') ?? '';
 removeFlag('--notes');
 const targetArg = peekValueFlag('--target');
 const configArg = peekValueFlag('--config');
+/** @type {{ version?: string, plugins?: { updater?: { endpoints?: string[] } } }} */
 let override = {};
 if (configArg !== undefined) {
   if (!configArg.trim().startsWith('{')) {
@@ -65,7 +72,7 @@ if (configArg !== undefined) {
   try {
     override = JSON.parse(configArg);
   } catch (err) {
-    fail(`--config is not valid JSON: ${err?.message ?? err}`);
+    fail(`--config is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (override === null || typeof override !== 'object' || Array.isArray(override)) {
     fail('--config must be a JSON object.');
@@ -82,6 +89,7 @@ const endpoint = override.plugins?.updater?.endpoints?.[0] ?? conf.plugins?.upda
 // --- Target / platform validation ---
 // The manifest platform key must be derived from a validated target triple,
 // never guessed from the host arch with a silent x86_64 fallback.
+/** @type {Record<string, string>} */
 const PLATFORM_BY_TARGET = {
   'aarch64-apple-darwin': 'darwin-aarch64',
   'x86_64-apple-darwin': 'darwin-x86_64',
@@ -89,7 +97,10 @@ const PLATFORM_BY_TARGET = {
   'aarch64-pc-windows-msvc': 'windows-aarch64',
 };
 let targetTriple = targetArg ?? process.env.TAURI_ENV_TARGET_TRIPLE ?? hostTargetTriple();
-if (!targetTriple || !PLATFORM_BY_TARGET[targetTriple]) {
+// Object.hasOwn, not a truthiness read: PLATFORM_BY_TARGET['__proto__'] /
+// ['constructor'] / ['toString'] resolve through the prototype chain and
+// must not pass as a supported target.
+if (!targetTriple || !Object.hasOwn(PLATFORM_BY_TARGET, targetTriple)) {
   fail(
     `Unsupported or missing target triple "${targetTriple ?? '(none)'}". ` +
       `Pass --target one of: ${Object.keys(PLATFORM_BY_TARGET).join(', ')}.`,
@@ -98,8 +109,13 @@ if (!targetTriple || !PLATFORM_BY_TARGET[targetTriple]) {
 const platformKey = PLATFORM_BY_TARGET[targetTriple];
 const isWindowsTarget = targetTriple.includes('windows');
 
-// 1. Bundle DepotDownloader sidecar (pinned digests; exits nonzero on mismatch)
-execFileSync(process.execPath, [join(root, 'scripts', 'bundle-depotdownloader.mjs')], { stdio: 'inherit' });
+// 1. Bundle DepotDownloader sidecar (pinned digests; exits nonzero on mismatch).
+//    Propagate the validated target triple so a --target build bundles (and
+//    later verifies) the sidecar for that triple, not the host's.
+execFileSync(process.execPath, [join(root, 'scripts', 'bundle-depotdownloader.mjs')], {
+  stdio: 'inherit',
+  env: { ...process.env, TAURI_ENV_TARGET_TRIPLE: targetTriple },
+});
 
 // 2. Signing key for updater artifacts
 const env = { ...process.env };
@@ -121,7 +137,20 @@ if (build.status !== 0) process.exit(build.status ?? 1);
 
 // 2b. Catch signing/runtime failures in the actual bundled downloader before delivery.
 // verify-depotdownloader.mjs re-checks the pinned SHA-256 before executing anything.
-execFileSync(process.execPath, [join(root, 'scripts', 'verify-depotdownloader.mjs')], { cwd: root, stdio: 'inherit' });
+// Tauri writes cross-target (--target) builds under target/<triple>/release/
+// and native builds under target/release/; pass that exact directory so the
+// verifier checks the copy this build packaged, with the pin for this triple.
+execFileSync(process.execPath, [join(root, 'scripts', 'verify-depotdownloader.mjs')], {
+  cwd: root,
+  stdio: 'inherit',
+  env: {
+    ...process.env,
+    TAURI_ENV_TARGET_TRIPLE: targetTriple,
+    TRUONGPAPER_PACKAGED_RELEASE_DIR: targetArg
+      ? join(root, 'src-tauri', 'target', targetTriple, 'release')
+      : join(root, 'src-tauri', 'target', 'release'),
+  },
+});
 
 // 3. latest.json — upload it plus the (version-named) archive next to it to GitHub release v<version>.
 // Tauri writes cross-target builds under target/<triple>/release/, native ones under target/release/.
@@ -131,7 +160,10 @@ const bundleDir = targetArg
 const downloadBase = endpoint.includes('/releases/latest/download/')
   ? endpoint.replace(/\/releases\/latest\/download\/.*$/, `/releases/download/v${version}/`)
   : '';
-if (endpoint && !downloadBase) {
+if (!endpoint.trim()) {
+  fail('Updater endpoint is empty (tauri.conf plugins.updater.endpoints[0]); refusing to build a manifest with no download URL.');
+}
+if (!downloadBase) {
   fail(`Updater endpoint does not look like a GitHub latest-download URL, refusing to build a manifest for it: ${endpoint}`);
 }
 
@@ -146,15 +178,33 @@ for (const sub of ['macos', 'nsis', 'msi', 'appimage']) {
 if (!archives.length) {
   fail('No signed updater archives found (is createUpdaterArtifacts enabled?)');
 }
-// The Windows updater installs the NSIS setup, never the MSI.
+// The Windows updater installs the NSIS setup, never the MSI. Never fall
+// back to whatever archive happens to be first (e.g. an MSI): if the
+// preferred artifact for this target is missing, the build failed — refuse.
 let pick = isWindowsTarget
-  ? archives.find((a) => a.dir.endsWith('nsis')) ?? archives[0]
-  : archives.find((a) => a.dir.endsWith('macos')) ?? archives[0];
-// A stale archive from another version must never be published as this release:
-// when the filename carries a version, it has to be this version.
+  ? archives.find((a) => a.dir.endsWith('nsis'))
+  : archives.find((a) => a.dir.endsWith('macos'));
+if (!pick) {
+  fail(
+    `No signed ${isWindowsTarget ? 'NSIS' : 'macOS'} updater archive found for target ${targetTriple} ` +
+      `(found: ${archives.map((a) => a.file).join(', ') || 'none'}); refusing to publish a different artifact.`,
+  );
+}
+// A stale archive must never be published as this release: when the filename
+// carries a version, it has to be this version; and either way the file must
+// have been produced by this run (macOS archives are unversioned by name,
+// e.g. TruongPaper.app.tar.gz, so the version check alone cannot catch a
+// leftover from an earlier build).
 const fileVersion = basename(pick.file).match(/(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)/)?.[1];
 if (fileVersion && fileVersion !== String(version)) {
   fail(`Signed archive ${pick.file} is for version ${fileVersion}, not ${version}; refusing to publish a stale artifact.`);
+}
+const pickMtime = statSync(join(pick.dir, pick.file)).mtimeMs;
+if (pickMtime < startedAt) {
+  fail(
+    `Signed archive ${pick.file} predates this build (modified ${new Date(pickMtime).toISOString()}); ` +
+      'refusing to publish a stale artifact. Delete old bundle output and rebuild.',
+  );
 }
 // Versioned archive name so artifacts from different releases cannot collide
 // when collected/uploaded side by side (e.g. TruongPaper.app.tar.gz has no

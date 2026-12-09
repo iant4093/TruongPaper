@@ -23,6 +23,7 @@ export const WorkshopBrowser: React.FC = () => {
   const [more, setMore] = useState(false);
   const [previewing, setPreviewing] = useState<string | null>(null);
   const inspect = useAppStore((s) => s.inspectWorkshopUrl);
+  const closePreview = useAppStore((s) => s.closeWorkshopPreview);
   const openAuth = useAppStore((s) => s.openSteamAuthModal);
   const wallpapers = useAppStore((s) => s.wallpapers);
   const guest = useAppStore((s) => s.guestAvailability);
@@ -54,7 +55,9 @@ export const WorkshopBrowser: React.FC = () => {
     if (data?.items.length) void loadGuestAvailability(data.items.map((item) => item.workshopId));
   }, [data, loadGuestAvailability]);
 
-  useEffect(() => () => { previewRequest.current++; }, []);
+  // Unmounting cancels any preview this view started, in the store too, so a late
+  // inspect response cannot open the modal after the user has left.
+  useEffect(() => () => { previewRequest.current++; closePreview(); }, [closePreview]);
   const preview = async (id: string) => {
     const request = ++previewRequest.current;
     setPreviewing(id); setPreviewError(null);
@@ -68,7 +71,12 @@ export const WorkshopBrowser: React.FC = () => {
     update({ tags: [...query.tags.filter((tag) => !group?.tags.some((t) => t.tag === tag)), ...(value ? [value] : [])] });
   };
   const changePage = (page: number) => {
-    setQuery((q) => (q.page === page ? q : { ...q, page }));
+    if (query.page === page) {
+      // Already on that page in the query: only a failed load of it refetches it.
+      if (error) setRetry((n) => n + 1);
+    } else {
+      setQuery((q) => (q.page === page ? q : { ...q, page }));
+    }
     scrollToTop(top.current);
   };
   // Steam pages hold 30 results, so use a column count that divides 30 (no half-empty last row).
@@ -125,7 +133,7 @@ export const WorkshopBrowser: React.FC = () => {
       </label>)}</div>
     </div>}
     <div className="workshop-results-info" role="status">
-      {loading ? 'Loading Steam Workshop…' : data ? `${data.totalItems.toLocaleString()} wallpapers · Page ${data.page.toLocaleString()}` : ''}
+      {loading ? 'Loading Steam Workshop…' : !error && data ? `${data.totalItems.toLocaleString()} wallpapers · Page ${data.page.toLocaleString()}` : ''}
     </div>
     {error && <div className="workshop-error" role="alert"><span>{error}</span><button className="button" onClick={() => setRetry((n) => n + 1)}>Retry</button></div>}
     {previewError && <div className="workshop-error" role="alert"><span>{previewError}</span>
@@ -144,9 +152,9 @@ export const WorkshopBrowser: React.FC = () => {
     </div>
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
     {data && data.totalPages > 1 && <div className="workshop-pagination">
-      <button className="button" aria-label="Previous Workshop page" disabled={loading || data.page <= 1} onClick={() => changePage(data.page - 1)}><ChevronLeft size={15} />Previous</button>
-      <PageJump page={data.page} totalPages={data.totalPages} disabled={loading} onGo={changePage} />
-      <button className="button" aria-label="Next Workshop page" disabled={loading || data.page >= data.totalPages} onClick={() => changePage(data.page + 1)}>Next<ChevronRight size={15} /></button>
+      <button className="button" aria-label="Previous Workshop page" disabled={loading || !!error || data.page <= 1} onClick={() => changePage(data.page - 1)}><ChevronLeft size={15} />Previous</button>
+      <PageJump page={data.page} totalPages={data.totalPages} disabled={loading || !!error} onGo={changePage} />
+      <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || data.page >= data.totalPages} onClick={() => changePage(data.page + 1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;
 };

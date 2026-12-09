@@ -262,15 +262,28 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
                 .filter(|index| playlist.items.get(*index).is_some())
                 .or_else(|| crate::commands::monitor::first_playlist_index(&playlist))
                 .unwrap_or(0);
-            let next = crate::scheduler::next_playlist_index(&playlist, current);
-            let can_advance =
-                playlist.items.get(next).is_some_and(|item| {
-                    crate::scheduler::playlist_item_allowed(playlist.mode, item)
-                }) && !(next == current
+            // Mirror the scheduler's advance exactly: the next mode-allowed *and playable*
+            // item (installed/readable/OS-supported/trusted), wrapping. `Ok` must mean the
+            // scheduler will actually show a new item, not merely that some allowed item
+            // exists (e.g. a Workshop item that is no longer playable).
+            let len = playlist.items.len();
+            let next = (1..=len).map(|step| (current + step) % len).find(|&idx| {
+                let item = &playlist.items[idx];
+                crate::scheduler::playlist_item_allowed(playlist.mode, item)
+                    && match item {
+                        crate::models::PlaylistItem::PhotoApiDraw => true,
+                        crate::models::PlaylistItem::Workshop { wallpaper_id } => {
+                            crate::commands::monitor::workshop_playable(&state, wallpaper_id)
+                        }
+                    }
+            });
+            let can_advance = next.is_some_and(|next| {
+                !(next == current
                     && matches!(
                         playlist.items.get(next),
                         Some(crate::models::PlaylistItem::Workshop { .. })
-                    ));
+                    ))
+            });
             if !can_advance {
                 return Err("This playlist has nothing to advance".into());
             }
@@ -337,6 +350,11 @@ static REGISTERED: Mutex<Registered> = parking_lot::const_mutex(Registered {
 /// wait for the main thread, where [`on_shortcut`] locks `REGISTERED` (a hotkey pressed during
 /// a change would otherwise freeze the app).
 static APPLYING: Mutex<()> = parking_lot::const_mutex(());
+
+/// Shortcuts the OS still has registered but `REGISTERED` no longer tracks (an `unregister`
+/// failed during a swap). They swallow the keypress and route nowhere, so they are retried
+/// at the start of the next [`apply_hotkeys`] instead of being forgotten.
+static ORPHANED: Mutex<Vec<Shortcut>> = parking_lot::const_mutex(Vec::new());
 
 /// Empty = disabled (`None`); otherwise a valid Tauri accelerator such as `CmdOrCtrl+Alt+P`.
 ///
@@ -411,13 +429,66 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
     }
     let _applying = APPLYING.lock();
     let manager = app.global_shortcut();
+    // Unregister with one retry and a log line: a discarded error here leaves an OS-level
+    // "zombie" shortcut that swallows keypresses. Zombies that survive the retry are kept
+    // in `ORPHANED` and retried on the next swap rather than forgotten.
+    let unregister = |shortcut: Shortcut| -> bool {
+        match manager.unregister(shortcut) {
+            Ok(()) => true,
+            Err(first) => {
+                tracing::warn!("unregistering hotkey {shortcut:?} failed ({first}); retrying");
+                match manager.unregister(shortcut) {
+                    Ok(()) => true,
+                    Err(second) => {
+                        tracing::warn!(
+                            "hotkey {shortcut:?} could not be unregistered ({second}); it stays registered with the OS until a later swap retries it"
+                        );
+                        false
+                    }
+                }
+            }
+        }
+    };
+    {
+        let mut orphans = ORPHANED.lock();
+        let pending = std::mem::take(&mut *orphans);
+        for shortcut in pending {
+            if !unregister(shortcut) {
+                orphans.push(shortcut);
+            }
+        }
+    }
     let previous = REGISTERED.lock().clone();
     // Publish the wanted mapping first: a press delivered during the swap is then either
     // ignored (still physically on the old shortcut) or routed to the new action, never
     // misrouted through the stale mapping.
     *REGISTERED.lock() = wanted.clone();
+    let mut released: Vec<Shortcut> = Vec::new();
     for shortcut in [previous.next, previous.pause].into_iter().flatten() {
-        let _ = manager.unregister(shortcut);
+        if unregister(shortcut) {
+            released.push(shortcut);
+        } else {
+            // The old shortcut is still OS-registered, so abort the swap and keep it
+            // tracked as active instead of publishing a mapping that ignores it.
+            let mut restored = previous.clone();
+            for s in released {
+                if let Err(err) = manager.register(s) {
+                    tracing::warn!(
+                        "could not restore hotkey {s:?} after an aborted swap ({err}); it is no longer registered"
+                    );
+                    if restored.next == Some(s) {
+                        restored.next = None;
+                    }
+                    if restored.pause == Some(s) {
+                        restored.pause = None;
+                    }
+                }
+            }
+            *REGISTERED.lock() = restored;
+            return Err(format!(
+                "Could not release the previous hotkey '{shortcut:?}'; your previous hotkeys stay in effect"
+            ));
+        }
     }
     let mut done: Vec<Shortcut> = Vec::new();
     for (label, raw, shortcut) in [
@@ -429,7 +500,9 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
             Ok(()) => done.push(shortcut),
             Err(err) => {
                 for s in done {
-                    let _ = manager.unregister(s);
+                    if !unregister(s) {
+                        ORPHANED.lock().push(s);
+                    }
                 }
                 let original = format!(
                     "Cannot use '{}' for {label}: it is already taken by another shortcut or application ({err})",
@@ -438,14 +511,24 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 // Roll back to the previous hotkeys and only claim they are active again
                 // when every one actually re-registered.
                 let mut rollback_errors = Vec::new();
+                let mut restored_shortcuts: Vec<Shortcut> = Vec::new();
                 for s in [previous.next, previous.pause].into_iter().flatten() {
-                    if let Err(e) = manager.register(s) {
-                        rollback_errors.push(e.to_string());
+                    match manager.register(s) {
+                        Ok(()) => restored_shortcuts.push(s),
+                        Err(e) => rollback_errors.push(e.to_string()),
                     }
                 }
                 if rollback_errors.is_empty() {
                     *REGISTERED.lock() = previous;
                     return Err(original);
+                }
+                // Partial rollback: any previous shortcut that did re-register is still
+                // OS-hooked. Unregister those instead of resetting the tracking to empty
+                // and stranding live-but-untracked hotkeys.
+                for s in restored_shortcuts {
+                    if !unregister(s) {
+                        ORPHANED.lock().push(s);
+                    }
                 }
                 *REGISTERED.lock() = Registered::default();
                 return Err(format!(

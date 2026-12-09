@@ -470,18 +470,36 @@ pub fn upsert_cached_photo(conn: &Connection, photo: &NewCachedPhoto) -> CoreRes
 /// Marks `photo_id` a favorite (backup restore). A photo that is not downloaded on this
 /// machine yet becomes a favorite when it is.
 pub fn restore_favorite(conn: &Connection, photo_id: &str) -> CoreResult<()> {
-    let updated = conn.execute(
-        "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
-        params![photo_id],
-    )?;
-    if updated == 0 {
-        let mut pending: Vec<String> =
-            get_setting(conn, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
-        if !pending.iter().any(|id| id == photo_id) && pending.len() < MAX_PENDING_FAVORITES {
-            pending.push(photo_id.to_string());
-            set_setting(conn, SETTING_PENDING_FAVORITES, &pending)?;
+    restore_favorites(conn, std::slice::from_ref(&photo_id.to_string()))
+}
+
+/// Bulk form of [`restore_favorite`]: backup imports restore many favorites at once, so the
+/// pending-favorites list is read and written once for the whole batch (one transaction)
+/// instead of rewriting the whole JSON blob per photo.
+pub fn restore_favorites(conn: &Connection, photo_ids: &[String]) -> CoreResult<()> {
+    if photo_ids.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut pending: Vec<String> = get_setting(&tx, SETTING_PENDING_FAVORITES)?.unwrap_or_default();
+    let mut pending_dirty = false;
+    for photo_id in photo_ids {
+        let updated = tx.execute(
+            "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
+            params![photo_id],
+        )?;
+        if updated == 0
+            && !pending.iter().any(|id| id == photo_id)
+            && pending.len() < MAX_PENDING_FAVORITES
+        {
+            pending.push(photo_id.clone());
+            pending_dirty = true;
         }
     }
+    if pending_dirty {
+        set_setting(&tx, SETTING_PENDING_FAVORITES, &pending)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -714,6 +732,22 @@ pub fn invalidate_photo_deck(conn: &Connection, filter_key: &str) -> CoreResult<
     conn.execute(
         "DELETE FROM photo_deck_meta WHERE filter_key = ?1",
         params![filter_key],
+    )?;
+    Ok(())
+}
+
+/// Refreshes album/featured metadata of an already-cached photo from a fresh deck entry,
+/// without touching its file, dimensions, or shown state.
+pub fn refresh_cached_photo_metadata(
+    conn: &Connection,
+    photo_id: &str,
+    album_slug: &str,
+    album_url: &str,
+    featured: bool,
+) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE photos_cache SET album_slug = ?1, album_url = ?2, featured = ?3 WHERE id = ?4",
+        params![album_slug, album_url, i32::from(featured), photo_id],
     )?;
     Ok(())
 }
@@ -1103,6 +1137,11 @@ pub fn cached_bytes_total(conn: &Connection) -> CoreResult<u64> {
 
 /// Chooses which files must go to fit `incoming_bytes` under `max_cache_bytes`: oldest
 /// already-shown, non-favorite, non-displayed first. Unshown (queued) photos are never chosen.
+///
+/// Accounting contract: `incoming_bytes` must NOT yet be reflected in `photos_cache`
+/// (plan before inserting the new row), or the caller must pass `0` after inserting it.
+/// Passing the new photo's bytes after its row is committed double-counts it and evicts
+/// one photo too many.
 pub fn plan_cache_eviction(
     conn: &Connection,
     app_data_dir: &Path,
@@ -1552,24 +1591,30 @@ pub fn load_photo_settings(conn: &Connection) -> CoreResult<PhotoSettings> {
         featured_only: get_setting(conn, SETTING_FEATURED_ONLY)?.unwrap_or(defaults.featured_only),
         exhaustion_auto_reset: get_setting(conn, SETTING_EXHAUSTION_AUTO_RESET)?
             .unwrap_or(defaults.exhaustion_auto_reset),
-        max_cache_bytes: get_setting(conn, SETTING_MAX_CACHE_BYTES)?
-            .unwrap_or(defaults.max_cache_bytes),
+        max_cache_bytes: clamp_max_cache_bytes(
+            get_setting(conn, SETTING_MAX_CACHE_BYTES)?.unwrap_or(defaults.max_cache_bytes),
+        ),
     })
 }
 
-/// Persists the filter mode and featured-only flag.
+/// Persists the filter mode and featured-only flag in one transaction, so a failure
+/// between the two writes cannot leave a half-applied filter.
 pub fn save_photo_filter(
     conn: &Connection,
     mode: FilterMode,
     featured_only: bool,
 ) -> CoreResult<()> {
-    set_setting(conn, SETTING_FILTER_MODE, &mode)?;
-    set_setting(conn, SETTING_FEATURED_ONLY, &featured_only)
+    let tx = conn.unchecked_transaction()?;
+    set_setting(&tx, SETTING_FILTER_MODE, &mode)?;
+    set_setting(&tx, SETTING_FEATURED_ONLY, &featured_only)?;
+    tx.commit()?;
+    Ok(())
 }
 
-/// Persists the disk cache budget.
+/// Persists the disk cache budget (clamped to the UI contract range).
 pub fn save_max_cache_bytes(conn: &Connection, max_bytes: u64) -> CoreResult<()> {
-    set_setting(conn, SETTING_MAX_CACHE_BYTES, &max_bytes)
+    let clamped = clamp_max_cache_bytes(max_bytes);
+    set_setting(conn, SETTING_MAX_CACHE_BYTES, &clamped)
 }
 
 /// Builds the active [`PhotoFilter`] from settings + enabled albums, plus the ids on screen.
@@ -2267,7 +2312,13 @@ mod tests {
         let s = load_photo_settings(&conn).unwrap();
         assert_eq!(s.filter_mode, FilterMode::Albums);
         assert!(s.featured_only && !s.exhaustion_auto_reset);
-        assert_eq!(s.max_cache_bytes, 1234);
+        // Values outside the UI contract range are clamped on save/load.
+        assert_eq!(s.max_cache_bytes, MIN_MAX_CACHE_BYTES);
+        save_max_cache_bytes(&conn, u64::MAX).unwrap();
+        assert_eq!(
+            load_photo_settings(&conn).unwrap().max_cache_bytes,
+            MAX_MAX_CACHE_BYTES
+        );
 
         let (_, f, displayed) = load_active_filter(&conn, Some("portrait".into())).unwrap();
         assert_eq!(f.album_slugs, vec!["cape-horn-11-7"]);

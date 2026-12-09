@@ -45,10 +45,20 @@ pub struct SteamSession {
     /// Serializes sign-in supersede/cancel with registration, so a concurrent cancel cannot
     /// be lost between cancelling the old login and registering the new one.
     login_gate: tokio::sync::Mutex<()>,
-    /// Bumped on sign-out: a sign-in completing concurrently must not resurrect the account.
+    /// Bumped on sign-out *and* at the start of every sign-in attempt: a sign-in completing
+    /// concurrently (or a delayed earlier one) must not resurrect/overwrite the account.
+    /// Each attempt captures its generation as a token and `save_signed_in_account`
+    /// re-checks it under `login_gate`.
     account_generation: AtomicU64,
-    /// Core-assets bootstrap single-flight flag.
-    core_assets_bootstrapping: std::sync::atomic::AtomicBool,
+    /// Core-assets bootstrap single-flight lock: concurrent callers queue on it (join the
+    /// flight) and re-check whether the assets are present once they acquire it, so a
+    /// failed winner is retried by the next waiter instead of being lost.
+    core_assets_bootstrap_lock: tokio::sync::Mutex<()>,
+    /// Tracked bootstrap tasks, so shutdown can abort/await them like sidecar tasks: an
+    /// untracked bootstrap could spawn a sidecar after `abort_all_and_wait` returned.
+    bootstrap_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Set by `abort_all`/`abort_all_and_wait`: no new bootstrap task may start afterwards.
+    shutting_down: std::sync::atomic::AtomicBool,
     /// Whether the old keychain copy of the account name has been looked up this launch.
     legacy_checked: std::sync::atomic::AtomicBool,
     next_id: AtomicU64,
@@ -225,9 +235,25 @@ impl SteamSession {
         self.tasks.lock().len()
     }
 
+    /// Registers a core-assets bootstrap task so shutdown tracks it. Refused once shutting
+    /// down; the check and the push happen under the same lock `abort_all_and_wait` drains
+    /// under, so a bootstrap cannot slip in after the drain snapshot.
+    fn spawn_bootstrap_task(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.bootstrap_tasks.lock();
+        if self.shutting_down.load(Ordering::SeqCst) {
+            tracing::debug!("core assets bootstrap skipped: session is shutting down");
+            return;
+        }
+        tasks.push(tokio::spawn(fut));
+    }
+
     /// Kills every sidecar (`kill_on_drop`) by aborting its task.
     pub fn abort_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         for (_, handle) in self.tasks.lock().drain() {
+            handle.abort();
+        }
+        for handle in self.bootstrap_tasks.lock().drain(..) {
             handle.abort();
         }
         self.logins.lock().clear();
@@ -238,13 +264,23 @@ impl SteamSession {
     /// DepotDownloader child (kill_on_drop runs on task teardown) outlives the caller — the
     /// updater relies on this before the binary is overwritten / the process exits.
     pub async fn abort_all_and_wait(&self) {
+        // Flag first: a bootstrap registering after this point is refused, and one that
+        // registered before is drained below (both serialize on `bootstrap_tasks`).
+        self.shutting_down.store(true, Ordering::SeqCst);
         let handles: Vec<_> = self.tasks.lock().drain().map(|(_, h)| h).collect();
         for handle in &handles {
+            handle.abort();
+        }
+        let bootstraps: Vec<_> = self.bootstrap_tasks.lock().drain(..).collect();
+        for handle in &bootstraps {
             handle.abort();
         }
         self.logins.lock().clear();
         *self.two_fa_tx.lock() = None;
         for handle in handles {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        }
+        for handle in bootstraps {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
         }
     }
@@ -477,7 +513,14 @@ impl SteamSession {
             return (!name.is_empty()).then(|| name.to_string());
         }
         if !self.legacy_checked.swap(true, Ordering::Relaxed) {
+            // Generation check around the keychain read: a logout (or a newer sign-in)
+            // landing meanwhile must not be undone by this migration writing the old
+            // username back to the account file.
+            let generation = self.account_generation.load(Ordering::SeqCst);
             if let Ok(Some(name)) = VAULT.get(SECRET_STEAM_USERNAME) {
+                if self.account_generation.load(Ordering::SeqCst) != generation {
+                    return None;
+                }
                 let _ = self.set_account(Some(&name));
                 return Some(name);
             }
@@ -618,35 +661,47 @@ pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String
     state.library.invalidate_all();
     {
         let conn = state.db.lock();
+        // Respect pending-delete tombstones: a folder the user deleted (incl. a
+        // Steam-managed one whose files remain for Steam) must not be resurrected by
+        // re-upserting its row here. Legit recreates clear their tombstone explicitly
+        // (local import, Workshop re-download) before syncing.
+        let pending = db::pending_delete_dirs(&conn)?;
         for w in &found {
-            db::upsert_discovered(&conn, w)?;
+            if !pending.iter().any(|d| d == &w.install_dir) {
+                db::upsert_discovered(&conn, w)?;
+            }
         }
         for w in &local {
-            crate::commands::library::upsert_local(&conn, w)?;
+            if !pending.iter().any(|d| d == &w.install_dir) {
+                crate::commands::library::upsert_local(&conn, w)?;
+            }
         }
     }
     list_items(state).await
 }
 
+async fn core_assets_needed(root: &Path) -> bool {
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        !core_assets_bootstrapped(&root) && find_local_we_core_assets_dir().is_none()
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// First-run Wallpaper Engine core `assets/` bootstrap (skipped when a local WE install exists).
 async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathBuf, user: String) {
-    let needed = {
-        let root = root.clone();
-        tokio::task::spawn_blocking(move || {
-            !core_assets_bootstrapped(&root) && find_local_we_core_assets_dir().is_none()
-        })
-        .await
-        .unwrap_or(false)
-    };
-    if !needed {
+    if !core_assets_needed(&root).await {
         return;
     }
-    // Single-flight: two downloads finishing together must not race DepotDownloader into the
-    // same destination folder (the check above is check-then-run with no lock).
-    if session
-        .core_assets_bootstrapping
-        .swap(true, Ordering::SeqCst)
-    {
+    if session.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+    // Single-flight with joining: concurrent callers queue on the lock instead of returning
+    // immediately, then re-check. A winner that succeeded makes waiters exit via the
+    // re-check; a winner that failed lets the next waiter retry as leader.
+    let _flight = session.core_assets_bootstrap_lock.lock().await;
+    if session.shutting_down.load(Ordering::SeqCst) || !core_assets_needed(&root).await {
         return;
     }
     let args = match write_core_assets_filelist(&root)
@@ -656,9 +711,6 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
         Ok(a) => a,
         Err(err) => {
             tracing::warn!("core assets bootstrap skipped: {err}");
-            session
-                .core_assets_bootstrapping
-                .store(false, Ordering::SeqCst);
             return;
         }
     };
@@ -675,9 +727,6 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
         |_| {},
     )
     .await;
-    session
-        .core_assets_bootstrapping
-        .store(false, Ordering::SeqCst);
     if let Err(err) = result {
         tracing::warn!("core assets bootstrap failed: {err}");
     }
@@ -741,6 +790,9 @@ pub async fn steam_download_workshop_item(
     emit_progress(&app, &workshop_id, &title, 0.0, "downloading", None);
 
     let download = async {
+        // Set by the cancel watcher during the install/sync phase (and by the guest
+        // branch on cancel), so cancellation is polled past the sidecar/guest download too.
+        let download_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if let Some(username) = username.as_deref() {
             tokio::fs::create_dir_all(&staging_dir)
                 .await
@@ -763,19 +815,36 @@ pub async fn steam_download_workshop_item(
         } else {
             // The blocking unpack/install phase polls this flag between entries and before
             // the final rename, so cancelling stops it instead of racing the cleanup below.
-            let guest_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let guest = truongpaper_steam::guest_download::download_guest_workshop(
                 &workshop_id,
                 &staging_dir,
-                Arc::clone(&guest_cancelled),
+                Arc::clone(&download_cancelled),
                 |pct| {
                     emit_progress(&app, &workshop_id, &title, pct, "downloading", None);
                 },
             );
+            let mut guest = Box::pin(guest);
             tokio::select! {
-                res = guest => res.map_err(|e| e.to_string())?,
+                res = &mut guest => res.map_err(|e| e.to_string())?,
                 () = download_guard.cancel.notified() => {
-                    guest_cancelled.store(true, Ordering::SeqCst);
+                    download_cancelled.store(true, Ordering::SeqCst);
+                    // Drain the guest future instead of dropping it: dropping detaches its
+                    // `spawn_blocking` unpack/install, which would keep writing into the
+                    // staging folder while the cleanup below removes it. The flag makes it
+                    // bail at its next poll (per CDN chunk / archive entry / pre-install
+                    // check); bounded because the lookup phase does not poll the flag.
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(35),
+                        &mut guest,
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(_) => tracing::warn!(
+                            "guest download for {workshop_id} did not stop within 35s of \
+                             cancellation; its detached unpack will bail at the next poll"
+                        ),
+                    }
                     return Err(DOWNLOAD_CANCELLED.to_string());
                 }
             }
@@ -791,19 +860,61 @@ pub async fn steam_download_workshop_item(
         } else {
             Vec::new()
         };
+        // Poll cancellation through the install/sync phase too: a watcher turns the
+        // download's `Notify` into the flag the blocking install closure checks (before
+        // the staged install and on every `with_io_retry` attempt).
+        let cancel_watcher = {
+            let flag = Arc::clone(&download_cancelled);
+            let cancel = Arc::clone(&download_guard.cancel);
+            tokio::spawn(async move {
+                cancel.notified().await;
+                flag.store(true, Ordering::SeqCst);
+            })
+        };
+        let install_flag = Arc::clone(&download_cancelled);
         let installed = tokio::task::spawn_blocking(move || {
+            if install_flag.load(Ordering::SeqCst) {
+                return Err(DOWNLOAD_CANCELLED.to_string());
+            }
             if truongpaper_steam::local_sync::read_item_dir(&staged, &folder).is_none() {
                 return Err(
                     "Download finished but the item has no readable project.json".to_string(),
                 );
             }
-            crate::commands::library::with_io_retry(|| install_staged(&staged, &target, &backup))
-                .map_err(|e| e.to_string())
+            crate::commands::library::with_io_retry(|| {
+                if install_flag.load(Ordering::SeqCst) {
+                    // Abort remaining retries promptly; the flag check after the join
+                    // turns this into the cancelled outcome.
+                    return Ok(());
+                }
+                install_staged(&staged, &target, &backup)
+            })
+            .map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())?;
+        if download_cancelled.load(Ordering::SeqCst) {
+            cancel_watcher.abort();
+            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                .await;
+            return Err(DOWNLOAD_CANCELLED.to_string());
+        }
+        // A successful install is a legit recreate of this folder: clear any pending-delete
+        // tombstone before syncing, or `sync_library` would filter the new item out.
+        if installed.is_ok() {
+            let target_dir = out_dir.to_string_lossy().into_owned();
+            if let Err(err) = db::remove_pending_delete_dir(&state.db.lock(), &target_dir) {
+                tracing::warn!(
+                    "downloaded {target_dir} but could not clear its pending-delete record: {err}"
+                );
+            }
+        }
         let items = sync_library(&state).await;
         crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing).await;
+        cancel_watcher.abort();
+        if download_cancelled.load(Ordering::SeqCst) {
+            return Err(DOWNLOAD_CANCELLED.to_string());
+        }
         installed?;
         let items = items?;
         if !items.iter().any(|w| w.wallpaper_id == wallpaper_id) {
@@ -820,11 +931,15 @@ pub async fn steam_download_workshop_item(
         Ok(wallpaper_id) => {
             emit_progress(&app, &workshop_id, &title, 100.0, "completed", None);
             if let Some(username) = username {
-                tauri::async_runtime::spawn(bootstrap_core_assets_if_needed(
-                    Arc::clone(&state.steam),
-                    state.core_assets_root(),
-                    username,
-                ));
+                // Tracked (not a detached spawn): `abort_all_and_wait` aborts and awaits
+                // bootstrap tasks too, so one cannot spawn a sidecar after shutdown began.
+                state
+                    .steam
+                    .spawn_bootstrap_task(bootstrap_core_assets_if_needed(
+                        Arc::clone(&state.steam),
+                        state.core_assets_root(),
+                        username,
+                    ));
             }
             Ok(wallpaper_id)
         }
@@ -854,6 +969,13 @@ pub async fn steam_cancel_download(
 /// `DepotDownloader -qr`: streams `steam-auth://qr-matrix`, saves and returns the account name.
 #[tauri::command]
 pub async fn steam_login_qr(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    // Login-start generation bump: this attempt's token supersedes any earlier in-flight
+    // sign-in, whose delayed save will then be rejected in `save_signed_in_account`.
+    let login_generation = state
+        .steam
+        .account_generation
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
     let mut account = None;
     let run = run_sidecar(
         &state.steam,
@@ -877,7 +999,7 @@ pub async fn steam_login_qr(app: AppHandle, state: State<'_, AppState>) -> Resul
     };
     result?;
     let account = account.ok_or_else(|| "Steam signed in, but the downloader did not report the account name. Try Username & 2FA.".to_string())?;
-    save_signed_in_account(&state, &account).await?;
+    save_signed_in_account(&state, &account, login_generation).await?;
     Ok(account)
 }
 
@@ -926,6 +1048,12 @@ pub async fn steam_login_credentials(
             ));
         }
     }
+    // Login-start generation bump (see `steam_login_qr`).
+    let login_generation = state
+        .steam
+        .account_generation
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
     let run = run_sidecar(
         &state.steam,
         args,
@@ -942,7 +1070,7 @@ pub async fn steam_login_credentials(
         }
     }
     let account = username.trim().to_string();
-    save_signed_in_account(&state, &account).await?;
+    save_signed_in_account(&state, &account, login_generation).await?;
     Ok(account)
 }
 
@@ -963,8 +1091,24 @@ pub async fn steam_submit_2fa_code(state: State<'_, AppState>, code: String) -> 
 
 /// Saves `account` as the signed-in account. Switching from another account forgets that
 /// one's saved DepotDownloader login, as signing out would.
-async fn save_signed_in_account(state: &AppState, account: &str) -> Result<(), String> {
-    let generation = state.steam.account_generation.load(Ordering::SeqCst);
+///
+/// The whole save phase runs under `login_gate` and re-checks the attempt's
+/// `login_generation` token (captured at sign-in start) both before and after the
+/// forget-previous await: an earlier sign-in finishing late, or a logout, cannot overwrite
+/// the account a newer attempt (or the sign-out) established.
+async fn save_signed_in_account(
+    state: &AppState,
+    account: &str,
+    login_generation: u64,
+) -> Result<(), String> {
+    let _gate = state.steam.login_gate.lock().await;
+    let superseded = || {
+        "Steam sign-in was superseded by a newer sign-in or signing out; please sign in again"
+            .to_string()
+    };
+    if state.steam.account_generation.load(Ordering::SeqCst) != login_generation {
+        return Err(superseded());
+    }
     if let Some(previous) = state
         .steam
         .account()
@@ -975,16 +1119,20 @@ async fn save_signed_in_account(state: &AppState, account: &str) -> Result<(), S
         })
         .await;
     }
-    if state.steam.account_generation.load(Ordering::SeqCst) != generation {
-        return Err(
-            "Steam sign-in was superseded by signing out; please sign in again".to_string(),
-        );
+    if state.steam.account_generation.load(Ordering::SeqCst) != login_generation {
+        return Err(superseded());
     }
     state.steam.set_account(Some(account))
 }
 
 #[tauri::command]
 pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
+    // Hold `login_gate` through the whole sign-out: generation bump, task abort and the
+    // account/token clearing are serialized against `save_signed_in_account`, so a sign-in
+    // completing concurrently cannot resurrect the account being cleared (its save either
+    // finished before this gate was taken — and is then cleared below — or waits and is
+    // rejected by its generation token).
+    let _gate = state.steam.login_gate.lock().await;
     // Any sign-in completing from here on must not resurrect the account being cleared.
     state
         .steam
@@ -998,12 +1146,22 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     state.steam.legacy_checked.store(true, Ordering::SeqCst);
     // DepotDownloader keeps its own remembered login outside TruongPaper's data: without
     // removing it, the account stayed usable (any password worked) after signing out.
+    // Verify, mirroring the credentials path: if a store still holds the token, fail and
+    // leave the account name in place instead of claiming a sign-out that did not happen.
     if let Some(account) = state.steam.account() {
-        let removed = tokio::task::spawn_blocking(move || {
-            truongpaper_steam::account_store::forget_account(&account)
+        let forget_account = account.clone();
+        let (removed, still_present) = tokio::task::spawn_blocking(move || {
+            let removed = truongpaper_steam::account_store::forget_account(&forget_account);
+            let still_present = truongpaper_steam::account_store::has_login_token(&forget_account);
+            (removed, still_present)
         })
         .await
-        .unwrap_or(0);
+        .map_err(|e| e.to_string())?;
+        if still_present {
+            return Err(format!(
+                "Could not remove the saved Steam login for '{account}'; you are still signed in"
+            ));
+        }
         tracing::info!("signed out of Steam; removed the saved login from {removed} store(s)");
     }
     state.steam.set_account(None)?;

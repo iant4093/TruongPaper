@@ -284,20 +284,38 @@ mod imp {
 
     impl Shared {
         fn pids(&self) -> Vec<u32> {
-            let mut pids = self.job.process_ids();
-            if !pids.contains(&self.child_pid) {
-                pids.push(self.child_pid);
-            }
-            pids
+            // The job is the source of truth: its current members only. (The root
+            // pid used to be reinserted unconditionally, which kept "owning" /
+            // suspending a dead — possibly recycled — pid after the job exited.)
+            self.job.process_ids()
         }
 
-        /// The stored window if it still exists, else a fresh search.
+        /// Owning pid of `hwnd` (0 when the window is gone/invalid).
+        fn window_owner_pid(hwnd: HWND) -> u32 {
+            let mut pid = 0u32;
+            // SAFETY: `pid` outlives the call; the API accepts any handle value.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            pid
+        }
+
+        /// `true` when `hwnd` exists and is owned by a process still in the job.
+        /// Stored HWNDs must pass this before being stripped/attached: after a
+        // setup gap a recycled HWND value could point at another process's window.
+        fn window_is_ours(&self, hwnd: HWND) -> bool {
+            // SAFETY: `IsWindow` accepts any value.
+            unsafe { IsWindow(Some(hwnd)) }.as_bool()
+                && self.pids().contains(&Self::window_owner_pid(hwnd))
+        }
+
+        /// The stored window if it still exists *and* still belongs to the job, else
+        /// a fresh search (which filters by job pid the same way).
         fn current_window(&self) -> Option<HWND> {
             let stored = *self.hwnd.lock();
             if let Some(h) = stored {
                 let hwnd = HWND(h as *mut _);
-                // SAFETY: `IsWindow` accepts any value.
-                if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                if self.window_is_ours(hwnd) {
                     return Some(hwnd);
                 }
             }
@@ -321,6 +339,18 @@ mod imp {
             let Some(hwnd) = self.current_window() else {
                 return false;
             };
+            // Re-verify ownership immediately before stripping/attaching: the stored
+            // HWND was pid-checked by `current_window`, but never act on a window
+            // whose owner is no longer in the job.
+            if !self.window_is_ours(hwnd) {
+                let mut slot = self.hwnd.lock();
+                if *slot == Some(hwnd.0 as isize) {
+                    *slot = None;
+                }
+                drop(slot);
+                self.reattach_pending.store(true, Ordering::Release);
+                return false;
+            }
             let rect = *self.rect.lock();
             // SAFETY: Win32 window calls on an existing window; may block while the target is
             // busy, which is why this runs on a helper thread.
@@ -500,33 +530,31 @@ mod imp {
             // No window yet (slow starter whose one-shot search timed out) or a stale HWND
             // (the app replaced its splash window): both are attach-needed, not terminal —
             // the helper thread below re-searches via `attach()` instead of giving up.
+            // Fast path is strict: pid ownership, visibility, exact placement, and the
+            // desktop parent (Progman/WorkerW) with correct sibling order — merely
+            // having *a* live parent at the right rect is not "in place".
             let stored = *s.hwnd.lock();
             let rect = s.rect.lock().to_rect();
             // SAFETY: read-only queries; they accept any handle value.
-            let (exists, attached, placed) = match stored {
+            let in_place = match stored {
                 Some(h) => {
                     let hwnd = HWND(h as *mut _);
                     unsafe {
                         let mut current = RECT::default();
-                        (
-                            IsWindow(Some(hwnd)).as_bool(),
-                            GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()),
-                            GetWindowRect(hwnd, &mut current).is_ok() && current == rect,
-                        )
+                        s.window_is_ours(hwnd)
+                            && IsWindowVisible(hwnd).as_bool()
+                            && GetWindowRect(hwnd, &mut current).is_ok()
+                            && current == rect
+                            && crate::win_desktop::desktop_parent_order_ok(hwnd)
                     }
                 }
-                None => (false, false, false),
+                None => false,
             };
-            if exists && attached && placed {
+            if in_place {
                 return;
             }
-            let h = stored.unwrap_or(0);
-            if !exists && stored.is_some() {
-                let mut slot = s.hwnd.lock();
-                if *slot == stored {
-                    *slot = None;
-                }
-            }
+            // Capture nothing stale: the helper re-reads the current HWND/rect under
+            // the attach lock and aborts/re-searches if they changed meanwhile.
             on_helper_thread(&self.shared, move |s| {
                 // An attach (or an earlier pass stuck on a hung window) is running: leave it
                 // to that one rather than piling up threads.
@@ -536,19 +564,47 @@ mod imp {
                 if s.stopped.load(Ordering::Acquire) || s.suspended.load(Ordering::Acquire) {
                     return;
                 }
+                let current_stored = *s.hwnd.lock();
+                let current_rect = s.rect.lock().to_rect();
+                let Some(h) = current_stored else {
+                    drop(guard);
+                    s.attach();
+                    return;
+                };
                 // Window handles are not `Send`: rebuild it from the raw value.
                 let hwnd = HWND(h as *mut _);
+                if !s.window_is_ours(hwnd) {
+                    let mut slot = s.hwnd.lock();
+                    if *slot == current_stored {
+                        *slot = None;
+                    }
+                    drop(slot);
+                    drop(guard);
+                    s.attach();
+                    return;
+                }
                 // Checked again under the lock: an attach may have finished meanwhile.
                 // SAFETY: read-only queries.
-                let attached_now =
-                    exists && unsafe { GetParent(hwnd).is_ok_and(|p| IsWindow(Some(p)).as_bool()) };
+                let (attached_now, placed_now) = unsafe {
+                    let mut current = RECT::default();
+                    (
+                        IsWindowVisible(hwnd).as_bool()
+                            && crate::win_desktop::desktop_parent_order_ok(hwnd),
+                        GetWindowRect(hwnd, &mut current).is_ok() && current == current_rect,
+                    )
+                };
+                if attached_now && placed_now {
+                    return;
+                }
                 if attached_now {
                     // SAFETY: a window of the wallpaper's process; may block, hence the
                     // helper thread (the lock keeps later passes from waiting behind it).
                     // Fresh handles: drift repair needs current parent/order state, and this
                     // only runs on the rare drift path.
                     let desktop = unsafe { crate::win_desktop::setup_desktop_layer() };
-                    unsafe { crate::win_desktop::keep_over_monitor(hwnd, desktop.as_ref(), rect) };
+                    unsafe {
+                        crate::win_desktop::keep_over_monitor(hwnd, desktop.as_ref(), current_rect)
+                    };
                 } else {
                     drop(guard);
                     s.attach();
@@ -557,48 +613,82 @@ mod imp {
         }
 
         /// Suspends (`true`) or resumes every process of the job. Confirmed pids are tracked
-        /// so suspend never stacks twice on one process, and a call that failed for some pids
-        /// leaves the state flag unset so the caller's periodic sync retries exactly those.
+        /// so suspend never stacks twice on one process; the job is re-snapshotted until
+        /// membership is stable so newborns cannot escape, and on partial failure the
+        /// state flag mirrors the confirmed set so the periodic sync retries the rest.
         pub fn set_suspended(&self, suspend: bool) {
             let s = &self.shared;
             if s.stopped.load(Ordering::Acquire) {
                 return;
             }
             // Let a running attach pass finish first (its window calls would block on the
-            // suspended process), but never stall the caller on a hung wallpaper window.
-            let guard = s.attach_lock.try_lock_for(Duration::from_millis(200));
-            let pids = s.pids();
+            // suspended process), but never stall the caller on a hung wallpaper window:
+            // if the lock is not acquired in time, change nothing (flag and confirmed
+            // set untouched) so the periodic sync retries the whole operation.
+            let Some(guard) = s.attach_lock.try_lock_for(Duration::from_millis(200)) else {
+                tracing::warn!(
+                    "application wallpaper: attach in progress; deferring {} to next sync",
+                    if suspend { "suspend" } else { "resume" }
+                );
+                return;
+            };
+            let mut pids: Vec<u32> = Vec::new();
             let mut failed = 0usize;
+            let mut stable = false;
             {
                 let mut confirmed = s.suspended_pids.lock();
-                // Forget pids that left the job (or exited): id reuse must never inherit a
-                // confirmed-suspended mark (or skip a needed resume).
-                confirmed.retain(|pid| pids.contains(pid));
-                if suspend {
-                    for pid in &pids {
-                        if confirmed.contains(pid) {
-                            continue;
+                // Re-snapshot until the job membership is stable (bounded): a child
+                // spawned while earlier pids were being suspended would otherwise
+                // escape unsuspended. Once its parents are suspended it can spawn
+                // no more, so a few passes converge.
+                for _pass in 0..8 {
+                    pids = s.pids();
+                    // Forget pids that left the job (or exited): id reuse must never inherit a
+                    // confirmed-suspended mark (or skip a needed resume).
+                    confirmed.retain(|pid| pids.contains(pid));
+                    failed = 0;
+                    if suspend {
+                        for pid in &pids {
+                            if confirmed.contains(pid) {
+                                continue;
+                            }
+                            if suspend_pid(*pid, true) {
+                                confirmed.insert(*pid);
+                            } else {
+                                failed += 1;
+                            }
                         }
-                        if suspend_pid(*pid, true) {
-                            confirmed.insert(*pid);
-                        } else {
-                            failed += 1;
+                    } else {
+                        for pid in &pids {
+                            if !confirmed.contains(pid) {
+                                continue;
+                            }
+                            if suspend_pid(*pid, false) {
+                                confirmed.remove(pid);
+                            } else {
+                                failed += 1;
+                            }
                         }
                     }
-                } else {
-                    for pid in &pids {
-                        if !confirmed.contains(pid) {
-                            continue;
-                        }
-                        if suspend_pid(*pid, false) {
-                            confirmed.remove(pid);
-                        } else {
-                            failed += 1;
-                        }
+                    if s.pids() == pids {
+                        stable = true;
+                        break;
                     }
                 }
-                if failed == 0 {
+                if suspend && !stable && failed == 0 {
+                    // Membership never settled: a newborn may have escaped this
+                    // call; report failure so the flag is not marked clean and the
+                    // next sync re-checks (and suspends it).
+                    failed = 1;
+                }
+                if failed == 0 && (stable || !suspend) {
                     s.suspended.store(suspend, Ordering::Release);
+                } else {
+                    // Partial state: the flag must reflect reality — while any pid
+                    // remains confirmed-suspended the wallpaper *is* suspended
+                    // (attach passes defer instead of blocking on it), and the
+                    // confirmed set lets the next sync retry exactly the rest.
+                    s.suspended.store(!confirmed.is_empty(), Ordering::Release);
                 }
             }
             drop(guard);
@@ -610,14 +700,15 @@ mod imp {
                     if suspend { "suspend" } else { "resume" }
                 );
             }
-            if !suspend && failed == 0 && s.reattach_pending.load(Ordering::Acquire) {
+            if !suspend && failed == 0 && stable && s.reattach_pending.load(Ordering::Acquire) {
                 on_helper_thread(s, |s| {
                     s.attach();
                 });
             }
         }
 
-        /// Terminates the whole process tree and waits (bounded) for the main process to exit.
+        /// Terminates the whole process tree and waits (bounded) for the main process
+        /// *and every remaining job member* to exit.
         pub fn stop(&mut self) {
             self.shared.stopped.store(true, Ordering::Release);
             let Some(mut child) = self.child.take() else {
@@ -638,6 +729,24 @@ mod imp {
                 );
             } else {
                 let _ = child.try_wait();
+            }
+            // Wait for the job to drain, not just the main process: grandchildren
+            // can outlive the root briefly after TerminateJobObject, and callers
+            // (and the job-kill test) rely on `process_ids()` being empty on return.
+            let deadline = Instant::now() + STOP_WAIT;
+            loop {
+                let remaining = self.shared.job.process_ids();
+                if remaining.is_empty() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    tracing::warn!(
+                        "application wallpaper job still has {} process(es) after {STOP_WAIT:?}: {remaining:?}",
+                        remaining.len()
+                    );
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }

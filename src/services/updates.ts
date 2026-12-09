@@ -16,6 +16,19 @@ let pending: Update | null = null;
 let checking: Promise<AvailableUpdate | null> | null = null;
 /** The one in-flight install, if any; concurrent callers share it instead of racing. */
 let installing: Promise<void> | null = null;
+/** Update object an in-flight install is running against; closing it mid-install would break the install. */
+let installingUpdate: Update | null = null;
+/** Replaced updates whose close() is deferred until the install using them settles. */
+const deferredClose = new Set<Update>();
+
+/** Release a plugin Update's resources; a missing/throwing close() must not break checking. */
+function closeUpdate(u: Update): void {
+  try {
+    void u.close?.()?.catch(() => {});
+  } catch {
+    // Already released or a test double without close(): nothing to clean up.
+  }
+}
 const listeners = new Set<(u: AvailableUpdate | null) => void>();
 
 const summarize = (u: Update): AvailableUpdate => ({
@@ -69,7 +82,14 @@ async function checkWithDiagnosis(): Promise<Update | null> {
 export function checkForUpdate(): Promise<AvailableUpdate | null> {
   if (checking) return checking;
   const run = (async () => {
+    const previous = pending;
     pending = await checkWithDiagnosis();
+    // Release the replaced Update instead of leaking its plugin resources. While an
+    // install is running against it, defer the close until that install settles.
+    if (previous && previous !== pending) {
+      if (installingUpdate === previous) deferredClose.add(previous);
+      else closeUpdate(previous);
+    }
     const info = availableUpdate();
     notify(info);
     return info;
@@ -95,6 +115,8 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   // download/install/restart sequence is running (its plugin events belong to the old one).
   const update = pending;
   if (!update) throw new Error('No update available');
+  installingUpdate = update;
+  try {
   let downloaded = 0;
   let total: number | null = null;
   // Download (and verify) first: a failed download must not leave the desktop without wallpapers.
@@ -128,4 +150,8 @@ TruongPaper will restart so your wallpapers come back.`, {
     throw error;
   }
   await invoke('restart_app_after_update');
+  } finally {
+    if (installingUpdate === update) installingUpdate = null;
+    if (deferredClose.delete(update)) closeUpdate(update);
+  }
 }

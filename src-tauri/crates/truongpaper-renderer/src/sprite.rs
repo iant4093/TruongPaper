@@ -163,20 +163,22 @@ impl AtlasPacker {
             }
             // u64 math: with huge atlas dims the u32 products wrap and would pass the
             // limits with a bogus layout (then panic indexing the tiny buffer in `add`).
+            // Consider every layout that fits both the dimension and byte budgets at
+            // this resolution before downscaling: the min-max-side layout can waste
+            // cells past the byte budget while another grid fits it at full resolution.
             let best = (1..=n)
                 .map(|cols| (cols, n.div_ceil(cols)))
                 .filter(|(c, r)| {
                     u64::from(*c) * u64::from(sw) <= u64::from(MAX_PACKED_DIMENSION)
                         && u64::from(*r) * u64::from(sh) <= u64::from(MAX_PACKED_DIMENSION)
+                        && u64::from(*c) * u64::from(sw) * (u64::from(*r) * u64::from(sh)) * 4
+                            <= MAX_PACKED_BYTES as u64
                 })
                 .min_by_key(|(c, r)| {
                     (u64::from(*c) * u64::from(sw)).max(u64::from(*r) * u64::from(sh))
                 });
             if let Some((c, r)) = best {
-                let bytes = u64::from(c * sw) * u64::from(r * sh) * 4;
-                if bytes <= MAX_PACKED_BYTES as u64 {
-                    break (c, r, sw, sh);
-                }
+                break (c, r, sw, sh);
             }
             shift += 1;
         };
@@ -197,10 +199,12 @@ impl AtlasPacker {
     /// Box-filters part `i` (`pw` x `ph`, RGBA8) into its slot. `false` when the part does
     /// not fit the slot grid or its buffer is too short.
     pub fn add(&mut self, i: usize, src: &[u8], pw: u32, ph: u32) -> bool {
-        if i as u32 >= self.n
-            || pw > self.w
-            || ph > self.h
-            || src.len() < (pw as usize) * (ph as usize) * 4
+        // Checked: `pw * ph * 4` in usize wraps for huge parts and would pass the
+        // length guard with a too-short buffer, then panic on indexing below.
+        let needed = (pw as usize)
+            .checked_mul(ph as usize)
+            .and_then(|a| a.checked_mul(4));
+        if i as u32 >= self.n || pw > self.w || ph > self.h || needed.is_none_or(|n| src.len() < n)
         {
             return false;
         }
@@ -244,16 +248,33 @@ impl AtlasPacker {
 
     /// Moves the frame rectangles into their slots and returns the packed texture.
     pub fn finish(self, frames: &mut [TexFrameInfo]) -> PackedAtlas {
-        let scale = 1.0 / (1usize << self.shift) as f32;
-        let scaled = |v: f32| if v.is_finite() { v * scale } else { 0.0 };
+        // Floor-consistent scaling: `add` box-filters whole `step x step` blocks and
+        // drops the remainder pixels, so frame origins/edges map through floor division
+        // by the same step. A fractional `v / step` rectangle would sample past the
+        // copied pixels into the slot padding (or the next slot).
+        let step = (1usize << self.shift) as f32;
+        let floor_div = |v: f32| {
+            if v.is_finite() {
+                (v / step).floor()
+            } else {
+                0.0
+            }
+        };
         for f in frames.iter_mut() {
             let id = f.image_id.clamp(0, self.n as i32 - 1) as u32;
-            f.x = scaled(f.x) + (id % self.cols * self.sw) as f32;
-            f.y = scaled(f.y) + (id / self.cols * self.sh) as f32;
-            f.width = scaled(f.width);
-            f.width_y = scaled(f.width_y);
-            f.height_x = scaled(f.height_x);
-            f.height = scaled(f.height);
+            let (x, y) = (f.x, f.y);
+            let (nx, ny) = (floor_div(x), floor_div(y));
+            // Axis endpoints keep their floored edges: width = floored right - floored origin.
+            let width = floor_div(x + f.width) - nx;
+            let width_y = floor_div(y + f.width_y) - ny;
+            let height_x = floor_div(x + f.height_x) - nx;
+            let height = floor_div(y + f.height) - ny;
+            f.x = nx + (id % self.cols * self.sw) as f32;
+            f.y = ny + (id / self.cols * self.sh) as f32;
+            f.width = width;
+            f.width_y = width_y;
+            f.height_x = height_x;
+            f.height = height;
         }
         PackedAtlas {
             width: self.out_w,
@@ -488,5 +509,45 @@ mod tests {
         assert_eq!(px(1, 1), a[12..16]);
         assert_eq!(px(fx, fy), b[0..4]);
         assert_eq!(px(fx + 1, fy + 1), b[12..16]);
+    }
+
+    #[test]
+    fn add_rejects_parts_whose_byte_size_would_wrap() {
+        let mut packer = AtlasPacker::new(16, 16, 1).unwrap();
+        assert!(!packer.add(0, &[], u32::MAX, u32::MAX));
+        assert!(!packer.add(0, &[0u8; 16], 2, 2_000_000));
+    }
+
+    #[test]
+    fn finish_floors_frame_rectangles_to_the_downscale_step() {
+        // step = 4 (shift 2): origins and far edges floor through the same division,
+        // matching the whole blocks `add` actually copied.
+        let mut packer = AtlasPacker {
+            rgba: Vec::new(),
+            cols: 1,
+            sw: 2,
+            sh: 2,
+            out_w: 2,
+            shift: 2,
+            n: 1,
+            w: 8,
+            h: 8,
+        };
+        let mut frame = atlas_frame(0, 1.0, 2.0);
+        frame.width = 5.0;
+        frame.height = 5.0;
+        let mut frames = [frame];
+        packer.finish(&mut frames);
+        assert_eq!((frames[0].x, frames[0].y), (0.0, 0.0));
+        assert_eq!((frames[0].width, frames[0].height), (1.0, 1.0));
+    }
+
+    #[test]
+    fn layout_search_fits_the_byte_budget_before_downscaling() {
+        // 11 parts of 700x2100: the min-max-side grids (12+ cells) exceed the byte
+        // budget, but the single-row 11x1 grid fits it at full resolution.
+        let packer = AtlasPacker::new(700, 2100, 11).unwrap();
+        assert_eq!(packer.shift, 0);
+        assert_eq!((packer.out_w, packer.cols), (7700, 11));
     }
 }

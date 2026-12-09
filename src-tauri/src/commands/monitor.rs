@@ -217,6 +217,80 @@ pub(crate) async fn lock_monitor_applies<'a>(
     guards
 }
 
+/// Library-wallpaper applies currently in flight, by monitor. Registered by
+/// [`show_library_wallpaper`] for its whole snapshot→install span, so property/adjustment
+/// writers know which monitors to serialize against even before the wallpaper is showing.
+static PENDING_WALLPAPER_APPLIES: LazyLock<parking_lot::Mutex<HashMap<String, String>>> =
+    LazyLock::new(Default::default);
+
+struct PendingApplyGuard {
+    monitor_id: String,
+    wallpaper_id: String,
+}
+
+impl PendingApplyGuard {
+    fn register(monitor_id: &str, wallpaper_id: &str) -> Self {
+        PENDING_WALLPAPER_APPLIES
+            .lock()
+            .insert(monitor_id.to_string(), wallpaper_id.to_string());
+        Self {
+            monitor_id: monitor_id.to_string(),
+            wallpaper_id: wallpaper_id.to_string(),
+        }
+    }
+}
+
+impl Drop for PendingApplyGuard {
+    fn drop(&mut self) {
+        let mut pending = PENDING_WALLPAPER_APPLIES.lock();
+        if pending.get(&self.monitor_id) == Some(&self.wallpaper_id) {
+            pending.remove(&self.monitor_id);
+        }
+    }
+}
+
+fn pending_apply_monitors(wallpaper_id: &str) -> Vec<String> {
+    PENDING_WALLPAPER_APPLIES
+        .lock()
+        .iter()
+        .filter(|(_, id)| id.as_str() == wallpaper_id)
+        .map(|(monitor, _)| monitor.clone())
+        .collect()
+}
+
+/// Locks every monitor a property/adjustment write for `wallpaper_id` must serialize with:
+/// the ones already showing it *and* the ones with an apply for it in flight. The target set
+/// is re-snapshotted after locking; if a new target appeared while waiting, release and retry
+/// with the expanded set (locking the extra monitor while holding the others could deadlock
+/// against an apply acquiring in sorted order).
+async fn lock_wallpaper_write_targets(
+    state: &AppState,
+    wallpaper_id: &str,
+) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    let mut targets: std::collections::BTreeSet<String> = state
+        .host
+        .monitors_showing(wallpaper_id)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    loop {
+        targets.extend(pending_apply_monitors(wallpaper_id));
+        let guards = lock_monitor_applies(targets.iter().map(|s| s.as_str())).await;
+        let refreshed: std::collections::BTreeSet<String> = state
+            .host
+            .monitors_showing(wallpaper_id)
+            .into_iter()
+            .map(|(id, _)| id)
+            .chain(pending_apply_monitors(wallpaper_id))
+            .collect();
+        if refreshed.iter().all(|id| targets.contains(id)) {
+            return guards;
+        }
+        targets.extend(refreshed);
+        drop(guards);
+    }
+}
+
 /// Transition for what `source` shows: a playlist's own effect and length, otherwise the global
 /// (Photography) setting with no length override.
 fn transition_for(state: &AppState, source: &WallpaperSource) -> (IpcTransitionType, Option<f32>) {
@@ -297,14 +371,175 @@ pub(crate) fn application_exe_path(
 }
 
 /// Settings-table key under which the user's trust for an Application wallpaper's executable
-/// is recorded. The value is a fingerprint of the executable (resolved path, size, mtime), so
-/// replacing/updating the program invalidates earlier consent.
+/// is recorded. The value is a fingerprint of the executable (resolved path + a streaming
+/// SHA-256 of its *contents*), so replacing the program — even preserving size and mtime —
+/// invalidates earlier consent.
 fn application_trust_key(wallpaper_id: &str) -> String {
     format!("trusted_application:{wallpaper_id}")
 }
 
+/// Minimal streaming SHA-256 (FIPS 180-4). `sha2` is only a transitive dependency (via
+/// Tauri), not a direct one, and this change is scoped to `commands/**`, so the digest is
+/// implemented here rather than pulling a new dependency in `Cargo.toml`.
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total: u64,
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total: 0,
+        }
+    }
+
+    fn compress(&mut self, block: &[u8]) {
+        debug_assert_eq!(block.len(), 64);
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+            self.state[0],
+            self.state[1],
+            self.state[2],
+            self.state[3],
+            self.state[4],
+            self.state[5],
+            self.state[6],
+            self.state[7],
+        );
+        for i in 0..64 {
+            let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(sum1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = sum0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, value) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total = self.total.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            self.compress(&data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buf_len != 56 {
+            self.update(&[0]);
+        }
+        // `update` counted the padding in `total`; write the length directly.
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = String::with_capacity(64);
+        for word in self.state {
+            out.push_str(&format!("{word:08x}"));
+        }
+        out
+    }
+}
+
+/// Streaming SHA-256 of a file's contents, hex-encoded.
+fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = file.read(&mut chunk).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+/// Trust fingerprint for one concrete executable path: resolved path + content hash.
+fn application_fingerprint_for_exe(exe: &Path) -> Result<String, String> {
+    Ok(format!(
+        "{}|sha256:{}",
+        exe.display(),
+        sha256_file_hex(exe)?
+    ))
+}
+
+fn stored_application_fingerprint(state: &AppState, wallpaper_id: &str) -> Option<String> {
+    truongpaper_core::get_setting::<String>(&state.db.lock(), &application_trust_key(wallpaper_id))
+        .ok()
+        .flatten()
+}
+
 /// Fingerprint of the executable an Application wallpaper would run, from its library row and
-/// `project.json` file entry.
+/// `project.json` file entry (a fresh read — used for the consent prompt / `set_trusted`).
 fn application_exe_fingerprint(state: &AppState, wallpaper_id: &str) -> Result<String, String> {
     let row = db::get_wallpaper(&state.db.lock(), wallpaper_id)?
         .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
@@ -321,14 +556,16 @@ fn application_exe_fingerprint(state: &AppState, wallpaper_id: &str) -> Result<S
         .and_then(Value::as_str)
         .unwrap_or_default();
     let exe = application_exe_path(&install_dir, file)?;
-    let meta = std::fs::metadata(&exe).map_err(|e| e.to_string())?;
-    let modified_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    Ok(format!("{}|{}|{modified_ms}", exe.display(), meta.len()))
+    application_fingerprint_for_exe(&exe)
+}
+
+/// Whether the *specific executable* `exe` (from the single `project.json` snapshot the
+/// caller is about to spawn from) is the one the user trusted.
+fn application_trust_current_for_exe(state: &AppState, wallpaper_id: &str, exe: &Path) -> bool {
+    let Ok(fingerprint) = application_fingerprint_for_exe(exe) else {
+        return false;
+    };
+    stored_application_fingerprint(state, wallpaper_id).as_deref() == Some(fingerprint.as_str())
 }
 
 /// Whether the user has trusted the current executable of an Application wallpaper.
@@ -594,13 +831,25 @@ async fn start_wallpaper_runtime(
                 .find(|m| m.id == monitor_id)
                 .map(crate::host::application_rect)
                 .ok_or_else(|| format!("Monitor '{monitor_id}' is not connected"))?;
+            // Re-verify the content fingerprint inside the spawning task, immediately before
+            // launch: the executable could have been replaced (same size/mtime included)
+            // since the trust check in `show_library_wallpaper`.
+            let trusted = stored_application_fingerprint(state, wallpaper_id)
+                .ok_or_else(|| format!("Application wallpaper '{}' is not trusted", item.title))?;
             // Spawn first: a launch failure must not leave the monitor marked Application
             // with no process.
             let spawn_exe = exe.clone();
             let process = tokio::task::spawn_blocking(move || {
+                let current = application_fingerprint_for_exe(&spawn_exe)?;
+                if current != trusted {
+                    return Err(
+                        "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
                 truongpaper_platform::application::ApplicationWallpaperProcess::spawn(
                     &spawn_exe, rect,
                 )
+                .map_err(|e| e.to_string())
             })
             .await
             .map_err(|e| e.to_string())?
@@ -638,6 +887,9 @@ pub(crate) async fn show_library_wallpaper(
     wallpaper_id: &str,
     source: WallpaperSource,
 ) -> Result<(), String> {
+    // Registered before the row/`project.json` snapshot below, so property/adjustment
+    // writes serialize against this in-flight apply (see `lock_wallpaper_write_targets`).
+    let _pending = PendingApplyGuard::register(monitor_id, wallpaper_id);
     let row = {
         let conn = state.db.lock();
         db::get_wallpaper(&conn, wallpaper_id)?
@@ -665,24 +917,28 @@ pub(crate) async fn show_library_wallpaper(
     let item = item.ok_or_else(|| {
         format!("Wallpaper '{wallpaper_id}' has no readable project.json; re-sync the library")
     })?;
-    #[cfg(target_os = "windows")]
-    if kind == Ok(WallpaperRuntimeKind::Application) {
+    // One `project.json` snapshot (`item`, read above) drives both the trust check here and
+    // the spawn in `start_wallpaper_runtime`: deriving the executable from a second, live
+    // re-read would let the checked file differ from the spawned one.
+    let application_exe = if kind == Ok(WallpaperRuntimeKind::Application) {
         let file = item
             .project_json
             .get("file")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        application_exe_path(&install_dir, file)?;
-    }
+        Some(application_exe_path(&install_dir, file)?)
+    } else {
+        None
+    };
     // Consent is enforced here, at the one choke point every path (direct apply, playlist,
     // scheduler, backup import, startup restore) passes through before spawning a program.
-    if kind == Ok(WallpaperRuntimeKind::Application)
-        && !application_trust_current(state, wallpaper_id)
-    {
-        return Err(format!(
-            "Application wallpaper '{}' has not been trusted to run its program yet",
-            item.title
-        ));
+    if let Some(exe) = &application_exe {
+        if !application_trust_current_for_exe(state, wallpaper_id, exe) {
+            return Err(format!(
+                "Application wallpaper '{}' has not been trusted to run its program yet",
+                item.title
+            ));
+        }
     }
 
     start_wallpaper_runtime(
@@ -1044,6 +1300,15 @@ pub async fn monitors_list(
         let conn = state.db.lock();
         db::monitor_sources(&conn)?
     };
+    // Persisted pause/volume fallbacks for displays whose host entry was pruned while
+    // disconnected (the host then reports only the global/defaults).
+    let (persisted_pause, persisted_volumes) = {
+        let conn = state.db.lock();
+        (
+            crate::controls::load_pause(&conn),
+            crate::controls::load_monitor_volumes(&conn),
+        )
+    };
     // Tauri's monitor API has no refresh rate; report the primary display's measured OS
     // rate (queried off-thread — the macOS path hops to the main thread) for every
     // display, falling back to the default when the OS does not report one.
@@ -1063,21 +1328,38 @@ pub async fn monitors_list(
     Ok(live_monitors(&app)
         .into_iter()
         .map(|m| {
-            let runtime = state.host.monitor(&m.id).filter(|rt| rt.generation != 0);
-            let volume = state.host.monitor_volume(&m.id);
-            let policy_state = runtime
+            // `host_entry` is unfiltered: policy (and pause/volume seeding) can be recorded
+            // before any runtime is applied (generation 0), and must still be reported.
+            let host_entry = state.host.monitor(&m.id);
+            let runtime = host_entry.as_ref().filter(|rt| rt.generation != 0);
+            let volume = match &host_entry {
+                Some(rt) => rt.monitor_volume,
+                None => persisted_volumes
+                    .get(&m.id)
+                    .copied()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    .unwrap_or(1.0),
+            };
+            let policy_state = host_entry
                 .as_ref()
                 .map_or("playing", |rt| rt.policy.as_str())
                 .to_string();
+            let user_paused = match &host_entry {
+                Some(rt) => rt.user_paused,
+                None => persisted_pause
+                    .monitors
+                    .get(&m.id)
+                    .copied()
+                    .unwrap_or(persisted_pause.global),
+            };
             MonitorInfo {
                 active_source: runtime
-                    .as_ref()
                     .map(|rt| rt.source.clone())
                     .or_else(|| sources.get(&m.id).cloned())
                     .unwrap_or_default(),
-                active_wallpaper_id: runtime.and_then(|rt| rt.wallpaper_id),
+                active_wallpaper_id: runtime.and_then(|rt| rt.wallpaper_id.clone()),
                 is_portrait: m.is_portrait(),
-                user_paused: state.host.user_paused(&m.id),
+                user_paused,
                 policy_state,
                 monitor_id: m.id,
                 name: m.name,
@@ -1105,7 +1387,12 @@ pub async fn monitor_apply_wallpaper(
     let ticket = take_apply_ticket(&monitor_id);
     {
         let _apply = lock_monitor_apply(&monitor_id).await;
-        // A newer click arrived while this one waited behind a slower apply.
+        // A newer click arrived while this one waited behind a slower apply. This returns
+        // `Ok` deliberately: the frontend maps a rejected invoke to an error toast in most
+        // callers (MonitorsView, DetailsDrawer, Tray, PlaybackBar), which would show a
+        // spurious "could not set wallpaper" for an apply the user themselves superseded;
+        // only AllWallpapersView sequence-guards its toast. A cancelled-style `Err` is safe
+        // only once the frontend recognizes it (out of scope for this backend-only change).
         if !is_latest_apply(&monitor_id, ticket) {
             return Ok(());
         }
@@ -1125,16 +1412,10 @@ pub async fn monitor_update_property(
     prop_value: Value,
 ) -> Result<(), String> {
     validate_property_update(&prop_key, &prop_value)?;
-    // Serialize with in-flight applies of this wallpaper: an apply snapshots the row/project
-    // before installing its runtime, and would otherwise overwrite this update with stale
-    // values (or forward the pre-update snapshot after it).
-    let showing: Vec<String> = state
-        .host
-        .monitors_showing(&wallpaper_id)
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    let _locks = lock_monitor_applies(showing.iter().map(|s| s.as_str())).await;
+    // Serialize with in-flight applies of this wallpaper (showing *and* pending): an apply
+    // snapshots the row/project before installing its runtime, and would otherwise overwrite
+    // this update with stale values (or forward the pre-update snapshot after it).
+    let _locks = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     {
         let conn = state.db.lock();
         db::set_user_property(&conn, &wallpaper_id, &prop_key, &prop_value)?;
@@ -1159,13 +1440,7 @@ pub async fn monitor_update_adjustments(
     let adjustments = adjustments.sanitized();
     // Same serialization as property updates: never let an in-flight apply's stale snapshot
     // overwrite this write (or forward pre-write adjustments after it).
-    let showing: Vec<String> = state
-        .host
-        .monitors_showing(&wallpaper_id)
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    let _locks = lock_monitor_applies(showing.iter().map(|s| s.as_str())).await;
+    let _locks = lock_wallpaper_write_targets(&state, &wallpaper_id).await;
     {
         let conn = state.db.lock();
         db::set_adjustments(&conn, &wallpaper_id, &adjustments)?;
@@ -1342,6 +1617,34 @@ mod tests {
             "directories are rejected"
         );
         assert!(application_exe_path(&install, "  ").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors_and_detects_same_size_swaps() {
+        let root = std::env::temp_dir().join(format!("truongpaper-sha256-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(
+            sha256_file_hex(&file).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        std::fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            sha256_file_hex(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // A same-length replacement must change the fingerprint (size/mtime would not).
+        let before = application_fingerprint_for_exe(&file).unwrap();
+        std::fs::write(&file, b"abd").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        // Multi-block / streaming path (10_000 bytes crosses several blocks).
+        let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file, &big).unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(&big);
+        assert_eq!(sha256_file_hex(&file).unwrap(), hasher.finalize_hex());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

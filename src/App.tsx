@@ -11,6 +11,7 @@ import { AllWallpapersView } from './components/views/AllWallpapersView';
 import { errorMessage, useAppStore } from './store/useAppStore';
 import { toast } from './store/feedback';
 import { usePageVisible } from './lib/hooks';
+import type { Playlist } from './types/ipc';
 
 // Everything except the Library is split out, so the first screen loads (and parses) less code.
 const lazyView = <K extends string>(load: () => Promise<Record<K, React.ComponentType<any>>>, name: K) =>
@@ -118,6 +119,8 @@ export const App: React.FC = () => {
   const authOpen = useEverTrue(useAppStore((s) => s.authModalOpen));
   const previewOpen = useEverTrue(useAppStore((s) => !!s.inspectedWorkshop));
   const [activeTab, setActiveTab] = useState<StudioTab>('all');
+  // A dirty playlist draft survives leaving the Playlists tab (the view unmounts, App does not).
+  const [playlistDraftState, setPlaylistDraftState] = useState<{ draft: Playlist | null; original: Playlist | null } | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -128,7 +131,7 @@ export const App: React.FC = () => {
     setLoadError(null);
     initAppListeners()
       .then((fn) => { if (cancelled) fn(); else cleanup = fn; })
-      .catch((err) => setLoadError(errorMessage(err)));
+      .catch((err) => { if (!cancelled) setLoadError(errorMessage(err)); });
     return () => { cancelled = true; cleanup?.(); };
   }, [initAppListeners, loadAttempt]);
 
@@ -160,7 +163,8 @@ export const App: React.FC = () => {
     if (!m) return false;
     if (m.activeSource.kind === 'playlist') return s.selectedPlaylistId === m.activeSource.playlistId;
     if (m.activeSource.kind === 'workshop') return s.selectedWallpaperId === m.activeSource.wallpaperId;
-    return s.selectedPhotoSource;
+    // 'none' shows the system wallpaper: neither the photo source nor any selection is current.
+    return m.activeSource.kind === 'photo_api' ? s.selectedPhotoSource : false;
   });
   const openCurrentDetails = useCallback(() => {
     const s = useAppStore.getState();
@@ -168,7 +172,8 @@ export const App: React.FC = () => {
     const source = m?.activeSource;
     if (source?.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
     else if (source?.kind === 'playlist') s.selectPlaylist(source.playlistId);
-    else s.selectPhotoSource();
+    else if (source?.kind === 'photo_api') s.selectPhotoSource();
+    // 'none' has no selection of its own: leave the current selection as the details subject.
     setDetailsOpen(true);
   }, []);
 
@@ -197,7 +202,7 @@ export const App: React.FC = () => {
       case 'all': return <AllWallpapersView onOpenDetails={openDetails} onNavigate={navigate} />;
       case 'photos': return <PhotosApiView />;
       case 'workshop': return <SteamWorkshopView onOpenDetails={openDetails} />;
-      case 'playlists': return <PlaylistsView />;
+      case 'playlists': return <PlaylistsView draftState={playlistDraftState} onDraftStateChange={setPlaylistDraftState} />;
       case 'monitors': return <MonitorsView />;
       case 'settings': return <SettingsView />;
     }

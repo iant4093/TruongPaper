@@ -36,7 +36,11 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
     adjustments: { volume: 0.2, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 1, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 },
   },
   wallpaper_save_preset: { wallpaperId: 'workshop:2841928371', presetName: 'Night' },
-  wallpaper_apply_preset: { wallpaperId: 'workshop:2841928371', presetId: 'missing' },
+  // No literal presetId belongs here: the generic sample test below creates a
+  // preset through the real save flow first, then applies that preset's id.
+  wallpaper_apply_preset: { wallpaperId: 'workshop:2841928371', presetId: 'preset-from-save-flow' },
+  playlist_export: { path: '/tmp/playlists.json', contents: JSON.stringify({ format: 'truongpaper-playlists', version: 1, playlists: [] }) },
+  steam_cancel_download: { urlOrId: '2841928371' },
   playback_set_paused: { paused: true },
   playback_next: { monitorId: 'DISPLAY-1' },
   monitor_set_volume: { monitorId: 'DISPLAY-1', volume: 0.5 },
@@ -49,7 +53,94 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
 describe('createMockBackend (browser preview)', () => {
   it.each([...IPC_COMMANDS])('handles %s without throwing', (cmd) => {
     const backend = createMockBackend(() => {}, () => {});
+    if (cmd === 'wallpaper_apply_preset') {
+      // Real preset flow: save a preset for the scene, then apply the id it returned.
+      const saved = backend.handle('wallpaper_save_preset', { wallpaperId: 'workshop:2841928371', presetName: 'Night' }) as { presetId: string };
+      expect(() => backend.handle(cmd, { wallpaperId: 'workshop:2841928371', presetId: saved.presetId })).not.toThrow();
+      return;
+    }
     expect(() => backend.handle(cmd, SAMPLE_ARGS[cmd] ?? {})).not.toThrow();
+  });
+
+  it('applies a saved preset and rejects missing or foreign preset ids (Rust errors)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const scene = 'workshop:2841928371';
+    const saved = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: 'Night' }) as { presetId: string; properties: Record<string, unknown> };
+    expect(saved.properties.rain_speed).toBe(1.2);
+    backend.handle('monitor_update_property', { wallpaperId: scene, propKey: 'rain_speed', propValue: 0.1 });
+    backend.handle('wallpaper_apply_preset', { wallpaperId: scene, presetId: saved.presetId });
+    expect(backend.state().wallpapers.find((w) => w.wallpaperId === scene)?.userProperties.rain_speed).toBe(1.2);
+    // The Rust db::apply_preset errors on an unknown id (and on another wallpaper's preset).
+    expect(() => backend.handle('wallpaper_apply_preset', { wallpaperId: scene, presetId: 'missing' })).toThrow(/preset/i);
+    expect(() => backend.handle('wallpaper_apply_preset', { wallpaperId: 'workshop:1966389027', presetId: saved.presetId })).toThrow(/preset/i);
+  });
+
+  it('validates playlist_export path and format like the Rust command', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const okContents = JSON.stringify({ format: 'truongpaper-playlists', version: 1, playlists: [] });
+    expect(backend.handle('playlist_export', { path: '/tmp/playlists.json', contents: okContents })).toBeNull();
+    expect(() => backend.handle('playlist_export', { path: '  ', contents: okContents })).toThrow(/file/i);
+    expect(() => backend.handle('playlist_export', { path: '/tmp/playlists.json', contents: 'not json' })).toThrow(/playlist export/i);
+    expect(() => backend.handle('playlist_export', { path: '/tmp/playlists.json', contents: JSON.stringify({ format: 'other' }) })).toThrow(/playlist export/i);
+    expect(() => backend.handle('playlist_export', {})).toThrow();
+  });
+
+  it('parses steam_cancel_download ids and reports whether a download was running', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    // Valid id, nothing running: Rust returns false (no download registered).
+    expect(backend.handle('steam_cancel_download', { urlOrId: '2841928371' })).toBe(false);
+    // A download that has started (its progress steps are still pending on timers)
+    // is found: Rust returns true.
+    backend.handle('steam_download_workshop_item', { urlOrId: '3000000002' });
+    expect(backend.handle('steam_cancel_download', { urlOrId: '3000000002' })).toBe(true);
+    for (const bad of ['', 'not-an-id', '1234567890123', 'https://example.com/sharedfiles/filedetails/?id=2841928371']) {
+      expect(() => backend.handle('steam_cancel_download', { urlOrId: bad })).toThrow(/Invalid Steam Workshop|Not a Steam Workshop/);
+    }
+  });
+
+  it('accepts only canonical Steam Workshop URLs and 6-12 digit ids', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const bad = [
+      'https://example.com/sharedfiles/filedetails/?id=2841928371',
+      'https://steamcommunity.com.evil.example/sharedfiles/filedetails/?id=2841928371',
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=28419283712x',
+      'https://steamcommunity.com/sharedfiles/filedetails/?id=12345',
+      'https://steamcommunity.com/profiles/76561198000000000',
+      'ftp://steamcommunity.com/sharedfiles/filedetails/?id=2841928371',
+      'steam://run/431960',
+      '1234567890123', // 13 digits: Rust takes 6-12 only, a loose regex would match the first 12
+    ];
+    for (const urlOrId of bad) {
+      expect(() => backend.handle('steam_inspect_url', { urlOrId })).toThrow(/Invalid Steam Workshop|Not a Steam Workshop/);
+    }
+    expect(() => backend.handle('steam_download_workshop_item', { urlOrId: 'https://steamcommunity.com.evil.example/sharedfiles/filedetails/?id=2841928371' })).toThrow(/Invalid Steam Workshop|Not a Steam Workshop/);
+  });
+
+  it('accepts 4-10 character alphanumeric Steam Guard codes (the Rust rule)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    for (const code of ['AB1X', 'AB12C', 'AB12CD', 'AB12CD34EF']) {
+      expect(backend.handle('steam_submit_2fa_code', { code })).toBeNull();
+    }
+    for (const code of ['AB1', 'AB12CD34EFG', 'AB-12', 'AB 1', '']) {
+      expect(() => backend.handle('steam_submit_2fa_code', { code })).toThrow(/Invalid/);
+    }
+  });
+
+  it('scopes photo_reset_history to one album, like the Rust filter', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const history = () => (backend.handle('photo_get_status') as { historyCount: number }).historyCount;
+    const before = history();
+    expect(before).toBeGreaterThan(0);
+    // An album with no shown photos resets nothing.
+    backend.handle('photo_reset_history', { albumSlug: 'no-such-album-xyz' });
+    expect(history()).toBe(before);
+    // One album clears only its own history; other albums' entries remain.
+    backend.handle('photo_reset_history', { albumSlug: 'bald-mountain-11-1' });
+    expect(history()).toBeLessThan(before);
+    expect(history()).toBeGreaterThan(0);
+    // No slug resets everything.
+    backend.handle('photo_reset_history', {});
+    expect(history()).toBe(0);
   });
 
   it('rejects commands outside the contract', () => {
@@ -67,9 +158,23 @@ describe('createMockBackend (browser preview)', () => {
 
   it('returns contract-shaped data for the read commands', () => {
     const backend = createMockBackend();
-    const status = backend.handle('photo_get_status') as { unusedQueue: unknown[]; maxCacheBytes: number };
+    const status = backend.handle('photo_get_status') as {
+      unusedQueue: unknown[]; maxCacheBytes: number;
+      albumTitles: Record<string, string>; downloadsToday: number; downloadsPerDay: number;
+    };
     expect(status.unusedQueue).toHaveLength(5);
     expect(status.maxCacheBytes).toBe(2 * 1024 * 1024 * 1024);
+    // The Rust PhotoStatus carries the daily download budget and known album
+    // titles; the preview must expose the same fields with its sample values.
+    expect(status.downloadsPerDay).toBe(48);
+    expect(status.downloadsToday).toBe(0);
+    expect(status.albumTitles).toEqual({
+      'bald-mountain-11-1': 'Bald Mountain 11/1',
+      'cape-horn-11-7': 'Cape Horn 11/7',
+      'seattle-street-night': 'Seattle Street Night',
+      'husky-stadium-sports': 'Husky Stadium',
+      'mt-rainier-astro': 'Mt. Rainier Milky Way',
+    });
     expect((backend.handle('monitors_list') as unknown[]).length).toBeGreaterThanOrEqual(2);
     expect((backend.handle('library_list_wallpapers') as Array<{ type: string }>).map((w) => w.type).sort()).toEqual(
       ['application', 'scene', 'video', 'web']
@@ -87,13 +192,13 @@ describe('createMockBackend (browser preview)', () => {
     expect(events).toContain('photo-queue://updated');
   });
 
-  it('simulates download progress and adds the item to the library', () => {
+  it('simulates download progress and adds the item to the library', async () => {
     const progress: Array<{ progressPercent: number; state: string }> = [];
     const backend = createMockBackend(
       (e, p) => e === 'steam-download://progress' && progress.push(p as never),
       (fn) => fn()
     );
-    const id = backend.handle('steam_download_workshop_item', { urlOrId: '3000000001' });
+    const id = await backend.handle('steam_download_workshop_item', { urlOrId: '3000000001' });
     expect(id).toBe('workshop:3000000001');
     expect(progress.at(-1)).toMatchObject({ progressPercent: 100, state: 'completed' });
     expect(backend.state().wallpapers.some((w) => w.workshopId === '3000000001')).toBe(true);

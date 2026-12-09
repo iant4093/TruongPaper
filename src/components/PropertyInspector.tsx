@@ -39,7 +39,9 @@ export function weColorToHex(weColor: string | undefined): string {
  * Converts "#2673d9" back to Wallpaper Engine's "0.14902 0.45098 0.85098" string.
  */
 export function hexToWeColor(hex: string): string {
-  const clean = hex.trim().replace(/^#/, '');
+  let clean = hex.trim().replace(/^#/, '');
+  // 3-digit shorthand expands each nibble ('f00' is red only, not malformed).
+  if (/^[0-9a-f]{3}$/i.test(clean)) clean = [...clean].map((d) => d + d).join('');
   if (!/^[0-9a-f]{6}$/i.test(clean)) return '1.00000 1.00000 1.00000';
   const r = (parseInt(clean.slice(0, 2), 16) / 255).toFixed(5);
   const g = (parseInt(clean.slice(2, 4), 16) / 255).toFixed(5);
@@ -74,70 +76,182 @@ export function propertyBoolValue(value: string | number | boolean | undefined):
  *   "!disable_particles.value"
  * without using eval() or new Function().
  */
+type ConditionValue = string | number | boolean | undefined;
+
+/** Bool encodings Wallpaper Engine mixes freely: true, 1, '1', 'true' (and their falses). */
+function asBool(value: ConditionValue): boolean | null {
+  if (value === true || value === 1 || value === 'true' || value === '1') return true;
+  if (value === false || value === 0 || value === 'false' || value === '0') return false;
+  return null;
+}
+
+function conditionTruthy(value: ConditionValue): boolean {
+  const bool = asBool(value);
+  if (bool !== null) return bool;
+  if (typeof value === 'number') return Number.isFinite(value) && value !== 0;
+  if (typeof value === 'string') return value.trim() !== '';
+  return false;
+}
+
+/** Equality with bool-encoding normalization: 1, '1' and true are the same value here. */
+function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
+  const ab = asBool(a);
+  const bb = asBool(b);
+  if (ab !== null && bb !== null) return ab === bb;
+  if (ab !== null || bb !== null) {
+    // Only one side is bool-encoded: fall back to plain/numeric equality (true vs 2 is false).
+    if (typeof a === 'number' || typeof b === 'number') return conditionNumber(a) === conditionNumber(b);
+    return String(a) === String(b);
+  }
+  if (typeof a === 'number' || typeof b === 'number') {
+    const na = Number(a); const nb = Number(b);
+    if (Number.isFinite(na) && Number.isFinite(nb)) return na === nb;
+  }
+  return String(a) === String(b);
+}
+
+function conditionNumber(value: ConditionValue): number {
+  const bool = asBool(value);
+  if (bool !== null) return bool ? 1 : 0;
+  return Number(value);
+}
+
+type ConditionToken =
+  | { kind: 'op'; op: string }
+  | { kind: 'not' | 'and' | 'or' | 'lparen' | 'rparen' }
+  | { kind: 'prop'; name: string }
+  | { kind: 'value'; value: ConditionValue };
+
+/** Tokenizes a condition, keeping quoted strings (which may contain operators) intact. */
+function tokenizeCondition(condition: string): ConditionToken[] | null {
+  const tokens: ConditionToken[] = [];
+  let i = 0;
+  while (i < condition.length) {
+    const ch = condition[i];
+    if (/\s/.test(ch)) { i += 1; continue; }
+    if (condition.startsWith('&&', i)) { tokens.push({ kind: 'and' }); i += 2; continue; }
+    if (condition.startsWith('||', i)) { tokens.push({ kind: 'or' }); i += 2; continue; }
+    if (condition.startsWith('==', i) || condition.startsWith('!=', i) || condition.startsWith('>=', i) || condition.startsWith('<=', i)) {
+      tokens.push({ kind: 'op', op: condition.slice(i, i + 2) }); i += 2; continue;
+    }
+    if (ch === '>' || ch === '<') { tokens.push({ kind: 'op', op: ch }); i += 1; continue; }
+    if (ch === '!') { tokens.push({ kind: 'not' }); i += 1; continue; }
+    if (ch === '(') { tokens.push({ kind: 'lparen' }); i += 1; continue; }
+    if (ch === ')') { tokens.push({ kind: 'rparen' }); i += 1; continue; }
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      let text = '';
+      while (j < condition.length && condition[j] !== ch) {
+        if (condition[j] === '\\' && j + 1 < condition.length) { text += condition[j + 1]; j += 2; }
+        else { text += condition[j]; j += 1; }
+      }
+      if (j >= condition.length) return null;
+      tokens.push({ kind: 'value', value: text });
+      i = j + 1;
+      continue;
+    }
+    const num = /^-?(?:\d+(?:\.\d*)?|\.\d+)/.exec(condition.slice(i));
+    if (num) { tokens.push({ kind: 'value', value: Number(num[0]) }); i += num[0].length; continue; }
+    const word = /^[A-Za-z_][A-Za-z0-9_]*(?:\.value)?/.exec(condition.slice(i));
+    if (word) {
+      const raw = word[0];
+      const name = raw.endsWith('.value') ? raw.slice(0, -'.value'.length) : raw;
+      tokens.push(name === 'true' || name === 'false' ? { kind: 'value', value: name === 'true' } : { kind: 'prop', name });
+      i += raw.length;
+      continue;
+    }
+    return null;
+  }
+  return tokens;
+}
+
+/**
+ * Small recursive-descent evaluator: `||` binds loosest, then `&&`, then `!`/parens,
+ * then comparisons (`prop.value == literal`, bare `prop.value`, literals). Property
+ * references resolve against `currentValues`; unknown values are falsy. Anything that
+ * does not parse fails open (true) so controls are never accidentally hidden.
+ */
 export function evaluatePropertyCondition(
   condition: string | undefined,
   currentValues: Record<string, string | number | boolean>
 ): boolean {
   if (!condition || condition.trim() === '') return true;
-
-  // Split by logical OR (||) first
-  const orClauses = condition.split('||');
-  return orClauses.some((orClause) => {
-    // Split by logical AND (&&)
-    const andClauses = orClause.split('&&');
-    return andClauses.every((rawAtom) => {
-      let atom = rawAtom.trim();
-      // Strip outer parentheses if present
-      while (atom.startsWith('(') && atom.endsWith(')')) {
-        atom = atom.slice(1, -1).trim();
+  const tokens = tokenizeCondition(condition);
+  if (!tokens || tokens.length === 0) return true;
+  let pos = 0;
+  const peek = () => tokens[pos];
+  const parseOperand = (): ConditionValue | null => {
+    const tok = peek();
+    if (!tok) return null;
+    if (tok.kind === 'prop') { pos += 1; return currentValues[tok.name]; }
+    if (tok.kind !== 'value') return null;
+    pos += 1;
+    return tok.value;
+  };
+  const parsePrimary = (): boolean | null => {
+    const tok = peek();
+    if (!tok) return null;
+    if (tok.kind === 'not') {
+      pos += 1;
+      const inner = parseUnary();
+      return inner === null ? null : !inner;
+    }
+    if (tok.kind === 'lparen') {
+      pos += 1;
+      const inner = parseOr();
+      if (inner === null || peek()?.kind !== 'rparen') return null;
+      pos += 1;
+      return inner;
+    }
+    const lhs = parseOperand();
+    if (lhs === null) return null;
+    const next = peek();
+    if (next?.kind === 'op') {
+      pos += 1;
+      const rhs = parseOperand();
+      if (rhs === null) return null;
+      switch (next.op) {
+        case '==': return conditionEquals(lhs, rhs);
+        case '!=': return !conditionEquals(lhs, rhs);
+        case '>=': return conditionNumber(lhs) >= conditionNumber(rhs);
+        case '<=': return conditionNumber(lhs) <= conditionNumber(rhs);
+        case '>': return conditionNumber(lhs) > conditionNumber(rhs);
+        case '<': return conditionNumber(lhs) < conditionNumber(rhs);
+        default: return null;
       }
-      if (atom === 'true' || atom === '1') return true;
-      if (atom === 'false' || atom === '0') return false;
-
-      // Match comparison operators: ==, !=, >=, <=, >, <
-      const match = atom.match(
-        /^(!?)([a-zA-Z0-9_]+)(?:\.value)?\s*(?:(==|!=|>=|<=|>|<)\s*(.+))?$/
-      );
-      if (!match) return true; // Fail open so controls are never accidentally hidden
-
-      const [, negated, propKey, op, rhsRaw] = match;
-      const lhsVal = currentValues[propKey];
-
-      if (!op) {
-        const truthy = Boolean(lhsVal) && lhsVal !== 'false' && lhsVal !== 0;
-        return negated === '!' ? !truthy : truthy;
-      }
-
-      const rhsClean = rhsRaw.trim().replace(/^['"]|['"]$/g, '');
-      let rhsVal: string | number | boolean = rhsClean;
-      if (rhsClean === 'true') rhsVal = true;
-      else if (rhsClean === 'false') rhsVal = false;
-      else if (!isNaN(Number(rhsClean)) && rhsClean !== '') rhsVal = Number(rhsClean);
-
-      let result = false;
-      switch (op) {
-        case '==':
-          result = String(lhsVal) === String(rhsVal);
-          break;
-        case '!=':
-          result = String(lhsVal) !== String(rhsVal);
-          break;
-        case '>=':
-          result = Number(lhsVal) >= Number(rhsVal);
-          break;
-        case '<=':
-          result = Number(lhsVal) <= Number(rhsVal);
-          break;
-        case '>':
-          result = Number(lhsVal) > Number(rhsVal);
-          break;
-        case '<':
-          result = Number(lhsVal) < Number(rhsVal);
-          break;
-      }
-      return negated === '!' ? !result : result;
-    });
-  });
+    }
+    return conditionTruthy(lhs);
+  };
+  const parseUnary = (): boolean | null => parsePrimary();
+  const parseAnd = (): boolean | null => {
+    let result = parseUnary();
+    if (result === null) return null;
+    while (peek()?.kind === 'and') {
+      pos += 1;
+      const rhs = parseUnary();
+      if (rhs === null) return null;
+      result = result && rhs;
+    }
+    return result;
+  };
+  const parseOr = (): boolean | null => {
+    let result = parseAnd();
+    if (result === null) return null;
+    while (peek()?.kind === 'or') {
+      pos += 1;
+      const rhs = parseAnd();
+      if (rhs === null) return null;
+      result = result || rhs;
+    }
+    return result;
+  };
+  try {
+    const result = parseOr();
+    if (result === null || pos !== tokens.length) return true;
+    return result;
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -152,7 +266,11 @@ export function resolveLocalizedText(
   if (typeof rawText !== 'string') return String(rawText).replace(/<[^>]+>/g, '').trim();
   if (!rawText) return '';
   const localization = project.general?.localization;
-  const translated = localization?.[locale]?.[rawText] ?? localization?.['en-us']?.[rawText];
+  // Own-property, string-only lookup: rawText like "constructor"/"toString" would otherwise
+  // resolve through Object.prototype to a function and throw on .replace below.
+  const lookup = (map: Record<string, string> | undefined): string | undefined =>
+    map && Object.hasOwn(map, rawText) && typeof map[rawText] === 'string' ? map[rawText] : undefined;
+  const translated = lookup(localization?.[locale]) ?? lookup(localization?.['en-us']);
   const text = (translated ?? rawText).replace(/<[^>]+>/g, '').trim();
   if (!translated && /^ui_browse_properties_[a-z0-9_]+$/i.test(text)) {
     return text.replace(/^ui_browse_properties_/i, '').split('_').filter(Boolean)

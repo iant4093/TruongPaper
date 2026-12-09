@@ -57,7 +57,10 @@ pub enum DesktopLifecycleEvent {
 /// # Safety
 /// Calls raw Win32 APIs.
 pub unsafe fn enumerate_monitors_win32() -> Vec<Win32MonitorDesc> {
-    let mut list: Vec<Win32MonitorDesc> = Vec::new();
+    struct EnumCtx {
+        list: Vec<Win32MonitorDesc>,
+        failures: usize,
+    }
 
     unsafe extern "system" fn monitor_enum_proc(
         hmonitor: HMONITOR,
@@ -65,7 +68,7 @@ pub unsafe fn enumerate_monitors_win32() -> Vec<Win32MonitorDesc> {
         _lprect: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        let out = &mut *(lparam.0 as *mut Vec<Win32MonitorDesc>);
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         if GetMonitorInfoW(hmonitor, &mut mi.monitorInfo as *mut _ as *mut _).as_bool() {
@@ -76,23 +79,55 @@ pub unsafe fn enumerate_monitors_win32() -> Vec<Win32MonitorDesc> {
                 .unwrap_or(mi.szDevice.len());
             let device_name = String::from_utf16_lossy(&mi.szDevice[..len]);
             let is_primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
-            out.push(Win32MonitorDesc {
+            ctx.list.push(Win32MonitorDesc {
                 monitor_id: device_name.clone(),
                 device_name,
                 monitor_rect: mi.monitorInfo.rcMonitor,
                 work_rect: mi.monitorInfo.rcWork,
                 is_primary,
             });
+        } else {
+            ctx.failures += 1;
         }
         BOOL(1)
     }
 
-    let _ = EnumDisplayMonitors(
-        None,
-        None,
-        Some(monitor_enum_proc),
-        LPARAM(&mut list as *mut Vec<Win32MonitorDesc> as isize),
-    );
+    // A failed enumeration / per-monitor info lookup must not silently return an
+    // authoritative-looking partial list: retry the whole enumeration, and log at
+    // error level if it is still incomplete after the last attempt. (The signature
+    // returns a plain list for the app crate's existing callers, so an error cannot
+    // be propagated in-band; the log is the loud signal.)
+    let mut ctx = EnumCtx {
+        list: Vec::new(),
+        failures: 0,
+    };
+    let mut enum_failed = false;
+    for attempt in 0..3 {
+        ctx.list.clear();
+        ctx.failures = 0;
+        enum_failed = !EnumDisplayMonitors(
+            None,
+            None,
+            Some(monitor_enum_proc),
+            LPARAM(&mut ctx as *mut EnumCtx as isize),
+        )
+        .as_bool();
+        if !enum_failed && ctx.failures == 0 {
+            break;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if enum_failed || ctx.failures > 0 {
+        tracing::error!(
+            "monitor enumeration incomplete: EnumDisplayMonitors failed={enum_failed}, \
+             GetMonitorInfoW failures={} ({} monitor(s) returned)",
+            ctx.failures,
+            ctx.list.len()
+        );
+    }
+    let mut list = ctx.list;
     let identities = crate::display_identity::display_identities();
     for m in &mut list {
         m.monitor_id = identities
@@ -114,8 +149,11 @@ pub unsafe fn setup_desktop_layer() -> Option<DesktopHandles> {
     // Progman style) and retry the whole lookup once on mismatch instead of returning a
     // mixed-generation handle set.
     for _attempt in 0..2 {
+        // A `None` (handles not found this pass, e.g. Explorer mid-restart) gets the
+        // same second attempt as a failed revalidation, instead of giving up at once.
         let Some(handles) = setup_desktop_layer_once() else {
-            return None;
+            tracing::warn!("desktop handles not found; retrying the lookup");
+            continue;
         };
         if desktop_handles_valid(&handles) {
             return Some(handles);
@@ -228,11 +266,14 @@ unsafe fn setup_desktop_layer_once() -> Option<DesktopHandles> {
                 worker_w = child_worker;
             }
         }
-        // On 24H2 SHELLDLL_DefView is also a direct child of Progman.
-        if shell_dll_defview.0.is_null() {
-            if let Ok(def_view) =
-                FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
-            {
+        // On 24H2 SHELLDLL_DefView is also a direct child of Progman. Fetch it fresh
+        // unconditionally (like WorkerW above): the enumeration above can leave a
+        // stale DefView from a previous Explorer generation, which would then fail
+        // revalidation forever and never be replaced.
+        if let Ok(def_view) =
+            FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+        {
+            if !def_view.0.is_null() {
                 shell_dll_defview = def_view;
             }
         }
@@ -253,6 +294,68 @@ unsafe fn setup_desktop_layer_once() -> Option<DesktopHandles> {
         worker_w,
         is_raised_layered_desktop,
     })
+}
+
+/// Raised (24H2) sibling order under `Progman` must be
+/// `SHELLDLL_DefView` -> ... -> `hwnd` -> ... -> `WorkerW`: both `hwnd` seen after
+/// `DefView` *and* a `WorkerW` seen after `hwnd` are required (merely appearing
+/// somewhere after `DefView` does not prove `WorkerW` stayed below it).
+pub(crate) unsafe fn raised_order_ok(defview: HWND, hwnd: HWND, worker_w: HWND) -> bool {
+    let mut seen_self = false;
+    let mut cur = GetWindow(defview, GW_HWNDNEXT).ok();
+    let mut hops = 0;
+    while let Some(h) = cur {
+        if h.0.is_null() || hops > 64 {
+            return false;
+        }
+        if h == hwnd {
+            seen_self = true;
+        } else if h == worker_w {
+            return seen_self;
+        }
+        hops += 1;
+        cur = GetWindow(h, GW_HWNDNEXT).ok();
+    }
+    false
+}
+
+/// Read-only check used by fast paths: is `hwnd` a child of a desktop parent
+/// (`Progman` on 24H2 with correct DefView/`WorkerW` sibling order, or a classic
+/// `WorkerW`)? Any other parent (including an owner reached past a top-level
+/// window) is not the desktop parent.
+pub(crate) unsafe fn desktop_parent_order_ok(hwnd: HWND) -> bool {
+    let Ok(parent) = GetParent(hwnd) else {
+        return false;
+    };
+    if parent.0.is_null() {
+        return false;
+    }
+    if window_class_is(parent, "WorkerW") {
+        return true;
+    }
+    if !window_class_is(parent, "Progman") {
+        return false;
+    }
+    // Progman children in z-order: DefView must precede hwnd, WorkerW must follow it.
+    let mut seen_defview = false;
+    let mut seen_self = false;
+    let mut cur = GetWindow(parent, GW_CHILD).ok();
+    let mut hops = 0;
+    while let Some(h) = cur {
+        if h.0.is_null() || hops > 64 {
+            return false;
+        }
+        if h == hwnd {
+            seen_self = true;
+        } else if window_class_is(h, "SHELLDLL_DefView") && !seen_self {
+            seen_defview = true;
+        } else if window_class_is(h, "WorkerW") && seen_self {
+            return seen_defview;
+        }
+        hops += 1;
+        cur = GetWindow(h, GW_HWNDNEXT).ok();
+    }
+    false
 }
 
 /// Attaches a per-monitor wallpaper HWND behind the desktop icons for `monitor_bounds` (in virtual screen coords).
@@ -278,11 +381,41 @@ pub unsafe fn attach_hwnd_to_desktop(
     let orig_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     let orig_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     let orig_parent = GetParent(hwnd).ok().filter(|p| !p.0.is_null());
+    let mut orig_rect = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut orig_rect);
     let fail = |hwnd: HWND| -> bool {
+        // Restore the original parent (or detach back to a top-level window when it
+        // had none — leaving it parented to the desktop layer with top-level styles
+        // restored would strand it invisibly), then the original styles and rect.
+        let (pos_x, pos_y) = match orig_parent {
+            Some(parent) => {
+                let _ = SetParent(hwnd, Some(parent));
+                let mut pts = [POINT {
+                    x: orig_rect.left,
+                    y: orig_rect.top,
+                }];
+                let _ = MapWindowPoints(None, Some(parent), &mut pts);
+                (pts[0].x, pts[0].y)
+            }
+            None => {
+                let _ = SetParent(hwnd, None);
+                (orig_rect.left, orig_rect.top)
+            }
+        };
         SetWindowLongPtrW(hwnd, GWL_STYLE, orig_style);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex_style);
-        if let Some(parent) = orig_parent {
-            let _ = SetParent(hwnd, Some(parent));
+        let w = orig_rect.right - orig_rect.left;
+        let h = orig_rect.bottom - orig_rect.top;
+        if w > 0 && h > 0 {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                pos_x,
+                pos_y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
         false
     };
@@ -343,20 +476,30 @@ pub unsafe fn attach_hwnd_to_desktop(
 
         // Ensure WorkerW stays at the very bottom of Progman's children. Explorer's window:
         // asynchronous, so a hung Explorer cannot block the calling (often the UI) thread.
-        let _ = SetWindowPos(
-            desktop.worker_w,
-            Some(HWND_BOTTOM),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        );
         // NOTE: never SPI_SETDESKWALLPAPER here; on 24H2 it destroys the child WorkerW.
-        // Verify the result actually took (parent + layered style stuck).
+        // Verify the result actually took — parent, layered style, and (by querying the
+        // sibling order after the moves) WorkerW actually below hwnd under Progman.
+        // The bottom move is async, so retry it briefly before declaring failure.
+        let mut order_ok = false;
+        for _ in 0..3 {
+            let _ = SetWindowPos(
+                desktop.worker_w,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+            order_ok = raised_order_ok(desktop.shell_dll_defview, hwnd, desktop.worker_w);
+            if order_ok {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let parent_ok = GetParent(hwnd).is_ok_and(|p| p == desktop.progman);
         let ex_ok = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0;
-        if !parent_ok || !ex_ok {
+        if !parent_ok || !ex_ok || !order_ok {
             return fail(hwnd);
         }
     } else {
@@ -416,24 +559,9 @@ pub unsafe fn keep_over_monitor(
         let layered_ok = !desktop.is_raised_layered_desktop
             || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0;
         let order_ok = if desktop.is_raised_layered_desktop {
-            // Sibling order under Progman must be DefView -> hwnd -> WorkerW.
-            let mut seen_self = false;
-            let mut cur = GetWindow(desktop.shell_dll_defview, GW_HWNDNEXT).ok();
-            let mut hops = 0;
-            while let Some(h) = cur {
-                if h.0.is_null() || hops > 64 {
-                    break;
-                }
-                if h == hwnd {
-                    seen_self = true;
-                }
-                if h == desktop.worker_w {
-                    break;
-                }
-                hops += 1;
-                cur = GetWindow(h, GW_HWNDNEXT).ok();
-            }
-            seen_self
+            // Sibling order under Progman must be DefView -> hwnd -> WorkerW, with
+            // WorkerW actually found below hwnd (not merely hwnd after DefView).
+            raised_order_ok(desktop.shell_dll_defview, hwnd, desktop.worker_w)
         } else {
             true
         };
@@ -507,15 +635,54 @@ unsafe extern "system" fn lifecycle_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+/// Per-monitor topology fingerprint (device, rect, effective DPI) for periodic
+/// re-querying. The watcher window is 0x0 on the primary, so `WM_DPICHANGED` never
+/// fires for DPI changes on other monitors; polling this fingerprint catches them.
+fn monitor_topology_fingerprint() -> Vec<(String, i32, i32, i32, i32, u32)> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    // SAFETY: read-only enumeration/query calls on current monitor rects.
+    unsafe {
+        enumerate_monitors_win32()
+            .iter()
+            .map(|m| {
+                let r = m.monitor_rect;
+                let hmon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
+                let dpi = if hmon.0.is_null() {
+                    0
+                } else {
+                    let (mut dx, mut dy) = (0u32, 0u32);
+                    GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy)
+                        .map(|_| dx)
+                        .unwrap_or(0)
+                };
+                (m.device_name.clone(), r.left, r.top, r.right, r.bottom, dpi)
+            })
+            .collect()
+    }
+}
+
 /// Spawns a dedicated Win32 message listener that catches `TaskbarCreated` (explorer.exe crash/restart)
 /// and `WM_DISPLAYCHANGE` / `SPI_SETWORKAREA` (monitor hotplug, resolution, or DPI scaling changes).
 ///
-/// The sender is installed only once the watcher thread has created its window (handshake),
-/// so a spawn/window failure is returned as an error and a later call can retry.
+/// The caller-supplied sender is installed into the slot by the watcher thread
+/// *before* it signals ready, so no broadcast arriving between window creation and
+/// the caller's handshake return can be dispatched into an empty slot and lost. A
+/// spawn/window failure — or an already-running watcher, or a startup timeout — is
+/// returned as an error (never a false `Ok` with the sender silently dropped), and
+/// the watcher thread exits without creating/keeping a window if the handshake was
+/// abandoned, so a later call can retry cleanly. The thread also periodically
+/// re-queries per-monitor geometry/DPI (the 0x0 watcher window never receives
+/// `WM_DPICHANGED` for other monitors).
 pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std::io::Result<()> {
     if LIFECYCLE_TX.lock().is_some() {
-        return Ok(());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "desktop lifecycle watcher is already running",
+        ));
     }
+    let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_abandoned = std::sync::Arc::clone(&abandoned);
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
     std::thread::Builder::new()
         .name("truongpaper-lifecycle".into())
@@ -568,12 +735,85 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                 Some(hinstance.into()),
                 None,
             ) {
-                Ok(_hwnd) => {
+                Ok(hwnd) => {
+                    use std::sync::atomic::Ordering;
+                    // Handshake abandoned by the caller (timeout): exit without
+                    // installing the sender or keeping a duplicate watcher window.
+                    if thread_abandoned.load(Ordering::Acquire) {
+                        let _ = DestroyWindow(hwnd);
+                        let _ = ready_tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "lifecycle watcher startup was abandoned",
+                        )));
+                        return;
+                    }
+                    // Install the sender BEFORE signalling ready, so a broadcast
+                    // dispatched right after window creation cannot hit an empty
+                    // slot and be lost. If another watcher won the slot meanwhile,
+                    // tear this window down instead of running a duplicate.
+                    let installed = {
+                        let mut slot = LIFECYCLE_TX.lock();
+                        if slot.is_none() {
+                            *slot = Some(tx);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !installed {
+                        let _ = DestroyWindow(hwnd);
+                        let _ = ready_tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "desktop lifecycle watcher is already running",
+                        )));
+                        return;
+                    }
+                    if thread_abandoned.load(Ordering::Acquire) {
+                        // Abandoned while installing: uninstall our sender, tear
+                        // the window down and exit rather than looping as a
+                        // watcher the caller has already reported as failed.
+                        *LIFECYCLE_TX.lock() = None;
+                        let _ = DestroyWindow(hwnd);
+                        let _ = ready_tx.send(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "lifecycle watcher startup was abandoned",
+                        )));
+                        return;
+                    }
                     let _ = ready_tx.send(Ok(()));
-                    let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                        let _ = TranslateMessage(&msg);
-                        let _ = DispatchMessageW(&msg);
+                    // Pump with a timeout: periodically re-query per-monitor
+                    // geometry/DPI, since WM_DPICHANGED on this 0x0 primary window
+                    // never fires for other monitors' DPI changes.
+                    let mut last_fingerprint = monitor_topology_fingerprint();
+                    let mut last_check = std::time::Instant::now();
+                    loop {
+                        let mut msg = MSG::default();
+                        let mut quit = false;
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            if msg.message == WM_QUIT {
+                                quit = true;
+                                break;
+                            }
+                            let _ = TranslateMessage(&msg);
+                            let _ = DispatchMessageW(&msg);
+                        }
+                        if quit {
+                            break;
+                        }
+                        if last_check.elapsed() >= std::time::Duration::from_millis(500) {
+                            last_check = std::time::Instant::now();
+                            let fingerprint = monitor_topology_fingerprint();
+                            if fingerprint != last_fingerprint {
+                                last_fingerprint = fingerprint;
+                                crate::display_identity::invalidate_display_identities();
+                                if let Some(tx) = LIFECYCLE_TX.lock().clone() {
+                                    let _ = tx.send(DesktopLifecycleEvent::DisplayTopologyChanged(
+                                        enumerate_monitors_win32(),
+                                    ));
+                                }
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                 }
                 Err(err) => {
@@ -582,18 +822,19 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
             }
         })?;
     match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(Ok(())) => {
-            let mut slot = LIFECYCLE_TX.lock();
-            if slot.is_none() {
-                *slot = Some(tx);
-            }
-            Ok(())
-        }
+        // The sender was installed by the watcher thread before it signalled ready.
+        Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(err),
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "lifecycle watcher did not start in time",
-        )),
+        Err(_) => {
+            // Abandon the handshake: the thread checks this before installing the
+            // sender/looping, so it exits instead of becoming a duplicate watcher
+            // whose sender this call has already dropped/reported as failed.
+            abandoned.store(true, std::sync::atomic::Ordering::Release);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "lifecycle watcher did not start in time",
+            ))
+        }
     }
 }
 

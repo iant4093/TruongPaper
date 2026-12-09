@@ -65,7 +65,7 @@ export function contextMenuItems(
       },
       { label: 'Select all', icon: <TextSelect size={14} />, run: () => { field.focus(); field.select(); } },
     );
-  } else if (selected.trim()) {
+  } else if (selected) {
     items.push({
       label: 'Copy', icon: <Copy size={14} />,
       run: () => { navigator.clipboard.writeText(selected).catch((err) => toast.error(err, 'Could not copy')); },
@@ -83,11 +83,18 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   const [menu, setMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
   const [highlight, setHighlight] = useState(-1);
   const listRef = useRef<HTMLUListElement>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const close = useCallback(() => setMenu(null), []);
+  /** Close and give keyboard focus back to whatever opened the menu. */
+  const closeAndRestore = useCallback(() => {
+    setMenu(null);
+    if (openerRef.current?.isConnected) openerRef.current.focus();
+  }, []);
 
   useEffect(() => {
     const onContextMenu = (event: MouseEvent) => {
       event.preventDefault();
+      openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const s = useAppStore.getState();
       const monitor = s.monitors.find((m) => m.monitorId === s.selectedMonitorId) ?? s.monitors[0];
       const kind = monitor?.activeSource.kind;
@@ -123,17 +130,31 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     const onPointer = (event: PointerEvent) => {
       if (!listRef.current?.contains(event.target as Node)) close();
     };
+    // Escape/Tab are handled at window capture, before any modal's document-capture
+    // handler can stop the event and strand this menu open behind it.
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeAndRestore();
+      } else if (event.key === 'Tab') {
+        event.preventDefault();
+        closeAndRestore();
+      }
+    };
     window.addEventListener('pointerdown', onPointer, true);
+    window.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', close);
     window.addEventListener('resize', close);
     document.addEventListener('scroll', close, true);
     return () => {
       window.removeEventListener('pointerdown', onPointer, true);
+      window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', close);
       window.removeEventListener('resize', close);
       document.removeEventListener('scroll', close, true);
     };
-  }, [menu, close]);
+  }, [menu, close, closeAndRestore]);
 
   if (!menu) return null;
   const enabled = menu.items.map((item, i) => (item.disabled ? -1 : i)).filter((i) => i >= 0);
@@ -143,7 +164,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     void item.run();
   };
   const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === 'Escape') { event.preventDefault(); close(); return; }
+    if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); closeAndRestore(); return; }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
       if (enabled.length === 0) return;

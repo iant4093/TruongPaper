@@ -217,6 +217,10 @@ let steamLoginRun = 0;
 let applySeq = 0;
 /** Counts settings writes so only the newest one may overwrite local settings. */
 let settingsSeq = 0;
+/** Ordering token for cross-window selected-monitor events; older tokens lose. */
+let selectedMonitorSeq = 0;
+/** Highest selected-monitor token applied in this window. */
+let appliedSelectedMonitorSeq = 0;
 /** Writes not yet confirmed; `settings://changed` must not flicker the optimistic value. */
 let settingsInFlight = 0;
 /** Last span-unsupported message, so one load on several displays shows it once. */
@@ -342,6 +346,8 @@ export const useAppStore = create<AppState>((set, get) => {
   let photoStatusSeq = 0;
   /** Bumped by every fresh live snapshot/event that makes an in-flight `refreshLive` stale. */
   let refreshLiveSeq = 0;
+  /** Bumped by every `loadAll`; an older full load landing after a newer one is dropped. */
+  let loadAllSeq = 0;
 
   const refreshPhotoStatus = async () => {
     const seq = ++photoStatusSeq;
@@ -355,14 +361,99 @@ export const useAppStore = create<AppState>((set, get) => {
     || wallpaperWrites.hasPending(adjustmentWriteKey(wallpaperId));
 
   /**
-   * A freshly listed library with local edits preserved: items whose debounced writes are
-   * still pending keep their optimistic object instead of being wiped by the re-list.
+   * A freshly listed library with local edits preserved, field by field: only the
+   * properties whose debounced writes are still pending (and adjustments while its write
+   * is pending) keep their optimistic local values. Everything else takes the listed
+   * value, so a failed write is rolled back by the re-list instead of being pinned
+   * forever just because an unrelated sibling write is still in flight.
    */
   const mergeListedWallpapers = (current: WallpaperItem[], listed: WallpaperItem[]): WallpaperItem[] =>
     listed.map((fresh) => {
       const local = current.find((w) => w.wallpaperId === fresh.wallpaperId);
-      return local && hasPendingWrites(fresh.wallpaperId) ? local : fresh;
+      if (!local) return fresh;
+      const propPrefix = `prop:${fresh.wallpaperId}:`;
+      const pendingPropKeys = wallpaperWrites
+        .pendingKeys(propPrefix)
+        .map((key) => key.slice(propPrefix.length));
+      const adjustmentsPending = wallpaperWrites.hasPending(adjustmentWriteKey(fresh.wallpaperId));
+      if (pendingPropKeys.length === 0 && !adjustmentsPending) return fresh;
+      const merged: WallpaperItem = { ...fresh };
+      if (pendingPropKeys.length > 0) {
+        const localProps = local.userProperties ?? {};
+        const userProperties = { ...(fresh.userProperties ?? {}) };
+        for (const key of pendingPropKeys) {
+          if (Object.hasOwn(localProps, key)) userProperties[key] = localProps[key];
+        }
+        merged.userProperties = userProperties;
+      }
+      if (adjustmentsPending) merged.adjustments = local.adjustments;
+      return merged;
     });
+
+  /**
+   * Fresh monitors with this window's not-yet-sent state overlaid: a pending
+   * monitor-volume debounce wins over the value read before it was sent (every reload
+   * path, not just `refreshLive`), and optionally the locally-known paused state wins
+   * over the reload (apply/delete paths, whose `monitors_list` can lag the toggle).
+   */
+  const mergeLiveMonitors = (
+    current: MonitorInfo[],
+    fresh: MonitorInfo[],
+    preservePaused = false,
+  ): MonitorInfo[] =>
+    fresh.map((monitor) => {
+      const existing = current.find((m) => m.monitorId === monitor.monitorId);
+      if (!existing) return monitor;
+      const volumePending = wallpaperWrites.hasPending(`monitor-volume:${monitor.monitorId}`);
+      const userPaused = preservePaused ? existing.userPaused : monitor.userPaused;
+      const volume = volumePending ? existing.volume : monitor.volume;
+      return userPaused === monitor.userPaused && volume === monitor.volume
+        ? monitor
+        : { ...monitor, userPaused, volume };
+    });
+
+  /**
+   * Local mirror of the backend's delete scrub (playlists lose the wallpaper, playlists
+   * it empties are dropped, displays falling back to Photos, selections repaired).
+   * Used on success and on the failure path alike: the backend scrubs before it can
+   * fail on file removal, so its writes must not leave stale local references behind.
+   */
+  const scrubDeletedWallpaper = (
+    state: AppState,
+    wallpaperId: string,
+    listed?: WallpaperItem[],
+  ): Partial<AppState> => {
+    const wallpapers = listed ?? state.wallpapers.filter((w) => w.wallpaperId !== wallpaperId);
+    const playlists = state.playlists
+      .map((p) => {
+        const items = p.items ?? [];
+        return items.some((i) => i.kind === 'workshop' && i.wallpaperId === wallpaperId)
+          ? { ...p, items: items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId)) }
+          : p;
+      })
+      .filter((p) => (p.items ?? []).length > 0);
+    const dropped = new Set(
+      state.playlists.map((p) => p.playlistId).filter((id) => !playlists.some((p) => p.playlistId === id)),
+    );
+    return {
+      wallpapers,
+      selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId)
+        ? state.selectedWallpaperId
+        : null,
+      playlists,
+      selectedPlaylistId:
+        state.selectedPlaylistId && dropped.has(state.selectedPlaylistId) ? null : state.selectedPlaylistId,
+      monitors: state.monitors.map((m) =>
+        m.activeSource?.kind === 'playlist' && dropped.has(m.activeSource.playlistId)
+          ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null }
+          : m
+      ),
+      pendingUntrustedApplication:
+        state.pendingUntrustedApplication?.wallpaperId === wallpaperId
+          ? null
+          : state.pendingUntrustedApplication,
+    };
+  };
 
   const setSavedAlbums = (savedAlbums: SavedAlbum[]) => set({ savedAlbums });
 
@@ -414,6 +505,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
   /** Studio loads everything; the tray popover (`light`) only what it shows. */
   const loadAll = async (light: boolean) => {
+      const seq = ++loadAllSeq;
       if (light) {
         const [photoStatus, monitors, wallpapers, settings] = await Promise.all([
           invoke<PhotoStatus>('photo_get_status'),
@@ -421,12 +513,14 @@ export const useAppStore = create<AppState>((set, get) => {
           invoke<WallpaperItem[]>('library_list_wallpapers'),
           invoke<AppSettings>('settings_get'),
         ]);
+        // A newer load started meanwhile; its snapshot is fresher than this one.
+        if (seq !== loadAllSeq) return;
         set((state) => ({
           loaded: true,
           photoStatus,
-          monitors,
+          monitors: mergeLiveMonitors(state.monitors, monitors),
           policyStateByMonitor: { ...state.policyStateByMonitor, ...policySeed(monitors) },
-          wallpapers,
+          wallpapers: mergeListedWallpapers(state.wallpapers, wallpapers),
           settings,
           selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
             ? state.selectedMonitorId
@@ -447,19 +541,21 @@ export const useAppStore = create<AppState>((set, get) => {
         invoke<SavedAlbum[]>('photo_list_albums').catch(() => null),
         invoke<Record<string, WallpaperPreset[]>>('wallpaper_list_presets').catch(() => null),
       ]);
+      // A newer load started meanwhile; its snapshot is fresher than this one.
+      if (seq !== loadAllSeq) return;
       set((state) => ({
         loaded: true,
         savedAlbums: savedAlbums ?? state.savedAlbums,
         presetsByWallpaper: presets ? presetsFrom(presets) : state.presetsByWallpaper,
         steamAccount: steamAccount === undefined ? state.steamAccount : steamAccount,
         photoStatus,
-        monitors,
+        monitors: mergeLiveMonitors(state.monitors, monitors),
         policyStateByMonitor: { ...state.policyStateByMonitor, ...policySeed(monitors) },
         // A display can disappear between refreshes, so drop a stale selection.
         selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
           ? state.selectedMonitorId
           : monitors[0]?.monitorId ?? null,
-        wallpapers,
+        wallpapers: mergeListedWallpapers(state.wallpapers, wallpapers),
         selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId) ? state.selectedWallpaperId : null,
         settings,
         playlists: playlists ?? state.playlists,
@@ -530,7 +626,15 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!pending || pending.wallpaperId !== wallpaperId) return;
       set({ pendingUntrustedApplication: null });
       try {
-        await invoke('application_set_trusted', { wallpaperId });
+        // Recheck right before recording trust: the fingerprint may already be trusted
+        // (another window confirmed), and the apply below rechecks again before running.
+        let trusted = false;
+        try {
+          trusted = await invoke<boolean>('application_is_trusted', { wallpaperId });
+        } catch {
+          trusted = false;
+        }
+        if (!trusted) await invoke('application_set_trusted', { wallpaperId });
       } catch (error) {
         // Keep the prompt so the user can retry instead of losing the pending apply.
         set((state) => (state.pendingUntrustedApplication ? {} : { pendingUntrustedApplication: pending }));
@@ -561,11 +665,10 @@ export const useAppStore = create<AppState>((set, get) => {
       set((state) => ({
         photoStatus,
         // A volume change still waiting to be sent wins over the value read just before it.
-        monitors: monitors.map((monitor) => {
-          if (!wallpaperWrites.hasPending(`monitor-volume:${monitor.monitorId}`)) return monitor;
-          const current = state.monitors.find((m) => m.monitorId === monitor.monitorId);
-          return current ? { ...monitor, volume: current.volume } : monitor;
-        }),
+        monitors: mergeLiveMonitors(state.monitors, monitors),
+        // Same seeding as loadAll: a monitor first seen by a live refresh (plug/resize)
+        // must seed its Smart Pause badge, not sit at the default until a transition.
+        policyStateByMonitor: { ...state.policyStateByMonitor, ...policySeed(monitors) },
         selectedMonitorId: monitors.some((m) => m.monitorId === state.selectedMonitorId)
           ? state.selectedMonitorId
           : monitors[0]?.monitorId ?? null,
@@ -647,8 +750,15 @@ export const useAppStore = create<AppState>((set, get) => {
           });
         }),
         // Another window changed the display; apply it without re-emitting (no echo loop).
-        listen<{ monitorId: string }>(SELECTED_MONITOR_EVENT, ({ payload }) => {
-          if (!payload?.monitorId || payload.monitorId === get().selectedMonitorId) return;
+        // The seq token orders selections across windows: a stale event arriving after a
+        // newer selection was already applied must not revert it.
+        listen<{ monitorId: string; seq?: number }>(SELECTED_MONITOR_EVENT, ({ payload }) => {
+          if (!payload?.monitorId) return;
+          if (typeof payload.seq === 'number') {
+            if (payload.seq <= appliedSelectedMonitorSeq) return;
+            appliedSelectedMonitorSeq = payload.seq;
+          }
+          if (payload.monitorId === get().selectedMonitorId) return;
           writeJson(SELECTED_MONITOR_KEY, payload.monitorId);
           set({ selectedMonitorId: payload.monitorId });
         }),
@@ -896,52 +1006,22 @@ export const useAppStore = create<AppState>((set, get) => {
         await invoke('library_delete_wallpaper', { wallpaperId });
       } catch (error) {
         // The library entry can be gone even when its files could not be deleted (locked on
-        // Windows): reload the list so no card is left that cannot be removed again, while
-        // preserving unrelated items whose own writes are still pending.
+        // Windows), and the backend has already scrubbed playlists/monitors by then:
+        // reload the list so no card is left that cannot be removed again, preserve
+        // unrelated items whose own writes are still pending, and mirror the same
+        // playlist/monitor scrub locally so no stale references survive either.
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
-        if (listed) {
-          set((state) => ({
-            wallpapers: mergeListedWallpapers(state.wallpapers, listed),
-            selectedWallpaperId: listed.some((w) => w.wallpaperId === state.selectedWallpaperId)
-              ? state.selectedWallpaperId
-              : null,
-          }));
-        }
+        set((state) => scrubDeletedWallpaper(
+          state,
+          wallpaperId,
+          listed ? mergeListedWallpapers(state.wallpapers, listed) : undefined,
+        ));
         throw error;
       }
-      set((state) => {
-        // The backend scrubs the wallpaper out of every playlist (deleting playlists it
-        // empties and falling their displays back to Photos); mirror that locally so no
-        // stale references survive until the next full refresh.
-        const playlists = state.playlists
-          .map((p) => {
-            const items = p.items ?? [];
-            return items.some((i) => i.kind === 'workshop' && i.wallpaperId === wallpaperId)
-              ? { ...p, items: items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId)) }
-              : p;
-          })
-          .filter((p) => (p.items ?? []).length > 0);
-        const dropped = new Set(
-          state.playlists.map((p) => p.playlistId).filter((id) => !playlists.some((p) => p.playlistId === id)),
-        );
-        return {
-          wallpapers: state.wallpapers.filter((w) => w.wallpaperId !== wallpaperId),
-          selectedWallpaperId:
-            state.selectedWallpaperId === wallpaperId ? null : state.selectedWallpaperId,
-          playlists,
-          selectedPlaylistId:
-            state.selectedPlaylistId && dropped.has(state.selectedPlaylistId) ? null : state.selectedPlaylistId,
-          monitors: state.monitors.map((m) =>
-            m.activeSource?.kind === 'playlist' && dropped.has(m.activeSource.playlistId)
-              ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null }
-              : m
-          ),
-          pendingUntrustedApplication:
-            state.pendingUntrustedApplication?.wallpaperId === wallpaperId
-              ? null
-              : state.pendingUntrustedApplication,
-        };
-      });
+      // The backend scrubs the wallpaper out of every playlist (deleting playlists it
+      // empties and falling their displays back to Photos); mirror that locally so no
+      // stale references survive until the next full refresh.
+      set((state) => scrubDeletedWallpaper(state, wallpaperId));
     },
 
     setWallpaperFavorite: async (wallpaperId, favorite) => {
@@ -980,10 +1060,9 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         const monitors = await invoke<MonitorInfo[]>('monitors_list');
         set((state) => ({
-          monitors: monitors.map((monitor) => ({
-            ...monitor,
-            userPaused: state.monitors.find((existing) => existing.monitorId === monitor.monitorId)?.userPaused ?? monitor.userPaused,
-          })),
+          // Local paused state and any unsent volume debounce win over this reload.
+          monitors: mergeLiveMonitors(state.monitors, monitors, true),
+          policyStateByMonitor: { ...state.policyStateByMonitor, ...policySeed(monitors) },
         }));
       } catch { /* the next refresh will catch up */ }
     },
@@ -994,7 +1073,9 @@ export const useAppStore = create<AppState>((set, get) => {
 
     importBackup: async (path) => {
       const summary = await invoke<BackupImportSummary>('backup_import', { path });
-      await get().refreshAll();
+      // The restore itself succeeded; a failed refresh must not reject as a failed
+      // restore and discard the summary (refreshAll already flags loadFailed).
+      await get().refreshAll().catch(() => {});
       return summary;
     },
 
@@ -1031,11 +1112,15 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     submitSteam2FaCode: async (code) => {
+      // Same run guard as the QR/credentials siblings (captured, not started: the code
+      // belongs to the sign-in already running). A result landing after the modal was
+      // closed or a newer sign-in started must not clear the new run's prompt or error.
+      const run = steamLoginRun;
       try {
         await invoke('steam_submit_2fa_code', { code });
-        set({ need2Fa: null, steamAuthError: null });
+        if (run === steamLoginRun) set({ need2Fa: null, steamAuthError: null });
       } catch (err) {
-        set({ steamAuthError: errorMessage(err) });
+        if (run === steamLoginRun) set({ steamAuthError: errorMessage(err) });
       }
     },
 
@@ -1049,7 +1134,12 @@ export const useAppStore = create<AppState>((set, get) => {
       writeJson(SELECTED_MONITOR_KEY, monitorId);
       set({ selectedMonitorId: monitorId });
       try {
-        void emit(SELECTED_MONITOR_EVENT, { monitorId }).catch(() => {});
+        // Timestamp-based (monotonic even within one millisecond) so tokens from
+        // different windows — each with its own counter — still order against each other.
+        selectedMonitorSeq = Math.max(Date.now(), selectedMonitorSeq + 1);
+        const seq = selectedMonitorSeq;
+        if (seq > appliedSelectedMonitorSeq) appliedSelectedMonitorSeq = seq;
+        void emit(SELECTED_MONITOR_EVENT, { monitorId, seq }).catch(() => {});
       } catch {
         // No Tauri event bridge (plain browser): single window, nothing to sync.
       }
@@ -1066,9 +1156,10 @@ export const useAppStore = create<AppState>((set, get) => {
     applyMonitorSource: async (monitorId, source) => {
       if (source.kind === 'workshop') {
         const wallpaper = get().wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
-        const monitor = get().monitors.find((m) => m.monitorId === monitorId);
-        const alreadyHere = monitor?.activeSource.kind === 'workshop' && monitor.activeSource.wallpaperId === source.wallpaperId;
-        if (wallpaper?.type === 'application' && !alreadyHere) {
+        // No alreadyHere bypass: a fingerprint change must re-enter the trust prompt
+        // even when this display already shows the wallpaper, or every retry is refused
+        // by the backend with no re-trust path.
+        if (wallpaper?.type === 'application') {
           // Backend trust (enforced again at spawn) is the only trust that counts. When it
           // is missing, park the apply in `pendingUntrustedApplication` for the UI to
           // confirm and throw CancelledError so callers show no spurious error toast.
@@ -1090,10 +1181,9 @@ export const useAppStore = create<AppState>((set, get) => {
         // An older apply can finish after a newer one; its display list would be stale.
         if (seq !== applySeq) return;
         set((state) => ({
-          monitors: monitors.map((monitor) => ({
-            ...monitor,
-            userPaused: state.monitors.find((existing) => existing.monitorId === monitor.monitorId)?.userPaused ?? monitor.userPaused,
-          })),
+          // Local paused state and any unsent volume debounce win over this reload.
+          monitors: mergeLiveMonitors(state.monitors, monitors, true),
+          policyStateByMonitor: { ...state.policyStateByMonitor, ...policySeed(monitors) },
         }));
       };
       try {

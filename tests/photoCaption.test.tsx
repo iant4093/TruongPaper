@@ -47,6 +47,17 @@ describe('caption settings', () => {
     expect(captionPatch(s, ALL_DISPLAYS, 'time', false)).toEqual({ photoShowTime: false });
     expect(captionPatch(s, ALL_DISPLAYS, 'exif', true)).toEqual({ photoShowExif: true });
     expect(followDefaultCaptionPatch(s, 'B')).toEqual({ photoCaptionByMonitor: {} });
+    // With a second display's override present, following the default clears
+    // only the named display and leaves the other override untouched.
+    const withC = settings({
+      photoCaptionByMonitor: {
+        B: { time: false, album: true, exif: false },
+        C: { time: false, album: false, exif: true },
+      },
+    });
+    expect(followDefaultCaptionPatch(withC, 'B')).toEqual({
+      photoCaptionByMonitor: { C: { time: false, album: false, exif: true } },
+    });
   });
 });
 

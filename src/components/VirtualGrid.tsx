@@ -43,9 +43,13 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   const colWidth = width > 0 ? (width - COL_GAP * (cols - 1)) / cols : 0;
   const rowHeight = colWidth * 0.625 + INFO_HEIGHT + ROW_GAP;
   const totalRows = Math.ceil(items.length / cols);
-  const windowed = items.length > VIRTUALIZE_ABOVE && width > 0 && viewport.height > 0;
+  // A measured width with a still-zero viewport height (no scroller found yet) must not
+  // strand the grid on the pre-measure cap: use a nominal first-screen height instead.
+  const effectiveHeight = viewport.height > 0 ? viewport.height
+    : typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 600;
+  const windowed = items.length > VIRTUALIZE_ABOVE && width > 0;
   // Before the first measure a big list shows only a first screenful, not every card.
-  const unmeasured = items.length > VIRTUALIZE_ABOVE && !windowed;
+  const unmeasured = items.length > VIRTUALIZE_ABOVE && width === 0;
 
   const measure = useCallback(() => {
     const node = ref.current;
@@ -81,7 +85,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   let endRow = totalRows;
   if (windowed) {
     startRow = Math.max(0, Math.floor(viewport.top / rowHeight) - OVERSCAN_ROWS);
-    endRow = Math.min(totalRows, Math.ceil((viewport.top + viewport.height) / rowHeight) + OVERSCAN_ROWS);
+    endRow = Math.min(totalRows, Math.ceil((viewport.top + effectiveHeight) / rowHeight) + OVERSCAN_ROWS);
+    // A stale viewport.top left over after the list shrinks must not blank the grid.
+    startRow = Math.min(startRow, Math.max(0, totalRows - 1));
+    endRow = Math.max(startRow, Math.min(totalRows, endRow));
   }
   const start = startRow * cols;
   const end = Math.min(items.length, unmeasured ? FIRST_RENDER_CAP : endRow * cols);
@@ -102,7 +109,9 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const wanted = pendingFocus.current;
     if (wanted === null) return;
     const target = tileForKey(wanted);
-    if (target) { pendingFocus.current = null; target.focus(); }
+    if (target) { pendingFocus.current = null; target.focus(); return; }
+    // The wanted tile was filtered out of the list: forget it instead of pending forever.
+    if (!items.some((item) => getKey(item) === wanted)) pendingFocus.current = null;
     // tileForKey reads the live DOM; re-check whenever the rendered window changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [start, end, items]);
@@ -114,13 +123,16 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const key = getKey(item);
     setFocusKey(key);
     const target = tileForKey(key);
-    if (target) { target.focus(); target.scrollIntoView?.({ block: 'nearest' }); return; }
+    if (target) { pendingFocus.current = null; target.focus(); target.scrollIntoView?.({ block: 'nearest' }); return; }
     pendingFocus.current = key;
     const node = ref.current;
     const scroller = scrollParent(node);
     if (node && scroller && windowed) {
       const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
       scroller.scrollTop = offset + Math.floor(index / cols) * rowHeight - 24;
+    } else if (windowed) {
+      // No scroller to scroll: move the window itself so the target row renders.
+      setViewport((v) => ({ ...v, top: Math.floor(index / cols) * rowHeight }));
     }
   };
 
@@ -133,6 +145,13 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     if (event.key in delta) { event.preventDefault(); move(index + delta[event.key]); }
     else if (event.key === 'Home') { event.preventDefault(); move(0); }
     else if (event.key === 'End') { event.preventDefault(); move(lastIndex); }
+    else if (event.key === 'PageDown' || event.key === 'PageUp') {
+      // Keep focus on a tile: page by whole visible rows, through the same move path
+      // that scrolls an unrendered target into view and refocuses it there.
+      event.preventDefault();
+      const visibleRows = Math.max(1, Math.floor(effectiveHeight / Math.max(1, rowHeight)));
+      move(index + (event.key === 'PageDown' ? visibleRows : -visibleRows) * cols);
+    }
   };
 
   const style: React.CSSProperties = {};
@@ -151,7 +170,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
         const cell = target.closest?.<HTMLElement>('[data-grid-index]');
         if (target.matches?.('[data-grid-select]') && cell) {
           const item = items[Number(cell.dataset.gridIndex)];
-          if (item) setFocusKey(getKey(item));
+          if (item) { pendingFocus.current = null; setFocusKey(getKey(item)); }
         }
       }}>
       {visible.map((item, i) => (

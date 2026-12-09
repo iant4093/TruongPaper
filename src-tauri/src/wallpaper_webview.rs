@@ -71,11 +71,23 @@ pub fn wallpaper_window_label(monitor_id: &str) -> String {
     format!("wallpaper-{sanitized}")
 }
 
-/// Script that pauses / resumes a webview wallpaper.
-pub fn pause_script(kind: WebviewKind, paused: bool) -> String {
+/// JS string literal for a host token (hex from `next_ready_token`, quoted for embedding).
+fn token_js(token: &str) -> String {
+    serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// Script that pauses / resumes a webview wallpaper. The Web preload's host controls are
+/// token-gated (`web-wallpaper-playback.js`), so the per-window token travels with the call;
+/// Video host pages have no token gate.
+pub fn pause_script(kind: WebviewKind, paused: bool, token: &str) -> String {
     match kind {
         WebviewKind::Video => video_set_paused_js(paused),
-        WebviewKind::Web => format!("window.__truongpaper_set_paused?.({paused});"),
+        WebviewKind::Web => {
+            format!(
+                "window.__truongpaper_set_paused?.({}, {paused});",
+                token_js(token)
+            )
+        }
     }
 }
 
@@ -140,16 +152,64 @@ fn next_ready_token() -> String {
 }
 
 /// Initialization script (macOS) replacing the stage script's `__truongpaper_signal_ready`
-/// with a token-carrying version of the same double-animation-frame signal. The stage file
-/// itself is shared and tokenless; wrapping it here keeps the ready navigation tied to this
-/// window's build, so a stale document's leftover signal cannot complete a later load.
-fn ready_token_script(token: &str) -> String {
-    format!(
-        "(() => {{ let scheduled = false; window.__truongpaper_signal_ready = () => {{ \
-         if (scheduled) return; scheduled = true; \
-         const send = () => {{ window.location.href = 'wpe://localhost/__truongpaper_ready__?t={token}'; }}; \
-         requestAnimationFrame(() => requestAnimationFrame(send)); setTimeout(send, 200); }}; }})();"
-    )
+/// with a token-carrying version of the same double-animation-frame signal. The token itself
+/// is NOT embedded in this script's source: it lives in the closure and is handed over by
+/// the backend (non-enumerable setter) once the page has loaded, so a page reading its own
+/// init scripts learns nothing. A signal fired before the token arrives polls briefly for
+/// it (the video host can signal before the load-finished callback runs). The signal stays
+/// tied to this window's build, so a stale document's leftover signal cannot complete a
+/// later load.
+fn ready_token_script() -> String {
+    "(() => { let scheduled = false, sent = false, token = null; \
+     const setToken = (t) => { if (typeof t === 'string' && t) token = t; }; \
+     try { Object.defineProperty(window, '__truongpaper_set_ready_token', \
+       { configurable: true, writable: true, enumerable: false, value: setToken }); } \
+     catch { window.__truongpaper_set_ready_token = setToken; } \
+     window.__truongpaper_signal_ready = () => { \
+       if (scheduled) return; scheduled = true; let tries = 0; \
+       const send = () => { \
+         if (sent) return; \
+         if (!token) { if (++tries < 240) setTimeout(send, 50); return; } \
+         sent = true; \
+         window.location.href = 'wpe://localhost/__truongpaper_ready__?t=' + token; \
+       }; \
+       requestAnimationFrame(() => requestAnimationFrame(send)); setTimeout(send, 200); \
+     }; })();"
+        .to_string()
+}
+
+/// Stable per-wallpaper key for webview storage isolation: FNV-1a over the wallpaper id,
+/// expanded by a SplitMix64-style step into 16 bytes. All wallpaper windows share the
+/// `wpe://localhost` / `wpe.localhost` origin, so a single shared data store would let one
+/// wallpaper's persisted permission grants (which bypass the deny handler) apply to every
+/// other wallpaper; keying the store (WebView2 data directory / WKWebView data-store
+/// identifier) by wallpaper keeps grants inside the wallpaper that earned them.
+fn wallpaper_data_key(wallpaper_id: &str) -> [u8; 16] {
+    let mut hash =
+        0xcbf2_9ce4_8422_2325u64 ^ (wallpaper_id.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for byte in wallpaper_id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut out = [0u8; 16];
+    let mut state = hash;
+    for chunk in out.chunks_mut(8) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn wallpaper_data_key_hex(wallpaper_id: &str) -> String {
+    wallpaper_data_key(wallpaper_id)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// `true` for the ready-signal path on our origin, with or without a valid token. Such
@@ -169,13 +229,16 @@ fn is_ready_signal(url: &tauri::Url, token: &str) -> bool {
         && url.query_pairs().any(|(k, v)| k == "t" && v == token)
 }
 
-pub fn web_volume_script(volume: f32, muted: bool) -> String {
+pub fn web_volume_script(volume: f32, muted: bool, token: &str) -> String {
     let level = if muted || !volume.is_finite() {
         0.0
     } else {
         volume.clamp(0.0, 1.0)
     };
-    format!("window.__truongpaper_set_volume?.({level});")
+    format!(
+        "window.__truongpaper_set_volume?.({}, {level});",
+        token_js(token)
+    )
 }
 
 /// Pause state of one webview window as tracked by the bridge.
@@ -188,6 +251,8 @@ pub struct WindowPauseState {
     pub loaded: bool,
     /// Last pause state sent to the page (`None` = never sent since load).
     pub paused_sent: Option<bool>,
+    /// Per-window host token gating the preload's controls (see `web-wallpaper-playback.js`).
+    pub host_token: String,
 }
 
 /// `(label, script, paused)` for every loaded window whose desired pause state differs from the
@@ -201,8 +266,13 @@ pub fn plan_pause_updates(
         .filter(|w| w.loaded)
         .filter_map(|w| {
             let paused = !playing(&w.monitor_id);
-            (w.paused_sent != Some(paused))
-                .then(|| (w.label.clone(), pause_script(w.kind, paused), paused))
+            (w.paused_sent != Some(paused)).then(|| {
+                (
+                    w.label.clone(),
+                    pause_script(w.kind, paused, &w.host_token),
+                    paused,
+                )
+            })
         })
         .collect()
 }
@@ -215,13 +285,17 @@ pub struct WindowAudioState {
     pub kind: WebviewKind,
     pub loaded: bool,
     pub audio_sent: Option<String>,
+    /// Per-window host token gating the preload's controls (see `web-wallpaper-playback.js`).
+    pub host_token: String,
 }
 
 /// Script that sets the sound of a webview wallpaper from its effective adjustments (volume
-/// already scaled by the display volume, `muted` set for non-owners).
+/// already scaled by the display volume, `muted` set for non-owners). `token` gates the Web
+/// preload's controls; Video host pages ignore it.
 pub fn audio_script(
     kind: WebviewKind,
     adjustments: &crate::models::UniversalAdjustments,
+    token: &str,
 ) -> String {
     match kind {
         // Volume plus playback speed and picture controls; any change resends the script.
@@ -237,14 +311,15 @@ pub fn audio_script(
                 "hueShift": adjustments.hue_shift,
             });
             format!(
-                "{}window.__truongpaper_apply_web_adjustments?.({picture});",
-                web_volume_script(adjustments.volume, adjustments.muted)
+                "{}window.__truongpaper_apply_web_adjustments?.({}, {picture});",
+                web_volume_script(adjustments.volume, adjustments.muted, token),
+                token_js(token)
             )
         }
         WebviewKind::Video => serde_json::to_string(adjustments)
             .map_err(|e| e.to_string())
             .and_then(|json| truongpaper_renderer::video_adjustments_js(&json))
-            .unwrap_or_else(|_| web_volume_script(0.0, true)),
+            .unwrap_or_else(|_| web_volume_script(0.0, true, token)),
     }
 }
 
@@ -257,7 +332,7 @@ pub fn plan_audio_updates(
         .iter()
         .filter(|w| w.loaded)
         .filter_map(|w| {
-            let script = audio_script(w.kind, adjustments.get(&w.monitor_id)?);
+            let script = audio_script(w.kind, adjustments.get(&w.monitor_id)?, &w.host_token);
             (w.audio_sent.as_deref() != Some(script.as_str())).then(|| (w.label.clone(), script))
         })
         .collect()
@@ -508,6 +583,8 @@ struct WebWindow {
     /// CSS pixel size of the page (logical monitor size) for cursor coordinates.
     css_size: (f64, f64),
     last_cursor: Option<CursorSample>,
+    /// Per-window token gating the preload's host controls (set after each page load).
+    host_token: String,
 }
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
@@ -539,25 +616,31 @@ static WINDOWS: LazyLock<Mutex<HashMap<String, WebWindow>>> =
 /// check drops the common stale-page case outright, and [`guarded_script`] re-checks at
 /// the page itself (covering the race between the check and execution, and any platform
 /// whose `url()` lookup fails — a failed lookup falls through to the in-page guard only).
-fn eval_window(window: &tauri::WebviewWindow, js: &str) {
+/// Returns whether the script was actually dispatched, so callers that record "sent" state
+/// (bridge pause/audio) only record success: a swallowed failure used to leave the bridge
+/// believing the page had the state while it kept the previous one forever.
+fn eval_window(window: &tauri::WebviewWindow, js: &str) -> bool {
     if let Ok(url) = window.url() {
         if !wallpaper_origin_allowed(&url) {
             tracing::debug!(
                 "not evaluating on {}: not a wallpaper origin ({url})",
                 window.label()
             );
-            return;
+            return false;
         }
     }
-    if let Err(err) = window.eval(guarded_script(js)) {
-        tracing::debug!("eval on {} failed: {err}", window.label());
+    match window.eval(guarded_script(js)) {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::debug!("eval on {} failed: {err}", window.label());
+            false
+        }
     }
 }
 
-fn eval(app: &AppHandle, label: &str, js: &str) {
-    if let Some(window) = app.get_webview_window(label) {
-        eval_window(&window, js);
-    }
+fn eval(app: &AppHandle, label: &str, js: &str) -> bool {
+    app.get_webview_window(label)
+        .is_some_and(|window| eval_window(&window, js))
 }
 
 fn destroy(app: &AppHandle, label: &str) {
@@ -651,18 +734,25 @@ pub async fn show(
     let load_scripts = spec.on_load_scripts.clone();
     let loaded = Arc::new(AtomicBool::new(false));
     let page_loaded = loaded.clone();
-    #[cfg(target_os = "macos")]
     let kind = spec.kind;
+    // Per-window token gating the preload's host controls; handed to the page closure after
+    // each load finishes (see the page-load handler) and sent with every bridge script.
+    let host_token = next_ready_token();
+    let load_host_token = host_token.clone();
+    let home_url = url.clone();
     #[cfg(target_os = "macos")]
     let ready_token = next_ready_token();
+    #[cfg(target_os = "macos")]
+    let ready_token_signal = ready_token.clone();
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::CustomProtocol(url))
         // Wallpaper pages are untrusted: no popups or extra windows.
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         // Deny every permission prompt (camera/mic/geolocation/notifications/…) instead of
         // letting the platform ask the user or use a persisted grant silently. Note the
-        // documented limit: a permission the user already allowed persistently in this
-        // webview's data directory bypasses the handler — the handler is still the deny
-        // path for every new request.
+        // documented limit: a permission already allowed persistently for this wallpaper's
+        // own data store bypasses the handler (the store is per-wallpaper, so grants cannot
+        // leak across wallpapers that share the origin — see `wallpaper_data_key`); the
+        // handler stays the deny path for every new request.
         .on_permission_request(|_, _| tauri::webview::PermissionResponse::Deny)
         // No downloads: a wallpaper page must never escape into a download manager or a
         // file of its choosing on disk (`false` cancels the download on Requested).
@@ -682,16 +772,52 @@ pub async fn show(
             }
             // A finished load on a foreign origin is not our wallpaper page (top-level
             // navigation away, stale document): it gets no load scripts, no ready signal,
-            // and the bridge never marks the window loaded for it.
+            // and the bridge never marks the window loaded for it. If this window was
+            // already loaded, the page navigated away from under us (WKWebView's navigation
+            // callback cannot tell main frame from subframe, so the macOS gate cannot block
+            // top-level escapes — WebView2's can and does): clear the loaded state so the
+            // bridge stops dispatching to the foreign page, and navigate back home so the
+            // wallpaper recovers instead of leaving a foreign page on the desktop.
             if !wallpaper_origin_allowed(payload.url()) {
                 tracing::debug!(
                     "page load on {} finished off-origin ({}); not dispatching",
                     window.label(),
                     payload.url()
                 );
+                if page_loaded.swap(false, Ordering::AcqRel) {
+                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                        w.loaded = false;
+                        w.paused_sent = None;
+                        w.audio_sent = None;
+                        w.os_suspended = false;
+                    }
+                    wake_bridge();
+                    if let Err(err) = window.navigate(home_url.clone()) {
+                        tracing::warn!("returning {} to its wallpaper page: {err}", window.label());
+                    }
+                }
                 return;
             }
             page_loaded.store(true, Ordering::Release);
+            // Hand the page its host token before anything wakes the bridge: bridge scripts
+            // are token-gated and would be ignored until the token lands.
+            if kind == WebviewKind::Web {
+                eval_window(
+                    &window,
+                    &format!(
+                        "window.__truongpaper_set_host_token?.({});",
+                        token_js(&load_host_token)
+                    ),
+                );
+            }
+            #[cfg(target_os = "macos")]
+            eval_window(
+                &window,
+                &format!(
+                    "window.__truongpaper_set_ready_token?.({});",
+                    token_js(&ready_token_signal)
+                ),
+            );
             if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
                 w.loaded = true;
                 // The bridge re-sends the pause and audio state for the fresh page.
@@ -716,10 +842,15 @@ pub async fn show(
         let nav_token = ready_token.clone();
         builder = builder
             .transparent(true)
-            .initialization_script(STAGE_SCRIPT)
+            // Per-wallpaper WKWebView data store: persisted permission grants are keyed by
+            // origin, and every wallpaper shares `wpe://localhost`, so one shared store
+            // would apply one wallpaper's grants to all others.
+            .data_store_identifier(wallpaper_data_key(&spec.wallpaper_id))
+            // Origin-guarded like the Web preload: on a foreign page these must not install.
+            .initialization_script(guarded_script(STAGE_SCRIPT))
             // After the stage script: swaps its tokenless ready signal for this build's
             // token-carrying one (see `ready_token_script`).
-            .initialization_script(ready_token_script(&ready_token))
+            .initialization_script(guarded_script(&ready_token_script()))
             .on_navigation(move |url| {
                 if is_ready_path(url) {
                     // Always cancel the handshake navigation; only this build's token
@@ -754,9 +885,17 @@ pub async fn show(
             .additional_browser_args(truongpaper_platform::WEBVIEW2_WALLPAPER_BROWSER_ARGS)
             // WebView2 paints white until the page draws; black blends with the wallpaper.
             .background_color(tauri::window::Color(0, 0, 0, 255));
-        // Same folder as the rest of the app data (Local AppData; see `lib.rs::data_dir`).
+        // Per-wallpaper WebView2 profile under the app data folder (Local AppData; see
+        // `lib.rs::data_dir`): persisted permission grants are per-origin and every
+        // wallpaper shares `wpe.localhost`, so a shared profile would let one wallpaper's
+        // grants apply to all others (see `wallpaper_data_key`).
         if let Some(state) = app.try_state::<crate::state::AppState>() {
-            builder = builder.data_directory(state.app_data_dir.join("wallpaper-webview"));
+            builder = builder.data_directory(
+                state
+                    .app_data_dir
+                    .join("wallpaper-webview")
+                    .join(wallpaper_data_key_hex(&spec.wallpaper_id)),
+            );
         }
     }
     host.set_webview_vfs(&label, &spec.wallpaper_id, vfs);
@@ -809,6 +948,7 @@ pub async fn show(
             logical: (lx, ly, lw, lh),
             css_size: (lw, lh),
             last_cursor: None,
+            host_token,
         },
     );
     #[cfg(target_os = "macos")]
@@ -819,7 +959,10 @@ pub async fn show(
             eval(
                 app,
                 &previous.label,
-                "window.__truongpaper_set_volume?.(0); document.querySelectorAll('audio,video').forEach(el => { el.muted = true; })",
+                &format!(
+                    "window.__truongpaper_set_volume?.({}, 0); document.querySelectorAll('audio,video').forEach(el => {{ el.muted = true; }})",
+                    token_js(&previous.host_token)
+                ),
             );
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -1252,6 +1395,7 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     kind: w.kind,
                     loaded: w.loaded,
                     paused_sent: w.paused_sent,
+                    host_token: w.host_token.clone(),
                 })
                 .collect();
             let playing = |id: &str| !suspended && host.monitor_should_render(id);
@@ -1275,9 +1419,12 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 set_os_suspended(&app, label, *suspend);
             }
             for (label, js, paused) in plan_pause_updates(&states, playing) {
-                eval(&app, &label, &js);
-                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
-                    w.paused_sent = Some(paused);
+                // Record the pause state only when the script really dispatched; a failed
+                // or off-origin eval must be retried next pass, not remembered as sent.
+                if eval(&app, &label, &js) {
+                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                        w.paused_sent = Some(paused);
+                    }
                 }
             }
 
@@ -1311,15 +1458,17 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     kind: w.kind,
                     loaded: w.loaded,
                     audio_sent: w.audio_sent.clone(),
+                    host_token: w.host_token.clone(),
                 })
                 .collect();
             has_windows = !audio_states.is_empty();
             if audio_states.iter().any(|w| w.loaded) {
                 let adjustments = host.webview_audio_adjustments(playing);
                 for (label, script) in plan_audio_updates(&audio_states, &adjustments) {
-                    eval(&app, &label, &script);
-                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
-                        w.audio_sent = Some(script);
+                    if eval(&app, &label, &script) {
+                        if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                            w.audio_sent = Some(script);
+                        }
                     }
                 }
             }
@@ -1398,7 +1547,9 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 let (w, h) = page.css_size;
                 for (kind, pos) in cursor_transitions(page.last_cursor, sample) {
                     match cursor_event_js(kind, f64::from(pos[0]) * w, f64::from(pos[1]) * h) {
-                        Ok(js) => eval(&app, &page.label, &js),
+                        Ok(js) => {
+                            eval(&app, &page.label, &js);
+                        }
                         Err(err) => tracing::debug!("cursor event: {err}"),
                     }
                 }
@@ -1417,6 +1568,26 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
 mod tests {
     use super::*;
     use crate::models::UniversalAdjustments;
+
+    #[test]
+    fn data_keys_are_stable_and_per_wallpaper() {
+        assert_eq!(
+            wallpaper_data_key("workshop:1"),
+            wallpaper_data_key("workshop:1")
+        );
+        assert_ne!(
+            wallpaper_data_key("workshop:1"),
+            wallpaper_data_key("workshop:2")
+        );
+        assert_ne!(
+            wallpaper_data_key_hex("workshop:1"),
+            wallpaper_data_key_hex("local:1")
+        );
+        // The ready-token init script must not contain a literal token.
+        let script = ready_token_script();
+        assert!(!script.contains("__truongpaper_ready__?t=") || script.contains("?t=' + token"));
+        assert!(script.contains("__truongpaper_set_ready_token"));
+    }
 
     #[test]
     fn navigation_is_limited_to_our_own_origin() {
@@ -1509,7 +1680,12 @@ mod tests {
         assert!(guarded.starts_with("if (((location.protocol === 'wpe:'"));
         assert!(guarded.contains("window.__x?.(1);"));
         assert!(guarded.trim_end().ends_with('}'));
-        assert!(ready_token_script(&token).contains(&format!("?t={token}")));
+        // The ready-token script carries no literal token: the backend hands it over
+        // through the setter after load, and the signal polls for it.
+        let ready_script = ready_token_script();
+        assert!(!ready_script.contains(&token), "token must not be embedded");
+        assert!(ready_script.contains("__truongpaper_set_ready_token"));
+        assert!(ready_script.contains("?t=' + token"));
     }
 
     #[test]
@@ -1541,20 +1717,20 @@ mod tests {
     #[test]
     fn pause_scripts_per_kind() {
         assert_eq!(
-            pause_script(WebviewKind::Video, true),
+            pause_script(WebviewKind::Video, true, "tok"),
             "window.__truongpaper_set_paused(true);"
         );
         assert_eq!(
-            pause_script(WebviewKind::Video, false),
+            pause_script(WebviewKind::Video, false, "tok"),
             "window.__truongpaper_set_paused(false);"
         );
         assert_eq!(
-            pause_script(WebviewKind::Web, true),
-            "window.__truongpaper_set_paused?.(true);"
+            pause_script(WebviewKind::Web, true, "tok"),
+            "window.__truongpaper_set_paused?.(\"tok\", true);"
         );
         assert_eq!(
-            pause_script(WebviewKind::Web, false),
-            "window.__truongpaper_set_paused?.(false);"
+            pause_script(WebviewKind::Web, false, "tok"),
+            "window.__truongpaper_set_paused?.(\"tok\", false);"
         );
     }
 
@@ -1566,6 +1742,7 @@ mod tests {
             kind,
             loaded,
             paused_sent: sent,
+            host_token: format!("tok-{id}"),
         };
         let windows = [
             w("A", WebviewKind::Video, true, None),
@@ -1582,7 +1759,7 @@ mod tests {
                 ("wallpaper-A".to_string(), video_set_paused_js(false), false),
                 (
                     "wallpaper-B".to_string(),
-                    pause_script(WebviewKind::Web, true),
+                    pause_script(WebviewKind::Web, true, "tok-B"),
                     true
                 ),
                 ("wallpaper-D".to_string(), video_set_paused_js(false), false),
@@ -1675,6 +1852,7 @@ mod tests {
             logical: (0.0, 0.0, 100.0, 100.0),
             css_size: (100.0, 100.0),
             last_cursor: None,
+            host_token: "tok".into(),
         };
         let host = WallpaperHost::new();
         host.set_source(
@@ -1740,6 +1918,7 @@ mod tests {
             kind,
             loaded,
             audio_sent: sent,
+            host_token: format!("tok-{id}"),
         };
         let windows = [
             state("A", WebviewKind::Web, true, None),
@@ -1753,17 +1932,21 @@ mod tests {
             vec![
                 (
                     "wallpaper-A".to_string(),
-                    audio_script(WebviewKind::Web, &adj["A"])
+                    audio_script(WebviewKind::Web, &adj["A"], "tok-A")
                 ),
                 (
                     "wallpaper-B".to_string(),
-                    audio_script(WebviewKind::Web, &adj["B"])
+                    audio_script(WebviewKind::Web, &adj["B"], "tok-B")
                 ),
             ],
             "unloaded windows and windows without host state are skipped"
         );
-        assert!(plan[0].1.starts_with(&web_volume_script(0.5, false)));
-        assert!(plan[1].1.starts_with(&web_volume_script(0.5, true)));
+        assert!(plan[0]
+            .1
+            .starts_with(&web_volume_script(0.5, false, "tok-A")));
+        assert!(plan[1]
+            .1
+            .starts_with(&web_volume_script(0.5, true, "tok-B")));
         assert!(plan[0].1.contains("__truongpaper_apply_web_adjustments"));
         // A speed change alone resends the script.
         let mut faster = adj.clone();

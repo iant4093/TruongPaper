@@ -39,6 +39,7 @@ const MAX_IMPORT_PRESETS_PER_WALLPAPER: usize = 200;
 const MAX_IMPORT_PRESETS_TOTAL: usize = 10_000;
 const MAX_IMPORT_SOURCES: usize = 256;
 const MAX_IMPORT_ALBUMS: usize = 10_000;
+const MAX_IMPORT_FAVORITES: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -268,10 +269,24 @@ pub fn apply_backup(
             Err(err) => tracing::warn!("backup import: playlist skipped: {err}"),
         }
     }
-    for id in &backup.favorites {
-        if existing.contains(id) {
-            db::set_wallpaper_favorite(conn, id, true)?;
-            summary.favorites += 1;
+    {
+        // Dedupe + cap: a crafted backup repeating one id 100k times must not turn into
+        // 100k DB writes (and a summary count of 100k favorites).
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for id in &backup.favorites {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            if seen.len() > MAX_IMPORT_FAVORITES {
+                tracing::warn!(
+                    "backup import: favorites exceed the {MAX_IMPORT_FAVORITES} cap; importing the first {MAX_IMPORT_FAVORITES}"
+                );
+                break;
+            }
+            if existing.contains(id) {
+                db::set_wallpaper_favorite(conn, id, true)?;
+                summary.favorites += 1;
+            }
         }
     }
     let mut touched = BTreeSet::new();
@@ -328,22 +343,28 @@ pub fn apply_backup(
                 .filter(|(key, value)| crate::models::validate_property_update(key, value).is_ok())
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            conn.execute(
-                "INSERT OR IGNORE INTO wallpaper_presets
-                    (preset_id, wallpaper_id, preset_name, user_properties_json,
-                     adjustments_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    p.preset_id,
-                    id,
-                    name,
-                    serde_json::to_string(&clean_props).map_err(s)?,
-                    serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
-                    now_ms(),
-                ],
-            )
-            .map_err(s)?;
-            presets_total += 1;
+            let inserted = conn
+                .execute(
+                    "INSERT OR IGNORE INTO wallpaper_presets
+                        (preset_id, wallpaper_id, preset_name, user_properties_json,
+                         adjustments_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        p.preset_id,
+                        id,
+                        name,
+                        serde_json::to_string(&clean_props).map_err(s)?,
+                        serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
+                        now_ms(),
+                    ],
+                )
+                .map_err(s)?;
+            // Count (and mark the wallpaper touched) only for rows actually inserted:
+            // `INSERT OR IGNORE` over an existing preset_id changes nothing.
+            if inserted > 0 {
+                presets_total += 1;
+                touched.insert(id.clone());
+            }
         }
     }
     summary.wallpapers = touched.len();
@@ -365,9 +386,11 @@ pub fn apply_backup(
             WallpaperSource::Workshop { wallpaper_id } => existing.contains(wallpaper_id),
             WallpaperSource::Playlist { playlist_id } => known_playlists.contains(playlist_id),
         };
-        if ok && !monitor.trim().is_empty() && monitor.len() <= 256 {
-            db::set_monitor_source(conn, monitor, source)?;
-            applied_sources.push((monitor.clone(), source.clone()));
+        // Store the trimmed id: an untrimmed key would never match a live monitor.
+        let monitor_id = monitor.trim();
+        if ok && !monitor_id.is_empty() && monitor_id.len() <= 256 {
+            db::set_monitor_source(conn, monitor_id, source)?;
+            applied_sources.push((monitor_id.to_string(), source.clone()));
         }
     }
     if backup.saved_albums.len() > MAX_IMPORT_ALBUMS {
@@ -410,11 +433,16 @@ pub fn apply_backup(
         }
         let _ = truongpaper_core::set_album_enabled(conn, &slug, album.is_enabled);
     }
-    for id in backup.photo_favorites.iter().take(10_000) {
-        if !id.trim().is_empty() && id.len() <= 256 {
-            truongpaper_core::restore_favorite(conn, id).map_err(s)?;
-        }
-    }
+    // One transaction for the whole restore (the per-id form rewrites the pending
+    // favorites JSON on every call — O(n²) on a large backup).
+    let favorite_ids: Vec<String> = backup
+        .photo_favorites
+        .iter()
+        .take(10_000)
+        .filter(|id| !id.trim().is_empty() && id.len() <= 256)
+        .cloned()
+        .collect();
+    truongpaper_core::restore_favorites(conn, &favorite_ids).map_err(s)?;
     if let Some(filter) = &backup.photo_filter {
         truongpaper_core::save_photo_filter(conn, filter.mode, filter.featured_only).map_err(s)?;
     }
@@ -478,22 +506,44 @@ fn backup_database(conn: &Connection, dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// Writes `contents` to `target` atomically (temp sibling + rename), so an interrupted write
-/// never truncates the previous backup/export file.
+/// never truncates the previous backup/export file. The temp file is claimed with
+/// `create_new` (O_EXCL): a pre-planted symlink at the predictable temp path is refused
+/// instead of followed, and a collision just moves on to the next unique name.
 pub fn write_file_atomic(target: &Path, contents: &str) -> Result<(), String> {
+    use std::io::Write as _;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = target.with_extension(format!(
-        "tmp{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let write = (|| -> std::io::Result<()> {
-        std::fs::write(&tmp, contents)?;
-        std::fs::rename(&tmp, target)
-    })();
-    if write.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    for _attempt in 0..16 {
+        let tmp = target.with_extension(format!(
+            "tmp{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("Could not write {}: {err}", target.display()));
+            }
+        };
+        let write = (|| -> std::io::Result<()> {
+            file.write_all(contents.as_bytes())?;
+            drop(file);
+            std::fs::rename(&tmp, target)
+        })();
+        if write.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return write.map_err(|e| format!("Could not write {}: {e}", target.display()));
+        }
+        return Ok(());
     }
-    write.map_err(|e| format!("Could not write {}: {e}", target.display()))
+    Err(format!(
+        "Could not write {}: could not allocate a temp filename",
+        target.display()
+    ))
 }
 
 #[tauri::command]
@@ -585,39 +635,31 @@ pub async fn backup_import(
 ) -> Result<BackupSummary, String> {
     let file = PathBuf::from(path);
     let text = tokio::task::spawn_blocking(move || {
-        let len = std::fs::metadata(&file)
-            .map_err(|e| format!("Could not read {}: {e}", file.display()))?
-            .len();
-        if len > MAX_BACKUP_BYTES {
+        // Bounded reader (cap + 1), not stat-then-read: a file growing after the stat (or
+        // a FIFO/device reporting length 0) must still stop at the cap instead of being
+        // pulled into memory without limit.
+        use std::io::Read as _;
+        let file = std::fs::File::open(&file)
+            .map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+        let mut buf = Vec::new();
+        file.take(MAX_BACKUP_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Could not read the backup: {e}"))?;
+        if buf.len() as u64 > MAX_BACKUP_BYTES {
             return Err("Backup file is larger than 10 MB".to_string());
         }
-        std::fs::read_to_string(&file).map_err(|e| format!("Could not read the backup: {e}"))
+        String::from_utf8(buf).map_err(|e| format!("Could not read the backup: {e}"))
     })
     .await
     .map_err(s)??;
     let backup = parse_backup(&text)?;
 
-    // Pre-validate the settings section (merge + sanitize + hotkey parse/duplicate/overlong)
-    // BEFORE the database transaction commits: a settings section that cannot apply must not
-    // leave a half-restored library behind with the failure only logged afterwards.
-    let settings_precheck: Option<Result<(), String>> = backup.settings.as_ref().map(|settings| {
-        let current = state.settings.lock().clone();
-        let merged = crate::state::merge_settings_patch(&current, settings)?;
-        if merged.next_hotkey.chars().count() > 64 || merged.pause_hotkey.chars().count() > 64 {
-            return Err("backup hotkey is too long".into());
-        }
-        let sanitized = crate::state::sanitize_settings(merged);
-        let next = crate::controls::parse_accelerator(&sanitized.next_hotkey)?;
-        let pause = crate::controls::parse_accelerator(&sanitized.pause_hotkey)?;
-        if next.is_some() && next == pause {
-            return Err("backup hotkeys are the same shortcut".into());
-        }
-        Ok(())
-    });
-    if let Some(Err(err)) = &settings_precheck {
-        tracing::warn!("backup import: settings section rejected before import: {err}");
-    }
-    let settings_prechecked = matches!(settings_precheck, Some(Ok(())));
+    // No settings pre-gate here: the previous precheck rejected the whole settings section
+    // whenever the *merged* hotkeys were invalid — including when the backup carried no
+    // hotkeys and the invalid ones were the current settings' — which meant the
+    // drop-hotkey retries below never ran in exactly the cases they exist for. The retry
+    // attempts after the DB import are the validation (each `settings_update` attempt is
+    // atomic), and `summary.settings` is only set by an attempt that actually applied.
 
     // The snapshot (VACUUM INTO) and the import both run off the async runtime; the import is
     // one transaction, so a failure part-way leaves the database as it was.
@@ -637,52 +679,93 @@ pub async fn backup_import(
     let (mut summary, sources) = applied;
     crate::scheduler::invalidate_playlist_cache();
 
-    // Settings go through the same merge + sanitize + persist path as `settings_update`
-    // (already pre-validated above). A hotkey that is taken here must not discard the other
-    // settings: retry dropping each hotkey independently, then both.
-    if settings_prechecked {
-        if let Some(Value::Object(settings)) = backup.settings.clone() {
-            let attempts: [(&str, Value); 4] = [
-                ("full", Value::Object(settings.clone())),
-                ("without pause hotkey", {
-                    let mut s = settings.clone();
-                    s.remove("pauseHotkey");
-                    Value::Object(s)
-                }),
-                ("without next hotkey", {
-                    let mut s = settings.clone();
-                    s.remove("nextHotkey");
-                    Value::Object(s)
-                }),
-                ("without hotkeys", {
-                    let mut s = settings.clone();
-                    s.remove("nextHotkey");
-                    s.remove("pauseHotkey");
-                    Value::Object(s)
-                }),
-            ];
-            let mut last_err = String::new();
-            for (index, (label, value)) in attempts.into_iter().enumerate() {
-                match crate::commands::settings::settings_update(app.clone(), app.state(), value)
+    // Settings go through the same merge + sanitize + persist path as `settings_update`.
+    // A hotkey that is invalid/taken here must not discard the other settings: retry
+    // dropping each hotkey independently, then both. `summary.settings` is set only when a
+    // non-empty set of *known* backed-up keys was actually applied — an empty or
+    // unknown-keys-only section is a no-op and must not claim `settings = true`.
+    match &backup.settings {
+        Some(Value::Object(settings)) => {
+            let known_keys: BTreeSet<String> = serde_json::to_value(&*state.settings.lock())
+                .ok()
+                .and_then(|v| {
+                    v.as_object()
+                        .map(|o| o.keys().cloned().collect::<BTreeSet<_>>())
+                })
+                .unwrap_or_default();
+            let effective: Map<String, Value> = settings
+                .iter()
+                .filter(|(key, _)| known_keys.contains(*key))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if effective.is_empty() {
+                tracing::warn!(
+                    "backup import: settings section has no known keys; nothing applied"
+                );
+            } else {
+                let attempts: [(&str, Value, &[&str]); 4] = [
+                    ("full", Value::Object(effective.clone()), &[]),
+                    (
+                        "without pause hotkey",
+                        {
+                            let mut s = effective.clone();
+                            s.remove("pauseHotkey");
+                            Value::Object(s)
+                        },
+                        &["pauseHotkey"],
+                    ),
+                    (
+                        "without next hotkey",
+                        {
+                            let mut s = effective.clone();
+                            s.remove("nextHotkey");
+                            Value::Object(s)
+                        },
+                        &["nextHotkey"],
+                    ),
+                    (
+                        "without hotkeys",
+                        {
+                            let mut s = effective.clone();
+                            s.remove("nextHotkey");
+                            s.remove("pauseHotkey");
+                            Value::Object(s)
+                        },
+                        &["nextHotkey", "pauseHotkey"],
+                    ),
+                ];
+                let mut last_err = String::new();
+                for (label, value, dropped) in attempts {
+                    match crate::commands::settings::settings_update(
+                        app.clone(),
+                        app.state(),
+                        value,
+                    )
                     .await
-                {
-                    Ok(()) => {
-                        summary.settings = true;
-                        summary.hotkeys_skipped = index > 0;
-                        if index > 0 {
-                            tracing::warn!(
-                                "backup import: settings applied {label}; the dropped hotkey(s) kept their current values"
-                            );
+                    {
+                        Ok(()) => {
+                            summary.settings = true;
+                            summary.hotkeys_skipped =
+                                dropped.iter().any(|key| effective.contains_key(*key));
+                            if summary.hotkeys_skipped {
+                                tracing::warn!(
+                                    "backup import: settings applied {label}; the dropped hotkey(s) kept their current values"
+                                );
+                            }
+                            break;
                         }
-                        break;
+                        Err(err) => last_err = err,
                     }
-                    Err(err) => last_err = err,
+                }
+                if !summary.settings {
+                    tracing::warn!("backup import: settings not applied: {last_err}");
                 }
             }
-            if !summary.settings {
-                tracing::warn!("backup import: settings not applied: {last_err}");
-            }
         }
+        Some(_) => {
+            tracing::warn!("backup import: settings section is not an object; not applied");
+        }
+        None => {}
     }
 
     // Refresh connected displays whose source came from the backup.
@@ -937,5 +1020,45 @@ mod tests {
         dst.execute_batch("DROP TRIGGER fail_preset").unwrap();
         apply_backup_atomic(&dst, &b).unwrap();
         assert_eq!(db::list_playlists(&dst).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn favorites_are_deduped_and_monitor_ids_trimmed_on_import() {
+        let dst = test_db();
+        add_wallpaper(&dst, "workshop:1", Some("1"));
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        b.favorites = vec![
+            "workshop:1".into(),
+            "workshop:1".into(),
+            "workshop:1".into(),
+        ];
+        b.monitor_sources
+            .insert("  M1  ".into(), WallpaperSource::PhotoApi);
+        let (summary, sources) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(summary.favorites, 1, "duplicates count once");
+        assert_eq!(sources, vec![("M1".to_string(), WallpaperSource::PhotoApi)]);
+        assert!(db::monitor_sources(&dst).unwrap().contains_key("M1"));
+    }
+
+    #[test]
+    fn duplicate_preset_insert_does_not_count_twice_but_marks_touched_once() {
+        let dst = test_db();
+        add_wallpaper(&dst, "workshop:1", Some("1"));
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        let preset = WallpaperPreset {
+            preset_id: "p1".into(),
+            wallpaper_id: "workshop:1".into(),
+            name: "A".into(),
+            properties: Map::new(),
+            adjustments: UniversalAdjustments::default(),
+        };
+        b.wallpaper_presets
+            .insert("workshop:1".into(), vec![preset.clone(), preset]);
+        let (summary, _) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(
+            summary.wallpapers, 1,
+            "the inserted preset touches its wallpaper"
+        );
+        assert_eq!(list_presets(&dst, "workshop:1").unwrap().len(), 1);
     }
 }

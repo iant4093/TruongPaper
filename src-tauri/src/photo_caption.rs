@@ -168,10 +168,17 @@ pub fn store_album_titles<'a>(
 /// database lock); the file is read here, outside it. Without a known title the album name is
 /// made from the slug.
 pub fn caption_for(album_slug: &str, known_title: Option<String>, file: &Path) -> PhotoCaption {
-    let album = (!album_slug.is_empty())
-        .then(|| known_title.unwrap_or_else(|| title_from_slug(album_slug)));
+    // A whitespace-only slug or known title is not a title: trim both, fall back from a
+    // blank known title to the slug-derived one, and drop an empty result entirely.
+    let slug = album_slug.trim();
+    let known = known_title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let album = (!slug.is_empty())
+        .then(|| known.unwrap_or_else(|| title_from_slug(slug)))
+        .filter(|t| !t.trim().is_empty());
     PhotoCaption {
-        album_slug: album_slug.to_string(),
+        album_slug: slug.to_string(),
         album,
         exif: read_exif_line(file),
     }
@@ -284,6 +291,10 @@ fn trim_decimal(v: f64) -> String {
 
 /// The caption line for a photo file, or `None` without EXIF.
 pub fn read_exif_line(path: &Path) -> Option<String> {
+    // Only regular files: opening a FIFO (or device) could block forever.
+    if !path.is_file() {
+        return None;
+    }
     let mut head = Vec::new();
     std::fs::File::open(path)
         .ok()?

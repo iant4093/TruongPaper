@@ -196,6 +196,105 @@ impl MonitorRuntime {
     }
 }
 
+/// The span-source fields a routed write installs or finds: everything the restore guard
+/// compares, so a concurrent direct apply to the span source (new generation / runtime /
+/// uniforms) is never overwritten or deleted by a late restore.
+#[derive(Clone)]
+struct SpanSourceSnapshot {
+    source: WallpaperSource,
+    wallpaper_id: Option<String>,
+    uniforms: CompositorUniforms,
+    transition_secs: Option<f32>,
+    generation: u64,
+    active: ActiveRuntime,
+}
+
+impl SpanSourceSnapshot {
+    fn of(rt: &MonitorRuntime) -> Self {
+        Self {
+            source: rt.source.clone(),
+            wallpaper_id: rt.wallpaper_id.clone(),
+            uniforms: rt.uniforms,
+            transition_secs: rt.transition_secs,
+            generation: rt.generation,
+            active: rt.active.clone(),
+        }
+    }
+
+    fn matches(&self, rt: &MonitorRuntime) -> bool {
+        self.source == rt.source
+            && self.wallpaper_id == rt.wallpaper_id
+            && uniforms_equal(&self.uniforms, &rt.uniforms)
+            && self.transition_secs == rt.transition_secs
+            && self.generation == rt.generation
+            && self.active == rt.active
+    }
+}
+
+/// Field-wise equality for `CompositorUniforms` (it has no `PartialEq`); floats compare by
+/// bits so NaN payloads from a script cannot make equal-looking uniforms compare unequal.
+fn uniforms_equal(a: &CompositorUniforms, b: &CompositorUniforms) -> bool {
+    let f = |x: f32, y: f32| x.to_bits() == y.to_bits();
+    f(a.progress, b.progress)
+        && a.transition_mode == b.transition_mode
+        && a.from_fit_mode == b.from_fit_mode
+        && a.to_fit_mode == b.to_fit_mode
+        && f(a.monitor_aspect, b.monitor_aspect)
+        && f(a.from_image_aspect, b.from_image_aspect)
+        && f(a.to_image_aspect, b.to_image_aspect)
+        && f(a.zoom, b.zoom)
+        && f(a.offset_x, b.offset_x)
+        && f(a.offset_y, b.offset_y)
+        && f(a.brightness, b.brightness)
+        && f(a.contrast, b.contrast)
+        && f(a.saturation, b.saturation)
+        && f(a.hue_shift, b.hue_shift)
+        && f(a.time, b.time)
+        && f(a._pad, b._pad)
+        && f(a.span_offset_x, b.span_offset_x)
+        && f(a.span_offset_y, b.span_offset_y)
+        && f(a.span_scale_x, b.span_scale_x)
+        && f(a.span_scale_y, b.span_scale_y)
+}
+
+/// One routed write's clobber of the span source: what was there before (`None` when the
+/// span source had no entry yet) and what the routed writes installed.
+struct ClobberedSpanSource {
+    previous: Option<SpanSourceSnapshot>,
+    written: SpanSourceSnapshot,
+}
+
+/// Restores one clobbered entry into `monitors`, but only while the span source still shows
+/// exactly what the routed writes installed. When it no longer matches (a direct apply to
+/// the span source landed meanwhile) the entry is left alone — in particular an entry with
+/// no `previous` is never deleted over a runtime that has since taken its place. Returns
+/// whether anything was restored or removed.
+fn restore_clobbered_entry(
+    monitors: &mut HashMap<String, MonitorRuntime>,
+    source_id: &str,
+    entry: ClobberedSpanSource,
+) -> bool {
+    let still_written = monitors
+        .get(source_id)
+        .is_some_and(|rt| entry.written.matches(rt));
+    if !still_written {
+        return false;
+    }
+    match entry.previous {
+        Some(previous) => {
+            let Some(rt) = monitors.get_mut(source_id) else {
+                return false;
+            };
+            rt.source = previous.source;
+            rt.wallpaper_id = previous.wallpaper_id;
+            rt.uniforms = previous.uniforms;
+            rt.transition_secs = previous.transition_secs;
+            true
+        }
+        None => monitors.remove(source_id).is_some(),
+    }
+}
+
 #[derive(Default)]
 pub struct WallpaperHost {
     active_vfs: RwLock<Option<(String, Arc<WeVirtualFileSystem>)>>,
@@ -227,16 +326,7 @@ pub struct WallpaperHost {
     /// keyed by the routed monitor and paired with the values that write installed. Restored
     /// when the paired runtime lands on its own monitor (Web / Video / Application / none);
     /// see [`Self::set_source`].
-    clobbered_span_source: Mutex<
-        HashMap<
-            String,
-            (
-                Option<(WallpaperSource, Option<String>, CompositorUniforms)>,
-                WallpaperSource,
-                Option<String>,
-            ),
-        >,
-    >,
+    clobbered_span_source: Mutex<HashMap<String, ClobberedSpanSource>>,
     /// Album name and camera settings of photos that were shown, by file.
     photo_captions: Mutex<HashMap<PathBuf, crate::photo_caption::PhotoCaption>>,
     /// Which parts of the photo caption each display draws.
@@ -357,8 +447,41 @@ impl WallpaperHost {
     }
 
     /// Called by the renderer each loop: the span source monitor while span mode is active.
+    /// When the source actually changes (including span turning off), stashed routed writes
+    /// are drained: each clobbered span source gets its previous fields back while they still
+    /// match what the routed write installed, instead of leaving the stash to leak or to be
+    /// restored against a source that is no longer spanning.
     pub fn set_span_source(&self, source: Option<String>) {
-        *self.span_source.lock() = source;
+        let changed = {
+            let mut current = self.span_source.lock();
+            if *current == source {
+                false
+            } else {
+                *current = source;
+                true
+            }
+        };
+        if changed {
+            self.restore_all_clobbered_span_sources();
+        }
+    }
+
+    /// Drains every stashed routed write, restoring each span source that still matches.
+    fn restore_all_clobbered_span_sources(&self) {
+        let stash: HashMap<String, ClobberedSpanSource> =
+            std::mem::take(&mut *self.clobbered_span_source.lock());
+        if stash.is_empty() {
+            return;
+        }
+        let mut monitors = self.monitors.lock();
+        let mut restored = false;
+        for (source_id, entry) in stash {
+            restored |= restore_clobbered_entry(&mut monitors, &source_id, entry);
+        }
+        drop(monitors);
+        if restored {
+            self.bump();
+        }
     }
 
     /// The monitor an apply for `target` should be recorded on (see [`span_route`]).
@@ -386,30 +509,12 @@ impl WallpaperHost {
         if source_id == monitor_id {
             return;
         }
-        let Some((previous, written_source, written_id)) =
-            self.clobbered_span_source.lock().remove(&source_id)
-        else {
+        let entry = self.clobbered_span_source.lock().remove(&source_id);
+        let Some(entry) = entry else {
             return;
         };
         let mut monitors = self.monitors.lock();
-        let still_written = monitors
-            .get(&source_id)
-            .is_some_and(|rt| rt.source == written_source && rt.wallpaper_id == written_id);
-        if !still_written {
-            return;
-        }
-        match previous {
-            Some((source, wallpaper_id, uniforms)) => {
-                if let Some(rt) = monitors.get_mut(&source_id) {
-                    rt.source = source;
-                    rt.wallpaper_id = wallpaper_id;
-                    rt.uniforms = uniforms;
-                }
-            }
-            None => {
-                monitors.remove(&source_id);
-            }
-        }
+        restore_clobbered_entry(&mut monitors, &source_id, entry);
     }
 
     /// Records that `generation` of `monitor_id` reached the screen. `true` the first time it is
@@ -530,15 +635,6 @@ impl WallpaperHost {
             self.clobbered_span_source.lock().remove(&routed);
         }
         let monitor_id = routed.as_str();
-        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        {
-            // The image is stored before the new generation becomes visible to the render thread.
-            let mut pending = self.pending_photos.lock();
-            pending.remove(monitor_id);
-            if let Some(img) = decoded {
-                pending.insert(monitor_id.to_string(), (generation, img));
-            }
-        }
         #[cfg(target_os = "windows")]
         {
             // Stopped outside the lock: `stop` waits (bounded) for the process to exit.
@@ -548,7 +644,21 @@ impl WallpaperHost {
             }
         }
         let global = *self.global_paused.lock();
+        // Generation allocation, pending-photo install and the runtime install happen under
+        // one monitors lock: fetching the generation first and installing later let a
+        // concurrent apply for the same monitor take a higher generation and finish first,
+        // after which this older apply overwrote it with its stale generation.
+        // Lock order here is monitors -> pending_photos (no path nests them the other way).
         let mut monitors = self.monitors.lock();
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            // The image is stored before the new generation becomes visible to the render thread.
+            let mut pending = self.pending_photos.lock();
+            pending.remove(monitor_id);
+            if let Some(img) = decoded {
+                pending.insert(monitor_id.to_string(), (generation, img));
+            }
+        }
         let rt = monitors
             .entry(monitor_id.to_string())
             .or_insert_with(|| MonitorRuntime {
@@ -677,12 +787,19 @@ impl WallpaperHost {
     }
 
     /// Whether any playing monitor shows an audio-reactive scene or Web wallpaper, and the
-    /// audio sensitivity of the first such monitor.
+    /// audio sensitivity of the first such monitor. Span-aware: while span mode is active,
+    /// photo/scene entries on displays other than the span source are shadowed (the renderer
+    /// draws the source's runtime there, possibly paused), so they must not start the loopback
+    /// worker; per-display Web wallpapers still play on their own display and do count.
     pub fn audio_demand(&self) -> Option<f32> {
-        self.monitors_snapshot()
-            .into_iter()
-            .find(|(_, rt)| rt.should_render() && rt.audio_reactive && rt.active.consumes_audio())
-            .map(|(_, rt)| rt.adjustments.audio_sensitivity)
+        let span_source = self.span_source.lock().clone();
+        self.monitors_snapshot().into_iter().find_map(|(id, rt)| {
+            let shadowed = span_source
+                .as_deref()
+                .is_some_and(|source| id != source && rt.active.span_eligible());
+            (!shadowed && rt.should_render() && rt.audio_reactive && rt.active.consumes_audio())
+                .then_some(rt.adjustments.audio_sensitivity)
+        })
     }
 
     /// Queues an event for the render thread (dropped when no renderer is attached).
@@ -846,20 +963,36 @@ impl WallpaperHost {
         // lands per-display instead, `replace_runtime` restores the span source's previous
         // fields from the stash taken here.
         let routed = self.route_apply(monitor_id, true);
-        if routed != monitor_id {
-            let previous = self
-                .monitors
-                .lock()
-                .get(&routed)
-                .map(|rt| (rt.source.clone(), rt.wallpaper_id.clone(), rt.uniforms));
-            self.clobbered_span_source
-                .lock()
-                .entry(routed.clone())
-                .or_insert_with(|| (previous, source.clone(), wallpaper_id.clone()));
-        }
-        let monitor_id = routed.as_str();
         let global = *self.global_paused.lock();
-        {
+        if routed != monitor_id {
+            // Capture, write and snapshot under one stash -> monitors lock pair: the stash
+            // keeps the fields from before the first routed write, while the written snapshot
+            // is refreshed on every routed write (a second routed `set_source` must not leave
+            // the restore guard comparing against the first write's fields).
+            let mut stash = self.clobbered_span_source.lock();
+            let mut monitors = self.monitors.lock();
+            let previous = monitors.get(&routed).map(SpanSourceSnapshot::of);
+            {
+                let rt = monitors
+                    .entry(routed.clone())
+                    .or_insert_with(|| MonitorRuntime {
+                        user_paused: global,
+                        ..MonitorRuntime::default()
+                    });
+                rt.source = source;
+                rt.wallpaper_id = wallpaper_id;
+                rt.uniforms = uniforms;
+            }
+            let written = SpanSourceSnapshot::of(&monitors[&routed]);
+            match stash.entry(routed.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ClobberedSpanSource { previous, written });
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().written = written;
+                }
+            }
+        } else {
             let mut monitors = self.monitors.lock();
             let rt = monitors
                 .entry(monitor_id.to_string())
@@ -933,8 +1066,30 @@ impl WallpaperHost {
     }
 
     /// The playlist on `monitor_id` sets its own transition length (`None`: global setting).
+    /// Routed like [`Self::set_source`]: in span mode the transition belongs to the span
+    /// source's runtime that actually draws, and a later per-display restore undoes it via
+    /// the stash (the written snapshot is refreshed here too).
     pub fn set_transition_secs(&self, monitor_id: &str, secs: Option<f32>) {
-        if let Some(rt) = self.monitors.lock().get_mut(monitor_id) {
+        let routed = self.route_apply(monitor_id, true);
+        if routed != monitor_id {
+            let mut stash = self.clobbered_span_source.lock();
+            let mut monitors = self.monitors.lock();
+            let previous = monitors.get(&routed).map(SpanSourceSnapshot::of);
+            let Some(rt) = monitors.get_mut(&routed) else {
+                self.bump();
+                return;
+            };
+            rt.transition_secs = secs;
+            let written = SpanSourceSnapshot::of(&monitors[&routed]);
+            match stash.entry(routed.clone()) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(ClobberedSpanSource { previous, written });
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().written = written;
+                }
+            }
+        } else if let Some(rt) = self.monitors.lock().get_mut(monitor_id) {
             rt.transition_secs = secs;
         }
         self.bump();
@@ -1296,6 +1451,138 @@ mod tests {
         assert!(
             host.monitor("B").is_none(),
             "the scene landed on the span source only"
+        );
+    }
+
+    #[test]
+    fn second_routed_write_refreshes_the_stash_written_fields() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "scene".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // Two routed writes for B (the second must refresh the stash's written fields).
+        for id in ["web1", "web2"] {
+            host.set_source(
+                "B",
+                WallpaperSource::Workshop {
+                    wallpaper_id: id.into(),
+                },
+                Some(id.into()),
+                CompositorUniforms {
+                    zoom: 2.0,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web2")
+        );
+        // The paired runtime lands per-display on B: A's scene fields are restored (the old
+        // `or_insert` stash compared against web1 and gave up).
+        host.set_runtime(
+            "B",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-B".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.source, scene_source);
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.25);
+    }
+
+    #[test]
+    fn span_toggle_drains_and_restores_the_stash() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "scene".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "web".into(),
+            },
+            Some("web".into()),
+            CompositorUniforms::default(),
+        );
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web")
+        );
+        // Span turns off before the paired runtime lands: the stash is drained and restored.
+        host.set_span_source(None);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.25);
+    }
+
+    #[test]
+    fn transition_secs_route_to_the_span_source() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "scene".into(),
+            },
+            Some("scene".into()),
+            CompositorUniforms::default(),
+        );
+        host.set_transition_secs("B", Some(2.5));
+        assert_eq!(host.monitor("A").unwrap().transition_secs, Some(2.5));
+        assert!(host.monitor("B").is_none());
+        host.set_runtime("B", scene(), UniversalAdjustments::default(), false);
+        assert_eq!(
+            host.monitor("A").unwrap().transition_secs,
+            Some(2.5),
+            "routed runtime keeps the routed transition"
+        );
+    }
+
+    #[test]
+    fn audio_demand_ignores_span_shadowed_entries() {
+        let host = WallpaperHost::new();
+        let mut quiet = UniversalAdjustments::default();
+        quiet.audio_sensitivity = 0.5;
+        host.set_runtime("A", scene(), quiet, true);
+        host.set_span_source(Some("B".into()));
+        let mut loud = UniversalAdjustments::default();
+        loud.audio_sensitivity = 2.0;
+        host.set_runtime("B", scene(), loud, true);
+        // A is shadowed by the span source B: only B's sensitivity counts.
+        assert_eq!(host.audio_demand(), Some(2.0));
+        host.set_user_paused(Some("B"), true);
+        assert_eq!(
+            host.audio_demand(),
+            None,
+            "paused span source: the shadowed entry must not start the worker"
         );
     }
 

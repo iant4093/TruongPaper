@@ -159,6 +159,40 @@ it('browses a typed keyword after the 450ms debounce (positive control)', async 
   }
 });
 
+it('holds a keyword typed inside the debounce window while a preview opened in that window is showing, then fires it after the preview closes', async () => {
+  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
+  const input = screen.getByLabelText('Search Steam Workshop');
+  await screen.findByRole('button', {name:'Preview Test mountain'});
+  invokeMock.mockClear();
+  vi.useFakeTimers();
+  try {
+    // Type the keyword (debounce armed for 450ms)…
+    fireEvent.change(input,{target:{value:'mountain'}});
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    // …and open a preview INSIDE that window (before the debounce fires).
+    await act(async () => { fireEvent.click(screen.getByRole('button', {name:'Preview Test mountain'})); });
+    expect(screen.getByRole('dialog', {name:'Workshop Preview'})).toBeTruthy();
+    expect(useAppStore.getState().inspectedWorkshop?.workshopId).toBe(item.workshopId);
+    // The debounce now expires WHILE the preview is open: the typed search
+    // must be HELD (pending, not discarded and not fired) — firing it would
+    // setQuery, whose change cancels/closes the very preview being shown.
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    expect(screen.getByRole('dialog', {name:'Workshop Preview'})).toBeTruthy();
+    expect(useAppStore.getState().inspectedWorkshop?.workshopId).toBe(item.workshopId);
+    // Closing the preview re-arms the held search: after the debounce the
+    // typed keyword browses normally (the held search is not lost).
+    await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+    expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(1);
+    expectLastBrowse({query:expect.objectContaining({search:'mountain',page:1})});
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('debounces a typed keyword from page 3 with NON-default days+sort with the full query preserved (page reset to 1)', async () => {
   render(<WorkshopBrowser />);
   const input = screen.getByLabelText('Search Steam Workshop');
@@ -206,6 +240,22 @@ it('keeps newer catalog results when an older request resolves late', async () =
   await screen.findByRole('button',{name:'Preview Test mountain'});
   await act(async () => { resolveOld({...page,items:[{...item,title:'Stale item'}]}); });
   expect(screen.queryByRole('button',{name:'Preview Stale item'})).toBeNull();
+});
+it('keeps newer catalog results when an older request REJECTS late (stale browse guard on the error path)', async () => {
+  let rejectOld!: (error: Error) => void;
+  invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }));
+  render(<WorkshopBrowser />);
+  const sort = screen.getByRole('combobox', { name: 'Workshop sort' });
+  fireEvent.keyDown(sort, { key: 'n' });
+  await act(async () => { fireEvent.keyDown(sort, { key: 'Enter' }); });
+  // The NEWER browse lands first and shows its results.
+  await screen.findByRole('button',{name:'Preview Test mountain'});
+  // The STALE browse now rejects late: its error must not surface (no alert)
+  // and must not wipe the newer results — the effect-cancellation guard
+  // covers the rejection handler exactly like the resolve handler above.
+  await act(async () => { rejectOld(new Error('stale browse failed')); });
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('button',{name:'Preview Test mountain'})).toBeTruthy();
 });
 it('does not reopen a preview closed while metadata is still loading', async () => {
   let resolve!: (value: typeof item) => void;
@@ -375,6 +425,39 @@ it('keeps refreshing until probe 2 settles when probe 1 resolves AFTER probe 2 s
   expect(screen.queryByRole('button', { name: 'Checking GGNetwork…' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
   // The stale probe's 'available' never published into the store either.
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+});
+
+it('keeps the stale unavailable status when probe 1 resolves available AFTER probe 2 already failed', async () => {
+  useAppStore.setState({ inspectedWorkshop: item, guestAvailability: { '1234567890': 'unavailable' } });
+  const probeResolvers: Array<(v: Record<string, string>) => void> = [];
+  const probeRejecters: Array<(e: Error) => void> = [];
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return new Promise<Record<string, string>>((resolve, reject) => { probeResolvers.push(resolve); probeRejecters.push(reject); });
+    return {};
+  });
+  render(<WorkshopPreviewModal />);
+  const firstButton = await screen.findByRole('button', { name: 'Not on GGNetwork' });
+  expect((firstButton as HTMLButtonElement).disabled).toBe(true);
+  await vi.waitFor(() => expect(probeResolvers).toHaveLength(1));
+  // Close + reopen the same item: probe 2 supersedes probe 1.
+  await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+  await act(async () => { useAppStore.setState({ inspectedWorkshop: item }); });
+  await vi.waitFor(() => expect(probeResolvers).toHaveLength(2));
+  // Probe 2 (the CURRENT probe) FAILS first: refreshing clears and the
+  // seeded unavailable label stands (GG stays disabled).
+  await act(async () => { probeRejecters[1](new Error('probe down')); });
+  await act(async () => {});
+  expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
+  // NOW probe 1 resolves LATE claiming 'available': it is superseded, so
+  // its answer must be dropped — the stale unavailable is retained, GG
+  // stays disabled, and nothing publishes into the store.
+  await act(async () => { probeResolvers[0]({ '1234567890': 'available' }); });
+  await act(async () => {});
+  expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Checking GGNetwork…' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
   expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
 });
 

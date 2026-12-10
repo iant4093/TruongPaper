@@ -43,8 +43,11 @@ pub struct SteamSession {
     /// `downloads` lock together with the not-active check, and refused by
     /// `track_download` under the same lock, so the recheck→delete window
     /// cannot let a registering download lose its staging/backup folder.
-    /// Lock order is always `downloads` → `deleting_folders`.
-    deleting_folders: Mutex<HashSet<String>>,
+    /// Lock order is always `downloads` → `deleting_folders`. Maps folder id
+    /// to the owning recovery pass's claim token: a pass may only delete its
+    /// claimed folder and only releases its own claim (see
+    /// `recover_install_leftovers`).
+    deleting_folders: Mutex<HashMap<String, u64>>,
     two_fa_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
     tasks: Mutex<HashMap<u64, tokio::task::JoinHandle<Result<(), String>>>>,
     /// Task ids of sign-in runs, so a closed sign-in window can stop its QR session.
@@ -212,7 +215,7 @@ impl SteamSession {
                         .into(),
                 );
             }
-            if self.deleting_folders.lock().contains(id) {
+            if self.deleting_folders.lock().contains_key(id) {
                 return Err(
                     "This wallpaper is being cleaned up; please try again in a moment".into(),
                 );
@@ -1015,6 +1018,19 @@ impl SteamSession {
                     if self.account_generation.load(Ordering::SeqCst) != generation {
                         return None;
                     }
+                    // Recheck `legacy_checked` under the write lock too: the
+                    // unlocked check at entry can be stale by now (a sign-out
+                    // sets it after clearing the vault, a concurrent migration
+                    // sets it after writing the account file). If the migration
+                    // is already done, skip the write entirely — the legacy
+                    // name read above may already have been cleared by a
+                    // sign-out — and report only what the account file holds.
+                    if self.legacy_checked.load(Ordering::SeqCst) {
+                        let existing = std::fs::read_to_string(self.account_path())
+                            .map(|current| current.trim().to_string())
+                            .unwrap_or_default();
+                        return (!existing.is_empty()).then_some(existing);
+                    }
                     // Generation alone is not enough: a sign-in save for the *current*
                     // attempt does not bump the generation while it writes under this
                     // same lock, so a fresh account file it just wrote would still show
@@ -1137,7 +1153,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     workshop_root: &Path,
     is_active: F,
     active_downloads: Option<&Mutex<HashMap<String, Arc<Notify>>>>,
-    deleting_folders: Option<&Mutex<HashSet<String>>>,
+    deleting_folders: Option<&Mutex<HashMap<String, u64>>>,
 ) {
     // The active set is re-checked under the registry lock immediately before each
     // folder delete/restore (per entry): a snapshot taken once at entry goes stale
@@ -1151,24 +1167,51 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     // refuses ids in that set under the same lock — so a download registering
     // after the claim is refused instead of losing its folder to the delete
     // below, and one registering before the claim is seen active and skipped.
-    let claim_deleting = |name: &str| -> bool {
+    // The insert result is respected: an id already claimed by another
+    // recovery pass is *not* claimed again (two passes must not both delete
+    // the same folder, and the first pass's release must not reopen the
+    // folder under the second). Each successful claim takes a unique token
+    // and only its own token releases it.
+    static NEXT_CLAIM_TOKEN: AtomicU64 = AtomicU64::new(0);
+    let claim_deleting = |name: &str| -> Option<u64> {
+        // Token `0` is the no-registry fallback (tests pass neither map): the
+        // `is_active` check alone decides, and release is a no-op.
+        let try_claim = |name: &str| -> Option<u64> {
+            match deleting_folders {
+                Some(deleting) => {
+                    let mut deleting = deleting.lock();
+                    if deleting.contains_key(name) {
+                        return None;
+                    }
+                    let token = NEXT_CLAIM_TOKEN.fetch_add(1, Ordering::SeqCst) + 1;
+                    deleting.insert(name.to_string(), token);
+                    Some(token)
+                }
+                None => Some(0),
+            }
+        };
         match active_downloads {
             Some(downloads) => {
                 let downloads = downloads.lock();
                 if downloads.contains_key(name) {
-                    return false;
+                    return None;
                 }
-                if let Some(deleting) = deleting_folders {
-                    deleting.lock().insert(name.to_string());
-                }
-                true
+                try_claim(name)
             }
-            None => !is_active(name),
+            None => {
+                if is_active(name) {
+                    return None;
+                }
+                try_claim(name)
+            }
         }
     };
-    let release_deleting = |name: &str| {
+    let release_deleting = |name: &str, token: u64| {
         if let Some(deleting) = deleting_folders {
-            deleting.lock().remove(name);
+            let mut deleting = deleting.lock();
+            if deleting.get(name) == Some(&token) {
+                deleting.remove(name);
+            }
         }
     };
     let entries = |dir: PathBuf| {
@@ -1191,9 +1234,9 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             }
         };
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
-        if claim_deleting(&name) {
+        if let Some(token) = claim_deleting(&name) {
             recover(&entry.path());
-            release_deleting(&name);
+            release_deleting(&name, token);
         }
     }
     for entry in entries(sibling_dir(workshop_root, "workshop-staging")) {
@@ -1202,9 +1245,9 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         if name.starts_with('.') {
             continue;
         }
-        if claim_deleting(&name) {
+        if let Some(token) = claim_deleting(&name) {
             let _ = std::fs::remove_dir_all(entry.path());
-            release_deleting(&name);
+            release_deleting(&name, token);
         }
     }
 }
@@ -1233,44 +1276,74 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
     Ok(())
 }
 
-/// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders into the library.
-pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String> {
+/// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders (blocking work
+/// off the async runtime). Split from the upsert so a caller can scan first and then
+/// run its deleting-set check, tombstone clear and this sync's upserts under one
+/// DB-lock hold (see the Workshop download install commit).
+async fn scan_library_roots(
+    state: &AppState,
+) -> Result<
+    (
+        Vec<truongpaper_steam::DiscoveredWorkshopWallpaper>,
+        Vec<truongpaper_steam::DiscoveredWorkshopWallpaper>,
+    ),
+    String,
+> {
     let root = state.workshop_dir();
     let local_root = crate::commands::library::local_dir(state);
-    let (found, local) = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         (
             scan_workshop_directories(&root),
             truongpaper_steam::local_import::scan_local_root(&local_root),
         )
     })
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+}
+
+/// Upserts scanned folders, respecting pending-delete tombstones and the
+/// deleting-set. The caller holds the DB lock, so the tombstone/deleting
+/// reads and the upserts are atomic with respect to a delete registering
+/// (which registers under the same lock) and to a legit recreate clearing
+/// its tombstone under the same lock.
+fn upsert_synced(
+    conn: &rusqlite::Connection,
+    found: &[truongpaper_steam::DiscoveredWorkshopWallpaper],
+    local: &[truongpaper_steam::DiscoveredWorkshopWallpaper],
+) -> Result<(), String> {
+    // Respect pending-delete tombstones: a folder the user deleted (incl. a
+    // Steam-managed one whose files remain for Steam) must not be resurrected by
+    // re-upserting its row here. Legit recreates clear their tombstone explicitly
+    // (local import, Workshop re-download) before syncing.
+    let pending = db::pending_delete_dirs(conn)?;
+    // Canonicalized comparison (verbatim tombstones must still match the row paths).
+    for w in found {
+        // A folder whose removal is in flight is never resurrected here,
+        // even if its tombstone was already cleared by the removal.
+        if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
+            && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
+        {
+            db::upsert_discovered(conn, w)?;
+        }
+    }
+    for w in local {
+        if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
+            && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
+        {
+            crate::commands::library::upsert_local(conn, w)?;
+        }
+    }
+    Ok(())
+}
+
+/// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders into the library.
+pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String> {
+    let (found, local) = scan_library_roots(state).await?;
     // Downloads and Steam updates rewrite project.json files: drop the parsed copies.
     state.library.invalidate_all();
     {
         let conn = state.db.lock();
-        // Respect pending-delete tombstones: a folder the user deleted (incl. a
-        // Steam-managed one whose files remain for Steam) must not be resurrected by
-        // re-upserting its row here. Legit recreates clear their tombstone explicitly
-        // (local import, Workshop re-download) before syncing.
-        let pending = db::pending_delete_dirs(&conn)?;
-        // Canonicalized comparison (verbatim tombstones must still match the row paths).
-        for w in &found {
-            // A folder whose removal is in flight is never resurrected here,
-            // even if its tombstone was already cleared by the removal.
-            if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
-                && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
-            {
-                db::upsert_discovered(&conn, w)?;
-            }
-        }
-        for w in &local {
-            if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
-                && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
-            {
-                crate::commands::library::upsert_local(&conn, w)?;
-            }
-        }
+        upsert_synced(&conn, &found, &local)?;
     }
     list_items(state).await
 }
@@ -1561,12 +1634,49 @@ pub async fn steam_download_workshop_item(
                 .await;
             return Err(DOWNLOAD_CANCELLED.to_string());
         }
-        // A removal that registered during the swap owns the folder: roll the
-        // swap back (like a cancellation) instead of clearing its tombstone
-        // and syncing the just-installed copy back into the library.
-        if matches!(installed, Ok(true))
-            && crate::commands::library::wallpaper_deleting_contains(&out_dir.to_string_lossy())
-        {
+        // Atomic install commit. Scan first (outside the lock), then run the
+        // deleting-set check, the tombstone clear and the sync upserts under
+        // one DB-lock hold: a delete registers in the deleting-set and writes
+        // its tombstone under that same lock, so no removal can slip between
+        // the check and the clear (which would wipe its tombstone) or between
+        // the clear and the upsert (which would resurrect its row). A removal
+        // that registered during the swap owns the folder: refuse without
+        // clearing or upserting, and roll the swap back below like a
+        // cancellation. A successful install is a legit recreate: clearing
+        // its tombstone first (same hold) lets the sync upsert it.
+        let scanned = scan_library_roots(&state).await;
+        let mut refused_deleting = false;
+        let commit_result: Result<(), String> = match &scanned {
+            Ok((found, local)) => {
+                state.library.invalidate_all();
+                let conn = state.db.lock();
+                if installed.is_ok()
+                    && crate::commands::library::wallpaper_deleting_contains(
+                        &out_dir.to_string_lossy(),
+                    )
+                {
+                    refused_deleting = true;
+                    Err(
+                        "This wallpaper is being deleted; please try downloading it again in a moment"
+                            .to_string(),
+                    )
+                } else {
+                    if installed.is_ok() {
+                        let target_dir = out_dir.to_string_lossy().into_owned();
+                        if let Err(err) =
+                            crate::commands::library::clear_pending_delete_dir(&conn, &target_dir)
+                        {
+                            tracing::warn!(
+                                "downloaded {target_dir} but could not clear its pending-delete record: {err}"
+                            );
+                        }
+                    }
+                    upsert_synced(&conn, found, local)
+                }
+            }
+            Err(err) => Err(err.clone()),
+        };
+        if refused_deleting && matches!(installed, Ok(true)) {
             let rollback_dir = out_dir.clone();
             let _ =
                 tokio::task::spawn_blocking(move || std::fs::remove_dir_all(rollback_dir)).await;
@@ -1577,19 +1687,10 @@ pub async fn steam_download_workshop_item(
                     .to_string(),
             );
         }
-        // A successful install is a legit recreate of this folder: clear any pending-delete
-        // tombstone before syncing, or `sync_library` would filter the new item out.
-        if installed.is_ok() {
-            let target_dir = out_dir.to_string_lossy().into_owned();
-            if let Err(err) =
-                crate::commands::library::clear_pending_delete_dir(&state.db.lock(), &target_dir)
-            {
-                tracing::warn!(
-                    "downloaded {target_dir} but could not clear its pending-delete record: {err}"
-                );
-            }
-        }
-        let items = sync_library(&state).await;
+        let items = match commit_result {
+            Ok(()) => list_items(&state).await,
+            Err(err) => Err(err),
+        };
         if download_cancelled.load(Ordering::SeqCst) {
             // Cancelled during the sync: roll the swap back (folder removed; the synced
             // row then points at a missing folder and drops out of listings) *before*
@@ -1932,19 +2033,21 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     let _gate = state.steam.login_gate.lock().await;
     // Read-only account/vault check FIRST, before anything destructive: for an older
     // build the name may live only in the keychain, and `account()` migrates it to
-    // the account file on first read. Fail closed if the vault cannot even be read:
-    // leave everything untouched (no generation bump, no login cancel, no download
-    // quiesce) rather than destroying running downloads and then failing, and rather
-    // than wiping the only copy of the name. (The gate is already held, so no sign-in
-    // save can land between this read and the bump/cancel below.)
+    // the account file on first read. (The gate is already held, so no sign-in
+    // save can land between this read and the bump/cancel below. A vault *read*
+    // failure no longer fails closed here — see the pre-check below.)
     let mut account = state.steam.account();
-    // The vault read is pre-checked in ALL cases (also with a file account):
-    // a legacy keychain copy left behind would resurrect the sign-in on the
-    // next launch, and `VAULT.clear_all` below is the step that removes it —
-    // its read-side failure must abort here, before the generation bump,
-    // login cancel and download quiesce destroy anything. (A read success is
-    // the clearable pre-check the vault exposes without destroying it; the
-    // clear itself still runs, and still propagates, after the quiesce.)
+    // The vault read is pre-checked in ALL cases (also with a file account)
+    // to discover a legacy-only account name. A read *failure* must not abort
+    // the sign-out, though: `VAULT.clear_all` below deletes the vault item
+    // without reading it, so an undecodable entry (decode failure after a
+    // successful read) is just as clearable as a readable one, and the vault
+    // API collapses its error kinds to a plain string — a transient keychain
+    // IO failure is indistinguishable here from a decode failure. Proceed and
+    // let the clear itself be the verdict: it still runs after the quiesce
+    // and its failure still propagates (`?` below), leaving the account file
+    // in place. Only the legacy-name discovery is lost on a failed read —
+    // the account file (or `None`) already held in `account` stands.
     match VAULT.get(SECRET_STEAM_USERNAME) {
         Ok(Some(name)) if !name.trim().is_empty() => {
             if account.is_none() {
@@ -1953,9 +2056,10 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
         }
         Ok(_) => {}
         Err(err) => {
-            return Err(format!(
-                "Could not verify the saved Steam account before signing out: {err}"
-            ));
+            tracing::warn!(
+                "could not read the legacy vault entry before signing out ({err}); \
+                 proceeding — the vault clear below surfaces any real failure"
+            );
         }
     }
     // The check passed: now the destructive steps. Any sign-in completing from here
@@ -2111,7 +2215,7 @@ mod tests {
     #[test]
     fn track_download_refuses_folders_claimed_by_recovery() {
         let session = SteamSession::default();
-        session.deleting_folders.lock().insert("42".to_string());
+        session.deleting_folders.lock().insert("42".to_string(), 1);
         assert!(session.track_download("42").is_err());
         assert!(session.track_download("43").is_ok());
     }

@@ -408,6 +408,86 @@ fn sync_parent_dir(path: &Path) {
     }
 }
 
+/// Whether `path` is a usable SQLite snapshot worth keeping as the migration
+/// backup: a non-empty regular file with the SQLite header magic whose
+/// `PRAGMA quick_check` reports `ok`. A partial/corrupt pre-existing `.bak`
+/// (an interrupted publication from a build without atomic publishing, a
+/// truncated copy, …) must not be trusted by `exists()` alone — it would be
+/// kept forever as the "oldest snapshot" while holding no usable data.
+fn backup_is_valid(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 {
+        return false;
+    }
+    let mut header = [0u8; 16];
+    if file.read_exact(&mut header).is_err() || &header != b"SQLite format 3\0" {
+        return false;
+    }
+    let Ok(conn) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return false;
+    };
+    let Ok(mut stmt) = conn.prepare("PRAGMA quick_check") else {
+        return false;
+    };
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0));
+    let Ok(rows) = rows else {
+        return false;
+    };
+    let mut saw_row = false;
+    for row in rows {
+        saw_row = true;
+        if row.as_deref() != Ok("ok") {
+            return false;
+        }
+    }
+    saw_row
+}
+
+/// Deletes stale migration-backup temp siblings (`<db>.bak-v<N>.tmp-<pid>`)
+/// left by a crashed/interrupted backup publication. Every pid-tagged temp
+/// that is not this process's own is swept at startup: a temp is only ever
+/// live between its copy and its rename within one `backup_before_migration`
+/// call, so any other pid's temp is an orphan by construction (the app is
+/// single-instance, and a racing publisher that loses its temp fails its
+/// backup and retries on the next open). Best-effort: failures are ignored.
+fn sweep_stale_backup_temps(db_path: &Path) {
+    let Some(name) = db_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+    else {
+        return;
+    };
+    let prefix = format!("{name}.bak-v");
+    let dir = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let own_pid = std::process::id().to_string();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = file_name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some((_version, pid)) = rest.rsplit_once(".tmp-") else {
+            continue;
+        };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) || pid == own_pid {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
 /// Snapshot of the pre-migration database, published as `<db>.bak-v<old_version>`.
 ///
 /// Errs (leaving no published backup, so the caller can retry on the next open)
@@ -436,8 +516,17 @@ fn backup_before_migration(
     let mut backup_name = name.to_os_string();
     backup_name.push(format!(".bak-v{old_version}"));
     let backup = db_path.with_file_name(backup_name);
+    if backup.exists() && backup_is_valid(&backup) {
+        return Ok(()); // Keep the first (oldest) valid snapshot.
+    }
     if backup.exists() {
-        return Ok(()); // Keep the first (oldest) snapshot.
+        // A pre-existing `.bak` that fails validation (empty, bad header, or a
+        // failed quick_check) is not a snapshot worth keeping: fall through
+        // and replace it via the temp+rename publication below.
+        tracing::warn!(
+            "existing migration backup {} is invalid; replacing it",
+            backup.display()
+        );
     }
     // Copy via a temp sibling + rename: a failed/interrupted `fs::copy` straight to the
     // `.bak` name would leave a partial file that every later startup treats as the kept
@@ -464,9 +553,14 @@ fn backup_before_migration(
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
-    if backup.exists() {
+    if backup.exists() && backup_is_valid(&backup) {
         let _ = std::fs::remove_file(&tmp);
         return Ok(());
+    }
+    // Replacing an invalid pre-existing backup: remove it first (a rename
+    // onto an existing destination is not portable to Windows).
+    if backup.exists() {
+        let _ = std::fs::remove_file(&backup);
     }
     if let Err(err) = std::fs::rename(&tmp, &backup) {
         tracing::warn!("could not publish database backup before migration: {err}");
@@ -508,6 +602,9 @@ pub fn open_and_initialize_db(db_path: &Path) -> rusqlite::Result<Connection> {
     if let Some(parent) = db_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    // Orphaned migration-backup temps never publish; sweep them on every
+    // open (not only when a migration is pending) so they cannot accumulate.
+    sweep_stale_backup_temps(db_path);
     let mut conn = Connection::open(db_path)?;
     // Connection-level settings cannot run inside the migration transaction.
     conn.execute_batch(PRAGMAS_SQL)?;
@@ -876,6 +973,93 @@ mod tests {
         assert_eq!(n, 1);
         assert!(path.with_file_name("truongpaper.db.bak-v1").exists());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn invalid_preexisting_backup_is_replaced_and_valid_one_kept() {
+        // Invalid (garbage) pre-existing .bak is replaced by a real snapshot.
+        let path = temp_db_path("badbak");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE playlists (
+                    playlist_id TEXT PRIMARY KEY, name TEXT NOT NULL, mode TEXT NOT NULL,
+                    interval_seconds INTEGER NOT NULL DEFAULT 900,
+                    items_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL);
+                 INSERT INTO playlists (playlist_id, name, mode, updated_at) VALUES ('p', 'P', 'mixed', 1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let backup = path.with_file_name("truongpaper.db.bak-v1");
+        std::fs::write(&backup, b"garbage, not sqlite").unwrap();
+        assert!(!backup_is_valid(&backup));
+        let conn = open_and_initialize_db(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(
+            backup_is_valid(&backup),
+            "invalid backup replaced via temp+rename"
+        );
+        let old = Connection::open(&backup).unwrap();
+        let n: i64 = old
+            .query_row("SELECT COUNT(*) FROM playlists", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // A valid pre-existing .bak is the kept oldest snapshot, untouched.
+        let path = temp_db_path("goodbak");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE playlists (
+                    playlist_id TEXT PRIMARY KEY, name TEXT NOT NULL, mode TEXT NOT NULL,
+                    interval_seconds INTEGER NOT NULL DEFAULT 900,
+                    items_json TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let backup = path.with_file_name("truongpaper.db.bak-v1");
+        {
+            let kept = Connection::open(&backup).unwrap();
+            kept.execute_batch(
+                "CREATE TABLE marker (x TEXT);
+                 INSERT INTO marker VALUES ('kept');",
+            )
+            .unwrap();
+        }
+        let kept_bytes = std::fs::read(&backup).unwrap();
+        let conn = open_and_initialize_db(&path).unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            kept_bytes,
+            "valid backup kept"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn stale_backup_temps_are_swept_at_open() {
+        let path = temp_db_path("sweep");
+        {
+            let _conn = open_and_initialize_db(&path).unwrap();
+        }
+        let dir = path.parent().unwrap();
+        let stale = dir.join("truongpaper.db.bak-v0.tmp-999999");
+        let own = dir.join(format!("truongpaper.db.bak-v0.tmp-{}", std::process::id()));
+        let unrelated = dir.join("truongpaper.db.bak-v0.tmp-notapid");
+        std::fs::write(&stale, b"x").unwrap();
+        std::fs::write(&own, b"x").unwrap();
+        std::fs::write(&unrelated, b"x").unwrap();
+        {
+            let _conn = open_and_initialize_db(&path).unwrap();
+        }
+        assert!(!stale.exists(), "other-pid temp swept");
+        assert!(own.exists(), "own-pid temp kept");
+        assert!(unrelated.exists(), "non-pid-tagged sibling untouched");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

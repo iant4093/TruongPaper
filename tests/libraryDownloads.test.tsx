@@ -96,9 +96,17 @@ describe('Library downloads', () => {
       useAppStore.setState({ downloadsById: { '456': { workshopId: '456', title: 'Broken Peaks', progressPercent: 30, state: 'error', error: 'No space left' } } });
     });
     const failed = (await screen.findByText('Broken Peaks')).closest('article')!;
-    await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: 'Dismiss' })); });
+    // Focus Dismiss first: dismissing unmounts the focused button, so focus
+    // must be RECOVERED to the Search box (not dropped on <body>) — asserted
+    // after the click below, with the pre-click focus pinned here so the
+    // recovery cannot pass vacuously from focus never having been on Dismiss.
+    const dismissBtn = within(failed).getByRole('button', { name: 'Dismiss' }) as HTMLButtonElement;
+    dismissBtn.focus();
+    expect(document.activeElement).toBe(dismissBtn);
+    await act(async () => { fireEvent.click(dismissBtn); });
     expect(screen.queryByText('Broken Peaks')).toBeNull();
     expect(useAppStore.getState().downloadsById['456']).toBeUndefined();
+    expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' }));
   });
 });
 
@@ -257,6 +265,11 @@ describe('Library downloads', () => {
     const searchBox = screen.getByRole('textbox', { name: 'Search library' });
     searchBox.focus();
     searchBox.blur();
+    // Precondition asserted BEFORE the retry settles: focus is actually on
+    // <body> (the disabled Retry dropped it, simulated above) — without
+    // this, the post-settle recovery-to-Search assertion below could pass
+    // by focus never having been lost at all.
+    expect(document.activeElement).toBe(document.body);
     // While the retry runs the button shows Retrying… and ignores more clicks.
     await vi.waitFor(() => expect(within(card).getByRole('button', { name: /Retrying/ })).toBeTruthy());
     fireEvent.click(within(card).getByRole('button', { name: /Retrying/ }));

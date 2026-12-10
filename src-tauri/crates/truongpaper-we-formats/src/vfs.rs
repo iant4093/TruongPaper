@@ -115,6 +115,29 @@ fn fold_case(s: &str) -> String {
             '\u{0131}' => 'i'.to_lowercase().collect::<Vec<_>>(),
             '\u{0130}' => 'i'.to_lowercase().collect::<Vec<_>>(),
             '\u{212a}' => 'k'.to_lowercase().collect::<Vec<_>>(),
+            // Superscript/subscript digits fold to ASCII digits (an
+            // `__vide~₁` alias must match the `~1` reserved form).
+            '\u{2070}' | '\u{2080}'..='\u{2089}' => {
+                let d = if c == '\u{2070}' {
+                    0
+                } else {
+                    c as u32 - 0x2080
+                };
+                char::from_digit(d, 10)
+                    .unwrap_or(c)
+                    .to_lowercase()
+                    .collect::<Vec<_>>()
+            }
+            '\u{00b9}' => '1'.to_lowercase().collect::<Vec<_>>(),
+            '\u{00b2}' => '2'.to_lowercase().collect::<Vec<_>>(),
+            '\u{00b3}' => '3'.to_lowercase().collect::<Vec<_>>(),
+            '\u{2074}'..='\u{2079}' => char::from_digit(c as u32 - 0x2070, 10)
+                .unwrap_or(c)
+                .to_lowercase()
+                .collect::<Vec<_>>(),
+            // Ideographic / one-dot-leader full stops fold to ASCII '.'
+            // (`__video_host__。html` is the reserved page name).
+            '\u{3002}' | '\u{2024}' => '.'.to_lowercase().collect::<Vec<_>>(),
             _ => c.to_lowercase().collect::<Vec<_>>(),
         })
         .collect()
@@ -631,7 +654,10 @@ impl WeVirtualFileSystem {
             // non-ASCII letters that Unicode-uppercase to the reserved stems.
             let seg_folded: String = seg.chars().map(fold_dos_char).collect();
             let stem = seg_folded.split('.').next().unwrap_or(&seg_folded);
-            let stem_upper = stem.trim_end_matches([' ', '.', ',']).to_uppercase();
+            // Trim BOTH ends (leading-space stems like ` COM1` normalize to
+            // the device name in the layers that strip them): space, tab,
+            // dot and comma are all DOS trailing/leading junk here.
+            let stem_upper = stem.trim_matches([' ', '\t', '.', ',']).to_uppercase();
             let reserved_device = matches!(
                 stem_upper.as_str(),
                 "CON"
@@ -659,12 +685,17 @@ impl WeVirtualFileSystem {
                     | "LPT8"
                     | "LPT9"
             );
-            if seg == ".."
-                || seg.contains('\0')
-                || seg.contains(':')
-                || seg.trim().is_empty()
+            // The traversal/ADS/trailing checks run on the FOLDED segment,
+            // not the raw one: fullwidth forms (`..` in `．．`, a fullwidth
+            // colon, a fullwidth trailing space/dot) are the same segment
+            // to every layer that folds before opening. Trailing rejection
+            // covers space, tab, comma and dot.
+            if seg_folded == ".."
+                || seg_folded.contains('\0')
+                || seg_folded.contains(':')
+                || seg_folded.trim().is_empty()
                 || reserved_device
-                || (seg.len() > 1 && (seg.ends_with(' ') || seg.ends_with('.')))
+                || (seg_folded.len() > 1 && seg_folded.ends_with([' ', '\t', ',', '.']))
             {
                 return Err(rejected());
             }
@@ -712,8 +743,17 @@ impl WeVirtualFileSystem {
         // directory entry — is reserved as well; an ASCII-only equality (or a
         // `~1`-only check) missed both.
         let folded_rel = fold_case(&rel);
+        // Strip any ADS suffix (`name.html:hidden`) and folded trailing
+        // dot/space/tab/comma junk before comparing, so those spellings
+        // are still judged as the reserved page.
+        let reserved_candidate = folded_rel
+            .split(':')
+            .next()
+            .unwrap_or(&folded_rel)
+            .trim_end_matches(['.', ' ', '\t', ',']);
         let is_reserved_video_host = !rel.contains('/')
-            && (folded_rel == RESERVED_VIDEO_HOST_PAGE || is_video_host_alias(&folded_rel));
+            && (reserved_candidate == RESERVED_VIDEO_HOST_PAGE
+                || is_video_host_alias(reserved_candidate));
         if is_reserved_video_host {
             // Look up by the canonical reserved name (an 8.3 alias or folded
             // spelling would not find the builtin under its own spelling).

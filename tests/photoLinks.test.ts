@@ -52,6 +52,13 @@ describe('photo album helpers', () => {
       'https://iantruongphotography.com/album/a?x=1',
       'https://iantruongphotography.com/album/a#y',
       'https://iantruongphotography.com/album/a?x=1#y',
+      // LONE TRAILING delimiters: a bare '?' or '#' yields empty
+      // search/hash in the URL parser, so a guard on those fields alone
+      // would return the href WITH the delimiter — which the shell-open
+      // regex (no '?'/'#' in its charset) then refuses to open. The
+      // emitted URL must be the bare canonical form, delimiter dropped.
+      'https://iantruongphotography.com/album/a?',
+      'https://iantruongphotography.com/album/a#',
       // An explicit non-default port is not the bare canonical host.
       'https://iantruongphotography.com:8443/album/a',
       'https://iantruongphotography.com/album/a/',
@@ -115,6 +122,17 @@ describe('photo album helpers', () => {
     expect(shellOpen.test(emptyFallback), `empty fallback -> ${emptyFallback}`).toBe(true);
     const emptyAsIs = safeAlbumUrl({ albumSlug: '', albumUrl: 'https://iantruongphotography.com/album/' });
     expect(shellOpen.test(emptyAsIs), `empty as-is -> ${emptyAsIs}`).toBe(true);
+    // Lone trailing '?'/'#': whatever safeAlbumUrl emits for those stored
+    // forms must match the shell-open regex (a returned delimiter form
+    // would make "visit album" silently fail at the shell plugin).
+    for (const albumUrl of [
+      'https://iantruongphotography.com/album/a?',
+      'https://iantruongphotography.com/album/a#',
+    ]) {
+      const url = safeAlbumUrl({ albumSlug: 'a', albumUrl });
+      expect(url, albumUrl).toBe('https://iantruongphotography.com/album/a');
+      expect(shellOpen.test(url), `${albumUrl} -> ${url}`).toBe(true);
+    }
   });
 
   it('does not report a declined confirmation as an error', () => {

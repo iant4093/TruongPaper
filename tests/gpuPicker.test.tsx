@@ -297,10 +297,44 @@ describe('GpuPicker', () => {
     // drag active to Alpha.)
     await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 10 }); });
     expect(highlighted()).toBe(1);
-    // Positive control, vertical-only: the same x but a changed y IS a real
-    // pointer move and highlights Alpha.
-    await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 30 }); });
+    // Genuine mouseEnter semantics, per the Dropdown handler shape
+    // (ul onMouseMove tracks; li onMouseEnter applies): a vertical-only
+    // move WITHIN the same item is a mouseMove, and real browsers do NOT
+    // refire mouseEnter for within-item moves — so this must only update
+    // the tracker to (10,30) and must NOT drag the highlight to Alpha.
+    // (A synthetic mouseOver here would manufacture an enter no real
+    // within-item move produces.)
+    await act(async () => { fireEvent.mouseMove(screen.getAllByRole('option')[0], { clientX: 10, clientY: 30 }); });
+    expect(highlighted()).toBe(1);
+    // Positive control: a genuine RE-ENTRY at changed coordinates IS a new
+    // mouseEnter against a different last position, and highlights Alpha.
+    await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 30, clientY: 30 }); });
     expect(highlighted()).toBe(0);
+  });
+
+  it('stationary-cursor guard uses a pointer position seeded while the dropdown was CLOSED (always-on window tracker)', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
+    await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    // Seed the pointer at (10,10) while CLOSED: no menu exists yet, so only
+    // the always-mounted WINDOW mousemove tracker can record it (the ul's
+    // React onMouseMove is unmounted). Deleting that tracker effect would
+    // leave no seed and fail the guard assertion below.
+    expect(screen.queryByRole('listbox')).toBeNull();
+    await act(async () => { fireEvent.mouseMove(document.body, { clientX: 10, clientY: 10 }); });
+    // Open (seeds at selected Alpha) and keyboard-move to Alpine.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(highlighted()).toBe(0);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(highlighted()).toBe(1);
+    // Alpha scrolls under the stationary (10,10) cursor: the enter fires
+    // with unchanged coordinates vs the CLOSED-seeded position, so the
+    // guard must keep the keyboard-active Alpine.
+    await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 10 }); });
+    expect(highlighted()).toBe(1);
   });
 
   it('passes disabled through while saving: trigger inert and no change emitted', async () => {
@@ -346,6 +380,38 @@ describe('GpuPicker', () => {
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(combo.getAttribute('aria-expanded')).toBe('false');
     expect(combo.disabled).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('ArrowDown and ArrowUp both OPEN at a MIDDLE selected option (seeding is the selection, not movement or an end clamp)', async () => {
+    const onChange = vi.fn();
+    const three: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']];
+    await act(async () => { render(<Dropdown label="Test" value="b" options={three} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    // Closed + ArrowDown: opens seeded at the SELECTED middle option (1) —
+    // not moved to 2, not clamped to first/last.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(highlighted()).toBe(1);
+    expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[1].id);
+    // Open + ArrowDown now moves (1 -> 2); Escape closes.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(highlighted()).toBe(2);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    // Closed + ArrowUp: also OPENS AT the selected middle (1) — a
+    // move-from-selection-on-open bug would land on 0 here (and the
+    // last-index selected case in the ArrowUp test below cannot
+    // distinguish seeding from clamping).
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(highlighted()).toBe(1);
+    expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[1].id);
+    // Open + ArrowUp moves up (1 -> 0).
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
+    expect(highlighted()).toBe(0);
     expect(onChange).not.toHaveBeenCalled();
   });
 

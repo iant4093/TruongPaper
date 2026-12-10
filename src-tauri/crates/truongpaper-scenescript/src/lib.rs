@@ -804,6 +804,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // The captured prototypes are frozen at lockdown (below).
     const __objDefineProperty = g.Object.defineProperty, __objGetOwnPropertyDescriptor = g.Object.getOwnPropertyDescriptor, __objGetOwnPropertyDescriptors = g.Object.getOwnPropertyDescriptors, __objDefineProperties = g.Object.defineProperties, __objKeys = g.Object.keys, __objCreate = g.Object.create, __objGetPrototypeOf = g.Object.getPrototypeOf, __objFreeze = g.Object.freeze;
     const __objectProto = g.Object.prototype, __functionProto = g.Function.prototype, __mapProto = g.Map.prototype, __setProto = g.Set.prototype, __arrayProto = g.Array.prototype, __stringProto = g.String.prototype;
+    const __numberProto = g.Number.prototype, __regexpProto = g.RegExp.prototype;
+    const __promiseCtor = g.Promise, __promiseProto = g.Promise ? g.Promise.prototype : undefined;
+    const __symbolIterator = g.Symbol.iterator, __symbolSpecies = g.Symbol.species;
+    const __arraySpeciesGet = __objGetOwnPropertyDescriptor(g.Array, __symbolSpecies)?.get;
+    const __promiseSpeciesGet = __promiseCtor ? __objGetOwnPropertyDescriptor(__promiseCtor, __symbolSpecies)?.get : undefined;
+    const __arrIteratorFn = g.Array.prototype[__symbolIterator], __mapIteratorFn = g.Map.prototype[__symbolIterator], __setIteratorFn = g.Set.prototype[__symbolIterator];
     const __arrIsArray = g.Array.isArray;
     const __fnCall = g.Function.prototype.call, __fnApply = g.Function.prototype.apply;
     const __reflectApply = g.Reflect.apply;
@@ -1742,7 +1748,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__setInputState', '__localTimeOfDay', '__beginRegistration',
         '__peekPendingRegistration', '__clearPendingRegistration', '__finishRegistration',
         '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__applyUserPropsHost',
-        '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
+        '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers',
+        'Array', 'queueMicrotask']) {
         const d = __objGetOwnPropertyDescriptor(g, n);
         if (d) __objDefineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
     }
@@ -1754,9 +1761,43 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // method lookups host code performs on instances it owns. Host paths
     // additionally invoke captured function references directly (above).
     // Each freeze is isolated: one failing freeze must not skip the rest.
-    for (const __proto of [__objectProto, __functionProto, __mapProto, __setProto, __arrayProto, __stringProto]) {
+    for (const __proto of [__objectProto, __functionProto, __mapProto, __setProto, __arrayProto, __stringProto, __numberProto, __regexpProto]) {
         try { __objFreeze(__proto); } catch {}
     }
+    // Iterator prototypes: freeze the %ArrayIteratorPrototype% / Map / Set
+    // iterator prototypes (the objects whose own `next` scripts would
+    // replace to corrupt host iteration over its own arrays/maps/sets).
+    for (const [__ctor, __iterFn] of [[__Arr, __arrIteratorFn], [__Map, __mapIteratorFn], [__Set, __setIteratorFn]]) {
+        try {
+            const __iter = __callVia(__iterFn, new __ctor(), []);
+            const __iterProto = __objGetPrototypeOf(__iter);
+            if (__iterProto) __objFreeze(__iterProto);
+        } catch {}
+    }
+    // Array constructor lockdown: its `prototype` slot is non-writable and
+    // the `Symbol.species` getter is the captured original, locked
+    // non-configurable (and the getter function itself frozen), so a script
+    // cannot swap Array.prototype or redirect species construction.
+    try { __objDefineProperty(__Arr, 'prototype', { value: __arrayProto, writable: false, configurable: false, enumerable: false }); } catch {}
+    try {
+        if (__arraySpeciesGet) {
+            __objDefineProperty(__Arr, __symbolSpecies, { get: __arraySpeciesGet, configurable: false, enumerable: false });
+            try { __objFreeze(__arraySpeciesGet); } catch {}
+        }
+    } catch {}
+    // Promise lockdown: `Promise.prototype.constructor` is non-writable and
+    // `Promise[Symbol.species]` keeps the captured getter, locked.
+    try {
+        if (__promiseProto && __promiseCtor) {
+            __objDefineProperty(__promiseProto, 'constructor', { value: __promiseCtor, writable: false, configurable: false, enumerable: false });
+        }
+    } catch {}
+    try {
+        if (__promiseCtor && __promiseSpeciesGet) {
+            __objDefineProperty(__promiseCtor, __symbolSpecies, { get: __promiseSpeciesGet, configurable: false, enumerable: false });
+            try { __objFreeze(__promiseSpeciesGet); } catch {}
+        }
+    } catch {}
     __objFreeze(g.__WEMath);
     __objFreeze(g.__WEColor);
     // The visible slot registry is frozen EMPTY: the authoritative registry is the

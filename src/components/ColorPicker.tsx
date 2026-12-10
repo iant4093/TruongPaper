@@ -99,7 +99,10 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
       // An Escape that ends (or is swallowed by) an IME composition must not
       // close the picker out from under the composing user (keyCode 229 is
       // the composition keydown in engines that do not set isComposing).
-      if (event.isComposing || event.keyCode === 229) return;
+      if (event.isComposing || event.keyCode === 229) {
+        event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation();
+        return;
+      }
       // A picker left open inside a drawer that has since been hidden/inert
       // (the details drawer closes over it) must not consume Escape: close
       // silently and let the key reach its real owner. Hidden detection

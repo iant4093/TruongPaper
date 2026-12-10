@@ -35,6 +35,37 @@ export const clearDownloadRetrying = (workshopId: string): void => {
   notifyRetryingDownloads();
 };
 
+/** Whether any modal is open in the DOM right now (shared, observed once). */
+export const anyModalOpenInDom = (): boolean =>
+  typeof document !== 'undefined' && !!document.querySelector('[aria-modal="true"], .modal-backdrop');
+let anyModalOpenSnapshot = false;
+const anyModalListeners = new Set<() => void>();
+let anyModalObserver: MutationObserver | null = null;
+const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
+  anyModalListeners.add(listener);
+  anyModalOpenSnapshot = anyModalOpenInDom();
+  if (!anyModalObserver && typeof MutationObserver !== 'undefined' && document.body) {
+    anyModalObserver = new MutationObserver(() => {
+      const next = anyModalOpenInDom();
+      if (next !== anyModalOpenSnapshot) {
+        anyModalOpenSnapshot = next;
+        anyModalListeners.forEach((l) => l());
+      }
+    });
+    anyModalObserver.observe(document.body, { childList: true, subtree: true });
+  }
+  return () => {
+    anyModalListeners.delete(listener);
+    if (anyModalListeners.size === 0 && anyModalObserver) {
+      anyModalObserver.disconnect();
+      anyModalObserver = null;
+    }
+  };
+};
+const getAnyModalOpenSnapshot = (): boolean => anyModalOpenSnapshot;
+const useAnyModalOpen = (): boolean =>
+  useSyncExternalStore(subscribeAnyModalOpen, getAnyModalOpenSnapshot, getAnyModalOpenSnapshot);
+
 export interface WallpaperCardProps {
   /** Passed back to every handler, so parents can use one stable callback for all cards. */
   id: string;
@@ -74,11 +105,14 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // click-away (focus deliberately abandoned), unlike the programmatic
   // disable-blur from Apply's own click, whose press landed inside the card.
   const pointerAwayRef = useRef(false);
+  const modalSuppressedRecoveryRef = useRef(false);
+  const modalOpenPresent = useAnyModalOpen();
   // Focus inside a modal (the Application trust prompt opened from Apply)
   // is modal-owned, not a user move away: recovery rights survive it and
-  // are merely suppressed while the modal is open.
+  // are merely suppressed while the modal is open. DOM presence of any
+  // open modal counts, not only the focused element being inside it.
   const inModal = (node: Node | null | undefined): boolean =>
-    node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop');
+    anyModalOpenInDom() || (node instanceof Element && !!node.closest?.('[aria-modal="true"], .modal-backdrop'));
   // Recovery rights end when focus leaves this card entirely for a real
   // control: Apply's own blur only sees the first hop (often to an in-card
   // control), so listen at the document level for focus landing outside.
@@ -99,12 +133,18 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     document.addEventListener('mousedown', onPointerDown, true);
     document.addEventListener('pointerup', onPointerUp, true);
     document.addEventListener('mouseup', onPointerUp, true);
+    document.addEventListener('pointercancel', onPointerUp, true);
+    document.addEventListener('lostpointercapture', onPointerUp, true);
+    window.addEventListener('blur', onPointerUp);
     return () => {
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('mousedown', onPointerDown, true);
       document.removeEventListener('pointerup', onPointerUp, true);
       document.removeEventListener('mouseup', onPointerUp, true);
+      document.removeEventListener('pointercancel', onPointerUp, true);
+      document.removeEventListener('lostpointercapture', onPointerUp, true);
+      window.removeEventListener('blur', onPointerUp);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -120,25 +160,32 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     const applyDisabled = !canApply || !!active || !!applying;
     const wasDisabled = wasApplyDisabledRef.current;
     wasApplyDisabledRef.current = applyDisabled;
-    if (!applyHadFocusRef.current) return;
+    if (!applyHadFocusRef.current) { modalSuppressedRecoveryRef.current = false; return; }
     const activeEl = document.activeElement;
     // While a modal owns focus (the trust prompt from this Apply), recovery
     // is suppressed, not forfeited: keep the rights so the settle after the
-    // modal closes can still land focus on the tile.
-    if (inModal(activeEl)) return;
+    // modal closes can still land focus on the tile. A settle consumed
+    // under the modal is remembered, and this effect re-runs on modal
+    // close (modalOpenPresent dep) to land it then.
+    if (inModal(activeEl) || modalOpenPresent) {
+      if ((applyDisabled || wasDisabled) && !applying) modalSuppressedRecoveryRef.current = true;
+      return;
+    }
     // Focus that is on a real control now (anything that is neither lost to
     // <body> nor still on this Apply button) ends recovery rights in EVERY
     // branch: a stale had-focus must not later reclaim focus the user has
     // deliberately put elsewhere just because it happens to hit <body> first.
     if (activeEl !== document.body && activeEl !== applyRef.current) {
       applyHadFocusRef.current = false;
+      modalSuppressedRecoveryRef.current = false;
       return;
     }
-    if ((applyDisabled || wasDisabled) && !applying && activeEl === document.body) {
+    if ((applyDisabled || wasDisabled || modalSuppressedRecoveryRef.current) && !applying && activeEl === document.body) {
       applyHadFocusRef.current = false;
+      modalSuppressedRecoveryRef.current = false;
       tileRef.current?.focus();
     }
-  }, [canApply, active, applying]);
+  }, [canApply, active, applying, modalOpenPresent]);
   return (
     <article ref={cardRef} className={`wallpaper-card${active ? ' is-current' : ''}`}
       onBlurCapture={(event) => {

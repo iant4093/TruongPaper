@@ -690,6 +690,15 @@ struct WebWindow {
     wallpaper_id: String,
     audio_reactive: bool,
     loaded: bool,
+    /// macOS stage cover already removed for the current page load. Reset on
+    /// every fresh load; set when a reveal dispatch succeeds, so recovery
+    /// and reuse paths know whether another removable cover is up.
+    revealed: bool,
+    /// A load-handler navigation home exhausted its retries for this window:
+    /// the bridge re-navigates home for it (it stays `!loaded` meanwhile).
+    /// Cleared when a navigation home is accepted, so an in-flight recovery
+    /// load is never restarted by the bridge.
+    awaiting_home: bool,
     preview_ready_at: Instant,
     paused_sent: Option<bool>,
     /// Bumped on every page-load state reset (off-origin, token failure, fresh
@@ -786,6 +795,29 @@ fn eval_with_retry(window: &tauri::WebviewWindow, js: &str) -> bool {
     eval_window(window, js) || eval_window(window, js)
 }
 
+/// Removes the macOS stage cover (`wallpaper-stage.js` conceals the root
+/// until reveal) for a loaded page, checking the dispatch result with one
+/// retry (like [`eval_with_retry`]): an unchecked failure left the desktop
+/// permanently concealed because no later path dispatched reveal again.
+/// Returns whether the reveal was dispatched.
+#[cfg(target_os = "macos")]
+fn reveal_window(window: &tauri::WebviewWindow) -> bool {
+    let delivered = eval_with_retry(window, "window.__truongpaper_reveal?.();");
+    if !delivered {
+        tracing::warn!(
+            "reveal eval on {} failed repeatedly; the page may stay concealed until it reloads",
+            window.label()
+        );
+    }
+    delivered
+}
+
+#[cfg(target_os = "macos")]
+fn reveal_label(app: &AppHandle, label: &str) -> bool {
+    app.get_webview_window(label)
+        .is_some_and(|window| reveal_window(&window))
+}
+
 /// Marks the registered window `label` not loaded (fresh-page sent-state
 /// reset) and wakes the bridge so the next pass replans against it.
 fn mark_not_loaded(label: &str) {
@@ -796,6 +828,10 @@ fn mark_not_loaded(label: &str) {
         w.os_suspended = false;
         w.last_cursor = None;
         w.load_generation = w.load_generation.wrapping_add(1);
+        // The load handler's navigation home exhausted its retries (this is
+        // its only caller): flag the window so the bridge pass re-navigates
+        // home for it instead of stranding it logged-only.
+        w.awaiting_home = true;
     }
     wake_bridge();
 }
@@ -878,34 +914,61 @@ pub async fn show(
         .ok_or_else(|| format!("Monitor '{}' is not connected", spec.monitor_id))?;
 
     // Same wallpaper already open: just resend the scripts.
+    // Capture the load generation (and reveal state) with the label: a reload
+    // or replacement landing between this snapshot and the script evals /
+    // `emit_loaded` below must not be treated as the snapshot page (the same
+    // snapshot-token discipline the bridge uses for sent-state recording).
     let reuse = WINDOWS
         .lock()
         .get(&spec.monitor_id)
         .filter(|w| w.kind == spec.kind && w.wallpaper_id == spec.wallpaper_id && w.url == spec.url)
-        .map(|w| w.label.clone())
-        .filter(|label| app.get_webview_window(label).is_some());
-    if let Some(label) = reuse {
+        .map(|w| (w.label.clone(), w.load_generation, w.revealed))
+        .filter(|(label, _, _)| app.get_webview_window(label).is_some());
+    if let Some((label, reuse_generation, reuse_revealed)) = reuse {
         host.set_webview_vfs(&label, &spec.wallpaper_id, vfs);
         activate(label.clone())?;
         if let Some(w) = WINDOWS.lock().get_mut(&spec.monitor_id) {
-            // The page keeps its volume, but re-sent scripts may reset it: resend ours.
-            w.audio_sent = None;
-            // The reused window must follow the new spec's audio-reactivity
-            // (the previous value was recorded for the earlier application).
-            w.audio_reactive = spec.audio_reactive;
+            // Only the snapshot instance: a replacement under the same
+            // monitor id (different label / generation) is not ours to reset.
+            if w.label == label && w.load_generation == reuse_generation {
+                // The page keeps its volume, but re-sent scripts may reset it: resend ours.
+                w.audio_sent = None;
+                // The reused window must follow the new spec's audio-reactivity
+                // (the previous value was recorded for the earlier application).
+                w.audio_reactive = spec.audio_reactive;
+            }
         }
         // Same retry discipline as the load handler: a script that fails both
         // attempts marks the window not loaded and reloads home (the load
         // handler re-runs the scripts on the fresh page).
-        let mut scripts_delivered = true;
+        // Re-check the snapshot before evaling: scripts sent into a page that
+        // reloaded/replaced since the capture would be lost while
+        // `scripts_delivered` claimed success (and `emit_loaded` below would
+        // announce a page that never got them).
+        let reuse_still_current = WINDOWS
+            .lock()
+            .values()
+            .find(|w| w.label == label)
+            .is_some_and(|w| w.load_generation == reuse_generation && w.loaded);
+        let mut scripts_delivered = reuse_still_current;
         match app.get_webview_window(&label) {
-            Some(window) => {
+            Some(window) if reuse_still_current => {
                 for js in &spec.on_load_scripts {
                     scripts_delivered &= eval_with_retry(&window, js);
                 }
             }
+            Some(_) => {}
             None => scripts_delivered = false,
         }
+        // And again after the evals, before success is claimed below: a load
+        // completing during dispatch bumps the generation, and the load
+        // handler re-delivers token + its own load scripts onto the fresh
+        // page (the reload-home branch below re-runs this spec's scripts).
+        scripts_delivered &= WINDOWS
+            .lock()
+            .values()
+            .find(|w| w.label == label)
+            .is_some_and(|w| w.load_generation == reuse_generation && w.loaded);
         if !scripts_delivered {
             tracing::warn!(
                 "reused wallpaper window {label}: load scripts could not be delivered; \
@@ -940,6 +1003,18 @@ pub async fn show(
                 }
             }
             return Ok(());
+        }
+        // Reveal covers reuse too, not only new builds: a recovered (or
+        // never-revealed) page is still concealed when this path is reached.
+        #[cfg(target_os = "macos")]
+        if !reuse_revealed && reveal_label(app, &label) {
+            if let Some(w) = WINDOWS
+                .lock()
+                .values_mut()
+                .find(|w| w.label == label && w.load_generation == reuse_generation)
+            {
+                w.revealed = true;
+            }
         }
         emit_loaded(app, &spec.monitor_id, Some(spec.wallpaper_id.clone()));
         wake_bridge();
@@ -1127,6 +1202,10 @@ pub async fn show(
             page_loaded.store(true, Ordering::Release);
             if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
                 w.loaded = true;
+                // Fresh page: its stage cover is up again (reveal pending) and
+                // no bridge home navigation is owed for it any more.
+                w.revealed = false;
+                w.awaiting_home = false;
                 // The bridge re-sends the pause and audio state for the fresh page.
                 w.paused_sent = None;
                 w.audio_sent = None;
@@ -1149,6 +1228,15 @@ pub async fn show(
                 .map(|(id, w)| (id.clone(), w.wallpaper_id.clone()))
             {
                 emit_loaded(window.app_handle(), &monitor_id, Some(wallpaper_id));
+                // Recovery loads are loaded paths too: the fresh page's stage
+                // cover must come down here as well, not only on the new-build
+                // path in `show` (which never runs for a recovered window).
+                #[cfg(target_os = "macos")]
+                if reveal_window(&window) {
+                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                        w.revealed = true;
+                    }
+                }
             }
             #[cfg(target_os = "macos")]
             if kind == WebviewKind::Web {
@@ -1329,6 +1417,8 @@ pub async fn show(
             wallpaper_id: spec.wallpaper_id.clone(),
             audio_reactive: spec.audio_reactive,
             loaded: loaded.load(Ordering::Acquire),
+            revealed: false,
+            awaiting_home: false,
             preview_ready_at,
             paused_sent: None,
             load_generation: 0,
@@ -1345,7 +1435,14 @@ pub async fn show(
         if !attach_to_desktop(app, window, physical) {
             invalidate_recorded_geometry(&label);
         }
-        eval(app, &label, "window.__truongpaper_reveal?.()");
+        // Checked dispatch with one retry (was an ignored eval): a failed
+        // reveal left the page concealed with no later retry point, and the
+        // recovery/reuse paths now re-dispatch when `revealed` stayed false.
+        if reveal_label(app, &label) {
+            if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                w.revealed = true;
+            }
+        }
         if let Some(previous) = _previous {
             eval(
                 app,
@@ -1852,6 +1949,60 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 // Identity recheck: a replacement inserted under this label since the
                 // snapshot must not be destroyed by this cleanup.
                 destroy_if_still_current(&app, &label, &token);
+            }
+
+            // 1b. Re-navigate home for registered windows whose load-handler
+            // navigation home exhausted its retries (`awaiting_home`, set only
+            // by `mark_not_loaded`): without this they stay `!loaded` forever,
+            // since every other bridge dispatch filters loaded windows out.
+            // The flag (not mere `!loaded`) gates this, so a recovery load
+            // already in flight is never restarted; a failed attempt dirties
+            // the next pass for a paced retry.
+            {
+                let stranded: Vec<(String, String, String, u64)> = WINDOWS
+                    .lock()
+                    .iter()
+                    .filter(|(_, w)| w.awaiting_home && !w.loaded)
+                    .map(|(_, w)| {
+                        (
+                            w.label.clone(),
+                            w.url.clone(),
+                            w.host_token.clone(),
+                            w.load_generation,
+                        )
+                    })
+                    .collect();
+                for (label, url, token, generation) in stranded {
+                    // Snapshot-token recheck: a replacement entry under the
+                    // same monitor (new token/generation) is not ours.
+                    let current = WINDOWS
+                        .lock()
+                        .values()
+                        .find(|w| w.label == label)
+                        .map(|w| (w.host_token.clone(), w.load_generation, w.awaiting_home));
+                    if current != Some((token.clone(), generation, true)) {
+                        continue;
+                    }
+                    let Ok(home_url) = tauri::Url::parse(&url) else {
+                        tracing::warn!("wallpaper window {label} has an unparseable home URL");
+                        continue;
+                    };
+                    let Some(window) = app.get_webview_window(&label) else {
+                        dispatch_dirty = true;
+                        continue;
+                    };
+                    if navigate_home(&window, &home_url) {
+                        if let Some(w) = WINDOWS.lock().values_mut().find(|w| {
+                            w.label == label
+                                && w.host_token == token
+                                && w.load_generation == generation
+                        }) {
+                            w.awaiting_home = false;
+                        }
+                    } else {
+                        dispatch_dirty = true;
+                    }
+                }
             }
 
             // 2. Audio loopback worker runs only while an audio-reactive wallpaper plays.
@@ -2424,6 +2575,8 @@ mod tests {
             wallpaper_id: "w1".into(),
             audio_reactive: false,
             loaded: true,
+            revealed: false,
+            awaiting_home: false,
             preview_ready_at: Instant::now(),
             paused_sent: None,
             load_generation: 0,

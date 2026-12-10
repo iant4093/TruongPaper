@@ -10,11 +10,35 @@
   const mediaLevels = new WeakMap();
   const routedMedia = new WeakSet();
   // WeakMap so a dropped AudioContext's master is garbage-collectable
-  // (closed contexts are deleted explicitly below); the companion Set of
-  // contexts exists only so the volume/pause sweeps can iterate live ones,
-  // and entries leave it on close.
+  // (closed contexts are deleted explicitly below); the companion Set exists
+  // only so the volume/pause sweeps can iterate live ones. Its entries are
+  // WeakRef(context) where WeakRef is available (the context itself), so a
+  // context whose close statechange is missed does not stay alive (and its
+  // master reachable) on this set alone; dead/closed refs are pruned on
+  // every sweep.
   const masterNodes = new WeakMap();
   const masterContexts = new Set();
+  function masterContextRef(context) {
+    return typeof WeakRef === 'function' ? new WeakRef(context) : context;
+  }
+  function derefMasterContext(ref) {
+    try { return ref && typeof ref.deref === 'function' ? ref.deref() : ref; } catch { return undefined; }
+  }
+  // Live (non-closed) master contexts from `masterContexts`, pruning dead
+  // WeakRefs and closed contexts (and their master nodes) as a side effect.
+  function liveMasterContexts() {
+    const live = [];
+    for (const ref of [...masterContexts]) {
+      const context = derefMasterContext(ref);
+      if (!context || context.state === 'closed') {
+        masterContexts.delete(ref);
+        if (context) masterNodes.delete(context);
+        continue;
+      }
+      live.push(context);
+    }
+    return live;
+  }
   const suspendedContexts = new Set();
   // Open shadow roots wired below, held strongly so `collectAnimations` can
   // walk their animations (a WeakSet cannot be iterated). Bounded by the
@@ -25,6 +49,11 @@
   // no longer contained in the document (shadow roots have no
   // disconnectedCallback of their own).
   const wiredShadowHosts = new WeakMap();
+  // Elements already scanned for shadow roots. Hoisted to preload scope
+  // (instead of living in the observer block) so the prune path can delete a
+  // disconnected host's mark: a re-inserted host must be scanned again to
+  // re-wire its (pruned) shadow root.
+  const scannedNodes = new WeakSet();
   let masterVolume = 0;
   let nextId = 0;
   let paused = false;
@@ -134,11 +163,14 @@
           master.gain.value = paused ? 0 : masterVolume;
           connect.call(master, destination);
           masterNodes.set(context, master);
-          masterContexts.add(context);
+          masterContexts.add(masterContextRef(context));
           context.addEventListener('statechange', () => {
             if (context.state === 'closed') {
               masterNodes.delete(context);
-              masterContexts.delete(context);
+              for (const ref of [...masterContexts]) {
+                const target = derefMasterContext(ref);
+                if (!target || target === context) masterContexts.delete(ref);
+              }
             }
           });
         }
@@ -181,12 +213,7 @@
     } catch {}
   }
   function syncMasterNodes() {
-    for (const context of [...masterContexts]) {
-      if (context.state === 'closed') {
-        masterContexts.delete(context);
-        masterNodes.delete(context);
-        continue;
-      }
+    for (const context of liveMasterContexts()) {
       const master = masterNodes.get(context);
       if (master) master.gain.value = paused ? 0 : masterVolume;
     }
@@ -236,10 +263,10 @@
   // Drops wired roots whose host is no longer in the document (a removed
   // subtree's animations must stop being walked, and the root must become
   // collectable). The shared MutationObserver also observes the document,
-  // so it cannot be disconnected wholesale for one root (there is no
-  // per-target unobserve); draining its queued records with takeRecords
-  // keeps removals from being rescanned, and the pruned root is simply no
-  // longer observed-to / walked.
+  // so it is never disconnected wholesale for one root; instead the pruned
+  // root is unobserved where the engine supports it (below), its host's
+  // scan mark is forgotten for re-insertion, and queued records are drained
+  // through the scan rather than discarded.
   function pruneDisconnectedShadowRoots() {
     for (const root of [...wiredShadowRoots]) {
       let host = null;
@@ -247,9 +274,29 @@
       if (host && host.isConnected === false) {
         wiredShadowRoots.delete(root);
         wiredShadowHosts.delete(root);
-        try { shadowObserver?.takeRecords(); } catch {}
+        // Forget the host's scan mark so a later re-insertion (moved subtree)
+        // is scanned and re-wired instead of skipped as already-scanned.
+        try { scannedNodes.delete(host); } catch {}
+        // Stop observing the pruned root where the engine supports per-target
+        // unobserve (MutationObserver.unobserve, modern Chrome/WebView2;
+        // feature-detected): the shared observer otherwise keeps the
+        // detached root alive and delivering records. Where unavailable the
+        // root stays observed (documented residual, bounded by the shadow
+        // roots ever created) but is no longer wired or walked.
+        try {
+          if (shadowObserver && typeof shadowObserver.unobserve === 'function') shadowObserver.unobserve(root);
+        } catch {}
       }
     }
+    // Drain queued records *through the scan* instead of discarding them:
+    // takeRecords() alone dropped insertions queued before this prune (a new
+    // shadow host that would then never be scanned or wired).
+    try {
+      const queued = shadowObserver?.takeRecords();
+      if (queued && scanForShadowRootsFn) {
+        for (const record of queued) for (const node of record.addedNodes ?? []) scanForShadowRootsFn(node);
+      }
+    } catch {}
   }
 
   function collectAnimations() {
@@ -336,6 +383,9 @@
   // here too, except in the one case the page itself hands the root to `attachShadow`
   // through the wrap).
   let shadowObserver = null;
+  // The scan function, assigned by the observer block below so the prune
+  // path (defined earlier) can drain queued records through it.
+  let scanForShadowRootsFn = null;
   function wireShadowRoot(root) {
     if (!root || typeof root.addEventListener !== 'function' || wiredShadowRoots.has(root)) return;
     wiredShadowRoots.add(root);
@@ -371,12 +421,23 @@
     // open roots (a shadow root inside a shadow root) were never wired. Walk
     // each element's open shadow root as well; observing wired roots (above)
     // covers later insertions inside them.
-    const scannedNodes = new WeakSet();
     const scanForShadowRoots = (node) => {
       const stack = [node];
       while (stack.length) {
         const cur = stack.pop();
-        if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || scannedNodes.has(cur)) continue;
+        if (!cur || (typeof cur !== 'object' && typeof cur !== 'function')) continue;
+        // Shadow check before the scanned-skip: re-inserting a pruned subtree
+        // deletes only its host's scan mark, so nested hosts below it are
+        // still scan-marked; checking (and re-wiring) their shadow roots
+        // first makes the re-insertion rewire the whole subtree. Already
+        // wired roots are left alone (and not re-walked).
+        try {
+          if (cur.shadowRoot && !wiredShadowRoots.has(cur.shadowRoot)) {
+            wireShadowRoot(cur.shadowRoot);
+            stack.push(cur.shadowRoot);
+          }
+        } catch {}
+        if (scannedNodes.has(cur)) continue;
         scannedNodes.add(cur);
         try {
           if (cur.shadowRoot) {
@@ -389,6 +450,7 @@
         } catch {}
       }
     };
+    scanForShadowRootsFn = scanForShadowRoots;
     shadowObserver = new MutationObserver((records) => {
       pruneDisconnectedShadowRoots();
       for (const record of records) for (const node of record.addedNodes ?? []) scanForShadowRoots(node);
@@ -505,7 +567,18 @@
       if (typeof entry.handler === 'function') entry.handler.call(window, ...entry.args);
       else if (typeof entry.handler === 'string') (0, eval)(entry.handler);
     } finally {
-      if (entry.intervalMs !== null && pendingTimers.has(entry.id)) scheduleTimer(entry);
+      if (entry.intervalMs !== null && pendingTimers.has(entry.id)) {
+        // The handler may have rearmed this entry while it ran (rate change
+        // or thaw): that handle is stale now that fireTimer rearms it
+        // itself, and `scheduleTimer`'s guard would suppress this rearm
+        // behind it, leaving the interval on the mid-handler schedule.
+        // Cancel the stale handle before nulling + rearming.
+        if (entry.handle !== null) {
+          realClearTimeout(entry.handle);
+          entry.handle = null;
+        }
+        scheduleTimer(entry);
+      }
     }
   }
   function addTimer(handler, delay, intervalMs, args) {
@@ -593,12 +666,7 @@
       pausedSincePerf = realPerfNow();
       pausedSinceDate = realDateNow();
       freezeTimers();
-      for (const context of masterContexts) {
-        if (context.state === 'closed') {
-          masterContexts.delete(context);
-          masterNodes.delete(context);
-          continue;
-        }
+      for (const context of liveMasterContexts()) {
         if (context.state === 'running') {
           suspendedContexts.add(context);
           context.suspend().catch(() => {});

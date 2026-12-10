@@ -194,11 +194,51 @@ function conditionNumber(value: ConditionValue): number {
   return Number(value);
 }
 
+/** Arithmetic/bitwise on condition operands, using the evaluator's numeric
+ *  coercion (bool encodings normalized). `+` concatenates only when a string
+ *  operand is not numeric/bool-coercible (the JS string case); numeric and
+ *  bool-encoded strings add numerically, matching equality/relational. */
+function applyArithmetic(op: string, lhs: ConditionValue, rhs: ConditionValue): ConditionValue {
+  const a = conditionNumber(lhs);
+  const b = conditionNumber(rhs);
+  switch (op) {
+    case '+':
+      if ((typeof lhs === 'string' || typeof rhs === 'string') && (Number.isNaN(a) || Number.isNaN(b))
+        && lhs !== undefined && lhs !== null && rhs !== undefined && rhs !== null) return String(lhs) + String(rhs);
+      return a + b;
+    case '-': return a - b;
+    case '*': return a * b;
+    case '/': return a / b;
+    case '%': return a % b;
+    case '**': return a ** b;
+    case '&': return a & b;
+    case '|': return a | b;
+    case '^': return a ^ b;
+    case '<<': return a << b;
+    case '>>': return a >> b;
+    case '>>>': return a >>> b;
+    default: return NaN;
+  }
+}
+
+/** Property names a condition actually references, from its tokens (string
+ *  literals are value tokens, never prop references). Used instead of a
+ *  regex over the raw condition string, which matched inside literals. */
+function conditionPropNames(condition: string | undefined): Set<string> {
+  const names = new Set<string>();
+  if (typeof condition !== 'string') return names;
+  const tokens = tokenizeConditionCached(condition);
+  if (!tokens) return names;
+  for (const tok of tokens) if (tok.kind === 'prop') names.add(tok.name);
+  return names;
+}
+
 type ConditionToken =
   | { kind: 'op'; op: string }
-  | { kind: 'not' | 'and' | 'or' | 'lparen' | 'rparen' | 'question' | 'colon' }
+  | { kind: 'arith'; op: string }
+  | { kind: 'not' | 'and' | 'or' | 'lparen' | 'rparen' | 'question' | 'colon' | 'comma' | 'lbracket' | 'rbracket' }
   | { kind: 'prop'; name: string }
-  | { kind: 'member'; member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' }
+  | { kind: 'member'; member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'trim' | 'replace' | 'join' }
   | { kind: 'value'; value: ConditionValue };
 
 /** Tokenization is memoized per condition string: the same conditions are
@@ -230,6 +270,14 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     if (condition.startsWith('==', i) || condition.startsWith('!=', i) || condition.startsWith('>=', i) || condition.startsWith('<=', i)) {
       tokens.push({ kind: 'op', op: condition.slice(i, i + 2) }); i += 2; continue;
     }
+    if (condition.startsWith('>>>', i)) { tokens.push({ kind: 'arith', op: '>>>' }); i += 3; continue; }
+    if (condition.startsWith('**', i) || condition.startsWith('<<', i) || condition.startsWith('>>', i)) {
+      tokens.push({ kind: 'arith', op: condition.slice(i, i + 2) }); i += 2; continue;
+    }
+    if ('&|^~+-*/%'.includes(ch)) { tokens.push({ kind: 'arith', op: ch }); i += 1; continue; }
+    if (ch === ',') { tokens.push({ kind: 'comma' }); i += 1; continue; }
+    if (ch === '[') { tokens.push({ kind: 'lbracket' }); i += 1; continue; }
+    if (ch === ']') { tokens.push({ kind: 'rbracket' }); i += 1; continue; }
     if (ch === '>' || ch === '<') { tokens.push({ kind: 'op', op: ch }); i += 1; continue; }
     if (ch === '!') { tokens.push({ kind: 'not' }); i += 1; continue; }
     if (ch === '(') { tokens.push({ kind: 'lparen' }); i += 1; continue; }
@@ -284,15 +332,15 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     // Numbers support exponent notation, but a digit-led token that continues with
     // identifier characters is an identifier (3d_mode), not a number prefix: the
     // exponent form must end at a non-identifier character to count as a number.
-    const num = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])/.exec(condition.slice(i));
-    if (num) { tokens.push({ kind: 'value', value: Number(num[0]) }); i += num[0].length; continue; }
+    const num = /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?![A-Za-z0-9_])/.exec(condition.slice(i));
+    if (num) { tokens.push({ kind: 'value', value: Number(num[0].replace(/_/g, '')) }); i += num[0].length; continue; }
     // Documented WE text members: `.value.length`, `.value.startsWith(..)`,
     // `.endsWith(..)`, `.includes(..)` — the `.value` is consumed by the
     // word branch below, the member arrives here on the next iteration.
     if (ch === '.') {
-      const member = /^\.\s*(length|startsWith|endsWith|includes|indexOf|split)(?![A-Za-z0-9_])/.exec(condition.slice(i));
+      const member = /^\.\s*(length|startsWith|endsWith|includes|indexOf|split|toLowerCase|trim|replace|join)(?![A-Za-z0-9_])/.exec(condition.slice(i));
       if (member) {
-        tokens.push({ kind: 'member', member: member[1] as 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' });
+        tokens.push({ kind: 'member', member: member[1] as 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'trim' | 'replace' | 'join' });
         i += member[0].length;
         continue;
       }
@@ -345,31 +393,78 @@ export function evaluatePropertyCondition(
   // to whatever operand precedes them (prop, literal, or parenthesized).
   const applyMembers = (base: ConditionValue, depth: number): ConditionValue | typeof PARSE_FAILURE => {
     let value: ConditionValue = base;
-    while (peek()?.kind === 'member') {
-      const member = (peek() as { member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' }).member;
+    for (;;) {
+      // Bracket indexing: `b.value[0]`, `b.value.split(',')[1]`, `arr['length']`.
+      // JS indexing semantics on strings/arrays; a missing/null base indexes
+      // to undefined (never a prototype member: functions are not values here).
+      if (peek()?.kind === 'lbracket') {
+        pos += 1;
+        const index = parseConditionalValue(depth + 1);
+        if (index === PARSE_FAILURE || peek()?.kind !== 'rbracket') return PARSE_FAILURE;
+        pos += 1;
+        if (value === undefined || value === null) { value = undefined; continue; }
+        const indexed: unknown = (value as unknown as Record<string, unknown>)[index as string];
+        value = (typeof indexed === 'string' || typeof indexed === 'number' || typeof indexed === 'boolean' || Array.isArray(indexed))
+          ? indexed as ConditionValue
+          : undefined;
+        continue;
+      }
+      if (peek()?.kind !== 'member') break;
+      const member = (peek() as { member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'trim' | 'replace' | 'join' }).member;
       pos += 1;
       if (member === 'length') {
         value = value === undefined || value === null ? 0 : Array.isArray(value) ? value.length : String(value).length;
         continue;
       }
-      if (peek()?.kind !== 'lparen') return PARSE_FAILURE;
-      pos += 1;
-      // Full value-expression arguments: ternary, logical and comparison
-      // expressions inside the parens, not just a single operand.
-      const arg = parseConditionalValue(depth + 1);
-      if (arg === PARSE_FAILURE || peek()?.kind !== 'rparen') return PARSE_FAILURE;
-      pos += 1;
-      const haystack = value === undefined || value === null ? '' : String(value);
-      const needle = arg === undefined || arg === null ? '' : String(arg);
-      if (Array.isArray(value) && (member === 'indexOf' || member === 'includes')) {
-        value = member === 'indexOf' ? value.indexOf(needle) : value.includes(needle);
+      // Zero-argument text members may be written with or without parens.
+      const optionalParens = member === 'toLowerCase' || member === 'trim';
+      if (peek()?.kind !== 'lparen') {
+        if (!optionalParens) return PARSE_FAILURE;
+        const haystack0 = value === undefined || value === null ? '' : String(value);
+        value = member === 'toLowerCase' ? haystack0.toLowerCase() : haystack0.trim();
         continue;
       }
-      value = member === 'startsWith' ? haystack.startsWith(needle)
-        : member === 'endsWith' ? haystack.endsWith(needle)
-          : member === 'indexOf' ? haystack.indexOf(needle)
-            : member === 'split' ? haystack.split(needle)
-              : haystack.includes(needle);
+      pos += 1;
+      // Multi-argument calls: full value expressions separated by commas
+      // (ternary/logical/comparison inside each argument). Zero args allowed.
+      const args: ConditionValue[] = [];
+      if (peek()?.kind === 'rparen') {
+        pos += 1;
+      } else {
+        for (;;) {
+          const arg = parseConditionalValue(depth + 1);
+          if (arg === PARSE_FAILURE) return PARSE_FAILURE;
+          args.push(arg);
+          if (peek()?.kind === 'comma') { pos += 1; continue; }
+          if (peek()?.kind === 'rparen') { pos += 1; break; }
+          return PARSE_FAILURE;
+        }
+      }
+      // JS argument coercion for string methods: a missing/null argument
+      // coerces to "undefined"/"null" (String(undefined)), NOT to ''. A
+      // missing argument altogether (startsWith()) likewise passes undefined.
+      const jsArg = (i: number): string => String(args[i]);
+      const numArg = (i: number): number | undefined => (i >= args.length || args[i] === undefined ? undefined : Number(args[i]));
+      if (member === 'join') {
+        if (!Array.isArray(value)) return PARSE_FAILURE;
+        value = value.join(args[0] === undefined ? undefined : jsArg(0));
+        continue;
+      }
+      if (Array.isArray(value) && (member === 'indexOf' || member === 'includes')) {
+        value = member === 'indexOf'
+          ? value.indexOf(args[0] as unknown as string, numArg(1))
+          : value.includes(args[0] as unknown as string, numArg(1));
+        continue;
+      }
+      const haystack = value === undefined || value === null ? '' : String(value);
+      value = member === 'startsWith' ? haystack.startsWith(jsArg(0), numArg(1))
+        : member === 'endsWith' ? haystack.endsWith(jsArg(0), numArg(1))
+          : member === 'indexOf' ? haystack.indexOf(jsArg(0), numArg(1))
+            : member === 'split' ? haystack.split(args[0] as unknown as string, numArg(1))
+              : member === 'replace' ? haystack.replace(jsArg(0), jsArg(1))
+                : member === 'toLowerCase' ? haystack.toLowerCase()
+                  : member === 'trim' ? haystack.trim()
+                    : haystack.includes(jsArg(0), numArg(1));
     }
     return value;
   };
@@ -381,6 +476,13 @@ export function evaluatePropertyCondition(
       pos += 1;
       const inner = parseOperand(depth + 1);
       return inner === PARSE_FAILURE ? PARSE_FAILURE : !conditionTruthy(inner);
+    }
+    if (tok.kind === 'arith' && (tok.op === '-' || tok.op === '+' || tok.op === '~')) {
+      pos += 1;
+      const inner = parseOperand(depth + 1);
+      if (inner === PARSE_FAILURE) return PARSE_FAILURE;
+      const n = conditionNumber(inner);
+      return tok.op === '-' ? -n : tok.op === '+' ? n : ~n;
     }
     if (tok.kind === 'lparen') {
       const saved = pos;
@@ -408,8 +510,42 @@ export function evaluatePropertyCondition(
     pos += 1;
     return applyMembers(tok.value, depth);
   };
+  // Arithmetic/bitwise precedence (loosest last): ** (right-assoc), then
+  // * / %, + -, shifts, &, ^, |. Comparison operands are these expressions,
+  // so `a.value + 1 == 2` and `a.value * 2 > 3` parse as values, while a
+  // bare arithmetic expression booleanizes at the primary level as before.
+  type ArithParseFn = (depth?: number) => ConditionValue | typeof PARSE_FAILURE;
+  const parsePower: ArithParseFn = (depth = 0) => {
+    const left = parseOperand(depth);
+    if (left === PARSE_FAILURE) return PARSE_FAILURE;
+    if (peek()?.kind === 'arith' && (peek() as { op: string }).op === '**') {
+      pos += 1;
+      const right = parsePower(depth);
+      if (right === PARSE_FAILURE) return PARSE_FAILURE;
+      return applyArithmetic('**', left, right);
+    }
+    return left;
+  };
+  const arithLevel = (next: ArithParseFn, ops: string[]): ArithParseFn => (depth = 0) => {
+    let lhs: ConditionValue | typeof PARSE_FAILURE = next(depth);
+    if (lhs === PARSE_FAILURE) return PARSE_FAILURE;
+    while (peek()?.kind === 'arith' && ops.includes((peek() as { op: string }).op)) {
+      const op = (peek() as { op: string }).op;
+      pos += 1;
+      const rhs = next(depth);
+      if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
+      lhs = applyArithmetic(op, lhs, rhs);
+    }
+    return lhs;
+  };
+  const parseMultiplicative = arithLevel(parsePower, ['*', '/', '%']);
+  const parseAdditive = arithLevel(parseMultiplicative, ['+', '-']);
+  const parseShift = arithLevel(parseAdditive, ['<<', '>>', '>>>']);
+  const parseBitwiseAnd = arithLevel(parseShift, ['&']);
+  const parseBitwiseXor = arithLevel(parseBitwiseAnd, ['^']);
+  const parseBitwiseOrValue = arithLevel(parseBitwiseXor, ['|']);
   const parsePrimaryInternal = (depth = 0, asValue = false): ConditionValue | typeof PARSE_FAILURE => {
-    const first = parseOperand(depth);
+    const first = parseBitwiseOrValue(depth);
     if (first === PARSE_FAILURE) return PARSE_FAILURE;
     // Chained comparisons associate left: a < b < c is ((a < b) < c), with the
     // boolean result feeding the next comparison — instead of leaving the
@@ -419,7 +555,7 @@ export function evaluatePropertyCondition(
     while (peek()?.kind === 'op') {
       const op = (peek() as { op: string }).op;
       pos += 1;
-      const rhs = parseOperand(depth);
+      const rhs = parseBitwiseOrValue(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       if (op === '==') lhs = conditionEquals(lhs, rhs);
       else if (op === '!=') lhs = !conditionEquals(lhs, rhs);
@@ -705,10 +841,10 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
           if (propType === 'group') {
             activeGroupVisible = isVisible;
-            activeGroupRefs = new Set(sortedProperties.filter((p) =>
-              typeof prop.condition === 'string'
-              && new RegExp(`(^|[^A-Za-z0-9_])${p.key.replace(/[^A-Za-z0-9_]/g, '\\$&')}(?![A-Za-z0-9_])`).test(prop.condition),
-            ).map((p) => p.key));
+            // Token-based: a key named inside a string literal in the group
+            // condition is a value token, not a reference to that property.
+            const groupRefs = conditionPropNames(typeof prop.condition === 'string' ? prop.condition : undefined);
+            activeGroupRefs = new Set(sortedProperties.filter((p) => groupRefs.has(p.key)).map((p) => p.key));
             if (!isVisible) return null;
             return (
               <div key={prop.key} className="property-group">
@@ -836,6 +972,17 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                 >
                   {currentVal ? String(currentVal).split(/[\\/]/).pop() : 'Choose File...'}
                 </button>
+              </div>
+            );
+          }
+
+          // Only genuine text inputs are editable here. `image` and every
+          // other layout/unknown type are display-only static text — never
+          // a textbox a user could type an arbitrary value into.
+          if (propType !== 'text' && propType !== 'textinput') {
+            return (
+              <div key={prop.key} className="property-group">
+                {label}
               </div>
             );
           }

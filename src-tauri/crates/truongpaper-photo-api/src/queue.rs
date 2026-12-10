@@ -231,6 +231,9 @@ async fn sweep_kept_files(
                 delete.insert(id.clone());
                 continue;
             }
+            let aged_out = modified
+                .and_then(|m| SystemTime::now().duration_since(m).ok())
+                .is_some_and(|age| age > KEPT_ORPHAN_MAX_AGE);
             match &row {
                 // Filtered out: only decidable when a cached row carries the metadata.
                 Some(row) => {
@@ -243,6 +246,12 @@ async fn sweep_kept_files(
                             && !valid_slugs.iter().any(|s| s == &row.album_slug));
                     if filtered_out {
                         delete.insert(id.clone());
+                    } else if !row.file_present || aged_out {
+                        // Evicted rows (`file_present = 0`) and aged kept
+                        // copies are reconciled too. Per-FILE: only this
+                        // sibling goes, so a young kept copy of the same
+                        // photo survives an aged sibling's sweep.
+                        delete_paths.insert(path.clone());
                     }
                 }
                 // No row: nothing can match the filter and no favorite flag
@@ -250,12 +259,11 @@ async fn sweep_kept_files(
                 // only past the age bound and only off-screen: a young kept
                 // copy may still be the sole copy awaiting its retry, and an
                 // on-screen photo's kept copy backs what is displayed.
+                // Per-FILE: only aged siblings are deleted; young or
+                // unknown-age (`modified` unavailable) siblings are kept.
                 None => {
-                    let aged_out = modified
-                        .and_then(|m| SystemTime::now().duration_since(m).ok())
-                        .is_some_and(|age| age > KEPT_ORPHAN_MAX_AGE);
                     if aged_out && !currently_displayed_ids.contains(id) {
-                        delete.insert(id.clone());
+                        delete_paths.insert(path.clone());
                     }
                 }
             }
@@ -1037,7 +1045,9 @@ async fn download_and_cache_photo<T: PhotoTransport>(
             match tokio::fs::rename(candidate, &final_path).await {
                 Ok(()) => {
                     reused_kept = true;
-                    did_download = true;
+                    // Kept-reuse is not a network fetch: `did_download` stays
+                    // false so the success/failure charge sites below never
+                    // count it against the per-refill or daily download budget.
                     // Replacement secured at the final path: unverified/duplicate
                     // kept copies may now go (the promoted copy is the final).
                     for stale in stale_kept.drain(..) {
@@ -1215,10 +1225,10 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                     // counter + daily record) exactly as on success — the
                     // network bytes are gone either way, and not charging
                     // would let repeated local failures blow past
-                    // `max_downloads`/the daily limit. Kept-reuse failures
-                    // (the two earlier LocalFailure returns, where
-                    // `did_download` is false) spend nothing and charge
-                    // nothing; the eventual reuse success charges there.
+                    // `max_downloads`/the daily limit. Kept-reuse (where
+                    // `did_download` is false) spends no network bytes and
+                    // charges nothing, on failure or on the eventual
+                    // reuse success.
                     if did_download {
                         *downloads += 1;
                         if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
@@ -1756,7 +1766,10 @@ mod tests {
             0,
             "kept replacement must be promoted, not re-downloaded"
         );
-        assert_eq!(downloads, 1);
+        assert_eq!(
+            downloads, 0,
+            "kept reuse spends no network fetch and must not charge the download budget"
+        );
         assert_eq!(std::fs::read(photos_dir.join("kept1.jpg")).unwrap(), jpeg);
         assert!(!kept_part_path(&photos_dir, "kept1").exists());
         // The sweep must not delete a kept replacement either (other-photo case covered

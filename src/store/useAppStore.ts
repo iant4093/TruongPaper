@@ -388,6 +388,8 @@ export const useAppStore = create<AppState>((set, get) => {
   let previewRequest = 0;
   /** Bumped whenever photoStatus is published (fetch or event), so stale fetches drop out. */
   let photoStatusSeq = 0;
+  /** Latest `fetchPublicCatalog` start seq: a stale resolve must not overwrite a newer catalog. */
+  let catalogSeq = 0;
   /** Bumped by every fresh live snapshot/event that makes an in-flight `refreshLive` stale. */
   let refreshLiveSeq = 0;
   /** Bumped by every `loadAll`; an older full load landing after a newer one is dropped. */
@@ -402,6 +404,15 @@ export const useAppStore = create<AppState>((set, get) => {
    * the still-empty pre-load state and invalidate that refresh).
    */
   let liveMonitorsLandedSeq = 0;
+  /** Per-monitor landed seqs: `applyMonitorSource`'s list fetch is stale only when
+   *  THIS display landed during its flight — a landing on another display must not
+   *  discard this display's own apply result. Bumped at every monitors landing. */
+  const monitorsLandedSeqByMonitor = new Map<string, number>();
+  const bumpMonitorsLanded = (monitorIds: Iterable<string>) => {
+    for (const id of monitorIds) {
+      monitorsLandedSeqByMonitor.set(id, (monitorsLandedSeqByMonitor.get(id) ?? 0) + 1);
+    }
+  };
   let livePhotoLandedSeq = 0;
   let liveWallpapersLandedSeq = 0;
   /** Wallpaper ids deleted through `deleteWallpaper`: a download-completion landing
@@ -679,7 +690,11 @@ export const useAppStore = create<AppState>((set, get) => {
     const dropped = new Set(
       state.playlists.map((p) => p.playlistId).filter((id) => !playlists.some((p) => p.playlistId === id)),
     );
+    // Presets cascade-delete with the wallpaper backend-side (same transaction);
+    // mirror that locally instead of leaving orphaned presets behind.
+    const { [wallpaperId]: _deletedPresets, ...presetsByWallpaper } = state.presetsByWallpaper;
     return {
+      presetsByWallpaper,
       wallpapers,
       selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId)
         ? state.selectedWallpaperId
@@ -771,21 +786,26 @@ export const useAppStore = create<AppState>((set, get) => {
   };
 
   /**
-   * A `refreshLive` that started during a `loadAll` flight must still land after it:
-   * the landing snapshot preserves it by not bumping its seq, but an event landing
-   * during the same flight bumps `refreshLiveSeq` and would drop it — and the snapshot
-   * (read before the event) cannot stand in for it either. When the in-flight refresh
-   * was invalidated that way (started after `sinceSeq`, still pending, seq moved past
-   * it), re-run it so exactly one of them provides the post-flight data.
+   * A `refreshLive` invalidated by an event landing must still land after the
+   * in-progress `loadAll`: the landing snapshot preserves a during-flight refresh
+   * by not bumping its seq, but an event landing during the same flight bumps
+   * `refreshLiveSeq` and would drop it — and the snapshot (read before the event)
+   * cannot stand in for it either. Re-run it so exactly one of them provides the
+   * post-flight data. The invalidated seq is tracked independently of any load's
+   * start epoch: ANY invalidated refresh that no newer refresh has landed since
+   * qualifies, whenever it started. (Steady-state invalidations with no load in
+   * flight are relaunched directly at settle; see `refreshLive`.)
    */
-  const relaunchInvalidatedRefreshLive = (sinceSeq: number) => {
-    const inFlightInvalidated = refreshLiveInFlightSeq > sinceSeq && refreshLiveSeq !== refreshLiveInFlightSeq;
+  const relaunchInvalidatedRefreshLive = () => {
+    const inFlightInvalidated = refreshLiveInFlightSeq !== 0
+      && refreshLiveSeq !== refreshLiveInFlightSeq
+      && refreshLiveInFlightSeq > landedRefreshLiveSeq;
     // A refresh invalidated during this load may already have settled dropped (its
     // settle cleared the in-flight slot) before the load lands: the recorded seq
     // still makes that recognisable, unless a newer refresh already landed or a
     // current (`refreshLiveSeq`-matching) refresh is still in flight to land it.
-    const settledInvalidated = invalidatedRefreshLiveSeq > sinceSeq
-      && invalidatedRefreshLiveSeq > landedRefreshLiveSeq
+    const settledInvalidated = invalidatedRefreshLiveSeq > landedRefreshLiveSeq
+      && invalidatedRefreshLiveSeq !== 0
       && !(refreshLiveInFlightSeq !== 0 && refreshLiveSeq === refreshLiveInFlightSeq);
     if (inFlightInvalidated || settledInvalidated) {
       invalidatedRefreshLiveSeq = 0;
@@ -853,14 +873,17 @@ export const useAppStore = create<AppState>((set, get) => {
         });
         // Landed-data epochs: this landing is fresher than any list fetch that
         // started before it (e.g. download completion), so those stale checks fire.
+        // Per-monitor: only the displays this snapshot actually landed (not the
+        // ones kept live) count as landed for in-flight per-display fetches.
         liveMonitorsLandedSeq += 1;
+        if (!monitorsStale) bumpMonitorsLanded(monitors.map((m) => m.monitorId));
         liveWallpapersLandedSeq += 1;
         // Invalidate only live fetches that started *before* this load: a refresh
         // that started during the flight is fresher than this snapshot and may land
         // after it, so bumping unconditionally would drop the only copy of its data.
         if (photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
         if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
-        relaunchInvalidatedRefreshLive(startLiveSeq);
+        relaunchInvalidatedRefreshLive();
         return;
       }
       // Optional slices fail soft: one command's error must not wipe the state it already has.
@@ -927,13 +950,16 @@ export const useAppStore = create<AppState>((set, get) => {
       });
       // Landed-data epochs: this landing is fresher than any list fetch that
       // started before it (e.g. download completion), so those stale checks fire.
+      // Per-monitor: only the displays this snapshot actually landed (not the
+      // ones kept live) count as landed for in-flight per-display fetches.
       liveMonitorsLandedSeq += 1;
+      if (!monitorsStale) bumpMonitorsLanded(monitors.map((m) => m.monitorId));
       liveWallpapersLandedSeq += 1;
       // This snapshot supersedes live fetches that started before it; one that
       // started during the flight may still land after (and fresher).
       if (photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
       if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
-      relaunchInvalidatedRefreshLive(startLiveSeq);
+      relaunchInvalidatedRefreshLive();
       if (savedAlbums) void migrateLegacyLists(savedAlbums);
   };
 
@@ -1132,6 +1158,7 @@ export const useAppStore = create<AppState>((set, get) => {
         landedRefreshLiveSeq = Math.max(landedRefreshLiveSeq, seq);
         photoStatusSeq += 1;
         liveMonitorsLandedSeq += 1;
+        bumpMonitorsLanded(monitors.map((m) => m.monitorId));
         livePhotoLandedSeq += 1;
         set((state) => ({
           photoStatus,
@@ -1150,6 +1177,18 @@ export const useAppStore = create<AppState>((set, get) => {
         // slot is gone by then. A throw with a moved seq is likewise a dropped refresh.
         if (seq !== refreshLiveSeq) invalidatedRefreshLiveSeq = Math.max(invalidatedRefreshLiveSeq, seq);
         if (refreshLiveInFlightSeq === seq) refreshLiveInFlightSeq = 0;
+        // Steady state (no load landing coming to rescue it): an event invalidated
+        // this refresh and it settled dropped, so its snapshot would simply be
+        // lost. Relaunch immediately — unless a newer refresh is in flight or has
+        // already landed since, which provides the data instead. (During a load
+        // flight the relaunched refresh is fresher than the load snapshot and may
+        // land before it; the load's landed-epoch guards keep the live slices.)
+        if (seq !== refreshLiveSeq
+          && refreshLiveInFlightSeq === 0
+          && invalidatedRefreshLiveSeq > landedRefreshLiveSeq) {
+          invalidatedRefreshLiveSeq = 0;
+          void get().refreshLive().catch(() => {});
+        }
       }
     },
 
@@ -1176,6 +1215,7 @@ export const useAppStore = create<AppState>((set, get) => {
             photoStatusSeq += 1;
             refreshLiveSeq += 1;
             liveMonitorsLandedSeq += 1;
+            bumpMonitorsLanded([monitorId]);
             livePhotoLandedSeq += 1;
             if (wallpaper && !(get().wallpapers.some((w) => w.wallpaperId === wallpaper.wallpaperId) && hasPendingWrites(wallpaper.wallpaperId))) {
               liveWallpapersLandedSeq += 1;
@@ -1280,11 +1320,16 @@ export const useAppStore = create<AppState>((set, get) => {
           updateDisplay(() => { settingsLandedSeq += 1; set({ settings: payload }); });
         }),
         listen<PlaybackPauseChanged>('playback://pause-changed', ({ payload }) => {
-          updateDisplay(() => { refreshLiveSeq += 1; liveMonitorsLandedSeq += 1; set((state) => ({
-            monitors: state.monitors.map((monitor) => payload.monitorId === null || monitor.monitorId === payload.monitorId
-              ? { ...monitor, userPaused: payload.paused }
-              : monitor),
-          })); });
+          updateDisplay(() => {
+            refreshLiveSeq += 1;
+            liveMonitorsLandedSeq += 1;
+            bumpMonitorsLanded(payload.monitorId === null ? get().monitors.map((m) => m.monitorId) : [payload.monitorId]);
+            set((state) => ({
+              monitors: state.monitors.map((monitor) => payload.monitorId === null || monitor.monitorId === payload.monitorId
+                ? { ...monitor, userPaused: payload.paused }
+                : monitor),
+            }));
+          });
         }),
 
         listen<SteamDownloadProgress>('steam-download://progress', (event) => {
@@ -1425,8 +1470,12 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     fetchPublicCatalog: async () => {
+      const seq = ++catalogSeq;
       const publicCatalog = await invoke<PublicCatalogAlbum[]>('photo_fetch_public_catalog');
-      set({ publicCatalog });
+      // A newer fetch started meanwhile: its (later) resolve owns the catalog;
+      // this stale snapshot must not overwrite it. The caller still gets the
+      // value it fetched.
+      if (seq === catalogSeq) set({ publicCatalog });
       return publicCatalog;
     },
 
@@ -1575,15 +1624,34 @@ export const useAppStore = create<AppState>((set, get) => {
         await invoke('library_delete_wallpaper', { wallpaperId });
       } catch (error) {
         // The library entry can be gone even when its files could not be deleted (locked on
-        // Windows), and the backend has already scrubbed playlists/monitors by then:
-        // reload the list so no card is left that cannot be removed again, preserve
-        // unrelated items whose own writes are still pending, and mirror the same
+        // Windows), and the backend has already scrubbed playlists/monitors by then —
+        // but only for post-row failures (see the `rowGone` check below): reload the
+        // list so no card is left that cannot be removed again, preserve unrelated
+        // items whose own writes are still pending, and mirror the same
         // playlist/monitor scrub locally so no stale references survive either.
         const pendingWrites = capturePendingWrites(get().wallpapers);
         const startWallpapersLandedSeq = liveWallpapersLandedSeq;
         const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
         const tombstonesAtStart = new Set(deletedWallpaperTombstones);
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
+        // Backend `library_delete_wallpaper` ordering: pre-row aborts (row not in
+        // the library, tombstone/owner-token writes, the row delete itself failing
+        // with tombstone rollback) leave EVERYTHING intact — no playlist/monitor
+        // scrub has happened. Only post-row failures (file removal:
+        // "Removed from library but deleting files …") come after the row delete
+        // and its scrub. So scrub locally only when the row's deletion is
+        // confirmed: the re-list no longer contains it, or, when the re-list
+        // itself failed, the post-row error wording.
+        const rowGone = listed !== null
+          ? !listed.some((w) => w.wallpaperId === wallpaperId)
+          : errorMessage(error).startsWith('Removed from library but');
+        if (!rowGone) {
+          // Row still there: leave local state intact. When the re-list confirmed
+          // the row's presence, drop this attempt's tombstone so later landings
+          // are not blocked by a delete that never happened.
+          if (listed !== null) deletedWallpaperTombstones.delete(wallpaperId);
+          throw error;
+        }
         // Wallpaper/monitor data that landed while this re-list was in flight is
         // fresher than the snapshot: the wholesale merge must not land over it
         // (it would drop items added during the flight and resurrect deleted
@@ -1593,7 +1661,9 @@ export const useAppStore = create<AppState>((set, get) => {
         // The scrub below rewrites monitors/playlists locally, so it is a
         // monitors landing for any snapshot still in flight.
         liveMonitorsLandedSeq += 1;
+        bumpMonitorsLanded(get().monitors.map((m) => m.monitorId));
         playlistsSeq += 1;
+        presetsSeq += 1;
         set((state) => {
           if (!listed) return scrubDeletedWallpaper(state, wallpaperId);
           if (!stale) {
@@ -1620,7 +1690,9 @@ export const useAppStore = create<AppState>((set, get) => {
       // The scrub rewrites monitors locally (fallback displays), so a list
       // snapshot still in flight must see this as a monitors landing.
       liveMonitorsLandedSeq += 1;
+      bumpMonitorsLanded(get().monitors.map((m) => m.monitorId));
       playlistsSeq += 1;
+      presetsSeq += 1;
       set((state) => scrubDeletedWallpaper(state, wallpaperId));
     },
 
@@ -1664,8 +1736,22 @@ export const useAppStore = create<AppState>((set, get) => {
     }),
 
     deletePlaylist: async (playlistId) => {
-      await invoke('playlist_delete', { playlistId });
+      let deleteError: unknown = null;
+      try {
+        await invoke('playlist_delete', { playlistId });
+      } catch (error) {
+        // Backend `playlist_delete` deletes the row (and the persisted Photo-API
+        // fallback) BEFORE refreshing each affected display; a refresh failure
+        // after that surfaces as "Playlist deleted, but …" with the row already
+        // gone. Only then run the local repair below and surface the error after
+        // it; pre-row aborts (updater gate, DB errors) leave local state intact.
+        if (!errorMessage(error).startsWith('Playlist deleted, but')) throw error;
+        deleteError = error;
+      }
       playlistsSeq += 1;
+      bumpMonitorsLanded(get().monitors
+        .filter((m) => m.activeSource?.kind === 'playlist' && m.activeSource.playlistId === playlistId)
+        .map((m) => m.monitorId));
       set((state) => ({
         playlists: state.playlists.filter((p) => p.playlistId !== playlistId),
         // Deleting the selected playlist clears the selection instead of leaving it stale.
@@ -1688,14 +1774,19 @@ export const useAppStore = create<AppState>((set, get) => {
         // event, a refresh) is fresher than this snapshot: landing it would
         // revert that display, so skip the reload entirely. Otherwise this
         // landing bumps the epoch so snapshots started before it go stale.
-        if (liveMonitorsLandedSeq !== startMonitorsLandedSeq) return;
-        liveMonitorsLandedSeq += 1;
-        set((state) => ({
-          // Local paused state and any unsent volume debounce win over this reload.
-          monitors: mergeLiveMonitors(state.monitors, monitors, true, pendingVolumes, pendingVolumeSeq),
-          policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
-        }));
+        if (liveMonitorsLandedSeq === startMonitorsLandedSeq) {
+          liveMonitorsLandedSeq += 1;
+          bumpMonitorsLanded(monitors.map((m) => m.monitorId));
+          set((state) => ({
+            // Local paused state and any unsent volume debounce win over this reload.
+            monitors: mergeLiveMonitors(state.monitors, monitors, true, pendingVolumes, pendingVolumeSeq),
+            policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
+          }));
+        }
       } catch { /* the next refresh will catch up */ }
+      // The row was deleted but a display refresh failed backend-side: the local
+      // repair above has landed, now surface the original error.
+      if (deleteError) throw deleteError;
     },
 
     exportBackup: async (path) => {
@@ -1866,21 +1957,21 @@ export const useAppStore = create<AppState>((set, get) => {
       const showList = async () => {
         const pendingVolumes = pendingVolumeMonitorIds();
         const pendingVolumeSeq = wallpaperWrites.scheduleGeneration();
-        const startMonitorsLandedSeq = liveMonitorsLandedSeq;
+        const startMonitorLandedSeq = monitorsLandedSeqByMonitor.get(monitorId) ?? 0;
         const monitors = await invoke<MonitorInfo[]>('monitors_list');
         // An older apply on *this* display can finish after a newer one; its display
         // list would be stale for it. Applies on other displays use their own counter
         // and must not discard this list.
         if (applySeqByMonitor.get(monitorId) !== seq) return;
-        // Any monitors landing during this fetch (a changed event for this
-        // display, a refresh, another apply) is fresher than this snapshot for
-        // the entry below: landing the snapshot would revert that display to
-        // its pre-landing source. Global epoch check (rather than per-monitor)
-        // — the fresher landing already updated local state, and the next
-        // refresh reconciles anything it did not carry.
-        if (liveMonitorsLandedSeq !== startMonitorsLandedSeq) return;
+        // A landing for THIS display during this fetch (a changed event for it, a
+        // refresh covering it, another apply) is fresher than this snapshot for
+        // the entry below: landing the snapshot would revert that display to its
+        // pre-landing source. Landings on OTHER displays must not discard this
+        // apply's own result — the merge below is single-entry, so they stand.
+        if ((monitorsLandedSeqByMonitor.get(monitorId) ?? 0) !== startMonitorLandedSeq) return;
         // This monitor landing is fresher than any list fetch started before it.
         liveMonitorsLandedSeq += 1;
+        bumpMonitorsLanded([monitorId]);
         // Merge per-monitor: only the entry for the display this apply touched is
         // replaced from the fetched list. Landing the whole list would overwrite a
         // newer apply on another display that landed while this fetch was in flight.

@@ -993,6 +993,14 @@ fn widening_rhs_width_depth(
             return Some(swizzle.chars().count().min(4));
         }
     }
+    // Binary-operand width inference runs *before* the trailing-swizzle
+    // heuristic below: a binary RHS ending in a swizzled operand
+    // (`vec4(tmp.xyz, 1.0) + t.xyz`) takes its width from its widest
+    // operand, not from the trailing swizzle an inner operand happens to
+    // end with.
+    if let Some(w) = binary_operand_width(rhs, var_name, widths, recursion_depth) {
+        return Some(w);
+    }
     // A trailing swizzle on a call/index/paren (`getPos().xyz`, `arr[i].xy`): the swizzle
     // is the last thing in the RHS, so its length is the width (a call result has no
     // declared width to look up).
@@ -1395,12 +1403,43 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
         return frag_src.to_string();
     }
 
-    let replaced = frag_src
-        .replace("v_TexCoord + CAST2(", "v_TexCoord.xy + CAST2(")
-        .replace("v_TexCoord - CAST2(", "v_TexCoord.xy - CAST2(")
-        .replace("v_TexCoord * CAST2(", "v_TexCoord.xy * CAST2(")
-        .replace("v_TexCoord + vec2(", "v_TexCoord.xy + vec2(")
-        .replace("v_TexCoord - vec2(", "v_TexCoord.xy - vec2(");
+    // Preseeded `.xy` rewrites, exempt inside `textureProj`/`textureLodProj`
+    // (their UV argument is a vec4 projected coordinate: truncating the
+    // texcoord operand to `.xy` would drop the divisor, exactly like the
+    // arithmetic path in `truncate_arithmetic_texcoord`).
+    const PRESEEDED: &[(&str, &str)] = &[
+        ("v_TexCoord + CAST2(", "v_TexCoord.xy + CAST2("),
+        ("v_TexCoord - CAST2(", "v_TexCoord.xy - CAST2("),
+        ("v_TexCoord * CAST2(", "v_TexCoord.xy * CAST2("),
+        ("v_TexCoord + vec2(", "v_TexCoord.xy + vec2("),
+        ("v_TexCoord - vec2(", "v_TexCoord.xy - vec2("),
+    ];
+    let replaced = {
+        let mut out = String::with_capacity(frag_src.len() + 16);
+        let mut pos = 0usize;
+        loop {
+            let next = PRESEEDED
+                .iter()
+                .filter_map(|(from, to)| {
+                    frag_src[pos..]
+                        .find(from)
+                        .map(|rel| (pos + rel, *from, *to))
+                })
+                .min_by_key(|(at, _, _)| *at);
+            let Some((at, from, to)) = next else {
+                out.push_str(&frag_src[pos..]);
+                break;
+            };
+            out.push_str(&frag_src[pos..at]);
+            let proj = matches!(
+                inside_sample_call(&frag_src[..at]).as_deref(),
+                Some("textureProj" | "textureLodProj")
+            );
+            out.push_str(if proj { from } else { to });
+            pos = at + from.len();
+        }
+        out
+    };
     truncate_arithmetic_texcoord(&replaced)
 }
 
@@ -1510,6 +1549,7 @@ fn declared_function_param_widths(src: &str) -> HashMap<String, Vec<Vec<usize>>>
             let mut widths: Vec<usize> = Vec::new();
             let mut inherited: Option<usize> = None;
             let mut declared_like = true;
+            let mut declared_param_seen = false;
             for segment in split_top_level_commas(&code[i + 1..close]) {
                 let clause = segment.split(';').next().unwrap_or(segment).trim();
                 if clause.is_empty() {
@@ -1529,9 +1569,37 @@ fn declared_function_param_widths(src: &str) -> HashMap<String, Vec<Vec<usize>>>
                     break;
                 }
                 let first = rest.split_whitespace().next().unwrap_or("");
+                // Unknown parameter types (`sampler2D tex`, a struct type,
+                // `...`): skip *that* parameter with a width-0 placeholder
+                // (argument indexes of the remaining parameters stay put,
+                // and width resolution ignores 0) instead of discarding the
+                // whole signature. A segment is an unknown-type parameter
+                // when it is two identifier tokens (`Custom name`); call
+                // arguments never look like that, so they still reject.
+                let unknown_type_param = if clause == "..." {
+                    true
+                } else if is_ident(first) {
+                    rest.split_whitespace()
+                        .nth(1)
+                        .map(|second| {
+                            second
+                                .split(['[', '=', '('])
+                                .next()
+                                .unwrap_or("")
+                                .trim_end_matches(',')
+                        })
+                        .is_some_and(is_ident)
+                } else {
+                    false
+                };
                 if let Some(w) = type_width(first) {
                     inherited = Some(w);
+                    declared_param_seen = true;
                     widths.push(w);
+                } else if unknown_type_param {
+                    inherited = Some(0);
+                    declared_param_seen = true;
+                    widths.push(0);
                 } else if let Some(w) = inherited {
                     // Grouped continuation (`vec3 a, b`): a bare declarator
                     // name (no call before any `=`/`[`).
@@ -1547,7 +1615,7 @@ fn declared_function_param_widths(src: &str) -> HashMap<String, Vec<Vec<usize>>>
                     break;
                 }
             }
-            if declared_like && !widths.is_empty() {
+            if declared_like && declared_param_seen && !widths.is_empty() {
                 // Keep every overload (prototype + definition of the same
                 // signature dedupes); resolution by arity happens at the
                 // call site, so a later overload is not shadowed by the first.
@@ -1965,12 +2033,34 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                         }
                         innermost_call_total_args(&probe, so_far.len() + NAME.len())
                     };
+                    // Exact-width match wins over the first same-arity
+                    // overload: HLSL overload resolution picks the parameter
+                    // whose width equals the argument's (the texcoord's
+                    // declared width) over a truncating conversion.
+                    let src_width = tex_widths.get(NAME).copied();
                     let mut width: Option<usize> = None;
                     if let Some(n) = total {
-                        width = overloads
-                            .iter()
-                            .find(|ws| ws.len() == n)
-                            .and_then(|ws| width_at(ws));
+                        let candidates: Vec<&Vec<usize>> =
+                            overloads.iter().filter(|ws| ws.len() == n).collect();
+                        let chosen = src_width
+                            .and_then(|sw| {
+                                candidates
+                                    .iter()
+                                    .find(|ws| ws.get(arg_idx).copied() == Some(sw))
+                                    .copied()
+                            })
+                            .or_else(|| candidates.first().copied());
+                        width = chosen.and_then(|ws| width_at(ws));
+                    }
+                    if width.is_none()
+                        && total.is_none()
+                        && src_width.is_some_and(|sw| {
+                            overloads
+                                .iter()
+                                .any(|ws| ws.get(arg_idx).copied() == Some(sw))
+                        })
+                    {
+                        width = src_width;
                     }
                     if width.is_none() && total.is_none() {
                         if overloads.len() == 1 {
@@ -1987,10 +2077,13 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                             }
                         }
                     }
-                    width.map(|w| match w {
-                        1 => ".x",
-                        2 => ".xy",
-                        _ => ".xyz",
+                    width.and_then(|w| match w {
+                        1 => Some(".x"),
+                        2 => Some(".xy"),
+                        3 => Some(".xyz"),
+                        // Exact vec4 parameter: no truncation (the old `_`
+                        // arm wrongly mapped width 4 to `.xyz`).
+                        _ => None,
                     })
                 })
             } else {
@@ -2033,7 +2126,12 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                     }
                 }
             }
-            let arithmetic_swizzle: Option<&str> = if sampled {
+            // `textureProj`/`textureLodProj` arithmetic is exempt too: the
+            // projected UV stays vec4 even beside a vec2 operand (the
+            // preseeded rewrite above and `sampled` already honour this).
+            let arithmetic_swizzle: Option<&str> = if proj_sampled {
+                None
+            } else if sampled {
                 Some(".xy")
             } else if !other_widths.is_empty() {
                 if other_widths.contains(&2) {
@@ -2053,7 +2151,9 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             let arithmetic = arithmetic_swizzle.is_some() || sampled || helper_swizzle.is_some();
             consumed.push_str(before);
             consumed.push_str(NAME);
-            if word_start && word_end && next != Some('.') && arithmetic {
+            // A following `[` is indexing (`v_TexCoord[0]`), not a whole-vector
+            // operand: never splice a swizzle between the name and its index.
+            if word_start && word_end && next != Some('.') && next != Some('[') && arithmetic {
                 // A known helper parameter width wins over the sampling-call
                 // default (`texture(t, uvOf(v_TexCoord))` with a vec3
                 // parameter takes `.xyz`, not the sampler's `.xy`).
@@ -2083,22 +2183,36 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
         .collect();
     for line in src.lines() {
         let t = line.trim();
-        let decl = ["varying ", "uniform ", "in ", "out ", "attribute "]
-            .iter()
-            .find_map(|p| t.strip_prefix(p));
-        let Some(decl) = decl else { continue };
-        let decl = decl.split("//").next().unwrap_or(decl);
-        let mut parts = decl.split_whitespace();
-        let Some(ty) = parts.next() else { continue };
-        let width = match ty {
-            "vec2" | "float2" => 2,
-            "vec3" | "float3" => 3,
-            "vec4" | "float4" => 4,
-            _ => continue,
+        let code = t.split("//").next().unwrap_or(t);
+        // Whitespace-flexible detection via the shared varying parser
+        // (`varying\tvec4  v_X;` — tabs/runs of spaces after the keyword),
+        // with the same token split for `uniform`/`attribute`, which the
+        // shared parser does not cover.
+        let (width, rest) = if let Some((_, w, rest)) = parse_varying_decl(code) {
+            (w, rest)
+        } else {
+            let mut toks = code.splitn(2, char::is_whitespace);
+            let Some(kind) = toks.next() else { continue };
+            if !matches!(kind, "uniform" | "attribute") {
+                continue;
+            }
+            let Some(after_kind) = toks.next() else {
+                continue;
+            };
+            let after_kind = after_kind.trim_start();
+            let mut parts = after_kind.splitn(2, char::is_whitespace);
+            let Some(ty) = parts.next() else { continue };
+            let w = match ty {
+                "vec2" | "float2" => 2,
+                "vec3" | "float3" => 3,
+                "vec4" | "float4" => 4,
+                _ => continue,
+            };
+            (w, parts.next().unwrap_or(""))
         };
         // Grouped declarators (`varying vec4 a, b;`): every name gets the width (taking
         // only the first token recorded `a,` and dropped `b` entirely).
-        let rest = decl[ty.len()..].trim().trim_end_matches(';');
+        let rest = rest.trim().trim_end_matches(';');
         for segment in split_top_level_commas(rest) {
             let Some(token) = segment.split_whitespace().next() else {
                 continue;
@@ -2202,9 +2316,12 @@ pub fn apply_scalar_conversion_compatibility(src: &str) -> String {
     // with an integer-typed operand is integer modulo in GLSL too and must
     // keep its `%` (see `rewrite_modulo_typed`).
     let int_names = declared_integer_names(src);
+    let widths = declared_vector_widths(src);
     let mut out = String::with_capacity(src.len() + 64);
     for line in src.lines() {
-        out.push_str(&convert_scalar_decl(line, &int_names).unwrap_or_else(|| line.to_string()));
+        out.push_str(
+            &convert_scalar_decl(line, &int_names, &widths).unwrap_or_else(|| line.to_string()),
+        );
         out.push('\n');
     }
     out
@@ -2262,7 +2379,11 @@ fn init_is_wrapped(init: &str, ty: &str) -> bool {
     false
 }
 
-fn convert_scalar_decl(line: &str, int_names: &HashSet<String>) -> Option<String> {
+fn convert_scalar_decl(
+    line: &str,
+    int_names: &HashSet<String>,
+    widths: &HashMap<String, usize>,
+) -> Option<String> {
     // A trailing `// comment` is stripped before the semicolon matching (and
     // reattached verbatim): `float x = f(y); // note` is still a single
     // declaration, and a `;` inside the comment must not count.
@@ -2272,11 +2393,17 @@ fn convert_scalar_decl(line: &str, int_names: &HashSet<String>) -> Option<String
     };
     let indent_len = code.len() - code.trim_start().len();
     let t = code.trim();
-    let ty = [
-        "uint ", "int ", "float ", "vec2 ", "vec3 ", "vec4 ", "float2 ", "float3 ", "float4 ",
-    ]
-    .iter()
-    .find_map(|p| t.strip_prefix(p).map(|_| p.trim()))?;
+    // Whitespace-flexible type separator: a tab or a run of spaces after
+    // the type (`float\tx = …`, `float  x = …`) is the same declaration as
+    // the single-space form.
+    let ty = t.split_whitespace().next()?;
+    if !matches!(
+        ty,
+        "uint" | "int" | "float" | "vec2" | "vec3" | "vec4" | "float2" | "float3" | "float4"
+    ) || t.len() == ty.len()
+    {
+        return None;
+    }
     // The whole statement must be a single declaration ending in `;`:
     // several statements on one line (`float d = f(x); d = pow(d, .1);`) stay untouched.
     let body = t.strip_suffix(';')?;
@@ -2324,7 +2451,7 @@ fn convert_scalar_decl(line: &str, int_names: &HashSet<String>) -> Option<String
                 if !balanced || depth != 0 {
                     return None;
                 }
-                let rewritten = rewrite_modulo_typed(init, int_names);
+                let rewritten = rewrite_modulo_typed(init, int_names, widths);
                 if init_is_wrapped(init, ty) {
                     out_declarators.push(format!("{name} = {rewritten}"));
                 } else {
@@ -2777,11 +2904,138 @@ fn operand_is_int_literal(op: &str) -> bool {
 /// a `%` inside an index bracket, or with *both* operands integer-typed (see
 /// [`operand_is_integer_typed`]), is left alone; a mixed float/int `%`
 /// converts through float `mod()`.
-fn rewrite_modulo(expr: &str) -> String {
-    rewrite_modulo_typed(expr, &HashSet::new())
+/// Width of a `%` operand for the float()-wrap decision: `Some(1)` for
+/// scalars/literals, the vector width for declared vectors, swizzles and
+/// vector constructors, the widest operand for a binary chain, and `None`
+/// for unknown (call results etc. — treated as scalar by the caller).
+fn modulo_operand_width(op: &str, widths: &HashMap<String, usize>) -> Option<usize> {
+    let mut s = op.trim();
+    loop {
+        if s.starts_with('(') {
+            if let Some(close) = matching_close_after(s.as_bytes(), 0, b'(', b')') {
+                if close == s.len() - 1 {
+                    s = s[1..close].trim();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    if is_numeric_literal(s) {
+        return Some(1);
+    }
+    for (name, w) in [
+        ("vec4", 4usize),
+        ("float4", 4),
+        ("ivec4", 4),
+        ("uvec4", 4),
+        ("CAST4", 4),
+        ("vec3", 3),
+        ("float3", 3),
+        ("ivec3", 3),
+        ("uvec3", 3),
+        ("CAST3", 3),
+        ("vec2", 2),
+        ("float2", 2),
+        ("ivec2", 2),
+        ("uvec2", 2),
+        ("CAST2", 2),
+    ] {
+        if let Some(rest) = s.strip_prefix(name) {
+            let rest = rest.trim_start();
+            if rest.starts_with('(') {
+                if let Some(close) = matching_close_after(rest.as_bytes(), 0, b'(', b')') {
+                    if close == rest.len() - 1 {
+                        return Some(w);
+                    }
+                }
+            }
+        }
+    }
+    if is_ident(s) {
+        return widths.get(s).copied();
+    }
+    // Binary chain: the widest operand wins (`a * b.xy`).
+    {
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'*' | b'/' | b'+' | b'-'
+                    if depth == 0
+                        && i > 0
+                        && !(b == b'-' && i > 0 && matches!(bytes[i - 1], b'e' | b'E')) =>
+                {
+                    let lw = modulo_operand_width(&s[..i], widths);
+                    let rw = modulo_operand_width(&s[i + 1..], widths);
+                    return match (lw, rw) {
+                        (Some(a), Some(bv)) => Some(a.max(bv)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(bv)) => Some(bv),
+                        (None, None) => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    // Trailing swizzle on a simple base (`v.xy`, `arr[i].z`, `get().xy`).
+    if let Some(dot) = s.rfind('.') {
+        let sw = &s[dot + 1..];
+        let before = &s[..dot];
+        if (1..=4).contains(&sw.len())
+            && sw.chars().all(|c| "xyzwrgba".contains(c))
+            && before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ')' || c == ']')
+        {
+            return Some(sw.len());
+        }
+    }
+    // Indexed element: the base array's declared width.
+    if s.ends_with(']') {
+        if let Some(base) = s.split('[').next() {
+            if is_ident(base.trim()) {
+                return widths.get(base.trim()).copied();
+            }
+        }
+    }
+    None
 }
 
-fn rewrite_modulo_typed(expr: &str, int_names: &HashSet<String>) -> String {
+/// Whether `op` is a whole int-vector constructor call (`ivec2(…)` etc.).
+fn operand_is_int_vector_ctor(op: &str) -> bool {
+    let s = op.trim();
+    for name in [
+        "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4", "int2", "int3", "int4", "uint2",
+        "uint3", "uint4",
+    ] {
+        if let Some(rest) = s.strip_prefix(name) {
+            let rest = rest.trim_start();
+            if rest.starts_with('(') {
+                if let Some(close) = matching_close_after(rest.as_bytes(), 0, b'(', b')') {
+                    if close == rest.len() - 1 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn rewrite_modulo(expr: &str) -> String {
+    rewrite_modulo_typed(expr, &HashSet::new(), &HashMap::new())
+}
+
+fn rewrite_modulo_typed(
+    expr: &str,
+    int_names: &HashSet<String>,
+    widths: &HashMap<String, usize>,
+) -> String {
     let mut s = expr.to_string();
     let mut rewritten = 0usize;
     let mut searched = 0usize;
@@ -2838,11 +3092,42 @@ fn rewrite_modulo_typed(expr: &str, int_names: &HashSet<String>) -> String {
             searched = pos + 1;
             continue;
         }
+        // `float()` wraps only scalar operands: `float(vec)` is invalid
+        // GLSL. A vector operand stays bare, a scalar operand is promoted
+        // to the vector width (`vecN(float(x))`), and an int-vector operand
+        // converts to the float vector (`vecN(ivec)`), so `mod()` always
+        // sees two same-width float vectors — or two scalars, as before.
+        let left_op = &l[lstart..];
+        let right_op = &r[..rlen];
+        let lw = modulo_operand_width(left_op, widths);
+        let rw = modulo_operand_width(right_op, widths);
+        let target = lw
+            .filter(|w| *w > 0)
+            .unwrap_or(1)
+            .max(rw.filter(|w| *w > 0).unwrap_or(1))
+            .min(4);
+        let wrap = |op: &str, w: Option<usize>, int_typed: bool| -> String {
+            if target <= 1 {
+                format!("float({op})")
+            } else {
+                match w {
+                    Some(width) if width >= target && !int_typed => op.to_string(),
+                    Some(width) if width > 1 => format!("vec{target}({op})"),
+                    _ => format!("vec{target}(float({op}))"),
+                }
+            }
+        };
+        let left_wrapped = wrap(left_op, lw, left_int || operand_is_int_vector_ctor(left_op));
+        let right_wrapped = wrap(
+            right_op,
+            rw,
+            right_int || operand_is_int_vector_ctor(right_op),
+        );
         s = format!(
-            "{}mod(float({}), float({})){}",
+            "{}mod({}, {}){}",
             &l[..lstart],
-            &l[lstart..],
-            &r[..rlen],
+            left_wrapped,
+            right_wrapped,
             &r[rlen..]
         );
         rewritten += 1;
@@ -4349,18 +4634,32 @@ mod compat_tests {
         // cast operand and an integer literal) keeps its `%`.
         let int_names: HashSet<String> = ["n".into(), "x".into()].into_iter().collect();
         assert_eq!(
-            rewrite_modulo_typed("f % n", &int_names),
+            rewrite_modulo_typed("f % n", &int_names, &HashMap::new()),
             "mod(float(f), float(n))"
         );
         assert_eq!(
-            rewrite_modulo_typed("n % f", &int_names),
+            rewrite_modulo_typed("n % f", &int_names, &HashMap::new()),
             "mod(float(n), float(f))"
         );
-        assert_eq!(rewrite_modulo_typed("n % 32", &int_names), "n % 32");
+        assert_eq!(
+            rewrite_modulo_typed("n % 32", &int_names, &HashMap::new()),
+            "n % 32"
+        );
         assert!(operand_is_integer_typed("int (x)", &int_names));
         assert_eq!(
-            rewrite_modulo_typed("int (x) % n", &int_names),
+            rewrite_modulo_typed("int (x) % n", &int_names, &HashMap::new()),
             "int (x) % n"
+        );
+        // Vector `%`: no `float(vec)`; the scalar side promotes to the
+        // vector width and the vector side stays bare.
+        let vec_widths: HashMap<String, usize> = [("v".to_string(), 2usize)].into_iter().collect();
+        assert_eq!(
+            rewrite_modulo_typed("v % 2.0", &int_names, &vec_widths),
+            "mod(v, vec2(float(2.0)))"
+        );
+        assert_eq!(
+            rewrite_modulo_typed("2.0 % v", &int_names, &vec_widths),
+            "mod(vec2(float(2.0)), v)"
         );
         // Binary analysis beats the widest inner swizzle.
         let no_widths: HashMap<String, usize> = HashMap::new();

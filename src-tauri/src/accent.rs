@@ -303,6 +303,39 @@ mod imp {
         photo_color(app, &state, path, decoded);
     }
 
+    /// The photo at `path` has just been *installed* on `monitor_id` (the
+    /// caller's `WallpaperHost::set_photo` returned). Call immediately after
+    /// the install, in addition to the pre-install [`photo_shown`].
+    ///
+    /// Why: [`photo_shown`] bumps `PHOTO_SEQ` *before* the install, so a
+    /// [`refresh`] stable `(runtime, PHOTO_SEQ)` pair captured between that
+    /// bump and the install could stabilize on the pre-install runtime under
+    /// the post-bump sequence and land its snapshot over the new photo. This
+    /// bumps the sequence again at install time (unconditionally, even when
+    /// accent is disabled or the monitor is not primary — the install is what
+    /// the pair must not span), so any pair straddling the install re-reads,
+    /// and then re-drives the photo's own color against a fresh sequence via
+    /// [`photo_shown`]: the pre-install tracked claim is superseded by the
+    /// bump, and an async decode from it aborts instead of landing over the
+    /// installed runtime.
+    ///
+    /// Integration (commands-owned call sites, not edited here): call
+    /// `photo_installed(app, monitor_id, &path, decoded.as_deref())`
+    /// immediately after every `state.host.set_photo(...)` that follows a
+    /// `photo_shown` — `commands/photo.rs` `show_prepared`,
+    /// `commands/monitor.rs` photo-source apply and its rotate-fallback
+    /// restore.
+    #[allow(dead_code)] // commands integration call sites land separately
+    pub fn photo_installed(
+        app: &AppHandle,
+        monitor_id: &str,
+        path: &Path,
+        decoded: Option<&RgbaImageData>,
+    ) {
+        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
+        photo_shown(app, monitor_id, path, decoded);
+    }
+
     fn photo_color(
         app: &AppHandle,
         state: &AppState,
@@ -504,10 +537,18 @@ mod imp {
     ) {
     }
 
+    pub fn photo_installed(
+        _app: &AppHandle,
+        _monitor_id: &str,
+        _path: &Path,
+        _decoded: Option<&RgbaImageData>,
+    ) {
+    }
+
     pub fn refresh(_app: &AppHandle) {}
 }
 
-pub use imp::{photo_shown, refresh, wallpaper_applied};
+pub use imp::{photo_installed, photo_shown, refresh, wallpaper_applied};
 
 #[cfg(test)]
 mod tests {

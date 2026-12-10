@@ -168,6 +168,28 @@ describe('<PropertyInspector />', () => {
     expect(screen.getByText('Proto Dependent')).toBeTruthy();
   });
 
+  it('renders the project default for a "__proto__"-named property (own entry, not the prototype)', () => {
+    // A property literally named __proto__: built via fromEntries so it is
+    // an OWN enumerable entry (an object-literal __proto__ key would set
+    // the prototype instead). With nothing stored, the control must render
+    // its project default — a plain-indexing render would resolve
+    // values['__proto__'] to Object.prototype and show garbage/empty.
+    const protoProps = Object.fromEntries([
+      ['__proto__', { type: 'text' as const, text: 'Proto Text', order: 0, value: 'proto-default' }],
+      ['after', { type: 'text' as const, text: 'After Proto', order: 1, value: 'after-default' }],
+    ]);
+    const protoProject: ProjectJsonSchema = {
+      title: 'Proto',
+      type: 'scene',
+      file: 'scene.json',
+      general: { properties: protoProps },
+    };
+    renderInspector({}, protoProject);
+    expect((screen.getByRole('textbox', { name: 'Proto Text' }) as HTMLInputElement).value).toBe('proto-default');
+    // The following ordinary property still renders its own default.
+    expect((screen.getByRole('textbox', { name: 'After Proto' }) as HTMLInputElement).value).toBe('after-default');
+  });
+
   it('hides the Weather group heading AND its members when the group condition is false (until the next group)', () => {
     const grouped: ProjectJsonSchema = {
       ...project,
@@ -538,6 +560,39 @@ describe('evaluatePropertyCondition edge cases', () => {
     }
   });
 
+  it('member access after a COMPOUND parenthesized expression evaluates to false (not fail-open true)', () => {
+    // Member-after-simple-paren cases above (`(b.value).length`) pass
+    // through the fast grouped-operand path. A member after a compound
+    // parenthesized expression (ternary/logical/comparison inside the
+    // parens) goes through the value-space paren parse instead — and every
+    // case below is FALSE, so a parse failure there would be masked by
+    // fail-open (evaluatePropertyCondition returns true on PARSE_FAILURE).
+    // These pins fail if member-after-compound-paren silently fails open.
+    const vals = { a: 1, b: 'xray', c: true, z: 0, empty: '' };
+    const falseCases = [
+      // Ternary in parens selects 'xray' (length 4), compared against 3.
+      ["(a.value == 1 ? b.value : 'nope').length == 3", vals],
+      // Ternary in parens selects 'nope', which does not start with 'xr'.
+      ["(z.value ? b.value : 'nope').startsWith('xr')", vals],
+      // Ternary in parens selects '' (length 0), compared against 4.
+      ["(a.value == 2 ? b.value : '').length == 4", vals],
+      // Logical-or in parens selects 'xray' (endsWith 'ay', not 'zz').
+      ["(z.value || b.value).endsWith('zz')", vals],
+      ["(b.value || empty.value).includes('zz')", vals],
+      // Double parens around the compound ternary.
+      ["((a.value == 1 ? b.value : 'nope')).length == 3", vals],
+      // Comparison in parens is boolean true -> String(true) 'true' has length 4, not 5.
+      ['(a.value > z.value).length == 5', vals],
+    ] as const;
+    for (const [cond, values] of falseCases) {
+      expect(evaluatePropertyCondition(cond, values), cond).toBe(false);
+    }
+    // True companions (same shapes, correct expectations) prove the false
+    // results above are evaluations, not a blanket false for the syntax.
+    expect(evaluatePropertyCondition("(a.value == 1 ? b.value : 'nope').length == 4", vals)).toBe(true);
+    expect(evaluatePropertyCondition("(z.value || b.value).endsWith('ay')", vals)).toBe(true);
+  });
+
   it('prototype keys (constructor/toString) are missing values in the evaluator, while own entries win', () => {
     const empty = {} as Record<string, string | number | boolean>;
     // Inherited Object.prototype members must not resolve as property values.
@@ -641,6 +696,17 @@ describe('relativizeToInstallDir path normalization', () => {
     expect(relativizeToInstallDir('/walls/scene1', '/walls/scene1')).toBe('.');
     expect(relativizeToInstallDir('/walls/scene1/', '/walls/scene1')).toBe('.');
     expect(relativizeToInstallDir('C:\\walls\\scene1', 'C:\\walls\\scene1\\')).toBe('.');
+  });
+
+  it("exact-dir relativization is case-insensitive ('.' for a differently-cased exact pick)", () => {
+    // The prefix case above covers differing case for picks INSIDE the dir;
+    // the exact-dir equality must fold case too, or a Windows pick of the
+    // install dir itself in different case would be stored absolute
+    // instead of '.'.
+    expect(relativizeToInstallDir('/WALLS/SCENE1', '/walls/scene1')).toBe('.');
+    expect(relativizeToInstallDir('/walls/scene1', '/WALLS/SCENE1/')).toBe('.');
+    expect(relativizeToInstallDir('C:\\WALLS\\SCENE1', 'c:\\walls\\scene1')).toBe('.');
+    expect(relativizeToInstallDir('C:\\walls\\scene1\\', 'C:\\WALLS\\SCENE1')).toBe('.');
   });
 
   it('does not relativize sibling-prefix paths (scene12 is not inside scene1)', () => {

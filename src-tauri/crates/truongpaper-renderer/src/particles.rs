@@ -818,7 +818,15 @@ impl ParticleSystemInstance {
             .get(emitter.controlpoint)
             .copied()
             .unwrap_or(Vec3::ZERO);
-        let origin = cp_pos + parse_vec3_str(&emitter.origin, Vec3::ZERO);
+        // Spawn positioning in f64 clamped: the f32 origin sum and the
+        // random-offset products overflowed to infinity for huge (finite)
+        // emitter/control-point/direction values.
+        let origin_offset = parse_vec3_str(&emitter.origin, Vec3::ZERO);
+        let origin64 = [
+            cp_pos.x as f64 + origin_offset.x as f64,
+            cp_pos.y as f64 + origin_offset.y as f64,
+            cp_pos.z as f64 + origin_offset.z as f64,
+        ];
         let dirs = parse_vec3_str(&emitter.directions, Vec3::ONE);
 
         let pos = if emitter.name == "boxrandom" {
@@ -826,19 +834,27 @@ impl ParticleSystemInstance {
             let rx = self.rand_range(-dmax.x, dmax.x);
             let ry = self.rand_range(-dmax.y, dmax.y);
             let rz = self.rand_range(-dmax.z, dmax.z);
-            origin + Vec3::new(rx * dirs.x, ry * dirs.y, rz * dirs.z)
+            Vec3::new(
+                clamp_f64_to_f32(origin64[0] + rx as f64 * dirs.x as f64),
+                clamp_f64_to_f32(origin64[1] + ry as f64 * dirs.y as f64),
+                clamp_f64_to_f32(origin64[2] + rz as f64 * dirs.z as f64),
+            )
         } else {
             let r_min = emitter.distancemin.as_f64().unwrap_or(0.0);
             let r_max = emitter.distancemax.as_f64().unwrap_or(100.0);
             let radius = self.rand_range_f64(r_min, r_max);
             let theta = self.rand_range(0.0, std::f32::consts::TAU);
             let phi = self.rand_range(-1.0, 1.0).acos();
-            let dir = Vec3::new(
-                phi.sin() * theta.cos() * dirs.x,
-                phi.sin() * theta.sin() * dirs.y,
-                phi.cos() * dirs.z,
-            );
-            origin + dir * radius
+            let dir64 = [
+                phi.sin() as f64 * theta.cos() as f64 * dirs.x as f64,
+                phi.sin() as f64 * theta.sin() as f64 * dirs.y as f64,
+                phi.cos() as f64 * dirs.z as f64,
+            ];
+            Vec3::new(
+                clamp_f64_to_f32(origin64[0] + dir64[0] * radius as f64),
+                clamp_f64_to_f32(origin64[1] + dir64[1] * radius as f64),
+                clamp_f64_to_f32(origin64[2] + dir64[2] * radius as f64),
+            )
         };
 
         let mut p = SingleParticle {
@@ -1188,14 +1204,43 @@ impl Operator {
     fn apply(&self, p: &mut SingleParticle, dt: f32, life_frac: f32, time: f64, cps: &[Vec3; 8]) {
         match *self {
             Self::Movement { gravity, drag } => {
-                p.velocity += gravity * dt;
-                p.velocity *= (1.0 - drag * dt).max(0.0);
-                p.position += p.velocity * dt;
+                // f64 accumulation clamped to f32: in f32 a huge gravity*dt
+                // overflowed the velocity to infinity (dropping the
+                // particle) even when the clamped result is representable.
+                let dt64 = dt as f64;
+                let drag_factor = (1.0 - drag as f64 * dt64).max(0.0);
+                let vel = Vec3::new(
+                    clamp_f64_to_f32((p.velocity.x as f64 + gravity.x as f64 * dt64) * drag_factor),
+                    clamp_f64_to_f32((p.velocity.y as f64 + gravity.y as f64 * dt64) * drag_factor),
+                    clamp_f64_to_f32((p.velocity.z as f64 + gravity.z as f64 * dt64) * drag_factor),
+                );
+                p.velocity = vel;
+                p.position = Vec3::new(
+                    clamp_f64_to_f32(p.position.x as f64 + vel.x as f64 * dt64),
+                    clamp_f64_to_f32(p.position.y as f64 + vel.y as f64 * dt64),
+                    clamp_f64_to_f32(p.position.z as f64 + vel.z as f64 * dt64),
+                );
             }
             Self::AngularMovement { drag, force } => {
-                p.angular_velocity += force * dt;
-                p.angular_velocity *= (1.0 - drag * dt).max(0.0);
-                p.rotation += p.angular_velocity * dt;
+                let dt64 = dt as f64;
+                let drag_factor = (1.0 - drag as f64 * dt64).max(0.0);
+                let ang = Vec3::new(
+                    clamp_f64_to_f32(
+                        (p.angular_velocity.x as f64 + force.x as f64 * dt64) * drag_factor,
+                    ),
+                    clamp_f64_to_f32(
+                        (p.angular_velocity.y as f64 + force.y as f64 * dt64) * drag_factor,
+                    ),
+                    clamp_f64_to_f32(
+                        (p.angular_velocity.z as f64 + force.z as f64 * dt64) * drag_factor,
+                    ),
+                );
+                p.angular_velocity = ang;
+                p.rotation = Vec3::new(
+                    clamp_f64_to_f32(p.rotation.x as f64 + ang.x as f64 * dt64),
+                    clamp_f64_to_f32(p.rotation.y as f64 + ang.y as f64 * dt64),
+                    clamp_f64_to_f32(p.rotation.z as f64 + ang.z as f64 * dt64),
+                );
             }
             Self::AlphaFade { fade_in, fade_out } => {
                 let factor = if life_frac < fade_in && fade_in > 0.0 {
@@ -1266,7 +1311,14 @@ impl Operator {
                             * dt as f64,
                     );
                 }
-                p.position += delta * mask;
+                // Apply in f64 clamped: the delta itself is already clamped,
+                // but `position += delta*mask` in f32 overflowed for a
+                // position near the f32 maximum.
+                p.position = Vec3::new(
+                    clamp_f64_to_f32(p.position.x as f64 + delta.x as f64 * mask.x as f64),
+                    clamp_f64_to_f32(p.position.y as f64 + delta.y as f64 * mask.y as f64),
+                    clamp_f64_to_f32(p.position.z as f64 + delta.z as f64 * mask.z as f64),
+                );
             }
             Self::Turbulence {
                 speed,
@@ -1310,24 +1362,34 @@ impl Operator {
                 speed_inner,
                 speed_outer,
             } => {
-                let center = cps.get(control_point).copied().unwrap_or(Vec3::ZERO) + offset;
-                let r_vec = p.position - center;
+                // Center and r_vec in f64 *before* widening: the f32 sums
+                // overflowed to infinity for huge control-point/offset
+                // pairs, losing the direction entirely downstream.
+                let cp = cps.get(control_point).copied().unwrap_or(Vec3::ZERO);
+                let center64 = [
+                    cp.x as f64 + offset.x as f64,
+                    cp.y as f64 + offset.y as f64,
+                    cp.z as f64 + offset.z as f64,
+                ];
+                let r64 = [
+                    p.position.x as f64 - center64[0],
+                    p.position.y as f64 - center64[1],
+                    p.position.z as f64 - center64[2],
+                ];
                 // Distance and falloff in f64: `length()` overflowed to infinity
                 // for huge offsets (pinning t at the outer speed and zeroing the
                 // tangent via r_vec/inf), and `(outer - inner)` overflowed for
                 // opposite-huge radii.
-                let dist = ((r_vec.x as f64).powi(2)
-                    + (r_vec.y as f64).powi(2)
-                    + (r_vec.z as f64).powi(2))
-                .sqrt()
-                .max(0.001);
+                let dist = (r64[0].powi(2) + r64[1].powi(2) + r64[2].powi(2))
+                    .sqrt()
+                    .max(0.001);
                 let t = ((dist - inner as f64) / (outer as f64 - inner as f64).max(0.001))
                     .clamp(0.0, 1.0) as f32;
                 let speed = lerp(speed_inner, speed_outer, t);
                 let unit = Vec3::new(
-                    (r_vec.x as f64 / dist) as f32,
-                    (r_vec.y as f64 / dist) as f32,
-                    (r_vec.z as f64 / dist) as f32,
+                    (r64[0] / dist) as f32,
+                    (r64[1] / dist) as f32,
+                    (r64[2] / dist) as f32,
                 );
                 let tangent = axis.cross(unit).normalize_or_zero();
                 p.velocity = Vec3::new(

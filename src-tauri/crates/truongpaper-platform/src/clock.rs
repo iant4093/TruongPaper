@@ -270,6 +270,9 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         "mk" => Some("MK"),
         "bs" => Some("BA"),
         "ga" => Some("IE"),
+        // Basque/Galician maximize to Spain; Welsh to GB (all 24-hour).
+        "eu" | "gl" => Some("ES"),
+        "cy" => Some("GB"),
         _ => None,
     }
 }
@@ -473,6 +476,9 @@ mod tests {
         for lang in ["af", "sr", "is", "et", "lv", "lt", "sl", "mk", "bs", "ga"] {
             assert!(!locale_defaults_to_12_hour(lang), "{lang}");
         }
+        assert!(!locale_defaults_to_12_hour("eu")); // eu_ES (24-hour)
+        assert!(!locale_defaults_to_12_hour("gl")); // gl_ES (24-hour)
+        assert!(!locale_defaults_to_12_hour("cy")); // cy_GB (24-hour)
         assert!(locale_defaults_to_12_hour("en")); // en -> US fallback
         assert!(locale_defaults_to_12_hour("xx")); // unknown -> US fallback
         assert!(locale_defaults_to_12_hour("")); // empty -> US fallback

@@ -310,6 +310,16 @@ export const AllWallpapersView: React.FC<{
     if (wasLoadFailed.current && !loadFailed && document.activeElement === document.body) searchRef.current?.focus();
     wasLoadFailed.current = loadFailed;
   }, [loadFailed]);
+  // Soft playlist failure: the library loaded but playlist_list failed
+  // (playlistsLoaded stays false, loadFailed false) — the playlists slice
+  // gets its own Retry instead of silently showing a stale/empty list.
+  const playlistsLoaded = useAppStore((s) => s.playlistsLoaded);
+  const softPlaylistsFailed = loaded && !loadFailed && !playlistsLoaded;
+  const wasSoftPlaylistsFailed = useRef(false);
+  useEffect(() => {
+    if (wasSoftPlaylistsFailed.current && !softPlaylistsFailed && document.activeElement === document.body) searchRef.current?.focus();
+    wasSoftPlaylistsFailed.current = softPlaylistsFailed;
+  }, [softPlaylistsFailed]);
   // `loaded && !loadFailed` is not proof the playlist list actually arrived:
   // the store loads playlist_list soft (a failure lands as null → the prior,
   // possibly empty, list), so a stored 'playlists' filter could be normalized
@@ -318,13 +328,16 @@ export const AllWallpapersView: React.FC<{
   // Retry re-probe: the load-error Retry calls refreshAll, and when its
   // playlist fetch lands the flag flips true and the normalization effect
   // below re-runs against the fresh flag.
-  const playlistsLoaded = useAppStore((s) => s.playlistsLoaded);
   // A stored type/playlist filter whose entries no longer exist displays as
   // "all" (see `filter` above) without updating state: normalize the stored
   // selection (persisting 'all') once the library has actually loaded, so a
   // later install cannot silently resurrect a filter the user no longer sees.
   useEffect(() => {
-    if (loaded && !loadFailed && playlistsLoaded && filter !== selectedFilter) setFilter(filter);
+    // Only the playlists-filter normalization is gated on playlistsLoaded
+    // (a soft playlist failure must not erase a stored playlists filter);
+    // type-filter normalization proceeds regardless of the playlist slice.
+    const gateOk = selectedFilter !== 'playlists' || playlistsLoaded;
+    if (loaded && !loadFailed && gateOk && filter !== selectedFilter) setFilter(filter);
   }, [loaded, loadFailed, playlistsLoaded, filter, selectedFilter]);
 
   // Stable across renders that don't change what a tile shows, so memoized cards can skip.
@@ -402,6 +415,13 @@ export const AllWallpapersView: React.FC<{
       {loadFailed && (
         <div className="view-loading" role="alert">
           {loaded ? 'Could not refresh your library.' : 'Could not load your library.'}
+          <button type="button" className="button" style={{ marginLeft: 10 }}
+            onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+        </div>
+      )}
+      {softPlaylistsFailed && (
+        <div className="view-loading" role="alert">
+          Could not load your playlists.
           <button type="button" className="button" style={{ marginLeft: 10 }}
             onClick={() => void refreshAll().catch(() => {})}>Retry</button>
         </div>

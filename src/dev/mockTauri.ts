@@ -888,7 +888,9 @@ export function createMockBackend(
    * Windows-only Ctrl+Alt/AltGr rule does not apply here.
    */
   const canonicalAccelerator = (raw: string): string | null => {
-    const trimmed = raw.trim();
+    // Backend `parse_accelerator` uses Rust `trim()` (NEL trims, FEFF does not),
+    // as do the per-token trims in the Shortcut parser — not JS `trim()`.
+    const trimmed = rustTrim(raw);
     if (!trimmed) return null;
     if ([...trimmed].length > 64) throw new Error('Shortcut is too long (64 characters maximum)');
     const keyByUpperName: Record<string, string> = {
@@ -948,7 +950,7 @@ export function createMockBackend(
       key = parseKey(tokens[0]);
     } else {
       for (const rawToken of tokens) {
-        const token = rawToken.trim();
+        const token = rustTrim(rawToken);
         if (!token) throw new Error(`'${raw}' is not a valid shortcut`);
         if (key !== null) throw new Error(`'${raw}' is not a valid shortcut`);
         switch (token.toUpperCase()) {
@@ -1003,9 +1005,14 @@ export function createMockBackend(
     if (s.photoDownloadsPerDay != null && s.photoDownloadsPerDay > 0) {
       s.photoDownloadsPerDay = Math.min(50, s.photoDownloadsPerDay);
     }
-    const gpu = s.renderGpu.trim();
+    // Backend `GpuPreference::is_valid_setting` (gpu_select.rs) matches the
+    // keywords EXACTLY (no trim: padded values are invalid) and caps the raw
+    // adapter name (after `adapter:`, padding included) at 200 chars. A valid
+    // value is stored verbatim; only an invalid one resets to `auto`.
+    const gpu = s.renderGpu;
+    const adapterName = gpu.startsWith('adapter:') ? gpu.slice('adapter:'.length) : null;
     const gpuValid = ['auto', 'integrated', 'dedicated'].includes(gpu)
-      || (gpu.startsWith('adapter:') && gpu.slice('adapter:'.length).trim().length > 0);
+      || (adapterName !== null && rustTrim(adapterName).length > 0 && [...adapterName].length <= 200);
     if (!gpuValid) s.renderGpu = 'auto';
     if (s.photoSchemeColor != null) {
       // Backend `PhotoSchemeColor::parse().to_setting()`: Rust-trim, case-fold
@@ -1043,7 +1050,14 @@ export function createMockBackend(
    *  whole command, so it REJECTS here instead of coercing to a default.
    *  Missing fields take the serde defaults (which `sanitized()` then clamps). */
   const sanitizeAdjustments = (input: unknown): UniversalAdjustments => {
-    const raw = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
+    // The adjustments ARGUMENT itself is a required serde struct: missing, null,
+    // an array or a non-object fails deserialization, so reject here (the caller
+    // validates before any mutation, leaving the stored adjustments untouched)
+    // instead of silently falling back to all-default adjustments.
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('Invalid adjustments: adjustments must be an object');
+    }
+    const raw = input as Record<string, unknown>;
     const numericField = (key: string, fallback: number): number => {
       const value = raw[key];
       if (value === undefined) return fallback;
@@ -1114,16 +1128,22 @@ export function createMockBackend(
         addedAt: Date.now(),
       };
       savedAlbums = [...savedAlbums.filter((a) => a.albumSlug !== slug), created];
+      // Backend `photo_add_album` ends with `emit_status` (album titles ride along).
+      emitEvent('photo-queue://updated', photoStatus());
       return created;
     },
     photo_list_albums: () => savedAlbums,
     photo_toggle_album: (args) => {
+      // Serde parity: `enabled: bool` — a missing/wrong-typed value rejects the
+      // whole command before any mutation (no Boolean() coercion).
+      if (typeof args.enabled !== 'boolean') throw new Error('photo_toggle_album: enabled must be a boolean');
       // Backend canonicalizes with `parse_album_slug` and errors on invalid/unsaved
       // slugs instead of silently matching nothing verbatim.
       const slug = parseAlbumSlug(String(args.albumSlug ?? ''));
       if (!slug) throw new Error('Invalid album slug');
       if (!savedAlbums.some((a) => a.albumSlug === slug)) throw new Error(`Album '${slug}' is not saved`);
-      savedAlbums = savedAlbums.map((a) => (a.albumSlug === slug ? { ...a, isEnabled: Boolean(args.enabled) } : a));
+      const enabled = args.enabled;
+      savedAlbums = savedAlbums.map((a) => (a.albumSlug === slug ? { ...a, isEnabled: enabled } : a));
       runAwaitedActiveFilterRefill();
       return null;
     },
@@ -1132,17 +1152,30 @@ export function createMockBackend(
       if (!slug) throw new Error('Invalid album slug');
       if (!savedAlbums.some((a) => a.albumSlug === slug)) throw new Error(`Album '${slug}' is not saved`);
       savedAlbums = savedAlbums.filter((a) => a.albumSlug !== slug);
+      // Backend `photo_remove_album` ends with `emit_status`.
+      emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
     photo_set_filter: (args) => {
-      filterMode = (args.mode as FilterMode) ?? 'all';
-      featuredOnly = Boolean(args.featuredOnly);
+      // Serde parity: `mode: FilterMode` (exact enum spellings) and
+      // `featured_only: bool` are required — a bogus/missing mode or a
+      // non-boolean featuredOnly rejects BEFORE any state change or refill.
+      if (!['all', 'featured', 'albums'].includes(args.mode as string)) {
+        throw new Error(`photo_set_filter: unknown mode '${String(args.mode)}'`);
+      }
+      if (typeof args.featuredOnly !== 'boolean') {
+        throw new Error('photo_set_filter: featuredOnly must be a boolean');
+      }
+      filterMode = args.mode as FilterMode;
+      featuredOnly = args.featuredOnly;
       runAwaitedActiveFilterRefill();
       return null;
     },
     photo_set_favorite: (args) => {
+      // Serde parity: `favorite: bool` — wrong-typed/missing rejects first.
+      if (typeof args.favorite !== 'boolean') throw new Error('photo_set_favorite: favorite must be a boolean');
       const id = String(args.photoId);
-      const favorite = Boolean(args.favorite);
+      const favorite = args.favorite;
       const photo = favorites.get(id) ?? queue.find((p) => p.id === id) ??
         Object.values(currentByMonitor).find((p) => p?.id === id) ?? shownPool.get(id);
       // Backend-style errors: a never-cached id fails loudly instead of silently
@@ -1191,12 +1224,20 @@ export function createMockBackend(
     },
     photo_blacklist_and_skip: (args) => {
       const id = String(args.photoId);
+      // The backend deletes the cached file (`file_present = 0`), so its bytes leave
+      // `cached_bytes` (SUM over present rows, distinct photos). Capture the photo
+      // from whichever pool holds it BEFORE removal so a repeat blacklist — after
+      // which it is in no pool — cannot decrement twice.
+      const wasBlacklisted = blacklistedIds.has(id);
+      const cachedPhoto = queue.find((p) => p.id === id) ?? favorites.get(id) ?? shownPool.get(id)
+        ?? Object.values(currentByMonitor).find((p) => p?.id === id);
       // Distinct ids only: the backend insert is ON CONFLICT DO NOTHING, so a repeat
       // blacklist of the same photo must not inflate the count.
       blacklistedIds.add(id);
       favorites.delete(id);
       shownPool.delete(id);
       queue = queue.filter((p) => p.id !== id);
+      if (cachedPhoto && !wasBlacklisted) cachedBytes = Math.max(0, cachedBytes - cachedPhoto.bytes);
       for (const [monitorId, p] of Object.entries(currentByMonitor)) {
         if (p?.id !== id) continue;
         const showing = monitors.find((m) => m.monitorId === monitorId);
@@ -1278,6 +1319,8 @@ export function createMockBackend(
       }
       const kept = [...favorites.values(), ...Object.values(currentByMonitor)].filter((p): p is PhotoItem => !!p);
       cachedBytes = [...new Map(kept.map((p) => [p.id, p])).values()].reduce((sum, p) => sum + p.bytes, 0);
+      // Backend `photo_clear_cache` ends with `emit_status`.
+      emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
     photo_reset_history: (args) => {
@@ -1713,6 +1756,9 @@ export function createMockBackend(
       return null;
     },
     playback_set_paused: (args) => {
+      // Serde parity: `paused: bool` — a missing/wrong-typed value rejects the
+      // whole command before any validation or mutation (no Boolean() coercion).
+      if (typeof args.paused !== 'boolean') throw new Error('playback_set_paused: paused must be a boolean');
       const monitorId = args.monitorId == null ? null : String(args.monitorId);
       // Backend `apply_user_pause`: validate_monitor_id (non-blank, ≤256 bytes) and
       // the display must be live, before anything is persisted or emitted.
@@ -1724,7 +1770,7 @@ export function createMockBackend(
           throw new Error(`Monitor '${monitorId}' is not connected`);
         }
       }
-      const paused = Boolean(args.paused);
+      const paused = args.paused;
       monitors = monitors.map((m) => monitorId === null || m.monitorId === monitorId ? { ...m, userPaused: paused } : m);
       emitEvent('playback://pause-changed', { monitorId, paused });
       return null;
@@ -1775,7 +1821,10 @@ export function createMockBackend(
 
     monitor_set_volume: (args) => {
       const monitorId = String(args.monitorId);
-      const volume = Number(args.volume);
+      // Serde parity: `volume: f32` — a string/null/bool/missing value fails
+      // deserialization outright; no Number() coercion rescue.
+      if (typeof args.volume !== 'number') throw new Error('monitor_set_volume: volume must be a number');
+      const volume = args.volume;
       if (!Number.isFinite(volume) || volume < 0 || volume > 1) throw new Error('Volume must be between 0 and 1');
       if (!monitors.some((m) => m.monitorId === monitorId)) throw new Error(`Monitor '${monitorId}' is not connected`);
       monitors = monitors.map((m) => (m.monitorId === monitorId ? { ...m, volume } : m));
@@ -1834,16 +1883,32 @@ export function createMockBackend(
       const intervalSeconds = rawInterval === undefined || rawInterval === 0 ? (rawInterval === 0 ? 0 : 900)
         : Math.min(86400, Math.max(10, rawInterval));
       let transition = input.transition;
-      if (transition) {
-        // Backend alias mapping (`IpcTransitionType::from_setting`): legacy
-        // spellings canonicalize; unknown types fall back to liquid_glass.
+      const rawTransitionValue: unknown = input.transition;
+      if (rawTransitionValue !== undefined && rawTransitionValue !== null) {
+        // Serde parity (`PlaylistTransition`): both fields are required and typed
+        // (`type: String`, `duration_seconds: f32`) with no defaults — a missing
+        // or wrong-typed field (or a non-object transition) fails deserialization.
+        // No String()/Number() coercion fallbacks; only AFTER the types check does
+        // the backend canonicalize: legacy spellings map (`from_setting`), unknown
+        // type strings fall back to liquid_glass, and the duration clamps
+        // (non-finite → 1.2, the db::save_playlist clamp).
+        if (typeof rawTransitionValue !== 'object' || Array.isArray(rawTransitionValue)) {
+          throw new Error('Playlist transition must be an object');
+        }
+        const rawTransition = rawTransitionValue as Record<string, unknown>;
+        if (typeof rawTransition.type !== 'string') {
+          throw new Error('Playlist transition type must be a string');
+        }
+        if (typeof rawTransition.durationSeconds !== 'number') {
+          throw new Error('Playlist transition durationSeconds must be a number');
+        }
         const alias: Record<string, TransitionType> = {
           smooth_crossfade: 'crossfade',
           liquid_glass_morph: 'liquid_glass',
         };
         const types = ['crossfade', 'blur_dissolve', 'liquid_glass'];
-        const mappedType = alias[String(transition.type)] ?? transition.type;
-        const duration = Number(transition.durationSeconds);
+        const mappedType = alias[rawTransition.type] ?? rawTransition.type;
+        const duration = rawTransition.durationSeconds;
         transition = {
           type: (types.includes(mappedType) ? mappedType : 'liquid_glass') as TransitionType,
           durationSeconds: Number.isFinite(duration) ? Math.min(3, Math.max(0.3, duration)) : 1.2,
@@ -1930,23 +1995,24 @@ export function createMockBackend(
     runtime_get_memory_usage: () => ({ residentBytes: 164 * MB }),
     tray_is_reopenable: () => true,
     application_is_trusted: (args) => {
-      const id = String(args.wallpaperId ?? '');
-      if (!id.trim()) throw new Error('Invalid wallpaper id');
+      // Rust trim (NEL trims, FEFF doesn't), not JS trim — blank-check parity.
+      const id = rustTrim(String(args.wallpaperId ?? ''));
+      if (!id) throw new Error('Invalid wallpaper id');
       return trustedApplications.has(id);
     },
     application_fingerprint: (args) => {
       // An explicitly blank id is invalid; otherwise the Rust library/type gate
       // applies (scene and unknown wallpapers error instead of fingerprinting).
-      if (args.wallpaperId !== undefined && !String(args.wallpaperId).trim()) {
+      if (args.wallpaperId !== undefined && !rustTrim(String(args.wallpaperId))) {
         throw new Error('Invalid wallpaper id');
       }
-      const id = String(args.wallpaperId ?? '');
+      const id = rustTrim(String(args.wallpaperId ?? ''));
       applicationWallpaperFor(id);
       return mockFingerprint(id);
     },
     application_set_trusted: (args) => {
-      const id = String(args.wallpaperId ?? '');
-      if (!id.trim()) throw new Error('Invalid wallpaper id');
+      const id = rustTrim(String(args.wallpaperId ?? ''));
+      if (!id) throw new Error('Invalid wallpaper id');
       // Trust is recorded only bound to the reviewed fingerprint (backend verifies
       // atomically), and the expectation is required: a missing or blank one fails
       // closed exactly like a mismatched one, never silently trusted.
@@ -1973,14 +2039,18 @@ export function createMockBackend(
   // --- Favorites, playlist delete, backup & restore, offline retry (browser-preview behaviour) ---
   const extraHandlers: Record<ExtraCommand, (args: Args) => unknown> = {
     library_set_favorite: (args) => {
+      // Serde parity: `favorite: bool` — a missing/wrong-typed value rejects the
+      // whole command before the lookup (no Boolean() coercion to false).
+      if (typeof args.favorite !== 'boolean') throw new Error('library_set_favorite: favorite must be a boolean');
       // Backend db::set_wallpaper_favorite: unfavoriting an unknown id deletes zero
       // rows and succeeds; favoriting one requires the wallpaper to exist.
+      const favorite = args.favorite;
       const w = wallpapers.find((x) => x.wallpaperId === args.wallpaperId);
       if (!w) {
-        if (Boolean(args.favorite)) throw new Error(`Wallpaper '${String(args.wallpaperId)}' is not in the library`);
+        if (favorite) throw new Error(`Wallpaper '${String(args.wallpaperId)}' is not in the library`);
         return null;
       }
-      wallpapers = wallpapers.map((x) => (x === w ? { ...x, isFavorite: Boolean(args.favorite) } : x));
+      wallpapers = wallpapers.map((x) => (x === w ? { ...x, isFavorite: favorite } : x));
       return null;
     },
     playlist_delete: (args) => {

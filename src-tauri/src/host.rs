@@ -297,6 +297,13 @@ struct ClobberedSpanSource {
     /// behind a later routed write). Only landed entries cascade-restore when a
     /// later restore exposes them again; a still-pending entry stays standing.
     landed: bool,
+    /// Insertion sequence (per-router counter, refreshed on a same-key rewrite):
+    /// the standing entry of a chain is the maximal one by this sequence, never
+    /// by `written`/`previous` equality — identical adjacent writes make an
+    /// entry's own `previous` match its `written` (self-match), and disconnected
+    /// stale entries can carry identical snapshots, so equality-based head tests
+    /// exclude the true head or pick a stale one.
+    seq: u64,
 }
 
 /// Restores one clobbered entry into `monitors`, but only while the span source still shows
@@ -380,6 +387,8 @@ pub struct WallpaperHost {
     /// its own target's entry. Restored when the paired runtime lands on its own monitor
     /// (Web / Video / Application / none); see [`Self::set_source`].
     clobbered_span_source: Mutex<HashMap<(String, String), ClobberedSpanSource>>,
+    /// Insertion-sequence source for stash entries (see `ClobberedSpanSource::seq`).
+    next_clobber_seq: AtomicU64,
     /// Album name and camera settings of photos that were shown, by file.
     photo_captions: Mutex<HashMap<PathBuf, crate::photo_caption::PhotoCaption>>,
     /// Which parts of the photo caption each display draws.
@@ -525,8 +534,13 @@ impl WallpaperHost {
     /// whichever entry's `written` currently matches goes first, then the next matches the
     /// fields just restored.
     fn restore_all_clobbered_span_sources(&self) {
+        // Stash -> monitors held across the whole drain + restore: taking the
+        // stash, dropping its lock, and only then locking monitors let a routed
+        // write interleave between the drain and the restore (its fresh entry
+        // then restored against fields the drain had already moved on from).
+        let mut stash_guard = self.clobbered_span_source.lock();
         let stash: HashMap<(String, String), ClobberedSpanSource> =
-            std::mem::take(&mut *self.clobbered_span_source.lock());
+            std::mem::take(&mut *stash_guard);
         if stash.is_empty() {
             return;
         }
@@ -542,6 +556,7 @@ impl WallpaperHost {
             restored |= restore_clobbered_entry(&mut monitors, &source_id, entry);
         }
         drop(monitors);
+        drop(stash_guard);
         if restored {
             self.bump();
         }
@@ -614,7 +629,15 @@ impl WallpaperHost {
             // its `written`). Ties (disconnected chains with identical
             // snapshots, or a cycle) break deterministically by key, never by
             // HashMap iteration order.
-            let mut matching: Vec<(String, String)> = stash
+            // Standing = maximal insertion sequence among the matches (the
+            // latest routed write), NOT a written-equality head test: with
+            // identical adjacent writes an entry's own `previous` equals its
+            // `written`, so an equality test that scans every entry (itself
+            // included) self-excludes the true head, and disconnected stale
+            // entries with matching snapshots can be picked instead.
+            // Insertion order has neither failure; the key breaks a seq tie
+            // deterministically, never HashMap iteration order.
+            let matching: Vec<(String, String)> = stash
                 .iter()
                 .filter(|((src, _), entry)| src == source_id && entry.written.matches_snapshot(pre))
                 .map(|(key, _)| key.clone())
@@ -622,20 +645,9 @@ impl WallpaperHost {
             if matching.is_empty() {
                 continue;
             }
-            matching.sort();
             let standing = matching
                 .iter()
-                .find(|key| {
-                    let written = &stash[*key].written;
-                    !stash.iter().any(|((src, _), entry)| {
-                        src == source_id
-                            && entry
-                                .previous
-                                .as_ref()
-                                .is_some_and(|prev| written.matches_snapshot(prev))
-                    })
-                })
-                .or_else(|| matching.first())
+                .max_by(|a, b| stash[*a].seq.cmp(&stash[*b].seq).then_with(|| a.cmp(b)))
                 .expect("matching is non-empty")
                 .clone();
             if let Some(entry) = stash.get_mut(&standing) {
@@ -664,6 +676,7 @@ impl WallpaperHost {
     fn refresh_clobbered_photo_defaults_locked(
         stash: &mut HashMap<(String, String), ClobberedSpanSource>,
         affected: &[String],
+        current_generations: &HashMap<String, u64>,
     ) {
         if affected.is_empty() {
             return;
@@ -673,14 +686,22 @@ impl WallpaperHost {
             (String, String),
             SpanSourceSnapshot,
             Option<SpanSourceSnapshot>,
+            u64,
         )> = stash
             .iter()
             .filter(|((source_id, _), _)| affected.contains(source_id))
-            .map(|(key, entry)| (key.clone(), entry.written.clone(), entry.previous.clone()))
+            .map(|(key, entry)| {
+                (
+                    key.clone(),
+                    entry.written.clone(),
+                    entry.previous.clone(),
+                    entry.seq,
+                )
+            })
             .collect();
         // New global fit per source, from the *standing* qualified entry's
-        // just-refreshed `written` — picked deterministically (chain head,
-        // then sorted key), never by HashMap iteration order: predecessors
+        // just-refreshed `written` — picked deterministically (maximal
+        // insertion sequence, then sorted key), never by HashMap order: predecessors
         // can also qualify (same generation/active) while still carrying a
         // pre-refresh fit, and `or_insert` over an arbitrary order could
         // propagate that stale fit to the whole chain.
@@ -688,48 +709,53 @@ impl WallpaperHost {
             HashMap::new();
         let mut chain: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
+        // Qualified fit sources only: the entry's `previous` is same-generation
+        // (no direct apply landed since the stash) AND its `written` generation
+        // is the source's *current* generation. A generation-stale entry from a
+        // disconnected chain (a direct apply superseded it) can satisfy the
+        // first test for its own old generation while carrying a stale fit, so
+        // it must not source the new fit.
         let qualified: Vec<&(String, String)> = snaps
             .iter()
-            .filter(|(_, written, previous)| {
-                previous.as_ref().is_some_and(|previous| {
-                    previous.generation == written.generation && previous.active == written.active
-                })
+            .filter(|(key, written, previous, _)| {
+                current_generations.get(&key.0) == Some(&written.generation)
+                    && previous.as_ref().is_some_and(|previous| {
+                        previous.generation == written.generation
+                            && previous.active == written.active
+                    })
             })
-            .map(|(key, _, _)| key)
+            .map(|(key, _, _, _)| key)
             .collect();
         let mut sources: Vec<&String> = qualified.iter().map(|key| &key.0).collect();
         sources.sort();
         sources.dedup();
         for source_id in sources {
-            let mut candidates: Vec<&(String, String)> = qualified
+            let candidates: Vec<&(String, String)> = qualified
                 .iter()
                 .copied()
                 .filter(|key| &key.0 == source_id)
                 .collect();
-            candidates.sort();
-            // Standing = chain head: no other snapshotted entry for this
-            // source builds on it (its `previous` matches no candidate's
-            // `written`). Sorted-key order breaks any remaining tie.
+            // Standing = maximal insertion sequence among the qualified
+            // candidates (see `refresh_clobbered_written_locked`): the latest
+            // routed write on this source. An equality head test self-excludes
+            // on identical adjacent writes and can pick a disconnected stale
+            // entry; the sorted key only breaks a (counter-impossible) tie.
             let standing = candidates
                 .iter()
-                .find(|key| {
-                    let written = &snaps
-                        .iter()
-                        .find(|(k, _, _)| k.0 == key.0 && k.1 == key.1)
-                        .expect("qualified candidate is in snaps")
-                        .1;
-                    !snaps.iter().any(|(other_key, _, other_previous)| {
-                        &other_key.0 == source_id
-                            && other_previous
-                                .as_ref()
-                                .is_some_and(|prev| written.matches_snapshot(prev))
-                    })
+                .max_by(|a, b| {
+                    let seq = |key: &&(String, String)| {
+                        snaps
+                            .iter()
+                            .find(|(k, _, _, _)| k.0 == key.0 && k.1 == key.1)
+                            .expect("qualified candidate is in snaps")
+                            .3
+                    };
+                    seq(a).cmp(&seq(b)).then_with(|| a.cmp(b))
                 })
-                .or_else(|| candidates.first())
                 .expect("source has a qualified candidate");
             let written = &snaps
                 .iter()
-                .find(|(k, _, _)| k.0 == standing.0 && k.1 == standing.1)
+                .find(|(k, _, _, _)| k.0 == standing.0 && k.1 == standing.1)
                 .expect("standing candidate is in snaps")
                 .1;
             new_fit.insert(
@@ -741,19 +767,21 @@ impl WallpaperHost {
                     written.adjustments.fit_mode,
                 ),
             );
-            for key in &candidates {
-                chain.insert((*key).clone());
-            }
+            // Only the standing entry seeds the chain (its transitive cascade
+            // predecessors are added below): seeding every qualified candidate
+            // also refreshed disconnected stale entries that no restore will
+            // ever cascade through.
+            chain.insert((*standing).clone());
         }
         // Transitive cascade predecessors: an entry whose `written` matches a
         // chain entry's pre-refresh `previous` is that entry's cascade next.
         loop {
             let mut grew = false;
-            for (key, written, _) in &snaps {
+            for (key, written, _, _) in &snaps {
                 if chain.contains(key) {
                     continue;
                 }
-                let is_predecessor = snaps.iter().any(|(other_key, _, other_previous)| {
+                let is_predecessor = snaps.iter().any(|(other_key, _, other_previous, _)| {
                     other_key.0 == key.0
                         && chain.contains(other_key)
                         && other_previous
@@ -923,13 +951,16 @@ impl WallpaperHost {
                 process.stop();
             }
         }
-        let global = *self.global_paused.lock();
         // The stash -> monitors locks are held across the capture *and* the
         // install below: dropping them between the standing check and the
         // install let an interleaved routed write change the source fields
         // (and generation) the capture had just validated against.
         let mut stash = self.clobbered_span_source.lock();
         let mut monitors = self.monitors.lock();
+        // Snapshot the global pause only now, under the held locks: reading it
+        // before them let a pause-all landing in between be missed by the
+        // runtime installed below (it would start unpaused against the flag).
+        let global = *self.global_paused.lock();
         if routed == monitor_id {
             // The paired `set_source` may have routed this apply's source fields to the span
             // source before the runtime kind was known; undo that clobber (this target's
@@ -1159,6 +1190,12 @@ impl WallpaperHost {
             // write for the same key interleave and be overwritten by the
             // re-stash, and it blocked cascading into the stash itself.
             let mut stash = self.clobbered_span_source.lock();
+            // Monitors is held in the same single scope as the stash across
+            // the drain AND the retained-monitor/stash pruning below:
+            // dropping both locks between the drain and the retains let a
+            // routed write for a just-disconnected target re-create entries
+            // the pruning then removed (or vice versa) mid-sequence.
+            let mut monitors = self.monitors.lock();
             let disconnected: Vec<(String, String)> = stash
                 .keys()
                 .filter(|(_, target)| !connected.contains(target))
@@ -1169,7 +1206,6 @@ impl WallpaperHost {
                     .into_iter()
                     .filter_map(|key| stash.remove(&key).map(|entry| (key, entry)))
                     .collect();
-                let mut monitors = self.monitors.lock();
                 let mut restored_sources: Vec<String> = Vec::new();
                 // Restore in chain order. Restoring a drained entry can expose
                 // an already-stashed *landed* predecessor on the same source
@@ -1231,8 +1267,9 @@ impl WallpaperHost {
                     }
                 }
             }
+            monitors.retain(|id, _| connected.contains(id));
+            stash.retain(|(source_id, _), _| connected.contains(source_id));
         }
-        self.monitors.lock().retain(|id, _| connected.contains(id));
         #[cfg(target_os = "windows")]
         {
             // An unplugged display's Application wallpaper would keep running unseen (or sit
@@ -1259,9 +1296,6 @@ impl WallpaperHost {
         self.pending_photos
             .lock()
             .retain(|id, _| connected.contains(id));
-        self.clobbered_span_source
-            .lock()
-            .retain(|(source_id, _), _| connected.contains(source_id));
         self.bump();
     }
 
@@ -1578,6 +1612,7 @@ impl WallpaperHost {
                         previous,
                         written,
                         landed: false,
+                        seq: self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1,
                     });
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -1594,16 +1629,19 @@ impl WallpaperHost {
                         }
                     }
                     entry.get_mut().written = written;
+                    entry.get_mut().seq = self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 }
             }
         } else {
             // Direct write to this monitor: stash entries recorded against it as a span
             // source (from earlier routed writes) are superseded — drop them so the next
-            // routed write captures these fields as its `previous`.
-            self.clobbered_span_source
-                .lock()
-                .retain(|(source_id, _), _| source_id != monitor_id);
+            // routed write captures these fields as its `previous`. Stash -> monitors
+            // held across the drop and the write: releasing the stash lock between
+            // them let a routed write land in between and capture a `previous` the
+            // direct write was about to overwrite (or lose its entry to the drop).
+            let mut stash = self.clobbered_span_source.lock();
             let mut monitors = self.monitors.lock();
+            stash.retain(|(source_id, _), _| source_id != monitor_id);
             let rt = monitors
                 .entry(monitor_id.to_string())
                 .or_insert_with(|| MonitorRuntime {
@@ -1640,7 +1678,15 @@ impl WallpaperHost {
         Self::refresh_clobbered_written_locked(&mut stash, &affected);
         // Restore must not revert the fit/transition globals just refreshed.
         let affected_ids: Vec<String> = affected.iter().map(|(id, _, _)| id.clone()).collect();
-        Self::refresh_clobbered_photo_defaults_locked(&mut stash, &affected_ids);
+        let current_generations: HashMap<String, u64> = affected
+            .iter()
+            .map(|(id, _, post)| (id.clone(), post.generation))
+            .collect();
+        Self::refresh_clobbered_photo_defaults_locked(
+            &mut stash,
+            &affected_ids,
+            &current_generations,
+        );
         drop(monitors);
         drop(stash);
         self.bump();
@@ -1728,6 +1774,7 @@ impl WallpaperHost {
                         previous,
                         written,
                         landed: false,
+                        seq: self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1,
                     });
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -1740,6 +1787,7 @@ impl WallpaperHost {
                         }
                     }
                     entry.get_mut().written = written;
+                    entry.get_mut().seq = self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 }
             }
         } else {

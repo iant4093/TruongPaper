@@ -136,7 +136,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
         <span>Photos from</span>
         {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
         <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS}
-          onChange={(next) => void saved(setPhotoFilter(next, next === 'featured' ? true : albumsFeaturedOnly))} />
+          onChange={(next) => void saved(setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly))} />
         {mode === 'albums' && (
           <span className="view-subtitle">{albumCount ? plural(albumCount, 'album') + ' turned on.' : 'No albums turned on yet.'}</span>
         )}

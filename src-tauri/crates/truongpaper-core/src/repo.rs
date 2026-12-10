@@ -95,13 +95,20 @@ const UNUSED_PREDICATE: &str = "file_present = 1
 /// is valid, the clause matches nothing (so a malformed slug can never widen a destructive
 /// operation such as a history reset to "all albums").
 fn filter_clause(filter: &PhotoFilter) -> (String, Vec<Value>) {
+    filter_clause_for(filter, "")
+}
+
+/// [`filter_clause`] with every column qualified by `qualifier` (e.g.
+/// `"photos_cache."`), for statements that read the same columns from two
+/// tables at once (the history reset joins the cache against the snapshot).
+fn filter_clause_for(filter: &PhotoFilter, qualifier: &str) -> (String, Vec<Value>) {
     let mut sql = String::new();
     let mut values = Vec::new();
     if filter.featured_only {
-        sql.push_str(" AND featured = 1");
+        sql.push_str(&format!(" AND {qualifier}featured = 1"));
     }
     if let Some(orientation) = filter.orientation() {
-        sql.push_str(" AND orientation = ?");
+        sql.push_str(&format!(" AND {qualifier}orientation = ?"));
         values.push(Value::Text(orientation.as_str().to_string()));
     }
     if !filter.album_slugs.is_empty() {
@@ -114,7 +121,7 @@ fn filter_clause(filter: &PhotoFilter) -> (String, Vec<Value>) {
             sql.push_str(" AND 0");
         } else {
             let marks = vec!["?"; slugs.len()].join(",");
-            sql.push_str(&format!(" AND album_slug IN ({marks})"));
+            sql.push_str(&format!(" AND {qualifier}album_slug IN ({marks})"));
             values.extend(slugs.into_iter().map(Value::Text));
         }
     }
@@ -466,11 +473,17 @@ pub fn photo_kept_sibling_paths(path: &Path) -> Vec<PathBuf> {
 /// callers must not mark the row evicted on `false`).
 pub fn try_remove_cached_photo_files(path: &Path) -> bool {
     let _ = std::fs::remove_file(path);
+    // Only once the final file is actually gone may its preview/kept
+    // siblings go: if the final removal failed (locked on Windows), the
+    // siblings may be the photo's only surviving copies.
+    if path.exists() {
+        return false;
+    }
     let _ = std::fs::remove_file(photo_preview_path(path));
     for kept in photo_kept_sibling_paths(path) {
         let _ = std::fs::remove_file(&kept);
     }
-    !path.exists()
+    true
 }
 
 /// Total bytes of kept replacements (`*.jpg.kept` / `*.jpg.kept-*`) in the photos
@@ -677,14 +690,30 @@ pub fn reset_exhausted_filter_history(
     currently_displayed_ids: &[String],
 ) -> CoreResult<usize> {
     let tx = conn.transaction()?;
-    let (clause, filter_values) = filter_clause(filter);
+    // Re-derive the filter columns from the cache row at reset time, not from
+    // the `photos_history` snapshot taken when the photo was shown: cache
+    // metadata can change after the snapshot (`upsert_cached_photo`,
+    // `refresh_cached_photo_metadata`), so a snapshot-column delete would
+    // miss rows the cache now matches (never requeued) and sweep rows the
+    // cache no longer matches. History rows with no cache row anymore fall
+    // back to their snapshot columns.
+    let (cache_clause, cache_values) = filter_clause_for(filter, "photos_cache.");
+    let (hist_clause, hist_values) = filter_clause_for(filter, "photos_history.");
 
     let (hist_excl, hist_excl_values) = exclusion_clause("photo_id", currently_displayed_ids);
-    let mut hist_values = filter_values.clone();
-    hist_values.extend(hist_excl_values);
+    let mut delete_values = hist_excl_values;
+    delete_values.extend(cache_values);
+    delete_values.extend(hist_values);
     tx.execute(
-        &format!("DELETE FROM photos_history WHERE 1=1{clause}{hist_excl}"),
-        params_from_iter(hist_values),
+        &format!(
+            "DELETE FROM photos_history WHERE 1=1{hist_excl} AND (\
+               EXISTS (SELECT 1 FROM photos_cache \
+                       WHERE photos_cache.id = photos_history.photo_id{cache_clause}) \
+               OR (NOT EXISTS (SELECT 1 FROM photos_cache \
+                                WHERE photos_cache.id = photos_history.photo_id) \
+                   AND 1=1{hist_clause}))"
+        ),
+        params_from_iter(delete_values),
     )?;
 
     // Reshuffle the photo_deck for this filter (when present) and assign fresh shuffled orders
@@ -2106,6 +2135,33 @@ mod tests {
             .last_shown_at
             .is_some());
         assert_eq!(count_unused_in_queue(&conn, &f).unwrap(), 1);
+    }
+
+    #[test]
+    fn reset_rederives_filter_columns_from_cache_not_history_snapshot() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        // Shown while not featured / in album-x; the cache row is refreshed
+        // afterwards, so the history snapshot no longer matches the filter.
+        add(&conn, &dir, &photo("a", "album-x", 4000, 3000, 10, 1));
+        add(&conn, &dir, &photo("b", "album-x", 4000, 3000, 10, 2));
+        mark_photo_shown(&mut conn, "a").unwrap();
+        mark_photo_shown(&mut conn, "b").unwrap();
+        refresh_cached_photo_metadata(&conn, "a", "album-y", "https://example/a", true).unwrap();
+        // "b" stays non-featured in the cache (and in its snapshot).
+
+        let mut f = filter();
+        f.featured_only = true;
+        let requeued = reset_exhausted_filter_history(&mut conn, &f, &[]).unwrap();
+        assert_eq!(requeued, 1, "only the now-featured cached photo requeues");
+        assert!(
+            get_history_entry(&conn, "a").unwrap().is_none(),
+            "cache reclassification must not strand the photo in history"
+        );
+        assert!(
+            get_history_entry(&conn, "b").unwrap().is_some(),
+            "a photo the cache does not match is not reset by this filter"
+        );
     }
 
     #[test]

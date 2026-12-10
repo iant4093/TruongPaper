@@ -42,8 +42,13 @@ export function describeSource(
  * (primary/origin) via routing: a playlist/photo apply to a secondary lands
  * its runtime on the span source, but its `photoStatus` entry stays keyed by
  * the secondary apply target — so the primary-keyed lookup misses a photo
- * that is plainly on screen. Deriving from the routed entry's presence (an
- * exact-source match first, then any playlist entry) finds it instead.
+ * that is plainly on screen. Only the EXACT routed target counts: the other
+ * display whose active source is exactly this source (same source key).
+ * Any-display first-match fallbacks (any playlist, any resolved photo, any
+ * photoStatus entry) could attribute another display's photo to this span.
+ * When the exact target's resolved photo is suppressed (e.g. an active
+ * wallpaper id), its direct photoStatus entry is the fallback — for both
+ * playlist and photo_api sources.
  */
 export function routedSpanPhoto(
   source: MonitorInfo | null,
@@ -55,19 +60,10 @@ export function routedSpanPhoto(
   const candidates = monitors.filter((m) => m.monitorId !== source.monitorId);
   const resolvedPhoto = (m: MonitorInfo): PhotoItem | null =>
     currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
-  const exact = candidates.find(
-    (m) => sourceKey(m.activeSource) === sourceKey(source.activeSource) && resolvedPhoto(m),
-  );
-  if (exact) return resolvedPhoto(exact);
-  if (source.activeSource.kind === 'playlist') {
-    const kindMatch = candidates.find((m) => m.activeSource.kind === 'playlist' && resolvedPhoto(m));
-    if (kindMatch) return resolvedPhoto(kindMatch);
-    const anyEntry = candidates.find((m) => photoStatus?.currentPhotoByMonitor?.[m.monitorId]);
-    if (anyEntry) return photoStatus?.currentPhotoByMonitor?.[anyEntry.monitorId] ?? null;
-    return null;
-  }
-  const anyResolved = candidates.find((m) => resolvedPhoto(m));
-  return anyResolved ? resolvedPhoto(anyResolved) : null;
+  const exact = candidates.find((m) => sourceKey(m.activeSource) === sourceKey(source.activeSource));
+  if (!exact) return null;
+  if (resolvedPhoto(exact)) return resolvedPhoto(exact);
+  return photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null;
 }
 
 /** Span eligibility of a source monitor, from routed state: a scene on the
@@ -253,8 +249,14 @@ export const MonitorsView: React.FC = () => {
   // When the lock picture is the spanned source's, a routed playlist photo
   // may be keyed by the secondary apply target rather than the span source:
   // fall back to that routed entry so the still can be prepared.
+  // The routed fallback must not fire when the span source itself is
+  // showing a video/scene (or web/application) item: another display's
+  // routed photo is not the picture on the span source. It applies only
+  // when the source's own item is a photo type (or it has no workshop
+  // item at all — the playlist/photo_api draw case).
+  const lockSourceItemIsPhoto = !displayWallpaper || displayWallpaper.type === 'photo';
   const displayPhoto = primaryDisplayPhoto
-    ?? (settings?.multiMonitorMode === 'span' && lockSourceMonitor && lockSourceMonitor.monitorId === spanSourceMonitor?.monitorId
+    ?? (settings?.multiMonitorMode === 'span' && lockSourceMonitor && lockSourceMonitor.monitorId === spanSourceMonitor?.monitorId && lockSourceItemIsPhoto
       ? routedSpanPhoto(lockSourceMonitor, monitors, wallpapers, photoStatus) ?? undefined
       : undefined);
   // A volume/other message belongs to the display it was produced for.

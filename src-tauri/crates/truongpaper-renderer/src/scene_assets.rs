@@ -78,6 +78,37 @@ fn get_bool(v: &Value, key: &str) -> Option<bool> {
     v.get(key).and_then(Value::as_bool)
 }
 
+/// Loose bool: JSON bool, `"true"`/`"false"` string, or a number (`0` is
+/// false, anything else true) — FBO flags appear in all three spellings.
+fn get_bool_loose(v: &Value, key: &str) -> Option<bool> {
+    match v.get(key)? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n != 0.0),
+        _ => None,
+    }
+}
+
+/// `[u0, v0, u1, v1]` UV sub-rectangle, when declared as four numbers.
+fn get_uvs(v: &Value) -> Option<[f32; 4]> {
+    let items = v.get("uvs")?.as_array()?;
+    if items.len() != 4 {
+        return None;
+    }
+    let mut out = [0.0f32; 4];
+    for (i, item) in items.iter().enumerate() {
+        out[i] = condition_number(item)? as f32;
+        if !out[i].is_finite() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// Accepts JSON numbers and numeric strings (`"1920"`), like loosely typed WE files.
 /// Non-finite values (`"inf"`, `1e999` already rejected by the JSON parser) are treated as
 /// absent instead of saturating into absurd widths/scales downstream.
@@ -107,7 +138,14 @@ fn parse_texture_slots(v: &Value) -> Vec<Option<String>> {
     get_array(v, "textures")
         .iter()
         .take(MAX_TEXTURE_SLOTS)
-        .map(|t| t.as_str().map(str::to_string))
+        .map(|t| {
+            // Whitespace-only slots are no texture at all (trim-empty ->
+            // `None`, position preserved); a padded real name is trimmed.
+            t.as_str().and_then(|s| {
+                let s = s.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            })
+        })
         .collect()
 }
 
@@ -118,8 +156,18 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
         // Capped like the other per-pass maps: an uncapped clone of a huge crafted
         // combos object would double its memory for nothing.
         for (k, val) in entries.iter().take(MAX_COMBOS) {
+            // Fractional combo values are rejected, not truncated (`1.9`
+            // must not silently become combo 1); out-of-i32-range saturates
+            // in an `as` cast, so those are rejected too.
             let n = match val {
-                Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n as i32),
+                Value::Number(n) | Value::BigNumber(n, _)
+                    if n.is_finite()
+                        && n.fract() == 0.0
+                        && *n >= i32::MIN as f64
+                        && *n <= i32::MAX as f64 =>
+                {
+                    Some(*n as i32)
+                }
                 Value::Bool(b) => Some(i32::from(*b)),
                 Value::String(s) => s.trim().parse::<i32>().ok(),
                 _ => None,
@@ -196,6 +244,156 @@ impl ModelJsonFile {
     }
 }
 
+/// One `conditions` entry of an effect pass/bind/FBO: a combo (or user
+/// property) compared against a value. The equal form is
+/// `"conditions": [{ "PASSES": 4 }]`; WE 2.x also writes comparison objects
+/// (`{ "PASSES": { "op": "ge", "value": 4 } }`), gizmo-style in-lists
+/// (`{ "SHAPE": [1, 2] }`), and the singular `"condition"` key. `op` is one
+/// of `eq` (default), `ge`, `gt`, `le`, `lt`, `ne`, `in`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectCondition {
+    pub name: String,
+    pub op: String,
+    pub value: f64,
+    /// Candidate values for `op == "in"`.
+    pub values: Vec<f64>,
+}
+
+impl EffectCondition {
+    /// Whether `actual` satisfies this condition.
+    pub fn matches(&self, actual: f64) -> bool {
+        if !actual.is_finite() {
+            return false;
+        }
+        match self.op.as_str() {
+            "ge" => actual >= self.value,
+            "gt" => actual > self.value,
+            "le" => actual <= self.value,
+            "lt" => actual < self.value,
+            "ne" => (actual - self.value).abs() > 1e-9,
+            "in" => self.values.iter().any(|v| (actual - *v).abs() < 1e-9),
+            _ => (actual - self.value).abs() < 1e-9,
+        }
+    }
+}
+
+fn condition_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) | Value::BigNumber(n, _) if n.is_finite() => Some(*n),
+        Value::Bool(b) => Some(f64::from(*b)),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|n| n.is_finite()),
+        _ => None,
+    }
+}
+
+fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    if let Value::Object(_) = v {
+        // Comparison-object form: `{ "op": "ge", "value": 4 }`.
+        let op_raw = get_str(v, "op").unwrap_or_else(|| "eq".to_string());
+        let op = match op_raw.trim().to_ascii_lowercase().as_str() {
+            "ge" | ">=" => "ge",
+            "gt" | ">" => "gt",
+            "le" | "<=" => "le",
+            "lt" | "<" => "lt",
+            "ne" | "!=" => "ne",
+            "in" => "in",
+            _ => "eq",
+        };
+        let value_v = v.get("value").or_else(|| v.get("condition"));
+        let value_v = value_v?;
+        if let Value::Array(items) = value_v {
+            let values: Vec<f64> = items.iter().filter_map(condition_number).collect();
+            if values.is_empty() {
+                return None;
+            }
+            return Some(EffectCondition {
+                name,
+                op: "in".to_string(),
+                value: values[0],
+                values,
+            });
+        }
+        let value = condition_number(value_v)?;
+        return Some(EffectCondition {
+            name,
+            op: op.to_string(),
+            value,
+            values: Vec::new(),
+        });
+    }
+    if let Value::Array(items) = v {
+        let values: Vec<f64> = items.iter().filter_map(condition_number).collect();
+        if values.is_empty() {
+            return None;
+        }
+        return Some(EffectCondition {
+            name,
+            op: "in".to_string(),
+            value: values[0],
+            values,
+        });
+    }
+    let value = condition_number(v)?;
+    Some(EffectCondition {
+        name,
+        op: "eq".to_string(),
+        value,
+        values: Vec::new(),
+    })
+}
+
+/// Most conditions one pass/bind/FBO may declare.
+const MAX_CONDITIONS: usize = 64;
+
+fn parse_conditions(v: &Value) -> Vec<EffectCondition> {
+    let mut out: Vec<EffectCondition> = Vec::new();
+    let push = |c: Option<EffectCondition>, out: &mut Vec<EffectCondition>| {
+        if let Some(c) = c {
+            if out.len() < MAX_CONDITIONS {
+                out.push(c);
+            }
+        }
+    };
+    let Some(raw) = v.get("conditions").or_else(|| v.get("condition")) else {
+        return out;
+    };
+    match raw {
+        Value::Array(items) => {
+            for item in items {
+                if let Value::Object(_) = item {
+                    if let Some(name) = get_str(item, "name") {
+                        push(condition_from_value(&name, item), &mut out);
+                        continue;
+                    }
+                    if let Value::Object(entries) = item {
+                        for (k, val) in entries {
+                            push(condition_from_value(k, val), &mut out);
+                        }
+                    }
+                }
+                if out.len() >= MAX_CONDITIONS {
+                    break;
+                }
+            }
+        }
+        Value::Object(_) => {
+            if let Some(name) = get_str(raw, "name") {
+                push(condition_from_value(&name, raw), &mut out);
+            } else if let Value::Object(entries) = raw {
+                for (k, val) in entries {
+                    push(condition_from_value(k, val), &mut out);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// `effects/*/effect.json`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EffectFile {
@@ -210,6 +408,41 @@ pub struct EffectFboSpec {
     /// Divisor applied to the layer size (default 1).
     pub scale: u32,
     pub format: String,
+    /// Absolute pixel width overriding the scaled/fit size, when declared.
+    pub width: Option<u32>,
+    /// Absolute pixel height overriding the scaled/fit size, when declared.
+    pub height: Option<u32>,
+    /// Longest-side pixel cap (`fit`): the layer size scales so its longer
+    /// side is `fit` pixels (0 = unset, the `scale` divisor applies).
+    pub fit: u32,
+    /// `unique` targets are per-layer-instance accumulation buffers, not
+    /// shared scratch targets.
+    pub unique: bool,
+    /// Whether a write to this target clears it first (default true, the
+    /// long-standing behaviour for every effect pass write).
+    pub clear: bool,
+    /// Optional `[u0, v0, u1, v1]` sub-rectangle the target is sampled
+    /// through, when declared.
+    pub uvs: Option<[f32; 4]>,
+    /// Conditions gating whether this target is allocated at all.
+    pub conditions: Vec<EffectCondition>,
+}
+
+impl Default for EffectFboSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            scale: 1,
+            format: String::new(),
+            width: None,
+            height: None,
+            fit: 0,
+            unique: false,
+            clear: true,
+            uvs: None,
+            conditions: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -219,12 +452,16 @@ pub struct EffectPassSpec {
     pub target: Option<String>,
     pub source: Option<String>,
     pub bind: Vec<EffectBindSlot>,
+    /// Conditions gating whether this pass executes.
+    pub conditions: Vec<EffectCondition>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EffectBindSlot {
     pub name: String,
     pub index: usize,
+    /// Conditions gating whether this bind is applied.
+    pub conditions: Vec<EffectCondition>,
 }
 
 impl EffectFile {
@@ -274,6 +511,22 @@ impl EffectFboSpec {
                 .map(|n| n.clamp(1.0, MAX_FBO_SCALE as f64) as u32)
                 .unwrap_or(1),
             format: get_string_or(v, "format", ""),
+            // Absolute sizes / longest-side fit, fractional values rejected
+            // like `scale` (a truncated size is a size nobody asked for).
+            width: get_number(v, "width")
+                .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
+                .map(|n| n.clamp(1.0, 16384.0) as u32),
+            height: get_number(v, "height")
+                .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 1.0)
+                .map(|n| n.clamp(1.0, 16384.0) as u32),
+            fit: get_number(v, "fit")
+                .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= 0.0)
+                .map(|n| n.clamp(0.0, 16384.0) as u32)
+                .unwrap_or(0),
+            unique: get_bool_loose(v, "unique").unwrap_or(false),
+            clear: get_bool_loose(v, "clear").unwrap_or(true),
+            uvs: get_uvs(v),
+            conditions: parse_conditions(v),
         })
     }
 }
@@ -296,6 +549,7 @@ impl EffectPassSpec {
             target: get_str(v, "target"),
             source: get_str(v, "source"),
             bind,
+            conditions: parse_conditions(v),
         })
     }
 }
@@ -313,6 +567,7 @@ impl EffectBindSlot {
                 })
                 .map(|n| n as usize)
                 .ok_or(SceneAssetError::MissingField("effect bind", "index"))?,
+            conditions: parse_conditions(v),
         })
     }
 }

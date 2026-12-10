@@ -48,6 +48,11 @@ enum DisableContext {
     ScriptProps,
     /// `applyUserProperties` handler.
     ApplyUserProperties,
+    /// Layer exchange (`changed_layers` collect / `sync_layer_states` sync)
+    /// trap: the throwing slot is struck via the engine's read path (see
+    /// `strike_layer_exchange`) and its timers keep running (the engine
+    /// disables it without stopping timers), so it is timer-active.
+    LayerExchange,
 }
 
 /// `input.cursorWorldPosition` for a cursor in `[0,1]` with a top-left origin:
@@ -895,6 +900,9 @@ impl SceneRuntime {
                     DisableContext::ApplyUserProperties => {
                         "its applyUserProperties handler repeatedly exceeded its time budget or threw"
                     }
+                    DisableContext::LayerExchange => {
+                        "its layer read/sync trapped repeatedly (collect/sync strikes)"
+                    }
                 }
             };
             self.disable_reasons.insert(slot.clone(), reason);
@@ -905,6 +913,11 @@ impl SceneRuntime {
     /// Brings back slots the breaker disabled: a property change may be what they were waiting
     /// for, and a disabled slot otherwise stays off for the rest of the scene.
     fn reenable_disabled_slots(&mut self) {
+        // Drain pending engine disables first: a slot disabled since the last
+        // host drain must be recorded (unregistered, reasoned) before any
+        // re-registration, or `reenable` below resurrects it over a host-side
+        // record that still lists it live with its stale value.
+        self.drop_disabled_slots(DisableContext::LayerExchange);
         let reenabled = self.engine.reenable_disabled_slots();
         // Only an actual re-enable resets the no-output idle clock: resetting
         // on every property change extended the cap indefinitely while no
@@ -1212,6 +1225,10 @@ impl SceneRuntime {
         }
         let mut groups = Vec::new();
         let mut parents = Vec::new();
+        // Child keys already emitted into `parents`, for the O(1) cycle check
+        // below (the old linear scan over `parents` made registration
+        // quadratic in the layer count).
+        let mut parent_child_keys: HashSet<String> = HashSet::new();
         for l in &self.graph.layers {
             let mut child = l.object_index;
             let mut parent = l.parent_object;
@@ -1248,10 +1265,12 @@ impl SceneRuntime {
                     groups.push(key.clone());
                     keys.insert(p, key);
                 }
-                parents.push((keys[&child].clone(), keys[&p].clone()));
+                let child_key = keys[&child].clone();
+                parents.push((child_key.clone(), keys[&p].clone()));
+                parent_child_keys.insert(child_key);
                 child = p;
                 parent = self.graph.object_parent(p);
-                if parents.iter().any(|(c, _)| *c == keys[&child]) {
+                if parent_child_keys.contains(&keys[&child]) {
                     break;
                 }
             }
@@ -1324,16 +1343,51 @@ impl SceneRuntime {
         if changed.is_empty() {
             return Ok(());
         }
-        self.engine.sync_layer_states(&changed)?;
+        if let Err(err) = self.engine.sync_layer_states(&changed) {
+            // Owner-resolution/descriptor traps inside `__sync` are attributed
+            // by the engine's current-slot at throw time, but
+            // `sync_layer_states` itself records no strike (unlike the read
+            // paths): strike via the read trigger below so the throwing slot
+            // is disabled at threshold and syncs stop aborting on it.
+            self.strike_layer_exchange();
+            return Err(err);
+        }
         for s in changed {
             self.synced.insert(s.name.clone(), s);
         }
         Ok(())
     }
 
+    /// Records a strike against the slot a layer-exchange trap attributes to.
+    ///
+    /// `changed_layers` (collect) and `sync_layer_states` (`__sync`) surface
+    /// errors without striking, unlike `layer_state`/`layer_states`, whose
+    /// error paths record a handler strike against the attributed slot
+    /// (current-slot owner attribution from the collect/sync owner
+    /// resolution, not the last-running slot) and disable it at
+    /// `HANDLER_ERROR_STRIKES` / overrun threshold. Re-issuing the read here
+    /// therefore strikes the same trap the collect/sync just hit; its result
+    /// is discarded (the caller still propagates the original error), and any
+    /// slot the strike disabled is drained host-side. Once disabled, the
+    /// engine's collect/sync skip the tombstoned owner's layers, so the
+    /// exchange stops aborting. Residual: when no current-slot attribution
+    /// survives the trap, the engine falls back to its last-running slot —
+    /// a scenescript-crate fix (striking inside `changed_layers` /
+    /// `sync_layer_states` themselves) would be the exact equivalent.
+    fn strike_layer_exchange(&mut self) {
+        let _ = self.engine.layer_states();
+        self.drop_disabled_slots(DisableContext::LayerExchange);
+    }
+
     /// `thisLayer` write-back: applies layers whose script-side state changed since the last sync.
     fn pull_layers(&mut self) -> anyhow::Result<usize> {
-        let changed = self.engine.changed_layers()?;
+        let changed = match self.engine.changed_layers() {
+            Ok(changed) => changed,
+            Err(err) => {
+                self.strike_layer_exchange();
+                return Err(err);
+            }
+        };
         Ok(self.apply_pulled(changed))
     }
 

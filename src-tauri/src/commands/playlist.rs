@@ -87,21 +87,27 @@ pub async fn playlist_delete(
             if !still_fallback {
                 continue;
             }
-            apply_source(
+            let res = apply_source(
                 &app,
                 &state,
                 &photo,
                 &monitor_id,
                 &WallpaperSource::PhotoApi,
             )
-            .await
-        };
-        match res {
-            Ok(()) => {
-                // Only a successful refresh restarts the monitor's rotation timer/playlist
-                // position; noting a failed one would hide the failure behind a reset.
+            .await;
+            // Only a successful refresh restarts the monitor's rotation timer/playlist
+            // position; noting a failed one would hide the failure behind a reset.
+            // Noted here, inside the `_apply` guard's scope: the scheduler
+            // contract requires the generation bump to land before the apply
+            // lock is released, or a waiting scheduled draw could recheck the
+            // pre-bump generation and overwrite this refresh.
+            if res.is_ok() {
                 crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
             }
+            res
+        };
+        match res {
+            Ok(()) => {}
             Err(err) => {
                 tracing::warn!("playlist_delete: cannot refresh {monitor_id}: {err}");
                 first_error

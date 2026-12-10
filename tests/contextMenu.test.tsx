@@ -205,6 +205,30 @@ describe('context menu', () => {
     }
   });
 
+  it('right-clicking the OPEN menu itself keeps the original opener as the focus-restore target (inOwnMenu guard)', async () => {
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    render(<ContextMenu onOpenSettings={vi.fn()} />);
+    try {
+      await act(async () => { fireEvent.contextMenu(opener); });
+      const menu = screen.getByRole('menu');
+      expect(menu).toBeTruthy();
+      // Right-click ON the open menu itself: the menu <ul> is the nearest
+      // [tabindex] ancestor of the target. Without the inOwnMenu guard the
+      // menu subtree would be captured as the opener and Escape would try
+      // to restore focus into the unmounting menu (focus lost to <body>).
+      await act(async () => { fireEvent.contextMenu(menu); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      // Focus restored to the ORIGINAL opener, proving openerRef was kept.
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
+  });
+
   it('blocks clicks on disabled items via the run() guard (menu stays open, nothing runs)', async () => {
     const openSettings = vi.fn();
     render(<ContextMenu onOpenSettings={openSettings} />);

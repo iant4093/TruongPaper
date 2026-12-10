@@ -432,8 +432,10 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
         .unwrap_or_default();
     match source {
         WallpaperSource::PhotoApi => {
+            // `rotate_photo_next(manual = true)` already bumps the manual
+            // generation under the apply lock (commands::photo); a second
+            // bump here would double-count the same manual action.
             rotate_photo_next(app, &photo, Some(monitor_id.to_string()), true).await?;
-            crate::scheduler::note_manual_rotation(Some(monitor_id), false);
             Ok(())
         }
         WallpaperSource::Playlist { playlist_id } => {

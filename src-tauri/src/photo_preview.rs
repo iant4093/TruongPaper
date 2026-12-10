@@ -358,7 +358,7 @@ fn final_path_of_handle(file: &std::fs::File) -> io::Result<PathBuf> {
                 file.as_raw_handle() as *mut std::ffi::c_void,
                 buf.as_mut_ptr(),
                 buf.len() as u32,
-                0x0000_0002, // VOLUME_NAME_DOS
+                0, // VOLUME_NAME_DOS (0x2 is VOLUME_NAME_NT, which returns \??\ paths)
             )
         };
         if n == 0 {
@@ -407,6 +407,10 @@ fn capture_expected_parent(parent: &Path) -> io::Result<PathBuf> {
 /// replacement that copies timestamps.
 #[cfg(windows)]
 fn windows_file_info(handle: *mut std::ffi::c_void) -> Option<(u64, u32)> {
+    // The real `BY_HANDLE_FILE_INFORMATION` layout (52 bytes): file size, link
+    // count, then the file index — in that order. (The previous hand-rolled
+    // copy omitted the size fields, so `n_number_of_links` read the file
+    // index low half and the "index" it computed was the file size.)
     #[repr(C)]
     struct ByHandleFileInformation {
         dw_file_attributes: u32,
@@ -414,11 +418,13 @@ fn windows_file_info(handle: *mut std::ffi::c_void) -> Option<(u64, u32)> {
         ft_last_access_time: (u32, u32),
         ft_last_write_time: (u32, u32),
         dw_volume_serial_number: u32,
-        n_file_index_size: u32,
-        n_file_index_low: u32,
-        n_file_index_high: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
         n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
     }
+    const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
     extern "system" {
         fn GetFileInformationByHandle(
             h_file: *mut std::ffi::c_void,
@@ -431,10 +437,11 @@ fn windows_file_info(handle: *mut std::ffi::c_void) -> Option<(u64, u32)> {
         ft_last_access_time: (0, 0),
         ft_last_write_time: (0, 0),
         dw_volume_serial_number: 0,
-        n_file_index_size: 0,
-        n_file_index_low: 0,
-        n_file_index_high: 0,
+        n_file_size_high: 0,
+        n_file_size_low: 0,
         n_number_of_links: 0,
+        n_file_index_high: 0,
+        n_file_index_low: 0,
     };
     // SAFETY: `handle` is a live file handle from the caller; `info` is a valid
     // writable buffer for the call.
@@ -448,7 +455,8 @@ fn windows_file_info(handle: *mut std::ffi::c_void) -> Option<(u64, u32)> {
     // predecessor's, so the identity separates them. (An in-place same-length
     // edit keeps file id, index and creation time — that case is handled by
     // never trusting the hash cache without a ctime, see `content_hash`.)
-    let creation = (u64::from(info.ft_creation_time.0)) << 32 | u64::from(info.ft_creation_time.1);
+    // FILETIME: low word first, high word second.
+    let creation = (u64::from(info.ft_creation_time.1)) << 32 | u64::from(info.ft_creation_time.0);
     let id = file_index
         ^ u64::from(info.dw_volume_serial_number).wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ creation.wrapping_mul(0x9e37_79b9_7f4a_7c15);

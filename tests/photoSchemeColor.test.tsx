@@ -63,6 +63,19 @@ describe('PhotoSchemeColorControls', () => {
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
     expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
     expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(30, 144, 255)');
+    // UPPERCASE bare hex: the backend parse accepts 6-digit hex in any case
+    // (with optional '#'), so '1E90FF' is the same stored custom color,
+    // shown normalized '#1E90FF' with the same swatch RGB.
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '1E90FF' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(30, 144, 255)');
+    // UPPERCASE stored '#'-hex likewise (the picker-trigger normalization
+    // uppercases, so '#FF00AA' displays as itself, same custom mode).
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#FF00AA' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#FF00AA');
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(255, 0, 170)');
   });
 
   it('starts a custom color from the Windows blue and shows the picker', async () => {

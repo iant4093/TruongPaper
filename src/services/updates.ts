@@ -120,11 +120,15 @@ async function installSnapshot(onProgress: (downloaded: number, total: number | 
   let downloaded = 0;
   let total: number | null = null;
   // Download (and verify) first: a failed download must not leave the desktop without wallpapers.
+  // The plugin stores the check timeout on the Update and reuses it as the download's
+  // TOTAL request timeout unless overridden (plugin-updater 2.14.1 `commands::download`),
+  // so the 20s check timeout would abort any real download — pass a minutes-scale
+  // download timeout explicitly. The check keeps its own 20s.
   await update.download((event) => {
     if (event.event === 'Started') total = event.data.contentLength ?? null;
     else if (event.event === 'Progress') downloaded += event.data.chunkLength;
     onProgress(downloaded, total);
-  });
+  }, { timeout: 30 * 60 * 1000 });
   // Detach the desktop wallpaper hosts before the installer replaces the executable.
   await invoke('runtime_shutdown_for_update').catch(() => {});
   try {

@@ -96,10 +96,17 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
             && ext[1..].starts_with("ht")
     };
     // Every truncated-stem spelling the VFS resolves to the builtin
-    // (`__VIDE~n`, `__VID~n`, `__VI~n` — mirrors `is_video_host_alias`).
-    for prefix in ["__vide~", "__vid~", "__vi~"] {
+    // (`__VIDE~n`, `__VID~n`, `__VI~n`, `__V~n` — mirrors `is_video_host_alias`).
+    for prefix in ["__vide~", "__vid~", "__vi~", "__v~"] {
         if let Some(rest) = folded.strip_prefix(prefix) {
             return digits_then_ht(rest);
+        }
+    }
+    // No-tilde 8.3 truncation (`__VIDEO_.HTM`: stem truncated to eight
+    // chars, extension to `HT…`, no `~n` suffix) — mirrors the VFS.
+    if let Some(ext) = folded.strip_prefix("__video_.") {
+        if ext.starts_with("ht") {
+            return true;
         }
     }
     // NTFS 8.3 hash aliases (`__<4 hex>~<n>.HT…`): Windows also generates a

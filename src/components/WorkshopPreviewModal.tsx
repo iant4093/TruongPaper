@@ -123,6 +123,76 @@ const setCancellingEntry = (workshopId: string, cancelling: boolean): void => {
 const useCancellingById = (): ReadonlySet<string> =>
   useSyncExternalStore(subscribeCancelling, getCancellingSnapshot, getCancellingSnapshot);
 
+/** Applying marks, keyed by workshop id in a module store (same remount
+ *  reason as cancelling): a remounted modal must keep showing Applying…
+ *  for a still-running apply instead of resetting to an enabled button. */
+let applyingSnapshot: ReadonlySet<string> = new Set();
+const applyingListeners = new Set<() => void>();
+const notifyApplying = () => { applyingListeners.forEach((l) => l()); };
+const subscribeApplying = (listener: () => void): (() => void) => {
+  applyingListeners.add(listener);
+  return () => { applyingListeners.delete(listener); };
+};
+const getApplyingSnapshot = (): ReadonlySet<string> => applyingSnapshot;
+const setApplyingEntry = (workshopId: string, applying: boolean): void => {
+  if (applying === applyingSnapshot.has(workshopId)) return;
+  const next = new Set(applyingSnapshot);
+  if (applying) next.add(workshopId); else next.delete(workshopId);
+  applyingSnapshot = next;
+  notifyApplying();
+};
+const useApplyingById = (): ReadonlySet<string> =>
+  useSyncExternalStore(subscribeApplying, getApplyingSnapshot, getApplyingSnapshot);
+
+/** Stale guest-availability statuses retained while a recheck runs, keyed by
+ *  workshop id in a module store so they survive the boundary remount on
+ *  close/reopen (a per-instance useState reset would lose the retained
+ *  status and the superseded probe's displayed update). */
+let staleGuestSnapshot: ReadonlyMap<string, GuestAvailability> = new Map();
+const staleGuestListeners = new Set<() => void>();
+const notifyStaleGuest = () => { staleGuestListeners.forEach((l) => l()); };
+const subscribeStaleGuest = (listener: () => void): (() => void) => {
+  staleGuestListeners.add(listener);
+  return () => { staleGuestListeners.delete(listener); };
+};
+const getStaleGuestSnapshot = (): ReadonlyMap<string, GuestAvailability> => staleGuestSnapshot;
+const setStaleGuestEntry = (workshopId: string, status: GuestAvailability | null): void => {
+  if (status === null) {
+    if (!staleGuestSnapshot.has(workshopId)) return;
+    const next = new Map(staleGuestSnapshot);
+    next.delete(workshopId);
+    staleGuestSnapshot = next;
+  } else {
+    if (staleGuestSnapshot.get(workshopId) === status) return;
+    const next = new Map(staleGuestSnapshot);
+    next.set(workshopId, status);
+    staleGuestSnapshot = next;
+  }
+  notifyStaleGuest();
+};
+const useStaleGuestById = (): ReadonlyMap<string, GuestAvailability> =>
+  useSyncExternalStore(subscribeStaleGuest, getStaleGuestSnapshot, getStaleGuestSnapshot);
+/** Guest probes currently in flight per workshop id: a retained stale entry
+ *  survives a remount only while its probe is still running; once every
+ *  probe settled, unmount/episode-end clears it (the store entry, published
+ *  by a settled current probe, recaptures it on a genuine reopen). */
+const probeInFlightCounts = new Map<string, number>();
+
+/** Cancelling marks clear on a downloading→finished transition derived from
+ *  the app store itself (module subscriber), not from a per-instance
+ *  prev-progress ref seeded at mount: a remount that seeds "finished"
+ *  would never observe the transition and would strand the mark. */
+try {
+  useAppStore.subscribe((state, prevState) => {
+    const prev = prevState.downloadsById;
+    const cur = state.downloadsById;
+    if (prev === cur) return;
+    for (const id of Object.keys(prev)) {
+      if (prev[id]?.state === 'downloading' && cur[id]?.state !== 'downloading') setCancellingEntry(id, false);
+    }
+  });
+} catch { /* store subscribe unavailable: per-instance clearing still applies below */ }
+
 /**
  * Per-attempt tokens (apply / cancel / guest probe) in a module-level
  * registry keyed by workshopId + episode, so they survive this component
@@ -185,7 +255,8 @@ export const WorkshopPreviewModal: React.FC = () => {
   const downloadErrorsById = useDownloadErrorsById();
   const cancelling = preview ? cancellingById.has(preview.workshopId) : false;
   const downloadError = preview ? downloadErrorsById.get(preview.workshopId) ?? null : null;
-  const [applying, setApplying] = useState(false);
+  const applyingById = useApplyingById();
+  const applying = preview ? applyingById.has(preview.workshopId) : false;
   const prevEpisodeIdRef = useRef<string | undefined>(preview?.workshopId);
   const previewIdRef = useRef<string | undefined>(preview?.workshopId);
   previewIdRef.current = preview?.workshopId;
@@ -210,7 +281,6 @@ export const WorkshopPreviewModal: React.FC = () => {
         setCancellingEntry(prevPid, false);
       }
     }
-    setApplying(false);
   }, [preview?.workshopId]);
   useEffect(() => () => {
     invalidateAttempts();
@@ -219,6 +289,7 @@ export const WorkshopPreviewModal: React.FC = () => {
       setDownloadErrorEntry(pid, null);
       setCancellingEntry(pid, false);
     }
+    if (pid && !probeInFlightCounts.has(pid)) setStaleGuestEntry(pid, null);
   }, []);
   // Keep the stale guest status on screen (and the GG download disabled) while a
   // recheck is in flight: deleting the cached entry alone re-enabled the button
@@ -226,7 +297,7 @@ export const WorkshopPreviewModal: React.FC = () => {
   // actually re-probes; locally we keep showing the stale value until it resolves.
   // Keyed by workshop id: a stale status retained for one preview must never
   // show on a different preview, and is reset when the id changes.
-  const [staleGuest, setStaleGuest] = useState<{ workshopId: string; status: NonNullable<typeof guestStatus> } | null>(null);
+  const staleGuestById = useStaleGuestById();
   const [guestRefreshing, setGuestRefreshing] = useState(false);
   // Per-probe token (module registry, workshopId+episode): a workshop-id
   // guard alone cannot tell two probes of the SAME item (close/reopen)
@@ -240,14 +311,12 @@ export const WorkshopPreviewModal: React.FC = () => {
     // The stale status this probe retains on screen while it runs (also the
     // restore point if this probe fails after a superseded probe updated
     // the displayed stale in the meantime).
-    const retainedStale = captured !== undefined
-      ? { workshopId, status: captured }
-      : staleGuest && staleGuest.workshopId === workshopId ? staleGuest : null;
+    const retainedStatus = captured ?? staleGuestSnapshot.get(workshopId);
+    const retainedStale = retainedStatus !== undefined ? { workshopId, status: retainedStatus } : null;
     // Don't overwrite a retained stale status with undefined (close/reopen
     // recapture after the store entry was dropped for reprobing).
-    setStaleGuest((prev) => (captured !== undefined
-      ? { workshopId, status: captured }
-      : prev && prev.workshopId === workshopId ? prev : null));
+    if (captured !== undefined) setStaleGuestEntry(workshopId, captured);
+    probeInFlightCounts.set(workshopId, (probeInFlightCounts.get(workshopId) ?? 0) + 1);
     setGuestRefreshing(true);
     // A cached "unavailable" is never rechecked by the store loader, so drop the cached
     // entry first: reopening this preview rechecks GGNetwork availability fresh.
@@ -269,15 +338,19 @@ export const WorkshopPreviewModal: React.FC = () => {
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
           useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, ...result } }));
-        } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
-          // Superseded by a recheck of the SAME item (close/reopen): its
-          // answer may update the displayed stale status while the current
-          // probe is still running (so the button reads Checking…, not the
+        } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId
+          && (probeInFlightCounts.get(workshopId) ?? 0) > 1) {
+          // Superseded by a recheck of the SAME item (close/reopen) whose probe
+          // is STILL in flight: its answer may update the displayed stale status
+          // while the current probe runs (so the button reads Checking…, not the
           // seed label), but it must never publish into the store over the
-          // current probe's answer. A current-probe failure restores the
-          // retained stale below.
+          // current probe's answer — and once the current probe has settled
+          // (success or failure-restored stale), a late superseded answer must
+          // not overwrite the displayed stale at all (in-flight count back to
+          // just this probe). A current-probe failure restores the retained
+          // stale below.
           const status = result[workshopId];
-          if (status) setStaleGuest({ workshopId, status });
+          if (status) setStaleGuestEntry(workshopId, status);
         }
       } catch {
         // The badge is a hint only; a failed check leaves the item unmarked.
@@ -285,12 +358,14 @@ export const WorkshopPreviewModal: React.FC = () => {
         // probe start, discarding any superseded probe's displayed update.
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
-          setStaleGuest(retainedStale);
+          setStaleGuestEntry(workshopId, retainedStale?.status ?? null);
         }
       }
     })()
       // Settling is the probe's end signal either way (failures included).
       .finally(() => {
+        const remaining = (probeInFlightCounts.get(workshopId) ?? 1) - 1;
+        if (remaining > 0) probeInFlightCounts.set(workshopId, remaining); else probeInFlightCounts.delete(workshopId);
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) setGuestRefreshing(false);
       });
@@ -300,7 +375,7 @@ export const WorkshopPreviewModal: React.FC = () => {
     };
   }, [preview?.workshopId]);
   const displayedGuestStatus = guestStatus
-    ?? (staleGuest && preview && staleGuest.workshopId === preview.workshopId ? staleGuest.status : undefined);
+    ?? (preview ? staleGuestById.get(preview.workshopId) : undefined);
   // Disabled while probing in all cases: with no cached status the answer is
   // unknown until the first probe settles, so GG must not be offered yet.
   const guestUnavailable = displayedGuestStatus === 'unavailable' || guestRefreshing;
@@ -312,19 +387,10 @@ export const WorkshopPreviewModal: React.FC = () => {
   const startingForPreview: WorkshopDownloadSource | null = preview
     ? startingById.get(preview.workshopId) ?? (progressState === 'downloading' ? 'steam' : null)
     : null;
-  // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
-  // Transition-only (same preview id): clearing on mount would erase a
-  // Cancelling mark preserved across a remount for a still-starting download.
-  const prevProgressRef = useRef<{ workshopId: string | undefined; state: typeof progressState }>(
-    { workshopId: preview?.workshopId, state: progressState });
-  React.useEffect(() => {
-    const curId = preview?.workshopId;
-    const prev = prevProgressRef.current;
-    prevProgressRef.current = { workshopId: curId, state: progressState };
-    if (curId && prev.workshopId === curId && prev.state === 'downloading' && progressState !== 'downloading') {
-      setCancellingEntry(curId, false);
-    }
-  }, [progressState, preview?.workshopId]);
+  // A finished, failed or cancelled download ends the "Cancelling…" state:
+  // the module store subscriber above derives that from downloadsById
+  // transitions globally, so a remount seeding a finished state still
+  // clears a preserved mark when the transition already happened.
   const requestCancel = () => {
     if (!preview || cancelling) return;
     const cancellingFor = preview.workshopId;
@@ -336,7 +402,13 @@ export const WorkshopPreviewModal: React.FC = () => {
     setCancellingEntry(cancellingFor, true);
     cancelDownload(cancellingFor)
       .then((found) => { if (!stillCurrent()) return; if (!found) { setCancellingEntry(cancellingFor, false); toast.info('That download is not running yet. Try again in a moment.'); } })
-      .catch((e) => { if (!stillCurrent()) return; setCancellingEntry(cancellingFor, false); toast.error(e, 'Could not cancel the download'); });
+      .catch((e) => { if (!stillCurrent()) return; setCancellingEntry(cancellingFor, false); toast.error(e, 'Could not cancel the download'); })
+      // A token-suppressed settle still clears the shared entry in finally,
+      // guarded against a newer attempt: the episode-keyed registry holds
+      // no newer token for this id (0 after an episode bump with no new
+      // attempt, or this attempt itself), so clearing cannot erase a
+      // newer attempt's mark.
+      .finally(() => { if (attemptsFor(cancellingFor).cancel <= attempt) setCancellingEntry(cancellingFor, false); });
   };
   const startDownload = async (source: WorkshopDownloadSource) => {
     if (!preview || startingSnapshot.has(preview.workshopId)) return;
@@ -347,13 +419,13 @@ export const WorkshopPreviewModal: React.FC = () => {
     setCancellingEntry(startedFor, false);
     try { await download(preview.workshopId, source); }
     catch (err) {
-      if (!stillCurrent()) return;
       if (isCancelMessage(err)) return; // the user stopped it
       const message = errorMessage(err);
-      // Through the module store, not this instance's state: if this
-      // instance has since unmounted and the same preview was reopened,
-      // the live instance derives the error from the store entry.
+      // Write the module error BEFORE the preview-id check: a starter
+      // settling while its preview is closed (or this instance is gone)
+      // still records the error where a reopened preview derives it.
       setDownloadErrorEntry(startedFor, message);
+      if (!stillCurrent()) return;
       if (source === 'steam' && /^(sign in to steam|steam login required)/i.test(message)) openAuth();
     } finally {
       // Deleting/clearing through the external stores rerenders whichever
@@ -485,7 +557,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                         if (applying) return;
                         const applyingFor = installed.workshopId ?? preview.workshopId;
                         const attempt = nextAttemptToken(applyingFor, 'apply');
-                        setApplying(true);
+                        setApplyingEntry(applyingFor, true);
                         void (async () => {
                           if (installed.type === 'application' && !await ensureApplicationTrusted(installed)) {
                             if (isCurrentAttempt(applyingFor, 'apply', attempt)
@@ -525,7 +597,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                           // Only the attempt that owns the busy state clears it:
                           // a superseded attempt settling late must not unbusy
                           // a newer attempt still in flight.
-                          .finally(() => { if (isCurrentAttempt(applyingFor, 'apply', attempt)) setApplying(false); });
+                          .finally(() => { if (attemptsFor(applyingFor).apply <= attempt) setApplyingEntry(applyingFor, false); });
                       }}
                     >
                       <MonitorSmartphone size={14} /> {applying ? 'Applying…' : 'Apply Now'}

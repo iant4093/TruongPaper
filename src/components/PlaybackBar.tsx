@@ -171,7 +171,21 @@ export const PlaybackBar: React.FC = () => {
   // on re-enable, but only when focus was actually lost to <body>.
   const footerRef = useRef<HTMLElement>(null);
   const hadFocusActionRef = useRef<string | null>(null);
+  const programmaticRefocusRef = useRef(false);
   const prevBusyRef = useRef(false);
+  // Focus leaving the footer for a real outside control ends the remembered
+  // action immediately, instead of leaving it stale until the next busy
+  // settle could steal focus back.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (target instanceof Node && footerRef.current && !footerRef.current.contains(target)) {
+        hadFocusActionRef.current = null;
+      }
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return () => document.removeEventListener('focusin', onFocusIn);
+  }, []);
   const busy = pending || nextPending || retryingIds.size > 0;
   useEffect(() => {
     const wasBusy = prevBusyRef.current;
@@ -187,9 +201,16 @@ export const PlaybackBar: React.FC = () => {
     }
     if (!wasBusy || busy) return;
     hadFocusActionRef.current = null;
-    footerRef.current?.querySelector<HTMLElement>(`[data-playback-action="${action}"]:not(:disabled)`)?.focus();
+    const target = footerRef.current?.querySelector<HTMLElement>(`[data-playback-action="${action}"]:not(:disabled)`);
+    if (target) {
+      // Tag this restore so its own focus event does not re-set the stale action.
+      programmaticRefocusRef.current = true;
+      target.focus();
+      programmaticRefocusRef.current = false;
+    }
   }, [busy, info.monitorId]);
   const captureAction = (event: React.SyntheticEvent) => {
+    if (programmaticRefocusRef.current) return;
     const action = (event.target as HTMLElement).closest?.<HTMLElement>('[data-playback-action]')?.dataset.playbackAction;
     if (action) hadFocusActionRef.current = action;
   };

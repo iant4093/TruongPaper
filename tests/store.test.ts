@@ -1324,3 +1324,376 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     expect(monitorCalls).toBeGreaterThanOrEqual(3);
   });
 });
+
+describe('round-9 landing/tombstone race pins', () => {
+  it('syncLocalSteamFolders does not resurrect a wallpaper deleted mid-scan, but still adds genuinely new items', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    let releaseScan!: (listed: unknown) => void;
+    const scanGate = new Promise<unknown>((resolve) => { releaseScan = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'steam_sync_local_folders') return scanGate;
+      return responses[cmd] ?? null;
+    });
+    const syncing = useAppStore.getState().syncLocalSteamFolders();
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_sync_local_folders')).toBe(true));
+    // Deleted mid-scan: the tombstone + landed-epoch bump are fresher than
+    // the scan snapshot that is still in flight.
+    await useAppStore.getState().deleteWallpaper('workshop:2');
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+    // The stale scan snapshot still lists the deleted item, plus a new one.
+    releaseScan([
+      { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} },
+      { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} },
+      { wallpaperId: 'workshop:3', userProperties: {}, adjustments: {} },
+    ]);
+    await syncing;
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(expect.arrayContaining(['workshop:1', 'workshop:3']));
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain('workshop:2');
+  });
+
+  it('applyPreset re-list landing is skipped when a favorite landed during the re-list (epoch moved)', async () => {
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:1', isFavorite: false, userProperties: { rain_speed: 0.1 }, adjustments: { volume: 1 } } as never],
+      presetsByWallpaper: { 'workshop:1': [] },
+    });
+    let releaseList!: (listed: unknown) => void;
+    const listGate = new Promise<unknown>((resolve) => { releaseList = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return listGate;
+      return responses[cmd] ?? null;
+    });
+    const applying = useAppStore.getState().applyPreset('workshop:1', 'unknown');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
+    // A favorite mark LANDS during the re-list: it bumps the wallpapers
+    // landed-epoch, so the in-flight snapshot is stale and must be skipped
+    // wholesale (neither its favorite=false nor its listed props land).
+    await useAppStore.getState().setWallpaperFavorite('workshop:1', true);
+    releaseList([{ wallpaperId: 'workshop:1', isFavorite: false, userProperties: { rain_speed: 2.5 }, adjustments: { volume: 0.5 } }]);
+    await applying;
+    const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'workshop:1')!;
+    expect(wallpaper.isFavorite).toBe(true);
+    expect(wallpaper.userProperties).toEqual({ rain_speed: 0.1 });
+  });
+
+  it('applyPreset re-list landing does not resurrect a wallpaper deleted during the re-list', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', userProperties: { rain_speed: 0.1 }, adjustments: {} } as never,
+        { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} } as never,
+      ],
+      presetsByWallpaper: { 'workshop:1': [] },
+    });
+    let releaseList!: (listed: unknown) => void;
+    const listGate = new Promise<unknown>((resolve) => { releaseList = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return listGate;
+      return responses[cmd] ?? null;
+    });
+    const applying = useAppStore.getState().applyPreset('workshop:1', 'unknown');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
+    await useAppStore.getState().deleteWallpaper('workshop:1');
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:2']);
+    releaseList([
+      { wallpaperId: 'workshop:1', userProperties: { rain_speed: 2.5 }, adjustments: {} },
+      { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} },
+    ]);
+    await applying;
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:2']);
+  });
+
+  it('refreshAll playlistsLoaded stale branch: a playlistsSeq landing during the flight discards the snapshot and keeps the prior false gate', async () => {
+    useAppStore.setState({ playlists: [], playlistsLoaded: false, selectedPlaylistId: null });
+    let releasePlaylists!: (listed: unknown) => void;
+    const playlistsGate = new Promise<unknown>((resolve) => { releasePlaylists = resolve; });
+    const savedPlaylist = { playlistId: 'pl-new', name: 'New', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'playlist_list') return playlistsGate;
+      if (cmd === 'playlist_save') return savedPlaylist;
+      return responses[cmd] ?? null;
+    });
+    const loading = useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'playlist_list')).toBe(true));
+    // A save LANDS during the flight (playlistsSeq bump): the load's
+    // playlist_list snapshot is stale for that slice, so it is discarded —
+    // including its would-be `playlistsLoaded = true` normalization. The
+    // prior false gate and the fresher saved playlist both survive.
+    await useAppStore.getState().savePlaylist(savedPlaylist as never);
+    expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['pl-new']);
+    releasePlaylists([]);
+    await loading;
+    expect(useAppStore.getState().playlistsLoaded).toBe(false);
+    expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['pl-new']);
+  });
+
+  for (const light of [false, true]) {
+    it(`landed-empty monitors+wallpapers slices own their slices during a ${light ? 'light' : 'full'} load flight`, async () => {
+      useAppStore.setState({
+        wallpapers: [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never],
+        monitors: [{ monitorId: 'M1', userPaused: false } as never],
+        selectedMonitorId: 'M1',
+      });
+      let releaseMonitors!: (monitors: unknown) => void;
+      const monitorsGate = new Promise<unknown>((resolve) => { releaseMonitors = resolve; });
+      let releaseWallpapers!: (listed: unknown) => void;
+      const wallpapersGate = new Promise<unknown>((resolve) => { releaseWallpapers = resolve; });
+      let monitorCalls = 0;
+      let wallpaperCalls = 0;
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'monitors_list') {
+          monitorCalls += 1;
+          return monitorCalls === 1 ? monitorsGate : [];
+        }
+        if (cmd === 'library_list_wallpapers') {
+          wallpaperCalls += 1;
+          return wallpaperCalls === 1 ? wallpapersGate : responses[cmd] ?? null;
+        }
+        return responses[cmd] ?? null;
+      });
+      const loading = useAppStore.getState().refreshAll(light ? { light: true } : undefined);
+      await vi.waitFor(() => expect(monitorCalls).toBe(1));
+      await vi.waitFor(() => expect(wallpaperCalls).toBe(1));
+      // Landed-empty landings during the flight: a live refresh lands ZERO
+      // monitors, and deleting the only wallpaper lands an EMPTY wallpapers
+      // slice. Emptiness is not "never landed": both landed seqs moved, so
+      // the load snapshot must not resurrect either slice.
+      await useAppStore.getState().refreshLive();
+      expect(useAppStore.getState().monitors).toEqual([]);
+      await useAppStore.getState().deleteWallpaper('workshop:1');
+      expect(useAppStore.getState().wallpapers).toEqual([]);
+      releaseMonitors([{ monitorId: 'M-load', userPaused: false }]);
+      releaseWallpapers([{ wallpaperId: 'workshop:loaded', userProperties: {}, adjustments: {} }]);
+      await loading;
+      expect(useAppStore.getState().monitors).toEqual([]);
+      expect(useAppStore.getState().wallpapers).toEqual([]);
+      expect(useAppStore.getState().selectedMonitorId).toBeNull();
+    });
+  }
+
+  it('deleteWallpaper error-path re-list: stale merge keeps fresher local data, adds snapshot-only items, and still scrubs the target + its playlist/monitor', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:2', isFavorite: false, userProperties: {}, adjustments: {} } as never,
+      ],
+      playlists: [{ playlistId: 'pl1', name: 'P1', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }] } as never],
+      selectedPlaylistId: 'pl1',
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1' } as never],
+    });
+    let releaseList!: (listed: unknown) => void;
+    const listGate = new Promise<unknown>((resolve) => { releaseList = resolve; });
+    const imported = { wallpaperId: 'workshop:3', userProperties: {}, adjustments: {} };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') throw new Error('files locked');
+      if (cmd === 'library_list_wallpapers') return listGate;
+      if (cmd === 'library_import_local') return imported;
+      return responses[cmd] ?? null;
+    });
+    const deleting = useAppStore.getState().deleteWallpaper('workshop:1');
+    const deletingAssert = expect(deleting).rejects.toThrow('files locked');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
+    // Fresher landings during the error-path re-list: a favorite on
+    // workshop:2 and a locally imported workshop:3.
+    await useAppStore.getState().setWallpaperFavorite('workshop:2', true);
+    await useAppStore.getState().importLocalWallpaper('/walls/new');
+    // Stale snapshot: the backend row is already gone (post-row file-removal
+    // failure — the re-list confirms the row deletion), workshop:2
+    // unfavorited, and a backend-only workshop:4.
+    releaseList([
+      { wallpaperId: 'workshop:2', isFavorite: false, userProperties: {}, adjustments: {} },
+      { wallpaperId: 'workshop:4', userProperties: {}, adjustments: {} },
+    ]);
+    await deletingAssert;
+    const wallpapers = useAppStore.getState().wallpapers;
+    // Target scrubbed from local state…
+    expect(wallpapers.map((w) => w.wallpaperId)).not.toContain('workshop:1');
+    // …the mid-flight favorite and import survive the stale merge…
+    expect(wallpapers.find((w) => w.wallpaperId === 'workshop:2')?.isFavorite).toBe(true);
+    expect(wallpapers.map((w) => w.wallpaperId)).toContain('workshop:3');
+    // …and the snapshot-only item is still added (upsert-only stale branch).
+    expect(wallpapers.map((w) => w.wallpaperId)).toContain('workshop:4');
+    // The local scrub mirrors the backend's: emptied playlist dropped,
+    // its display falls back to Photos, selection repaired.
+    expect(useAppStore.getState().playlists).toEqual([]);
+    expect(useAppStore.getState().selectedPlaylistId).toBeNull();
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: { kind: 'photo_api' }, activeWallpaperId: null });
+  });
+
+  it('deleteWallpaper error-path scrub bumps the monitors landed-epoch: an in-flight load snapshot must not overwrite the scrubbed monitors', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} } as never,
+      ],
+      playlists: [{ playlistId: 'pl1', name: 'P1', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }] } as never],
+      selectedPlaylistId: 'pl1',
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1' } as never],
+      selectedMonitorId: 'M1',
+    });
+    let releaseMonitors!: (monitors: unknown) => void;
+    const monitorsGate = new Promise<unknown>((resolve) => { releaseMonitors = resolve; });
+    let monitorCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') throw new Error('files locked');
+      if (cmd === 'monitors_list') {
+        monitorCalls += 1;
+        return monitorCalls === 1 ? monitorsGate : [{ monitorId: 'M1', userPaused: false }];
+      }
+      if (cmd === 'library_list_wallpapers') {
+        return [{ wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} }];
+      }
+      return responses[cmd] ?? null;
+    });
+    const loading = useAppStore.getState().refreshAll();
+    await vi.waitFor(() => expect(monitorCalls).toBe(1));
+    // The delete fails, its error-path re-list + scrub land during the load
+    // flight (bumps the monitors landed-epoch and rewrites M1 locally).
+    await expect(useAppStore.getState().deleteWallpaper('workshop:1')).rejects.toThrow('files locked');
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: { kind: 'photo_api' }, activeWallpaperId: null });
+    // The load's stale monitors snapshot still shows the deleted playlist
+    // playing on M1: landing it would undo the scrub.
+    releaseMonitors([{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1', name: 'stale-load' }]);
+    await loading;
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: { kind: 'photo_api' }, activeWallpaperId: null });
+    expect(useAppStore.getState().monitors[0]).not.toMatchObject({ name: 'stale-load' });
+  });
+
+  it('write-error recovery does not resurrect the failed item when it was deleted mid-fetch (resurrectsDeleted fallback)', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: { rain_speed: 1 }, adjustments: {} } as never,
+        { wallpaperId: 'workshop:2', workshopId: '2', isFavorite: false, userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    let releaseList!: (listed: unknown) => void;
+    const listGate = new Promise<unknown>((resolve) => { releaseList = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitor_update_property') throw new Error('write refused');
+      if (cmd === 'library_list_wallpapers') return listGate;
+      return responses[cmd] ?? null;
+    });
+    const writing = useAppStore.getState().updateWallpaperProperty('workshop:1', 'rain_speed', 9.9);
+    const writingAssert = expect(writing).rejects.toThrow('write refused');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
+    // The FAILED item itself is deleted while the recovery fetch is in
+    // flight (tombstone landed after fetch start).
+    await useAppStore.getState().deleteWallpaper('workshop:1');
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:2']);
+    // Recovery snapshot carries the backend rollback for the failed item
+    // plus a genuinely new workshop:3.
+    releaseList([
+      { wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: { rain_speed: 1 }, adjustments: {} },
+      { wallpaperId: 'workshop:2', workshopId: '2', isFavorite: false, userProperties: {}, adjustments: {} },
+      { wallpaperId: 'workshop:3', workshopId: '3', isFavorite: false, userProperties: {}, adjustments: {} },
+    ]);
+    await writingAssert;
+    // resurrectsDeleted(fresh) is true, so the targeted rollback is skipped
+    // and the fallback mergeNew only adds the never-deleted new item.
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).not.toContain('workshop:1');
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(expect.arrayContaining(['workshop:2', 'workshop:3']));
+    expect(useAppStore.getState().writeError).toContain('write refused');
+  });
+
+  it('deletePlaylist reload race: a monitors landing during the reload makes the stale reload snapshot skip entirely', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({
+      playlists: [{ playlistId: 'a', name: 'A' } as never, { playlistId: 'b', name: 'B' } as never],
+      selectedPlaylistId: 'a',
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'a' }, activeWallpaperId: null } as never],
+    });
+    let releaseMonitors!: (monitors: unknown) => void;
+    const monitorsGate = new Promise<unknown>((resolve) => { releaseMonitors = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitors_list') return monitorsGate;
+      return responses[cmd] ?? null;
+    });
+    const deleting = useAppStore.getState().deletePlaylist('a');
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitors_list')).toBe(true));
+    // A wallpaper://changed landing during the reload is fresher than the
+    // reload snapshot (monitors landed-epoch moved).
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: 'workshop:9' },
+        currentItem: { wallpaperId: 'workshop:9', title: 'Fresh', type: 'video' },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:9' });
+    releaseMonitors([{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'a' }, activeWallpaperId: null, name: 'stale-reload' }]);
+    await deleting;
+    expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['b']);
+    expect(useAppStore.getState().selectedPlaylistId).toBeNull();
+    // Stale reload skipped: the fresher event's source survives.
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:9' });
+    expect(useAppStore.getState().monitors[0]).not.toMatchObject({ name: 'stale-reload' });
+  });
+
+  it('applyMonitorSource showList race: a monitors landing during the post-apply list fetch makes the stale list skip', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } as never],
+      wallpapers: [],
+    });
+    let releaseMonitors!: (monitors: unknown) => void;
+    const monitorsGate = new Promise<unknown>((resolve) => { releaseMonitors = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitors_list') return monitorsGate;
+      return responses[cmd] ?? null;
+    });
+    const applying = useAppStore.getState().applyMonitorSource('M1', { kind: 'photo_api' });
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'monitors_list')).toBe(true));
+    // Fresher monitors landing during showList's fetch (epoch moved).
+    listeners.get('wallpaper://changed')!({
+      payload: {
+        monitorId: 'M1',
+        source: { kind: 'workshop', wallpaperId: 'workshop:9' },
+        currentItem: { wallpaperId: 'workshop:9', title: 'Fresh', type: 'video' },
+        transitionUsed: 'crossfade',
+      } as never,
+    });
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:9' });
+    releaseMonitors([{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null, name: 'stale-showlist' }]);
+    await applying;
+    expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:9' });
+    expect(useAppStore.getState().monitors[0]).not.toMatchObject({ name: 'stale-showlist' });
+  });
+
+  it('a queued settings://changed whose consumption re-read REJECTS after a newer write landed does not publish its fallback payload (stillCurrent rejection guard)', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({ settings: { fpsCap: 30, qualityPreset: 'low' } as never });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    let rejectReread!: (error: Error) => void;
+    const rereadGate = new Promise<unknown>((_resolve, reject) => { rejectReread = reject; });
+    let reads = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'settings_update') { await writeGate; return null; }
+      if (cmd === 'settings_get') {
+        reads += 1;
+        if (reads === 1) return { fpsCap: 42, qualityPreset: 'write-read' };
+        if (reads === 2) return rereadGate; // queued-event consumption re-read, held then rejected
+        return { fpsCap: 60, qualityPreset: 'newer-write' };
+      }
+      return null;
+    });
+    const write = useAppStore.getState().updateSettings({ fpsCap: 99 } as never);
+    listeners.get('settings://changed')!({ payload: { fpsCap: 111, qualityPreset: 'event-payload' } });
+    releaseWrite();
+    await vi.waitFor(() => expect(reads).toBe(2));
+    // Newer write lands entirely during the held consumption re-read.
+    const newerWrite = useAppStore.getState().updateSettings({ fpsCap: 60 } as never);
+    await newerWrite;
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'newer-write' });
+    // The consumption re-read now REJECTS: the catch-branch fallback to the
+    // queued payload must ALSO be stillCurrent-guarded — publishing the
+    // payload here would overwrite the newer write's confirmed value.
+    rejectReread(new Error('re-read down'));
+    await write;
+    expect(useAppStore.getState().settings).toMatchObject({ fpsCap: 60, qualityPreset: 'newer-write' });
+  });
+});

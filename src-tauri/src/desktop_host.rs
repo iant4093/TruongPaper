@@ -1249,7 +1249,35 @@ mod platform {
                     let _ = tx.send(Vec::new());
                     return;
                 }
-                let _ = tx.send(out);
+                // Track the created windows by monitor id (they are staged in
+                // the WINDOWS registry above, generation-tagged by this
+                // closure's token) so a stale-after-send can recover and
+                // close exactly them.
+                let staged_ids: Vec<String> = out.iter().map(|t| t.monitor_id.clone()).collect();
+                let send_failed = tx.send(out).is_err();
+                // Recheck generation AFTER the send attempt: a timeout landing
+                // between the pre-send check and now (the caller bumps the
+                // generation and returns empty surfaces) or a dropped receiver
+                // means nobody takes these surfaces — close the staged windows
+                // recovered from the WINDOWS registry instead of leaking them
+                // staged on the desktop. (A send that beats the caller's
+                // timeout bump by a hair can still slip this recheck; the next
+                // create/teardown drains the registry and closes them.)
+                if send_failed || CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                    WINDOWS.with(|w| {
+                        let mut slot = w.borrow_mut();
+                        let mut kept = Vec::new();
+                        for (id, window) in slot.drain(..) {
+                            if staged_ids.contains(&id) {
+                                window.orderOut(None);
+                                window.close();
+                            } else {
+                                kept.push((id, window));
+                            }
+                        }
+                        *slot = kept;
+                    });
+                }
             });
             if let Err(err) = dispatched {
                 tracing::warn!("could not reach the main thread for desktop windows: {err}");
@@ -1774,6 +1802,21 @@ mod platform {
                     };
                     match instance.create_surface_unsafe(target) {
                         Ok(surface) => {
+                            // Duplicate-HWND guard for newly created surfaces
+                            // too (the kept path checks its retained handle
+                            // against the surfaces; this side was unchecked):
+                            // a recycled handle value equal to a retained
+                            // entry's would leave two entries owning one HWND.
+                            // Drop this surface/window and force a rebuild,
+                            // whose recreation drops the stale entry without
+                            // touching this window again.
+                            if self.hwnds.iter().any(|(_, h, _, _)| h.0 == hwnd.0) {
+                                drop(surface);
+                                let _ = DestroyWindow(hwnd);
+                                self.lost_found = true;
+                                self.explorer_restarted = true;
+                                continue;
+                            }
                             // Only windows with a live surface are retained: an orphaned
                             // visible desktop window with no owner must never survive.
                             self.hwnds.push((m.monitor_id.clone(), hwnd, r, false));
@@ -3218,11 +3261,15 @@ impl MonitorRenderer {
         &mut self,
         running_elsewhere: &HashMap<String, usize>,
     ) -> Option<WallpaperDiagnosticsPayload> {
-        if let Some(wallpaper_id) = self.diag_clear.take() {
+        // Peek first, consume only when actually emitting: taking it up front
+        // lost the clear when suppression applied (the wallpaper still
+        // running elsewhere), so no later pass ever emitted it.
+        if let Some(wallpaper_id) = self.diag_clear.clone() {
             let still_running = wallpaper_id
                 .as_ref()
                 .is_some_and(|id| running_elsewhere.get(id).is_some_and(|&n| n > 0));
             if !still_running {
+                self.diag_clear.take();
                 return Some(WallpaperDiagnosticsPayload {
                     monitor_id: self.monitor_id.clone(),
                     wallpaper_id,
@@ -3394,17 +3441,25 @@ impl MonitorRenderer {
                 if let Content::Scene(scene) = &mut self.content {
                     if same_scene(&scene.desc, &desc) {
                         if scene.desc.user_properties_json != desc.user_properties_json {
-                            // Fresh paused/owner/volume first (the render loop
+                            // Fresh paused/owner first (the render loop
                             // re-syncs idempotently later in the pass): the
                             // property flush replans sounds, and it must see
-                            // this pass's state, not the previous frame's.
+                            // this pass's paused/owner, not the previous
+                            // frame's. Adjustments come *after* the property
+                            // flush: applied first (first-volume path) it
+                            // would start the pre-property sound plans and
+                            // the flush would immediately restart them replanned;
+                            // after, it only retunes the master volume live
+                            // (or starts the post-property plans on a fresh
+                            // player, whose flush replan is skipped for want
+                            // of a stored volume).
                             scene.set_paused(scene_paused);
                             scene.set_sound_owner(scene_sound_owner);
+                            scene.apply_properties(device, queue, &desc.user_properties_json);
                             scene.apply_adjustments(
                                 &rt.map(MonitorRuntime::effective_adjustments)
                                     .unwrap_or_default(),
                             );
-                            scene.apply_properties(device, queue, &desc.user_properties_json);
                         }
                         scene.wallpaper_id = rt.and_then(|r| r.wallpaper_id.clone());
                         scene.desc = desc;
@@ -3509,6 +3564,16 @@ impl MonitorRenderer {
                 if let Some(ActiveRuntime::Scene(fresh)) = rt.map(|r| &r.active) {
                     if fresh.user_properties_json != desc.user_properties_json {
                         state.apply_properties(device, queue, &fresh.user_properties_json);
+                    }
+                }
+                // Success path clears the dropped scene's diagnostics too
+                // (previously only the failure arm did): when the dropped
+                // wallpaper differs from the new scene's, its UI list would
+                // otherwise stay stale forever — the new scene's own first
+                // emission only replaces its own wallpaper's list.
+                if let Some(dropped_id) = dropped_wallpaper_id.clone() {
+                    if dropped_id != state.wallpaper_id {
+                        self.diag_clear = Some(dropped_id);
                     }
                 }
                 self.content = Content::Scene(Box::new(state));
@@ -4542,11 +4607,20 @@ fn run_renderer(
                 let _ = gpu.device.poll(wgpu::Maintain::Wait);
                 let mut carried: HashMap<String, Carry> = HashMap::new();
                 let mut kept: Vec<MonitorRenderer> = Vec::new();
+                // Diagnostics clears for renderers this rebuild drops: they
+                // never reach `take_diagnostics` again, so without queueing
+                // them here their scene's UI list stays stale forever.
+                let mut removed_diag_clears: Vec<(String, Option<String>)> = Vec::new();
                 for m in monitors.drain(..) {
                     if keep.contains(&m.monitor_id) {
                         kept.push(m);
                     } else if diff.unchanged.contains(&m.monitor_id) {
                         carried.insert(m.monitor_id.clone(), m.into_carry());
+                    } else if let Some(wallpaper_id) = m.diag_clear.clone() {
+                        removed_diag_clears.push((m.monitor_id.clone(), wallpaper_id));
+                    } else if let Content::Scene(scene) = &m.content {
+                        removed_diag_clears
+                            .push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
                     }
                 }
                 // Only displays that still had a renderer keep their window.
@@ -4577,6 +4651,42 @@ fn run_renderer(
                         }
                         // The surface is already dropped; take its desktop window with it.
                         None => desktop.teardown_monitor(app, &monitor_id),
+                    }
+                }
+                // Carried content whose surface recreation failed is dropped
+                // with its Carry: queue its diagnostics clear the same way.
+                for (monitor_id, carry) in carried {
+                    if let Some(wallpaper_id) = carry.diag_clear.clone() {
+                        removed_diag_clears.push((monitor_id, wallpaper_id));
+                    } else if let Content::Scene(scene) = &carry.content {
+                        removed_diag_clears.push((monitor_id, scene.wallpaper_id.clone()));
+                    }
+                }
+                // Emit the rebuild-drain clears, suppressed for a wallpaper
+                // still running on a surviving monitor (its own list is
+                // authoritative, mirroring `take_diagnostics`).
+                if !removed_diag_clears.is_empty() {
+                    let running: std::collections::HashSet<String> = monitors
+                        .iter()
+                        .filter_map(|m| match &m.content {
+                            Content::Scene(scene) => scene.wallpaper_id.clone(),
+                            _ => None,
+                        })
+                        .collect();
+                    for (monitor_id, wallpaper_id) in removed_diag_clears {
+                        let still_running =
+                            wallpaper_id.as_ref().is_some_and(|id| running.contains(id));
+                        if !still_running {
+                            emit_json(
+                                app,
+                                EVENT_WALLPAPER_DIAGNOSTICS,
+                                WallpaperDiagnosticsPayload {
+                                    monitor_id,
+                                    wallpaper_id,
+                                    messages: Vec::new(),
+                                },
+                            );
+                        }
                     }
                 }
                 refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
@@ -4901,6 +5011,40 @@ fn run_renderer(
                 }
                 // A debounced property reload still waiting: keep ticking until it ran.
                 animating |= scene.flush_pending_reload(&gpu.device, &gpu.queue);
+            }
+        }
+        // Recompute sound owners AFTER the scene swaps in the pass above:
+        // the pre-pass snapshot predates `finish_scene` installs, so a newly
+        // installed scene was property-flushed/framed with the previous
+        // content's ownership (or none) for a whole pass. Two-phase again:
+        // every loser stops before any gainer starts, then the fresh
+        // owner/volume is synced into each scene before the frame pass.
+        let owners = sound_owners(
+            &monitors
+                .iter()
+                .map(|m| match &m.content {
+                    Content::Scene(scene) => Some((scene_key(&scene.desc), playing(&m.monitor_id))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        for (m, owner) in monitors.iter_mut().zip(&owners) {
+            if let Content::Scene(scene) = &mut m.content {
+                if scene.sound_owner && !*owner {
+                    scene.set_sound_owner(false);
+                }
+            }
+        }
+        for (index, m) in monitors.iter_mut().enumerate() {
+            if let Content::Scene(scene) = &mut m.content {
+                if !shows_system_wallpaper(rt_of(&m.monitor_id)) {
+                    scene.set_sound_owner(owners[index]);
+                    scene.apply_adjustments(
+                        &rt_of(&m.monitor_id)
+                            .map(MonitorRuntime::effective_adjustments)
+                            .unwrap_or_default(),
+                    );
+                }
             }
         }
         let overlay_prefs = host.overlay_prefs();

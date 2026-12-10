@@ -42,6 +42,9 @@ const MAX_PLAYLIST_ITEMS = 1000;
  *  writes every property through its own IPC call, so an unbounded preset
  *  from a crafted file must not turn an import into unbounded live writes. */
 const MAX_PRESET_PROPERTIES = 1000;
+/** Aggregate property budget across one whole import: the per-preset cap
+ *  alone would allow 1000 presets × 1000 properties of live writes. */
+const MAX_IMPORT_PRESET_PROPERTIES_TOTAL = 100_000;
 const MAX_NAME_CHARS = 128;
 const MAX_ID_CHARS = 512;
 const charCount = (s: string) => [...s].length;
@@ -50,7 +53,7 @@ const charCount = (s: string) => [...s].length;
 const ADJUSTMENT_RANGES: Record<string, readonly [number, number]> = {
   volume: [0, 1], audioSensitivity: [0, 5], playbackSpeed: [0.1, 2], zoom: [0.5, 2],
   offsetX: [-1, 1], offsetY: [-1, 1], brightness: [-0.5, 0.5], contrast: [0.5, 2],
-  saturation: [0, 2], hueShift: [-Math.PI, Math.PI],
+  saturation: [0, 2], hueShift: [-3.1415927410125732, 3.1415927410125732],
 };
 const FIT_MODES = ['fill', 'fit_blur', 'fit_black', 'stretch'];
 
@@ -145,7 +148,16 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
   const rawPresets = Array.isArray(data.presets) ? data.presets : [];
   // Trim ids/names like playlists above: padded values would miss their wallpaper
   // lookup (and the duplicate-name check) downstream.
-  const presets = rawPresets.filter(isValidPreset).map((p) => ({ ...p, presetId: p.presetId.trim(), wallpaperId: p.wallpaperId.trim(), name: p.name.trim() }));
+  const validPresets = rawPresets.filter(isValidPreset).map((p) => ({ ...p, presetId: p.presetId.trim(), wallpaperId: p.wallpaperId.trim(), name: p.name.trim() }));
+  // Aggregate budget: stop admitting presets once the total property count
+  // would exceed the cap (the rest count as dropped, like invalid ones).
+  let totalPresetProperties = 0;
+  const presets = validPresets.filter((p) => {
+    const count = Object.keys(p.properties).length;
+    if (totalPresetProperties + count > MAX_IMPORT_PRESET_PROPERTIES_TOTAL) return false;
+    totalPresetProperties += count;
+    return true;
+  });
   const seenSlugs = new Set<string>();
   const albumSlugs = (Array.isArray(data.albumSlugs) ? data.albumSlugs : [])
     .filter((s): s is string => typeof s === 'string')
@@ -185,8 +197,8 @@ const livePlaylistsDraftRef: { current: Playlist | null } = { current: null };
  * for rendering, so a remounted instance reflects flags cleared (or set)
  * while it was gone.
  */
-interface PlaylistsBusyState { savingDraft: boolean; importingPlaylists: boolean }
-let playlistsBusyState: PlaylistsBusyState = { savingDraft: false, importingPlaylists: false };
+interface PlaylistsBusyState { savingDraft: boolean; importingPlaylists: boolean; deletingPlaylist: boolean }
+let playlistsBusyState: PlaylistsBusyState = { savingDraft: false, importingPlaylists: false, deletingPlaylist: false };
 const playlistsBusyListeners = new Set<() => void>();
 const subscribePlaylistsBusy = (listener: () => void): (() => void) => {
   playlistsBusyListeners.add(listener);
@@ -241,6 +253,9 @@ export const PlaylistsView: React.FC<{
   // so a second file picked mid-import cannot interleave its writes.
   const importingPlaylists = playlistsBusy.importingPlaylists;
   const setImportingPlaylists = (value: boolean) => setPlaylistsBusy({ importingPlaylists: value });
+  const deletingPlaylist = playlistsBusy.deletingPlaylist;
+  const setDeletingPlaylist = (value: boolean) => setPlaylistsBusy({ deletingPlaylist: value });
+  const anyPlaylistsBusy = (): boolean => playlistsBusyState.savingDraft || playlistsBusyState.importingPlaylists || playlistsBusyState.deletingPlaylist;
   // Latest-value mirrors for async completions (save/import/remove) that must not
   // act on the draft captured when they started.
   const draftRef = useRef(draft);
@@ -304,9 +319,9 @@ export const PlaylistsView: React.FC<{
     });
 
   const editPlaylist = async (playlist: Playlist) => {
-    if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
+    if (anyPlaylistsBusy()) return;
     if (draftDirty && !(await confirmDiscardDraft())) return;
-    if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
+    if (anyPlaylistsBusy()) return;
     openDraft(JSON.parse(JSON.stringify(playlist)) as Playlist);
   };
 
@@ -316,8 +331,8 @@ export const PlaylistsView: React.FC<{
   };
 
   const saveDraft = async () => {
-    // Mutual exclusion with an import: neither may write while the other runs.
-    if (!draft || playlistsBusyState.savingDraft || playlistsBusyState.importingPlaylists) return;
+    // Mutual exclusion with an import/delete: neither may write while another runs.
+    if (!draft || anyPlaylistsBusy()) return;
     // Reconcile with the store first: the same playlist may have been edited in the
     // details drawer (or elsewhere) since this draft was opened. If the store copy no
     // longer matches the draft's base, refresh the draft from the store and abort —
@@ -359,13 +374,14 @@ export const PlaylistsView: React.FC<{
     // Registry check (synchronous, survives remounts): deleting during an
     // import/save would race its writes — a later import save (or this
     // delete's own Undo below) would resurrect the playlist over them.
-    if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
+    if (anyPlaylistsBusy()) return;
     const draftAtDelete = livePlaylistsDraftRef.current;
     const users = usedBy(p.playlistId);
     const ok = await confirmAction(`Delete the playlist “${p.name}”?`, 'Delete playlist',
       users.length ? `${users.join(', ')} ${users.length === 1 ? 'is' : 'are'} playing it right now.` : undefined);
     if (!ok) return;
-    if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
+    if (anyPlaylistsBusy()) return;
+    setDeletingPlaylist(true);
     try {
       await deletePlaylist(p.playlistId);
       // Close only the exact draft object captured at delete start: a newer
@@ -373,10 +389,13 @@ export const PlaylistsView: React.FC<{
       // not be discarded by this completion.
       if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
       toast.info(`Deleted “${p.name}”`, async () => {
-        if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
+        // Fail visibly while busy (throwing keeps the toast for a retry)
+        // instead of silently returning and losing the Undo.
+        if (anyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
         await savePlaylist(p);
       });
     } catch (err) { toast.error(err, 'Could not delete'); }
+    finally { setDeletingPlaylist(false); }
   };
 
   const exportPlaylists = async () => {
@@ -444,15 +463,43 @@ export const PlaylistsView: React.FC<{
       }
     }
     const snapshotAdjustments = { ...wallpaper.adjustments };
+    let rollbackMissingKeys = missingKeys;
     const writeProps = async (props: Record<string, string | number | boolean>) => {
       for (const [propKey, propValue] of Object.entries(props)) {
         await invoke('monitor_update_property', { wallpaperId: preset.wallpaperId, propKey, propValue });
       }
     };
+    // Re-snapshot at rollback time (after the savePreset flush): a value
+    // changed DURING this restore — neither the imported value nor the
+    // pre-restore snapshot — is a during-restore edit and must be preserved
+    // instead of being clobbered by the stale snapshot. A fresh value equal
+    // to the imported value (or still showing the pre-restore snapshot,
+    // when the store has not applied the imported writes) rolls back to
+    // the original target exactly as before.
     const rollback = async (): Promise<boolean> => {
       try {
-        await writeProps(rollbackProps);
-        await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: snapshotAdjustments });
+        const fresh = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId);
+        const effectiveRollback: Record<string, string | number | boolean> = Object.create(null);
+        for (const [k, v] of Object.entries(rollbackProps)) effectiveRollback[k] = v;
+        let effectiveMissing = 0;
+        if (fresh) {
+          for (const key of Object.keys(importedProps)) {
+            const freshValue = Object.hasOwn(fresh.userProperties, key) ? fresh.userProperties[key] : undefined;
+            if (freshValue !== undefined && freshValue !== importedProps[key] && freshValue !== rollbackProps[key]) {
+              effectiveRollback[key] = freshValue;
+            } else if (!Object.hasOwn(effectiveRollback, key)) {
+              effectiveMissing += 1;
+            }
+          }
+        } else {
+          effectiveMissing = missingKeys;
+        }
+        rollbackMissingKeys = effectiveMissing;
+        const freshAdjustments = fresh?.adjustments;
+        const adjustmentsDifferFromImport = !!freshAdjustments
+          && Object.keys(preset.adjustments).some((k) => (freshAdjustments as unknown as Record<string, unknown>)[k] !== (preset.adjustments as unknown as Record<string, unknown>)[k]);
+        await writeProps(effectiveRollback);
+        await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: fresh && adjustmentsDifferFromImport && JSON.stringify(freshAdjustments) !== JSON.stringify(snapshotAdjustments) ? freshAdjustments : snapshotAdjustments });
         return true;
       } catch {
         return false;
@@ -472,14 +519,14 @@ export const PlaylistsView: React.FC<{
     }
     // A failed rollback leaves the wallpaper showing the imported values: the preset
     // exists, but it was not cleanly restored — reported distinctly by the caller.
-    if (!(await rollback())) return { outcome: 'rollback-failed', missingKeys };
-    return { outcome: missingKeys > 0 ? 'restored-except' : 'restored', missingKeys };
+    if (!(await rollback())) return { outcome: 'rollback-failed', missingKeys: rollbackMissingKeys };
+    return { outcome: rollbackMissingKeys > 0 ? 'restored-except' : 'restored', missingKeys: rollbackMissingKeys };
   };
 
   const importPlaylists = async (fileList: FileList | null) => {
     const file = fileList?.[0];
-    // Mutual exclusion with a save: neither may write while the other runs.
-    if (!file || playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
+    // Mutual exclusion with a save/delete: neither may write while another runs.
+    if (!file || anyPlaylistsBusy()) return;
     setImportingPlaylists(true);
     try {
     if (file.size > MAX_PLAYLIST_IMPORT_BYTES) {
@@ -498,7 +545,7 @@ export const PlaylistsView: React.FC<{
       return;
     }
     try {
-      const overwrites = parsed.playlists.filter((p) => playlists.some((existing) => existing.playlistId.trim() === p.playlistId.trim()));
+      const overwrites = parsed.playlists.filter((p) => useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === p.playlistId.trim()));
       if (overwrites.length > 0) {
         const names = overwrites.map((p) => `“${p.name}”`).join(', ');
         if (!await confirmAction(
@@ -513,6 +560,7 @@ export const PlaylistsView: React.FC<{
       let partialMissingKeys = 0;
       let skippedPresets = 0;
       let rollbackFailedPresets = 0;
+      let presetThrew = false;
       const savedPlaylistIds = new Set<string>();
       const failures: unknown[] = [];
       for (const p of parsed.playlists) {
@@ -526,7 +574,7 @@ export const PlaylistsView: React.FC<{
           else if (result.outcome === 'restored-except') { partialPresets += 1; partialMissingKeys += result.missingKeys; }
           else if (result.outcome === 'rollback-failed') rollbackFailedPresets += 1;
           else skippedPresets += 1;
-        } catch (err) { failures.push(err); }
+        } catch (err) { presetThrew = true; failures.push(err); }
       }
       let savedAlbumsCount = 0;
       for (const slug of parsed.albumSlugs) {
@@ -544,7 +592,10 @@ export const PlaylistsView: React.FC<{
       // Live identity (module-level, App-lifted), not this possibly-dead
       // instance's frozen ref — see livePlaylistsDraftRef.
       if (draftIdAtImport && savedPlaylistIds.has(draftIdAtImport) && livePlaylistsDraftRef.current === draftAtImport) closeDraft();
-      if (restoredPresets > 0 || partialPresets > 0 || rollbackFailedPresets > 0) await refreshAll().catch(() => {});
+      // A preset whose (pre-save) rollback threw may leave imported values
+      // live even though no preset counted as restored/rollback-failed:
+      // refresh in that case too so the store re-reads the live wallpaper.
+      if (restoredPresets > 0 || partialPresets > 0 || rollbackFailedPresets > 0 || presetThrew) await refreshAll().catch(() => {});
       const problems: string[] = [];
       if (parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'invalid playlist')} skipped`);
       if (parsed.droppedPresets) problems.push(`${plural(parsed.droppedPresets, 'invalid preset')} skipped`);
@@ -583,7 +634,7 @@ export const PlaylistsView: React.FC<{
             <button type="button" className="button" onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
-            <button type="button" className="button" disabled={importingPlaylists || savingDraft} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
+            <button type="button" className="button" disabled={importingPlaylists || savingDraft || deletingPlaylist} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
               <Upload size={14} /> {importingPlaylists ? 'Loading…' : 'Load playlists from a file'}
             </button>
             <input
@@ -591,7 +642,7 @@ export const PlaylistsView: React.FC<{
               type="file"
               accept="application/json,.json"
               aria-label="Import playlist file"
-              disabled={importingPlaylists || savingDraft}
+              disabled={importingPlaylists || savingDraft || deletingPlaylist}
               style={{ display: 'none' }}
               onChange={(e) => void importPlaylists(e.target.files)}
             />
@@ -614,10 +665,10 @@ export const PlaylistsView: React.FC<{
                   {users.length ? `Playing on: ${users.join(', ')}` : 'Not used by any display'}
                 </div>
               </div>
-              <button type="button" className="button" aria-label={`Edit ${p.name}`} disabled={savingDraft || importingPlaylists} onClick={() => void editPlaylist(p)}>
+              <button type="button" className="button" aria-label={`Edit ${p.name}`} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void editPlaylist(p)}>
                 <Pencil size={13} /> Edit
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={savingDraft || importingPlaylists} onClick={() => void removePlaylist(p)}>
+              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void removePlaylist(p)}>
                 <Trash2 size={13} /> Delete
               </button>
             </div>
@@ -649,12 +700,12 @@ export const PlaylistsView: React.FC<{
 
       {draft && (
         <div className="card" style={{ padding: 16, marginTop: 12 }}>
-          <PlaylistEditor value={draft} onChange={setDraft} disabled={savingDraft || importingPlaylists} stash={draftStash} onStashChange={setDraftStash} />
+          <PlaylistEditor value={draft} onChange={setDraft} disabled={savingDraft || importingPlaylists || deletingPlaylist} stash={draftStash} onStashChange={setDraftStash} />
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <button
               type="button"
               className="button button-primary"
-              disabled={!playlistIsValid(draft) || savingDraft || importingPlaylists}
+              disabled={!playlistIsValid(draft) || savingDraft || importingPlaylists || deletingPlaylist}
               onClick={() => void saveDraft()}
             >
               <Save size={14} /> {savingDraft ? 'Saving…' : 'Save playlist'}

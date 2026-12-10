@@ -41,6 +41,8 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   // below re-arms it.
   const inputRef = useRef(input);
   inputRef.current = input;
+  const previewingRef = useRef<string | null>(null);
+  previewingRef.current = previewing;
   const pendingSearchRef = useRef<string | null>(null);
   const debounceTimerRef = useRef<number | undefined>(undefined);
   const armDebounce = useCallback(() => {
@@ -51,7 +53,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       debounceTimerRef.current = undefined;
       const latest = inputRef.current;
       if (parseImportLink(latest)?.kind === 'steam_workshop') { pendingSearchRef.current = null; return; }
-      if (useAppStore.getState().inspectedWorkshop) { pendingSearchRef.current = latest; return; }
+      if (useAppStore.getState().inspectedWorkshop || previewingRef.current) { pendingSearchRef.current = latest; return; }
       if (previewRequest.current !== scheduledForPreviewRequest) {
         // Token moved again during this window: re-arm for the latest box
         // value under the current token instead of dropping the search.
@@ -170,6 +172,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   const preview = async (id: string) => {
     const request = ++previewRequest.current;
     activatedTileRef.current = id;
+    previewingRef.current = id;
     setPreviewing(id); setPreviewError(null);
     // This bump superseded the armed debounce's token: re-arm it under the
     // new token so the pending search is rescheduled, not discarded. If
@@ -179,7 +182,9 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     catch (err) { if (request === previewRequest.current) setPreviewError(err instanceof Error ? err.message : String(err)); }
     finally {
       if (request === previewRequest.current) {
+        previewingRef.current = null;
         setPreviewing(null);
+        if (pendingSearchRef.current !== null) armDebounce();
         // Settle without a modal (inspect failed): restore the activated
         // tile if the disable dropped focus to <body>. When a modal did
         // open it owns focus now; the inspected-id effect above restores

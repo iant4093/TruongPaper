@@ -23,10 +23,13 @@ export const safeAlbumUrl = (photo: { albumSlug: string; albumUrl: string }): st
   try {
     const url = new URL(photo.albumUrl);
     if (url.protocol === 'https:' && url.hostname === SITE && url.port === ''
-      && url.username === '' && url.password === '' && url.search === '' && url.hash === ''
+      && url.username === '' && url.password === ''
+      // Lone trailing `?`/`#` serialize in href but fail the shell-open regex;
+      // treat them as absent and rebuild the canonical bare form below.
+      && (url.search === '' || url.search === '?') && (url.hash === '' || url.hash === '#')
       && encodeURIComponent(photo.albumSlug) === photo.albumSlug
       && url.pathname === `/album/${photo.albumSlug}`) {
-      return url.href;
+      return `https://${SITE}${url.pathname}`;
     }
   } catch { /* fall through */ }
   return `https://${SITE}/album/${encodeURIComponent(photo.albumSlug)}`;

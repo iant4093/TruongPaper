@@ -608,7 +608,9 @@ fn route_not_found_in_truncated(text: &str) -> bool {
         match bytes[i] {
             b'"' => {
                 let Some((decoded, next)) = parse_json_string_token(text, i) else {
-                    return false;
+                    // Unterminated later string: truncated input — the
+                    // recorded last-wins value stands, never a discard.
+                    return last_error_not_found;
                 };
                 if expect_root_key && stack == [b'{'] && decoded == "error" {
                     let mut j = next;
@@ -627,14 +629,19 @@ fn route_not_found_in_truncated(text: &str) -> bool {
                                 i = value_end;
                                 continue;
                             }
-                        } else {
+                        } else if bytes.get(j).is_some() {
                             // Non-string error value: last-wins also means a
                             // later non-string `error` shadows an earlier
-                            // `not_found` string.
+                            // `not_found` string. A truncated duplicate
+                            // ending right after the colon has NO value yet
+                            // (`bytes.get(j)` is `None`): it must not clear
+                            // the recorded value.
                             last_error_not_found = false;
                             expect_root_key = false;
                             i = j;
                             continue;
+                        } else {
+                            return last_error_not_found;
                         }
                     }
                 }
@@ -790,10 +797,14 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
         }
         let resp = send(true).await?;
         if resp.status != 400 {
-            // The width parameter was accepted at this endpoint (the response may be
-            // an error for unrelated reasons, but it was not a width rejection):
-            // reset any latches for the endpoint so later tiers probe fresh.
-            self.clear_width_latches(url);
+            // Only an origin-validated success (2xx) proves the width
+            // parameter was accepted at this endpoint: reset any latches
+            // for the endpoint so later tiers probe fresh. Pre-origin
+            // errors (429/502/503, …) never reached the endpoint's width
+            // handling and must not clear a proven latch.
+            if (200..=299).contains(&resp.status) {
+                self.clear_width_latches(url);
+            }
             return Ok(resp);
         }
         tracing::info!("photo API does not accept a width tier yet; asking without it");

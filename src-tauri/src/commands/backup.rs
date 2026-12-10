@@ -972,11 +972,25 @@ pub async fn backup_import(
         for (monitor_id, source) in sources {
             let res = {
                 let _apply = crate::commands::monitor::lock_monitor_apply(&monitor_id).await;
-                crate::commands::monitor::apply_source(&app, &state, &photo, &monitor_id, &source)
-                    .await
+                let res = crate::commands::monitor::apply_source(
+                    &app,
+                    &state,
+                    &photo,
+                    &monitor_id,
+                    &source,
+                )
+                .await;
+                // Noted while the `_apply` guard is still held (scheduler
+                // contract: the generation bump must land before the lock is
+                // released, or a waiting scheduled draw could recheck the
+                // pre-bump generation and overwrite this refresh).
+                if res.is_ok() {
+                    crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+                }
+                res
             };
             match res {
-                Ok(()) => crate::scheduler::note_manual_rotation(Some(&monitor_id), true),
+                Ok(()) => {}
                 Err(err) => {
                     tracing::warn!(
                         "backup import: {monitor_id} not refreshed ({err}); \

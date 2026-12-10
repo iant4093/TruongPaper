@@ -550,7 +550,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             if lower_bytes.get(q) == Some(&b'/') {
                                 q += 1;
                             }
-                            while q < rel && lower_bytes[q].is_ascii_alphanumeric() {
+                            while q < rel
+                                && !lower_bytes[q].is_ascii_whitespace()
+                                && lower_bytes[q] != b'/'
+                                && lower_bytes[q] != b'>'
+                            {
                                 q += 1;
                             }
                             let mut ended = false;
@@ -643,8 +647,26 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // `</template>` inside such a script's text must not close the template).
         let mut template_nested = String::new();
         let mut template_in_comment = false;
+        let mut template_in_bogus_comment = false;
         let mut template_script_escape = 0u8;
         let end_tag_at = |i: usize, prefix: &[u8]| -> bool { html_tag_at(lower_bytes, i, prefix) };
+        // Skip the remainder of a tag (attributes through the closing `>`,
+        // quoted values respected) starting at `from`; returns the index
+        // just past `>` (or `at` if the tag never closes within the scan).
+        // Used for nested end tags inside templates: a quoted `</template>`
+        // in an end tag's attributes is attribute text, not a close.
+        let skip_tag_tail = |from: usize| -> usize {
+            let mut sc = TagAttrScanner::default();
+            let mut k = from;
+            while k < at {
+                let done = sc.feed(lower_bytes[k]);
+                k += 1;
+                if done {
+                    break;
+                }
+            }
+            k
+        };
         while i < at {
             let window = &lower_bytes[i..];
             if in_cdata {
@@ -690,6 +712,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     continue;
                 }
                 if raw_tag == "template" {
+                    if template_in_bogus_comment {
+                        if lower_bytes[i] == b'>' {
+                            template_in_bogus_comment = false;
+                        }
+                        i += 1;
+                        continue;
+                    }
                     if template_in_comment {
                         if window.starts_with(b"-->") {
                             template_in_comment = false;
@@ -709,14 +738,26 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             continue;
                         }
                         if end_tag_at(i, b"</script") {
+                            let after = skip_tag_tail(i + b"</script".len());
                             if template_script_escape == 2 {
                                 template_script_escape = 1;
-                                i += b"</script".len();
+                                i = after;
                                 continue;
                             }
                             template_nested.clear();
                             template_script_escape = 0;
-                            i += b"</script".len();
+                            i = after;
+                            continue;
+                        }
+                        // Abrupt comment closings in script data return to
+                        // PLAIN script data (dash-dash state on `>`), they
+                        // do not enter the escaped state.
+                        if template_script_escape == 0 && window.starts_with(b"<!-->") {
+                            i += 5;
+                            continue;
+                        }
+                        if template_script_escape == 0 && window.starts_with(b"<!--->") {
+                            i += 6;
                             continue;
                         }
                         if template_script_escape == 0 && window.starts_with(b"<!--") {
@@ -745,7 +786,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         let endpfx = format!("</{template_nested}");
                         if end_tag_at(i, endpfx.as_bytes()) {
                             template_nested.clear();
-                            i += endpfx.len();
+                            i = skip_tag_tail(i + endpfx.len());
                             continue;
                         }
                         i += 1;
@@ -764,6 +805,24 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         i += 4;
                         continue;
                     }
+                    // Bogus comments inside template contents (`<?…`, `<!…`
+                    // other than a real comment, and `</` + non-letter) run
+                    // to the first `>`: a `</template>` spelled inside one
+                    // must not close the template.
+                    if window.starts_with(b"<?") || window.starts_with(b"<!") {
+                        template_in_bogus_comment = true;
+                        i += 2;
+                        continue;
+                    }
+                    if window.starts_with(b"</")
+                        && lower_bytes
+                            .get(i + 2)
+                            .is_some_and(|b| *b != b'>' && !b.is_ascii_alphabetic())
+                    {
+                        template_in_bogus_comment = true;
+                        i += 2;
+                        continue;
+                    }
                     // Tokenise nested tags inside the template through the
                     // attribute scanner (quoted values respected): a
                     // `</template>`, `<script` or `<!--` spelled inside a
@@ -778,7 +837,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         }
                         if lower_bytes.get(j).is_some_and(|b| b.is_ascii_alphabetic()) {
                             let ns = j;
-                            while j < at && lower_bytes[j].is_ascii_alphanumeric() {
+                            while j < at
+                                && !lower_bytes[j].is_ascii_whitespace()
+                                && lower_bytes[j] != b'/'
+                                && lower_bytes[j] != b'>'
+                            {
                                 j += 1;
                             }
                             let tname = String::from_utf8_lossy(&lower_bytes[ns..j]).into_owned();
@@ -795,25 +858,33 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     k += 1;
                                     if done {
                                         ended = true;
+                                        // Self-closing only when the `>`
+                                        // IMMEDIATELY follows the `/` (the
+                                        // tokenizer's self-closing-start-tag
+                                        // state): whitespace between them or
+                                        // a `/` inside a value never counts.
                                         self_closing = matches!(
                                             state_before,
                                             TagAttrState::BetweenAttrs
                                                 | TagAttrState::AfterAttrName
-                                        ) && lower_bytes[..k - 1]
-                                            .iter()
-                                            .rev()
-                                            .find(|b| !b.is_ascii_whitespace())
-                                            .is_some_and(|b| *b == b'/');
+                                        ) && lower_bytes.get(k.wrapping_sub(2))
+                                            == Some(&b'/');
                                         break;
                                     }
                                 }
                                 i = k;
-                                if ended && !closing && !self_closing {
+                                // HTML ignores the self-closing solidus on
+                                // raw-text elements: `<script/>` (etc.) inside
+                                // a template still enters its raw text, so a
+                                // `</template>` in its text stays data.
+                                if ended && !closing {
                                     if tname == "script" {
                                         template_nested = "script".to_string();
                                         template_script_escape = 0;
                                     } else if tname == "template" {
-                                        template_depth += 1;
+                                        if !self_closing {
+                                            template_depth += 1;
+                                        }
                                     } else if matches!(
                                         tname.as_str(),
                                         "style"
@@ -901,11 +972,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     template_depth = 0;
                     template_nested.clear();
                     template_in_comment = false;
+                    template_in_bogus_comment = false;
                     template_script_escape = 0;
                     i += end_len;
                     continue;
                 }
                 if is_script {
+                    // Abrupt `<!-->` / `<!--->` in script data: back to
+                    // plain script data, NOT the escaped state.
+                    if script_escape == 0 && window.starts_with(b"<!-->") {
+                        i += 5;
+                        continue;
+                    }
+                    if script_escape == 0 && window.starts_with(b"<!--->") {
+                        i += 6;
+                        continue;
+                    }
                     if script_escape == 0 && window.starts_with(b"<!--") {
                         script_escape = 1;
                         i += 4;
@@ -938,24 +1020,23 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     // Inside foreign content, HTML raw-text elements do not
                     // switch state — a foreign `<script>` is not script data.
                     let was_foreign = !foreign_stack.is_empty();
+                    // Self-closing only when `>` immediately follows `/`
+                    // (no backward scan across whitespace/values).
                     let self_closing = matches!(
                         state_before,
                         TagAttrState::BetweenAttrs | TagAttrState::AfterAttrName
-                    ) && lower_bytes[..i - 1]
-                        .iter()
-                        .rev()
-                        .find(|b| !b.is_ascii_whitespace())
-                        .is_some_and(|b| *b == b'/');
+                    ) && lower_bytes.get(i.wrapping_sub(2)) == Some(&b'/');
                     if tag_closing {
                         if tag_name == "svg" || tag_name == "math" {
                             if let Some(pos) = foreign_stack.iter().rposition(|n| n == &tag_name) {
                                 foreign_stack.truncate(pos);
                             }
                         }
-                    } else if !was_foreign
-                        && (tag_name == "svg" || tag_name == "math")
-                        && !self_closing
-                    {
+                    } else if (tag_name == "svg" || tag_name == "math") && !self_closing {
+                        // Per-element entries: EVERY svg/math start tag
+                        // pushes (also nested inside foreign content), so
+                        // an inner `</svg>` pops only the inner element
+                        // (the rposition truncate above), never the outer.
                         foreign_stack.push(tag_name.clone());
                     }
                     if !tag_closing && !was_foreign && RAW_TEXT_TAGS.contains(&tag_name.as_str()) {
@@ -965,6 +1046,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         template_depth = if tag_name == "template" { 1 } else { 0 };
                         template_nested.clear();
                         template_in_comment = false;
+                        template_in_bogus_comment = false;
                         template_script_escape = 0;
                     } else if !tag_closing && !was_foreign && tag_name == "plaintext" {
                         raw_end = b"</plaintext".to_vec();
@@ -1015,6 +1097,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 if closing {
                     j += 1;
                 }
+                // `</` + non-letter (other than `>`) is a bogus comment to
+                // the first `>` (tokenizer end-tag-open state): a `<script`
+                // spelled inside it is comment text, not markup.
+                if closing
+                    && lower_bytes
+                        .get(j)
+                        .is_some_and(|b| *b != b'>' && !b.is_ascii_alphabetic())
+                {
+                    in_bogus_comment = true;
+                    i = j;
+                    continue;
+                }
                 // `<` not followed by a letter (after optional `/`) is
                 // text, not a tag open (`<3`, `< `, `</>`, …): only
                 // `<!`/`<?` constructs (handled above) and letter-led tags
@@ -1026,7 +1120,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 tag_closing = closing;
                 let name_start = j;
-                while j < at && lower_bytes[j].is_ascii_alphanumeric() {
+                while j < at
+                    && !lower_bytes[j].is_ascii_whitespace()
+                    && lower_bytes[j] != b'/'
+                    && lower_bytes[j] != b'>'
+                {
                     j += 1;
                 }
                 tag_name = String::from_utf8_lossy(&lower_bytes[name_start..j]).into_owned();
@@ -1120,7 +1218,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         if lower_bytes.get(j) == Some(&b'/') {
             j += 1;
         }
-        while j < i && lower_bytes[j].is_ascii_alphanumeric() {
+        while j < i
+            && !lower_bytes[j].is_ascii_whitespace()
+            && lower_bytes[j] != b'/'
+            && lower_bytes[j] != b'>'
+        {
             j += 1;
         }
         while j < i {
@@ -1152,7 +1254,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         if lower_bytes.get(j) == Some(&b'/') {
             j += 1;
         }
-        while j < lower_bytes.len() && lower_bytes[j].is_ascii_alphanumeric() {
+        while j < lower_bytes.len()
+            && !lower_bytes[j].is_ascii_whitespace()
+            && lower_bytes[j] != b'/'
+            && lower_bytes[j] != b'>'
+        {
             j += 1;
         }
         for i in j..lower_bytes.len() {
@@ -1187,6 +1293,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 found = Some(i);
                 break;
+            }
+            if script_escape == 0 && lower_bytes[i..].starts_with(b"<!-->") {
+                i += 5;
+                continue;
+            }
+            if script_escape == 0 && lower_bytes[i..].starts_with(b"<!--->") {
+                i += 6;
+                continue;
             }
             if script_escape == 0 && lower_bytes[i..].starts_with(b"<!--") {
                 script_escape = 1;

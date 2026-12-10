@@ -284,5 +284,5 @@ export const PlaylistEditor: React.FC<{
 /** True when the playlist can be saved. */
 export const playlistIsValid = (p: Playlist) => {
   const name = p.name.trim();
-  return p.items.length > 0 && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
+  return p.items.length > 0 && p.items.length <= 1000 && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
 };

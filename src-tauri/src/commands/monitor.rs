@@ -703,6 +703,9 @@ fn windows_file_index(file: &std::fs::File) -> Result<(u32, u64), String> {
     // Declared directly (kernel32) rather than via the `windows` crate: the
     // `Win32_Storage_FileSystem` feature is not enabled for this crate, and
     // `MetadataExt::file_index` is still unstable (`windows_by_handle`).
+    // The real 52-byte `BY_HANDLE_FILE_INFORMATION`: omitting the size/link
+    // fields shifted `file_index_high/low` onto `nFileSizeHigh/Low`, so the
+    // identity compared file sizes instead of file indexes.
     #[repr(C)]
     struct ByHandleFileInformation {
         file_attributes: u32,
@@ -710,6 +713,9 @@ fn windows_file_index(file: &std::fs::File) -> Result<(u32, u64), String> {
         last_access_time: [u32; 2],
         last_write_time: [u32; 2],
         volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
         file_index_high: u32,
         file_index_low: u32,
     }
@@ -725,6 +731,9 @@ fn windows_file_index(file: &std::fs::File) -> Result<(u32, u64), String> {
         last_access_time: [0; 2],
         last_write_time: [0; 2],
         volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
         file_index_high: 0,
         file_index_low: 0,
     };
@@ -1137,7 +1146,7 @@ fn windows_final_path(file: &std::fs::File) -> Option<String> {
                 file.as_raw_handle() as *mut std::ffi::c_void,
                 buf.as_mut_ptr(),
                 buf.len() as u32,
-                0x0000_0002, // VOLUME_NAME_DOS
+                0x0000_0000, // VOLUME_NAME_DOS (2 would be VOLUME_NAME_NT: a \Device\… path)
             )
         };
         if n == 0 {
@@ -1349,7 +1358,7 @@ fn enumerate_windows_dir_file_names(canon_dir: &Path) -> Option<Vec<String>> {
             wide.as_ptr(),
             0, // FindExInfoStandard
             &mut data,
-            1, // FindExSearchNameMatch
+            0, // FindExSearchNameMatch (1 would be FindExSearchLimitToDirectories)
             std::ptr::null_mut(),
             0,
         );
@@ -1388,34 +1397,30 @@ fn enumerate_windows_dir_file_names(canon_dir: &Path) -> Option<Vec<String>> {
 fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
     // No std fd-based listing on Windows, and a plain `read_dir(canon_dir)`
     // between final-path verifies would re-resolve the path while a swap
-    // could redirect it: enumerate the handle-verified final path via
-    // `FindFirstFileExW` *while the directory handle is held*, then verify
-    // the path still resolves to that same directory (final path + volume /
-    // file index from a fresh no-follow open of it equals the held handle's).
-    // A mismatch discards the listing and retries once (bounded).
+    // could redirect it: enumerate through the held handle only — derive the
+    // pattern from the held handle's own final path (never from the lexical
+    // `canon_dir` path) via `FindFirstFileExW` *while the handle is held*,
+    // then re-verify the held handle (final path + volume/file index from a
+    // fresh no-follow open equals the held handle's). Any identity change
+    // discards the listing outright: no retry by path, which would just
+    // re-resolve (and trust) whatever the swap now points at.
     let expected = normalize_windows_path(&canon_dir.to_string_lossy());
-    for _attempt in 0..2 {
-        if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
-            continue;
-        }
-        let Ok(handle_index) = windows_file_index(handle) else {
-            return None;
-        };
-        let Some(names) = enumerate_windows_dir_file_names(canon_dir) else {
-            continue;
-        };
-        if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
-            continue;
-        }
-        let path_index = open_windows_directory_no_follow(canon_dir)
-            .ok()
-            .and_then(|fresh| windows_file_index(&fresh).ok());
-        if path_index != Some(handle_index) {
-            continue;
-        }
-        return Some(names);
+    let final_path = windows_final_path(handle)?;
+    if final_path != expected {
+        return None;
     }
-    None
+    let handle_index = windows_file_index(handle).ok()?;
+    let names = enumerate_windows_dir_file_names(Path::new(&final_path))?;
+    if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
+        return None;
+    }
+    let path_index = open_windows_directory_no_follow(canon_dir)
+        .ok()
+        .and_then(|fresh| windows_file_index(&fresh).ok());
+    if path_index != Some(handle_index) {
+        return None;
+    }
+    Some(names)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -2098,7 +2103,15 @@ pub(crate) async fn show_photo(
             if !on_screen_now {
                 crate::commands::updater::ensure_not_updater_shutdown()?;
                 crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+                let decoded_keep = decoded.clone();
+                let path_keep = path.clone();
                 state.host.set_photo(monitor_id, path, decoded);
+                crate::accent::photo_installed(
+                    app,
+                    monitor_id,
+                    &path_keep,
+                    decoded_keep.as_deref(),
+                );
             }
             let _ = app.emit(
                 EVENT_WALLPAPER_CHANGED,
@@ -2159,7 +2172,15 @@ pub(crate) async fn show_photo(
                     crate::commands::photo::set_host_caption(app, state, &item);
                     crate::commands::updater::ensure_not_updater_shutdown()?;
                     crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+                    let decoded_keep = decoded.clone();
+                    let path_keep = path.clone();
                     state.host.set_photo(monitor_id, path, decoded);
+                    crate::accent::photo_installed(
+                        app,
+                        monitor_id,
+                        &path_keep,
+                        decoded_keep.as_deref(),
+                    );
                     // Like every other apply path: tell listeners what is on screen now.
                     let _ = app.emit(
                         EVENT_WALLPAPER_CHANGED,

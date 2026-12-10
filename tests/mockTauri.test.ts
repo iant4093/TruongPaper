@@ -148,15 +148,21 @@ describe('createMockBackend (browser preview)', () => {
       expect(() => set(bad), JSON.stringify(bad)).toThrow(/Invalid adjustments/);
       expect(adjustments()).toEqual(beforeRejects);
     }
-    // MISSING fields (incl. a null/non-object blob) take the serde defaults.
+    // MISSING FIELDS inside an object take the serde defaults…
     set({ volume: 0.5 });
     expect(adjustments()).toEqual({ ...defaults, volume: 0.5 });
-    set(null);
-    expect(adjustments()).toEqual(defaults);
-    set(['not', 'an', 'object']);
-    expect(adjustments()).toEqual(defaults);
-    backend.handle('monitor_update_adjustments', { wallpaperId: scene });
-    expect(adjustments()).toEqual(defaults);
+    // …but the adjustments ARGUMENT itself is a required serde struct
+    // (`adjustments: UniversalAdjustments`, not Option): a null, array or
+    // non-object blob, or a MISSING argument, fails deserialization of the
+    // whole command — it rejects and the stored adjustments stay untouched
+    // (it must NOT silently reset to all-defaults).
+    const beforeBlobRejects = adjustments();
+    for (const badBlob of [null, ['not', 'an', 'object'], 'nope', 42, true]) {
+      expect(() => set(badBlob), JSON.stringify(badBlob)).toThrow(/Invalid adjustments/);
+      expect(adjustments()).toEqual(beforeBlobRejects);
+    }
+    expect(() => backend.handle('monitor_update_adjustments', { wallpaperId: scene })).toThrow(/Invalid adjustments/);
+    expect(adjustments()).toEqual(beforeBlobRejects);
     // In-range values pass through untouched (incl. every valid fitMode).
     for (const fitMode of ['fill', 'fit_blur', 'fit_black', 'stretch']) {
       const exact = { volume: 0.25, muted: true, audioSensitivity: 2.5, playbackSpeed: 1.5, fitMode, zoom: 1.25, offsetX: -0.5, offsetY: 0.5, brightness: -0.25, contrast: 1.5, saturation: 0.5, hueShift: 1 };
@@ -168,7 +174,7 @@ describe('createMockBackend (browser preview)', () => {
   it('settings_update sanitizer output: legacy battery "continue" canonicalizes and the photo scheme color parses like the backend', () => {
     const events: Array<[string, unknown]> = [];
     const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
-    const get = () => backend.handle('settings_get') as { batteryPolicy: string; photoSchemeColor: string };
+    const get = () => backend.handle('settings_get') as { batteryPolicy: string; photoSchemeColor: string; transitionType: string };
     const update = (settings: Record<string, unknown>) => backend.handle('settings_update', { settings });
     // Legacy "continue" canonicalizes to continue_playing (not the pause
     // default an unknown value would get) — in the stored settings AND the
@@ -195,6 +201,24 @@ describe('createMockBackend (browser preview)', () => {
     ] as const) {
       update({ photoSchemeColor: input });
       expect(get().photoSchemeColor, input).toBe(expected);
+    }
+    // Transition canonicalization (`sanitize_settings`): legacy spellings
+    // canonicalize instead of being kept, canonical names pass through,
+    // and anything unknown falls back to liquid_glass — in the STORED
+    // settings and in the settings://changed payload alike.
+    for (const [input, expected] of [
+      ['smooth_crossfade', 'crossfade'],
+      ['liquid_glass_morph', 'liquid_glass'],
+      ['crossfade', 'crossfade'],
+      ['blur_dissolve', 'blur_dissolve'],
+      ['liquid_glass', 'liquid_glass'],
+      ['wipe', 'liquid_glass'],
+      ['bogus', 'liquid_glass'],
+      ['', 'liquid_glass'],
+    ] as const) {
+      update({ transitionType: input });
+      expect(get().transitionType, input).toBe(expected);
+      expect(events.filter(([e]) => e === 'settings://changed').at(-1)?.[1], input).toMatchObject({ transitionType: expected });
     }
   });
 
@@ -272,6 +296,22 @@ describe('createMockBackend (browser preview)', () => {
       [{ ...base, items: [{ kind: 'workshop', wallpaperId: 'w'.repeat(513) }] }, /Playlist item id is too long/],
       [{ ...base, items: [{ kind: 'workshop', wallpaperId: '   ' }] }, /need a wallpaper id/],
       [{ ...base, items: [] }, /at least one item/],
+      // Serde shape rejects: `items` is a required Vec (non-array/null fails
+      // deserialization), item kinds and the playlist mode are closed enums,
+      // and intervalSeconds is a u64 (fractional/string/negative reject) —
+      // none of these may be coerced into a stored playlist.
+      [{ ...base, items: 'not-an-array' }, /array/i],
+      [{ ...base, items: { kind: 'photo_api_draw' } }, /array/i],
+      [{ ...base, items: null }, /array/i],
+      [{ ...base, items: 42 }, /array/i],
+      [{ ...base, items: [{ kind: 'bogus' }] }, /Unknown playlist item kind/],
+      [{ ...base, items: [{ kind: 'workshop_only_item', wallpaperId: 'workshop:1' }] }, /Unknown playlist item kind/],
+      [{ ...base, mode: 'bogus' }, /Unknown playlist mode/],
+      [{ ...base, mode: 'photos-only' }, /Unknown playlist mode/],
+      [{ ...base, intervalSeconds: 60.5 }, /intervalSeconds/],
+      [{ ...base, intervalSeconds: '60' }, /intervalSeconds/],
+      [{ ...base, intervalSeconds: -1 }, /intervalSeconds/],
+      [{ ...base, intervalSeconds: -60 }, /intervalSeconds/],
     ];
     for (const [playlist, pattern] of rejects) {
       expect(() => backend.handle('playlist_save', { playlist }), pattern.source).toThrow(pattern);
@@ -540,6 +580,54 @@ describe('createMockBackend (browser preview)', () => {
     }
   });
 
+  it('photo_reset_history requeues a NON-EMPTY shown pool back into the unused queue (scoped and reset-all)', () => {
+    // With the pool empty (the inline-refill test above) requeue is
+    // unobservable. Rotate twice so the pool holds a non-favorite photo
+    // (seq3, mt-rainier) and the favorite seq1 (bald-mountain), then reset:
+    // pooled photos of the reset scope(s) are unused again and must appear
+    // in the queue; on-screen and other-scope pooled photos must not.
+    const setup = () => {
+      const backend = createMockBackend(() => {}, (fn) => fn());
+      const status = () => backend.handle('photo_get_status') as {
+        unusedQueue: Array<{ id: string }>; currentPhotoByMonitor: Record<string, { id: string } | null>; historyCount: number;
+      };
+      const queueIds = () => status().unusedQueue.map((p) => p.id);
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }); // seq3 shows, seq1 (favorite) pools
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }); // seq5 shows, seq3 pools
+      expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe('demo-photo-0005');
+      expect(queueIds()).not.toContain('demo-photo-0003'); // pooled, not queued
+      expect(queueIds()).not.toContain('demo-photo-0001'); // pooled favorite, not queued
+      return { backend, status, queueIds };
+    };
+    // Scoped reset: only the named album's pooled photo requeues.
+    {
+      const { backend, status, queueIds } = setup();
+      backend.handle('photo_reset_history', { albumSlug: 'mt-rainier-astro' });
+      expect(queueIds()).toContain('demo-photo-0003');
+      // Other album's pooled favorite stays pooled (not queued)…
+      expect(queueIds()).not.toContain('demo-photo-0001');
+      // …the on-screen photo is never requeued underneath itself…
+      expect(queueIds()).not.toContain('demo-photo-0005');
+      expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe('demo-photo-0005');
+      // History fixture total 14, plus one mt-rainier entry from seq3's
+      // rotation above (3 mt entries); the scoped reset deletes those,
+      // on-screen keep for mt-rainier is 0.
+      expect(status().historyCount).toBe(13);
+    }
+    // Reset-all: every pooled photo (favorite included, per the backend
+    // UNUSED predicate) requeues; displayed stays out.
+    {
+      const { backend, status, queueIds } = setup();
+      backend.handle('photo_reset_history', {});
+      expect(queueIds()).toContain('demo-photo-0003');
+      expect(queueIds()).toContain('demo-photo-0001');
+      expect(queueIds()).not.toContain('demo-photo-0005');
+      expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe('demo-photo-0005');
+      // Only the two on-screen history entries survive a reset-all.
+      expect(status().historyCount).toBe(2);
+    }
+  });
+
   it('clamps photo_set_cache_limit writes to the 100 MB – 10 GB contract range', () => {
     const backend = createMockBackend(() => {}, () => {});
     const maxCacheBytes = () => (backend.handle('photo_get_status') as { maxCacheBytes: number }).maxCacheBytes;
@@ -661,6 +749,92 @@ describe('createMockBackend (browser preview)', () => {
     expect(backend.handle('photo_set_favorite', { photoId: 'demo-photo-0004', favorite: true })).toBeNull();
   });
 
+  it('photo_set_cache_limit eviction is multi-candidate oldest-first and stops at the budget', () => {
+    const MBYTES = 1024 * 1024;
+    const queued: Array<() => void> = [];
+    const backend = createMockBackend(
+      () => {},
+      (fn) => { queued.push(fn); },
+    );
+    const status = () => backend.handle('photo_get_status') as {
+      cachedBytes: number; favoritePhotos: Array<{ id: string; bytes: number }>;
+      unusedQueue: Array<{ id: string; bytes: number }>; currentPhotoByMonitor: Record<string, { id: string; bytes: number } | null>;
+    };
+    const bytesById = new Map<string, number>();
+    const remember = (p: { id: string; bytes: number }) => bytesById.set(p.id, p.bytes);
+    const rememberAll = () => {
+      status().unusedQueue.forEach(remember);
+      status().favoritePhotos.forEach(remember);
+      Object.values(status().currentPhotoByMonitor).filter(Boolean).forEach((p) => remember(p as { id: string; bytes: number }));
+    };
+    rememberAll();
+    // Top the featured queue up first (this grows the cached non-favorite
+    // total past the 100 MB floor by a mid-candidate-list margin)…
+    backend.handle('photo_trigger_refill');
+    for (const step of queued.splice(0)) step();
+    rememberAll();
+    // …then switch the status filter to ALL so the (featured-scoped)
+    // status queue enumerates every queued photo — the eviction budget
+    // counts ALL non-favorite cached bytes, including non-featured queued
+    // ones that the default featured queue hides from this test.
+    backend.handle('photo_set_filter', { mode: 'all', featuredOnly: false });
+    rememberAll();
+    // Rotate four times: the first three shown photos retire into the pool
+    // (oldest lastShownAt first) and the fourth stays displayed. The
+    // initial favorite pools too (protected).
+    const shown: string[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+      shown.push(status().currentPhotoByMonitor['DISPLAY-1']!.id);
+      rememberAll();
+    }
+    const displayedId = shown[3];
+    // Non-favorite pooled candidates, oldest shown first: the first three
+    // photos these rotations showed (each retired by the next rotation).
+    const candidates = shown.slice(0, 3);
+    const favoriteId = status().favoritePhotos[0].id;
+    const cachedBefore = status().cachedBytes;
+    // Backend accounting: budget counts non-favorite bytes only (every
+    // distinct cached non-favorite photo: queued + pooled + displayed);
+    // eviction frees oldest-first until the excess over the 100 MB floor
+    // is covered, then STOPS (the remaining candidates must survive).
+    const evictableIds = new Set<string>([
+      ...status().unusedQueue.map((p) => p.id),
+      ...candidates,
+      ...Object.values(status().currentPhotoByMonitor).filter(Boolean).map((p) => (p as { id: string }).id),
+    ]);
+    evictableIds.delete(favoriteId);
+    const evictableBytes = [...evictableIds].reduce((sum, id) => sum + bytesById.get(id)!, 0);
+    const bytesToFree = evictableBytes - 100 * MBYTES;
+    const expectedEvicted: string[] = [];
+    let remaining = bytesToFree;
+    for (const id of candidates) {
+      if (remaining <= 0) break;
+      expectedEvicted.push(id);
+      remaining -= bytesById.get(id)!;
+    }
+    // Setup precondition: the floor must fall strictly inside the candidate
+    // list, or this test would pin single/no-candidate eviction again.
+    expect(expectedEvicted.length).toBeGreaterThanOrEqual(1);
+    expect(expectedEvicted.length).toBeLessThan(candidates.length);
+    const expectedRetained = candidates.filter((id) => !expectedEvicted.includes(id));
+    backend.handle('photo_set_cache_limit', { maxBytes: 100 * MBYTES });
+    // Evicted oldest-first: exactly the simulated prefix is gone (known but
+    // no longer downloaded)…
+    for (const id of expectedEvicted) {
+      expect(() => backend.handle('photo_set_favorite', { photoId: id, favorite: true }), id).toThrow(/not downloaded/);
+    }
+    // …and stop-at-budget: every later candidate survives in the pool.
+    for (const id of expectedRetained) {
+      expect(backend.handle('photo_set_favorite', { photoId: id, favorite: true }), id).toBeNull();
+    }
+    expect(status().cachedBytes).toBe(cachedBefore - expectedEvicted.reduce((sum, id) => sum + bytesById.get(id)!, 0));
+    // Protection still holds around the multi-candidate eviction.
+    expect(status().favoritePhotos.map((p) => p.id)).toContain(favoriteId);
+    expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(displayedId);
+    expect(backend.handle('photo_set_favorite', { photoId: displayedId, favorite: true })).toBeNull();
+  });
+
   it('photo_clear_cache deletes non-favorite pooled (and queued) photos, keeps favorites/on-screen, and recomputes cachedBytes', () => {
     const events: Array<[string, unknown]> = [];
     const queued: Array<() => void> = [];
@@ -694,9 +868,18 @@ describe('createMockBackend (browser preview)', () => {
     ]);
     const expectedKeptBytes = [...keptIds].reduce((sum, id) => sum + bytesById.get(id)!, 0);
     expect(status().cachedBytes).toBeGreaterThan(expectedKeptBytes);
+    const cachedBytesBeforeClear = status().cachedBytes;
+    events.length = 0;
     backend.handle('photo_clear_cache');
     // cachedBytes is exactly the distinct favorite + on-screen set now.
     expect(status().cachedBytes).toBe(expectedKeptBytes);
+    // Backend `photo_clear_cache` ends with emit_status: exactly one
+    // photo-queue://updated carrying the post-clear (dropped) cachedBytes —
+    // other windows must learn the cache shrank without a status re-read.
+    const emitted = events.filter(([e]) => e === 'photo-queue://updated').map(([, p]) => p as { cachedBytes: number });
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].cachedBytes).toBe(expectedKeptBytes);
+    expect(emitted[0].cachedBytes).toBeLessThan(cachedBytesBeforeClear);
     expect(status().currentPhotoByMonitor['DISPLAY-1']).toBeTruthy();
     // The non-favorite pooled photo's file is GONE (pool deletion): it is a
     // known id but no longer downloaded, so favoriting it fails.
@@ -959,6 +1142,28 @@ describe('createMockBackend (browser preview)', () => {
     // (Rust's required String argument cannot deserialize as absent).
     expect(() => backend.handle('application_fingerprint', {})).toThrow();
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+    // Rust-trim outcomes for WHITESPACE-ONLY ids (the blank check is Rust
+    // `trim()`, Unicode White_Space — not JS trim):
+    //  - U+0085 NEL IS Rust whitespace, so a NEL-only id trims to empty and
+    //    is rejected as invalid on all three commands (JS trim keeps NEL,
+    //    so a JS-trim mirror would wrongly proceed to lookup/false).
+    for (const wallpaperId of ['\u0085', '\u0085\u0085 ', ' \u0085']) {
+      expect(() => backend.handle('application_set_trusted', { wallpaperId, expectedFingerprint: hex }), JSON.stringify(wallpaperId))
+        .toThrow(/Invalid wallpaper id/);
+      expect(() => backend.handle('application_fingerprint', { wallpaperId }), JSON.stringify(wallpaperId)).toThrow(/Invalid wallpaper id/);
+      expect(() => backend.handle('application_is_trusted', { wallpaperId }), JSON.stringify(wallpaperId)).toThrow(/Invalid wallpaper id/);
+    }
+    //  - U+FEFF is NOT Rust whitespace (JS trim removes it; Rust does not):
+    //    a FEFF-only id is a NON-blank (unknown) id — is_trusted answers
+    //    false, and fingerprint/set_trusted reach the library lookup and
+    //    fail THERE, never with the blank-id error.
+    for (const wallpaperId of ['\ufeff', '\ufeff\ufeff']) {
+      expect(backend.handle('application_is_trusted', { wallpaperId }), JSON.stringify(wallpaperId)).toBe(false);
+      expect(() => backend.handle('application_fingerprint', { wallpaperId }), JSON.stringify(wallpaperId))
+        .toThrow(/is not in the library/);
+      expect(() => backend.handle('application_set_trusted', { wallpaperId, expectedFingerprint: hex }), JSON.stringify(wallpaperId))
+        .toThrow(/is not in the library/);
+    }
   });
 
   it('errors application_fingerprint for scene and unknown wallpapers, like Rust', () => {

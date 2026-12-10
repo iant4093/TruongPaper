@@ -166,14 +166,23 @@ impl PhysicalMonitor {
 /// the conversion that lands inside that display. (Scaling by the popover's own factor — the
 /// old fallback — picks the wrong point whenever the popover was last shown on a display
 /// with a different scaling.)
+#[allow(dead_code)] // exercised by tests; production uses `logical_point_pick`
 fn logical_point_to_physical(lx: f64, ly: f64, monitors: &[PhysicalMonitor]) -> Option<(f64, f64)> {
+    logical_point_pick(lx, ly, monitors).map(|(point, _)| point)
+}
+
+/// Like [`logical_point_to_physical`], also returning the picked display's
+/// scale, so a caller converting a whole rect (origin + size + center) can
+/// use one consistent scale from the single pick instead of re-picking (and
+/// possibly disagreeing) per component.
+fn logical_point_pick(lx: f64, ly: f64, monitors: &[PhysicalMonitor]) -> Option<((f64, f64), f64)> {
     // Scale-consistent pick, like `scale_consistent_monitor_for_point`: every
     // candidate whose scaled point lands inside it is scored by the logical
     // point's normalized distance to that candidate's logical center (then
     // smallest logical area), instead of first-match — a point scaled by a
     // smaller display's factor can land inside that display too, and list
     // order (primary-first) would keep the wrong conversion.
-    let mut best: Option<((f64, f64), f64, f64)> = None;
+    let mut best: Option<((f64, f64), f64, f64, f64)> = None;
     for m in monitors {
         let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
         let (x, y) = (lx * scale, ly * scale);
@@ -187,16 +196,16 @@ fn logical_point_to_physical(lx: f64, ly: f64, monitors: &[PhysicalMonitor]) -> 
         let area = bw * bh;
         let better = match best {
             None => true,
-            Some((_, best_distance, best_area)) => {
+            Some((_, best_distance, best_area, _)) => {
                 center_distance < best_distance
                     || (center_distance == best_distance && area < best_area)
             }
         };
         if better {
-            best = Some(((x, y), center_distance, area));
+            best = Some(((x, y), center_distance, area, scale));
         }
     }
-    best.map(|(point, _, _)| point)
+    best.map(|(point, _, _, scale)| (point, scale))
 }
 
 /// The collected monitor a physical point sits on, scale-consistently where
@@ -548,40 +557,45 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         .flatten()
         .map(|m| m.scale_factor())
         .unwrap_or_else(|| popover.scale_factor().unwrap_or(1.0));
-    let (icon_x, icon_y) = match tray_rect.position {
-        Position::Physical(p) => (p.x as f64, p.y as f64),
-        Position::Logical(l) => logical_point_to_physical(l.x, l.y, &monitors)
-            .unwrap_or((l.x * fallback_scale, l.y * fallback_scale)),
+    // Single scale-consistent pick for the whole rect conversion: the
+    // origin, the size, the center lookup and the popover scale below all
+    // use this one icon-display scale instead of re-picking per component
+    // (the top-left pick, the center pick and the size pick could each land
+    // on a different display for an icon straddling a boundary).
+    let logical_size = match tray_rect.size {
+        tauri::Size::Logical(s) => (s.width, s.height),
+        tauri::Size::Physical(_) => (0.0, 0.0),
+    };
+    let (icon_x, icon_y, icon_scale) = match &tray_rect.position {
+        Position::Physical(p) => (
+            p.x as f64,
+            p.y as f64,
+            // The icon display's scale from the physical rect pick (never the
+            // primary/popover fallback scale, which is wrong on scaled
+            // multi-monitor setups when the icon sits on another display).
+            physical_monitor_for_point(&monitors, p.x as f64, p.y as f64).map(|m| m.scale),
+        ),
+        Position::Logical(l) => {
+            // Pick by the logical *center* (the top-left can sit on a
+            // neighbouring display or off every display), then convert the
+            // origin with that same pick's scale.
+            match logical_point_pick(
+                l.x + logical_size.0 / 2.0,
+                l.y + logical_size.1 / 2.0,
+                &monitors,
+            ) {
+                Some((_, scale)) => (l.x * scale, l.y * scale, Some(scale)),
+                None => (l.x * fallback_scale, l.y * fallback_scale, None),
+            }
+        }
     };
     let (icon_w, icon_h) = match tray_rect.size {
         tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
+        // Same single pick as the origin above (icon display's scale), not a
+        // separately picked center scale / primary fallback.
         tauri::Size::Logical(l) => {
-            // Convert with the scale of the display the icon *center* is on, if
-            // any; the monitor lookup below then selects that same display.
-            // The top-left can sit on a neighbouring display (or off every
-            // display) for an icon straddling a boundary, so the lookup point
-            // is the center: for a logical position that is the logical
-            // center converted scale-consistently, otherwise the physical
-            // top-left plus half the (fallback-scaled) logical size.
-            let (center_x, center_y) = match &tray_rect.position {
-                Position::Logical(lp) => logical_point_to_physical(
-                    lp.x + l.width / 2.0,
-                    lp.y + l.height / 2.0,
-                    &monitors,
-                )
-                .unwrap_or((
-                    icon_x + l.width * fallback_scale / 2.0,
-                    icon_y + l.height * fallback_scale / 2.0,
-                )),
-                Position::Physical(pp) => (
-                    pp.x as f64 + l.width * fallback_scale / 2.0,
-                    pp.y as f64 + l.height * fallback_scale / 2.0,
-                ),
-            };
-            let center_scale = physical_monitor_for_point(&monitors, center_x, center_y)
-                .map(|m| m.scale)
-                .unwrap_or(fallback_scale);
-            (l.width * center_scale, l.height * center_scale)
+            let scale = icon_scale.unwrap_or(fallback_scale);
+            (l.width * scale, l.height * scale)
         }
     };
     // `monitor_from_point` coordinate space per platform (verified in vendored tao
@@ -596,14 +610,9 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         }
         #[cfg(not(target_os = "windows"))]
         {
-            #[cfg(not(target_os = "windows"))]
-            let scale = scale_consistent_monitor_for_point(
-                &monitors,
-                icon_x + icon_w / 2.0,
-                icon_y + icon_h / 2.0,
-            )
-            .map(|m| m.scale)
-            .unwrap_or(fallback_scale);
+            // The same single icon-display pick as above, not a re-pick at
+            // the (possibly differently converted) center.
+            let scale = icon_scale.unwrap_or(fallback_scale);
             (
                 (icon_x + icon_w / 2.0) / scale,
                 (icon_y + icon_h / 2.0) / scale,
@@ -630,10 +639,14 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
                 })
         })
         .or_else(|| popover.current_monitor().ok().flatten());
-    let scale = monitor
-        .as_ref()
-        .map(|m| m.scale_factor())
-        .unwrap_or(fallback_scale);
+    // The single pick's scale (the icon's display); the located monitor's
+    // scale only when no pick landed on a display.
+    let scale = icon_scale.unwrap_or_else(|| {
+        monitor
+            .as_ref()
+            .map(|m| m.scale_factor())
+            .unwrap_or(fallback_scale)
+    });
     let popover_size = PhysicalSize::new(
         (POPOVER_WIDTH * scale).round() as u32,
         (POPOVER_HEIGHT * scale).round() as u32,

@@ -139,6 +139,20 @@ impl VideoLoopClock {
         } else {
             0.0
         };
+        // Normalise a preset position at/past the duration *before*
+        // advancing: the preset excess is discarded silently (like the
+        // paused branch above), so the wrap count below only counts wraps
+        // this advance actually causes.
+        let base = if base >= self.duration_secs {
+            let wrapped = base.rem_euclid(self.duration_secs);
+            if wrapped.is_finite() {
+                wrapped
+            } else {
+                0.0
+            }
+        } else {
+            base
+        };
         let advanced = base + dt_secs * f64::from(clamp_playback_speed(speed));
         if !advanced.is_finite() {
             self.position_secs = 0.0;
@@ -175,6 +189,19 @@ impl VideoLoopClock {
             self.position_secs.max(0.0)
         } else {
             0.0
+        };
+        // Wrap a preset position at/past the duration into the loop, so
+        // the frame index stays within the video instead of reporting a
+        // frame beyond its end.
+        let pos = if pos >= self.duration_secs {
+            let wrapped = pos.rem_euclid(self.duration_secs);
+            if wrapped.is_finite() {
+                wrapped
+            } else {
+                0.0
+            }
+        } else {
+            pos
         };
         (pos * fps).floor() as u64
     }

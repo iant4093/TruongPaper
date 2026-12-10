@@ -659,28 +659,59 @@ pub fn decode_parsed_tex_mipmap_to_rgba8(tex: &ParsedTex, mipmap: &TexMipmap) ->
 struct WebpRetained {
     animated: bool,
     lossy_vp8: bool,
+    /// Consumed VP8L (static simple/extended, or animated first frame):
+    /// VP8L decode retains its predictor/color-transform subimages
+    /// (≤ ~1/2 B/px combined, see the charge site).
+    vp8l: bool,
     alph_lossless: bool,
     alph_raw: bool,
+    /// Meta-Huffman group count of the consumed VP8L stream(s) when the
+    /// bounded header parse succeeds (`0` = unknown/not applicable/not
+    /// parseable within bounds). Charged per-group at the probe site.
+    meta_groups: u32,
 }
 
-/// Sniffs a WebP container's RIFF chunks for [`WebpRetained`]. Only the FIRST
-/// VP8X chunk's flags count (image-webp reads the first chunk only; a later
-/// VP8X is an unknown chunk to it and must not overwrite the flags). Static
-/// `VP8 `/`VP8L`/`ALPH` are top-level; animated frames carry theirs as the
-/// first ANMF's first two subchunks (ALPH then VP8, or VP8L/VP8 directly),
-/// which is all `read_frame` consumes for the first frame. ALPH compression
-/// comes from its first payload byte's low two bits (0 = uncompressed,
-/// 1 = lossless VP8L; anything else is rejected by the decoder before any
-/// temp buffer exists, counted as raw here). Non-WebP input yields defaults.
-/// Chunk payloads are skipped by declared size (bounds-checked, saturating).
+/// Sniffs a WebP container's RIFF chunks for [`WebpRetained`], gated PER
+/// CONSUMED PATH exactly as image-webp 0.2.4 consumes the file:
+/// - animated (first-chunk VP8X animation flag): ONLY the first ANMF's
+///   first-frame subchunks count (VP8 directly, VP8L directly, or ALPH
+///   then VP8); stray top-level VP8/VP8L/ALPH chunks are ignored.
+/// - simple (first chunk VP8 / VP8L): that first chunk alone decides;
+///   stray later VP8L/ALPH (or VP8) chunks are never read.
+/// - extended static (first chunk VP8X): the chunk-map priority of
+///   `read_image` — VP8L consumed first (no YUV/ALPH charges regardless
+///   of a stray VP8), else VP8 with ALPH only when the VP8X alpha flag
+///   is set. First ALPH occurrence wins (the map's `or_insert`).
+/// Only a VP8X at offset 12 (the first chunk) counts — a later VP8X is
+/// unknown to the decoder — and its flags byte is read at the payload
+/// regardless of the declared size (the decoder reads its fixed header
+/// unconditionally; a size-0 VP8X still yields that byte). ALPH
+/// compression comes from its first payload byte's low two bits
+/// (0 = uncompressed, 1 = lossless VP8L; anything else is rejected by
+/// the decoder before any temp buffer exists, counted as raw here).
+/// Non-WebP input yields defaults. Chunk payloads are skipped by
+/// declared size (bounds-checked, saturating).
 fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
     let mut out = WebpRetained::default();
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return out;
     }
-    let (mut has_vp8, mut has_vp8l, mut has_alph, mut alph_lossless) = (false, false, false, false);
+    let (mut has_vp8, mut has_vp8l) = (false, false);
+    // First top-level ALPH wins (chunk-map `or_insert`): `Some(lossless)`.
+    let mut top_alph_lossless: Option<bool> = None;
     let mut seen_vp8x = false;
     let mut seen_first_anmf = false;
+    let mut vp8x_alpha = false;
+    let mut vp8x_canvas: Option<(u32, u32)> = None;
+    let mut top_vp8l_payload: Option<(usize, usize)> = None;
+    let mut top_alph_payload: Option<(usize, usize)> = None;
+    let mut first_chunk: [u8; 4] = [0; 4];
+    if bytes.len() >= 16 {
+        first_chunk.copy_from_slice(&bytes[12..16]);
+    }
+    // First ANMF's first two subchunks (fourcc, ALPH-lossless flag,
+    // payload start, declared size).
+    let mut frame_subchunks: Vec<([u8; 4], bool, usize, usize)> = Vec::new();
     let read_size = |at: usize| -> usize {
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
     };
@@ -693,16 +724,34 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
         let size = read_size(offset + 4);
         let payload = offset + 8;
         match fourcc {
-            b"VP8X" if !seen_vp8x && size >= 1 && payload < bytes.len() => {
+            // Only the VP8X at offset 12 is ever read by the decoder, and
+            // its flags byte is read regardless of the declared size.
+            b"VP8X" if !seen_vp8x && offset == 12 && payload < bytes.len() => {
                 seen_vp8x = true;
                 let flags = bytes[payload];
                 out.animated = flags & 0x02 != 0;
+                vp8x_alpha = flags & 0x10 != 0;
+                if payload + 10 <= bytes.len() {
+                    let le24 = |at: usize| {
+                        u32::from(bytes[at])
+                            | (u32::from(bytes[at + 1]) << 8)
+                            | (u32::from(bytes[at + 2]) << 16)
+                    };
+                    vp8x_canvas = Some((le24(payload + 4) + 1, le24(payload + 7) + 1));
+                }
             }
             b"VP8 " => has_vp8 = true,
-            b"VP8L" => has_vp8l = true,
+            b"VP8L" => {
+                has_vp8l = true;
+                if top_vp8l_payload.is_none() {
+                    top_vp8l_payload = Some((payload, size));
+                }
+            }
             b"ALPH" => {
-                has_alph = true;
-                alph_lossless = alph_is_lossless(payload, size);
+                if top_alph_lossless.is_none() {
+                    top_alph_lossless = Some(alph_is_lossless(payload, size));
+                    top_alph_payload = Some((payload, size));
+                }
             }
             b"ANMF" if !seen_first_anmf && size > 16 => {
                 seen_first_anmf = true;
@@ -717,15 +766,14 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                     let sub_fourcc = &bytes[sub..sub + 4];
                     let sub_size = read_size(sub + 4);
                     let sub_payload = sub + 8;
-                    match sub_fourcc {
-                        b"VP8 " => has_vp8 = true,
-                        b"VP8L" => has_vp8l = true,
-                        b"ALPH" => {
-                            has_alph = true;
-                            alph_lossless = alph_is_lossless(sub_payload, sub_size);
-                        }
-                        _ => {}
-                    }
+                    let mut fc = [0u8; 4];
+                    fc.copy_from_slice(sub_fourcc);
+                    frame_subchunks.push((
+                        fc,
+                        alph_is_lossless(sub_payload, sub_size),
+                        sub_payload,
+                        sub_size,
+                    ));
                     sub = sub
                         .saturating_add(8)
                         .saturating_add(sub_size)
@@ -739,14 +787,572 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
             .saturating_add(size)
             .saturating_add(size & 1);
     }
-    // image-webp consumes ALPH only on the lossy path (static: the VP8
-    // branch when `has_alpha`; animated: the ALPH subchunk arm). A VP8L
-    // image never reads a sibling ALPH, so no ALPH temp is retained there.
-    let lossy = has_vp8 && !has_vp8l;
-    out.lossy_vp8 = lossy;
-    out.alph_lossless = lossy && has_alph && alph_lossless;
-    out.alph_raw = lossy && has_alph && !alph_lossless;
+    // Per-consumed-path gating (see the doc comment): stray chunks off
+    // the consumed path never contribute charges.
+    let payload_slice = |payload: usize, size: usize| -> Option<&[u8]> {
+        if payload > bytes.len() {
+            None
+        } else {
+            Some(&bytes[payload..payload.saturating_add(size).min(bytes.len())])
+        }
+    };
+    if out.animated {
+        // `read_frame` on the first frame only.
+        match frame_subchunks.first() {
+            Some((fc, _, _, _)) if fc == b"VP8 " => {
+                out.lossy_vp8 = true;
+            }
+            Some((fc, _, payload, size)) if fc == b"VP8L" => {
+                out.vp8l = true;
+                out.meta_groups = payload_slice(*payload, *size)
+                    .and_then(|data| vp8l_meta_groups(data, None))
+                    .unwrap_or(0);
+            }
+            Some((fc, alph_lossless, payload, size)) if fc == b"ALPH" => {
+                out.lossy_vp8 = frame_subchunks
+                    .get(1)
+                    .is_some_and(|(fc, _, _, _)| fc == b"VP8 ");
+                out.alph_lossless = *alph_lossless;
+                out.alph_raw = !*alph_lossless;
+                if *alph_lossless {
+                    // Lossless-compressed ALPH is itself a VP8L stream
+                    // (implicit dims = canvas, info byte already consumed).
+                    out.meta_groups = vp8x_canvas
+                        .and_then(|dims| {
+                            payload_slice(payload.saturating_add(1), size.saturating_sub(1))
+                                .and_then(|data| vp8l_meta_groups(data, Some(dims)))
+                        })
+                        .unwrap_or(0);
+                }
+            }
+            _ => {}
+        }
+    } else if &first_chunk == b"VP8 " {
+        // Simple lossy: later stray VP8L/ALPH/VP8X chunks are never read.
+        out.lossy_vp8 = true;
+    } else if &first_chunk == b"VP8L" {
+        // Simple lossless: no YUV/ALPH charges regardless of stray chunks.
+        out.vp8l = true;
+        out.meta_groups = top_vp8l_payload
+            .and_then(|(payload, size)| payload_slice(payload, size))
+            .and_then(|data| vp8l_meta_groups(data, None))
+            .unwrap_or(0);
+    } else if &first_chunk == b"VP8X" {
+        // Extended static: `read_image` checks the VP8L map entry first;
+        // ALPH is read only on the VP8 branch with the VP8X alpha flag.
+        if has_vp8l {
+            out.vp8l = true;
+            out.meta_groups = top_vp8l_payload
+                .and_then(|(payload, size)| payload_slice(payload, size))
+                .and_then(|data| vp8l_meta_groups(data, None))
+                .unwrap_or(0);
+        } else if has_vp8 {
+            out.lossy_vp8 = true;
+            if vp8x_alpha {
+                if let Some(alph_lossless) = top_alph_lossless {
+                    out.alph_lossless = alph_lossless;
+                    out.alph_raw = !alph_lossless;
+                    if alph_lossless {
+                        out.meta_groups = vp8x_canvas
+                            .and_then(|dims| {
+                                top_alph_payload
+                                    .and_then(|(payload, size)| {
+                                        payload_slice(
+                                            payload.saturating_add(1),
+                                            size.saturating_sub(1),
+                                        )
+                                    })
+                                    .and_then(|data| vp8l_meta_groups(data, Some(dims)))
+                            })
+                            .unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+/// Retained-buffer peak allowance (bytes) for a WebP of `w`×`h`, or `None`
+/// when the consumed VP8L stream's meta-Huffman group count exceeds the cap
+/// (refuse outright: group tables are allocated before any output bound).
+/// Shared with the renderer's container decoder so both probes charge by
+/// exactly the same formula (round-9 integration).
+pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
+    const MAX_VP8L_META_GROUPS: u32 = 16_384;
+    let retained = sniff_webp_retained(bytes);
+    if retained.meta_groups > MAX_VP8L_META_GROUPS {
+        return None;
+    }
+    let px = u64::from(w).saturating_mul(u64::from(h));
+    let rgba_bytes = px.saturating_mul(4);
+    let mut extra = 0u64;
+    if retained.animated {
+        extra = extra.saturating_add(rgba_bytes.saturating_mul(2));
+    }
+    if retained.lossy_vp8 {
+        let padded_px = u64::from(w)
+            .div_ceil(16)
+            .saturating_mul(16)
+            .saturating_mul(u64::from(h).div_ceil(16).saturating_mul(16));
+        extra = extra.saturating_add(padded_px.saturating_mul(3) / 2);
+    }
+    if retained.vp8l {
+        extra = extra.saturating_add(px / 2);
+    }
+    if retained.alph_lossless {
+        extra = extra.saturating_add(px.saturating_mul(5));
+    } else if retained.alph_raw {
+        extra = extra.saturating_add(px);
+    }
+    if retained.meta_groups > 1 {
+        extra = extra.saturating_add(u64::from(retained.meta_groups).saturating_mul(4096));
+    }
+    Some(extra)
+}
+
+/// VP8L backward-distance plane map (image-webp `DISTANCE_MAP`, VP8L spec).
+const VP8L_DISTANCE_MAP: [(i8, i8); 120] = [
+    (0, 1),
+    (1, 0),
+    (1, 1),
+    (-1, 1),
+    (0, 2),
+    (2, 0),
+    (1, 2),
+    (-1, 2),
+    (2, 1),
+    (-2, 1),
+    (2, 2),
+    (-2, 2),
+    (0, 3),
+    (3, 0),
+    (1, 3),
+    (-1, 3),
+    (3, 1),
+    (-3, 1),
+    (2, 3),
+    (-2, 3),
+    (3, 2),
+    (-3, 2),
+    (0, 4),
+    (4, 0),
+    (1, 4),
+    (-1, 4),
+    (4, 1),
+    (-4, 1),
+    (3, 3),
+    (-3, 3),
+    (2, 4),
+    (-2, 4),
+    (4, 2),
+    (-4, 2),
+    (0, 5),
+    (3, 4),
+    (-3, 4),
+    (4, 3),
+    (-4, 3),
+    (5, 0),
+    (1, 5),
+    (-1, 5),
+    (5, 1),
+    (-5, 1),
+    (2, 5),
+    (-2, 5),
+    (5, 2),
+    (-5, 2),
+    (4, 4),
+    (-4, 4),
+    (3, 5),
+    (-3, 5),
+    (5, 3),
+    (-5, 3),
+    (0, 6),
+    (6, 0),
+    (1, 6),
+    (-1, 6),
+    (6, 1),
+    (-6, 1),
+    (2, 6),
+    (-2, 6),
+    (6, 2),
+    (-6, 2),
+    (4, 5),
+    (-4, 5),
+    (5, 4),
+    (-5, 4),
+    (3, 6),
+    (-3, 6),
+    (6, 3),
+    (-6, 3),
+    (0, 7),
+    (7, 0),
+    (1, 7),
+    (-1, 7),
+    (5, 5),
+    (-5, 5),
+    (7, 1),
+    (-7, 1),
+    (4, 6),
+    (-4, 6),
+    (6, 4),
+    (-6, 4),
+    (2, 7),
+    (-2, 7),
+    (7, 2),
+    (-7, 2),
+    (3, 7),
+    (-3, 7),
+    (7, 3),
+    (-7, 3),
+    (5, 6),
+    (-5, 6),
+    (6, 5),
+    (-6, 5),
+    (8, 0),
+    (4, 7),
+    (-4, 7),
+    (7, 4),
+    (-7, 4),
+    (8, 1),
+    (8, 2),
+    (6, 6),
+    (-6, 6),
+    (8, 3),
+    (5, 7),
+    (-5, 7),
+    (7, 5),
+    (-7, 5),
+    (8, 4),
+    (6, 7),
+    (-6, 7),
+    (7, 6),
+    (-7, 6),
+    (8, 5),
+    (7, 7),
+    (-7, 7),
+    (8, 6),
+    (8, 7),
+];
+
+/// LSB-first bit reader over one VP8L stream (`None` past the end).
+struct Vp8lBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Vp8lBits<'a> {
+    fn read(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for i in 0..n {
+            let byte = *self.data.get(self.pos / 8)?;
+            let bit = (byte >> (self.pos % 8)) & 1;
+            v |= u32::from(bit) << i;
+            self.pos += 1;
+        }
+        Some(v)
+    }
+}
+
+/// Minimal canonical-Huffman representation for the bounded meta-group
+/// parse: either a single symbol (no bits consumed) or a `(len, code)`
+/// map decoded bit by bit (max length 15, image-webp's limit).
+enum MiniHuff {
+    Single(u16),
+    Map(std::collections::HashMap<(u8, u32), u16>),
+}
+
+fn mini_from_lengths(lengths: &[u16]) -> Option<MiniHuff> {
+    let mut hist = [0u32; 16];
+    let mut nonzero: Vec<usize> = Vec::new();
+    for (sym, &len) in lengths.iter().enumerate() {
+        if len > 15 {
+            return None;
+        }
+        if len > 0 {
+            hist[len as usize] += 1;
+            nonzero.push(sym);
+        }
+    }
+    if nonzero.is_empty() {
+        return None;
+    }
+    if nonzero.len() == 1 {
+        return Some(MiniHuff::Single(nonzero[0] as u16));
+    }
+    let mut next = [0u32; 16];
+    let mut curr = 0u32;
+    for len in 1..=15usize {
+        next[len] = curr;
+        curr = (curr + hist[len]) << 1;
+    }
+    let mut map = std::collections::HashMap::new();
+    for (sym, &len) in lengths.iter().enumerate() {
+        if len > 0 {
+            let code = next[len as usize];
+            next[len as usize] += 1;
+            map.insert((len as u8, code), sym as u16);
+        }
+    }
+    Some(MiniHuff::Map(map))
+}
+
+fn mini_read_symbol(br: &mut Vp8lBits, tree: &MiniHuff) -> Option<u16> {
+    match tree {
+        MiniHuff::Single(sym) => Some(*sym),
+        MiniHuff::Map(map) => {
+            let mut code = 0u32;
+            for len in 1..=15u8 {
+                let bit = br.read(1)?;
+                code = (code << 1) | bit;
+                if let Some(&sym) = map.get(&(len, code)) {
+                    return Some(sym);
+                }
+            }
+            None
+        }
+    }
+}
+
+/// Color-cache header: `Some(None)` = no cache, `Some(Some(bits))` =
+/// present, outer `None` = parse failure.
+fn vp8l_read_color_cache(br: &mut Vp8lBits) -> Option<Option<u8>> {
+    if br.read(1)? == 0 {
+        Some(None)
+    } else {
+        let bits = br.read(4)?;
+        if !(1..=11).contains(&bits) {
+            return None;
+        }
+        Some(Some(bits as u8))
+    }
+}
+
+fn vp8l_read_code_lengths(
+    br: &mut Vp8lBits,
+    cl_tree: &MiniHuff,
+    num_symbols: u16,
+) -> Option<Vec<u16>> {
+    let num = num_symbols as usize;
+    let mut max_symbol: usize = if br.read(1)? == 1 {
+        let length_nbits = 2 + 2 * br.read(3)?;
+        let max_minus_two = br.read(length_nbits)? as usize;
+        if max_minus_two > num.saturating_sub(2) {
+            return None;
+        }
+        2 + max_minus_two
+    } else {
+        num
+    };
+    let mut lengths = vec![0u16; num];
+    let mut prev_code_len: u16 = 8;
+    let mut symbol = 0usize;
+    while symbol < num {
+        if max_symbol == 0 {
+            break;
+        }
+        max_symbol -= 1;
+        let code_len = mini_read_symbol(br, cl_tree)?;
+        if code_len < 16 {
+            lengths[symbol] = code_len;
+            symbol += 1;
+            if code_len != 0 {
+                prev_code_len = code_len;
+            }
+        } else {
+            let slot = (code_len - 16) as usize;
+            if slot > 2 {
+                return None;
+            }
+            let extra_bits = [2u32, 3, 7][slot];
+            let repeat_offset = [3usize, 3, 11][slot];
+            let repeat = br.read(extra_bits)? as usize + repeat_offset;
+            if symbol + repeat > num {
+                return None;
+            }
+            let length = if code_len == 16 { prev_code_len } else { 0 };
+            for _ in 0..repeat {
+                lengths[symbol] = length;
+                symbol += 1;
+            }
+        }
+    }
+    Some(lengths)
+}
+
+fn vp8l_read_huffman_code(br: &mut Vp8lBits, alphabet: u16) -> Option<MiniHuff> {
+    if br.read(1)? == 1 {
+        // Simple code.
+        let num_symbols = br.read(1)? + 1;
+        let is_first_8bits = br.read(1)?;
+        let zero_symbol = br.read(1 + 7 * is_first_8bits)? as u16;
+        if zero_symbol >= alphabet {
+            return None;
+        }
+        if num_symbols == 1 {
+            return Some(MiniHuff::Single(zero_symbol));
+        }
+        let one_symbol = br.read(8)? as u16;
+        if one_symbol >= alphabet {
+            return None;
+        }
+        let mut map = std::collections::HashMap::new();
+        map.insert((1u8, 0u32), zero_symbol);
+        map.insert((1u8, 1u32), one_symbol);
+        return Some(MiniHuff::Map(map));
+    }
+    const CODE_LENGTH_CODE_ORDER: [usize; 19] = [
+        17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ];
+    let mut cl_lengths = [0u16; 19];
+    let num_code_lengths = 4 + br.read(4)? as usize;
+    for i in 0..num_code_lengths {
+        cl_lengths[CODE_LENGTH_CODE_ORDER[i]] = br.read(3)? as u16;
+    }
+    let cl_tree = mini_from_lengths(&cl_lengths)?;
+    let lengths = vp8l_read_code_lengths(br, &cl_tree, alphabet)?;
+    mini_from_lengths(&lengths)
+}
+
+fn vp8l_copy_value(br: &mut Vp8lBits, prefix: u16) -> Option<usize> {
+    if prefix < 4 {
+        return Some(usize::from(prefix) + 1);
+    }
+    let extra_bits = ((prefix - 2) >> 1) as u32;
+    let offset = (2 + (usize::from(prefix) & 1)) << extra_bits;
+    let bits = br.read(extra_bits)? as usize;
+    Some(offset + bits + 1)
+}
+
+fn vp8l_plane_distance(xsize: usize, plane_code: usize) -> usize {
+    if plane_code > 120 {
+        return plane_code - 120;
+    }
+    let Some(&(xoff, yoff)) = VP8L_DISTANCE_MAP.get(plane_code.wrapping_sub(1)) else {
+        return 1;
+    };
+    let dist = i32::from(xoff) + i32::from(yoff) * xsize as i32;
+    if dist < 1 {
+        1
+    } else {
+        dist as usize
+    }
+}
+
+/// Decode the meta-Huffman ENTROPY image stream boundedly (literal /
+/// copy / color-cache symbols) and return the group count it encodes
+/// (`max(pixel[0]<<8 | pixel[1]) + 1`). Bails (`None`) once the entropy
+/// image exceeds the pixel bound or any structure is off-script — the
+/// caller then charges nothing for groups it could not count.
+fn vp8l_entropy_groups(br: &mut Vp8lBits, ew: u32, eh: u32) -> Option<u32> {
+    const MAX_ENTROPY_PIXELS: usize = 1_048_576;
+    let count = (ew as usize).checked_mul(eh as usize)?;
+    if count == 0 || count > MAX_ENTROPY_PIXELS {
+        return None;
+    }
+    let cache_bits = vp8l_read_color_cache(br)?;
+    let mut cache: Option<(u32, Vec<[u8; 4]>)> =
+        cache_bits.map(|bits| (u32::from(bits), vec![[0u8; 4]; 1usize << bits]));
+    let cache_size = cache_bits.map_or(0u32, |bits| 1u32 << bits);
+    let alphabets: [u16; 5] = [280 + cache_size as u16, 256, 256, 256, 40];
+    let mut trees: Vec<MiniHuff> = Vec::with_capacity(5);
+    for &alphabet in &alphabets {
+        trees.push(vp8l_read_huffman_code(br, alphabet)?);
+    }
+    let cache_insert = |cache: &mut Option<(u32, Vec<[u8; 4]>)>, p: [u8; 4]| {
+        if let Some((bits, entries)) = cache.as_mut() {
+            let v = (u32::from(p[0]) << 16)
+                | (u32::from(p[1]) << 8)
+                | u32::from(p[2])
+                | (u32::from(p[3]) << 24);
+            let idx = (0x1e35a7bdu32.wrapping_mul(v)) >> (32 - *bits);
+            if let Some(slot) = entries.get_mut(idx as usize) {
+                *slot = p;
+            }
+        }
+    };
+    let mut pixels: Vec<[u8; 4]> = Vec::with_capacity(count);
+    while pixels.len() < count {
+        let code = mini_read_symbol(br, &trees[0])?;
+        if code < 256 {
+            let red = mini_read_symbol(br, &trees[1])? as u8;
+            let green = code as u8;
+            let blue = mini_read_symbol(br, &trees[2])? as u8;
+            let alpha = mini_read_symbol(br, &trees[3])? as u8;
+            let pixel = [red, green, blue, alpha];
+            cache_insert(&mut cache, pixel);
+            pixels.push(pixel);
+        } else if code < 280 {
+            let length = vp8l_copy_value(br, code - 256)?;
+            let dist_symbol = mini_read_symbol(br, &trees[4])?;
+            let dist_code = vp8l_copy_value(br, dist_symbol)?;
+            let dist = vp8l_plane_distance(ew as usize, dist_code);
+            if dist == 0 || dist > pixels.len() || length > count - pixels.len() {
+                return None;
+            }
+            for _ in 0..length {
+                let pixel = pixels[pixels.len() - dist];
+                if dist != 1 {
+                    cache_insert(&mut cache, pixel);
+                }
+                pixels.push(pixel);
+            }
+        } else {
+            let cache = cache.as_ref()?;
+            let pixel = *cache.1.get((code - 280) as usize)?;
+            pixels.push(pixel);
+        }
+    }
+    let max_code = pixels
+        .iter()
+        .map(|p| (u32::from(p[0]) << 8) | u32::from(p[1]))
+        .max()
+        .unwrap_or(0);
+    Some(max_code + 1)
+}
+
+/// Bounded count of the meta-Huffman groups a VP8L stream declares.
+/// `implicit` is `Some((w, h))` for a lossless ALPH stream (no
+/// signature/dimension header; dims are the caller's). Only streams
+/// whose transforms are subtract-green-only (no substream bits to skip)
+/// are parseable here; predictor/color/indexing transforms bail
+/// (`None` = unknown, no group charge) rather than guessing.
+fn vp8l_meta_groups(data: &[u8], implicit: Option<(u32, u32)>) -> Option<u32> {
+    let mut br = Vp8lBits { data, pos: 0 };
+    let (w, h) = match implicit {
+        Some(dims) => dims,
+        None => {
+            if br.read(8)? != 0x2f {
+                return None;
+            }
+            let w = br.read(14)? + 1;
+            let h = br.read(14)? + 1;
+            let _alpha_used = br.read(1)?;
+            if br.read(3)? != 0 {
+                return None;
+            }
+            (w, h)
+        }
+    };
+    loop {
+        if br.read(1)? == 0 {
+            break;
+        }
+        let transform_type = br.read(2)?;
+        if transform_type != 2 {
+            // Predictor (0) / color (1) / indexing (3) carry substreams
+            // whose bit length cannot be skipped without decoding them.
+            return None;
+        }
+    }
+    let _main_color_cache = vp8l_read_color_cache(&mut br)?;
+    if br.read(1)? == 0 {
+        return Some(1);
+    }
+    let huffman_bits = br.read(3)? + 2;
+    let ew = (w + ((1u32 << huffman_bits) - 1)) >> huffman_bits;
+    let eh = (h + ((1u32 << huffman_bits) - 1)) >> huffman_bits;
+    vp8l_entropy_groups(&mut br, ew, eh)
 }
 
 pub fn decode_tex_mipmap_to_rgba8(
@@ -816,21 +1422,20 @@ pub fn decode_tex_mipmap_to_rgba8(
             //        + animated: canvas 4B/px + frame 4B/px
             //        + ALPH temp: lossless 4B/px temp + 1B/px green plane,
             //          uncompressed 1B/px alpha plane
-            //        + lossy VP8: YUV planes 1.5B/px
-            // In `rgba_bytes` (4B/px) units: animated +2, lossless ALPH
-            // +5/4, raw ALPH +1/4, lossy VP8 +3/8.
-            let retained = sniff_webp_retained(&mipmap.raw_bytes);
-            if retained.animated {
-                peak_bytes = peak_bytes.saturating_add(rgba_bytes.saturating_mul(2));
-            }
-            if retained.lossy_vp8 {
-                peak_bytes = peak_bytes.saturating_add(px.saturating_mul(3) / 2);
-            }
-            if retained.alph_lossless {
-                peak_bytes = peak_bytes.saturating_add(px.saturating_mul(5));
-            } else if retained.alph_raw {
-                peak_bytes = peak_bytes.saturating_add(px);
-            }
+            //        + lossy VP8: YUV planes at MACROBLOCK-PADDED dims
+            //          (ceil16(w) x ceil16(h) luma + 1/4+1/4 chroma)
+            //        + VP8L: predictor + color-transform subimages, each
+            //          retained at `ceil(w/2^bits) * ceil(h/2^bits) * 4`
+            //          bytes over the whole decode; worst case bits=2 is
+            //          ~1/4 B/px per transform, ~1/2 B/px for both (the
+            //          vendored `LosslessDecoder` holds both `*_data`
+            //          buffers in its transform table while the main
+            //          stream fills the output buffer counted above).
+            // Retained charges via the shared probe (meta-group cap refusal
+            // included); see `webp_retained_peak`.
+            let retained_extra = webp_retained_peak(&mipmap.raw_bytes, w, h)
+                .ok_or_else(|| invalid("WebP VP8L meta-Huffman group count exceeds the limit"))?;
+            peak_bytes = peak_bytes.saturating_add(retained_extra);
             if peak_bytes > MAX_RGBA_BYTES {
                 return Err(invalid(
                     "Decoded image too large to convert to RGBA8 within the size cap",
@@ -1489,6 +2094,79 @@ mod tests {
         assert!(
             decode_tex_mipmap_to_rgba8(TexFormat::DXT1, FIF_UNKNOWN, &mip(4, 4, vec![0; 4]))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn vp8l_meta_group_count_is_bounded_and_counted() {
+        struct BW(Vec<u8>, usize);
+        impl BW {
+            fn put(&mut self, val: u32, n: u32) {
+                for i in 0..n {
+                    let idx = self.1 / 8;
+                    if idx == self.0.len() {
+                        self.0.push(0);
+                    }
+                    if (val >> i) & 1 == 1 {
+                        self.0[idx] |= 1 << (self.1 % 8);
+                    }
+                    self.1 += 1;
+                }
+            }
+        }
+        let mut bw = BW(Vec::new(), 0);
+        // VP8L header: 4x4, alpha used, version 0. No transforms, no main
+        // color cache, meta-Huffman present with huffman_bits=2.
+        bw.put(0x2f, 8);
+        bw.put(3, 14);
+        bw.put(3, 14);
+        bw.put(1, 1);
+        bw.put(0, 3);
+        bw.put(0, 1);
+        bw.put(0, 1);
+        bw.put(1, 1);
+        bw.put(0, 3);
+        // Entropy stream (1x1), no color cache, five simple codes:
+        // green tree picks G=255 (bit 0), red tree single 255, blue
+        // single 0, alpha single 255, distance single 0.
+        bw.put(0, 1);
+        bw.put(1, 1);
+        bw.put(1, 1);
+        bw.put(1, 1);
+        bw.put(255, 8);
+        bw.put(0, 8);
+        bw.put(1, 1);
+        bw.put(0, 1);
+        bw.put(1, 1);
+        bw.put(255, 8);
+        bw.put(1, 1);
+        bw.put(0, 1);
+        bw.put(0, 1);
+        bw.put(0, 1);
+        bw.put(1, 1);
+        bw.put(0, 1);
+        bw.put(1, 1);
+        bw.put(255, 8);
+        bw.put(1, 1);
+        bw.put(0, 1);
+        bw.put(0, 1);
+        bw.put(0, 1);
+        // The single entropy pixel: green via bit 0.
+        bw.put(0, 1);
+        assert_eq!(vp8l_meta_groups(&bw.0, None), Some(65536));
+        // Wrapped as a WebP container, the probe refuses the extreme
+        // group count before decoding.
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&(12 + bw.0.len() as u32).to_le_bytes());
+        webp.extend_from_slice(b"WEBPVP8L");
+        webp.extend_from_slice(&(bw.0.len() as u32).to_le_bytes());
+        webp.extend_from_slice(&bw.0);
+        let err = decode_tex_mipmap_to_rgba8(TexFormat::RGBA8888, FIF_WEBP, &mip(4, 4, webp))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("meta-Huffman"),
+            "unexpected error: {err}"
         );
     }
 

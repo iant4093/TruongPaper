@@ -127,9 +127,10 @@ it('opens a directory picker for folders and does nothing when cancelled', async
 
 it('does nothing (no error) when the dialog is cancelled, with onError handlers and through WorkshopImport', async () => {
   const onError = vi.fn();
+  const onImported = vi.fn();
   const status = vi.fn();
   openMock.mockResolvedValue(null);
-  render(<LocalImport onStatus={status} onError={onError} />);
+  render(<LocalImport onStatus={status} onError={onError} onImported={onImported} />);
   fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
   await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
   // A cancelled dialog is not an error: onError/onStatus error reporting,
@@ -137,6 +138,9 @@ it('does nothing (no error) when the dialog is cancelled, with onError handlers 
   expect(onError).not.toHaveBeenCalled();
   expect(status.mock.calls.map((c) => String(c[0]))).not.toContain('null');
   expect(invokeMock).not.toHaveBeenCalled();
+  // onImported is success-only: a cancelled dialog must not fire the
+  // Library's reset callback (nothing was imported).
+  expect(onImported).not.toHaveBeenCalled();
   cleanup();
 
   // Through the production WorkshopImport caller (which wires onError to an
@@ -199,13 +203,26 @@ it('reports failures through onError when the caller provides one', async () => 
 it('reports a rejected file dialog through onError, not as a status message', async () => {
   const status = vi.fn();
   const onError = vi.fn();
+  const onImported = vi.fn();
   openMock.mockRejectedValue(new Error('Dialog unavailable'));
-  render(<LocalImport onStatus={status} onError={onError} />);
+  render(<LocalImport onStatus={status} onError={onError} onImported={onImported} />);
   fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
   await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
   expect(onError).toHaveBeenCalledWith('Dialog unavailable');
   expect(status.mock.calls.map((c) => String(c[0]))).not.toContain('Dialog unavailable');
   expect(invokeMock).not.toHaveBeenCalled();
+  // onImported is success-only: a rejected dialog imported nothing.
+  expect(onImported).not.toHaveBeenCalled();
+});
+
+it('does not call onImported when the folder dialog is cancelled either', async () => {
+  const onImported = vi.fn();
+  openMock.mockResolvedValue(null);
+  render(<LocalImport onImported={onImported} />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
+  expect(invokeMock).not.toHaveBeenCalled();
+  expect(onImported).not.toHaveBeenCalled();
 });
 
 it('imports successfully through WorkshopImport: Copying status is filtered, Imported becomes a toast', async () => {

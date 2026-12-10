@@ -608,7 +608,7 @@ fn model_composite_refs(vfs: &WeVirtualFileSystem, mdl_path: &str) -> Vec<i32> {
             p.textures
                 .iter()
                 .flatten()
-                .filter_map(|n| parse_layer_composite(n))
+                .filter_map(|n| parse_layer_composite(n.trim()))
                 .collect()
         })
         .unwrap_or_default()
@@ -768,6 +768,10 @@ struct SimpleUniforms {
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
 @group(1) @binding(0) var scene_backdrop: texture_2d<f32>;
+// Source-clamp bounds for `fs_main`, rewritten per blend mode by
+// `blend_bounded_wgsl` (see `ensure_composite_pipeline`).
+const TP_BLEND_SRC_MIN: f32 = -65504.0;
+const TP_BLEND_SRC_MAX: f32 = 65504.0;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -791,7 +795,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Like the particle shader: clamp the product to the f16 range and
     // select NaN components to 0 instead of storing inf/NaN into the target.
     let product = textureSample(src_tex, src_sampler, in.uv) * u.color;
-    let rgb_clamped = clamp(product.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let rgb_clamped = clamp(product.rgb, vec3<f32>(TP_BLEND_SRC_MIN), vec3<f32>(TP_BLEND_SRC_MAX));
     let rgb = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
     let a = select(clamp(product.a, 0.0, 1.0), 0.0, product.a != product.a);
     return vec4<f32>(rgb, a);
@@ -842,7 +846,7 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     // store infinity into the half-float scene target.
     let rgb_clamped = clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
     let rgb_safe = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
-    let dst_a = select(0.0, dst.a, dst.a == dst.a);
+    let dst_a = select(clamp(dst.a, 0.0, 1.0), 0.0, dst.a != dst.a);
     return vec4(mix(b, rgb_safe, alpha), dst_a);
 }
 "#;
@@ -859,6 +863,10 @@ struct SimpleUniforms {
 @group(0) @binding(0) var<uniform> u: SimpleUniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
+// Source-clamp bounds for `fs_main`, rewritten per blend mode by
+// `blend_bounded_wgsl` (see `ensure_particle_pipeline`).
+const TP_BLEND_SRC_MIN: f32 = -65504.0;
+const TP_BLEND_SRC_MAX: f32 = 65504.0;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -902,11 +910,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // coverage factor here (as in the model shader): clamp it to [0, 1]
     // with NaN treated as fully transparent instead of blending NaN.
     let product = textureSample(src_tex, src_sampler, in.uv) * in.color;
-    let rgb = clamp(product.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let rgb = clamp(product.rgb, vec3<f32>(TP_BLEND_SRC_MIN), vec3<f32>(TP_BLEND_SRC_MAX));
     let a = select(clamp(product.a, 0.0, 1.0), 0.0, product.a != product.a);
     return vec4<f32>(select(rgb, vec3<f32>(0.0), rgb != rgb), a);
 }
 "#;
+
+/// Bounded source clamp for the hardware-blended pipelines (additive /
+/// multiply / screen): the blend unit computes `src*dst`-style products
+/// and sums with no saturation, so a source already clamped to the full
+/// f16 range can still overflow the half-float target in the blend
+/// (`65504 * 65504`, `src + dst`). Without reading the destination (a
+/// feedback hazard — compare the bloom snapshot in `bloom.wgsl`) the
+/// source range is pre-clamped so the blend stays in range:
+/// multiply `[-1, 1]` and screen `[0, 1]` bound their results by the
+/// destination magnitude; additive keeps half-range headroom (`±32752`),
+/// which bounds the common cases but cannot guarantee saturation when
+/// the destination is already at the f16 maximum. Normal/translucent
+/// pipelines keep the full-range clamp.
+fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
+    let (min, max) = match blend {
+        BlendMode::Additive => (-32752.0f32, 32752.0f32),
+        BlendMode::Multiply => (-1.0, 1.0),
+        BlendMode::Screen => (0.0, 1.0),
+        BlendMode::Normal | BlendMode::Translucent => return base.to_string(),
+    };
+    base.replace(
+        "const TP_BLEND_SRC_MIN: f32 = -65504.0;",
+        &format!("const TP_BLEND_SRC_MIN: f32 = {min};"),
+    )
+    .replace(
+        "const TP_BLEND_SRC_MAX: f32 = 65504.0;",
+        &format!("const TP_BLEND_SRC_MAX: f32 = {max};"),
+    )
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -2076,9 +2113,6 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         return Some(dims);
     }
     let mipmap_count = i32_at(&mut pos)?;
-    if mipmap_count <= 0 {
-        return Some(dims);
-    }
     // March every mip header (all images, all mips) by skipping each payload via
     // its byte_count — no decompression — and sum the per-mip decoded estimates.
     // The old first-mip-only read under-reserved multi-mip textures by the whole
@@ -2093,11 +2127,17 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         } else {
             match i32_at(&mut pos) {
                 Some(c) if c > 0 => c.min(1024),
-                _ => break 'images,
+                // A zero-mip later image contributes nothing but does not
+                // end the march: its count field was still consumed, so
+                // the next image's headers follow it.
+                Some(_) => continue 'images,
+                None => break 'images,
             }
         };
-        if img == 0 && count <= 0 {
-            break 'images;
+        // A zero-mip first image likewise continues to later images (and
+        // their payload totals) instead of returning empty dims.
+        if count <= 0 {
+            continue 'images;
         }
         for _ in 0..count {
             if version == 4 {
@@ -2450,92 +2490,13 @@ const MAX_EMBEDDED_VIDEO_DIMENSION: u32 = 4096;
 const MAX_IMAGE_DIMENSION: u32 = 16384;
 const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
 
-/// WebP decoder-retained buffers beyond the native+RGBA peak, mirroring
-/// `truongpaper_we_formats::binary::sniff_webp_retained` (round-8 formula):
-/// first VP8X only; animated keeps canvas+frame (+2×RGBA); lossy VP8 keeps
-/// YUV planes (+3/8×RGBA); a lossless ALPH chunk holds a 4B/px temp plus the
-/// 1B/px green plane (+5/4×RGBA), raw ALPH only the plane (+1/4×RGBA). The
-/// `image` WebP decoder retains these beside the returned buffer, so the
-/// plain peak check undercounts them.
-fn webp_retained_extra(bytes: &[u8], rgba_bytes: u64) -> u64 {
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return 0;
-    }
-    let (mut animated, mut has_vp8, mut has_vp8l, mut has_alph, mut alph_lossless) =
-        (false, false, false, false, false);
-    let mut seen_vp8x = false;
-    let mut seen_first_anmf = false;
-    let read_size = |at: usize| -> usize {
-        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
-    };
-    let alph_is_lossless = |payload: usize, size: usize| -> bool {
-        size >= 1 && bytes.get(payload).is_some_and(|b| b & 0b11 == 1)
-    };
-    let mut offset = 12usize;
-    while offset.saturating_add(8) <= bytes.len() {
-        let fourcc = &bytes[offset..offset + 4];
-        let size = read_size(offset + 4);
-        let payload = offset + 8;
-        match fourcc {
-            b"VP8X" if !seen_vp8x && size >= 1 && payload < bytes.len() => {
-                seen_vp8x = true;
-                animated = bytes[payload] & 0x02 != 0;
-            }
-            b"VP8 " => has_vp8 = true,
-            b"VP8L" => has_vp8l = true,
-            b"ALPH" => {
-                has_alph = true;
-                alph_lossless = alph_is_lossless(payload, size);
-            }
-            b"ANMF" if !seen_first_anmf && size > 16 => {
-                seen_first_anmf = true;
-                let frame_end = payload.saturating_add(size).min(bytes.len());
-                let mut sub = payload.saturating_add(16);
-                for _ in 0..2 {
-                    if sub.saturating_add(8) > frame_end {
-                        break;
-                    }
-                    let sub_fourcc = &bytes[sub..sub + 4];
-                    let sub_size = read_size(sub + 4);
-                    let sub_payload = sub + 8;
-                    match sub_fourcc {
-                        b"VP8 " => has_vp8 = true,
-                        b"VP8L" => has_vp8l = true,
-                        b"ALPH" => {
-                            has_alph = true;
-                            alph_lossless = alph_is_lossless(sub_payload, sub_size);
-                        }
-                        _ => {}
-                    }
-                    sub = sub
-                        .saturating_add(8)
-                        .saturating_add(sub_size)
-                        .saturating_add(sub_size & 1);
-                }
-            }
-            _ => {}
-        }
-        offset = offset
-            .saturating_add(8)
-            .saturating_add(size)
-            .saturating_add(size & 1);
-    }
-    let lossy = has_vp8 && !has_vp8l;
-    let mut extra = 0u64;
-    if animated {
-        extra = extra.saturating_add(rgba_bytes.saturating_mul(2));
-    }
-    if lossy {
-        extra = extra.saturating_add(rgba_bytes * 3 / 8);
-    }
-    if lossy && has_alph {
-        extra = extra.saturating_add(if alph_lossless {
-            rgba_bytes * 5 / 4
-        } else {
-            rgba_bytes / 4
-        });
-    }
-    extra
+/// WebP decoder-retained buffers beyond the native+RGBA peak, via the shared
+/// probe in `truongpaper-we-formats` (single formula for both decoders,
+/// round-9): per-consumed-path gating, first-ALPH-wins, VP8L charges and
+/// meta-Huffman group refusal. `None` (over the group cap) maps to
+/// `u64::MAX` so the peak check rejects outright.
+fn webp_retained_extra(bytes: &[u8], w: u32, h: u32) -> u64 {
+    truongpaper_we_formats::binary::webp_retained_peak(bytes, w, h).unwrap_or(u64::MAX)
 }
 
 /// Decodes a container image with size limits, so a tiny file cannot expand into gigabytes.
@@ -2575,7 +2536,7 @@ fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     } else {
         px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
     })
-    .saturating_add(webp_retained_extra(bytes, rgba_bytes));
+    .saturating_add(webp_retained_extra(bytes, w, h));
     if peak_bytes > MAX_IMAGE_ALLOC {
         return Err(format!(
             "container image {w}x{h} would peak at {peak_bytes} bytes (native {native_bpp}bpp + RGBA), over the {MAX_IMAGE_ALLOC} byte cap"
@@ -3022,9 +2983,25 @@ impl SceneRenderer {
         if self.composite_pipelines.contains_key(&(format, blend)) {
             return;
         }
+        // Additive/multiply/screen get the source-clamped variant (see
+        // `blend_bounded_wgsl`); only `fs_main` reads the clamp constants,
+        // the `fs_layer_color` pipeline (Normal) keeps the shared module.
+        let variant;
+        let module = match blend {
+            BlendMode::Additive | BlendMode::Multiply | BlendMode::Screen => {
+                variant = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("scene_composite_bounded"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        blend_bounded_wgsl(SCENE_COMPOSITE_WGSL, blend).into(),
+                    ),
+                });
+                &variant
+            }
+            _ => &self.composite_module,
+        };
         let pipeline = Self::build_composite_pipeline(
             device,
-            &self.composite_module,
+            module,
             &[&self.simple_layout],
             format,
             blend,
@@ -3182,11 +3159,26 @@ impl SceneRenderer {
             bind_group_layouts: &[&self.simple_layout],
             push_constant_ranges: &[],
         });
+        // Additive/multiply/screen get a source-clamped shader variant (see
+        // `blend_bounded_wgsl`); the pipeline keeps the module alive itself.
+        let variant;
+        let module = match blend {
+            BlendMode::Additive | BlendMode::Multiply | BlendMode::Screen => {
+                variant = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("scene_particles_bounded"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        blend_bounded_wgsl(SCENE_PARTICLE_WGSL, blend).into(),
+                    ),
+                });
+                &variant
+            }
+            _ => &self.particle_module,
+        };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scene_particles"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &self.particle_module,
+                module,
                 entry_point: Some("vs_main"),
                 buffers: &[wgpu::VertexBufferLayout {
                     array_stride: std::mem::size_of::<SpriteParticleVertex>() as u64,
@@ -3196,7 +3188,7 @@ impl SceneRenderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &self.particle_module,
+                module,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: HDR_FORMAT,
@@ -6098,7 +6090,17 @@ impl SceneRenderer {
                     if matches!(pass.target, RenderTargetId::Scene) {
                         self.mark_drawn(dest);
                     }
-                    run_pass(encoder, "scene_effect_pass", view, transparent, |rp| {
+                    // Declared FBO `clear: false` preserves the target's
+                    // previous contents (accumulation buffers); every other
+                    // write clears transparent as before.
+                    let pass_clear = fx
+                        .plan
+                        .all_fbos()
+                        .find(|f| f.id == pass.target)
+                        .map(|f| f.clear)
+                        .unwrap_or(true);
+                    let clear_color = pass_clear.then_some(wgpu::Color::TRANSPARENT);
+                    run_pass(encoder, "scene_effect_pass", view, clear_color, |rp| {
                         rp.set_pipeline(&pass.pipeline);
                         rp.set_bind_group(0, &pass.uniform_bind_group, &[]);
                         rp.set_bind_group(1, &pass.texture_bind_group, &[]);
@@ -6248,6 +6250,8 @@ mod perf_tests {
             width: 8,
             height: 8,
             format: FBO_FORMAT,
+            clear: true,
+            uvs: None,
         };
         EffectChainPlan {
             width: 8,

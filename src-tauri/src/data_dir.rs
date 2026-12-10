@@ -160,6 +160,32 @@ fn path_with_new_prefix(value: &str, old: &str, new: &str) -> String {
 /// whole-file loads, and any open/read failure is *not identical*: the caller
 /// drops the old file when this says identical, so two failed reads comparing
 /// equal (`None == None`) would delete the only copy of a database.
+/// Opens `path` without following a final-component symlink where the
+/// platform exposes it (`O_NOFOLLOW` on macOS/Linux): a symlink swapped in
+/// after the path check fails the open instead of being read through.
+/// Windows has no std no-follow open, so it falls back to a plain open and
+/// the handle-identity comparison in [`files_identical`] is the guard there.
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(target_os = "macos")]
+        const O_CLOEXEC: i32 = 0x0100_0000;
+        #[cfg(target_os = "linux")]
+        const O_NOFOLLOW: i32 = 0x2_0000;
+        #[cfg(target_os = "linux")]
+        const O_CLOEXEC: i32 = 0x8_0000;
+        return std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_CLOEXEC)
+            .open(path);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    std::fs::File::open(path)
+}
+
 fn files_identical(a: &Path, b: &Path) -> bool {
     use std::io::Read;
     // `symlink_metadata`, never following links: a symlinked input is not
@@ -174,9 +200,34 @@ fn files_identical(a: &Path, b: &Path) -> bool {
     if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
         return false;
     }
-    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+    // Open (no-follow where available), then fstat the *opened handles* and
+    // require their identities to still match the path stats above: comparing
+    // bytes read through a path reopen would let a swap between the check and
+    // the open bless (and delete) a different file. No path is reopened.
+    let (Ok(mut fa), Ok(mut fb)) = (open_no_follow(a), open_no_follow(b)) else {
         return false;
     };
+    let (Ok(ha), Ok(hb)) = (fa.metadata(), fb.metadata()) else {
+        return false;
+    };
+    if !ha.is_file() || !hb.is_file() || ha.len() != ma.len() || hb.len() != mb.len() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (ma.dev(), ma.ino()) != (ha.dev(), ha.ino())
+            || (mb.dev(), mb.ino()) != (hb.dev(), hb.ino())
+        {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if ha.modified().ok() != ma.modified().ok() || hb.modified().ok() != mb.modified().ok() {
+            return false;
+        }
+    }
     let mut bufa = [0u8; 64 * 1024];
     let mut bufb = [0u8; 64 * 1024];
     loop {
@@ -228,9 +279,14 @@ fn has_leftover_entries(old_dir: &Path, new_dir: &Path) -> bool {
     while let Some(dir) = pending.pop() {
         // Fail closed: a directory that cannot be read may hold leftovers
         // unseen, so it counts as leftover (the marker is kept and the
-        // move retried) instead of silently clearing the marker.
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return true;
+        // move retried) instead of silently clearing the marker. A *missing*
+        // directory is the exception: the old folder (or a subtree) is gone,
+        // so there is nothing left in it to move — counting it as leftover
+        // would retain the marker (and re-run the rewrite) forever.
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true,
         };
         for entry in entries {
             let Ok(entry) = entry else {
@@ -344,6 +400,25 @@ pub fn choose_and_migrate(
             // retries the move and then the rewrite.
             return match move_contents(&marker_old, new_dir, db_name) {
                 Ok(()) => (new_dir.to_path_buf(), Some(marker_old)),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && std::fs::symlink_metadata(&marker_old)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    // The old folder was deleted after the database rename
+                    // committed (previous launch moved the DB, then the folder
+                    // was removed): there is nothing left to move, so proceed
+                    // to the path rewrite — stored paths still pointing at the
+                    // old prefix are rewritten to the new folder, and the
+                    // rewrite's own coverage check then clears the marker.
+                    tracing::warn!(
+                        "old app data folder {} is gone after the database move to {}; \
+                         proceeding to the path rewrite",
+                        marker_old.display(),
+                        new_dir.display()
+                    );
+                    (new_dir.to_path_buf(), Some(marker_old))
+                }
                 Err(err) => {
                     tracing::warn!(
                         "moving leftover app data from {} to {} failed: {err}; using the \
@@ -364,6 +439,15 @@ pub fn choose_and_migrate(
         // new folder meanwhile routes through the rewrite branch above).
         if marker_old.exists() {
             if let Err(err) = move_contents(&marker_old, new_dir, db_name) {
+                // Old folder deleted out from under the move: nothing remains
+                // to move, so clear the marker instead of retrying forever.
+                if err.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&marker_old)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    clear_marker(new_dir);
+                    return (new_dir.to_path_buf(), None);
+                }
                 tracing::warn!(
                     "moving remaining app data from {} to {} failed: {err}; the migration \
                      marker is kept so the move is retried on the next launch",

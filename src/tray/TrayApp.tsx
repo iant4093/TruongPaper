@@ -35,7 +35,8 @@ export const TrayApp: React.FC = () => {
   // cleared when the command settles — the item change lands afterwards via
   // wallpaper://changed. Remember the active-item tuple at click time; the
   // watcher below clears the mark only when that monitor's item changes.
-  const pendingSwitchTuplesRef = useRef(new Map<string, string>());
+  const pendingSwitchTuplesRef = useRef(new Map<string, { token: number; tuple: string }>());
+  const switchAttemptSeqRef = useRef(0);
   const switchFailsafeTimersRef = useRef(new Map<string, number>());
   useEffect(() => () => {
     switchFailsafeTimersRef.current.forEach((timer) => window.clearTimeout(timer));
@@ -189,7 +190,8 @@ export const TrayApp: React.FC = () => {
       // actually changes (watcher below) — clearing on command settle
       // would re-enable Next before wallpaper://changed lands and invite
       // a double-advance. A rejection clears it in the catch instead.
-      pendingSwitchTuplesRef.current.set(monitorId, beforeTuple);
+      const attemptToken = ++switchAttemptSeqRef.current;
+      pendingSwitchTuplesRef.current.set(monitorId, { token: attemptToken, tuple: beforeTuple });
       // Failsafe: if the item never changes (identical next item, backend
       // no-op), the watcher can never fire — clear the mark after a bound
       // instead of stranding Next disabled forever (mirrors PlaybackBar).
@@ -197,14 +199,14 @@ export const TrayApp: React.FC = () => {
       if (prevTimer !== undefined) window.clearTimeout(prevTimer);
       switchFailsafeTimersRef.current.set(monitorId, window.setTimeout(() => {
         switchFailsafeTimersRef.current.delete(monitorId);
-        if (pendingSwitchTuplesRef.current.get(monitorId) === beforeTuple) {
+        if (pendingSwitchTuplesRef.current.get(monitorId)?.token === attemptToken) {
           pendingSwitchTuplesRef.current.delete(monitorId);
           setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
         }
       }, 8000));
       const wasPhotoApi = activeMonitor?.activeSource.kind === 'photo_api';
       const clearSwitchMark = () => {
-        if (pendingSwitchTuplesRef.current.get(monitorId) === beforeTuple) {
+        if (pendingSwitchTuplesRef.current.get(monitorId)?.token === attemptToken) {
           pendingSwitchTuplesRef.current.delete(monitorId);
           setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
         }
@@ -233,7 +235,15 @@ export const TrayApp: React.FC = () => {
     try {
       await applyMonitorSource(monitorId, { kind: 'photo_api' });
     } catch (error) {
-      if (seq === refreshSeqRef.current) setActionError(String(error));
+      // The apply itself may have succeeded with only its follow-up refresh
+      // failing: re-read live state once; if this display is now on photos,
+      // the apply worked — no error toast over a successful switch.
+      try { await refreshLive(); } catch { /* fall through to the live check */ }
+      const fresh = useAppStore.getState();
+      const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
+      if (freshMonitor?.activeSource.kind === 'photo_api') {
+        if (seq === refreshSeqRef.current) setActionError(null);
+      } else if (seq === refreshSeqRef.current) setActionError(String(error));
     } finally {
       setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
     }
@@ -249,7 +259,7 @@ export const TrayApp: React.FC = () => {
     const cleared: string[] = [];
     pending.forEach((before, monitorId) => {
       const monitor = monitors.find((m) => m.monitorId === monitorId);
-      if (!monitor || itemTuple(monitor, photoStatus) !== before) cleared.push(monitorId);
+      if (!monitor || itemTuple(monitor, photoStatus) !== before.tuple) cleared.push(monitorId);
     });
     if (cleared.length === 0) return;
     cleared.forEach((monitorId) => pending.delete(monitorId));
@@ -360,6 +370,8 @@ export const TrayApp: React.FC = () => {
                 type="button"
                 className="button"
                 style={{ flex: 1 }}
+                disabled={switching}
+                aria-busy={switching}
                 onClick={() => run(() => blacklistAndSkipPhoto(currentPhoto.id))}
               >
                 Hide

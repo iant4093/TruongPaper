@@ -116,9 +116,10 @@ mod platform {
         // SAFETY: plain CoreGraphics/CoreFoundation queries. The dictionary and key are owned
         // (+1, Copy/create rules) and released here; the value is borrowed (Get rule).
         unsafe {
-            if CGDisplayIsAsleep(CGMainDisplayID()) != 0 {
-                DISPLAY_ASLEEP.store(true, Ordering::Relaxed);
-            }
+            // Write the actual current value in both directions: a post-
+            // registration reseed must also clear a stale true (display woke
+            // between the first seed and observer registration), not only set.
+            DISPLAY_ASLEEP.store(CGDisplayIsAsleep(CGMainDisplayID()) != 0, Ordering::Relaxed);
             let dict = CGSessionCopyCurrentDictionary();
             if !dict.is_null() {
                 // kCFStringEncodingUTF8
@@ -129,8 +130,10 @@ mod platform {
                 );
                 if !key.is_null() {
                     let value = CFDictionaryGetValue(dict, key);
-                    if !value.is_null() && CFBooleanGetValue(value) != 0 {
-                        SESSION_LOCKED.store(true, Ordering::Relaxed);
+                    if !value.is_null() {
+                        // Both directions, like the display flag above: a
+                        // reseed after an unlock must clear a stale locked=true.
+                        SESSION_LOCKED.store(CFBooleanGetValue(value) != 0, Ordering::Relaxed);
                     }
                     CFRelease(key);
                 }
@@ -414,7 +417,6 @@ mod platform {
                 lpszClassName: class_name,
                 ..Default::default()
             };
-            RegisterClassExW(&wc);
             // Indefinite retries with backoff (200 ms doubling to 8 s): this thread is
             // the only lock/display watcher, so it must never exit permanently on a
             // transient creation failure at login — a bounded retry here silently
@@ -422,8 +424,25 @@ mod platform {
             let mut hwnd_opt = None;
             let mut delay = std::time::Duration::from_millis(200);
             let mut attempt: u32 = 0;
+            // Registration is inside the retry loop and checked: a failed
+            // registration left every CreateWindowExW below failing on an
+            // unregistered class forever, and the loop never re-registered.
+            // (An already-registered class errors here too, but creation then
+            // succeeds on the first attempt, so at most one extra warning.)
+            let mut class_registered = false;
             while hwnd_opt.is_none() {
                 attempt += 1;
+                if !class_registered {
+                    match RegisterClassExW(&wc) {
+                        Ok(_) => class_registered = true,
+                        Err(err) => {
+                            tracing::warn!(
+                                "power watcher window class registration failed \
+                                 (attempt {attempt}): {err}; retrying with creation"
+                            );
+                        }
+                    }
+                }
                 match CreateWindowExW(
                     WS_EX_TOOLWINDOW,
                     class_name,

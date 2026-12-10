@@ -7,8 +7,8 @@
 //! bind every value as a SQL parameter instead of interpolating strings.
 
 use crate::commands::monitor::{
-    live_monitor_orientations, lock_monitor_applies, lock_monitor_apply, set_photo_host_source,
-    validate_monitor_id, LiveMonitor,
+    live_monitor_orientations, lock_monitor_applies, set_photo_host_source, validate_monitor_id,
+    LiveMonitor,
 };
 use crate::host::WallpaperHost;
 use crate::models::{
@@ -207,7 +207,12 @@ impl PhotoServiceState {
             let path = PathBuf::from(&item.file_path);
             crate::commands::updater::ensure_not_updater_shutdown()?;
             crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
+            let decoded_keep = decoded.clone();
+            let path_keep = path.clone();
             state.host.set_photo(monitor_id, path, decoded);
+            // Install-time seq bump (round-9): closes the refresh stable-pair
+            // window across `set_photo` (hosts agent's `photo_installed`).
+            crate::accent::photo_installed(app, monitor_id, &path_keep, decoded_keep.as_deref());
             source
         } else {
             WallpaperSource::PhotoApi
@@ -593,28 +598,58 @@ fn routed_previous_runtime(
 /// misclassified as an empty photo display. No-op when the monitor no longer shows the
 /// installed photo (a newer apply replaced it meanwhile).
 ///
-/// Installs the empty fallback runtime for `source` on `routed` (the entry the
-/// checked install landed on, so a span-routed Workshop/None restore clears the
-/// routed entry instead of stranding the shown photo there).
+/// Installs the empty fallback runtime for `source` after an unshow. `monitor_id`
+/// is the logical target the checked install was for and `routed` the entry it
+/// landed on. The install goes through the paired `set_source` + `set_runtime`
+/// path (the same pairing every other apply uses) instead of a bare
+/// `set_runtime` on the routed entry: a direct landing on the span source
+/// triggers the host's landing restore, which reverts the source fields the
+/// caller's paired `set_source` just installed (the restored source) back to
+/// the fields that preceded the show. The paired fields are the ones the
+/// caller just installed on the routed entry (read back as the snapshot), so
+/// re-installing them under `source` keeps runtime and source fields coherent:
+///
+/// * PhotoApi/Playlist (`Photo { path: None }`, span-eligible): pair on the
+///   logical target — `set_source(target)` routes its fields to the span
+///   source (stashing the previous ones) and `set_runtime(target)` lands
+///   there through the routed branch, which drains exactly that stash entry
+///   and keeps the paired fields.
+/// * Workshop/None (`ActiveRuntime::None`, not span-eligible): pair on the
+///   routed entry itself — `set_source(routed)` is a direct write that
+///   supersedes (drops) the pending routed stash entries, so the paired
+///   `set_runtime(routed)` landing has nothing left to restore over the
+///   fields just written, and the shown photo is cleared from the entry it
+///   landed on instead of being stranded there.
 fn install_unshow_fallback_runtime(
     host: &crate::host::WallpaperHost,
+    monitor_id: &str,
     routed: &str,
     source: &WallpaperSource,
 ) {
-    let active = match source {
+    let (wallpaper_id, uniforms) = host
+        .monitor(routed)
+        .map(|rt| (rt.wallpaper_id, rt.uniforms))
+        .unwrap_or_default();
+    match source {
         WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. } => {
-            crate::host::ActiveRuntime::Photo { path: None }
+            host.set_source(monitor_id, source.clone(), wallpaper_id, uniforms);
+            host.set_runtime(
+                monitor_id,
+                crate::host::ActiveRuntime::Photo { path: None },
+                crate::models::UniversalAdjustments::default(),
+                false,
+            );
         }
         WallpaperSource::Workshop { .. } | WallpaperSource::None => {
-            crate::host::ActiveRuntime::None
+            host.set_source(routed, source.clone(), wallpaper_id, uniforms);
+            host.set_runtime(
+                routed,
+                crate::host::ActiveRuntime::None,
+                crate::models::UniversalAdjustments::default(),
+                false,
+            );
         }
-    };
-    host.set_runtime(
-        routed,
-        active,
-        crate::models::UniversalAdjustments::default(),
-        false,
-    );
+    }
 }
 fn unshow_photo(
     app: &AppHandle,
@@ -683,7 +718,12 @@ fn unshow_photo(
                     );
                 }
                 _ => {
-                    install_unshow_fallback_runtime(host, &routed_at_check, &prev.source);
+                    install_unshow_fallback_runtime(
+                        host,
+                        monitor_id,
+                        &routed_at_check,
+                        &prev.source,
+                    );
                 }
             }
             prev.source.clone()
@@ -698,7 +738,7 @@ fn unshow_photo(
             // it on the routed entry with the photo defaults.
             let restored =
                 set_photo_host_source(&state, monitor_id).unwrap_or(WallpaperSource::PhotoApi);
-            install_unshow_fallback_runtime(host, &routed_at_check, &restored);
+            install_unshow_fallback_runtime(host, monitor_id, &routed_at_check, &restored);
             restored
         }
     };
@@ -957,6 +997,80 @@ pub(crate) fn photo_matches_display(app: &AppHandle, monitor_id: &str, photo: &P
     })
 }
 
+/// Every monitor a manual photo action on `drawn_ids` must be noted for: the
+/// drawn monitors themselves, each routed span source the draw landed on, and
+/// every candidate monitor whose routed source is one of those sources (a
+/// sibling displaying the same spanned runtime — a manual draw replaces what
+/// it sees, so its scheduler plan is just as superseded). A candidate pinned
+/// to its own Web/Video/Application runtime draws that runtime, not the
+/// span source's, so it is not sharing the drawn runtime and is excluded.
+/// Candidates are the caller's live-monitor ids plus every host-entry id.
+fn manual_note_ids(
+    host: Option<&WallpaperHost>,
+    drawn_ids: &[String],
+    candidate_ids: &[String],
+) -> Vec<String> {
+    let mut ids: Vec<String> = drawn_ids.to_vec();
+    if let Some(host) = host {
+        let drawn_sources: Vec<String> = drawn_ids
+            .iter()
+            .map(|id| host.route_apply(id, true))
+            .collect();
+        for source in &drawn_sources {
+            if !ids.contains(source) {
+                ids.push(source.clone());
+            }
+        }
+        let mut candidates: Vec<String> = candidate_ids.to_vec();
+        for (id, _) in host.monitors_snapshot() {
+            if !candidates.contains(&id) {
+                candidates.push(id);
+            }
+        }
+        for candidate in candidates {
+            if ids.contains(&candidate)
+                || !drawn_sources.contains(&host.route_apply(&candidate, true))
+            {
+                continue;
+            }
+            let pinned = host
+                .monitor(&candidate)
+                .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
+            if !pinned {
+                ids.push(candidate);
+            }
+        }
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Locks every monitor in [`manual_note_ids`] for `drawn_ids` (drawn monitors,
+/// their routed span sources, and siblings sharing those sources) in stable
+/// sorted order, re-snapshotting after locking: if routing gained a monitor
+/// while waiting, the full union is released and re-acquired (the pattern in
+/// `commands::monitor::lock_wallpaper_write_targets`), so the returned guards
+/// cover the drawn runtime's every logical monitor and manual-generation
+/// bumps made under them cannot race a sibling's scheduled draw. Returns the
+/// locked ids together with the guards.
+async fn lock_photo_action_monitors(
+    host: Option<&WallpaperHost>,
+    drawn_ids: &[String],
+    candidate_ids: &[String],
+) -> (Vec<String>, Vec<tokio::sync::OwnedMutexGuard<()>>) {
+    let mut ids = manual_note_ids(host, drawn_ids, candidate_ids);
+    loop {
+        let guards = lock_monitor_applies(ids.iter().map(|s| s.as_str())).await;
+        let refreshed = manual_note_ids(host, drawn_ids, candidate_ids);
+        if refreshed.iter().all(|id| ids.contains(id)) {
+            return (ids, guards);
+        }
+        ids = refreshed;
+        drop(guards);
+    }
+}
+
 /// 3. `photo_rotate_next` (cloned or independent multi-monitor rotation).
 #[tauri::command]
 pub async fn photo_rotate_next(
@@ -987,16 +1101,34 @@ pub(crate) async fn rotate_photo_next(
     let live = live_monitor_orientations(app);
     let assigned = crate::db::monitor_sources(&state.db.lock())?;
     let targets = select_rotation_targets(&live, &assigned, monitor_id.as_deref());
-    // Acquire every target in stable order, including clone-mode draws. Re-read the source
-    // after waiting: a queued photo command must not overwrite a Workshop apply.
-    let _apply = lock_monitor_applies(targets.iter().map(|(id, _)| id.as_str())).await;
-    let current = crate::db::monitor_sources(&state.db.lock())?;
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
+    let candidate_ids: Vec<String> = live.iter().map(|(id, _)| id.clone()).collect();
+    let preselect_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+    // Acquire every target in stable order, including clone-mode draws — plus
+    // each target's routed span source and every sibling sharing that source
+    // (see `lock_photo_action_monitors`): the drawn photo runtime lives on the
+    // routed entry, so locking only the targets would let a concurrent apply
+    // to the span source (or a sibling's scheduled draw) land between the
+    // source re-read below and the show. Re-read the source after waiting: a
+    // queued photo command must not overwrite a Workshop apply.
+    let (locked_ids, _apply) =
+        lock_photo_action_monitors(host.as_deref(), &preselect_ids, &candidate_ids).await;
+    let current = crate::db::monitor_sources(&state.db.lock())?;
     let targets: Vec<(String, bool)> = targets
         .into_iter()
         .filter(|(id, _)| {
             let source = current.get(id).cloned().unwrap_or_default();
             let unchanged = assigned.get(id).cloned().unwrap_or_default() == source;
+            // A target pinned to its own Web/Video/Application runtime draws
+            // that runtime on its own display, whatever the span source is
+            // showing: check the target first. Without this, an explicit
+            // playlist rotation would pass on the routed entry's photo runtime
+            // and clobber the span source while the pinned display never
+            // changes.
+            let target_pinned = host.as_ref().is_some_and(|h| {
+                h.monitor(id)
+                    .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+            });
             // In span mode the drawn photo runtime lives on the routed span-source
             // entry, not the target's own: check there (a target entry that never
             // held a photo would wrongly refuse a playlist rotation the span source
@@ -1006,17 +1138,26 @@ pub(crate) async fn rotate_photo_next(
                 h.monitor(&routed)
                     .is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Photo { .. }))
             });
-            unchanged && photo_rotation_allowed(&source, monitor_id.is_some(), photo_runtime)
+            unchanged
+                && !target_pinned
+                && photo_rotation_allowed(&source, monitor_id.is_some(), photo_runtime)
         })
         .collect();
     let target_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
     let result = rotate_photo_targets(app, state, targets, false).await;
     // Manual bump under the still-held apply locks (see `note_manual_rotation`):
     // a scheduler cloned draw waiting on these locks rechecks the generation
-    // only after acquiring them, so it observes this bump and stands down.
+    // only after acquiring them, so it observes this bump and stands down. The
+    // bump covers every monitor sharing the drawn runtime — the drawn targets,
+    // their routed span sources, and siblings routed to the same source —
+    // restricted to the monitors locked above (bumping a monitor whose lock
+    // is not held would race its draw's generation recheck).
     if manual && result.is_ok() {
-        for id in &target_ids {
-            crate::scheduler::note_manual_rotation(Some(id), false);
+        for id in manual_note_ids(host.as_deref(), &target_ids, &candidate_ids)
+            .into_iter()
+            .filter(|id| locked_ids.contains(id))
+        {
+            crate::scheduler::note_manual_rotation(Some(&id), false);
         }
     }
     result
@@ -1593,8 +1734,41 @@ fn empty_photo_displays(app: &AppHandle) -> Vec<String> {
 /// show one now instead of at their next rotation, which could be half an hour away or never
 /// with manual rotation.
 fn show_photos_on_empty_displays(app: &AppHandle) {
-    for id in empty_photo_displays(app) {
-        crate::scheduler::note_monitor_disconnected(&id);
+    // `empty_photo_displays` reports *host-entry* ids: in span mode the empty
+    // photo runtime lives on the routed span source's entry, so the entry id
+    // is the span source, not the logical display(s) left empty. The scheduler
+    // tracks logical monitors, so note every logical monitor whose drawn
+    // runtime is that empty routed entry (itself routed there and not pinned
+    // to a per-display window), never the routed entry id as if it were the
+    // disconnected display. An unrouted empty entry is its own logical
+    // monitor, so it is noted as itself through the same mapping.
+    let empty_entries = empty_photo_displays(app);
+    if empty_entries.is_empty() {
+        return;
+    }
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let mut candidates: Vec<String> = live_monitor_orientations(app)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for (id, _) in state.host.monitors_snapshot() {
+        if !candidates.contains(&id) {
+            candidates.push(id);
+        }
+    }
+    for logical_id in candidates {
+        if !empty_entries.contains(&state.host.route_apply(&logical_id, true)) {
+            continue;
+        }
+        let pinned = state
+            .host
+            .monitor(&logical_id)
+            .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
+        if !pinned {
+            crate::scheduler::note_monitor_disconnected(&logical_id);
+        }
     }
 }
 
@@ -1889,7 +2063,21 @@ pub async fn photo_apply_favorite(
     // observe this whole apply span, not just its final install.
     let _photo_guard = PhotoApplyGuard::new();
     validate_monitor_id(&monitor_id)?;
-    let _apply = lock_monitor_apply(&monitor_id).await;
+    // Lock the target, its routed span source, and every sibling sharing that
+    // source (see `lock_photo_action_monitors`): the favorite is drawn on the
+    // routed entry in span mode, so locking only the target would let a
+    // concurrent apply to the span source land between this apply's decode /
+    // source commit and its show (or have its own draw clobbered by it).
+    let favorite_candidates: Vec<String> = live_monitor_orientations(&app)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let (locked_ids, _apply) = lock_photo_action_monitors(
+        Some(&*runtime.host),
+        std::slice::from_ref(&monitor_id),
+        &favorite_candidates,
+    )
+    .await;
     let item = {
         let conn = state.db.lock();
         let item = query_photo_item_by_id(&conn, &state.app_data_dir, &photo_id)
@@ -2040,7 +2228,20 @@ pub async fn photo_apply_favorite(
             return Err(err);
         }
     }
-    crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
+    // Manual bump under the still-held apply locks, covering every monitor
+    // sharing the drawn runtime (target, routed span source, siblings routed
+    // to the same source), restricted to the monitors locked above — see the
+    // matching bump in `rotate_photo_next`.
+    for id in manual_note_ids(
+        Some(&*runtime.host),
+        std::slice::from_ref(&monitor_id),
+        &favorite_candidates,
+    )
+    .into_iter()
+    .filter(|id| locked_ids.contains(id))
+    {
+        crate::scheduler::note_manual_rotation(Some(&id), true);
+    }
     state.emit_status(&app);
     Ok(())
 }

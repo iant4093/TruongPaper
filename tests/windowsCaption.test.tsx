@@ -186,6 +186,38 @@ describe('WindowsCaptionButtons', () => {
     }
   });
 
+  it('backoff EXHAUSTION: after MAX_RETRIES the queries stop and the close label settles (fail-closed)', async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockRejectedValue(new Error('ipc down'));
+      await act(async () => { render(<WindowsCaptionButtons />); });
+      // Initial query (#1) failed at mount; retries back off 500/1000/2000/
+      // 4000/8000ms. MAX_RETRIES=5 retries => 6 calls total, then it stops.
+      expect(invokeMock.mock.calls.length).toBe(1);
+      expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      const delays = [500, 1000, 2000, 4000, 8000];
+      for (let i = 0; i < delays.length; i += 1) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(delays[i] - 1); });
+        expect(invokeMock.mock.calls.length).toBe(1 + i); // nothing before the delay
+        await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+        expect(invokeMock.mock.calls.length).toBe(2 + i); // retry fires exactly at the delay
+        expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      }
+      // Exhausted: 6 calls total, and advancing far past the last backoff
+      // (and several would-be next delays) fires NOTHING more — the retry
+      // loop has stopped instead of polling the failing query forever.
+      expect(invokeMock.mock.calls.length).toBe(6);
+      await act(async () => { await vi.advanceTimersByTimeAsync(120000); });
+      expect(invokeMock.mock.calls.length).toBe(6);
+      // The label settles fail-closed ('Close window', never 'Hide window').
+      expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Hide window' })).toBeNull();
+    } finally {
+      invokeMock.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
   it('the mac/linux traffic-light variant closes through the same reopenable gate', async () => {
     // Platform stub: App picks WindowsCaptionButtons only on Windows
     // (isWindowsPlatform reads navigator.platform); elsewhere the traffic

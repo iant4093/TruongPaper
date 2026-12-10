@@ -547,7 +547,7 @@ export const PhotosApiView: React.FC = () => {
           value={mode}
           options={PHOTO_POOL_OPTIONS}
           disabled={photoStatus?.isRefilling}
-          onChange={(next) => void runPhotoAction(() => setPhotoFilter(next, next === 'featured' ? true : albumsFeaturedOnly))}
+          onChange={(next) => void runPhotoAction(() => setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly))}
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>

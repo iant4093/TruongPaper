@@ -9,11 +9,63 @@ import { useAppStore, type PendingUntrustedApplication } from '../store/useAppSt
 /** At most this many toasts on screen; the rest wait their turn in the queue below. */
 const MAX_VISIBLE_TOASTS = 3;
 
+/** Last known pointer position, tracked from module load so a toast/banner
+ *  mounting under a stationary cursor (promotion from the queue, replacement
+ *  in the same slot) can tell it is already hovered without a mouseenter. */
+let lastKnownPointer: { x: number; y: number } | null = null;
+try {
+  if (typeof window !== 'undefined') {
+    window.addEventListener('mousemove', (event) => { lastKnownPointer = { x: event.clientX, y: event.clientY }; }, { passive: true });
+  }
+} catch { /* pointer tracking unavailable */ }
+
+/** Whether the last pointer is over `el`: elementFromPoint decides first
+ *  (inside → true, a definitive outside hit → false); only a null/html/body
+ *  or ancestor-of-el hit is inconclusive and falls through to bounds. The
+ *  bounds fallback requires the point inside the rect on ALL edges, with
+ *  rounded corners approximated by radius: an ancestor hit in a corner
+ *  cutout (inside the rect, outside the painted corner) is NOT hover, and
+ *  an ancestor hit with the point outside the rect is false — neither may
+ *  leave a stale hover record stuck true. */
+function pointerInsideElement(el: HTMLElement, point: { x: number; y: number } | null, fallback: boolean): boolean {
+  if (!point) return fallback;
+  const { x, y } = point;
+  try {
+    const at = document.elementFromPoint?.(x, y);
+    if (at && el.contains(at)) return true;
+    if (at && at !== document.documentElement && at !== document.body && !at.contains(el)) return false;
+    // null / html / body / ancestor of el: inconclusive, bounds decide.
+  } catch { /* elementFromPoint unavailable: bounds decide */ }
+  const rect = el.getBoundingClientRect?.();
+  if (!rect || !(rect.width > 0 || rect.height > 0)) return fallback;
+  if (x < rect.left || x >= rect.right || y < rect.top || y < rect.bottom) return false;
+  let radius = 8;
+  try {
+    const parsed = parseFloat(getComputedStyle(el).borderRadius);
+    if (Number.isFinite(parsed)) radius = parsed;
+  } catch { /* keep the approx radius */ }
+  radius = Math.max(0, Math.min(radius, rect.width / 2, rect.height / 2));
+  if (radius > 0) {
+    const corner = (cx: number, cy: number) => (x - cx) ** 2 + (y - cy) ** 2 > radius ** 2;
+    if (x < rect.left + radius && y < rect.top + radius && corner(rect.left + radius, rect.top + radius)) return false;
+    if (x >= rect.right - radius && y < rect.top + radius && corner(rect.right - radius, rect.top + radius)) return false;
+    if (x < rect.left + radius && y >= rect.bottom - radius && corner(rect.left + radius, rect.bottom - radius)) return false;
+    if (x >= rect.right - radius && y >= rect.bottom - radius && corner(rect.right - radius, rect.bottom - radius)) return false;
+  }
+  return true;
+}
+
 const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = ({ toast, onDismiss: dismiss }) => {
   const hovered = useRef(false);
   const focused = useRef(false);
+  const rootRef = useRef<HTMLDivElement>(null);
   const undoRef = useRef<HTMLButtonElement>(null);
   const [undoing, setUndoing] = useState(false);
+  // Mount/promotion under a stationary cursor fires no mouseenter: recompute
+  // hover from the last known pointer (elementFromPoint/bounds) on mount.
+  useEffect(() => {
+    if (rootRef.current) hovered.current = pointerInsideElement(rootRef.current, lastKnownPointer, hovered.current);
+  }, []);
   useEffect(() => {
     // Pause auto-dismiss while an Undo is in flight: the timer must not take the
     // toast away underneath the pending undo.
@@ -30,7 +82,7 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
     return () => window.clearTimeout(timer);
   }, [toast.id, toast.tone, dismiss, undoing]);
   return (
-    <div className={`toast toast-${toast.tone}`} role={toast.tone === 'error' ? 'alert' : 'status'}
+    <div ref={rootRef} className={`toast toast-${toast.tone}`} role={toast.tone === 'error' ? 'alert' : 'status'}
       onMouseEnter={() => { hovered.current = true; }} onMouseLeave={() => { hovered.current = false; }}
       onFocusCapture={() => { focused.current = true; }}
       onBlurCapture={(event) => {
@@ -54,6 +106,7 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
               // The failure toast may have superseded this one, so fall back
               // to a stable query for the successor Undo (or its dismiss).
               if (hadFocus) requestAnimationFrame(() => {
+                if (document.activeElement !== document.body) return;
                 const mine = undoRef.current?.isConnected ? undoRef.current : null;
                 const successor = document.querySelector<HTMLButtonElement>('.toast-stack .toast-undo:not(:disabled)')
                   ?? document.querySelector<HTMLButtonElement>('.toast-stack .toast-close:not(:disabled)');
@@ -366,31 +419,15 @@ export const StatusBanner: React.FC = () => {
   useEffect(() => {
     const el = bannerElRef.current;
     let hover = pointerInsideBannerRef.current;
-    if (el && lastPointerRef.current) {
+    if (el && (lastPointerRef.current ?? lastKnownPointer)) {
       // Validate the enter/leave record against the last pointer position
       // instead of trusting it: a prior banner's mouseleave may never have
       // fired, leaving a stale "inside" for a banner the pointer is not over.
-      const { x, y } = lastPointerRef.current;
-      let decided = false;
-      try {
-        const at = document.elementFromPoint?.(x, y);
-        if (at && el.contains(at)) { hover = true; decided = true; }
-        else if (at && at !== document.documentElement && at !== document.body && !at.contains(el)) {
-          // A definitive hit on an outside occluder: the pointer is not over
-          // the banner even when it sits within the banner's rect underneath.
-          hover = false; decided = true;
-        }
-        // null / html / body / an ancestor slot is inconclusive: fall through.
-      } catch { /* elementFromPoint unavailable: bounds check below */ }
-      if (!decided) {
-        const rect = el.getBoundingClientRect?.();
-        // Bounds are evidence only with a real rect: a zero rect (no layout)
-        // is inconclusive and keeps the enter/leave record, while a point
-        // outside a real rect invalidates a stale "inside".
-        if (rect && (rect.width > 0 || rect.height > 0)) {
-          hover = x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
-        }
-      }
+      // pointerInsideElement decides via elementFromPoint first, and only
+      // null/html/body/ancestor hits fall through to the all-edges bounds
+      // check (rounded corners included), so a corner/ancestor hit cannot
+      // leave a stale "inside" stuck true.
+      hover = pointerInsideElement(el, lastPointerRef.current ?? lastKnownPointer, hover);
       pointerInsideBannerRef.current = hover;
     }
     hoverPausedRef.current = hover;
@@ -445,6 +482,7 @@ export const StatusBanner: React.FC = () => {
                   // would no-op, so query the successor banner stably for
                   // its Undo (or Close) and focus that instead.
                   if (hadFocus) requestAnimationFrame(() => {
+                    if (document.activeElement !== document.body) return;
                     const mine = bannerUndoRef.current?.isConnected ? bannerUndoRef.current : null;
                     const slot = document.querySelector('.status-banner-slot');
                     const successor = slot?.querySelector<HTMLButtonElement>('.status-banner-undo:not(:disabled)')

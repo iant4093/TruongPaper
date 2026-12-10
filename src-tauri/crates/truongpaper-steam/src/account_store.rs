@@ -173,7 +173,18 @@ fn home_dir_candidates() -> Vec<PathBuf> {
     }
     #[cfg(unix)]
     {
-        let uid = std::env::var("UID").ok();
+        // `UID` gets the same empty-filtering as `USER` (an empty UID must
+        // behave as unset, not as a uid that can never match), and a UID
+        // passwd match additionally requires the env value to PARSE as a
+        // number (compared numerically against the passwd uid field) plus
+        // `USER` agreement when both are present. A present-but-unparseable
+        // UID yields no passwd match at all; the conventional
+        // `/Users/<USER>` / `/home/<USER>` fallback below still applies
+        // when no passwd home was found.
+        let uid_raw = std::env::var("UID").ok().filter(|u| !u.is_empty());
+        let uid = uid_raw
+            .as_deref()
+            .and_then(|u| u.trim().parse::<u32>().ok());
         let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
         if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
             for line in passwd.lines() {
@@ -182,10 +193,14 @@ fn home_dir_candidates() -> Vec<PathBuf> {
                     continue;
                 }
                 let (name, entry_uid, home) = (fields[0], fields[2], fields[5]);
-                let matches = match (&uid, &user) {
-                    (Some(uid), _) => entry_uid == uid.as_str(),
-                    (None, Some(user)) => name == user.as_str(),
-                    (None, None) => false,
+                let entry_uid_parsed = entry_uid.trim().parse::<u32>().ok();
+                let matches = match (uid, &user) {
+                    (Some(uid), Some(user)) => {
+                        entry_uid_parsed == Some(uid) && name == user.as_str()
+                    }
+                    (Some(uid), None) => entry_uid_parsed == Some(uid),
+                    (None, Some(user)) if uid_raw.is_none() => name == user.as_str(),
+                    _ => false,
                 };
                 if matches && home.starts_with('/') {
                     out.push(PathBuf::from(home));
@@ -553,7 +568,16 @@ fn forget(account: &str, remove: &[u64]) -> ForgetOutcome {
         return ForgetOutcome::default();
     }
     let mut outcome = ForgetOutcome::default();
-    for root in isolated_storage_roots() {
+    let roots = isolated_storage_roots();
+    if roots.is_empty() {
+        // Fail closed: with no resolved root the token cannot be proven
+        // gone, so the pass records a failure (empty-path sentinel)
+        // instead of reporting a clean no-op success.
+        tracing::warn!("no isolated storage roots resolved; cannot forget login data");
+        outcome.failed_stores.push(PathBuf::new());
+        return outcome;
+    }
+    for root in roots {
         // An incomplete scan of a root is a forget FAILURE for that root (its
         // unscanned remainder may hold the token): record the root itself in
         // `failed_stores` so fail-closed callers notice, instead of discarding
@@ -633,7 +657,13 @@ fn scan_has_login_entry(account: &str, include_guard: bool) -> bool {
     if account.is_empty() {
         return false;
     }
-    for root in isolated_storage_roots() {
+    let roots = isolated_storage_roots();
+    if roots.is_empty() {
+        // Fail closed: no resolved root means a store may exist in a
+        // location this scan never looked at.
+        return true;
+    }
+    for root in roots {
         let (files, complete) = store_files_scan(&root);
         if !complete {
             return true;

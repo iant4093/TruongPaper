@@ -144,10 +144,12 @@ fn normal_matrix(model: Mat4) -> Mat4 {
     )
 }
 
-/// Whether `model`'s upper 3×3 has a negative determinant (a mirrored
+/// Whether the matrix's upper 3×3 has a negative determinant (a mirrored
 /// transform), which flips triangle winding: the pipeline front face must
 /// swap or the material's cull mode culls the visible faces. Computed in
-/// f64 from the axis columns so huge/tiny scales keep their sign.
+/// f64 from the axis columns so huge/tiny scales keep their sign. The draw
+/// keys this to the frame's full MVP, whose determinant decides winding in
+/// framebuffer space.
 fn model_is_mirrored(model: &Mat4) -> bool {
     let x = (
         model.x_axis.x as f64,
@@ -373,6 +375,12 @@ struct U {
 @group(0) @binding(1) var diffuse_tex: texture_2d<f32>;
 @group(0) @binding(2) var mask_tex: texture_2d<f32>;
 @group(0) @binding(3) var samp: sampler;
+// Source-clamp bounds for `fs_main`, halved for the additive pipeline
+// variant in `ensure_pipeline` (see `scene_renderer::blend_bounded_wgsl`
+// for the rationale: the blend unit's `src*alpha + dst` sum saturates
+// nowhere, so the additive source keeps half-range headroom).
+const TP_BLEND_SRC_MIN: f32 = -65504.0;
+const TP_BLEND_SRC_MAX: f32 = 65504.0;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -437,7 +445,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Clamp in-shader: even with saturated uniforms, rgb*(ambient+lambert) can
     // still exceed the f16 range and store infinity into the HDR target;
     // a NaN result (clamp propagates it) selects to 0 like the other shaders.
-    let rgb_clamped = clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let rgb_clamped = clamp(rgb, vec3<f32>(TP_BLEND_SRC_MIN), vec3<f32>(TP_BLEND_SRC_MAX));
     let rgb_safe = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
     return vec4<f32>(rgb_safe, a);
 }
@@ -721,11 +729,37 @@ impl ModelResources {
                 shader_location: 2,
             },
         ];
+        // The additive blend (`src*alpha + dst`) saturates nowhere in the
+        // blend unit: its shader variant pre-clamps the source rgb to half
+        // the f16 range so the sum keeps headroom (bounded approach — a
+        // destination already at the maximum can still saturate, but the
+        // common overflow-to-infinity on ordinary HDR destinations is gone).
+        let variant;
+        let module = if key.blend == ModelBlend::Additive {
+            variant = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("model3d_additive_bounded"),
+                source: wgpu::ShaderSource::Wgsl(
+                    SHADER
+                        .replace(
+                            "const TP_BLEND_SRC_MIN: f32 = -65504.0;",
+                            "const TP_BLEND_SRC_MIN: f32 = -32752.0;",
+                        )
+                        .replace(
+                            "const TP_BLEND_SRC_MAX: f32 = 65504.0;",
+                            "const TP_BLEND_SRC_MAX: f32 = 32752.0;",
+                        )
+                        .into(),
+                ),
+            });
+            &variant
+        } else {
+            &self.shader
+        };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("model3d_pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: &self.shader,
+                module,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[wgpu::VertexBufferLayout {
@@ -735,7 +769,7 @@ impl ModelResources {
                 }],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
+                module,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -1072,11 +1106,14 @@ impl ModelResources {
             ],
         };
         queue.write_buffer(&model.uniform, 0, bytemuck::bytes_of(&uniforms));
-        // A mirrored model matrix flips winding: draw with the flipped
+        // Mirroring is keyed to the full MVP determinant, not the model
+        // matrix: winding in framebuffer space is decided by the whole
+        // transform (a mirrored view/projection flips faces even with an
+        // unmirrored model, and vice versa). Draw with the matching
         // front-face pipeline variant (created in `create_model_inner`).
         let Some(pipeline) = self
             .pipelines
-            .get(&Self::key_for(m, model_is_mirrored(&frame.model)))
+            .get(&Self::key_for(m, model_is_mirrored(&frame.mvp)))
         else {
             return;
         };

@@ -320,6 +320,8 @@ async fn load(
         "preview recently failed to decode"
     );
     let expected_len = meta.len();
+    let expected_inode = crate::photo_preview::file_inode(&meta);
+    let expected_ctime = file_ctime_nanos(&meta);
     let cache_dir = cache_dir.to_path_buf();
     let written = cached.clone();
     // Single-fd flow (like `photo_preview`): the decoder reads from the very file the
@@ -330,7 +332,14 @@ async fn load(
         .try_into_std()
         .map_err(|_| anyhow::anyhow!("preview source file is busy"))?;
     let generated = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let bytes = encode_from_open_file(std_file, &source, expected_len, modified)?;
+        let bytes = encode_from_open_file(
+            std_file,
+            &source,
+            expected_len,
+            modified,
+            expected_inode,
+            expected_ctime,
+        )?;
         std::fs::create_dir_all(&cache_dir)?;
         let temp = written.with_extension("part");
         // A cache-write failure surfaces as a generation failure (the caller
@@ -386,7 +395,11 @@ async fn fresh(path: &Path) -> Option<Vec<u8>> {
 }
 
 fn is_jpeg(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\xFF\xD8\xFF")
+    // SOI (`FF D8 FF`) plus the EOI marker (`FF D9`) at the very end: a
+    // truncated write (or a stray file under our cache name) can carry the
+    // prefix while missing its tail, and must miss/regenerate instead of
+    // being served as a preview. Our encoder always terminates with EOI.
+    bytes.len() >= 4 && bytes.starts_with(b"\xFF\xD8\xFF") && bytes.ends_with(b"\xFF\xD9")
 }
 
 /// Oldest-first eviction plan for `(path, size, modified)` entries over both bounds.
@@ -475,18 +488,27 @@ fn encode_checked(source: &Path, expected: Option<(u64, SystemTime)>) -> anyhow:
 }
 
 /// Decodes the preview from an already-open, already-fingerprinted file: re-validates
-/// the fd (regular file, exact size + mtime), reads it bounded, and decodes the bytes
-/// in memory — no path reopen for a swap to redirect.
+/// the fd (regular file, exact size + mtime + inode + ctime, like
+/// `photo_preview`), reads it bounded, re-stats the fd afterwards (a
+/// replacement or in-place edit landing during the read must not be decoded
+/// under the fingerprinted identity), and decodes the bytes in memory — no
+/// path reopen for a swap to redirect.
 fn encode_from_open_file(
     mut file: std::fs::File,
     source: &Path,
     expected_len: u64,
     expected_modified: SystemTime,
+    expected_inode: u64,
+    expected_ctime: i128,
 ) -> anyhow::Result<Vec<u8>> {
     use std::io::{Read, Seek};
     let meta = file.metadata()?;
     anyhow::ensure!(
-        meta.is_file() && meta.len() == expected_len && meta.modified()? == expected_modified,
+        meta.is_file()
+            && meta.len() == expected_len
+            && meta.modified()? == expected_modified
+            && crate::photo_preview::file_inode(&meta) == expected_inode
+            && file_ctime_nanos(&meta) == expected_ctime,
         "preview source changed before decoding"
     );
     // The caller hashed this fd to fingerprint it (on a cache miss it read to
@@ -494,9 +516,22 @@ fn encode_from_open_file(
     // `photo_preview`.
     file.seek(std::io::SeekFrom::Start(0))?;
     let mut contents = Vec::new();
-    file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut contents)?;
+    file.by_ref()
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut contents)?;
     anyhow::ensure!(
         contents.len() as u64 == expected_len,
+        "preview source changed before decoding"
+    );
+    // Post-read revalidation (like `photo_preview::content_hash_sync`): the
+    // fd must still be the fingerprinted file after the read.
+    let post = file.metadata()?;
+    anyhow::ensure!(
+        post.is_file()
+            && post.len() == expected_len
+            && post.modified()? == expected_modified
+            && crate::photo_preview::file_inode(&post) == expected_inode
+            && file_ctime_nanos(&post) == expected_ctime,
         "preview source changed before decoding"
     );
     let mut limits = image::Limits::default();

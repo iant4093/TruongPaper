@@ -71,6 +71,36 @@ fn unregister_wallpaper_deleting(key: &str) {
     }
 }
 
+/// Prefix of the hidden aside folder [`library_import_local`] moves the previous
+/// copy into before the import swap, so a commit refused by the deleting-set
+/// (registered while the copy ran) can put the previous copy back instead of
+/// leaving the just-swapped copy orphaned on disk. The `.truongpaper-backup-`
+/// prefix keeps the aside out of the local-root scan (dot-folders are not
+/// listed) and out of its `.previous`/stale-staging recovery rules.
+fn import_backup_prefix(folder: &str) -> String {
+    format!(".truongpaper-backup-{folder}-")
+}
+
+/// Removes the swapped-in folder at `new_dir` and renames the aside copy back
+/// to `dest` (the previous import). Best effort with loud logs: the caller is
+/// already on a refusal/error path, and a failed restore leaves the aside
+/// folder for the next import of the same folder to clean up.
+fn restore_import_backup(new_dir: &Path, dest: &Path, backup: &Path) {
+    if new_dir != dest {
+        let _ = std::fs::remove_dir_all(new_dir);
+    }
+    let _ = std::fs::remove_dir_all(dest);
+    if backup.exists() {
+        if let Err(err) = std::fs::rename(backup, dest) {
+            tracing::warn!(
+                "could not restore the previous import {} to {}: {err}",
+                backup.display(),
+                dest.display()
+            );
+        }
+    }
+}
+
 /// Whether a folder removal is in flight for `dir` (canonically; see [`DELETING_DIRS`]).
 pub(crate) fn wallpaper_deleting_contains(dir: &str) -> bool {
     DELETING_DIRS
@@ -753,14 +783,24 @@ pub async fn library_import_local(
     let planned_id =
         truongpaper_steam::local_import::planned_local_import_id_in(&source, Some(&root));
     // A folder removal in flight owns its destination: refuse *before* releasing
-    // the showing copy or copying anything over it. (The commit check under the
-    // DB lock below covers a removal that registers after this check.)
-    if let Some(folder) = planned_id
+    // the showing copy or copying anything over it. The check runs under the DB
+    // lock, the same lock a delete holds while it registers in the deleting-set
+    // at its start and a commit holds while it checks the set, so the planned
+    // destination is judged against a registration state that cannot change
+    // underneath the check itself. (A removal registering after this check —
+    // while the copy below runs — is caught by the commit check under the DB
+    // lock, and the previous copy is restored then; see below.)
+    let planned_folder = planned_id
         .as_deref()
         .and_then(|id| id.strip_prefix("local:"))
-    {
+        .map(str::to_string);
+    if let Some(folder) = &planned_folder {
         let dest = root.join(folder);
-        if wallpaper_deleting_contains(&dest.to_string_lossy()) {
+        let refused = {
+            let _conn = state.db.lock();
+            wallpaper_deleting_contains(&dest.to_string_lossy())
+        };
+        if refused {
             return Err(
                 "That wallpaper is being deleted; please try importing it again in a moment"
                     .to_string(),
@@ -771,15 +811,75 @@ pub async fn library_import_local(
         Some(id) => release_wallpaper_files(&app, &state, id).await,
         None => Vec::new(),
     };
-    let found = match tokio::task::spawn_blocking(move || {
-        truongpaper_steam::local_import::import_local(&source, &root)
+    // Move the previous copy of the planned destination aside *before* the
+    // import swap, so a commit refused by the deleting-set (registered while
+    // the copy ran) can remove the just-swapped folder and restore the
+    // previous one instead of stranding the new copy as an orphan the delete
+    // never owned (`import_local`'s own swap deletes its aside copy on
+    // success, so the previous copy would otherwise be unrecoverable by the
+    // time the commit check runs). The staging-validation swap inside
+    // `import_local` cannot be interposed from here, so this aside — created
+    // and restored on this command's own paths, never by path after a
+    // refusal — is the restore mechanism. The move itself runs on the
+    // blocking worker with the copy. A stale aside from a crashed earlier
+    // import of the same folder is cleaned up first (best effort).
+    let planned_dest = planned_folder.as_ref().map(|folder| root.join(folder));
+    let backup_folder = planned_folder.clone();
+    let backup_root = root.clone();
+    let (import_backup, found) = tokio::task::spawn_blocking(move || {
+        let mut backup: Option<(PathBuf, PathBuf)> = None;
+        if let (Some(folder), Some(dest)) = (&backup_folder, &planned_dest) {
+            let prefix = import_backup_prefix(folder);
+            if let Ok(entries) = std::fs::read_dir(&backup_root) {
+                for entry in entries.flatten() {
+                    // Only stale asides go: a fresh one may belong to a
+                    // concurrent import of the same folder still in flight.
+                    let stale = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|modified| {
+                            SystemTime::now()
+                                .duration_since(modified)
+                                .is_ok_and(|age| age > Duration::from_secs(3600))
+                        });
+                    if stale && entry.file_name().to_string_lossy().starts_with(&prefix) {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+            if std::fs::symlink_metadata(dest).is_ok() {
+                let aside = backup_root.join(format!("{}{}", prefix, db::new_id("restore")));
+                match std::fs::rename(dest, &aside) {
+                    Ok(()) => backup = Some((dest.clone(), aside)),
+                    Err(err) => {
+                        tracing::warn!(
+                            "could not move the previous import {} aside before re-import: {err}",
+                            dest.display()
+                        );
+                    }
+                }
+            }
+        }
+        let result = truongpaper_steam::local_import::import_local(&source, &root);
+        (backup, result)
     })
     .await
     .map_err(|e| e.to_string())
-    .and_then(|r| r.map_err(|e| e.to_string()))
-    {
+    .map(|(backup, result)| (backup, result.map_err(|e| e.to_string())))
+    .unwrap_or_else(|err| (None, Err(err)));
+    let found = match found {
         Ok(found) => found,
         Err(err) => {
+            // Put the previous copy back (and drop any partial swap) before
+            // re-showing: `import_local` never got to commit, so the folder on
+            // disk must again be the one the existing row denotes.
+            if let Some((dest, backup)) = &import_backup {
+                let (dest, backup) = (dest.clone(), backup.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    restore_import_backup(&dest, &dest, &backup)
+                })
+                .await;
+            }
             // The release above switched showing monitors to photos: put them back even
             // though the import failed, instead of leaving them released.
             if let Some(id) = &planned_id {
@@ -793,6 +893,7 @@ pub async fn library_import_local(
     // (after putting the released monitors back) instead of silently leaving the new item
     // hidden by its own pending-delete record.
     let fit = default_fit(&state);
+    let mut refused_deleting = false;
     let outcome = {
         let conn = state.db.lock();
         (|| {
@@ -800,6 +901,7 @@ pub async fn library_import_local(
             // refuse the commit (no upsert, no tombstone clear) so the imported
             // copy cannot resurrect a row the in-flight delete is removing.
             if wallpaper_deleting_contains(&found.install_dir) {
+                refused_deleting = true;
                 return Err(
                     "That wallpaper is being deleted; please try importing it again in a moment"
                         .to_string(),
@@ -822,10 +924,53 @@ pub async fn library_import_local(
     let row = match outcome {
         Ok(row) => row,
         Err(err) => {
+            if refused_deleting {
+                // The swap already landed before this refusal: remove the
+                // just-imported copy and restore the previous folder moved
+                // aside above, instead of leaving the new copy orphaned on
+                // disk (no row was upserted). Other commit errors keep the
+                // swapped folder: an error after the upsert (e.g. the
+                // tombstone clear) leaves a live row denoting the new copy.
+                if let Some((dest, backup)) = &import_backup {
+                    let (new_dir, dest, backup) = (
+                        PathBuf::from(&found.install_dir),
+                        dest.clone(),
+                        backup.clone(),
+                    );
+                    let _ = tokio::task::spawn_blocking(move || {
+                        restore_import_backup(&new_dir, &dest, &backup)
+                    })
+                    .await;
+                } else {
+                    // No previous copy was set aside (first import, or the
+                    // aside move failed): still remove the refused copy so it
+                    // cannot be rediscovered as an orphan.
+                    let new_dir = PathBuf::from(&found.install_dir);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = std::fs::remove_dir_all(&new_dir);
+                    })
+                    .await;
+                }
+            }
             reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
             return Err(err);
         }
     };
+    // Committed: the aside copy of the previous import is no longer needed.
+    if let Some((_, backup)) = &import_backup {
+        let backup = backup.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = std::fs::remove_dir_all(&backup) {
+                if backup.exists() {
+                    tracing::warn!(
+                        "import committed but removing the previous copy {} failed: {err}",
+                        backup.display()
+                    );
+                }
+            }
+        })
+        .await;
+    }
     reapply_wallpaper(&app, &state, &found.wallpaper_id, &showing).await;
     state.library.invalidate(Path::new(&found.install_dir));
     row.and_then(|r| state.library.item(&r, fit))
@@ -853,10 +998,21 @@ pub async fn library_delete_wallpaper(
     // (at tombstone creation below, or claimed by the row-deletion winner) may clear the
     // tombstone, so a concurrent duplicate delete cannot clear the winner's tombstone.
     let delete_token = db::new_id("pending-delete");
+    // Register the folder in the deleting-set at delete start, under the same
+    // DB lock as the tombstone/token writes below and *before* the row
+    // deletion and `switch_monitors_off`: an import/download/sync commit
+    // checks the set under this lock, so registering here (rather than only
+    // at the removal loop, after the row is gone and monitors are switched)
+    // closes the whole window in which a commit could recreate the folder
+    // being deleted. Held in this outer binding so every abort path (the
+    // `?`s below, a lost row-deletion race) unregisters by RAII drop, and the
+    // normal path keeps it until after the tombstone clear at the end.
+    let mut _deleting_registration: Option<DeletingDirGuard> = None;
     let pending_dir = {
         let conn = state.db.lock();
         let row = db::get_wallpaper(&conn, &wallpaper_id)?
             .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
+        _deleting_registration = Some(register_wallpaper_deleting(&row.install_dir));
         // Claim ownership when this call creates the tombstone (the token is stored
         // *before* the tombstone is added, so a token-write failure aborts with
         // everything intact, and a concurrent duplicate that finds the tombstone
@@ -978,23 +1134,18 @@ pub async fn library_delete_wallpaper(
     let db_for_removal = std::sync::Arc::clone(&state.db);
     let pending_dir_for_removal = pending_dir.clone();
     let delete_token_for_removal = delete_token.clone();
-    // Register the folder in the deleting-set *under the DB lock* together with
-    // the owner/live-row recheck, before the removal loop starts (see
-    // `DELETING_DIRS`): the guard below drops the lock again before each
-    // `remove_dir_all`, so without the registration an import committing in
-    // that window could recreate the folder being deleted. The registration
-    // is held until after the tombstone clear below and dropped on every
-    // return path (RAII).
-    let mut _deleting_registration: Option<DeletingDirGuard> = None;
+    // The deleting-set registration taken at delete start (above) is still
+    // held here — before the removal loop and until after the tombstone clear
+    // below — so an import committing while the guard drops the DB lock
+    // before each `remove_dir_all` cannot recreate the folder being deleted.
+    // Re-run the owner/live-row recheck under the DB lock before starting.
     let removed = if owned {
-        let registered = {
+        let checked = {
             let conn = state.db.lock();
             pending_delete_removal_guard(&conn, &pending_dir, &delete_token)
-                .map(|()| register_wallpaper_deleting(&pending_dir))
         };
-        match registered {
-            Ok(registration) => {
-                _deleting_registration = Some(registration);
+        match checked {
+            Ok(()) => {
                 match tokio::task::spawn_blocking(move || {
                     std::thread::sleep(first_delay);
                     // Re-verify ownership + liveness before *every* removal attempt

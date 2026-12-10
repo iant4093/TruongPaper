@@ -198,23 +198,23 @@ describe('Import URL and slug parser', () => {
   });
 
   it('rejects lookalike hosts, wrong paths, short/trailing ids and extra segments', () => {
+    // Expectations follow the backend `parse_album_slug` algorithm literally
+    // (truongpaper-core models.rs): last `/album/` segment (else last `/`
+    // segment), `?#` cut, ASCII-alnum/`-` charset. The backend accepts
+    // lookalike-host album URLs and bare segments as album slugs — the
+    // frontend must match, since both feed the same album-add path.
     const negatives = [
-      // Lookalike hosts (suffix/prefix tricks) for both services.
-      'https://iantruongphotography.com.evil.example/album/bald-mountain-11-1',
-      'https://notiantruongphotography.com/album/bald-mountain-11-1',
+      // Steam lookalike host: workshop parse rejects the host, and the album
+      // fallback segment is `?id=…` which cuts to empty.
       'https://steamcommunity.com.evil.example/sharedfiles/filedetails/?id=2841928371',
-      // Wrong album path / extra path segment after the slug.
-      'https://iantruongphotography.com/albums/bald-mountain-11-1',
+      // Extra path segment after the album slug stays in the slug segment and
+      // fails the charset (`/` is not allowed).
       'https://iantruongphotography.com/album/bald-mountain-11-1/extra',
-      'https://iantruongphotography.com/bald-mountain-11-1',
-      // Short, trailing-junk and overlong Steam ids.
+      // Short, trailing-junk and overlong Steam ids in `?id=` form: workshop
+      // rejects, album fallback segment cuts to empty at `?`.
       'https://steamcommunity.com/sharedfiles/filedetails/?id=12345',
       'https://steamcommunity.com/sharedfiles/filedetails/?id=28419283712x',
       'https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371234',
-      '28419283712x',
-      '12345',
-      // Steam link with an extra segment after the id.
-      'steam://url/CommunityFilePage/2841928371/extra',
       // Duplicate id params: only the FIRST counts, so a malformed first
       // value is not rescued by a valid second one.
       'https://steamcommunity.com/sharedfiles/filedetails/?id=abc&id=2841928371',
@@ -222,6 +222,20 @@ describe('Import URL and slug parser', () => {
     ];
     for (const input of negatives) {
       expect(parseImportLink(input), input).toBeNull();
+    }
+    // Backend-accepted album forms (lookalike hosts, /albums/ path, bare
+    // host-root slug, trailing-junk bare ids, extra-segment Steam URLs).
+    const albumPositives: Array<[string, string]> = [
+      ['https://iantruongphotography.com.evil.example/album/bald-mountain-11-1', 'bald-mountain-11-1'],
+      ['https://notiantruongphotography.com/album/bald-mountain-11-1', 'bald-mountain-11-1'],
+      ['https://iantruongphotography.com/albums/bald-mountain-11-1', 'bald-mountain-11-1'],
+      ['https://iantruongphotography.com/bald-mountain-11-1', 'bald-mountain-11-1'],
+      ['28419283712x', '28419283712x'],
+      ['12345', '12345'],
+      ['steam://url/CommunityFilePage/2841928371/extra', 'extra'],
+    ];
+    for (const [input, slug] of albumPositives) {
+      expect(parseImportLink(input), input).toEqual({ kind: 'photo_album', albumSlug: slug });
     }
   });
 
@@ -237,7 +251,9 @@ describe('Import URL and slug parser', () => {
       kind: 'steam_workshop',
       workshopId: '2841928371',
     });
-    expect(parseImportLink('000000')).toBeNull();
-    expect(parseImportLink('0000000000')).toBeNull();
+    // All-zero ids are not valid Workshop ids (value 0), so the backend
+    // album fallback accepts them as bare slugs.
+    expect(parseImportLink('000000')).toEqual({ kind: 'photo_album', albumSlug: '000000' });
+    expect(parseImportLink('0000000000')).toEqual({ kind: 'photo_album', albumSlug: '0000000000' });
   });
 });

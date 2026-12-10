@@ -107,11 +107,24 @@ pub struct Timeline {
 fn handle_parts(v: Option<&Value>) -> (bool, f32, f32) {
     match v {
         // A present handle without an `enabled` flag counts as enabled (older files).
-        Some(h) => (
-            h.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-            h.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
-            h.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
-        ),
+        Some(h) => {
+            let enabled = h.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            if !enabled {
+                // Disabled handle coordinates are never read by the
+                // sampler, so an overflowing x/y (finite f64, infinite
+                // f32) must not invalidate the whole key: sanitise them
+                // to 0 independently of key validity. (Enabled handles
+                // keep the overflow, and the key filter below drops
+                // those keys as before.)
+                (false, 0.0, 0.0)
+            } else {
+                (
+                    true,
+                    h.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                    h.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                )
+            }
+        }
         None => (false, 0.0, 0.0),
     }
 }
@@ -294,10 +307,16 @@ impl Timeline {
         // Recomputing it from the wall clock (the TimeOfDay branch below) would
         // jump the held frame to *now* instead of holding what is on screen.
         if !s.playing {
+            // Invalidate the sample baseline: the next playing sample
+            // re-baselines at the frozen frame (a paused sample in between
+            // re-records `last`, so regular paused sampling still resumes
+            // by delta, but a long unsampled pause adds no jump).
+            s.last = f32::NAN;
             self.play_state.set(s);
             return;
         }
         s.playing = false;
+        s.last = f32::NAN;
         if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0 {
             // TimeOfDay frames derive from the wall clock, not the elapsed offset:
             // freezing the offset would hold frame 0 (or a stale value). Freeze
@@ -332,6 +351,10 @@ impl Timeline {
         let mut s = self.play_state.get();
         s.stateful = true;
         s.playing = false;
+        // A jump invalidates the sample baseline (like `pause()`): the
+        // first playing sample after `play()` baselines at the set frame
+        // instead of adding the delta since a pre-jump sample.
+        s.last = f32::NAN;
         s.frozen = if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
             (frame.max(0.0) / self.fps).min(86_400.0 * 365.0)
         } else if frame.is_finite() {
@@ -374,7 +397,14 @@ impl Timeline {
                     s.frozen = s.offset;
                 }
             }
-            let effective = if s.playing { seconds } else { s.frozen };
+            // A non-finite sample holds the frozen frame (the last finite
+            // sample's time, tracked in `frozen` above), never frame 0 via
+            // the non-finite mapping in `frame_at_wall`.
+            let effective = if s.playing && seconds.is_finite() {
+                seconds
+            } else {
+                s.frozen
+            };
             self.play_state.set(s);
             return effective;
         }
@@ -389,11 +419,12 @@ impl Timeline {
                     .clamp(0.0, f32::MAX as f64) as f32;
                 s.frozen = s.offset;
             }
-        } else if s.playing {
-            s.offset =
-                (s.frozen as f64 + seconds.max(0.0) as f64).clamp(0.0, f32::MAX as f64) as f32;
-            s.frozen = s.offset;
         }
+        // First sample after play/pause/set_frame with no prior sample
+        // (`last` still NaN): baseline at the frozen frame — the absolute
+        // `seconds` only becomes the `last` reference below, it is not
+        // added to the offset (that jumped the timeline by the whole
+        // scene-elapsed time on the first frame after `play()`).
         s.last = seconds;
         self.play_state.set(s);
         s.frozen
@@ -419,7 +450,12 @@ impl Timeline {
                     .filter(|s| s.is_finite())
                     .map(|s| s.rem_euclid(86_400.0))
                     .unwrap_or_else(system_time_of_day_seconds);
-                let frame = (secs / 86_400.0 * len).clamp(0.0, len);
+                // f64 → f32 saturating: the frame and the stored frozen
+                // seconds are computed in f64 and clamped into the finite
+                // f32 range instead of overflowing to infinity for a huge
+                // length.
+                let frame64 = (secs as f64 / 86_400.0 * len as f64).clamp(0.0, len as f64);
+                let frame = frame64.clamp(0.0, f32::MAX as f64) as f32;
                 // Cache the shown frame so a later `pause()` freezes exactly
                 // what is on screen (the host wall clock may differ from the
                 // system clock `pause()` would otherwise recompute from).
@@ -429,30 +465,51 @@ impl Timeline {
                 let mut s = s;
                 s.last_wall_frame = frame;
                 if self.fps.is_finite() && self.fps > 0.0 {
-                    s.frozen = frame / self.fps;
+                    s.frozen = (frame64 / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32;
                 }
                 self.play_state.set(s);
                 frame
             }
             _ => {
-                let effective = self.effective_seconds(seconds);
+                let mut effective = self.effective_seconds(seconds);
                 if !effective.is_finite() {
-                    return 0.0;
+                    // Hold the frozen frame rather than frame 0.
+                    let frozen = self.play_state.get().frozen;
+                    effective = if frozen.is_finite() { frozen } else { 0.0 };
                 }
-                let f = effective.max(0.0) * self.fps;
-                match self.mode {
-                    TimelineMode::Single => f.min(len),
-                    TimelineMode::Loop => f.rem_euclid(len),
-                    TimelineMode::Mirror => {
-                        let p = f.rem_euclid(2.0 * len);
-                        if p > len {
-                            2.0 * len - p
+                // f64 frame math: `effective * fps` in f32 overflowed to
+                // infinity for huge (finite) elapsed times, and
+                // `rem_euclid` of infinity is NaN (frame 0).
+                let f = if self.fps.is_finite() && self.fps > 0.0 {
+                    effective.max(0.0) as f64 * self.fps as f64
+                } else {
+                    0.0
+                };
+                let len64 = len as f64;
+                let result = match self.mode {
+                    TimelineMode::Single => f.min(len64),
+                    TimelineMode::Loop => {
+                        if len64.is_finite() && len64 > 0.0 {
+                            f.rem_euclid(len64)
                         } else {
-                            p
+                            0.0
+                        }
+                    }
+                    TimelineMode::Mirror => {
+                        if len64.is_finite() && len64 > 0.0 {
+                            let p = f.rem_euclid(2.0 * len64);
+                            if p > len64 {
+                                2.0 * len64 - p
+                            } else {
+                                p
+                            }
+                        } else {
+                            0.0
                         }
                     }
                     TimelineMode::TimeOfDay => unreachable!(),
-                }
+                };
+                result.clamp(0.0, f32::MAX as f64) as f32
             }
         }
     }

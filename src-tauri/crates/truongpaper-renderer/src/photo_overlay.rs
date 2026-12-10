@@ -183,7 +183,7 @@ pub fn rasterize_overlay(
         let max_width = if room.is_finite() { room.max(0.0) } else { 0.0 };
         if max_width > 0.0 {
             let lines = wrap_words(exif, max_width, 1, |s| {
-                line_width(&fonts.sans, layout.exif_px, s)
+                line_width_capped(&fonts.sans, layout.exif_px, s, max_width)
             });
             if let Some(line) = lines.first() {
                 draw_line(
@@ -210,7 +210,7 @@ pub fn rasterize_overlay(
         let max_width = album_wrap_width(width as f32, exif_width, room);
         let lines = if max_width > 0.0 {
             wrap_words(album, max_width, ALBUM_MAX_LINES, |s| {
-                line_width(&fonts.serif, layout.album_px, s)
+                line_width_capped(&fonts.serif, layout.album_px, s, max_width)
             })
         } else {
             Vec::new()
@@ -297,8 +297,16 @@ fn hard_break_word(word: &str, max_width: f32, measure: &impl Fn(&str) -> f32) -
     let char_count = bounds.len() - 1;
     let mut chunks = Vec::new();
     let mut start = 0usize; // char index into `bounds`
+    let mut ellipsis_width: Option<f32> = None;
     while start < char_count {
         let remaining = char_count - start;
+        // Fast path: the whole remainder fits (one capped measure instead
+        // of a binary search over ever-longer prefixes).
+        let rest = &word[bounds[start]..];
+        if measure(rest) <= max_width {
+            chunks.push(rest.to_string());
+            break;
+        }
         // Widest fitting prefix in (1..=remaining], binary search over char counts.
         // `lo` is a known-fitting count (0 = empty), `hi` an exclusive bound.
         let mut lo = 0usize;
@@ -312,7 +320,17 @@ fn hard_break_word(word: &str, max_width: f32, measure: &impl Fn(&str) -> f32) -
                 hi = mid;
             }
         }
-        // Nothing fit (even one char is over-wide): the single char is its own chunk.
+        // Nothing fit (even one char is over-wide): the single char is its
+        // own chunk — unless the room cannot even fit an ellipsis, in
+        // which case emitting an over-wide chunk only overruns the column
+        // and the char is skipped instead.
+        if lo == 0 {
+            let ew = *ellipsis_width.get_or_insert_with(|| measure("…"));
+            if max_width < ew {
+                start += 1;
+                continue;
+            }
+        }
         let take = lo.max(1);
         chunks.push(word[bounds[start]..bounds[start + take]].to_string());
         start += take;
@@ -414,6 +432,37 @@ fn line_width(font: &FontVec, px: f32, text: &str) -> f32 {
         }
         x += scaled.h_advance(id);
         prev = Some(id);
+    }
+    x
+}
+
+/// `line_width` with early exit: returns as soon as the accumulated width
+/// exceeds `cap` (the value is then only known to be `> cap`, which is all
+/// `wrap_words`/`hard_break_word` compare against). Measuring a long
+/// prefix that is already over the line width no longer walks every glyph.
+fn line_width_capped(font: &FontVec, px: f32, text: &str, cap: f32) -> f32 {
+    let scaled = font.as_scaled(PxScale::from(px));
+    let mut x = 0.0;
+    let mut prev = None;
+    for c in text.chars() {
+        if let Some(fb) = crate::text::fallback_font_for(font, c) {
+            let fs = fb.as_scaled(PxScale::from(px));
+            x += fs.h_advance(fs.glyph_id(c));
+            prev = None;
+            if x > cap {
+                return x;
+            }
+            continue;
+        }
+        let id = scaled.glyph_id(c);
+        if let Some(p) = prev {
+            x += scaled.kern(p, id);
+        }
+        x += scaled.h_advance(id);
+        prev = Some(id);
+        if x > cap {
+            return x;
+        }
     }
     x
 }

@@ -658,6 +658,32 @@ fn header_score(bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
         // `unk` field swallowed the true name's first byte (shifted parse).
         score -= 20;
     }
+    // Shifted predecessor: this candidate sits one byte before the true
+    // header, so its name absorbed the true header's last `unk` byte. When
+    // that absorbed byte is printable and the next parse is a credible
+    // anchored header (plausible, anchored mode, small positive id other
+    // than the degenerate id-1 successor parse of an id>=256 header),
+    // penalise heavily: otherwise the predecessor's extended printable
+    // name plus its zero-`unk` bonus outscores the true header (whose own
+    // printable `unk` byte just drew the penalty above). The peer's field
+    // bytes are read directly (no recursive scoring).
+    if !first_empty {
+        if let Some(name0) = bytes.get(name_start).copied() {
+            if (0x20..=0x7e).contains(&name0) {
+                let peer = pos + 1;
+                if plausible_header(bytes, peer) && header_mode_is_anchor(bytes, peer) {
+                    if let Some(peer_id_bytes) = bytes.get(peer..peer + 4) {
+                        let peer_id =
+                            i32::from_le_bytes(peer_id_bytes.try_into().unwrap_or([0; 4]));
+                        let peer_unk3 = bytes.get(peer + 7).copied();
+                        if peer_id > 1 && peer_id <= 10_000 && peer_unk3 == Some(name0) {
+                            score -= 70;
+                        }
+                    }
+                }
+            }
+        }
+    }
     if (1..=10_000).contains(&id) {
         score += 15;
     } else if id > 100_000 {
@@ -795,6 +821,14 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     // name suffix is printable scored "exact"), so scoring replaces it: the
     // true header outscores its shifts on name printability, `unk` trailing
     // bytes and id shape.
+    // Earliest exact candidate wins (candidates are in offset order): a
+    // later candidate outscoring an exact header globally must not steal
+    // the resync — score only breaks ties among the non-exact remainder.
+    for &p in &candidates {
+        if exact_header(bytes, p) {
+            return Some(p);
+        }
+    }
     let mut best: Option<(i32, usize)> = None;
     for p in candidates {
         if let Some(score) = header_score(bytes, p, true) {
@@ -818,9 +852,16 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
             return false;
         }
         let mut pos = p + 8;
-        // Name cstr within 256 bytes (empty name reads a second cstr, like the parser).
+        // Name cstr within 256 bytes (empty name reads a second cstr, like
+        // the parser). The search is window-bounded: scanning to EOF for a
+        // terminator that may not exist within the window made the
+        // fallback quadratic on terminator-free tails.
         let name_scan = |pos: &mut usize| -> bool {
-            match bytes[*pos..].iter().position(|&b| b == 0) {
+            let end = pos.saturating_add(257).min(bytes.len());
+            match bytes
+                .get(*pos..end)
+                .and_then(|w| w.iter().position(|&b| b == 0))
+            {
                 Some(len) if len <= 256 => {
                     *pos += len + 1;
                     true
@@ -837,8 +878,12 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
                 return false;
             }
         }
-        // Mode cstr within 64 bytes.
-        match bytes[pos..].iter().position(|&b| b == 0) {
+        // Mode cstr within 64 bytes (window-bounded like the name scan).
+        let mode_end = pos.saturating_add(65).min(bytes.len());
+        match bytes
+            .get(pos..mode_end)
+            .and_then(|w| w.iter().position(|&b| b == 0))
+        {
             Some(len) => len <= 64,
             None => false,
         }
@@ -848,14 +893,21 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     // the first merely-plausible byte position: a shifted parse can precede
     // the true header and win a first-match scan.
     let mut best: Option<(i32, usize)> = None;
+    // The 4096-byte search window is fixed at the first hit: a better
+    // candidate inside it must not extend the window (and thereby pull in
+    // ever-later spurious hits) — the window was resetting on each best.
+    let mut window_end: Option<usize> = None;
     for p in from..end {
-        if let Some((_, bp)) = best {
-            if p > bp.saturating_add(4096) {
+        if let Some(we) = window_end {
+            if p > we {
                 break;
             }
         }
         if prefilter(p) {
             if let Some(score) = header_score(bytes, p, false) {
+                if best.is_none() {
+                    window_end = Some(p.saturating_add(4096));
+                }
                 if best.is_none_or(|(bs, _)| score > bs) {
                     best = Some((score, p));
                 }

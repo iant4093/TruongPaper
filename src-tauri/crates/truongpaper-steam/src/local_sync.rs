@@ -98,6 +98,15 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
     // at the first normal token/`{` so a `#base` after the root pair begins (or
     // after it closes, back at depth 0) is never given raw-string treatment.
     let mut root_seen = false;
+    // Trailing-NUL state (mirrors the parser grammar in
+    // keyvalues-parser `vdf`: `pair skip optional("\0") skip EOI`): a NUL
+    // is a token boundary ONLY for the single trailing NUL after the root
+    // pair closes (`depth == 0` after the root `}`), consumed at most
+    // once. Everywhere else `\0` is an ordinary `unquoted_char` (part of
+    // the current token), so it must NOT create a token boundary — a
+    // `//` after an in-token NUL is token text, not a comment.
+    let mut root_pair_closed = false;
+    let mut trailing_nul_seen = false;
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
@@ -117,14 +126,18 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
             continue;
         }
         match c {
-            // `\0` is a token boundary for this scan (the parser accepts a
-            // trailing NUL after the root pair): treating it as an ordinary
-            // token char cleared the boundary, so a following `//` comment
-            // was not recognised and its quotes/braces skewed the depth.
-            c if is_ascii_ws(c) || c == '\0' => at_token_boundary = true,
+            c if is_ascii_ws(c) => at_token_boundary = true,
+            '\0' if depth == 0 && root_pair_closed && !trailing_nul_seen => {
+                // The single trailing NUL after the root pair: a token
+                // boundary (the parser's `skip` around it resumes comment
+                // recognition after it).
+                trailing_nul_seen = true;
+                at_token_boundary = true;
+            }
             '"' => {
                 if depth == 0 {
                     root_seen = true;
+                    root_pair_closed = false;
                 }
                 in_string = true;
                 at_token_boundary = false;
@@ -212,6 +225,7 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
             }
             '{' => {
                 root_seen = true;
+                root_pair_closed = false;
                 depth += 1;
                 if depth > MAX_VDF_DEPTH {
                     return false;
@@ -219,12 +233,18 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 at_token_boundary = true;
             }
             '}' => {
+                // The root pair just closed exactly when this `}` brings
+                // depth 1 -> 0.
+                root_pair_closed = depth == 1;
                 depth = depth.saturating_sub(1);
                 at_token_boundary = true;
             }
             _ => {
+                // Ordinary token char (including in-token `\0`): no token
+                // boundary, and any root-close trailing position is over.
                 if depth == 0 {
                     root_seen = true;
+                    root_pair_closed = false;
                 }
                 at_token_boundary = false;
             }

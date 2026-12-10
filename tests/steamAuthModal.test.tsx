@@ -508,6 +508,48 @@ describe('<SteamAuthModal />', () => {
     }
   });
 
+  it('closing during the cancel await does not resurrect the superseded attempt when the cancel settles', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(1);
+      // Hold the backend cancellation pending, close, reopen, and start a
+      // NEW attempt — which now waits on that same pending cancel.
+      let releaseCancel!: () => void;
+      const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'steam_cancel_login') { await cancelGate; return null; }
+        if (cmd === 'steam_login_qr') return new Promise<string>(() => {});
+        return null;
+      });
+      fireEvent.click(screen.getByText('Close'));
+      expect(invokeMock).toHaveBeenCalledWith('steam_cancel_login', undefined);
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      // The new attempt is awaiting the cancel: it has not published yet.
+      expect(useAppStore.getState().steamSigningIn).toBe(false);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(1);
+      // CLOSE again during that await: this supersedes/bumps the run past
+      // the awaiting attempt's invalidated token.
+      fireEvent.click(screen.getByText('Close'));
+      expect(useAppStore.getState()).toMatchObject({ steamSigningIn: false, authModalOpen: false });
+      // The cancel settles now: the superseded attempt must NOT resurrect —
+      // no signing-in publish, no second QR login invoke, no reopened modal.
+      await act(async () => { releaseCancel(); });
+      await act(async () => {});
+      expect(useAppStore.getState()).toMatchObject({ steamSigningIn: false, authModalOpen: false, qrMatrix: null, steamAccount: null });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(1);
+      expect(screen.queryByRole('dialog')).toBeNull();
+    } finally {
+      unlisten();
+    }
+  });
+
   it('credentials path: a sign-in submitted while steam_cancel_login is still pending does not publish or invoke until the cancel settles', async () => {
     const unlisten = await initStoreListeners();
     try {

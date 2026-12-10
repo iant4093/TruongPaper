@@ -6,6 +6,7 @@
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use truongpaper_audio::AudioSpectrumFrame;
 
 type FrameReader = Box<dyn Fn() -> Arc<AudioSpectrumFrame> + Send + Sync>;
@@ -54,6 +55,35 @@ pub fn set_tick_hz(hz: f32) {
 }
 
 static BRIDGE: Mutex<Option<AudioBridge>> = parking_lot::const_mutex(None);
+
+/// When a failed worker spawn may be retried from the demand path
+/// ([`latest_frame`], called every frame) instead of waiting for the next
+/// host-epoch-gated `set_demand`: a transient spawn failure (device busy at
+/// login) otherwise left demand wanted but workerless until some unrelated
+/// host change re-ran the bridge pass. Paced by [`SPAWN_RETRY_DELAY`] so a
+/// persistently failing spawn cannot churn a thread per frame; an explicit
+/// `set_demand` always retries immediately regardless of this timestamp.
+static SPAWN_RETRY_AT: Mutex<Option<Instant>> = parking_lot::const_mutex(None);
+const SPAWN_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+fn schedule_spawn_retry() {
+    *SPAWN_RETRY_AT.lock() = Some(Instant::now() + SPAWN_RETRY_DELAY);
+}
+
+fn clear_spawn_retry() {
+    *SPAWN_RETRY_AT.lock() = None;
+}
+
+/// `true` once when a scheduled spawn retry has come due (consuming it).
+fn take_spawn_retry_due() -> bool {
+    let mut retry = SPAWN_RETRY_AT.lock();
+    if retry.is_some_and(|at| at <= Instant::now()) {
+        *retry = None;
+        true
+    } else {
+        false
+    }
+}
 
 /// Latest demand claim: sequence plus whether any demand is wanted at all. Bumped on every
 /// [`set_demand`] call under this mutex, so the publish/removal checks (taken under
@@ -141,6 +171,7 @@ pub fn set_demand(demand: Option<f32>) {
                 })
             };
             if running.is_some() {
+                clear_spawn_retry();
                 return;
             }
             let Some(bridge) = start() else {
@@ -148,18 +179,30 @@ pub fn set_demand(demand: Option<f32>) {
                 // bridge as a fallback while we were starting (see below): adopt it —
                 // re-apply this call's gain and resume — instead of leaving demand with
                 // no worker at all.
-                let current = BRIDGE.lock();
-                if let Some(winner) = current.as_ref() {
-                    let demand = *DEMAND.lock();
-                    if demand.wanted {
-                        winner.all_paused.store(false, Ordering::Relaxed);
-                        winner._worker.resume();
-                        // Newest claim only: a superseded adoption must not clobber the
-                        // gain the newest claim applied (or will apply at publish).
-                        if demand.seq == seq {
-                            winner.gain.store(gain, Ordering::Relaxed);
+                let mut adopted = false;
+                {
+                    let current = BRIDGE.lock();
+                    if let Some(winner) = current.as_ref() {
+                        let demand = *DEMAND.lock();
+                        if demand.wanted {
+                            adopted = true;
+                            winner.all_paused.store(false, Ordering::Relaxed);
+                            winner._worker.resume();
+                            // Newest claim only: a superseded adoption must not clobber the
+                            // gain the newest claim applied (or will apply at publish).
+                            if demand.seq == seq {
+                                winner.gain.store(gain, Ordering::Relaxed);
+                            }
                         }
                     }
+                }
+                if adopted {
+                    clear_spawn_retry();
+                } else {
+                    // Nobody is running: schedule a paced retry on the demand
+                    // path (`latest_frame`) so a transient spawn failure does
+                    // not strand wanted demand until the next host change.
+                    schedule_spawn_retry();
                 }
                 return;
             };
@@ -208,6 +251,9 @@ pub fn set_demand(demand: Option<f32>) {
             // A concurrent caller won the race (or demand moved on): stop our duplicate
             // outside the lock.
             drop(loser);
+            if BRIDGE.lock().is_some() {
+                clear_spawn_retry();
+            }
         }
         None => {
             // Claim withdrawal first, so a worker start already in flight fails its
@@ -220,6 +266,7 @@ pub fn set_demand(demand: Option<f32>) {
                 demand.wanted = false;
                 demand.seq
             };
+            clear_spawn_retry();
             let old = {
                 let mut current = BRIDGE.lock();
                 if DEMAND.lock().seq == seq {
@@ -235,6 +282,17 @@ pub fn set_demand(demand: Option<f32>) {
 
 /// Newest spectrum frame, or `None` while the worker is not running / suspended.
 pub fn latest_frame() -> Option<Arc<AudioSpectrumFrame>> {
+    // Demand-path spawn retry: a previously failed `start` scheduled a retry
+    // timestamp; when it comes due and demand is still wanted, retry the
+    // spawn now (paced, and `start` only spawns the worker thread — the
+    // capture device opens inside it) instead of waiting for a host change
+    // to re-run `set_demand`. No locks are held across the retry call.
+    if take_spawn_retry_due() {
+        let demand = *DEMAND.lock();
+        if demand.wanted {
+            set_demand(Some(f32::from_bits(demand.gain)));
+        }
+    }
     let current = BRIDGE.lock();
     let bridge = current.as_ref()?;
     if bridge.all_paused.load(Ordering::Relaxed) {

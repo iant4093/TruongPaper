@@ -655,6 +655,76 @@ fn windows_process_rows() -> Vec<(u32, u32, String)> {
     rows
 }
 
+/// Descendants of `root` derived from ONE already-fetched CIM listing
+/// (rows from [`windows_process_rows`]): callers that also need a fact
+/// about the same listing (root absent, root stamp) pass their rows here
+/// so both facts come from a single atomic query instead of two listings
+/// that can disagree across a pid recycle.
+#[cfg(windows)]
+fn windows_descendants_from_rows(root: u32, rows: &[(u32, u32, String)]) -> Vec<DescendantPid> {
+    let stamps: std::collections::HashMap<u32, String> = rows
+        .iter()
+        .map(|(pid, _, created)| (*pid, created.clone()))
+        .collect();
+    let leader_created = rows
+        .iter()
+        .find(|(pid, _, _)| *pid == root)
+        .map(|r| r.2.clone());
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    // Creation check: only processes created at/after the leader can be its
+    // descendants (guards against pid reuse between spawn and snapshot).
+    // `CreationDate` strings are round-trip formatted, so lexical order is
+    // chronological order.
+    let lower_bound: Option<String> = match &leader_created {
+        Some(created) => Some(created.clone()),
+        None => {
+            // Leader absent from this snapshot (already exited): the
+            // snapshot-time lower bound is the earliest creation among the
+            // descendants reachable through the unfiltered parent map —
+            // anything claiming descent but created before ALL of them is
+            // not part of this tree. (Kill-time stamp re-verification in
+            // `kill_process_group` is the hard pid-reuse guard; this bound
+            // only prunes the candidate set shape.)
+            let mut unfiltered: std::collections::HashMap<u32, Vec<u32>> =
+                std::collections::HashMap::new();
+            for (pid, parent, _) in rows {
+                unfiltered.entry(*parent).or_default().push(*pid);
+            }
+            descendants_from_map(root, &unfiltered, &stamps)
+                .into_iter()
+                .map(|(_, created)| created)
+                .filter(|c| !c.is_empty())
+                .min()
+        }
+    };
+    for (pid, parent, created) in rows {
+        if let Some(bound) = &lower_bound {
+            if created.as_str() < bound.as_str() {
+                continue;
+            }
+        }
+        children.entry(*parent).or_default().push(*pid);
+    }
+    descendants_from_map(root, &children, &stamps)
+}
+
+/// One CIM listing yielding BOTH a descendant snapshot and the root-absent
+/// fact, atomically (a single `spawn_blocking` query in the caller returns
+/// the pair). On non-Windows the snapshot is the platform walk and the
+/// root-absent proof is unavailable (`false`).
+#[cfg(windows)]
+fn descendant_snapshot_with_root_absent(root: u32) -> (Vec<DescendantPid>, bool) {
+    let rows = windows_process_rows();
+    let root_absent = !rows.is_empty() && rows.iter().all(|(p, _, _)| *p != root);
+    let snapshot = windows_descendants_from_rows(root, &rows);
+    (snapshot, root_absent)
+}
+
+#[cfg(all(not(windows), any(unix, windows)))]
+fn descendant_snapshot_with_root_absent(root: u32) -> (Vec<DescendantPid>, bool) {
+    (descendant_snapshot(root, false), false)
+}
+
 /// Windows descendant snapshot, cached per root for a couple of seconds (a CIM spawn
 /// is hundreds of ms; the kill paths call this repeatedly). `force` bypasses the cache
 /// for the post-kill re-snapshot that catches descendants spawned after the first one.
@@ -672,55 +742,7 @@ fn windows_descendant_snapshot(root: u32, force: bool) -> Vec<DescendantPid> {
             }
         }
     }
-    let compute = || -> Vec<DescendantPid> {
-        let rows = windows_process_rows();
-        let stamps: std::collections::HashMap<u32, String> = rows
-            .iter()
-            .map(|(pid, _, created)| (*pid, created.clone()))
-            .collect();
-        let leader_created = rows
-            .iter()
-            .find(|(pid, _, _)| *pid == root)
-            .map(|r| r.2.clone());
-        let mut children: std::collections::HashMap<u32, Vec<u32>> =
-            std::collections::HashMap::new();
-        // Creation check: only processes created at/after the leader can be its
-        // descendants (guards against pid reuse between spawn and snapshot).
-        // `CreationDate` strings are round-trip formatted, so lexical order is
-        // chronological order.
-        let lower_bound: Option<String> = match &leader_created {
-            Some(created) => Some(created.clone()),
-            None => {
-                // Leader absent from this snapshot (already exited): the
-                // snapshot-time lower bound is the earliest creation among the
-                // descendants reachable through the unfiltered parent map —
-                // anything claiming descent but created before ALL of them is
-                // not part of this tree. (Kill-time stamp re-verification in
-                // `kill_process_group` is the hard pid-reuse guard; this bound
-                // only prunes the candidate set shape.)
-                let mut unfiltered: std::collections::HashMap<u32, Vec<u32>> =
-                    std::collections::HashMap::new();
-                for (pid, parent, _) in &rows {
-                    unfiltered.entry(*parent).or_default().push(*pid);
-                }
-                descendants_from_map(root, &unfiltered, &stamps)
-                    .into_iter()
-                    .map(|(_, created)| created)
-                    .filter(|c| !c.is_empty())
-                    .min()
-            }
-        };
-        for (pid, parent, created) in &rows {
-            if let Some(bound) = &lower_bound {
-                if created.as_str() < bound.as_str() {
-                    continue;
-                }
-            }
-            children.entry(*parent).or_default().push(*pid);
-        }
-        descendants_from_map(root, &children, &stamps)
-    };
-    let descendants = compute();
+    let descendants = windows_descendants_from_rows(root, &windows_process_rows());
     if let Ok(mut guard) = CACHE.lock() {
         *guard = Some((root, Instant::now(), descendants.clone()));
     }
@@ -773,9 +795,114 @@ fn unix_descendant_pids(root: u32) -> Vec<DescendantPid> {
     descendants_from_map(root, &children, &stamps)
 }
 
+/// macOS `proc_bsdinfo` (libproc `proc_pidinfo`, flavor
+/// `PROC_PIDTBSDINFO`): the `pbi_start_tvsec`/`pbi_start_tvusec` fields
+/// give MICROSECOND start-time precision, unlike `ps` `lstart` which is
+/// second-resolution (two same-pid identities born in the same second
+/// would be indistinguishable by `lstart` alone). Layout mirrors
+/// `<sys/proc_info.h>` (MAXCOMLEN = 16); only the pid/start fields are
+/// read. `None` when the query fails (process gone, restricted) — callers
+/// fall back to the `ps` `lstart` stamp.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcBsdInfo {
+    pbi_flags: u32,
+    pbi_status: u32,
+    pbi_xstatus: u32,
+    pbi_pid: u32,
+    pbi_ppid: u32,
+    pbi_uid: u32,
+    pbi_gid: u32,
+    pbi_ruid: u32,
+    pbi_rgid: u32,
+    pbi_svuid: u32,
+    pbi_svgid: u32,
+    rfu_1: u32,
+    pbi_comm: [u8; 16],
+    pbi_name: [u8; 32],
+    pbi_nfiles: u32,
+    pbi_pgid: u32,
+    pbi_pjobc: u32,
+    e_tdev: u32,
+    e_tpgid: u32,
+    pbi_nice: i32,
+    pbi_start_tvsec: u64,
+    pbi_start_tvusec: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "proc")]
+extern "C" {
+    fn proc_pidinfo(
+        pid: i32,
+        flavor: i32,
+        arg: u64,
+        buffer: *mut std::ffi::c_void,
+        buffersize: i32,
+    ) -> i32;
+}
+
+/// Precise (`sec.usec`) creation stamp for `pid` via `proc_pidinfo`, or
+/// `None` when unavailable (caller then falls back to `ps`); the pid is
+/// included in the comparison by re-querying the SAME pid, and the
+/// returned string carries sec+usec so same-second reuse differs.
+#[cfg(target_os = "macos")]
+fn macos_precise_start_stamp(pid: u32) -> Option<String> {
+    const PROC_PIDTBSDINFO: i32 = 3;
+    let mut info = std::mem::MaybeUninit::<ProcBsdInfo>::zeroed();
+    let ret = unsafe {
+        proc_pidinfo(
+            pid as i32,
+            PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<ProcBsdInfo>() as i32,
+        )
+    };
+    if ret <= 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    if info.pbi_pid != pid {
+        return None;
+    }
+    Some(format!(
+        "{}.{:06}",
+        info.pbi_start_tvsec, info.pbi_start_tvusec
+    ))
+}
+
+/// Precise stamp when `proc_pidinfo` answers, else the caller-provided
+/// `ps` `lstart` fallback stamp.
+#[cfg(target_os = "macos")]
+fn macos_stamp_for(pid: u32, fallback: &str) -> String {
+    macos_precise_start_stamp(pid).unwrap_or_else(|| fallback.to_string())
+}
+
+/// Creation stamp of `pid` right now: precise `proc_pidinfo` stamp,
+/// falling back to the `ps` `lstart` text (second resolution).
+#[cfg(target_os = "macos")]
+fn macos_creation_stamp(pid: u32) -> Option<String> {
+    if let Some(stamp) = macos_precise_start_stamp(pid) {
+        return Some(stamp);
+    }
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let stamp = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!stamp.is_empty()).then_some(stamp)
+}
+
 /// Descendant pids of `root` on macOS from `ps` parent links (no /proc; `ps` is a
 /// fast bounded local snapshot, unlike the seconds-long Windows CIM query).
-/// Each pid's creation stamp is its `lstart` in the same snapshot.
+/// Each pid's creation stamp is its precise `proc_pidinfo` start time
+/// when available (microsecond precision), else its `lstart` from the
+/// same snapshot.
 #[cfg(target_os = "macos")]
 fn unix_descendant_pids(root: u32) -> Vec<DescendantPid> {
     let Ok(output) = std::process::Command::new("/bin/ps")
@@ -796,7 +923,7 @@ fn unix_descendant_pids(root: u32) -> Vec<DescendantPid> {
             continue;
         };
         children.entry(ppid).or_default().push(pid);
-        stamps.insert(pid, toks[2..].join(" "));
+        stamps.insert(pid, macos_stamp_for(pid, &toks[2..].join(" ")));
     }
     descendants_from_map(root, &children, &stamps)
 }
@@ -827,17 +954,9 @@ fn pid_stamp_matches(pid: u32, stamp: &str) -> bool {
     if stamp.is_empty() {
         return true;
     }
-    let Ok(output) = std::process::Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "lstart="])
-        .output()
-    else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.split_whitespace().collect::<Vec<_>>().join(" ") == stamp
+    // Precise microsecond stamp when available (same-second pid reuse
+    // differs), else the second-resolution `ps` fallback is compared.
+    macos_creation_stamp(pid).is_some_and(|current| current == stamp)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -859,16 +978,7 @@ fn pid_creation_stamp(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn pid_creation_stamp(pid: u32) -> Option<String> {
-    let output = std::process::Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "lstart="])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let stamp = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!stamp.is_empty()).then_some(stamp)
+    macos_creation_stamp(pid)
 }
 
 #[cfg(windows)]
@@ -959,7 +1069,7 @@ fn unix_group_members(pgid: u32) -> Vec<DescendantPid> {
             continue;
         };
         if member_pgid == pgid {
-            members.push((pid, toks[2..].join(" ")));
+            members.push((pid, macos_stamp_for(pid, &toks[2..].join(" "))));
         }
     }
     members
@@ -1184,10 +1294,20 @@ fn kill_process_group(
             // Every candidate (fresh snapshot or accumulated `extra_descendants`)
             // must re-verify pid+stamp against a FRESH CIM listing; an empty CIM
             // listing verifies nothing and the whole Windows kill is skipped.
-            let fresh_stamps: std::collections::HashMap<u32, String> = windows_process_rows()
-                .into_iter()
-                .map(|(pid, _, created)| (pid, created))
-                .collect();
+            // Deadline gate BEFORE the CIM snapshot: past the shared
+            // budget no CIM query is spawned at all (its seconds-long
+            // runtime would itself blow the budget).
+            let fresh_stamps: std::collections::HashMap<u32, String> = if over_budget() {
+                tracing::warn!(
+                    "sidecar tree kill exceeded its budget; skipping Windows CIM snapshot"
+                );
+                std::collections::HashMap::new()
+            } else {
+                windows_process_rows()
+                    .into_iter()
+                    .map(|(pid, _, created)| (pid, created))
+                    .collect()
+            };
             let mut known: Vec<DescendantPid> = Vec::new();
             // Fresh-snapshot trust gate (same rule as Unix): only a trusted root —
             // caller-verified live child, or current stamp still matching the spawn
@@ -1206,7 +1326,11 @@ fn kill_process_group(
             if fresh_stamps.is_empty() {
                 tracing::warn!("sidecar Windows tree kill skipped: empty CIM listing (unverified)");
             } else {
-                if root_trusted {
+                if root_trusted && over_budget() {
+                    tracing::warn!(
+                        "sidecar tree kill exceeded its budget; skipping Windows descendant snapshot"
+                    );
+                } else if root_trusted {
                     if let Some(target) = target {
                         for (d, stamp) in windows_descendant_snapshot(target, true) {
                             if !stamp.is_empty() && fresh_stamps.get(&d) == Some(&stamp) {
@@ -1256,10 +1380,13 @@ fn kill_process_group(
             // Root tree kill only with the leader's spawn creation stamp verified
             // against a FRESH CIM query: `taskkill /T` on a recycled pid would kill an
             // unrelated process tree.
-            let root_verified = target.is_some_and(|t| {
-                leader_stamp
-                    .is_some_and(|stamp| !stamp.is_empty() && windows_stamp_verified(t, stamp))
-            });
+            // Short-circuit on the deadline BEFORE the fresh CIM
+            // verification query inside `windows_stamp_verified`.
+            let root_verified = !over_budget()
+                && target.is_some_and(|t| {
+                    leader_stamp
+                        .is_some_and(|stamp| !stamp.is_empty() && windows_stamp_verified(t, stamp))
+                });
             if let Some(target) = target {
                 if root_verified {
                     if over_budget() {
@@ -1280,15 +1407,22 @@ fn kill_process_group(
                             }
                         }
                     }
-                } else if pid == Some(target) && pgid == Some(target) {
-                    // Missing-stamp abort/Drop path: no `/T` without a verified
-                    // spawn stamp (the tree walk could hit a recycled pid's
-                    // tree), but the leader pid captured at spawn IS the
-                    // caller-verified identity when the guard was armed (our
-                    // unreaped child — the pid cannot have been recycled yet,
-                    // even if stamp capture failed right after spawn). Kill
-                    // that single pid only (no `/T`); descendants were already
-                    // addressed individually above.
+                } else if pid == Some(target)
+                    && pgid == Some(target)
+                    && leader_stamp.filter(|s| !s.is_empty()).is_none()
+                {
+                    // Missing-stamp abort/Drop path ONLY: no `/T` without a
+                    // verified spawn stamp (the tree walk could hit a
+                    // recycled pid's tree), but the leader pid captured at
+                    // spawn IS the caller-verified identity when the guard
+                    // was armed (our unreaped child — the pid cannot have
+                    // been recycled yet, even if stamp capture failed right
+                    // after spawn). Kill that single pid only (no `/T`);
+                    // descendants were already addressed individually
+                    // above. Mirrors the Unix fallback: a PRESENT stamp
+                    // that fails verification (mismatch/vanished) skips
+                    // the kill entirely — a recycled pid is never signalled
+                    // on caller identity alone when a stamp is on record.
                     if over_budget() {
                         tracing::warn!(
                             "sidecar tree kill exceeded its budget; skipping single-pid leader taskkill for {target}"
@@ -1321,18 +1455,34 @@ fn kill_process_group(
             // after the first snapshot — including ones just orphaned by it, which
             // still carry the leader pid as parent in CIM — must not survive on the
             // strength of the stale first snapshot.
-            // Only from a root trusted at entry (see above): after the root kill the
-            // leader stamp can no longer verify the pid, so an untrusted root's
-            // post-kill snapshot could be a recycled pid's new tree. Candidates must
-            // additionally be created at/after the leader (CreationDate 'o' strings
-            // compare chronologically) when the spawn stamp is known.
-            let post_kill_snapshot: Vec<DescendantPid> = if root_trusted {
-                target
-                    .map(|t| windows_descendant_snapshot(t, true))
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            // Trust is RE-VERIFIED against the CURRENT listing, not the
+            // entry-time `root_trusted`: one fresh listing decides both
+            // (a known non-empty spawn stamp is required — with no stamp
+            // on record there is nothing to re-verify against and no
+            // post-kill merge happens). Trusted_now holds when the
+            // listing shows the root still carrying the spawn stamp, or
+            // shows the root entirely absent from a non-empty listing
+            // (killed leader; a recycled pid would be PRESENT as the new
+            // process). Candidates must additionally be created at/after
+            // the leader (CreationDate 'o' strings compare
+            // chronologically), enforced in the loop below. The listing
+            // query itself is deadline-gated.
+            let post_kill_snapshot: Vec<DescendantPid> =
+                match (target, leader_stamp.filter(|s| !s.is_empty())) {
+                    (Some(t), Some(stamp)) if !over_budget() => {
+                        let rows = windows_process_rows();
+                        let trusted_now = match rows.iter().find(|(p, _, _)| *p == t) {
+                            Some((_, _, created)) => created == stamp,
+                            None => !rows.is_empty(),
+                        };
+                        if trusted_now && root_trusted {
+                            windows_descendants_from_rows(t, &rows)
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    _ => Vec::new(),
+                };
             for (descendant, stamp) in post_kill_snapshot {
                 if known.iter().any(|(k, _)| *k == descendant) {
                     continue;
@@ -1638,6 +1788,45 @@ where
                         // stamp-verified group kill + verified descendant kills
                         // reach the survivors.
                         abort_guard.disarm();
+                        // Final snapshot recheck AFTER the `try_wait`
+                        // reap, unioned before the kill: catches
+                        // descendants spawned between the tick snapshot
+                        // above and the reap. The merge is fail-closed —
+                        // already-known (pid, stamp) pairs always union;
+                        // a fresh candidate merges only with the
+                        // root-absent + known-spawn-stamp proof (Windows
+                        // CIM keeps the dead leader's pid as parent; on
+                        // Unix orphans reparented at reap, so only known
+                        // pairs can reappear and this is a no-op there).
+                        #[cfg(any(unix, windows))]
+                        if let Some(root) = root_pid {
+                            if let Ok((snapshot, root_absent)) =
+                                tokio::task::spawn_blocking(move || {
+                                    descendant_snapshot_with_root_absent(root)
+                                })
+                                .await
+                            {
+                                for (pid, stamp) in snapshot {
+                                    let known = abort_guard
+                                        .descendants
+                                        .iter()
+                                        .any(|(d, s)| *d == pid && *s == stamp);
+                                    let stamp_ok = abort_guard
+                                        .leader_stamp
+                                        .as_deref()
+                                        .is_some_and(|ls| {
+                                            !ls.is_empty() && stamp.as_str() >= ls
+                                        });
+                                    if known || (root_absent && stamp_ok) {
+                                        upsert_descendant(
+                                            &mut abort_guard.descendants,
+                                            pid,
+                                            stamp,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         kill_process_group_async(
                             root_pid,
                             None,
@@ -1678,17 +1867,12 @@ where
                                     // merge — never fresh candidates.
                                     #[cfg(any(unix, windows))]
                                     if let Some(root) = root_pid {
+                                        // ONE listing query returns both
+                                        // facts atomically (snapshot +
+                                        // root-absent from the same CIM
+                                        // rows on Windows).
                                         let proof = tokio::task::spawn_blocking(move || {
-                                            let snapshot = descendant_snapshot(root, false);
-                                            #[cfg(windows)]
-                                            let root_absent = {
-                                                let rows = windows_process_rows();
-                                                !rows.is_empty()
-                                                    && rows.iter().all(|(p, _, _)| *p != root)
-                                            };
-                                            #[cfg(not(windows))]
-                                            let root_absent = false;
-                                            (snapshot, root_absent)
+                                            descendant_snapshot_with_root_absent(root)
                                         })
                                         .await;
                                         if let Ok((snapshot, root_absent)) = proof {

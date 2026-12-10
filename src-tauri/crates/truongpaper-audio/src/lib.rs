@@ -543,6 +543,13 @@ where
                     retry_at = next_deadline;
                     continue;
                 }
+                if pause_reset_done {
+                    // PCM pushed after the pause-entry reset (in-flight callback or
+                    // external injector during pause) must not ghost into the first
+                    // post-resume tick: reset ring + analyzer again on resume.
+                    ticker.reset();
+                    ring_for_thread.lock().reset();
+                }
                 pause_reset_done = false;
                 let now = Instant::now();
                 if let Some(b) = backend.as_mut() {

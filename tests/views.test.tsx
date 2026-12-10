@@ -295,9 +295,17 @@ describe('Main studio window', () => {
     // below: finally must restore them too, not just the current photo.
     const otherFavoriteIds = (useAppStore.getState().photoStatus!.favoritePhotos ?? [])
       .filter((fav) => fav.id !== before.id).map((fav) => fav.id);
+    // The seed photo may itself already be a favorite (the sample current
+    // photo is): capture that BEFORE the clearing loop, because finally
+    // must restore the seed favorite correctly — unconditionally
+    // un-favoriting `before` would strip a pre-existing favorite the test
+    // never added, changing the shared backend's seed for later tests.
+    const beforeWasFavorite = (useAppStore.getState().photoStatus!.favoritePhotos ?? [])
+      .some((fav) => fav.id === before.id);
     // The favorite + rotation this test performs hit the shared preview
-    // backend: whatever failed below, finally un-favorites the photo and
-    // puts it back on screen so later tests see the state they started from.
+    // backend: whatever failed below, finally restores the photo's
+    // original favorite flag, puts it back on screen, and restores the
+    // other cleared favorites, so later tests see the seed state.
     try {
     await act(async () => {
       // Clear any pre-existing sample favorites first: the shared preview
@@ -338,12 +346,14 @@ describe('Main studio window', () => {
     } finally {
       await act(async () => {
         // Re-apply the pre-test photo (it must still be a favorite to apply),
-        // then remove the favorite this test added.
+        // then restore its ORIGINAL favorite flag: kept favorite when it
+        // was one at seed, removed only when this test added it.
         await invoke('photo_set_favorite', { photoId: before.id, favorite: true }).catch(() => {});
         await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: before.id }).catch(() => {});
-        await invoke('photo_set_favorite', { photoId: before.id, favorite: false }).catch(() => {});
+        await invoke('photo_set_favorite', { photoId: before.id, favorite: beforeWasFavorite }).catch(() => {});
         // Restore the other favorites cleared at the top of this test, each
-        // guarded so one failure cannot skip the rest.
+        // guarded so one failure cannot skip the rest. (`before` itself is
+        // in the restore set exactly when beforeWasFavorite, handled above.)
         for (const id of otherFavoriteIds) {
           await invoke('photo_set_favorite', { photoId: id, favorite: true }).catch(() => {});
         }

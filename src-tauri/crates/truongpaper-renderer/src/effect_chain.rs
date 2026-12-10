@@ -28,8 +28,8 @@ use truongpaper_we_formats::{
 
 use crate::json::Value;
 use crate::scene_assets::{
-    material_texture_path, shader_stage_paths, EffectFboSpec, EffectFile, MaterialFile,
-    MaterialPassSpec,
+    material_texture_path, shader_stage_paths, EffectCondition, EffectFboSpec, EffectFile,
+    MaterialFile, MaterialPassSpec,
 };
 use crate::scene_graph::SceneLayer;
 use crate::shader_preprocessor::parse_uniform_comment_metadata;
@@ -186,6 +186,12 @@ pub struct FboDesc {
     pub width: u32,
     pub height: u32,
     pub format: wgpu::TextureFormat,
+    /// Clear the target before a pass writes it (declared `clear`, default
+    /// true); `false` preserves previous contents (accumulation buffers).
+    pub clear: bool,
+    /// Declared `[u0, v0, u1, v1]` sub-rectangle this target is sampled
+    /// through, when declared.
+    pub uvs: Option<[f32; 4]>,
 }
 
 /// One material pass of an effect.
@@ -247,6 +253,8 @@ pub fn fbo_texture_format(format: &str) -> wgpu::TextureFormat {
     match format.trim().to_ascii_lowercase().as_str() {
         "" | "rgba8888" | "rgba_backbuffer" => wgpu::TextureFormat::Rgba8Unorm,
         "rgba16161616f" => wgpu::TextureFormat::Rgba16Float,
+        "r16f" => wgpu::TextureFormat::R16Float,
+        "rg1616f" => wgpu::TextureFormat::Rg16Float,
         "r8" => wgpu::TextureFormat::R8Unorm,
         "rg88" => wgpu::TextureFormat::Rg8Unorm,
         other => {
@@ -260,6 +268,74 @@ pub fn fbo_texture_format(format: &str) -> wgpu::TextureFormat {
 pub fn fbo_size(layer_w: u32, layer_h: u32, scale: u32) -> (u32, u32) {
     let s = scale.max(1);
     ((layer_w / s).max(1), (layer_h / s).max(1))
+}
+
+/// Size of one declared effect FBO: an explicit `width`/`height` wins per
+/// axis, else a `fit` longest-side cap scales the layer size, else the
+/// `scale` divisor applies.
+pub fn fbo_size_for_spec(layer_w: u32, layer_h: u32, spec: &EffectFboSpec) -> (u32, u32) {
+    let (mut w, mut h) = if spec.fit > 0 {
+        let max_dim = layer_w.max(layer_h).max(1) as f64;
+        let k = spec.fit as f64 / max_dim;
+        (
+            ((layer_w as f64 * k).round() as u32).max(1),
+            ((layer_h as f64 * k).round() as u32).max(1),
+        )
+    } else {
+        fbo_size(layer_w, layer_h, spec.scale)
+    };
+    if let Some(ew) = spec.width {
+        w = ew;
+    }
+    if let Some(eh) = spec.height {
+        h = eh;
+    }
+    (w.max(1), h.max(1))
+}
+
+/// Numeric value of a condition variable: the combo map first, then the
+/// user properties (number/bool/numeric-string, a `{"value": …}` wrapper
+/// unwrapped); a missing variable reads as combo 0.
+fn condition_actual(
+    name: &str,
+    combos: &HashMap<String, i32>,
+    user_props: &UserPropertyMap,
+) -> f64 {
+    if let Some(v) = combos.get(name) {
+        return f64::from(*v);
+    }
+    let Some(raw) = user_props.get(name) else {
+        return 0.0;
+    };
+    fn num(v: &serde_json::Value) -> Option<f64> {
+        match v {
+            serde_json::Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+            serde_json::Value::Bool(b) => Some(f64::from(*b)),
+            serde_json::Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
+            serde_json::Value::Object(o) => o.get("value").and_then(num),
+            _ => None,
+        }
+    }
+    num(raw).unwrap_or(0.0)
+}
+
+/// Whether every condition holds against `combos` (then user properties).
+/// An empty condition list always holds.
+pub fn conditions_met(
+    conditions: &[EffectCondition],
+    combos: &HashMap<String, i32>,
+    user_props: &UserPropertyMap,
+) -> bool {
+    conditions
+        .iter()
+        .all(|c| c.matches(condition_actual(&c.name, combos, user_props)))
+}
+
+/// Layer id of a `_rt_imageLayerComposite_<id>_a`/`_b` name, when it parses.
+fn composite_layer_id(name: &str) -> Option<i32> {
+    name.strip_prefix("_rt_imageLayerComposite_")
+        .and_then(|n| n.strip_suffix("_a").or_else(|| n.strip_suffix("_b")))
+        .and_then(|id| id.parse().ok())
 }
 
 fn size_px(v: f32) -> u32 {
@@ -293,13 +369,26 @@ impl Resolver<'_> {
     fn target(&self, name: &str, current: &RenderTargetId) -> Option<RenderTargetId> {
         let n = name.trim();
         if n.is_empty() || n.eq_ignore_ascii_case(RT_PREVIOUS) {
-            Some(current.clone())
-        } else if n == RT_FULL_FRAME_BUFFER {
+            return Some(current.clone());
+        }
+        // Composite and unique-FBO spellings resolve exactly like in
+        // `texture()`: a copy/explicit pass target written as
+        // `_rt_imageLayerComposite_<id>_a` or `<fbo>_<kind>_<id>` must not
+        // read as an unknown target and roll back the whole effect.
+        if let Some(id) = composite_layer_id(n) {
+            return Some(if self.own_layer == Some(id) {
+                current.clone()
+            } else {
+                RenderTargetId::LayerOutput(id)
+            });
+        }
+        let mapped = self.unique_fbo_name(n).unwrap_or(n);
+        if n == RT_FULL_FRAME_BUFFER {
             Some(RenderTargetId::FullFrame)
-        } else if self.fbos.iter().any(|f| f.name.trim() == n) {
+        } else if self.fbos.iter().any(|f| f.name.trim() == mapped) {
             Some(RenderTargetId::Named {
                 effect: self.effect_index,
-                name: n.to_string(),
+                name: mapped.to_string(),
             })
         } else {
             None
@@ -327,11 +416,7 @@ impl Resolver<'_> {
         // the unknown-target rollback. Trim once up front.
         let name = name.trim();
         // Another layer's composite: WE ping-pongs `_a`/`_b`; both mean its finished image.
-        if let Some(id) = name
-            .strip_prefix("_rt_imageLayerComposite_")
-            .and_then(|name| name.strip_suffix("_a").or_else(|| name.strip_suffix("_b")))
-            .and_then(|id| id.parse().ok())
-        {
+        if let Some(id) = composite_layer_id(name) {
             self.unknown_targets.borrow_mut().remove(&slot);
             if self.own_layer == Some(id) {
                 return TextureBinding::Target(current.clone());
@@ -379,12 +464,16 @@ impl EffectChainPlan {
                     width,
                     height,
                     format: rgba,
+                    clear: true,
+                    uvs: None,
                 },
                 FboDesc {
                     id: RenderTargetId::FboB,
                     width,
                     height,
                     format: rgba,
+                    clear: true,
+                    uvs: None,
                 },
             ],
             fbos: Vec::new(),
@@ -435,8 +524,25 @@ impl EffectChainPlan {
             // fewer descriptors than the effect declares, so the rollback
             // length cannot be derived from `effect.fbos.len()` any more.
             let fbos_before = plan.fbos.len();
-            for fbo in &effect.fbos {
-                let (w, h) = fbo_size(width, height, fbo.scale);
+            // FBO conditions gate allocation, evaluated against the union of
+            // this effect's pass-override combos (and user properties) —
+            // the only combo context available before any pass material is
+            // loaded. A gated-out target is not declared to the resolver
+            // either, so a pass that still names it rolls back like any
+            // unknown target.
+            let effect_combo_ctx: HashMap<String, i32> = effect_ref
+                .passes
+                .iter()
+                .flat_map(|p| p.combos.iter().map(|(k, v)| (k.clone(), *v)))
+                .collect();
+            let active_fbos: Vec<EffectFboSpec> = effect
+                .fbos
+                .iter()
+                .filter(|f| conditions_met(&f.conditions, &effect_combo_ctx, user_props))
+                .cloned()
+                .collect();
+            for fbo in &active_fbos {
+                let (w, h) = fbo_size_for_spec(width, height, fbo);
                 // Trimmed at declaration (parser) and here, so the id
                 // matches the trimmed name `Resolver::target` builds.
                 let id = RenderTargetId::Named {
@@ -454,12 +560,14 @@ impl EffectChainPlan {
                     width: w,
                     height: h,
                     format: fbo_texture_format(&fbo.format),
+                    clear: fbo.clear,
+                    uvs: fbo.uvs,
                 });
             }
             let resolver = Resolver {
                 own_layer: layer.id,
                 effect_index,
-                fbos: &effect.fbos,
+                fbos: &active_fbos,
                 unknown_targets: Default::default(),
             };
             // Rolled back when the effect needs a render target we cannot identify.
@@ -476,11 +584,34 @@ impl EffectChainPlan {
 
             for (pass_index, pass) in effect.passes.iter().enumerate() {
                 let over = effect_ref.passes.get(pass_index);
+                // Command passes (copy/swap) have no material combos: their
+                // conditions evaluate against the pass override combos.
+                let empty_combos: HashMap<String, i32> = HashMap::new();
+                let command_combos = over.map(|o| &o.combos).unwrap_or(&empty_combos);
+                let pass_conditions_met =
+                    conditions_met(&pass.conditions, command_combos, user_props);
+                if pass
+                    .command
+                    .as_deref()
+                    .is_some_and(|c| c.trim().eq_ignore_ascii_case("swap"))
+                {
+                    // `swap` exchanges the ping-pong buffers: the current
+                    // source becomes the other buffer, no draw happens.
+                    if pass_conditions_met
+                        && matches!(current, RenderTargetId::FboA | RenderTargetId::FboB)
+                    {
+                        current = current.other_ping_pong();
+                    }
+                    continue;
+                }
                 if pass
                     .command
                     .as_deref()
                     .is_some_and(|c| c.trim().eq_ignore_ascii_case("copy"))
                 {
+                    if !pass_conditions_met {
+                        continue;
+                    }
                     // An unknown source is as fatal as an unknown target: silently copying
                     // the current buffer instead would corrupt the chain.
                     let source = match pass.source.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -555,6 +686,11 @@ impl EffectChainPlan {
                 };
 
                 let combos = merge_combos(&mpass.combos, over);
+                // Pass conditions gate execution, evaluated against the
+                // merged material+override combos of this pass.
+                if !conditions_met(&pass.conditions, &combos, user_props) {
+                    continue;
+                }
                 let constants = merge_constants(&mpass.constantshadervalues, over, user_props);
 
                 let mut textures = BTreeMap::new();
@@ -582,6 +718,11 @@ impl EffectChainPlan {
                     // like the texture lists above): resolving one would
                     // bind the current target over the slot.
                     if bind.name.trim().is_empty() {
+                        continue;
+                    }
+                    // A failed bind condition leaves the slot to the
+                    // material's texture (nothing inserted here).
+                    if !conditions_met(&bind.conditions, &combos, user_props) {
                         continue;
                     }
                     textures.insert(

@@ -116,31 +116,33 @@ export function parseImportLink(raw: string): ImportTarget | null {
     return { kind: 'steam_workshop', workshopId };
   }
 
-  // Album matching uses the Rust trim set (backend `parse_album_slug` parity):
-  // JS trim would leave a U+0085 pad around the slug/host and miss the match.
-  const albumTrimmed = rustTrim(raw);
-  if (!albumTrimmed) return null;
-
-  // Anchored to the whole input: the host must be the first thing (after an
-  // optional scheme/www), and the slug must run to the end (optional trailing
-  // slashes, query or hash) — a longer slug or extra path segments do not match.
-  // The slug segment is Rust-trimmed after the `/album/` cut and before the
-  // `?#` cut (backend `parse_album_slug` parity), so Rust-whitespace padding
-  // around the slug (`\u0085`, NBSP, …) does not defeat the match; the query/
-  // hash tail may contain line terminators (`[\s\S]*`, not `.`).
-  const albumUrlMatch = albumTrimmed.match(
-    new RegExp(
-      `^(?:https?:\\/\\/)?(?:www\\.)?iantruongphotography\\.com\\/album\\/${RUST_TRIM_CLASS}*([a-z0-9-]+)${RUST_TRIM_CLASS}*(?:\\/*${RUST_TRIM_CLASS}*(?:[?#][\\s\\S]*)?)$`,
-      'i',
-    )
-  );
-  if (albumUrlMatch) {
-    return { kind: 'photo_album', albumSlug: rustTrim(albumUrlMatch[1]).toLowerCase() };
-  }
-
-  if (/^[a-z0-9]+(?:-[a-z0-9]+)+$/i.test(albumTrimmed)) {
-    return { kind: 'photo_album', albumSlug: albumTrimmed.toLowerCase() };
+  // Album matching is a literal port of the backend `parse_album_slug`
+  // (truongpaper-core models.rs): Rust-trim, strip trailing slashes, take the
+  // segment after the LAST `/album/` (else after the last `/`, else the whole
+  // input), cut at the first `?`/`#`, Rust-trim + lowercase the segment, and
+  // accept only ASCII letters/digits/`-`. A regex approximation diverged:
+  // case-insensitive `[a-z]` folds ſ to s (the backend rejects it), the
+  // host-anchored pattern rejected inputs the backend accepts (any `/album/`
+  // segment, bare slugs without a hyphen), and it allowed slashes before the
+  // query cut that the backend's slash-strip-then-cut order rejects.
+  // `toLowerCase` matches Rust here: Kelvin sign folds to `k` on both sides,
+  // while ſ/ı stay non-ASCII and fail the final character check.
+  const albumSlug = parseAlbumSlug(raw);
+  if (albumSlug) {
+    return { kind: 'photo_album', albumSlug };
   }
 
   return null;
+}
+
+/** Literal port of backend `parse_album_slug` (see `parseImportLink`). */
+function parseAlbumSlug(input: string): string | null {
+  const trimmed = rustTrim(input).replace(/\/+$/, '');
+  if (!trimmed) return null;
+  const afterAlbum = trimmed.lastIndexOf('/album/');
+  const tail = afterAlbum >= 0
+    ? trimmed.slice(afterAlbum + '/album/'.length)
+    : trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
+  const slug = rustTrim(tail.split(/[?#]/)[0]).toLowerCase();
+  return slug && /^[a-z0-9-]+$/.test(slug) ? slug : null;
 }

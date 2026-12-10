@@ -39,8 +39,18 @@ describe('parseImportLink classification', () => {
     expect(parseImportLink(input)).toEqual({ kind: 'photo_album', albumSlug });
   });
 
-  // Includes a non-iantruongphotography host, which must never be treated as an album URL.
-  it.each(['', '   ', 'hello world', '12345', 'singleword', 'https://example.com/album/foo-bar?x', 'steam://open/games'])(
+  // Backend `parse_album_slug` parity: bare slugs and any last-`/album/`
+  // segment are accepted as album slugs regardless of host/scheme form.
+  it.each([
+    ['12345', '12345'],
+    ['singleword', 'singleword'],
+    ['https://example.com/album/foo-bar?x', 'foo-bar'],
+    ['steam://open/games', 'games'],
+  ])('Photo album (backend slug parity): %s', (input, albumSlug) => {
+    expect(parseImportLink(input)).toEqual({ kind: 'photo_album', albumSlug });
+  });
+
+  it.each(['', '   ', 'hello world'])(
     'rejects %j',
     (input) => {
       expect(parseImportLink(input)).toBeNull();

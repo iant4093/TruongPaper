@@ -58,6 +58,13 @@ export function Dropdown<T extends string | number>({
     const place = () => {
       const rect = trigger.current?.getBoundingClientRect();
       if (!rect) return;
+      // Trigger fully scrolled out of the viewport: close rather than
+      // leaving a detached menu floating over unrelated content. A
+      // degenerate (zero-size, no-layout) rect never closes.
+      if ((rect.width > 0 || rect.height > 0) && (rect.bottom <= 0 || rect.top >= window.innerHeight || rect.right <= 0 || rect.left >= window.innerWidth)) {
+        setOpen(false);
+        return;
+      }
       const inset = 8;
       const gap = 5;
       const below = window.innerHeight - rect.bottom - inset - gap;

@@ -199,6 +199,30 @@ describe('GpuPicker', () => {
     }
   });
 
+  it('fast multi-letter type-ahead refines by prefix accumulation in-window ("ap" -> "apr")', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [
+      ['alpine', 'Alpine'], ['apple', 'Apple'], ['apricot', 'Apricot'], ['beta', 'Beta'],
+    ];
+    await act(async () => { render(<Dropdown label="Test" value="beta" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    // 'a' lands on the first A option…
+    await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+    expect(highlighted()).toBe(0);
+    // …and a fast 'p' REFINES the accumulated prefix to 'ap' (Apple), which
+    // a single-letter search could never reach ('p' matches nothing, and a
+    // repeat-cycle would go back to an 'a' option).
+    await act(async () => { fireEvent.keyDown(combo, { key: 'p' }); });
+    expect(highlighted()).toBe(1);
+    // One more fast letter refines further to 'apr' (Apricot).
+    await act(async () => { fireEvent.keyDown(combo, { key: 'r' }); });
+    expect(highlighted()).toBe(2);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+    expect(onChange).toHaveBeenCalledWith('apricot');
+  });
+
   it('closed combobox exposes no aria-activedescendant and no aria-controls; open ones point at real elements', async () => {
     const onChange = vi.fn();
     const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
@@ -245,6 +269,37 @@ describe('GpuPicker', () => {
     // fires before any move over the new item, against the last recorded
     // position (10,10).)
     await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 30, clientY: 10 }); });
+    expect(highlighted()).toBe(0);
+  });
+
+  it('stationary-cursor guard survives close/reopen seeding, and a vertical-only move counts as a real move', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
+    await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(highlighted()).toBe(1);
+    // Pointer rests at (10,10) over the menu, then the menu closes…
+    await act(async () => { fireEvent.mouseMove(screen.getByRole('listbox', { name: 'Test' }), { clientX: 10, clientY: 10 }); });
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Escape' }); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    // …and reopens: active reseeds to the SELECTED option (Alpha)…
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(highlighted()).toBe(0);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(highlighted()).toBe(1);
+    // …and the pre-close stationary position still guards: Alpha scrolling
+    // under the unmoved cursor at the SAME (10,10) must not steal the
+    // keyboard-active Alpine. (If reopen cleared the seed, this enter would
+    // drag active to Alpha.)
+    await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 10 }); });
+    expect(highlighted()).toBe(1);
+    // Positive control, vertical-only: the same x but a changed y IS a real
+    // pointer move and highlights Alpha.
+    await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 30 }); });
     expect(highlighted()).toBe(0);
   });
 

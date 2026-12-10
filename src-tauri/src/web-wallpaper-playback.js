@@ -9,12 +9,22 @@
   const trackedMedia = new WeakSet();
   const mediaLevels = new WeakMap();
   const routedMedia = new WeakSet();
-  const masterNodes = new Map();
+  // WeakMap so a dropped AudioContext's master is garbage-collectable
+  // (closed contexts are deleted explicitly below); the companion Set of
+  // contexts exists only so the volume/pause sweeps can iterate live ones,
+  // and entries leave it on close.
+  const masterNodes = new WeakMap();
+  const masterContexts = new Set();
   const suspendedContexts = new Set();
   // Open shadow roots wired below, held strongly so `collectAnimations` can
   // walk their animations (a WeakSet cannot be iterated). Bounded by the
-  // page's own shadow roots.
+  // page's own shadow roots, and pruned (below) as soon as a root's host
+  // leaves the document, so removed trees do not accumulate here.
   const wiredShadowRoots = new Set();
+  // ShadowRoot -> its host element, so a root can be pruned when the host is
+  // no longer contained in the document (shadow roots have no
+  // disconnectedCallback of their own).
+  const wiredShadowHosts = new WeakMap();
   let masterVolume = 0;
   let nextId = 0;
   let paused = false;
@@ -124,8 +134,12 @@
           master.gain.value = paused ? 0 : masterVolume;
           connect.call(master, destination);
           masterNodes.set(context, master);
+          masterContexts.add(context);
           context.addEventListener('statechange', () => {
-            if (context.state === 'closed') masterNodes.delete(context);
+            if (context.state === 'closed') {
+              masterNodes.delete(context);
+              masterContexts.delete(context);
+            }
           });
         }
         // A context created or resumed while paused must not sound: suspend it now (the
@@ -167,7 +181,15 @@
     } catch {}
   }
   function syncMasterNodes() {
-    for (const master of masterNodes.values()) master.gain.value = paused ? 0 : masterVolume;
+    for (const context of [...masterContexts]) {
+      if (context.state === 'closed') {
+        masterContexts.delete(context);
+        masterNodes.delete(context);
+        continue;
+      }
+      const master = masterNodes.get(context);
+      if (master) master.gain.value = paused ? 0 : masterVolume;
+    }
   }
   defineHostControl('__truongpaper_set_volume', (token, level) => {
     if (!hostToken || token !== hostToken) return;
@@ -211,7 +233,27 @@
   // content, so also walk every wired (open) shadow root's own animations.
   // Closed roots are unreachable here (no script can hold them except through
   // the `attachShadow` wrap below) — documented residual.
+  // Drops wired roots whose host is no longer in the document (a removed
+  // subtree's animations must stop being walked, and the root must become
+  // collectable). The shared MutationObserver also observes the document,
+  // so it cannot be disconnected wholesale for one root (there is no
+  // per-target unobserve); draining its queued records with takeRecords
+  // keeps removals from being rescanned, and the pruned root is simply no
+  // longer observed-to / walked.
+  function pruneDisconnectedShadowRoots() {
+    for (const root of [...wiredShadowRoots]) {
+      let host = null;
+      try { host = wiredShadowHosts.get(root) ?? root.host ?? null; } catch {}
+      if (host && host.isConnected === false) {
+        wiredShadowRoots.delete(root);
+        wiredShadowHosts.delete(root);
+        try { shadowObserver?.takeRecords(); } catch {}
+      }
+    }
+  }
+
   function collectAnimations() {
+    pruneDisconnectedShadowRoots();
     const all = new Set(document.getAnimations());
     for (const root of wiredShadowRoots) {
       try {
@@ -297,7 +339,21 @@
   function wireShadowRoot(root) {
     if (!root || typeof root.addEventListener !== 'function' || wiredShadowRoots.has(root)) return;
     wiredShadowRoots.add(root);
+    try { wiredShadowHosts.set(root, root.host ?? null); } catch {}
     root.addEventListener('play', onPlay, true);
+    // Animation/transition starts inside a shadow tree do not reliably
+    // compose out to the document listeners above: sweep this root's
+    // animations (pause while paused, current rate otherwise) directly.
+    const onShadowAnimation = () => {
+      if (paused) pauseAnimations();
+      if (rate !== 1) {
+        for (const a of collectAnimations()) {
+          if (a.id !== 'truongpaper-reveal') { try { a.playbackRate = rate; } catch {} }
+        }
+      }
+    };
+    root.addEventListener('animationstart', onShadowAnimation, true);
+    root.addEventListener('transitionrun', onShadowAnimation, true);
     // A document-level observer cannot see insertions inside a shadow tree:
     // observe this root too (its callback rescans recursively, below).
     try { shadowObserver?.observe(root, { childList: true, subtree: true }); } catch {}
@@ -334,7 +390,8 @@
       }
     };
     shadowObserver = new MutationObserver((records) => {
-      for (const record of records) for (const node of record.addedNodes) scanForShadowRoots(node);
+      pruneDisconnectedShadowRoots();
+      for (const record of records) for (const node of record.addedNodes ?? []) scanForShadowRoots(node);
     });
     shadowObserver.observe(document.documentElement, { childList: true, subtree: true });
     // Roots that already existed when this preload ran (no insertion will fire).
@@ -536,7 +593,12 @@
       pausedSincePerf = realPerfNow();
       pausedSinceDate = realDateNow();
       freezeTimers();
-      for (const context of masterNodes.keys()) {
+      for (const context of masterContexts) {
+        if (context.state === 'closed') {
+          masterContexts.delete(context);
+          masterNodes.delete(context);
+          continue;
+        }
         if (context.state === 'running') {
           suspendedContexts.add(context);
           context.suspend().catch(() => {});

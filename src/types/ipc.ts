@@ -51,6 +51,13 @@ export interface PublicCatalogAlbum {
 export interface PhotoStatus {
   filterMode: FilterMode;
   featuredOnly: boolean;
+  /** Raw persisted featured-only preference (unlike the derived `featuredOnly`,
+   *  which the filter mode forces). Optional for back-compat with older backends.
+   *  The backend serializes it camelCase (`featuredOnlyPersisted`); the snake_case
+   *  alias is kept for callers/tests addressing the persisted field by its
+   *  backend name. The store passes the status through unchanged either way. */
+  featuredOnlyPersisted?: boolean;
+  featured_only_persisted?: boolean;
   unusedQueue: PhotoItem[];
   favoritePhotos: PhotoItem[];
   currentPhotoByMonitor: Record<string, PhotoItem | null>;

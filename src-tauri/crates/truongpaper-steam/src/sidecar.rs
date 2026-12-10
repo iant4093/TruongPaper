@@ -574,8 +574,8 @@ fn descendants_from_map(
 /// `children` only under its *current* parent would otherwise be killed on a stale
 /// parent link after pid reuse.
 #[cfg(windows)]
-fn sidecar_descendant_pids(root: u32) -> Vec<DescendantPid> {
-    windows_descendant_snapshot(root, false)
+fn sidecar_descendant_pids(root: u32, force_fresh: bool) -> Vec<DescendantPid> {
+    windows_descendant_snapshot(root, force_fresh)
 }
 
 /// Bounded CIM listing: spawns PowerShell with a hard timeout (a hung CIM/WMI call
@@ -974,10 +974,11 @@ fn unix_group_members(_pgid: u32) -> Vec<DescendantPid> {
 /// orphans reparent to init the moment the leader is reaped and their parent link
 /// to it is lost).
 #[cfg(any(unix, windows))]
-fn descendant_snapshot(root: u32) -> Vec<DescendantPid> {
+fn descendant_snapshot(root: u32, force_fresh: bool) -> Vec<DescendantPid> {
+    let _ = force_fresh; // Unix snapshots are never cached; only Windows uses it.
     #[cfg(windows)]
     {
-        sidecar_descendant_pids(root)
+        sidecar_descendant_pids(root, force_fresh)
     }
     #[cfg(unix)]
     {
@@ -1097,6 +1098,14 @@ fn kill_process_group(
                     "skipping sidecar descendant {descendant}: creation stamp changed (pid recycled or process gone)"
                 );
                 continue;
+            }
+            // Deadline recheck AFTER stamp verification (which itself takes
+            // time): no signal may be spawned past the shared budget.
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    "sidecar tree kill exceeded its shared budget; skipping remaining descendants"
+                );
+                break;
             }
             if let Err(err) = std::process::Command::new("kill")
                 .arg("-KILL")
@@ -1228,6 +1237,15 @@ fn kill_process_group(
                 );
                     continue;
                 }
+                // Deadline recheck after verification, immediately before
+                // spawning the kill (the CIM re-verification above can
+                // itself take seconds).
+                if over_budget() {
+                    tracing::warn!(
+                        "sidecar tree kill exceeded its budget; skipping remaining descendants"
+                    );
+                    break;
+                }
                 if let Err(err) = std::process::Command::new("taskkill")
                     .args(["/PID", &descendant.to_string(), "/F"])
                     .status()
@@ -1243,27 +1261,60 @@ fn kill_process_group(
                     .is_some_and(|stamp| !stamp.is_empty() && windows_stamp_verified(t, stamp))
             });
             if let Some(target) = target {
-                if !root_verified {
+                if root_verified {
+                    if over_budget() {
+                        tracing::warn!(
+                            "sidecar tree kill exceeded its budget; skipping root taskkill /T"
+                        );
+                    } else {
+                        match std::process::Command::new("taskkill")
+                            .args(["/PID", &target.to_string(), "/T", "/F"])
+                            .status()
+                        {
+                            Ok(status) if status.success() => {}
+                            Ok(status) => {
+                                tracing::warn!("sidecar taskkill exited with {status}");
+                            }
+                            Err(err) => {
+                                tracing::warn!("could not run taskkill for sidecar: {err}");
+                            }
+                        }
+                    }
+                } else if pid == Some(target) && pgid == Some(target) {
+                    // Missing-stamp abort/Drop path: no `/T` without a verified
+                    // spawn stamp (the tree walk could hit a recycled pid's
+                    // tree), but the leader pid captured at spawn IS the
+                    // caller-verified identity when the guard was armed (our
+                    // unreaped child — the pid cannot have been recycled yet,
+                    // even if stamp capture failed right after spawn). Kill
+                    // that single pid only (no `/T`); descendants were already
+                    // addressed individually above.
+                    if over_budget() {
+                        tracing::warn!(
+                            "sidecar tree kill exceeded its budget; skipping single-pid leader taskkill for {target}"
+                        );
+                    } else {
+                        match std::process::Command::new("taskkill")
+                            .args(["/PID", &target.to_string(), "/F"])
+                            .status()
+                        {
+                            Ok(status) if status.success() => {}
+                            Ok(status) => {
+                                tracing::warn!(
+                                    "sidecar single-pid leader taskkill exited with {status}"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "could not run single-pid leader taskkill for sidecar: {err}"
+                                );
+                            }
+                        }
+                    }
+                } else {
                     tracing::warn!(
                 "skipping sidecar root taskkill /T for {target}: leader creation stamp unverified"
             );
-                } else if over_budget() {
-                    tracing::warn!(
-                        "sidecar tree kill exceeded its budget; skipping root taskkill /T"
-                    );
-                } else {
-                    match std::process::Command::new("taskkill")
-                        .args(["/PID", &target.to_string(), "/T", "/F"])
-                        .status()
-                    {
-                        Ok(status) if status.success() => {}
-                        Ok(status) => {
-                            tracing::warn!("sidecar taskkill exited with {status}");
-                        }
-                        Err(err) => {
-                            tracing::warn!("could not run taskkill for sidecar: {err}");
-                        }
-                    }
                 }
             }
             // Re-snapshot after the leader kill (cache bypassed): descendants spawned
@@ -1305,6 +1356,12 @@ fn kill_process_group(
                     "skipping post-kill sidecar descendant {descendant}: fresh CIM re-verification failed"
                 );
                     continue;
+                }
+                if over_budget() {
+                    tracing::warn!(
+                        "sidecar tree kill exceeded its budget; skipping post-kill descendants"
+                    );
+                    break;
                 }
                 if let Err(err) = std::process::Command::new("taskkill")
                     .args(["/PID", &descendant.to_string(), "/F"])
@@ -1519,7 +1576,9 @@ where
     // the pin keeps the streams/wait futures valid across ticks.
     #[cfg(any(unix, windows))]
     if let Some(root) = root_pid {
-        if let Ok(snapshot) = tokio::task::spawn_blocking(move || descendant_snapshot(root)).await {
+        if let Ok(snapshot) =
+            tokio::task::spawn_blocking(move || descendant_snapshot(root, false)).await
+        {
             for (pid, stamp) in snapshot {
                 upsert_descendant(&mut abort_guard.descendants, pid, stamp);
             }
@@ -1541,7 +1600,7 @@ where
                 #[cfg(any(unix, windows))]
                 if let Some(root) = root_pid {
                     if let Ok(snapshot) =
-                        tokio::task::spawn_blocking(move || descendant_snapshot(root)).await
+                        tokio::task::spawn_blocking(move || descendant_snapshot(root, false)).await
                     {
                         for (pid, stamp) in snapshot {
                             upsert_descendant(&mut abort_guard.descendants, pid, stamp);
@@ -1554,11 +1613,16 @@ where
                 // Periodic pre-reap snapshot, THEN the exit check: `try_wait` is
                 // what reaps the leader, so the snapshot taken just above always
                 // precedes the reap on this path (parent links intact), and its
-                // union is what the kill below uses.
+                // union is what the kill below uses. Forced FRESH on Windows
+                // (bypassing the 2-second snapshot cache): this is the last
+                // snapshot before the reap, and a cached listing could miss a
+                // grandchild spawned just before the leader exited.
                 #[cfg(any(unix, windows))]
                 if let Some(root) = root_pid {
-                    if let Ok(snapshot) =
-                        tokio::task::spawn_blocking(move || descendant_snapshot(root)).await
+                    if let Ok(snapshot) = tokio::task::spawn_blocking(move || {
+                        descendant_snapshot(root, true)
+                    })
+                    .await
                     {
                         for (pid, stamp) in snapshot {
                             upsert_descendant(&mut abort_guard.descendants, pid, stamp);
@@ -1602,29 +1666,45 @@ where
                                     // tree). On Unix only refresh already-known
                                     // (pid, stamp) pairs here; on Windows CIM keeps
                                     // the dead leader's pid as parent, so orphans
-                                    // are still findable — accept only candidates
-                                    // created at/after the leader.
+                                    // are still findable — but a FRESH candidate
+                                    // merges only with root-absent proof (the
+                                    // root pid is entirely absent from a fresh
+                                    // CIM listing, so it cannot have been
+                                    // recycled into a new tree whose orphans
+                                    // carry the same parent pid) AND a known
+                                    // non-empty spawn stamp the candidate was
+                                    // created at/after. With no spawn stamp,
+                                    // only pre-reap accumulated descendants
+                                    // merge — never fresh candidates.
                                     #[cfg(any(unix, windows))]
                                     if let Some(root) = root_pid {
-                                        if let Ok(snapshot) = tokio::task::spawn_blocking(
-                                            move || descendant_snapshot(root),
-                                        )
-                                        .await
-                                        {
+                                        let proof = tokio::task::spawn_blocking(move || {
+                                            let snapshot = descendant_snapshot(root, false);
+                                            #[cfg(windows)]
+                                            let root_absent = {
+                                                let rows = windows_process_rows();
+                                                !rows.is_empty()
+                                                    && rows.iter().all(|(p, _, _)| *p != root)
+                                            };
+                                            #[cfg(not(windows))]
+                                            let root_absent = false;
+                                            (snapshot, root_absent)
+                                        })
+                                        .await;
+                                        if let Ok((snapshot, root_absent)) = proof {
                                             for (pid, stamp) in snapshot {
-                                                let accept = if cfg!(windows) {
-                                                    abort_guard
-                                                        .leader_stamp
-                                                        .as_deref()
-                                                        .is_none_or(|ls| {
-                                                            ls.is_empty()
-                                                                || stamp.as_str() >= ls
-                                                        })
-                                                } else {
-                                                    abort_guard.descendants.iter().any(|(d, s)| {
-                                                        *d == pid && *s == stamp
-                                                    })
-                                                };
+                                                let known = abort_guard
+                                                    .descendants
+                                                    .iter()
+                                                    .any(|(d, s)| *d == pid && *s == stamp);
+                                                let stamp_ok = abort_guard
+                                                    .leader_stamp
+                                                    .as_deref()
+                                                    .is_some_and(|ls| {
+                                                        !ls.is_empty() && stamp.as_str() >= ls
+                                                    });
+                                                let accept =
+                                                    known || (root_absent && stamp_ok);
                                                 if accept {
                                                     upsert_descendant(
                                                         &mut abort_guard.descendants,
@@ -1857,7 +1937,7 @@ pub async fn run_depot_downloader_sidecar(
             #[cfg(any(unix, windows))]
             if let Some(root) = pgid {
                 if let Ok(snapshot) =
-                    tokio::task::spawn_blocking(move || descendant_snapshot(root)).await
+                    tokio::task::spawn_blocking(move || descendant_snapshot(root, false)).await
                 {
                     for (pid, stamp) in snapshot {
                         upsert_descendant(&mut union, pid, stamp);

@@ -17,7 +17,9 @@ parking_lot.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows.workspace = true
+# `Win32_System_SystemInformation` for `GetSystemTimeAsFileTime` (`memory.rs`):
+# not in the workspace feature list, so name it here (features union).
+windows = { workspace = true, features = ["Win32_System_SystemInformation"] }
 # `#[windows_core::implement]` (the IMFMediaEngineNotify callback) expands to `::windows_core` paths.
 windows-core = "0.62"
 

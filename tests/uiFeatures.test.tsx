@@ -476,6 +476,15 @@ describe('Settings: backup & restore', () => {
       // even when an assertion above failed — cancelling whatever starts.
       await act(async () => {
         await Promise.all(downloads.map((id) => useAppStore.getState().cancelWorkshopDownload(id)));
+        // A download that COMPLETED before the cancel landed is now a
+        // library item in the shared backend: delete those completed ids
+        // (found in the BACKEND list, awaited) so the sample library keeps
+        // its original contents for later tests. Each delete is guarded so
+        // one failure cannot skip the others.
+        const listed = await invoke<Array<{ wallpaperId: string; workshopId?: string }>>('library_list_wallpapers');
+        for (const wallpaper of listed.filter((w) => w.workshopId && downloads.includes(w.workshopId))) {
+          try { await useAppStore.getState().deleteWallpaper(wallpaper.wallpaperId); } catch { /* keep deleting the rest */ }
+        }
       });
     }
   });
@@ -549,6 +558,14 @@ describe('offline mode', () => {
     await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Retry now' })); });
     expect(retry).toHaveBeenCalledTimes(1);
     await goto('Photography', /^Ian Truong Photography$/);
+    // Re-seed AFTER the view mount settles: a status landing from the
+    // shared backend (e.g. a refill scheduled by an earlier test) is
+    // legitimately fresher than the seed above and overwrites it, so the
+    // offline precondition is installed here, at the point of assertion
+    // (the same pattern the remove-album test below uses for its load).
+    await act(async () => {
+      useAppStore.setState({ photoStatus: { ...useAppStore.getState().photoStatus!, offline: true } });
+    });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
     expect(retry).toHaveBeenCalledTimes(2);
   });
@@ -578,14 +595,26 @@ describe('Photography page', () => {
     expect(screen.queryByText(/API requests/)).toBeNull();
     const bytesBefore = useAppStore.getState().photoStatus!.cachedBytes;
     expect(bytesBefore).toBeGreaterThan(0);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
-    expect(useAppStore.getState().photoStatus!.cachedBytes).toBe(bytesBefore);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear cache' })); });
-    expect(await screen.findByText('Cache cleared')).toBeTruthy();
-    // Only favorites and the photos on screen stay cached.
-    expect(useAppStore.getState().photoStatus!.cachedBytes).toBeLessThan(bytesBefore);
+    let clearedBytes = bytesBefore;
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+      expect(useAppStore.getState().photoStatus!.cachedBytes).toBe(bytesBefore);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Clear cache/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Clear cache' })); });
+      expect(await screen.findByText('Cache cleared')).toBeTruthy();
+      // Only favorites and the photos on screen stay cached.
+      clearedBytes = useAppStore.getState().photoStatus!.cachedBytes;
+      expect(clearedBytes).toBeLessThan(bytesBefore);
+    } finally {
+      // Restore the shared backend's cache for later tests: trigger a refill
+      // and wait until cached bytes have actually grown back past the
+      // cleared level (the refill lands on the mock's timer + status event).
+      try {
+        await act(async () => { await useAppStore.getState().triggerPhotoRefill(); });
+        await waitFor(() => expect(useAppStore.getState().photoStatus!.cachedBytes).toBeGreaterThan(clearedBytes), { timeout: 5000 });
+      } catch { /* refill is best-effort cleanup; the asserts above already ran */ }
+    }
   });
 
   it('confirms before removing a saved album', async () => {
@@ -734,8 +763,19 @@ describe('Workshop page', () => {
       await act(async () => { await useAppStore.getState().cancelWorkshopDownload(RETRY_ID).catch(() => false); });
       useAppStore.setState({ downloadWorkshopItem: realDownload });
       // If it completed, remove the downloaded sample from the shared backend.
-      const added = useAppStore.getState().wallpapers.find((w) => w.workshopId === RETRY_ID);
-      if (added) await act(async () => { await useAppStore.getState().deleteWallpaper(added.wallpaperId); });
+      // Find it in the BACKEND list first (the local store may lag the
+      // completion landing or have been reset), falling back to the local
+      // store; the delete itself is guarded so cleanup cannot throw.
+      let addedId: string | undefined;
+      try {
+        const listed = await invoke<Array<{ wallpaperId: string; workshopId?: string }>>('library_list_wallpapers');
+        addedId = listed.find((w) => w.workshopId === RETRY_ID)?.wallpaperId;
+      } catch { /* fall through to the local store lookup */ }
+      addedId ??= useAppStore.getState().wallpapers.find((w) => w.workshopId === RETRY_ID)?.wallpaperId;
+      if (addedId) {
+        const idToDelete = addedId;
+        try { await act(async () => { await useAppStore.getState().deleteWallpaper(idToDelete); }); } catch { /* guarded cleanup */ }
+      }
     }
     await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;
@@ -917,10 +957,13 @@ describe('playlist form', () => {
       expect(screen.getByRole('combobox', { name: 'Playlist effect length' })).toBeTruthy();
       const before = useAppStore.getState().playlists.length;
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
+      // Capture the created id IMMEDIATELY after the save lands, before any
+      // assertion below can throw — otherwise finally has no id to delete
+      // and the created playlist leaks into the shared backend.
       const saved = useAppStore.getState().playlists;
+      createdId = saved.find((p) => p.name === 'New playlist')?.playlistId;
       expect(saved.length).toBe(before + 1);
       const created = saved.find((p) => p.name === 'New playlist')!;
-      createdId = created.playlistId;
       expect(created.transition?.type).toBe('crossfade');
       expect(created.items.some((i) => i.kind === 'workshop')).toBe(true);
     } finally {

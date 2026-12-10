@@ -580,6 +580,7 @@ fn model_texture_paths(vfs: &WeVirtualFileSystem, mdl_path: &str) -> Vec<String>
     [0usize, 2]
         .iter()
         .filter_map(|&slot| pass.textures.get(slot).and_then(|t| t.as_deref()))
+        .map(|name| name.trim())
         .filter(|name| !name.is_empty() && parse_layer_composite(name).is_none())
         .map(material_texture_path)
         .collect()
@@ -787,20 +788,31 @@ fn vs_main(v: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(src_tex, src_sampler, in.uv) * u.color;
+    // Like the particle shader: clamp the product to the f16 range and
+    // select NaN components to 0 instead of storing inf/NaN into the target.
+    let product = textureSample(src_tex, src_sampler, in.uv) * u.color;
+    let rgb_clamped = clamp(product.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let rgb = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
+    let a = select(clamp(product.a, 0.0, 1.0), 0.0, product.a != product.a);
+    return vec4<f32>(rgb, a);
 }
 
 @fragment
 fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     let src = textureSample(src_tex, src_sampler, in.uv);
     let dst = textureLoad(scene_backdrop, vec2<i32>(in.position.xy), 0);
-    let alpha = clamp(src.a, 0.0, 1.0);
+    // NaN alpha is fully transparent (clamp alone propagates NaN).
+    let alpha = select(clamp(src.a, 0.0, 1.0), 0.0, src.a != src.a);
     // Sanitise the backdrop before any blend maths: a non-finite HDR
     // backdrop pixel (inf/NaN in the half-float scene) would poison every
     // mode branch and the final mix even at alpha 0.
     let b_clamped = clamp(dst.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
     let b = select(vec3<f32>(0.0), b_clamped, b_clamped == b_clamped);
-    let l = src.rgb;
+    // The source layer colour is sanitised exactly like the backdrop: an
+    // inf/NaN source pixel would otherwise poison every blend mode (and a
+    // huge finite source overflows the f16 store on the modes below).
+    let l_clamped = clamp(src.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let l = select(vec3<f32>(0.0), l_clamped, l_clamped == l_clamped);
     let mode = i32(u.color.x + 0.5);
     var rgb = l;
     switch mode {
@@ -828,8 +840,10 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     // (and the other arithmetic modes) on HDR backdrops overflow f32
     // intermediates (e.g. burn's division by ~0, overlay's 2*b*l) and would
     // store infinity into the half-float scene target.
-    rgb = clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-    return vec4(mix(b, rgb, alpha), dst.a);
+    let rgb_clamped = clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let rgb_safe = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
+    let dst_a = select(0.0, dst.a, dst.a == dst.a);
+    return vec4(mix(b, rgb_safe, alpha), dst_a);
 }
 "#;
 
@@ -954,6 +968,9 @@ struct GpuTarget {
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
+    /// Stable identity of `texture` for the model depth cache, assigned
+    /// once at creation (never reused, survives the struct moving).
+    depth_identity: usize,
 }
 
 struct GpuTexture {
@@ -1481,12 +1498,16 @@ fn create_target(
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    static NEXT_DEPTH_IDENTITY: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(1);
+    let depth_identity = NEXT_DEPTH_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     GpuTarget {
         texture,
         view,
         width,
         height,
         format,
+        depth_identity,
     }
 }
 
@@ -1649,7 +1670,7 @@ fn scene_texture_paths(vfs: &WeVirtualFileSystem, graph: &SceneGraph) -> Vec<Str
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut add = |p: &str| {
-        if !p.is_empty() && !p.starts_with("_rt_") && seen.insert(p.to_string()) {
+        if !p.trim().is_empty() && !p.starts_with("_rt_") && seen.insert(p.to_string()) {
             out.push(p.to_string());
         }
     };
@@ -1676,7 +1697,12 @@ fn scene_texture_paths(vfs: &WeVirtualFileSystem, graph: &SceneGraph) -> Vec<Str
                             continue;
                         }
                         if let Some(Some(t)) = pass.textures.get(slot) {
-                            add(&material_texture_path(t));
+                            // Whitespace-only slots are no texture (the
+                            // model-path filter): they must not become a
+                            // bogus `materials/.tex` predecode entry.
+                            if !t.trim().is_empty() {
+                                add(&material_texture_path(t));
+                            }
                         }
                     }
                 }
@@ -1772,9 +1798,130 @@ fn tex_payload_is_mp4(payload: &[u8]) -> bool {
 /// Largest track dimensions from MP4 `tkhd` boxes in the bounded head of the
 /// payload (width/height are the box's trailing 16.16 fixed-point fields).
 /// `(0, 0)` when no usable `tkhd` is found.
+///
+/// A byte scan for `tkhd` anywhere (the old probe) also matches the four
+/// bytes inside `mdat` video data, where a preceding size field and trailing
+/// words can fabricate a huge track and win the largest-area pick. The
+/// structural parse below therefore walks top-level boxes and only trusts
+/// `tkhd` boxes inside a `moov`/`trak` when a `moov` is present in the head;
+/// the byte scan remains as a fallback for truncated/faststart-less files,
+/// returning the *first* plausible candidate (box fits the scanned length,
+/// dimensions sane) rather than the largest fabrication.
 fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
     let scan = &data[..data.len().min(PROBE_HEAD_BYTES)];
+    let word = |at: usize| -> Option<u32> {
+        scan.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    // Box header at `pos` within `end`: (box_end, type, payload_start).
+    // Handles 64-bit large sizes and size-0 (to parent end) boxes.
+    let read_box = |pos: usize, end: usize| -> Option<(usize, [u8; 4], usize)> {
+        if pos + 8 > end {
+            return None;
+        }
+        let size32 = word(pos)?;
+        let ty = [scan[pos + 4], scan[pos + 5], scan[pos + 6], scan[pos + 7]];
+        let (box_end, payload) = if size32 == 1 {
+            if pos + 16 > end {
+                return None;
+            }
+            let hi = word(pos + 8)? as u64;
+            let lo = word(pos + 12)? as u64;
+            let large = (hi << 32) | lo;
+            if large < 16 || large > (end - pos) as u64 {
+                return None;
+            }
+            (pos + large as usize, pos + 16)
+        } else if size32 == 0 {
+            (end, pos + 8)
+        } else {
+            let size = size32 as usize;
+            if size < 8 || size > end - pos {
+                return None;
+            }
+            (pos + size, pos + 8)
+        };
+        Some((box_end, ty, payload))
+    };
+    let tkhd_dims = |box_start: usize, box_end: usize| -> Option<(i32, i32)> {
+        if box_end < box_start + 16 || box_end - 8 < box_start {
+            return None;
+        }
+        let w = (word(box_end - 8)? >> 16) as i32;
+        let h = (word(box_end - 4)? >> 16) as i32;
+        (w > 0 && h > 0).then_some((w, h))
+    };
+    // Structural walk: top-level boxes, then `moov` (and nested containers)
+    // looking for `tkhd` as a direct `trak` descendant. Bounded depth/count.
     let (mut best, mut area) = ((0i32, 0i32), 0u64);
+    let mut moov_ranges: Vec<(usize, usize)> = Vec::new();
+    {
+        let mut pos = 0usize;
+        while let Some((box_end, ty, payload)) = read_box(pos, scan.len()) {
+            if &ty == b"moov" {
+                moov_ranges.push((payload, box_end));
+            }
+            if box_end <= pos {
+                break;
+            }
+            pos = box_end;
+        }
+    }
+    let mut visited = 0usize;
+    let mut stack: Vec<(usize, usize, bool, usize)> = moov_ranges
+        .into_iter()
+        .map(|(a, b)| (a, b, false, 0))
+        .collect();
+    while let Some((start, end, in_trak, depth)) = stack.pop() {
+        if depth > 6 {
+            continue;
+        }
+        let mut pos = start;
+        while let Some((box_end, ty, payload)) = read_box(pos, end) {
+            visited += 1;
+            if visited > 10_000 {
+                break;
+            }
+            if &ty == b"tkhd" && in_trak {
+                if let Some((w, h)) = tkhd_dims(pos, box_end) {
+                    let a = w as u64 * h as u64;
+                    if a > area {
+                        area = a;
+                        best = (w.min(16384), h.min(16384));
+                    }
+                }
+            } else if matches!(
+                &ty,
+                b"moov"
+                    | b"trak"
+                    | b"mdia"
+                    | b"minf"
+                    | b"stbl"
+                    | b"edts"
+                    | b"udta"
+                    | b"sinf"
+                    | b"schi"
+                    | b"mvex"
+                    | b"moof"
+                    | b"traf"
+            ) {
+                stack.push((payload, box_end, in_trak || &ty == b"trak", depth + 1));
+            }
+            if box_end <= pos {
+                break;
+            }
+            pos = box_end;
+        }
+        if visited > 10_000 {
+            break;
+        }
+    }
+    if area > 0 {
+        return best;
+    }
+    // Fallback byte scan: first plausible `tkhd` (box size sane against the
+    // scanned length, dimensions within the container caps), never the
+    // largest-area fabrication an `mdat` pattern could produce.
     let mut from = 0usize;
     while from + 4 <= scan.len() {
         let Some(rel) = scan[from..]
@@ -1789,31 +1936,20 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
             continue;
         }
         let box_start = idx - 4;
-        let size = u32::from_be_bytes([
-            scan[box_start],
-            scan[box_start + 1],
-            scan[box_start + 2],
-            scan[box_start + 3],
-        ]) as usize;
+        let Some(size) = word(box_start).map(|v| v as usize) else {
+            continue;
+        };
         // `size` 1 = 64-bit large size, 0 = to EOF: neither is a plain tkhd.
-        if size < 8 || box_start + size > scan.len() {
+        if size < 16 || box_start + size > scan.len() {
             continue;
         }
-        let end = box_start + size;
-        let word =
-            |at: usize| u32::from_be_bytes([scan[at], scan[at + 1], scan[at + 2], scan[at + 3]]);
-        let (w, h) = ((word(end - 8) >> 16) as i32, (word(end - 4) >> 16) as i32);
-        if w > 0 && h > 0 {
-            let a = w as u64 * h as u64;
-            if a > area {
-                area = a;
-                // Cap like the container-image probe (16384 a side): a bogus
-                // tkhd size must not inflate the reserve past every other dim.
-                best = (w.min(16384), h.min(16384));
+        if let Some((w, h)) = tkhd_dims(box_start, box_start + size) {
+            if w <= 16384 && h <= 16384 {
+                return (w, h);
             }
         }
     }
-    best
+    (0, 0)
 }
 
 /// Dimensions of an embedded container image from its header only (PNG IHDR,
@@ -2097,18 +2233,26 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
         .unwrap_or(0);
         if w > 0 && h > 0 {
             // The marched all-mips total (every image/mip header) is a floor too:
-            // the decode allocates the whole chain, not just mip 0.
+            // the decode allocates the whole chain, not just mip 0. The total
+            // uncompressed payload bytes floor every branch (not only MP4):
+            // a header claiming small dims over a large payload under-reserves.
             return w
                 .saturating_mul(h)
                 .saturating_mul(4)
                 .max(decompressed)
-                .max(dims.mip_total_bytes);
+                .max(dims.mip_total_bytes)
+                .max(dims.payload_total_bytes);
         }
         if decompressed > 0 {
-            return decompressed.max(dims.mip_total_bytes);
+            return decompressed
+                .max(dims.mip_total_bytes)
+                .max(dims.payload_total_bytes);
         }
         if dims.mip_total_bytes > 0 {
-            return dims.mip_total_bytes;
+            return dims.mip_total_bytes.max(dims.payload_total_bytes);
+        }
+        if dims.payload_total_bytes > 0 {
+            return dims.payload_total_bytes;
         }
     }
     (bytes.len() as u64).saturating_mul(4)
@@ -2307,33 +2451,68 @@ const MAX_IMAGE_DIMENSION: u32 = 16384;
 const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
 
 /// WebP decoder-retained buffers beyond the native+RGBA peak, mirroring
-/// `truongpaper_we_formats::binary::sniff_webp_retained`: animated WebP keeps a
-/// full RGBA canvas plus the current frame (≈ +2×RGBA), lossy+alpha keeps YUV
-/// planes plus an alpha plane (≈ +RGBA/2). The `image` WebP decoder retains
-/// these beside the returned buffer, so the plain peak check undercounts them.
+/// `truongpaper_we_formats::binary::sniff_webp_retained` (round-8 formula):
+/// first VP8X only; animated keeps canvas+frame (+2×RGBA); lossy VP8 keeps
+/// YUV planes (+3/8×RGBA); a lossless ALPH chunk holds a 4B/px temp plus the
+/// 1B/px green plane (+5/4×RGBA), raw ALPH only the plane (+1/4×RGBA). The
+/// `image` WebP decoder retains these beside the returned buffer, so the
+/// plain peak check undercounts them.
 fn webp_retained_extra(bytes: &[u8], rgba_bytes: u64) -> u64 {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return 0;
     }
-    let (mut animated, mut alpha_flag, mut has_vp8, mut has_alph) = (false, false, false, false);
+    let (mut animated, mut has_vp8, mut has_vp8l, mut has_alph, mut alph_lossless) =
+        (false, false, false, false, false);
+    let mut seen_vp8x = false;
+    let mut seen_first_anmf = false;
+    let read_size = |at: usize| -> usize {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+    };
+    let alph_is_lossless = |payload: usize, size: usize| -> bool {
+        size >= 1 && bytes.get(payload).is_some_and(|b| b & 0b11 == 1)
+    };
     let mut offset = 12usize;
     while offset.saturating_add(8) <= bytes.len() {
         let fourcc = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]) as usize;
+        let size = read_size(offset + 4);
         let payload = offset + 8;
         match fourcc {
-            b"VP8X" if size >= 1 && payload < bytes.len() => {
-                let flags = bytes[payload];
-                animated = flags & 0x02 != 0;
-                alpha_flag = flags & 0x10 != 0;
+            b"VP8X" if !seen_vp8x && size >= 1 && payload < bytes.len() => {
+                seen_vp8x = true;
+                animated = bytes[payload] & 0x02 != 0;
             }
             b"VP8 " => has_vp8 = true,
-            b"ALPH" => has_alph = true,
+            b"VP8L" => has_vp8l = true,
+            b"ALPH" => {
+                has_alph = true;
+                alph_lossless = alph_is_lossless(payload, size);
+            }
+            b"ANMF" if !seen_first_anmf && size > 16 => {
+                seen_first_anmf = true;
+                let frame_end = payload.saturating_add(size).min(bytes.len());
+                let mut sub = payload.saturating_add(16);
+                for _ in 0..2 {
+                    if sub.saturating_add(8) > frame_end {
+                        break;
+                    }
+                    let sub_fourcc = &bytes[sub..sub + 4];
+                    let sub_size = read_size(sub + 4);
+                    let sub_payload = sub + 8;
+                    match sub_fourcc {
+                        b"VP8 " => has_vp8 = true,
+                        b"VP8L" => has_vp8l = true,
+                        b"ALPH" => {
+                            has_alph = true;
+                            alph_lossless = alph_is_lossless(sub_payload, sub_size);
+                        }
+                        _ => {}
+                    }
+                    sub = sub
+                        .saturating_add(8)
+                        .saturating_add(sub_size)
+                        .saturating_add(sub_size & 1);
+                }
+            }
             _ => {}
         }
         offset = offset
@@ -2341,13 +2520,22 @@ fn webp_retained_extra(bytes: &[u8], rgba_bytes: u64) -> u64 {
             .saturating_add(size)
             .saturating_add(size & 1);
     }
+    let lossy = has_vp8 && !has_vp8l;
+    let mut extra = 0u64;
     if animated {
-        rgba_bytes.saturating_mul(2)
-    } else if has_vp8 && (has_alph || alpha_flag) {
-        rgba_bytes / 2
-    } else {
-        0
+        extra = extra.saturating_add(rgba_bytes.saturating_mul(2));
     }
+    if lossy {
+        extra = extra.saturating_add(rgba_bytes * 3 / 8);
+    }
+    if lossy && has_alph {
+        extra = extra.saturating_add(if alph_lossless {
+            rgba_bytes * 5 / 4
+        } else {
+            rgba_bytes / 4
+        });
+    }
+    extra
 }
 
 /// Decodes a container image with size limits, so a tiny file cannot expand into gigabytes.
@@ -2416,14 +2604,22 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
         // `.tex` header fields can disagree with the track's own `tkhd`
         // size, and the header-only pick under-sized the placeholder then.
         let probe = parse_tex_header_dims(bytes);
-        let payload_pick = |probe_dim: Option<i32>| match probe_dim {
-            Some(v) if v > 0 => (v as u32).clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION),
-            _ => 0,
-        };
-        let width = pick(h_.image_width as u32, h_.texture_width as u32)
-            .max(payload_pick(probe.as_ref().map(|d| d.payload_width)));
-        let height = pick(h_.image_height as u32, h_.texture_height as u32)
-            .max(payload_pick(probe.as_ref().map(|d| d.payload_height)));
+        let payload_dims = probe.as_ref().and_then(|d| {
+            (d.payload_width > 0 && d.payload_height > 0).then_some((
+                (d.payload_width as u32).clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION),
+                (d.payload_height as u32).clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION),
+            ))
+        });
+        // Prefer the track's own (tkhd) dimensions as a single source pair:
+        // taking the per-axis max of header and track dims hybridises two
+        // aspects (e.g. a 4:3 header over a 16:9 track) into a placeholder
+        // aspect neither source declares.
+        let (width, height) = payload_dims.unwrap_or_else(|| {
+            (
+                pick(h_.image_width as u32, h_.texture_width as u32),
+                pick(h_.image_height as u32, h_.texture_height as u32),
+            )
+        });
         return Ok(TexDecode::EmbeddedVideo {
             width,
             height,
@@ -3975,9 +4171,9 @@ impl SceneRenderer {
                 .textures
                 .get(slot)
                 .and_then(|t| t.as_deref())
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
             {
-                if let Some(id) = parse_layer_composite(name) {
+                if let Some(id) = parse_layer_composite(name.trim()) {
                     slot_outputs[i] = Some(id);
                     continue;
                 }
@@ -5416,12 +5612,13 @@ impl SceneRenderer {
                     return;
                 }
                 self.mark_drawn(dest);
-                res.draw_sized(
+                res.draw_sized_with_color_identity(
                     device,
                     queue,
                     encoder,
                     &dest.view,
                     (dest.width, dest.height),
+                    dest.depth_identity,
                     model,
                     &ModelFrame {
                         mvp: matrices.model_view_projection,
@@ -6300,6 +6497,36 @@ mod hostile_size_tests {
         png.extend([8, 6, 0, 0, 0]);
         png.extend([0, 0, 0, 0]);
         assert!(decode_container_image(&png).is_err());
+    }
+
+    #[test]
+    fn mp4_dims_prefer_moov_tkhd_over_mdat_bytes() {
+        let bx = |ty: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            v.extend(ty.iter().copied());
+            v.extend(payload.iter().copied());
+            v
+        };
+        let tkhd = |w: u32, h: u32| -> Vec<u8> {
+            let mut payload = vec![0u8; 84];
+            payload[76..80].copy_from_slice(&((w << 16) as u32).to_be_bytes());
+            payload[80..84].copy_from_slice(&((h << 16) as u32).to_be_bytes());
+            // payload is 84 bytes; trailing dims are its last 8 bytes.
+            bx(b"tkhd", &payload)
+        };
+        let ftyp = bx(b"ftyp", b"isom\0\0\0\0");
+        // A fabricated tkhd pattern inside mdat data must not win.
+        let mut data = ftyp.clone();
+        data.extend(bx(b"mdat", &tkhd(16000, 16000)));
+        let trak = bx(b"trak", &tkhd(1920, 1080));
+        data.extend(bx(b"moov", &trak));
+        assert_eq!(mp4_track_dims(&data), (1920, 1080));
+        // Without a moov, the fallback returns the first plausible tkhd,
+        // not the largest-area fabrication later in the data.
+        let mut data = ftyp;
+        data.extend(tkhd(640, 480));
+        data.extend(tkhd(16000, 16000));
+        assert_eq!(mp4_track_dims(&data), (640, 480));
     }
 }
 

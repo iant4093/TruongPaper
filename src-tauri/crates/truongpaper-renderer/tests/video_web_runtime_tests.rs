@@ -618,6 +618,12 @@ fn reserved_video_host_fold_covers_dotted_i_and_83_aliases() {
     assert!(!is_reserved_video_host_path("__VIDE~X.HTM"));
     assert!(!is_reserved_video_host_path("__VIDE~1.PNG"));
     assert!(!is_reserved_video_host_path("__VIDE~1HTM"));
+    // Shorter truncated-stem spellings the VFS also resolves to the builtin.
+    assert!(is_reserved_video_host_path("__VID~1.HTM"));
+    assert!(is_reserved_video_host_path("__vi~2.html"));
+    // Decoded paths are trimmed before the predicate (VFS sanitize trim).
+    assert!(is_reserved_video_host_path("  /__video_host__.html  "));
+    assert!(is_reserved_video_host_path("%20__video_host__.html%20"));
 }
 
 #[test]
@@ -638,4 +644,14 @@ fn loop_clock_survives_overflow_and_poisoned_positions() {
     let mut tiny = VideoLoopClock::new(5e-324);
     assert_eq!(tiny.advance(1.0, 1.0), u32::MAX);
     assert!(tiny.position_secs.is_finite());
+    // A finite preset position at/past the duration wraps on the paused
+    // sanitize path too, instead of sitting past the loop boundary.
+    let mut preset = VideoLoopClock::new(10.0);
+    preset.paused = true;
+    preset.position_secs = 25.0;
+    assert_eq!(preset.advance(1.0, 1.0), 0);
+    assert_eq!(preset.position_secs, 5.0);
+    preset.position_secs = 10.0;
+    assert_eq!(preset.advance(0.0, 1.0), 0);
+    assert_eq!(preset.position_secs, 0.0);
 }

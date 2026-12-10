@@ -266,8 +266,11 @@ impl EffectFboSpec {
                 .ok_or(SceneAssetError::MissingField("effect fbo", "name"))?
                 .trim()
                 .to_string(),
+            // A fractional scale is rejected outright (default 1) rather
+            // than truncated: silently casting 2.9 to 2 sized the FBO for a
+            // divisor the effect never asked for.
             scale: get_number(v, "scale")
-                .filter(|n| n.is_finite())
+                .filter(|n| n.is_finite() && n.fract() == 0.0)
                 .map(|n| n.clamp(1.0, MAX_FBO_SCALE as f64) as u32)
                 .unwrap_or(1),
             format: get_string_or(v, "format", ""),
@@ -305,7 +308,9 @@ impl EffectBindSlot {
             // Only `g_Texture0`..`g_Texture7` exist; a larger index would wrap when cast
             // to a `u32` slot downstream and silently bind the wrong texture.
             index: get_number(v, "index")
-                .filter(|n| *n >= 0.0 && *n < MAX_TEXTURE_SLOTS as f64)
+                .filter(|n| {
+                    n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n < MAX_TEXTURE_SLOTS as f64
+                })
                 .map(|n| n as usize)
                 .ok_or(SceneAssetError::MissingField("effect bind", "index"))?,
         })
@@ -466,5 +471,18 @@ mod tests {
             EffectFile::from_json_str(src).unwrap().passes[0].bind[0].index,
             7
         );
+        // A fractional index is rejected, not truncated to a neighbouring slot.
+        let src = r#"{ "passes": [ { "bind": [ { "name": "x", "index": 1.5 } ] } ] }"#;
+        assert!(EffectFile::from_json_str(src).is_err());
+    }
+
+    #[test]
+    fn fractional_fbo_scale_defaults_to_one() {
+        let f =
+            EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": 2.5 } ] }"#).unwrap();
+        assert_eq!(f.fbos[0].scale, 1);
+        let f =
+            EffectFile::from_json_str(r#"{ "fbos": [ { "name": "a", "scale": 3 } ] }"#).unwrap();
+        assert_eq!(f.fbos[0].scale, 3);
     }
 }

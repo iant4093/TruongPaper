@@ -320,8 +320,36 @@ globalThis.__WEColor = {
     // Captured constructors/intrinsics: host paths in this closure use ONLY these
     // closure-private references, never the (script-replaceable) bare globals.
     const __Vec2 = Vec2, __Vec3 = Vec3, __Vec4 = Vec4;
-    const __Object = Object;
     const __Map = Map, __Set = Set, __Arr = Array;
+    // Captured intrinsic FUNCTIONS (individual references taken before any
+    // script runs): host paths in this closure invoke these directly (via
+    // the captured `Reflect.apply` / captured `Function.prototype.call`)
+    // and never look a method up on the script-replaceable `Object`/`Map`/
+    // `Set`/`Array` objects — a script replacing e.g. `Object.defineProperty`
+    // or `Map.prototype.set` afterwards cannot redirect host code. The
+    // runtime lockdown additionally freezes those prototypes.
+    const __objDefineProperty = Object.defineProperty, __objGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, __objGetOwnPropertyNames = Object.getOwnPropertyNames, __objKeys = Object.keys, __objValues = Object.values, __objCreate = Object.create, __objGetPrototypeOf = Object.getPrototypeOf, __objFreeze = Object.freeze, __objAssign = Object.assign;
+    const __arrIsArray = Array.isArray;
+    const __fnCall = Function.prototype.call, __fnApply = Function.prototype.apply;
+    const __reflectApply = Reflect.apply;
+    const __callVia = (fn, thisArg, args) => __reflectApply(__fnCall, fn, [thisArg, ...args]);
+    const __applyVia = (fn, thisArg, args) => __reflectApply(__fnApply, fn, [thisArg, args]);
+    const __MapProtoGet = Map.prototype.get, __MapProtoSet = Map.prototype.set, __MapProtoHas = Map.prototype.has, __MapProtoDelete = Map.prototype.delete, __MapProtoEntries = Map.prototype.entries;
+    const __mapGet = (m, k) => __reflectApply(__MapProtoGet, m, [k]);
+    const __mapSet = (m, k, v) => __reflectApply(__MapProtoSet, m, [k, v]);
+    const __mapHas = (m, k) => __reflectApply(__MapProtoHas, m, [k]);
+    const __mapDelete = (m, k) => __reflectApply(__MapProtoDelete, m, [k]);
+    const __SetProtoAdd = Set.prototype.add, __SetProtoHas = Set.prototype.has, __SetProtoDelete = Set.prototype.delete;
+    const __setAdd = (s, k) => __reflectApply(__SetProtoAdd, s, [k]);
+    const __setHas = (s, k) => __reflectApply(__SetProtoHas, s, [k]);
+    const __setDelete = (s, k) => __reflectApply(__SetProtoDelete, s, [k]);
+    const __ArrProtoIncludes = Array.prototype.includes;
+    const __arrIncludes = (a, v) => __reflectApply(__ArrProtoIncludes, a, [v]);
+    // Captured canonical engine object: `engineRuntimeNow` reads `runtime`
+    // from THIS closure-private reference, never from a global lookup a
+    // script-replaced `globalThis.engine` could redirect. The runtime's
+    // holder-repair path updates it via the token-guarded setter below.
+    let __engineObj = globalThis.engine;
     const __origPromiseThen =
         typeof Promise !== 'undefined' && Promise.prototype ? Promise.prototype.then : undefined;
     const store = {};
@@ -331,7 +359,7 @@ globalThis.__WEColor = {
         getItem(k) { return k in store ? store[k] : null; },
         setItem(k, v) { store[k] = __StringFn(v); },
         removeItem(k) { delete store[k]; },
-        clear() { for (const k of __Object.keys(store)) delete store[k]; },
+        clear() { for (const k of __objKeys(store)) delete store[k]; },
     };
     globalThis.engine.AUDIO_RESOLUTION_16 = 16;
     globalThis.engine.AUDIO_RESOLUTION_32 = 32;
@@ -347,30 +375,30 @@ globalThis.__WEColor = {
     // Last slot that ran (kept even after clearing): drained promise continuations and
     // host-side input/collect reads are attributed to it when no slot is current.
     let lastSlot = undefined;
-    __Object.defineProperty(globalThis, '__curSlot', {
+    __objDefineProperty(globalThis, '__curSlot', {
         get() { return curSlot; },
         set() {},
         configurable: false,
         enumerable: true,
     });
-    __Object.defineProperty(globalThis, '__lastSlot', {
+    __objDefineProperty(globalThis, '__lastSlot', {
         get() { return lastSlot; },
         set() {},
         configurable: false,
         enumerable: false,
     });
     const setCurSlot = (v) => { curSlot = v; if (v !== undefined) lastSlot = v; };
-    __Object.defineProperty(globalThis, '__setCurSlot', {
+    __objDefineProperty(globalThis, '__setCurSlot', {
         value: (tk, v) => { if (tk === __tk) setCurSlot(v); },
         writable: false, configurable: false, enumerable: false,
     });
-    __Object.defineProperty(globalThis, '__timersOffAdd', {
-        value: (tk, k) => { if (tk === __tk) timersOff.add(k); },
+    __objDefineProperty(globalThis, '__timersOffAdd', {
+        value: (tk, k) => { if (tk === __tk) __setAdd(timersOff, k); },
         writable: false, configurable: false, enumerable: false,
     });
     // Clears BOTH current and last slot: used to make a drained-continuation hang
     // neutral (no slot blamed) when the slot that queued the job is not trackable.
-    __Object.defineProperty(globalThis, '__clearLastSlot', {
+    __objDefineProperty(globalThis, '__clearLastSlot', {
         value: (tk) => { if (tk === __tk) { curSlot = undefined; lastSlot = undefined; } },
         writable: false, configurable: false, enumerable: false,
     });
@@ -383,19 +411,22 @@ globalThis.__WEColor = {
     // exported functions are wrapped through `stampContinuation` too (see
     // `__stampContinuation` below, used by __callAll/__step): an async function's
     // ENTRY runs stamped with its slot, and reactions attached to its returned
-    // promise are stamped the same way. What cannot be stamped is the internal
-    // await-resume job QuickJS enqueues inside an async function (its jobs carry
-    // no JS-visible creator hook): a hang there keeps the neutral
-    // restored-attribution handling in the host drain (documented at the drain).
+    // promise are stamped the same way (Promise reaction tracking). What
+    // cannot be stamped is the internal await-resume job QuickJS enqueues
+    // inside an async function (its jobs carry no JS-visible creator hook):
+    // that residual path stays neutral — the host drain does not restore
+    // the last-running slot for it, and timers created there attribute to
+    // the drain stamp when one exists and to nobody otherwise (see
+    // `addTimer` and the drain in Rust).
     // Timer wrappers stamp `curSlot` the same way at `setTimeout` time.
     let drainStamp = undefined;
-    __Object.defineProperty(globalThis, '__drainStamp', {
+    __objDefineProperty(globalThis, '__drainStamp', {
         get() { return drainStamp; },
         set() {},
         configurable: false,
         enumerable: false,
     });
-    __Object.defineProperty(globalThis, '__clearDrainStamp', {
+    __objDefineProperty(globalThis, '__clearDrainStamp', {
         value: (tk) => { if (tk === __tk) drainStamp = undefined; },
         writable: false, configurable: false, enumerable: false,
     });
@@ -403,16 +434,24 @@ globalThis.__WEColor = {
     // real global object (`ctx.globals()`) instead of evaluating
     // `globalThis.__curSlot` snippets, so a replaced `globalThis` binding or a
     // script getter on those accessor properties can never redirect them.
-    __Object.defineProperty(globalThis, '__getCurSlot', {
+    __objDefineProperty(globalThis, '__getCurSlot', {
         value: (tk) => (tk === __tk ? curSlot : undefined),
         writable: false, configurable: false, enumerable: false,
     });
-    __Object.defineProperty(globalThis, '__getLastSlot', {
+    __objDefineProperty(globalThis, '__getLastSlot', {
         value: (tk) => (tk === __tk ? lastSlot : undefined),
         writable: false, configurable: false, enumerable: false,
     });
-    __Object.defineProperty(globalThis, '__getDrainStamp', {
+    __objDefineProperty(globalThis, '__getDrainStamp', {
         value: (tk) => (tk === __tk ? drainStamp : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Keeps the captured engine reference in sync when the runtime's
+    // primitive-field repair replaces the engine holder object wholesale.
+    __objDefineProperty(globalThis, '__setEngineRef', {
+        value: (tk, obj) => {
+            if (tk === __tk && obj && (typeof obj === 'object' || typeof obj === 'function')) __engineObj = obj;
+        },
         writable: false, configurable: false, enumerable: false,
     });
     const stampContinuation = (cb) => {
@@ -421,10 +460,12 @@ globalThis.__WEColor = {
         if (stamped === undefined) return cb;
         return function (...args) {
             const outer = curSlot;
+            const prevStamp = drainStamp;
+            let completed = false;
             drainStamp = stamped;
             setCurSlot(stamped);
             try {
-                const result = cb.apply(this, args);
+                const result = __applyVia(cb, this, args);
                 // Async-function entry wrapper: stamp reactions on the returned
                 // promise too, so its settlement continuations attribute to the
                 // creator slot (the internal await-resume job itself remains
@@ -436,20 +477,30 @@ globalThis.__WEColor = {
                         && typeof result.then === 'function'
                         && __origPromiseThen !== undefined
                     ) {
-                        __origPromiseThen.call(
+                        __callVia(
+                            __origPromiseThen,
                             result,
-                            stampContinuation(() => {}),
-                            stampContinuation(() => {})
+                            [stampContinuation(() => {}), stampContinuation(() => {})]
                         );
                     }
                 } catch {}
+                completed = true;
                 return result;
-            } finally { curSlot = outer; }
+            } finally {
+                curSlot = outer;
+                // Restore the previous stamp on NORMAL completion so a
+                // later unstamped job in the same drain cannot inherit this
+                // wrapper's stamp (timer attribution reads it as a
+                // fallback). On an interrupted (hanging) completion the
+                // stamp deliberately STAYS: it is the creator attribution
+                // the host drain strikes (see `guarded` in Rust).
+                if (completed) drainStamp = prevStamp;
+            }
         };
     };
     // Token-guarded stamp wrapper for the runtime closure's host call sites
     // (`__step`), which cannot see this closure's `stampContinuation` directly.
-    __Object.defineProperty(globalThis, '__stampContinuation', {
+    __objDefineProperty(globalThis, '__stampContinuation', {
         value: (tk, cb) => (tk === __tk ? stampContinuation(cb) : cb),
         writable: false, configurable: false, enumerable: false,
     });
@@ -458,31 +509,31 @@ globalThis.__WEColor = {
     // `__scripts` object is frozen (empty) at runtime lockdown, so a script can
     // neither add ghost entries nor delete/replace registered ones there.
     const slotRegistry = new __Map();
-    __Object.defineProperty(globalThis, '__registerSlot', {
-        value: (tk, k, obj) => { if (tk === __tk && typeof k === 'string') slotRegistry.set(k, obj); },
+    __objDefineProperty(globalThis, '__registerSlot', {
+        value: (tk, k, obj) => { if (tk === __tk && typeof k === 'string') __mapSet(slotRegistry, k, obj); },
         writable: false, configurable: false, enumerable: false,
     });
-    __Object.defineProperty(globalThis, '__getSlot', {
-        value: (tk, k) => (tk === __tk ? slotRegistry.get(k) : undefined),
+    __objDefineProperty(globalThis, '__getSlot', {
+        value: (tk, k) => (tk === __tk ? __mapGet(slotRegistry, k) : undefined),
         writable: false, configurable: false, enumerable: false,
     });
     if (typeof Promise !== 'undefined' && Promise.prototype && __origPromiseThen !== undefined) {
-        __Object.defineProperty(Promise.prototype, 'then', {
+        __objDefineProperty(Promise.prototype, 'then', {
             value: function (onFulfilled, onRejected) {
-                return __origPromiseThen.call(this, stampContinuation(onFulfilled), stampContinuation(onRejected));
+                return __callVia(__origPromiseThen, this, [stampContinuation(onFulfilled), stampContinuation(onRejected)]);
             },
             writable: false, configurable: false,
         });
     }
     if (typeof globalThis.queueMicrotask === 'function') {
         const origQueueMicrotask = globalThis.queueMicrotask;
-        globalThis.queueMicrotask = (cb) => origQueueMicrotask.call(globalThis, stampContinuation(cb));
+        globalThis.queueMicrotask = (cb) => __callVia(origQueueMicrotask, globalThis, [stampContinuation(cb)]);
     }
     // Descriptor-safe slot property read (no getters/Proxy traps): used wherever the
     // host touches script-visible slot objects before attribution is established.
     const ownSlot = (o, k) => {
         if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
-        const d = __Object.getOwnPropertyDescriptor(o, k);
+        const d = __objGetOwnPropertyDescriptor(o, k);
         return d !== undefined && 'value' in d ? d.value : undefined;
     };
     const safeStr = __tpSafeStr;
@@ -492,7 +543,9 @@ globalThis.__WEColor = {
     // is created from script code running under its slot (update/module/drain),
     // and `__fireTimers` runs under `__step`'s last-slot attribution.
     const engineRuntimeNow = () => {
-        const v = ownSlot(ownSlot(globalThis, 'engine'), 'runtime');
+        // Captured canonical engine object only — never a global lookup a
+        // script-replaced `globalThis.engine` could redirect.
+        const v = ownSlot(__engineObj, 'runtime');
         return typeof v === 'number' && __NumberIsFinite(v) ? v : 0;
     };
     let nextTimer = 1;
@@ -501,14 +554,19 @@ globalThis.__WEColor = {
         const delay = __MathMax(0, __NumberFn(ms) || 0) / 1000;
         const id = nextTimer++;
         // The owning script is blamed (and disabled) when its timer overruns the frame budget.
-        timers.set(id, { fn, delay, repeat, due: engineRuntimeNow() + delay, slot: curSlot });
+        // Attribution: the running slot if any; else the drain stamp a
+        // stamped continuation recorded (timers created in drained
+        // continuations blame their stamped creator); else neutral
+        // (`undefined`) — an unstamped await-resume job creating a timer
+        // must never blame the last-running slot instead.
+        __mapSet(timers, id, { fn, delay, repeat, due: engineRuntimeNow() + delay, slot: curSlot !== undefined ? curSlot : drainStamp });
         return id;
     };
     // Like Wallpaper Engine, the returned handle is a function that cancels the timer.
-    const handle = (id) => { const stop = () => { timers.delete(id); }; stop.id = id; return stop; };
+    const handle = (id) => { const stop = () => { __mapDelete(timers, id); }; stop.id = id; return stop; };
     globalThis.engine.setTimeout = (fn, ms) => handle(addTimer(fn, ms, false));
     globalThis.engine.setInterval = (fn, ms) => handle(addTimer(fn, ms, true));
-    const clear = (h) => { if (typeof h === 'function') h(); else timers.delete(h); };
+    const clear = (h) => { if (typeof h === 'function') h(); else __mapDelete(timers, h); };
     globalThis.engine.clearTimeout = clear;
     globalThis.engine.clearInterval = clear;
     // Returns [slowSlots, failedSlots] so the host breaker can count timer misbehavior
@@ -517,14 +575,14 @@ globalThis.__WEColor = {
         if (tk !== __tk) return [[], []];
         const slow = [], failed = [];
         const now = engineRuntimeNow();
-        for (const [id, t] of [...timers]) {
-            if (!timers.has(id) || t.due > now) continue;
+        for (const [id, t] of __reflectApply(__MapProtoEntries, timers, [])) {
+            if (!__mapHas(timers, id) || t.due > now) continue;
             // The script that set it was disabled for hanging or being slow: its timers stop
             // too. (A script disabled for throwing keeps them: they may still drive its layer.)
-            if (t.slot !== undefined && timersOff.has(t.slot)) { timers.delete(id); continue; }
+            if (t.slot !== undefined && __setHas(timersOff, t.slot)) { __mapDelete(timers, id); continue; }
             // Timers attributed to a slot Rust never registered are dropped, not fired.
-            if (t.slot !== undefined && __Arr.isArray(keys) && !keys.includes(t.slot)) { timers.delete(id); continue; }
-            if (t.repeat) t.due = now + __MathMax(t.delay, 0.001); else timers.delete(id);
+            if (t.slot !== undefined && __arrIsArray(keys) && !__arrIncludes(keys, t.slot)) { __mapDelete(timers, id); continue; }
+            if (t.repeat) t.due = now + __MathMax(t.delay, 0.001); else __mapDelete(timers, id);
             setCurSlot(t.slot);
             const started = __now();
             try { t.fn(); } catch (e) { failed.push(t.slot); __log('error', `[timer] ${safeStr(e)}`); }
@@ -541,22 +599,22 @@ globalThis.__WEColor = {
     const cloneCallArg = (arg) => {
         if (arg === null || (typeof arg !== 'object' && typeof arg !== 'function')) return arg;
         try {
-            const copy = __Arr.isArray(arg) ? [] : __Object.create(__Object.getPrototypeOf(arg));
-            for (const k of __Object.getOwnPropertyNames(arg)) {
-                const d = __Object.getOwnPropertyDescriptor(arg, k);
+            const copy = __arrIsArray(arg) ? [] : __objCreate(__objGetPrototypeOf(arg));
+            for (const k of __objGetOwnPropertyNames(arg)) {
+                const d = __objGetOwnPropertyDescriptor(arg, k);
                 if (!d || !('value' in d)) continue;
                 let v = d.value;
                 if (v !== null && (typeof v === 'object' || typeof v === 'function')) {
-                    const num = (p) => { const dd = __Object.getOwnPropertyDescriptor(v, p); return dd !== undefined && 'value' in dd ? dd.value : undefined; };
+                    const num = (p) => { const dd = __objGetOwnPropertyDescriptor(v, p); return dd !== undefined && 'value' in dd ? dd.value : undefined; };
                     const vx = num('x'), vy = num('y'), vz = num('z'), vw = num('w');
                     if (typeof vx === 'number' && typeof vy === 'number' && typeof vz === 'number' && typeof vw === 'number') v = new __Vec4(vx, vy, vz, vw);
                     else if (typeof vx === 'number' && typeof vy === 'number' && typeof vz === 'number') v = new __Vec3(vx, vy, vz);
                     else if (typeof vx === 'number' && typeof vy === 'number') v = new __Vec2(vx, vy);
                 }
-                __Object.defineProperty(copy, k, { value: v, writable: true, configurable: true, enumerable: d.enumerable });
+                __objDefineProperty(copy, k, { value: v, writable: true, configurable: true, enumerable: d.enumerable });
             }
-            if (__Arr.isArray(arg)) copy.length = arg.length;
-            return __Object.freeze(copy);
+            if (__arrIsArray(arg)) copy.length = arg.length;
+            return __objFreeze(copy);
         } catch { return arg; }
     };
     // Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
@@ -572,7 +630,7 @@ globalThis.__WEColor = {
             // Attribute BEFORE touching the slot object: a hanging getter/trap on
             // `disabled`/`exports` then blames this slot, not the previous one.
             setCurSlot(k);
-            const slot = slotRegistry.get(k);
+            const slot = __mapGet(slotRegistry, k);
             // The mutable slot `disabled` flag alone is not authoritative (a script
             // can flip it back): also consult the token-guarded tombstone predicate
             // over the Rust-driven disabled set (see the runtime IIFE's `__isDisabled`).
@@ -737,8 +795,35 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // (`Object`/`Map`/`Set`/`Array`/`Vec2`…). Rust-evaluated snippets reach the
     // vector constructors through the token-guarded `__makeVec`/`__vecOrValue`.
     const __Vec2 = g.Vec2, __Vec3 = g.Vec3, __Vec4 = g.Vec4;
-    const __Object = g.Object;
     const __Map = g.Map, __Set = g.Set, __Arr = g.Array;
+    // Captured intrinsic FUNCTIONS + prototypes (individual references
+    // taken before any script runs): host paths below invoke the captured
+    // functions directly (via captured `Reflect.apply` / captured
+    // `Function.prototype.call`) and never look a method up on the
+    // script-replaceable `Object`/`Map`/`Set`/`Array`/`String` objects.
+    // The captured prototypes are frozen at lockdown (below).
+    const __objDefineProperty = g.Object.defineProperty, __objGetOwnPropertyDescriptor = g.Object.getOwnPropertyDescriptor, __objGetOwnPropertyDescriptors = g.Object.getOwnPropertyDescriptors, __objDefineProperties = g.Object.defineProperties, __objKeys = g.Object.keys, __objCreate = g.Object.create, __objGetPrototypeOf = g.Object.getPrototypeOf, __objFreeze = g.Object.freeze;
+    const __objectProto = g.Object.prototype, __functionProto = g.Function.prototype, __mapProto = g.Map.prototype, __setProto = g.Set.prototype, __arrayProto = g.Array.prototype, __stringProto = g.String.prototype;
+    const __arrIsArray = g.Array.isArray;
+    const __fnCall = g.Function.prototype.call, __fnApply = g.Function.prototype.apply;
+    const __reflectApply = g.Reflect.apply;
+    const __callVia = (fn, thisArg, args) => __reflectApply(__fnCall, fn, [thisArg, ...args]);
+    const __applyVia = (fn, thisArg, args) => __reflectApply(__fnApply, fn, [thisArg, args]);
+    const __MapProtoGet = g.Map.prototype.get, __MapProtoSet = g.Map.prototype.set, __MapProtoHas = g.Map.prototype.has, __MapProtoDelete = g.Map.prototype.delete, __MapProtoClear = g.Map.prototype.clear;
+    const __mapGet = (m, k) => __reflectApply(__MapProtoGet, m, [k]);
+    const __mapSet = (m, k, v) => __reflectApply(__MapProtoSet, m, [k, v]);
+    const __mapHas = (m, k) => __reflectApply(__MapProtoHas, m, [k]);
+    const __mapDelete = (m, k) => __reflectApply(__MapProtoDelete, m, [k]);
+    const __mapClear = (m) => __reflectApply(__MapProtoClear, m, []);
+    const __SetProtoAdd = g.Set.prototype.add, __SetProtoHas = g.Set.prototype.has, __SetProtoDelete = g.Set.prototype.delete;
+    const __setAdd = (s, k) => __reflectApply(__SetProtoAdd, s, [k]);
+    const __setHas = (s, k) => __reflectApply(__SetProtoHas, s, [k]);
+    const __setDelete = (s, k) => __reflectApply(__SetProtoDelete, s, [k]);
+    const __StrProtoStartsWith = g.String.prototype.startsWith, __StrProtoEndsWith = g.String.prototype.endsWith;
+    const __strStartsWith = (s, prefix) => __reflectApply(__StrProtoStartsWith, s, [prefix]);
+    const __strEndsWith = (s, suffix) => __reflectApply(__StrProtoEndsWith, s, [suffix]);
+    const __ArrProtoIncludes = g.Array.prototype.includes;
+    const __arrIncludes = (a, v) => __reflectApply(__ArrProtoIncludes, a, [v]);
     // Captured intrinsic FUNCTIONS (not just objects): a script replacing
     // `Math.min`/`Number.isFinite`/… method slots or the bare globals afterwards
     // cannot redirect host paths (`__step`, collect, layer reads) through them.
@@ -747,10 +832,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const __DateCtor = g.Date;
     const __DateGetHours = g.Date.prototype.getHours, __DateGetMinutes = g.Date.prototype.getMinutes, __DateGetSeconds = g.Date.prototype.getSeconds;
     const __JSONStringify = g.JSON.stringify, __JSONParse = g.JSON.parse;
-    const __FunctionCall = g.Function.prototype.call;
     const __ObjectProtoHasOwn = g.Object.prototype.hasOwnProperty;
     const __makeVecImpl = (v) => {
-        if (__Arr.isArray(v)) {
+        if (__arrIsArray(v)) {
             if (v.length === 2) return new __Vec2(v[0], v[1]);
             if (v.length === 3) return new __Vec3(v[0], v[1], v[2]);
             if (v.length === 4) return new __Vec4(v[0], v[1], v[2], v[3]);
@@ -766,7 +850,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     for (const [name, get] of [
         ['__errLogMs', () => errLogMs], ['__errDisableMs', () => errDisableMs],
         ['__errFrames', () => errFrames], ['__slowMs', () => slowMs]]) {
-        __Object.defineProperty(g, name, { get, set() {}, configurable: false, enumerable: false });
+        __objDefineProperty(g, name, { get, set() {}, configurable: false, enumerable: false });
     }
     g.__setLimits = function (tk, vals) {
         if (tk !== __tk || !vals) return;
@@ -784,22 +868,22 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // through `__scripts` cannot spoof another slot's value. Host writes go through
     // the token-guarded setter below (registration/`set_slot_value`/`__step`).
     const slotValues = new __Map();
-    __Object.defineProperty(g, '__setSlotValueInternal', {
-        value: (tk, k, v) => { if (tk === __tk && typeof k === 'string') slotValues.set(k, v); },
+    __objDefineProperty(g, '__setSlotValueInternal', {
+        value: (tk, k, v) => { if (tk === __tk && typeof k === 'string') __mapSet(slotValues, k, v); },
         writable: false, configurable: false, enumerable: false,
     });
     // Token-guarded tombstone predicate for the timers IIFE's `__callAll` (which is
     // defined in an earlier closure and cannot see `disabledSet` directly).
-    __Object.defineProperty(g, '__isDisabled', {
-        value: (tk, k) => tk === __tk && disabledSet.has(k),
+    __objDefineProperty(g, '__isDisabled', {
+        value: (tk, k) => tk === __tk && __setHas(disabledSet, k),
         writable: false, configurable: false, enumerable: false,
     });
     // Layer names the HOST has registered/synced (never script-added): `collect`
     // uses this registry to tell real host layers from ghost `__layers` entries a
     // script inserted, without touching the layer objects themselves.
     const hostLayerNames = new __Set();
-    __Object.defineProperty(g, '__noteHostLayer', {
-        value: (tk, name) => { if (tk === __tk && typeof name === 'string') hostLayerNames.add(name); },
+    __objDefineProperty(g, '__noteHostLayer', {
+        value: (tk, name) => { if (tk === __tk && typeof name === 'string') __setAdd(hostLayerNames, name); },
         writable: false, configurable: false, enumerable: false,
     });
     // Canonical host objects captured at init: a script replacing `globalThis.engine` /
@@ -813,7 +897,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // set by a script would otherwise run here and could stall every frame unpunished.
     const own = (o, k) => {
         if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
-        const d = __Object.getOwnPropertyDescriptor(o, k);
+        const d = __objGetOwnPropertyDescriptor(o, k);
         return d !== undefined && 'value' in d ? d.value : undefined;
     };
     // Slot fetch from the timers closure's private registry (never the frozen
@@ -822,18 +906,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const fetch = own(g, '__getSlot');
         return typeof fetch === 'function' ? fetch(__tk, k) : undefined;
     };
-    __Object.defineProperty(g, '__ownProp', {
+    __objDefineProperty(g, '__ownProp', {
         value: (tk, o, k) => (tk === __tk ? own(o, k) : undefined),
         writable: false, configurable: false, enumerable: false,
     });
-    __Object.defineProperty(g, '__makeVec', {
+    __objDefineProperty(g, '__makeVec', {
         value: (tk, v) => (tk === __tk ? __makeVecImpl(v) : undefined),
         writable: false, configurable: false, enumerable: false,
     });
-    __Object.defineProperty(g, '__vecOrValue', {
+    __objDefineProperty(g, '__vecOrValue', {
         value: (tk, v) => {
             if (tk !== __tk) return v;
-            return __Arr.isArray(v)
+            return __arrIsArray(v)
                 && (v.length === 2 || v.length === 3 || v.length === 4)
                 && v.every((n) => typeof n === 'number')
                 ? __makeVecImpl(v)
@@ -846,24 +930,24 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // throwing setter or replaced getter on its own userProperties object is never
     // invoked; a non-configurable replaced property just fails this merge, which
     // the caller strikes against the applying slot). Returns false on any failure.
-    __Object.defineProperty(g, '__defineOwnProp', {
+    __objDefineProperty(g, '__defineOwnProp', {
         value: (tk, o, k, v) => {
             if (tk !== __tk) return;
-            __Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: true });
+            __objDefineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: true });
         },
         writable: false, configurable: false, enumerable: false,
     });
-    __Object.defineProperty(g, '__mergeUserProps', {
+    __objDefineProperty(g, '__mergeUserProps', {
         value: (tk, props) => {
             if (tk !== __tk) return false;
             try {
                 let target = own(engineObj, 'userProperties');
                 if (!target || (typeof target !== 'object' && typeof target !== 'function')) {
                     target = {};
-                    __Object.defineProperty(engineObj, 'userProperties', { value: target, writable: true, configurable: true, enumerable: true });
+                    __objDefineProperty(engineObj, 'userProperties', { value: target, writable: true, configurable: true, enumerable: true });
                 }
-                for (const k of __Object.keys(props)) {
-                    __Object.defineProperty(target, k, { value: props[k], writable: true, configurable: true, enumerable: true });
+                for (const k of __objKeys(props)) {
+                    __objDefineProperty(target, k, { value: props[k], writable: true, configurable: true, enumerable: true });
                 }
                 return true;
             } catch { return false; }
@@ -900,8 +984,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     const remember = (name, l) => {
         readLayer(l, tmp);
-        let sn = snaps.get(name);
-        if (sn === undefined) { sn = { a: new __Arr(16).fill(0), text: '' }; snaps.set(name, sn); }
+        let sn = __mapGet(snaps, name);
+        if (sn === undefined) { sn = { a: new __Arr(16).fill(0), text: '' }; __mapSet(snaps, name, sn); }
         for (let i = 0; i < 16; i++) sn.a[i] = tmp[i];
         sn.text = textOf(l);
     };
@@ -917,23 +1001,23 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             g.__setCurSlot(__tk, sk);
             const slot = getSlot(sk);
             const tl = slot ? own(slot, 'thisLayer') : undefined;
-            if (tl && (typeof tl === 'object' || typeof tl === 'function')) owners.set(tl, sk);
+            if (tl && (typeof tl === 'object' || typeof tl === 'function')) __mapSet(owners, tl, sk);
         }
         g.__setCurSlot(__tk, undefined);
-        for (const k of __Object.keys(g.__layers)) {
+        for (const k of __objKeys(g.__layers)) {
             // Descriptor-safe fetch: never invoke a getter installed on `__layers`.
-            const desc = __Object.getOwnPropertyDescriptor(g.__layers, k);
+            const desc = __objGetOwnPropertyDescriptor(g.__layers, k);
             if (!desc || !('value' in desc)) continue;
             const l = desc.value;
             // Resolve the owner BEFORE touching the layer object (its own() reads can
             // trigger Proxy traps): per-layer prefix slots from Rust's snapshot
             // (preferring a slot that is not tombstoned), else thisLayer identity
             // from the descriptor-safe registry above.
-            const prefixOwners = (keys || []).filter((sk) => sk.startsWith(k + '/'));
-            const identityOwner = owners.get(l);
-            const enabledPrefix = prefixOwners.find((sk) => !disabledSet.has(sk));
+            const prefixOwners = (keys || []).filter((sk) => __strStartsWith(sk, k + '/'));
+            const identityOwner = __mapGet(owners, l);
+            const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
             const activeOwner = enabledPrefix
-                ?? (identityOwner !== undefined && !disabledSet.has(identityOwner) ? identityOwner : undefined);
+                ?? (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined);
             const anyOwner = prefixOwners[0] ?? identityOwner;
             if (anyOwner !== undefined && activeOwner === undefined) {
                 // Every owner is tombstoned: skip without touching the layer at all,
@@ -942,7 +1026,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 continue;
             }
             const owner = activeOwner;
-            if (owner === undefined && !hostLayerNames.has(k) && !snaps.has(k)) {
+            if (owner === undefined && !__setHas(hostLayerNames, k) && !__mapHas(snaps, k)) {
                 // Ghost layer: a script inserted this `__layers` entry itself (the
                 // host never registered or synced it and no registered slot owns
                 // it). Evict it without touching the object.
@@ -961,13 +1045,13 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             readLayer(l, tmp);
             const text = textOf(l);
             if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
-            let sn = snaps.get(name);
+            let sn = __mapGet(snaps, name);
             if (sn !== undefined && sn.text === text) {
                 let same = true;
                 for (let i = 0; i < 16; i++) if (sn.a[i] !== tmp[i]) { same = false; break; }
                 if (same) continue;
             }
-            if (sn === undefined) { sn = { a: new __Arr(16).fill(0), text: '' }; snaps.set(name, sn); }
+            if (sn === undefined) { sn = { a: new __Arr(16).fill(0), text: '' }; __mapSet(snaps, name, sn); }
             for (let i = 0; i < 16; i++) { sn.a[i] = tmp[i]; nums.push(tmp[i]); }
             sn.text = text;
             strs.push(name, text);
@@ -981,19 +1065,19 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // replaced as own data properties (defineProperty), never by assignment, so a setter a
     // script installed on its layer object is bypassed instead of invoked by the host sync.
     const setField = (l, key, value) =>
-        __Object.defineProperty(l, key, { value, writable: true, configurable: true, enumerable: true });
+        __objDefineProperty(l, key, { value, writable: true, configurable: true, enumerable: true });
     // Slot `currentValue` is locked non-writable/non-configurable at registration
     // (scripts cannot replace or assign it at all); the authoritative value lives in
     // the closure-private `slotValues` map. This write updates the map and mirrors
     // into the slot object best-effort (the mirror defineProperty fails on the locked
     // descriptor and is ignored); readers use the map when an entry exists.
     const setSlotValueField = (k, s, value) => {
-        slotValues.set(k, value);
+        __mapSet(slotValues, k, value);
         try {
-            __Object.defineProperty(s, 'currentValue', { value, writable: false, configurable: false, enumerable: true });
+            __objDefineProperty(s, 'currentValue', { value, writable: false, configurable: false, enumerable: true });
         } catch {}
     };
-    const slotCurrentValue = (k, s) => slotValues.has(k) ? slotValues.get(k) : own(s, 'currentValue');
+    const slotCurrentValue = (k, s) => __mapHas(slotValues, k) ? __mapGet(slotValues, k) : own(s, 'currentValue');
     // Cursor vector repair: mutate the existing field object in place when possible, but
     // if a script froze it or made a component non-configurable, REPLACE the whole field
     // object on the host input object instead of wedging the frame forever. `coords` is a
@@ -1001,13 +1085,13 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const setVecField = (hostObj, key, make, coords) => {
         let v = own(hostObj, key);
         if (!v || (typeof v !== 'object' && typeof v !== 'function')) {
-            __Object.defineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
+            __objDefineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
             return;
         }
         try {
             for (const [ck, cv] of coords) setField(v, ck, cv);
         } catch {
-            __Object.defineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
+            __objDefineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
         }
     };
     // Primitive engine/input fields: `setField` throws when a script froze the holder
@@ -1022,11 +1106,17 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             setField(holder, key, value);
             return holder;
         } catch {
-            const fresh = __Object.create(__Object.getPrototypeOf(holder) ?? null);
-            __Object.defineProperties(fresh, __Object.getOwnPropertyDescriptors(holder));
-            __Object.defineProperty(fresh, key, { value, writable: true, configurable: true, enumerable: true });
-            __Object.defineProperty(g, globalName, { value: fresh, writable: true, configurable: true, enumerable: true });
-            if (globalName === 'engine') engineObj = fresh; else inputObj = fresh;
+            const fresh = __objCreate(__objGetPrototypeOf(holder) ?? null);
+            __objDefineProperties(fresh, __objGetOwnPropertyDescriptors(holder));
+            __objDefineProperty(fresh, key, { value, writable: true, configurable: true, enumerable: true });
+            __objDefineProperty(g, globalName, { value: fresh, writable: true, configurable: true, enumerable: true });
+            if (globalName === 'engine') {
+                engineObj = fresh;
+                // Keep the timers closure's captured engine reference (its
+                // `engineRuntimeNow` reads) pointing at the fresh holder.
+                const setRef = own(g, '__setEngineRef');
+                if (typeof setRef === 'function') __callVia(setRef, undefined, [__tk, fresh]);
+            } else inputObj = fresh;
             return fresh;
         }
     };
@@ -1045,18 +1135,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             g.__setCurSlot(__tk, sk);
             const slot = getSlot(sk);
             const tl = slot ? own(slot, 'thisLayer') : undefined;
-            if (tl && (typeof tl === 'object' || typeof tl === 'function')) owners.set(tl, sk);
+            if (tl && (typeof tl === 'object' || typeof tl === 'function')) __mapSet(owners, tl, sk);
         }
         g.__setCurSlot(__tk, undefined);
         for (let i = 0, n = strs.length / 2; i < n; i++) {
             const name = strs[2 * i];
-            hostLayerNames.add(name);
-            const desc = __Object.getOwnPropertyDescriptor(g.__layers, name);
+            __setAdd(hostLayerNames, name);
+            const desc = __objGetOwnPropertyDescriptor(g.__layers, name);
             if (!desc || !('value' in desc)) continue;
             const l = desc.value;
             if (!l || (typeof l !== 'object' && typeof l !== 'function')) continue;
-            const prefixOwner = slotKeys.find((sk) => sk.startsWith(name + '/') && !disabledSet.has(sk));
-            const owner = owners.get(l) ?? prefixOwner;
+            const prefixOwner = slotKeys.find((sk) => __strStartsWith(sk, name + '/') && !__setHas(disabledSet, sk));
+            const owner = __mapGet(owners, l) ?? prefixOwner;
             const attrOwner = owner !== undefined ? owner : g.__lastSlot;
             if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
             try {
@@ -1082,7 +1172,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         if (tk !== __tk) return;
         for (let i = 0, n = strs.length / 2; i < n; i++) {
             const b = i * 16, name = strs[2 * i];
-            hostLayerNames.add(name);
+            __setAdd(hostLayerNames, name);
             const stubsFn = own(g, '__layerStubs');
             const layer = {
                 name,
@@ -1115,8 +1205,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const out = [], slow = [], failed = [];
         const noteErr = (k, err) => {
             const now = __now();
-            let s = ERR.get(k);
-            if (!s) { s = { frames: 0, stepped: 0, logAt: now, n: 0 }; ERR.set(k, s); __log('error', `[${k}] update: ${safeStr(err)}`); }
+            let s = __mapGet(ERR, k);
+            if (!s) { s = { frames: 0, stepped: 0, logAt: now, n: 0 }; __mapSet(ERR, k, s); __log('error', `[${k}] update: ${safeStr(err)}`); }
             else if (now - s.logAt >= errLogMs) {
                 s.logAt = now;
                 __log('error', `[${k}] update: ${safeStr(err)} (${s.n} more failures since the last report)`);
@@ -1145,7 +1235,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const setupStep = (label, fn) => {
             try { fn(); } catch (err) {
                 __log('error', `[host] ${label} setup failed: ${safeStr(err)}`);
-                if (inputOwner !== undefined && !slow.includes(inputOwner)) slow.push(inputOwner);
+                if (inputOwner !== undefined && !__arrIncludes(slow, inputOwner)) slow.push(inputOwner);
             }
         };
         setupStep('engine timing', () => {
@@ -1163,7 +1253,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 let t = p[8];
                 if (t < 0) {
                     const d = new __DateCtor();
-                    t = (__FunctionCall.call(__DateGetHours, d) * 3600 + __FunctionCall.call(__DateGetMinutes, d) * 60 + __FunctionCall.call(__DateGetSeconds, d)) / 86400;
+                    t = (__callVia(__DateGetHours, d, []) * 3600 + __callVia(__DateGetMinutes, d, []) * 60 + __callVia(__DateGetSeconds, d, [])) / 86400;
                 }
                 e = setPrimitiveField('engine', e, 'timeOfDay', t);
             });
@@ -1195,11 +1285,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             // `disabled`/`exports` then counts against this slot.
             g.__setCurSlot(__tk, k);
             const slot = getSlot(k);
-            if (!slot || own(slot, 'disabled') === true || disabledSet.has(k)) continue;
+            if (!slot || own(slot, 'disabled') === true || __setHas(disabledSet, k)) continue;
             // Everything a script can influence (exports lookup, update call, result
             // stringification) is inside the per-slot try: a throwing toString/getter on
             // the returned value counts against THIS slot and never aborts the frame.
-            let str = LAST.get(k) || '';
+            let str = __mapGet(LAST, k) || '';
             try {
                 const exports = own(slot, 'exports');
                 const updateFn = exports ? own(exports, 'update') : undefined;
@@ -1210,17 +1300,17 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                     const wrappedUpdate = typeof stampWrapper === 'function'
                         ? stampWrapper(__tk, updateFn)
                         : updateFn;
-                    const next = wrappedUpdate.call(exports, slotCurrentValue(k, slot));
+                    const next = __callVia(wrappedUpdate, exports, [slotCurrentValue(k, slot)]);
                     if (next !== undefined) setSlotValueField(k, slot, next);
                     // A text script may write `thisLayer.text` and return nothing (common clock
                     // scripts). The layer's text is then the property's value; keeping the old
                     // value would put the placeholder ("clock") back over the time.
-                    else if (k.endsWith('/text')) {
+                    else if (__strEndsWith(k, '/text')) {
                         const tl = own(slot, 'thisLayer');
                         const tx = tl ? own(tl, 'text') : undefined;
                         if (typeof tx === 'string') setSlotValueField(k, slot, tx);
                     }
-                    ERR.delete(k);
+                    __mapDelete(ERR, k);
                 }
                 str = __StringFn(slotCurrentValue(k, slot));
             } catch (err) {
@@ -1228,10 +1318,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 // Keep the slot's last committed value visible (a throwing update does not
                 // retract it); if even that cannot be stringified, keep the last sent text.
                 try { str = __StringFn(slotCurrentValue(k, slot)); }
-                catch { str = LAST.get(k) || ''; }
+                catch { str = __mapGet(LAST, k) || ''; }
             }
             // Committed at the end of the frame: see __resetDiff.
-            if (LAST.get(k) !== str) { PENDING.push(k, str); out.push(k, str); }
+            if (__mapGet(LAST, k) !== str) { PENDING.push(k, str); out.push(k, str); }
             const n = __now();
             if (n - t > slowMs) slow.push(k);
             t = n;
@@ -1239,29 +1329,29 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         g.__setCurSlot(__tk, undefined);
         const nums = [], strs = [];
         collect(nums, strs, keys);
-        for (let i = 0; i < PENDING.length; i += 2) LAST.set(PENDING[i], PENDING[i + 1]);
+        for (let i = 0; i < PENDING.length; i += 2) __mapSet(LAST, PENDING[i], PENDING[i + 1]);
         PENDING.length = 0;
         return [out, nums, strs, slow, failed];
     };
     // A frame that failed may have handed out values the host never received: forget what was
     // reported so the next frame sends every slot again.
-    g.__resetDiff = function (tk) { if (tk === __tk) { LAST.clear(); PENDING.length = 0; } };
+    g.__resetDiff = function (tk) { if (tk === __tk) { __mapClear(LAST); PENDING.length = 0; } };
     g.__disable = function (tk, k, stopTimers) {
         if (tk !== __tk) return;
         // Rust-side tombstone set first: authoritative even if the script froze its
         // slot object so the in-place mutation below cannot stick.
-        disabledSet.add(k);
+        __setAdd(disabledSet, k);
         const s = getSlot(k);
         if (s) {
             try { setField(s, 'exports', {}); } catch {}
             try { setField(s, 'disabled', true); } catch {}
         }
-        LAST.delete(k); ERR.delete(k);
+        __mapDelete(LAST, k); __mapDelete(ERR, k);
         if (stopTimers) g.__timersOffAdd(__tk, k);
     };
     g.__reenable = function (tk, k) {
         if (tk !== __tk) return;
-        disabledSet.delete(k);
+        __setDelete(disabledSet, k);
         const s = getSlot(k);
         if (s) { try { setField(s, 'disabled', false); } catch {} }
     };
@@ -1270,7 +1360,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         for (const k of keys || []) {
             g.__setCurSlot(__tk, k);
             const slot = getSlot(k);
-            if (slot && own(slot, 'disabled') !== true && !disabledSet.has(k)) {
+            if (slot && own(slot, 'disabled') !== true && !__setHas(disabledSet, k)) {
                 const exports = own(slot, 'exports');
                 if (exports && typeof own(exports, name) === 'function') {
                     g.__setCurSlot(__tk, undefined);
@@ -1354,10 +1444,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             if (tl !== undefined && tl === l) { identityOwner = sk; break; }
         }
         g.__setCurSlot(__tk, undefined);
-        const prefixOwners = (keys || []).filter((sk) => sk.startsWith(key + '/'));
-        const enabledPrefix = prefixOwners.find((sk) => !disabledSet.has(sk));
+        const prefixOwners = (keys || []).filter((sk) => __strStartsWith(sk, key + '/'));
+        const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
         const active = enabledPrefix
-            ?? (identityOwner !== undefined && !disabledSet.has(identityOwner) ? identityOwner : undefined);
+            ?? (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined);
         return { active, anyOwner: prefixOwners[0] ?? identityOwner };
     };
     const isObjectLike = (v) => v !== null && v !== undefined && (typeof v === 'object' || typeof v === 'function');
@@ -1368,22 +1458,22 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const groups = __JSONParse(groupsJson);
         const parentsObj = own(g, '__parents');
         if (!isObjectLike(parentsObj)) return false;
-        for (const k of __Object.keys(parentsObj)) delete parentsObj[k];
-        for (const k of __Object.keys(parents)) {
-            __Object.defineProperty(parentsObj, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
+        for (const k of __objKeys(parentsObj)) delete parentsObj[k];
+        for (const k of __objKeys(parents)) {
+            __objDefineProperty(parentsObj, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
         }
         const layersObj = own(g, '__layers');
         if (isObjectLike(layersObj)) {
             for (const pair of ids || []) {
                 const l = own(layersObj, pair[0]);
                 if (isObjectLike(l)) {
-                    try { __Object.defineProperty(l, 'id', { value: pair[1], writable: true, configurable: true, enumerable: true }); } catch {}
+                    try { __objDefineProperty(l, 'id', { value: pair[1], writable: true, configurable: true, enumerable: true }); } catch {}
                 }
             }
             for (const name of groups || []) {
                 const l = own(layersObj, name);
                 if (isObjectLike(l)) {
-                    try { __Object.defineProperty(l, '__group', { value: true, writable: true, configurable: true, enumerable: true }); } catch {}
+                    try { __objDefineProperty(l, '__group', { value: true, writable: true, configurable: true, enumerable: true }); } catch {}
                 }
             }
         }
@@ -1408,7 +1498,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             ...(typeof stubsFn === 'function' ? stubsFn() : {}),
         };
         setField(layersObj, name, layer);
-        hostLayerNames.add(name);
+        __setAdd(hostLayerNames, name);
         // No `remember()` snapshot here (unlike `__register`): a layer registered
         // through this path must be reported once by the next collect.
         return true;
@@ -1433,14 +1523,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const layersObj = own(g, '__layers');
         if (!isObjectLike(layersObj)) return '[]';
         const out = [];
-        for (const k of __Object.keys(layersObj)) {
-            const desc = __Object.getOwnPropertyDescriptor(layersObj, k);
+        for (const k of __objKeys(layersObj)) {
+            const desc = __objGetOwnPropertyDescriptor(layersObj, k);
             if (!desc || !('value' in desc)) continue;
             const l = desc.value;
             if (!isObjectLike(l)) continue;
             const { active, anyOwner } = resolveLayerOwner(k, l, keys);
             if (anyOwner !== undefined && active === undefined) continue;
-            if (anyOwner === undefined && active === undefined && !hostLayerNames.has(k) && !snaps.has(k)) continue;
+            if (anyOwner === undefined && active === undefined && !__setHas(hostLayerNames, k) && !__mapHas(snaps, k)) continue;
             const attrOwner = active ?? anyOwner ?? g.__lastSlot;
             if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
             try {
@@ -1466,7 +1556,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     g.__localTimeOfDay = function (tk) {
         if (tk !== __tk) return 0;
         const d = new __DateCtor();
-        return (__FunctionCall.call(__DateGetHours, d) * 3600 + __FunctionCall.call(__DateGetMinutes, d) * 60 + __FunctionCall.call(__DateGetSeconds, d)) / 86400;
+        return (__callVia(__DateGetHours, d, []) * 3600 + __callVia(__DateGetMinutes, d, []) * 60 + __callVia(__DateGetSeconds, d, [])) / 86400;
     };
     // Registration context lives ONLY in this closure variable (never a plain
     // `globalThis.__cur`/`__ns` global a script could read, replace, or poison
@@ -1480,7 +1570,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const spStore = {};
         const pick = (o, fallback) => {
             const nm = own(o, 'name');
-            return typeof nm === 'string' && __FunctionCall.call(__ObjectProtoHasOwn, props, nm) ? own(props, nm) : fallback;
+            return typeof nm === 'string' && __callVia(__ObjectProtoHasOwn, props, [nm]) ? own(props, nm) : fallback;
         };
         const optVal = (o) => own(o, 'value');
         const builder = {
@@ -1527,25 +1617,25 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             let curVal = val;
             const initFn = exports.init;
             if (typeof initFn === 'function') {
-                const r = __FunctionCall.call(initFn, exports, curVal);
+                const r = __callVia(initFn, exports, [curVal]);
                 if (r !== undefined) curVal = r;
             }
             const slotObj = {};
-            __Object.defineProperties(slotObj, {
+            __objDefineProperties(slotObj, {
                 exports: { value: exports, writable: false, configurable: false, enumerable: true },
                 thisLayer: { value: own(cur, 'thisLayer'), writable: false, configurable: false, enumerable: true },
                 currentValue: { value: curVal, writable: false, configurable: false, enumerable: true },
                 scriptProperties: { value: own(cur, 'store'), writable: false, configurable: false, enumerable: true },
             });
-            __Object.freeze(slotObj);
+            __objFreeze(slotObj);
             // Stringify BEFORE inserting the slot: a throwing toString must fail
             // registration atomically (see the catch below).
             const strVal = __StringFn(curVal);
             const registerFn = own(g, '__registerSlot');
             if (typeof registerFn !== 'function') throw new Error('slot registry unavailable');
-            __FunctionCall.call(registerFn, undefined, __tk, slotKey, slotObj);
+            __callVia(registerFn, undefined, [__tk, slotKey, slotObj]);
             setSlotValueField(slotKey, slotObj, curVal);
-            disabledSet.delete(slotKey);
+            __setDelete(disabledSet, slotKey);
             try { setField(slotObj, 'disabled', false); } catch {}
             g.__setCurSlot(__tk, undefined);
             pendingRegistration = undefined;
@@ -1562,7 +1652,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             const s = getSlot(slotKey);
             if (!s) return;
             let v = value;
-            if (__Arr.isArray(v) && (v.length === 2 || v.length === 3 || v.length === 4)) {
+            if (__arrIsArray(v) && (v.length === 2 || v.length === 3 || v.length === 4)) {
                 let allNumbers = true;
                 for (let i = 0; i < v.length; i++) {
                     if (typeof v[i] !== 'number') { allNumbers = false; break; }
@@ -1583,11 +1673,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             if (!s) return;
             const propsObj = own(s, 'scriptProperties');
             if (!isObjectLike(propsObj)) return;
-            for (const k of __Object.keys(props)) {
+            for (const k of __objKeys(props)) {
                 const cur = own(propsObj, k);
                 const isVec = isObjectLike(cur) && own(cur, 'z') !== undefined;
                 const v = own(props, k);
-                __Object.defineProperty(propsObj, k, { value: isVec ? __makeVecImpl(v) : v, writable: true, configurable: true, enumerable: true });
+                __objDefineProperty(propsObj, k, { value: isVec ? __makeVecImpl(v) : v, writable: true, configurable: true, enumerable: true });
             }
         } finally {
             g.__setCurSlot(__tk, undefined);
@@ -1597,7 +1687,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         if (tk !== __tk) return;
         const callAllFn = own(g, '__callAll');
         if (typeof callAllFn !== 'function') return;
-        const callAll = (fname, arg) => __FunctionCall.call(callAllFn, undefined, __tk, fname, arg, keys);
+        const callAll = (fname, arg) => __callVia(callAllFn, undefined, [__tk, fname, arg, keys]);
         const black = () => __makeVecImpl([0, 0, 0]);
         callAll('mediaStatusChanged', { enabled: false });
         callAll('mediaPlaybackChanged', { state: 0 });
@@ -1616,9 +1706,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const props = __JSONParse(propsJson);
         const preSlot = g.__lastSlot;
         const mergeFn = own(g, '__mergeUserProps');
-        const merged = typeof mergeFn === 'function' ? __FunctionCall.call(mergeFn, undefined, __tk, props) : false;
+        const merged = typeof mergeFn === 'function' ? __callVia(mergeFn, undefined, [__tk, props]) : false;
         const callAllFn = own(g, '__callAll');
-        const res = __FunctionCall.call(callAllFn, undefined, __tk, 'applyUserProperties', props, keys);
+        const res = __callVia(callAllFn, undefined, [__tk, 'applyUserProperties', props, keys]);
         if (!merged && preSlot !== undefined) res[1].push(preSlot);
         return res;
     };
@@ -1635,7 +1725,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__hasHandler', '__cursor', '__sync', '__register', '__isDisabled',
         '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp',
         '__registerSlot', '__getSlot', '__stampContinuation', '__ownProp', '__makeVec',
-        '__vecOrValue', '__mergeUserProps', '__defineOwnProp',
+        '__vecOrValue', '__mergeUserProps', '__defineOwnProp', '__setEngineRef',
         '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__tpSafeStr',
         '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
         '__setInputState', '__localTimeOfDay', '__beginRegistration',
@@ -1646,23 +1736,34 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__disable', '__reenable', '__timersOffAdd', '__setCurSlot', '__setLimits', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
         '__isDisabled', '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp',
         '__registerSlot', '__getSlot', '__stampContinuation', '__ownProp', '__makeVec',
-        '__vecOrValue', '__mergeUserProps', '__defineOwnProp',
+        '__vecOrValue', '__mergeUserProps', '__defineOwnProp', '__setEngineRef',
         '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__tpSafeStr',
         '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
         '__setInputState', '__localTimeOfDay', '__beginRegistration',
         '__peekPendingRegistration', '__clearPendingRegistration', '__finishRegistration',
         '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__applyUserPropsHost',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
-        const d = __Object.getOwnPropertyDescriptor(g, n);
-        if (d) __Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
+        const d = __objGetOwnPropertyDescriptor(g, n);
+        if (d) __objDefineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
     }
-    __Object.freeze(g.__WEMath);
-    __Object.freeze(g.__WEColor);
+    // Freeze the intrinsic prototypes (captured at runtime start, before
+    // any script ran): their methods — `Object.prototype.*`,
+    // `Function.prototype.call/apply/bind`, `Map`/`Set`/`Array`/`String`
+    // prototype methods — become non-writable/non-configurable and no new
+    // prototype members can be added, so a script cannot tamper with the
+    // method lookups host code performs on instances it owns. Host paths
+    // additionally invoke captured function references directly (above).
+    // Each freeze is isolated: one failing freeze must not skip the rest.
+    for (const __proto of [__objectProto, __functionProto, __mapProto, __setProto, __arrayProto, __stringProto]) {
+        try { __objFreeze(__proto); } catch {}
+    }
+    __objFreeze(g.__WEMath);
+    __objFreeze(g.__WEColor);
     // The visible slot registry is frozen EMPTY: the authoritative registry is the
     // timers closure's private map (`__registerSlot`/`__getSlot`), so no script can
     // add, delete, or replace entries here — and none are mirrored here to replace.
-    __Object.freeze(g.__scripts);
-    __Object.freeze(g.__audioBuffers);
+    __objFreeze(g.__scripts);
+    __objFreeze(g.__audioBuffers);
 })();
 "#;
 
@@ -1992,6 +2093,7 @@ const LOCAL_TIME_JS: &str = r#"
     const D = Date, P = D.prototype, g = globalThis, off = g.__tzOffset;
     delete g.__tzOffset;
     const __MathAbs = Math.abs, __MathFloor = Math.floor, __StringFn = String;
+    const __reflectApply = Reflect.apply, __objDefineProperty = Object.defineProperty;
     const now = D.now();
     if (new D(now).getTimezoneOffset() === off(now)) return;
     const getTime = P.getTime, setTime = P.setTime, engineOff = P.getTimezoneOffset;
@@ -1999,26 +2101,26 @@ const LOCAL_TIME_JS: &str = r#"
     // A date whose UTC fields read as this instant's local fields, and back.
     const toLocal = (t) => t - off(t) * MIN;
     const fromLocal = (l) => { const guess = l + off(l) * MIN; return l + off(guess) * MIN; };
-    const def = (name, fn) => Object.defineProperty(P, name, { value: fn, writable: true, configurable: true });
+    const def = (name, fn) => __objDefineProperty(P, name, { value: fn, writable: true, configurable: true });
     const fields = ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds'];
     for (const f of fields) {
         const getUtc = P['getUTC' + f];
         def('get' + f, function () {
-            const t = getTime.call(this);
-            return t !== t ? NaN : getUtc.call(new D(toLocal(t)));
+            const t = __reflectApply(getTime, this, []);
+            return t !== t ? NaN : __reflectApply(getUtc, new D(toLocal(t)), []);
         });
         if (f === 'Day') continue;
         const setUtc = P['setUTC' + f];
         def('set' + f, function (...args) {
-            const t = getTime.call(this);
+            const t = __reflectApply(getTime, this, []);
             const local = new D(t !== t ? 0 : toLocal(t));
-            const l = setUtc.apply(local, args);
-            return setTime.call(this, l !== l ? NaN : fromLocal(l));
+            const l = __reflectApply(setUtc, local, args);
+            return __reflectApply(setTime, this, [l !== l ? NaN : fromLocal(l)]);
         });
     }
     def('getYear', function () { return this.getFullYear() - 1900; });
     def('getTimezoneOffset', function () {
-        const t = getTime.call(this);
+        const t = __reflectApply(getTime, this, []);
         return t !== t ? NaN : off(t);
     });
     // Formatting: run the engine's own formatter on an instant shifted so that its (wrong)
@@ -2030,11 +2132,11 @@ const LOCAL_TIME_JS: &str = r#"
     for (const name of ['toString', 'toDateString', 'toTimeString', 'toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
         const orig = P[name];
         def(name, function (...args) {
-            const t = getTime.call(this);
-            if (t !== t) return orig.apply(this, args);
+            const t = __reflectApply(getTime, this, []);
+            if (t !== t) return __reflectApply(orig, this, args);
             const s = new D(t);
-            setTime.call(s, t + (engineOff.call(s) - off(t)) * MIN);
-            return orig.apply(s, args).replace(/GMT[+-]\d{4}/, 'GMT' + zone(t));
+            __reflectApply(setTime, s, [t + (__reflectApply(engineOff, s, []) - off(t)) * MIN]);
+            return __reflectApply(orig, s, args).replace(/GMT[+-]\d{4}/, 'GMT' + zone(t));
         });
     }
     function LocalDate(...args) {
@@ -2049,7 +2151,7 @@ const LOCAL_TIME_JS: &str = r#"
     LocalDate.now = D.now;
     LocalDate.UTC = D.UTC;
     LocalDate.parse = D.parse;
-    Object.defineProperty(P, 'constructor', { value: LocalDate, writable: true, configurable: true });
+    __objDefineProperty(P, 'constructor', { value: LocalDate, writable: true, configurable: true });
     g.Date = LocalDate;
 })();
 "#;
@@ -2445,28 +2547,23 @@ impl SceneScriptEngine {
         let out: anyhow::Result<T> = self.context.with(|ctx| {
             let out = f(&ctx);
             if out.is_ok() && Instant::now() >= self.drain_skip_until.get() {
-                // Attribute drained continuations: `__step`/`__callAll` clear the
-                // current slot before returning, so jobs drained here would otherwise
-                // run (and set timers) with slot undefined — unattributed. Restore
-                // the last-running slot for the drain; timers they create then blame
-                // that slot, and a hang leaves it current for `blamed_slot`.
+                // Attribute drained continuations WITHOUT restoring the
+                // last-running slot: `__step`/`__callAll` clear the current
+                // slot before returning, and the queued jobs belong to
+                // whoever queued them — stamping (Promise reactions /
+                // queueMicrotask wrappers) restores the CREATOR slot around
+                // each stamped continuation, so stamped jobs attribute to
+                // their creator and timers they create blame the creator.
+                // Restoring last-running here would instead blame that
+                // (possibly unrelated) slot for every unstamped job — e.g.
+                // an async/await resume, whose QuickJS job carries no
+                // creator stamp and stays neutral below. A legitimately
+                // current slot left by `f` itself is kept as-is.
                 let cur = host_fn(&ctx, "__getCurSlot")
                     .ok()
                     .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
                     .flatten();
-                let mut restored_for_drain = false;
-                if cur.is_none() {
-                    let last = host_fn(&ctx, "__getLastSlot")
-                        .ok()
-                        .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
-                        .flatten();
-                    if let Some(last) = last {
-                        let _ = host_fn(&ctx, "__setCurSlot")
-                            .ok()
-                            .and_then(|f| f.call::<_, ()>((token.clone(), last)).ok());
-                        restored_for_drain = true;
-                    }
-                }
+                let no_current_slot = cur.is_none();
                 // Clear any stamp from an earlier drain: a stamp recorded during THIS
                 // drain (by a `then`/`queueMicrotask`-wrapped continuation, stamped
                 // with its creator slot at queue time) is what attributes a hang.
@@ -2480,8 +2577,8 @@ impl SceneScriptEngine {
                     // then). Keep the backoff either way; attribution differs: a
                     // stamped continuation (creator slot recorded at queue time)
                     // strikes its creator below, while an unstamped hang (async/
-                    // await internals) stays neutral when attribution was restored
-                    // above, so no slot is struck for an untrackable job.
+                    // await internals) stays neutral: no slot was restored
+                    // for the drain, so no slot is struck for an untrackable job.
                     self.drain_skip_until
                         .set(Instant::now() + DRAIN_RETRY_BACKOFF);
                     let stamped = host_fn(&ctx, "__getDrainStamp")
@@ -2495,7 +2592,7 @@ impl SceneScriptEngine {
                         let _ = host_fn(&ctx, "__setCurSlot")
                             .ok()
                             .and_then(|f| f.call::<_, ()>((token.clone(), stamped)).ok());
-                    } else if restored_for_drain {
+                    } else if no_current_slot {
                         // The queued job's owning slot is not trackable (QuickJS jobs
                         // carry no creator stamp), so blaming the last-running slot for
                         // a drained hang would strike an arbitrary script. Clear both

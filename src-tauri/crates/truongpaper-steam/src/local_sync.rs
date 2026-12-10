@@ -117,7 +117,11 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
             continue;
         }
         match c {
-            c if is_ascii_ws(c) => at_token_boundary = true,
+            // `\0` is a token boundary for this scan (the parser accepts a
+            // trailing NUL after the root pair): treating it as an ordinary
+            // token char cleared the boundary, so a following `//` comment
+            // was not recognised and its quotes/braces skewed the depth.
+            c if is_ascii_ws(c) || c == '\0' => at_token_boundary = true,
             '"' => {
                 if depth == 0 {
                     root_seen = true;
@@ -140,13 +144,20 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 && depth == 0
                 && !root_seen
                 && chars.get(i..i + 4) == Some(&['b', 'a', 's', 'e'])
-                // The parser's `skip` after `#base` allows zero whitespace before a
-                // `//` comment too: accept ws, a quote, or an immediate `//`.
-                && chars.get(i + 4).is_some_and(|n| {
-                    is_ascii_ws(*n)
-                        || *n == '"'
-                        || (*n == '/' && chars.get(i + 5) == Some(&'/'))
-                }) =>
+                // Parser predicate, mirrored exactly (keyvalues-parser pest
+                // grammar: `match_string("#base")` then `skip` then
+                // `quoted_raw_string | unquoted_string`): the directive is
+                // `#base` followed by ANY value start `skip`+token accepts —
+                // whitespace, a quote, an immediate `//` comment, an
+                // immediate BARE value (`#basefoo` is `#base` with bare value
+                // `foo...`; `#base/path` likewise), i.e. any next char that
+                // can start a skipped-to token. Only `{`/`}`/EOF cannot
+                // start the value token (the macro then fails and `#base`
+                // is an ordinary key). The old ws/quote/`//`-only gate
+                // missed the bare forms: the token latched `root_seen` via
+                // the ordinary-char arm and a FOLLOWING valid `#base` was
+                // mis-scanned as normal tokens.
+                && chars.get(i + 4).is_some_and(|n| !matches!(*n, '{' | '}')) =>
             {
                 // `#base` directive: the parser consumes exactly ONE following
                 // token (quoted or bare) as its value. Mirror that here: consume

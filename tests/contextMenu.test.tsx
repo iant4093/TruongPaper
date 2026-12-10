@@ -173,6 +173,38 @@ describe('context menu', () => {
     }
   });
 
+  it('right-click restore targets the CLICKED opener even when it never had focus (WKWebView-style target-only)', async () => {
+    const openSettings = vi.fn();
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    const other = document.createElement('button');
+    other.textContent = 'other';
+    document.body.append(opener, other);
+    // The opener is deliberately NOT focused (a WKWebView right-click does
+    // not focus its target first): focus sits on an unrelated control. The
+    // restore target must come from the event target, not activeElement.
+    other.focus();
+    expect(document.activeElement).toBe(other);
+    render(<ContextMenu onOpenSettings={openSettings} />);
+    try {
+      await act(async () => { fireEvent.contextMenu(opener); });
+      expect(document.activeElement).toBe(screen.getByRole('menu'));
+      // Keyboard path: Escape restores to the clicked opener, not `other`.
+      await act(async () => { fireEvent.keyDown(document.activeElement!, { key: 'Escape' }); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+      // Mouse path: same target-only restore on item activation.
+      other.focus();
+      await act(async () => { fireEvent.contextMenu(opener); });
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' })); });
+      expect(openSettings).toHaveBeenCalledTimes(1);
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+      other.remove();
+    }
+  });
+
   it('blocks clicks on disabled items via the run() guard (menu stays open, nothing runs)', async () => {
     const openSettings = vi.fn();
     render(<ContextMenu onOpenSettings={openSettings} />);

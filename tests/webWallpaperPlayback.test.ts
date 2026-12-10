@@ -33,8 +33,11 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     static nativeConnect = vi.fn();
     static nativeDisconnect = vi.fn();
     constructor(readonly context: object, readonly mediaElement?: Media) {}
-    connect(destination: unknown) { AudioNode.nativeConnect(destination); return destination; }
-    disconnect(destination: unknown) { AudioNode.nativeDisconnect(destination); }
+    // Rest-args forwarding (like the native WebIDL overloads): extra port
+    // arguments must reach the native stubs verbatim, and a no-arg
+    // disconnect() must arrive with NO arguments (disconnect-all semantics).
+    connect(destination: unknown, ...ports: unknown[]) { AudioNode.nativeConnect(destination, ...ports); return destination; }
+    disconnect(...args: unknown[]) { AudioNode.nativeDisconnect(...args); }
   }
   const playing = new Media();
   const idle = new Media();
@@ -83,6 +86,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // Elements living directly in this tree (nested-host fixtures): the
     // preload's recursive scan reaches them via querySelectorAll('*').
     elements: unknown[] = [];
+    // Shadow-tree animations (document.getAnimations excludes them; the
+    // preload's collectAnimations walk reaches them through this method).
+    animations: Array<{ id?: string; playState: string; playbackRate: number; pause(): void; play(): void }> = [];
+    getAnimations() { return this.animations; }
     querySelectorAll() { return this.elements; }
     addEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void) {
       this.handlers.set(type, [...(this.handlers.get(type) ?? []), handler]);
@@ -239,6 +246,9 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   return {
     win: (opts.rawWindow ? win : sandboxWindow) as unknown as typeof win, playing, idle, animation, reveal, AudioNode, root, clock, wall, date, timeout, interval,
     nativeRequest, nativeCancel, raw, hostToken, timerHandles, clearTimeoutNative, clearIntervalNative,
+    // Live native rAF pending map: lets a test capture a native frame
+    // callback BEFORE pause cancels its handle, then deliver it stale.
+    pendingFrames: pending,
     FakeElement, FakeAudioContext, FakeAnimation, FakeDateClass, FakeEventClass,
     FakeShadowRoot, FakeMutationObserver, mutationObservers, preHost, preShadow,
     latestTimer() {
@@ -355,6 +365,31 @@ it('freezes media and animations that start natively while paused, sparing the r
   expect(reveal.playState).toBe('running');
 });
 
+it('document sweeps reach untracked autoplay media via querySelectorAll only — volume-synced, but never play()-tracked for resume replay', async () => {
+  const { win, playing, idle } = page();
+  win.__truongpaper_set_paused(true);
+  // Untracked autoplay: the element starts raw, bypassing the play()
+  // wrapper (no trackMedia), and stops raw while paused (no wrapper pause).
+  idle.paused = false;
+  idle.paused = true;
+  // Tracked control: a suppressed play() while paused IS deferred for resume.
+  await playing.play();
+  expect(playing.paused).toBe(true);
+  // The set_volume sweep covers the whole document set (querySelectorAll),
+  // so the untracked element's level syncs like the tracked one's…
+  win.__truongpaper_set_volume(0.5);
+  expect(idle.outputLevel()).toBeCloseTo(0.5);
+  expect(playing.outputLevel()).toBeCloseTo(0.5);
+  win.__truongpaper_set_paused(false);
+  // …but resume replay comes only from the play()-tracked deferred set:
+  // the tracked element replays, the untracked one stays paused.
+  expect(playing.paused).toBe(false);
+  expect(idle.paused).toBe(true);
+  // Later volume changes still reach idle through the sweep alone.
+  win.__truongpaper_set_volume(0.25);
+  expect(idle.outputLevel()).toBeCloseTo(0.25);
+});
+
 it('scales a wallpaper’s own media mix and Web Audio output without changing project levels', async () => {
   const { win, playing, AudioNode } = page();
   const master = { gain: { value: 1 } };
@@ -423,11 +458,11 @@ it('connect() to a non-destination passes through, disconnect() with no args pas
   expect(gainCreations).toBe(1);
   expect(stateListeners).toHaveLength(1);
   // disconnect() with NO argument: native passthrough (disconnect-everything
-  // semantics), NOT a master-targeted disconnect. (The harness's native
-  // stub forwards its single WebIDL-optional parameter as undefined.)
+  // semantics), NOT a master-targeted disconnect — and it must arrive with
+  // NO arguments at all (the harness stub now forwards rest args verbatim).
   AudioNode.nativeDisconnect.mockClear();
   (node as unknown as { disconnect(): void }).disconnect();
-  expect(AudioNode.nativeDisconnect.mock.calls).toEqual([[undefined]]);
+  expect(AudioNode.nativeDisconnect.mock.calls).toEqual([[]]);
   // Explicit destination disconnect still routes through the master.
   AudioNode.nativeDisconnect.mockClear();
   node.disconnect(context.destination);
@@ -442,6 +477,45 @@ it('connect() to a non-destination passes through, disconnect() with no args pas
   const node2 = new AudioNode(context);
   node2.connect(context.destination);
   expect(gainCreations).toBe(2);
+});
+
+it('connect/disconnect forward extra port arguments to the native calls (master-routed and passthrough)', () => {
+  const { win, AudioNode } = page();
+  const master = { gain: { value: 1 } };
+  const context = {
+    destination: {},
+    state: 'running',
+    createGain: vi.fn(() => master),
+    addEventListener: vi.fn(),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  win.__truongpaper_set_volume(0.5);
+  const node = new AudioNode(context);
+  const portA = { name: 'portA' };
+  const portB = { name: 'portB' };
+  // Destination connect: native receives (master -> destination) once, then
+  // (node -> master) with BOTH extra ports forwarded verbatim.
+  AudioNode.nativeConnect.mockClear();
+  expect(node.connect(context.destination, portA, portB)).toBe(context.destination);
+  expect(AudioNode.nativeConnect.mock.calls).toContainEqual([master, portA, portB]);
+  // Non-destination connect: pure passthrough, ports included.
+  AudioNode.nativeConnect.mockClear();
+  const other = { gain: { value: 1 } };
+  expect(node.connect(other, portA)).toBe(other);
+  expect(AudioNode.nativeConnect.mock.calls).toEqual([[other, portA]]);
+  // Disconnect from the destination routes through the master WITH ports…
+  AudioNode.nativeDisconnect.mockClear();
+  node.disconnect(context.destination, portA, portB);
+  expect(AudioNode.nativeDisconnect.mock.calls).toEqual([[master, portA, portB]]);
+  // …disconnect() with no args forwards NO arguments (disconnect-all)…
+  AudioNode.nativeDisconnect.mockClear();
+  (node as unknown as { disconnect(): void }).disconnect();
+  expect(AudioNode.nativeDisconnect.mock.calls).toEqual([[]]);
+  // …and a non-destination disconnect passes through with its ports.
+  AudioNode.nativeDisconnect.mockClear();
+  node.disconnect(other, portA);
+  expect(AudioNode.nativeDisconnect.mock.calls).toEqual([[other, portA]]);
 });
 
 it('applies playback speed to media, animations and the frame clock, and the picture controls to the page', async () => {
@@ -467,6 +541,22 @@ it('applies playback speed to media, animations and the frame clock, and the pic
   win.__truongpaper_apply_web_adjustments({ playbackSpeed: 1, brightness: 0, contrast: 1, saturation: 1, hueShift: 0, zoom: 1.5, offsetX: 0.2, offsetY: 0 });
   expect(root.style.filter).toBe('');
   expect(root.style.transform).toBe('scale(1.5) translate(10vw, 0vh)');
+});
+
+it('same-rate adjustment updates still apply filter/transform (the picture path is independent of the rate-change branch)', async () => {
+  const { win, playing, animation, root } = page();
+  await playing.play();
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2, brightness: 0.2, contrast: 1, saturation: 1.5, hueShift: 0, zoom: 1, offsetX: 0, offsetY: 0 });
+  expect(root.style.filter).toBe('brightness(1.2) contrast(1) saturate(1.5) hue-rotate(0rad)');
+  expect(playing.playbackRate).toBe(2);
+  expect(animation.playbackRate).toBe(2);
+  // Playback speed UNCHANGED (2 -> 2): the rate-sync branch is skipped, but
+  // the new picture values must still land on the root element.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2, brightness: 0, contrast: 1.2, saturation: 1, hueShift: 0.5, zoom: 1.5, offsetX: 0.2, offsetY: -0.1 });
+  expect(root.style.filter).toBe('brightness(1) contrast(1.2) saturate(1) hue-rotate(0.5rad)');
+  expect(root.style.transform).toBe('scale(1.5) translate(10vw, -5vh)');
+  expect(playing.playbackRate).toBe(2);
+  expect(animation.playbackRate).toBe(2);
 });
 
 it('runs Date.now, performance.now and timers at the playback speed', () => {
@@ -643,6 +733,37 @@ it('freezes animations and audio contexts created while paused until resume', ()
   expect(ctx.state).toBe('running');
 });
 
+it('AudioContext wrapper forwards new.target to subclasses and throws TypeError without new', () => {
+  const p = page();
+  const { win } = p;
+  type CtxCtor = abstract new () => InstanceType<typeof p.FakeAudioContext>;
+  const Ctx = win.AudioContext as unknown as CtxCtor;
+  // Calling the wrapped constructor as a plain function is a TypeError, like
+  // the native constructor — never a silently constructed context. (The
+  // error is minted in the vm sandbox realm, so pin by name/message rather
+  // than instanceof the test realm's TypeError.)
+  let thrown: unknown;
+  try { (Ctx as unknown as () => unknown)(); } catch (e) { thrown = e; }
+  expect((thrown as Error).name).toBe('TypeError');
+  expect((thrown as Error).message).toMatch(/AudioContext constructor requires 'new'/);
+  class SubCtx extends Ctx {
+    marker() { return 'sub'; }
+  }
+  win.__truongpaper_set_paused(true);
+  const ctx = new SubCtx();
+  // Reflect.construct(Ctor, args, new.target): the instance carries the
+  // SUBCLASS prototype (and its methods), not a plain Ctor instance.
+  expect(ctx).toBeInstanceOf(SubCtx);
+  expect(ctx).toBeInstanceOf(p.FakeAudioContext);
+  expect(ctx.marker()).toBe('sub');
+  // …and the created-while-paused suspension still applies through the subclass.
+  expect(ctx.suspend).toHaveBeenCalledTimes(1);
+  expect(ctx.state).toBe('suspended');
+  win.__truongpaper_set_paused(false);
+  expect(ctx.resume).toHaveBeenCalledTimes(1);
+  expect(ctx.state).toBe('running');
+});
+
 it('suspends contexts that connect while paused, bypasses offline rendering, dedupes master gain', () => {
   const { win, AudioNode } = page();
   let gainCreations = 0;
@@ -807,6 +928,31 @@ it('fires a timer created while paused after resume with its remaining delay', (
   expect(tick).toHaveBeenCalledTimes(1);
 });
 
+it('timers created while paused and cleared before resume are not resurrected by thaw (clearTimer null-handle path)', () => {
+  const p = page();
+  const { win, timeout, clearTimeoutNative } = p;
+  win.__truongpaper_set_paused(true);
+  const tick = vi.fn();
+  const tickInterval = vi.fn();
+  const id = win.setTimeout(tick, 800);
+  const iid = win.setInterval(tickInterval, 100);
+  // Created while paused: entries exist with null handles, nothing armed.
+  expect(p.timerHandles.size).toBe(0);
+  const nativeCallsBefore = timeout.mock.calls.length;
+  // Clearing a null-handle entry must simply delete it (no native clear
+  // call is possible — there is no handle), for both timeout and interval.
+  win.clearTimeout(id);
+  win.clearInterval(iid);
+  expect(clearTimeoutNative.mock.calls.filter(([h]) => h === id || h === iid)).toEqual([]);
+  win.__truongpaper_set_paused(false);
+  // Thaw iterates the pending map: cleared entries are gone, so nothing is
+  // re-armed (no new native timer) and the handlers can never fire.
+  expect(timeout.mock.calls.length).toBe(nativeCallsBefore);
+  expect(p.timerHandles.size).toBe(0);
+  expect(tick).not.toHaveBeenCalled();
+  expect(tickInterval).not.toHaveBeenCalled();
+});
+
 it('re-arms pending timers at the new rate when playback speed changes', () => {
   const p = page();
   const { win, clock, clearTimeoutNative } = p;
@@ -834,6 +980,26 @@ it('draws a frame requested while paused once playback resumes', () => {
   win.requestAnimationFrame(draw);
   frame(100);
   expect(draw).not.toHaveBeenCalled();
+  win.__truongpaper_set_paused(false);
+  frame(200);
+  expect(draw).toHaveBeenCalledExactlyOnceWith(200);
+});
+
+it('a native frame callback queued pre-pause and delivered while paused is dropped by the schedule guard, then delivers once on resume', () => {
+  const p = page();
+  const { win, frame } = p;
+  const draw = vi.fn();
+  win.requestAnimationFrame(draw);
+  // Capture the NATIVE callback before pause cancels its handle (pause
+  // removes it from the pending map, so frame() alone could never deliver
+  // this stale copy — exactly the race the schedule guard exists for).
+  const nativeCb = [...p.pendingFrames.values()][0] as (time: number) => void;
+  expect(typeof nativeCb).toBe('function');
+  win.__truongpaper_set_paused(true);
+  nativeCb(100); // stale delivery while paused
+  expect(draw).not.toHaveBeenCalled();
+  // The guard leaves the frame queued (paused short-circuits the delete):
+  // resume re-schedules it and it delivers exactly once.
   win.__truongpaper_set_paused(false);
   frame(200);
   expect(draw).toHaveBeenCalledExactlyOnceWith(200);
@@ -1059,6 +1225,58 @@ it('wires shadow roots that already existed before the preload ran (initial scan
   // through it must pause and rate-sync like any wired root.
   idle.paused = false;
   p.preShadow!.dispatch('play', { target: p.preHost, composedPath: () => [idle, p.preShadow, p.preHost] });
+  expect(idle.paused).toBe(true);
+  expect(idle.playbackRate).toBe(2);
+  win.__truongpaper_set_paused(false);
+});
+
+it('collects shadow-root animations via root.getAnimations (rate sync, pause, resume)', () => {
+  const p = page();
+  const { win } = p;
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  const shadowAnim = {
+    id: 'shadow-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  shadow.animations.push(shadowAnim);
+  // Rate sync walks document animations AND wired shadow roots alike.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(shadowAnim.playbackRate).toBe(2);
+  expect(p.animation.playbackRate).toBe(2);
+  // Pause freezes the shadow animation (collectAnimations), resume replays it.
+  win.__truongpaper_set_paused(true);
+  expect(shadowAnim.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(shadowAnim.playState).toBe('running');
+});
+
+it('ancestor scan recurses through shadow-root elements (nested pre-existing roots wired from the outer host)', () => {
+  const p = page();
+  const { win, idle } = p;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  // A pre-existing nested structure inserted at once: outer host -> outer
+  // shadow root -> inner host (an ELEMENT of the outer root) -> inner root.
+  // Neither root went through attachShadow, so only the observer's recursive
+  // scan (through the root's own querySelectorAll elements) can wire them.
+  const outerHost = new p.FakeElement();
+  const outerShadow = new p.FakeShadowRoot();
+  outerHost.shadowRoot = outerShadow;
+  const innerHost = new p.FakeElement();
+  outerShadow.elements.push(innerHost);
+  const innerShadow = new p.FakeShadowRoot();
+  innerHost.shadowRoot = innerShadow;
+  p.mutationObservers[0].cb([{ addedNodes: [outerHost] }]);
+  // Both roots got wired AND observed for later insertions inside them.
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(outerShadow, { childList: true, subtree: true });
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(innerShadow, { childList: true, subtree: true });
+  idle.paused = false;
+  idle.playbackRate = 1;
+  innerShadow.dispatch('play', { target: innerHost, composedPath: () => [idle, innerShadow, innerHost, outerShadow, outerHost] });
   expect(idle.paused).toBe(true);
   expect(idle.playbackRate).toBe(2);
   win.__truongpaper_set_paused(false);

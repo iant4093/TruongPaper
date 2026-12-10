@@ -703,9 +703,16 @@ impl ParticleSystemInstance {
                 instantaneous_due = remaining.min(max_count.max(1));
                 to_spawn += instantaneous_due;
             }
-            let add = emitter.rate * self.overrides.rate.max(0.0) * emit_dt;
-            if add.is_finite() && add > 0.0 {
-                self.emit_accumulators[e_idx] += add;
+            // Product in f64, clamped to the particle cap before it becomes
+            // accumulator debt: in f32 a huge-but-finite rate product
+            // overflowed to infinity and was dropped (zero spawns at maximal
+            // rate), and unclamped debt floors to a saturating count that
+            // spawns for thousands of later frames.
+            let add = emitter.rate as f64 * self.overrides.rate.max(0.0) as f64 * emit_dt as f64;
+            if add > 0.0 {
+                let capped = add.min(max_count.max(1) as f64);
+                self.emit_accumulators[e_idx] =
+                    clamp_f64_to_f32(self.emit_accumulators[e_idx] as f64 + capped);
             }
             if !self.emit_accumulators[e_idx].is_finite() {
                 self.emit_accumulators[e_idx] = 0.0;
@@ -1161,7 +1168,7 @@ impl Operator {
             "vortex" => Self::Vortex {
                 control_point: index("controlpoint"),
                 offset: vec3("offset", Vec3::ZERO),
-                axis: vec3("axis", Vec3::Z).normalize_or_zero(),
+                axis: normalize_vec3_f64(vec3("axis", Vec3::Z)),
                 inner: num("distanceinner", 0.0),
                 outer: num("distanceouter", 250.0),
                 speed_inner: num("speedinner", 100.0),
@@ -1249,7 +1256,15 @@ impl Operator {
                     let w = lerp(frequency.0, frequency.1, seeded(p.noise_seed, 1.0 + k));
                     let s = lerp(scale.0, scale.1, seeded(p.noise_seed, 4.0 + k));
                     let ph = lerp(phase.0, phase.1, seeded(p.noise_seed, 7.0 + k));
-                    delta[axis] = -s * w * (w * p.age + ph).sin() * dt;
+                    // `scale * freq` (and the sine argument) in f64, clamped
+                    // to f32: in f32 the product overflowed to infinity and
+                    // poisoned the position (sin argument inf -> NaN delta).
+                    delta[axis] = clamp_f64_to_f32(
+                        -(s as f64)
+                            * (w as f64)
+                            * (w as f64 * p.age as f64 + ph as f64).sin()
+                            * dt as f64,
+                    );
                 }
                 p.position += delta * mask;
             }
@@ -1333,12 +1348,22 @@ impl Operator {
                 scale,
                 threshold,
             } => {
-                let center = cps.get(control_point).copied().unwrap_or(Vec3::ZERO) + origin;
-                let to_cp = center - p.position;
-                let dist = to_cp.length();
-                if dist > 0.001 && dist < threshold {
-                    let falloff = 1.0 - (dist / threshold);
-                    p.velocity += (to_cp / dist) * scale * falloff * dt;
+                // Separation in f64 end to end: the f32 subtraction overflowed
+                // to infinity for opposite-huge centre/particle positions
+                // (then `to_cp / dist` was NaN/0), pinning the attract force.
+                let cp = cps.get(control_point).copied().unwrap_or(Vec3::ZERO);
+                let dx = cp.x as f64 + origin.x as f64 - p.position.x as f64;
+                let dy = cp.y as f64 + origin.y as f64 - p.position.y as f64;
+                let dz = cp.z as f64 + origin.z as f64 - p.position.z as f64;
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist > 0.001 && dist < threshold as f64 {
+                    let falloff = 1.0 - dist / threshold as f64;
+                    let k = scale as f64 * falloff * dt as f64 / dist;
+                    p.velocity = Vec3::new(
+                        clamp_f64_to_f32(p.velocity.x as f64 + dx * k),
+                        clamp_f64_to_f32(p.velocity.y as f64 + dy * k),
+                        clamp_f64_to_f32(p.velocity.z as f64 + dz * k),
+                    );
                 }
             }
             Self::Other => {}
@@ -1370,6 +1395,22 @@ fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
             }
         }
         _ => default,
+    }
+}
+
+/// Unit-normalises `v` in f64 (zero/non-finite length -> zero vector):
+/// f32 `normalize_or_zero` underflows tiny axes (length² = 0) and
+/// overflows huge ones (length = inf), silently dropping the direction.
+fn normalize_vec3_f64(v: Vec3) -> Vec3 {
+    let len = ((v.x as f64).powi(2) + (v.y as f64).powi(2) + (v.z as f64).powi(2)).sqrt();
+    if len > 0.0 && len.is_finite() {
+        Vec3::new(
+            (v.x as f64 / len) as f32,
+            (v.y as f64 / len) as f32,
+            (v.z as f64 / len) as f32,
+        )
+    } else {
+        Vec3::ZERO
     }
 }
 
@@ -1567,6 +1608,57 @@ mod override_tests {
     }
 
     #[test]
+    fn round8_operator_overflow_cases_stay_finite() {
+        let cps = [Vec3::ZERO; 8];
+        // Vortex axis: huge and tiny axes normalise in f64 (f32 length
+        // overflowed/underflowed to a zero axis).
+        for (axis_json, expected) in [
+            (
+                r#"{"name":"vortex","axis":"3e38 3e38 0"}"#,
+                Vec3::new(
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                    0.0,
+                ),
+            ),
+            (r#"{"name":"vortex","axis":"1e-30 0 0"}"#, Vec3::X),
+        ] {
+            let Operator::Vortex { axis, .. } = compile(axis_json) else {
+                panic!("vortex expected");
+            };
+            assert!(
+                axis.is_finite() && (axis - expected).length() < 1e-5,
+                "{axis:?}"
+            );
+        }
+        // Oscillate: scale*freq overflow must saturate, not NaN the position.
+        let mut p = particle();
+        let osc = compile(
+            r#"{"name":"oscillateposition","frequencymin":3e38,"frequencymax":3e38,"scalemin":3e38,"scalemax":3e38,"phasemin":0,"phasemax":0}"#,
+        );
+        osc.apply(&mut p, 0.001, 0.0, 0.0, &cps);
+        assert!(p.position.is_finite(), "{:?}", p.position);
+        // Attract across opposite-huge positions: f64 separation keeps the
+        // direction (f32 subtraction overflowed to inf, dist inf, NaN force).
+        let mut p = particle();
+        p.position = Vec3::new(-3e38, 0.0, 0.0);
+        let mut cps = [Vec3::ZERO; 8];
+        cps[0] = Vec3::new(3e38, 0.0, 0.0);
+        let attract = Operator::ControlPointAttract {
+            control_point: 0,
+            origin: Vec3::ZERO,
+            scale: 100.0,
+            threshold: f32::INFINITY,
+        };
+        attract.apply(&mut p, 0.01, 0.0, 0.0, &cps);
+        assert!(
+            p.velocity.is_finite() && p.velocity.x > 0.0,
+            "{:?}",
+            p.velocity
+        );
+    }
+
+    #[test]
     fn operators_are_compiled_once_per_file() {
         let file = ParticleFile::from_json_str(
             r#"{"maxcount":1,"operator":[{"name":"movement"},{"name":"alphafade"}]}"#,
@@ -1646,5 +1738,16 @@ mod round13_tests {
         assert_eq!(wrap_turbulence_time(0.0, 5.0), 0.0);
         assert_eq!(wrap_turbulence_time(-1.5, 3.0), -4.5);
         assert_eq!(wrap_turbulence_time(1.0, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn emission_product_overflowing_f32_still_spawns_to_cap() {
+        // rate * override in f32 overflows to infinity (dropped: zero
+        // spawns); in f64 it saturates at the particle cap.
+        let mut sys = system(r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":3e38}]}"#);
+        sys.overrides.rate = 3e38;
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 10);
+        assert!(sys.emit_accumulators[0].is_finite() && sys.emit_accumulators[0] <= 10.0);
     }
 }

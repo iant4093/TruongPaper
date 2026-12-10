@@ -38,6 +38,34 @@ describe('caption settings', () => {
     expect(hasOwnCaption({ photoCaptionByMonitor: { '': { time: true, album: true, exif: true } } } as unknown as AppSettings, '')).toBe(false);
   });
 
+  it('monitor ids colliding with Object.prototype (toString/constructor) are not phantom overrides', () => {
+    const s = settings(); // default: time on, album/exif off; no overrides
+    // Inherited members must not count as a display's own caption…
+    expect(hasOwnCaption(s, 'toString')).toBe(false);
+    expect(hasOwnCaption(s, 'constructor')).toBe(false);
+    expect(hasOwnCaption(null, 'toString')).toBe(false);
+    // …and captionFor those ids falls back to the DEFAULT, never to the
+    // inherited function/object on Object.prototype.
+    expect(captionFor(s, 'toString')).toEqual({ time: true, album: false, exif: false });
+    expect(captionFor(s, 'constructor')).toEqual({ time: true, album: false, exif: false });
+    // An OWN override under the same name is a real override, though.
+    const withOwn = settings({
+      photoCaptionByMonitor: Object.fromEntries([
+        ['toString', { time: false, album: true, exif: true }],
+        ['constructor', { time: false, album: false, exif: true }],
+      ]),
+    });
+    expect(hasOwnCaption(withOwn, 'toString')).toBe(true);
+    expect(hasOwnCaption(withOwn, 'constructor')).toBe(true);
+    expect(captionFor(withOwn, 'toString')).toEqual({ time: false, album: true, exif: true });
+    expect(captionFor(withOwn, 'constructor')).toEqual({ time: false, album: false, exif: true });
+    // Patching a prototype-named display creates a genuine own entry copied
+    // from the default (not a write onto Object.prototype).
+    expect(captionPatch(s, 'toString', 'album', true)).toEqual({
+      photoCaptionByMonitor: { toString: { time: true, album: true, exif: false } },
+    });
+  });
+
   it('a change for one display copies the default and leaves the others alone', () => {
     const s = settings({ photoCaptionByMonitor: { B: { time: false, album: true, exif: false } } });
     expect(captionPatch(s, 'A', 'exif', true)).toEqual({

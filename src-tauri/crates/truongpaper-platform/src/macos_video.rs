@@ -193,6 +193,21 @@ type PendingAvRelease = (
 static PENDING_AV_RELEASES: parking_lot::Mutex<Vec<PendingAvRelease>> =
     parking_lot::Mutex::new(Vec::new());
 
+/// Locks a `std` mutex, reclaiming the guard from a poisoned mutex instead
+/// of panicking: these cells only hold `Option`s taken under the lock, so
+/// a panic by a previous holder (e.g. in the work taken out of `shared`)
+/// leaves the contents consistent, and an `unwrap` panic here would drop
+/// retained AVFoundation objects off the main queue / lose reclaimable
+/// work. Callers also scope the guard tightly (take the value out in a
+/// single statement) so no lock is held across `on_main` work or drops (Edition 2021
+/// temporary-guard lifetimes would otherwise hold it for the whole
+/// `if let`/`match` body).
+fn lock_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Releases `pending` on the main queue, reclaiming it (undropped) when the
 /// dispatch times out unrun instead of losing it to the timed-out closure:
 /// the fields live in a shared cell the closure takes from, so a dropped
@@ -207,7 +222,10 @@ fn release_retained_on_main_reclaimable(
     let cell_in_block = std::sync::Arc::clone(&cell);
     let ran = on_main_impl(
         move || {
-            if let Some((player, item, output, token)) = cell_in_block.lock().unwrap().take() {
+            // Take under a tightly-scoped guard: it is dropped before the
+            // retained objects are dropped below (on this main queue).
+            let taken = lock_recover(&cell_in_block).take();
+            if let Some((player, item, output, token)) = taken {
                 let player = player.into_inner();
                 let item = item.into_inner();
                 let output = output.into_inner();
@@ -226,7 +244,7 @@ fn release_retained_on_main_reclaimable(
     if ran {
         return Ok(());
     }
-    let reclaimed = cell.lock().unwrap().take();
+    let reclaimed = lock_recover(&cell).take();
     match reclaimed {
         Some(pending) => Err(pending),
         // The main-queue block claimed the cell (it ran, or panicked there
@@ -286,24 +304,32 @@ fn on_main_impl<R: Send + 'static>(
     let (tx, rx) = std::sync::mpsc::channel::<R>();
     let shared2 = std::sync::Arc::clone(&shared);
     dispatch2::DispatchQueue::main().exec_async(move || {
-        if let Some(work) = shared2.lock().unwrap().take() {
+        // Guard dropped at the `;` before `work()` runs: no lock is held
+        // across the dispatched work (which may itself touch `shared`).
+        let work = lock_recover(&shared2).take();
+        if let Some(work) = work {
             let _ = tx.send(work());
         }
     });
     match timeout {
         Some(budget) => match rx.recv_timeout(budget) {
             Ok(value) => Some(value),
-            Err(_) => match shared.lock().unwrap().take() {
-                // Not serviced yet: drop the work unrun (the queued block will find the
-                // slot empty) and report failure; never run it on this thread.
-                Some(work) => {
-                    drop(work);
-                    None
+            Err(_) => {
+                // Take under a guard dropped at the `;`: no lock is held
+                // across `drop(work)` or the blocking `rx.recv()` below.
+                let claimed = lock_recover(&shared).take();
+                match claimed {
+                    // Not serviced yet: drop the work unrun (the queued block will find the
+                    // slot empty) and report failure; never run it on this thread.
+                    Some(work) => {
+                        drop(work);
+                        None
+                    }
+                    // The main queue took the work and is running it: wait for its result
+                    // (`None` if the producing end went away, e.g. a panic there).
+                    None => rx.recv().ok(),
                 }
-                // The main queue took the work and is running it: wait for its result
-                // (`None` if the producing end went away, e.g. a panic there).
-                None => rx.recv().ok(),
-            },
+            }
         },
         // Unbounded: block until the main queue services the block (its result,
         // or `None` if the producing end went away). Used only by the detached
@@ -736,12 +762,14 @@ impl MacVideoDecoder {
         let cell = std::sync::Arc::new(std::sync::Mutex::new(Some(std::mem::take(buf))));
         let callback_cell = std::sync::Arc::clone(&cell);
         let result = self.with_latest_bgra_frame(move |width, height, stride, pixels| {
-            let mut owned = callback_cell.lock().unwrap().take().unwrap_or_default();
+            // Guards are statement-scoped: neither is held across the fill.
+            let mut owned = lock_recover(&callback_cell).take().unwrap_or_default();
             fill_pooled(&mut owned, pixels);
-            *callback_cell.lock().unwrap() = Some(owned);
+            *lock_recover(&callback_cell) = Some(owned);
             (width, height, stride)
         });
-        if let Some(owned) = cell.lock().unwrap().take() {
+        let pooled = lock_recover(&cell).take();
+        if let Some(owned) = pooled {
             *buf = owned;
         }
         result
@@ -1116,7 +1144,7 @@ impl MacVideoDecoder {
             match std::thread::Builder::new()
                 .name("truongpaper-mac-video-release".into())
                 .spawn(move || {
-                    let taken = cell_retry.lock().unwrap().take();
+                    let taken = lock_recover(&cell_retry).take();
                     if let Some((player, item, output, token)) = taken {
                         let _ = release_retained_on_main(player, item, output, token, None);
                     }
@@ -1138,7 +1166,9 @@ impl MacVideoDecoder {
             // No thread could spawn: park the fields in the pending-release
             // list (retried on the next decoder drop) instead of letting the
             // cell drop them on this thread — never release off-main.
-            if let Some(pending) = cell.lock().unwrap().take() {
+            // Guard dropped at the `;`, before taking the pending-releases lock.
+            let parked = lock_recover(&cell).take();
+            if let Some(pending) = parked {
                 tracing::warn!(
                     "detached video release thread unavailable; parking retained \
                      AVFoundation objects in the pending-release list (intentionally \

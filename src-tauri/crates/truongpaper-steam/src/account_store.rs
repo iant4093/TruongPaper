@@ -149,27 +149,116 @@ fn deflate(raw: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-/// Folders .NET may use as the per-user IsolatedStorage root.
+/// Home-directory candidates for the Unix IsolatedStorage roots, std-only
+/// (no libc `getpwuid`, no `dirs` dependency):
+/// 1. `$HOME` when set, non-empty and absolute (an empty or relative HOME
+///    would make the roots CWD-relative and scan the process working
+///    directory — never acceptable for a credential-store scan).
+/// 2. Otherwise the passwd entry: `/etc/passwd` is parsed for the entry
+///    whose UID matches `$UID` (when set) or whose name matches `$USER`,
+///    and its home field (field 6) is used when absolute.
+/// 3. Otherwise the conventional dirs-equivalent path — `/Users/<USER>` on
+///    macOS, `/home/<USER>` on Linux — but only when `$USER` is a plain
+///    single path component and that directory actually exists.
+fn home_dir_candidates() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        if home.is_absolute() {
+            out.push(home);
+            return out;
+        }
+        // Empty/relative HOME: fall through to the passwd/conventional
+        // candidates instead of ever treating "" as a relative root.
+    }
+    #[cfg(unix)]
+    {
+        let uid = std::env::var("UID").ok();
+        let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
+        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+            for line in passwd.lines() {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() < 6 {
+                    continue;
+                }
+                let (name, entry_uid, home) = (fields[0], fields[2], fields[5]);
+                let matches = match (&uid, &user) {
+                    (Some(uid), _) => entry_uid == uid.as_str(),
+                    (None, Some(user)) => name == user.as_str(),
+                    (None, None) => false,
+                };
+                if matches && home.starts_with('/') {
+                    out.push(PathBuf::from(home));
+                    return out;
+                }
+            }
+        }
+        if let Some(user) = user {
+            // Single-component sanity: the conventional path is built by
+            // joining the username, so separators/dots must never let it
+            // escape the conventional parent.
+            let plain = !user.is_empty()
+                && user != "."
+                && user != ".."
+                && user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+            if plain {
+                #[cfg(target_os = "macos")]
+                let candidate = PathBuf::from(format!("/Users/{user}"));
+                #[cfg(target_os = "linux")]
+                let candidate = PathBuf::from(format!("/home/{user}"));
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                let candidate = PathBuf::from(format!("/home/{user}"));
+                if candidate.is_dir() {
+                    out.push(candidate);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Folders .NET may use as the per-user IsolatedStorage root. Empty or
+/// relative env values never produce a root (they would be CWD-relative):
+/// on Windows an empty/unset `LOCALAPPDATA` falls back to
+/// `%USERPROFILE%\AppData\Local`; on Unix an unset/empty/relative `HOME`
+/// falls back per [`home_dir_candidates`].
 fn isolated_storage_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if cfg!(windows) {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            roots.push(PathBuf::from(local).join("IsolatedStorage"));
+        let local = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .map(|profile| profile.join("AppData").join("Local"))
+            });
+        if let Some(local) = local {
+            roots.push(local.join("IsolatedStorage"));
         }
     } else {
-        // .NET on Unix honours $XDG_DATA_HOME (default ~/.local/share).
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            roots.push(PathBuf::from(xdg).join("IsolatedStorage"));
+        // .NET on Unix honours $XDG_DATA_HOME (default ~/.local/share);
+        // a relative XDG value is invalid per spec and ignored.
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            roots.push(xdg.join("IsolatedStorage"));
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
+        for home in home_dir_candidates() {
             // .NET 8+ on macOS, then older .NET / other Unix.
             roots.push(home.join("Library/Application Support/IsolatedStorage"));
             roots.push(home.join(".local/share/IsolatedStorage"));
         }
     }
     let mut seen = std::collections::HashSet::new();
-    roots.retain(|r| seen.insert(r.clone()));
+    roots.retain(|r| r.is_absolute() && seen.insert(r.clone()));
     roots
 }
 

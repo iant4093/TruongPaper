@@ -235,10 +235,12 @@ fn system_filetime_100ns() -> u64 {
 ///    creation time no later than the pass-1 snapshot: without it, a pid
 ///    recycled between the passes by an unrelated process (whose pass-2
 ///    parent is not a descendant) would be admitted on the strength of
-///    the dead descendant's pass-1 membership alone. They must also
-///    satisfy the parent lower bound (`creation >= parent creation`, the
-///    parent looked up in the snapshot map): a child predating its claimed
-///    parent is a recycled pid/parent pairing, not a real descent.
+///    the dead descendant's pass-1 membership alone. Every admission
+///    (union-only or pass-2-linked) must also satisfy the parent lower
+///    bound (`creation >= parent creation`, the parent looked up in the
+///    snapshot map) when the claimed parent's incarnation is known in
+///    pass 2: a child predating its claimed parent is a recycled
+///    pid/parent pairing, not a real descent.
 ///
 /// Recycle guard: the ToolHelp snapshot is a frozen point-in-time list, so
 /// every pid in it was created no later than the snapshot moment. The
@@ -343,11 +345,13 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
                 // Pass-2-only descendant: capture now, verified against the
                 // snapshot timestamp below (creation after the snapshot =
                 // a recycled pid, not the snapshotted process).
-                match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                // SAFETY: `pid` is from the frozen snapshot; the handle is
+                // closed below before its value is used.
+                match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
                     Ok(h) => {
                         // SAFETY: `h` is a live handle closed below.
                         let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
-                        let _ = CloseHandle(h);
+                        let _ = unsafe { CloseHandle(h) };
                         created
                     }
                     Err(_) => 0,
@@ -355,14 +359,16 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
             }
         };
         created_by_pid.insert(pid, created_100ns);
-        if !descendants2.contains(&pid) {
-            // Parent lower bound for union-only admissions: the claimed
-            // parent (from the pass-2 snapshot map) cannot have been
-            // created after this process. The parent's creation comes
-            // from the snapshot captures when available; a parent absent
-            // from the map (exited — the legitimate orphan case) or with
-            // an unreadable creation (`0`) cannot be checked and passes
-            // via `creation_parent_bound_ok`.
+        {
+            // Parent lower bound for ALL admissions (not only union-only):
+            // the claimed parent (from the pass-2 snapshot map) cannot have
+            // been created after this process. The parent's creation comes
+            // from the snapshot captures when available, else is captured
+            // on demand when the parent incarnation is known in pass 2
+            // (present in `parents2`); a parent absent from pass 2 (exited
+            // — the legitimate orphan case) or with an unreadable creation
+            // (`0`) cannot be checked and passes via
+            // `creation_parent_bound_ok`.
             let parent_created_100ns = if let Some(&known) = created_by_pid.get(&parent_pid) {
                 known
             } else if parents2.iter().any(|&(p, _)| p == parent_pid) {
@@ -370,15 +376,16 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
                 // handle is closed below. A process that exited or
                 // was recycled since the snapshot yields `0`/a newer
                 // creation, both handled by the bound.
-                let created =
-                    match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent_pid) {
-                        Ok(h) => {
-                            let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
-                            let _ = CloseHandle(h);
-                            created
-                        }
-                        Err(_) => 0,
-                    };
+                let created = match unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent_pid)
+                } {
+                    Ok(h) => {
+                        let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
+                        let _ = unsafe { CloseHandle(h) };
+                        created
+                    }
+                    Err(_) => 0,
+                };
                 created_by_pid.insert(parent_pid, created);
                 created
             } else {

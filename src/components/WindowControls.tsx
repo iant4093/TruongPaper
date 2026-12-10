@@ -31,25 +31,40 @@ const useTrayReopenable = (): boolean => {
     let alive = true;
     let retryTimer: number | undefined;
     let attempt = 0;
+    let querySeq = 0;
+    let inFlightSeq = 0;
     const MAX_RETRIES = 5;
+    const clearRetryTimer = () => {
+      if (retryTimer !== undefined) { window.clearTimeout(retryTimer); retryTimer = undefined; }
+    };
     const query = () => {
+      // Single-flight: a focus (or retry) arriving while a query is already
+      // in flight must not start a concurrent one whose slower, older
+      // result could land after — and overwrite — the fresh one.
+      if (inFlightSeq !== 0) return;
+      const seq = ++querySeq;
+      inFlightSeq = seq;
       // Async-wrapped so a synchronously-throwing invoke also fails closed.
       void Promise.resolve()
         .then(() => invoke<boolean>('tray_is_reopenable'))
         .then((v) => {
-          if (!alive) return;
+          if (inFlightSeq === seq) inFlightSeq = 0;
+          if (!alive || seq !== querySeq) return;
+          clearRetryTimer();
           attempt = 0;
           setReopenable(v === true);
         })
         .catch(() => {
-          if (!alive) return;
+          if (inFlightSeq === seq) inFlightSeq = 0;
+          if (!alive || seq !== querySeq) return;
           setReopenable(false);
           // Bounded backoff: a transiently failing query must not stick the
           // label at "Close" forever when the click would actually hide.
           if (attempt < MAX_RETRIES) {
             const delay = Math.min(8000, 500 * 2 ** attempt);
             attempt += 1;
-            retryTimer = window.setTimeout(query, delay);
+            clearRetryTimer();
+            retryTimer = window.setTimeout(() => { retryTimer = undefined; query(); }, delay);
           }
         });
     };
@@ -58,13 +73,15 @@ const useTrayReopenable = (): boolean => {
     // while this window was unfocused, and the label must track it.
     const onFocus = () => {
       attempt = 0;
-      if (retryTimer !== undefined) { window.clearTimeout(retryTimer); retryTimer = undefined; }
+      clearRetryTimer();
       query();
     };
     window.addEventListener('focus', onFocus);
     return () => {
       alive = false;
-      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      querySeq += 1;
+      inFlightSeq = 0;
+      clearRetryTimer();
       window.removeEventListener('focus', onFocus);
     };
   }, []);

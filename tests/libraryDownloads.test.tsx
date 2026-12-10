@@ -171,7 +171,10 @@ describe('Library downloads', () => {
       expect(btn.textContent).toBe('Cancel download');
       expect(btn.disabled).toBe(false);
     });
-    await act(async () => {});
+    // Flush a frame before asserting: focus recovery is rAF-scheduled, so
+    // asserting in the same microtask turn could pass spuriously before a
+    // steal had any chance to happen.
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     // …but focus recovery only reclaims focus lost to <body>: it must NOT
     // steal from the control the user moved to during the flight.
     expect(document.activeElement).toBe(allFilter);
@@ -218,6 +221,11 @@ describe('Library downloads', () => {
     const searchBox = screen.getByRole('textbox', { name: 'Search library' });
     searchBox.focus();
     searchBox.blur();
+    // Precondition for the recovery assertion below: focus is ACTUALLY on
+    // <body> before the rejected cancel settles (not still on the disabled
+    // button as jsdom would leave it) — without this, the recovery-to-search
+    // assert could pass by focus never having been lost at all.
+    expect(document.activeElement).toBe(document.body);
     await vi.waitFor(() => {
       const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
       expect(btn.textContent).toBe('Cancel download');

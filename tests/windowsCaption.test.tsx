@@ -121,6 +121,71 @@ describe('WindowsCaptionButtons', () => {
     expect(win.hide).not.toHaveBeenCalled();
   });
 
+  it('close re-queries on click instead of trusting the stale Hide label (quits when the tray vanished)', async () => {
+    // Mount with a reopenable tray: the label promises 'Hide window'.
+    invokeMock.mockResolvedValue(true);
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    const hideButton = await screen.findByRole('button', { name: 'Hide window' });
+    // The tray then vanishes (label is now stale) and the mock is cleared so
+    // ONLY the click-path query can be observed below.
+    invokeMock.mockClear();
+    invokeMock.mockResolvedValue(false);
+    await act(async () => { fireEvent.click(hideButton); });
+    // The click re-queried tray_is_reopenable (exactly once) and, on false,
+    // QUIT for real — a stale-label implementation would have hidden instead.
+    expect(invokeMock.mock.calls).toEqual([['tray_is_reopenable']]);
+    expect(win.close).toHaveBeenCalledTimes(1);
+    expect(win.hide).not.toHaveBeenCalled();
+  });
+
+  it('retries a failing reopenable query with bounded backoff, and re-queries on focus (cancelling the pending retry)', async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      invokeMock.mockImplementation(async () => {
+        calls += 1;
+        if (calls <= 2) throw new Error('ipc down');
+        return true;
+      });
+      await act(async () => { render(<WindowsCaptionButtons />); });
+      // Mount query failed (#1): label fails closed to Close, retry in 500ms.
+      expect(calls).toBe(1);
+      expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(calls).toBe(1); // no retry before the backoff elapses
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); }); // retry #2 fails, next in 1000ms
+      expect(calls).toBe(2);
+      expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(999); });
+      expect(calls).toBe(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); }); // retry #3 succeeds
+      expect(calls).toBe(3);
+      expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
+      // Focus re-query: no timer advance needed, the label tracks the tray.
+      invokeMock.mockImplementation(async () => false);
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      // Focus also cancels a PENDING retry and resets the backoff: fail one
+      // query (retry scheduled), focus again to succeed immediately, then
+      // advancing well past the old retry delay fires nothing more.
+      let fail = true;
+      invokeMock.mockImplementation(async () => {
+        if (fail) throw new Error('ipc down');
+        return true;
+      });
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      fail = false;
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
+      const callsAfterFocusSuccess = invokeMock.mock.calls.length;
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(invokeMock.mock.calls.length).toBe(callsAfterFocusSuccess);
+    } finally {
+      invokeMock.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
   it('the mac/linux traffic-light variant closes through the same reopenable gate', async () => {
     // Platform stub: App picks WindowsCaptionButtons only on Windows
     // (isWindowsPlatform reads navigator.platform); elsewhere the traffic

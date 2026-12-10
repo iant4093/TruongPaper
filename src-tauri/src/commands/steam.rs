@@ -38,6 +38,13 @@ const SIDECAR_NAME: &str = "DepotDownloader";
 pub struct SteamSession {
     working_dir: PathBuf,
     downloads: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Workshop folder ids a leftover-recovery pass has claimed for
+    /// delete/restore (see `recover_install_leftovers`): claimed under the
+    /// `downloads` lock together with the not-active check, and refused by
+    /// `track_download` under the same lock, so the recheck→delete window
+    /// cannot let a registering download lose its staging/backup folder.
+    /// Lock order is always `downloads` → `deleting_folders`.
+    deleting_folders: Mutex<HashSet<String>>,
     two_fa_tx: Mutex<Option<(u64, mpsc::Sender<String>)>>,
     tasks: Mutex<HashMap<u64, tokio::task::JoinHandle<Result<(), String>>>>,
     /// Task ids of sign-in runs, so a closed sign-in window can stop its QR session.
@@ -203,6 +210,11 @@ impl SteamSession {
                 return Err(
                     "Downloads are paused while the Steam account changes; please try again in a moment"
                         .into(),
+                );
+            }
+            if self.deleting_folders.lock().contains(id) {
+                return Err(
+                    "This wallpaper is being cleaned up; please try again in a moment".into(),
                 );
             }
             if downloads.contains_key(id) {
@@ -447,13 +459,33 @@ impl SteamSession {
             for handle in handles {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
             }
+            // Bootstrap tasks drain too: a running core-assets bootstrap owns a
+            // sidecar run (registered above, so already aborted this pass — or
+            // about to register one, which the closed gate now refuses), and
+            // letting it outlive the quiesce could let it spawn after the
+            // caller's token forget/verify. Abort + await (bounded) every
+            // tracked bootstrap each pass; none can register anew while the
+            // gate is closed (`spawn_bootstrap_task` refuses), so this list
+            // only shrinks.
+            let bootstraps: Vec<_> = self.bootstrap_tasks.lock().drain(..).collect();
+            for handle in &bootstraps {
+                handle.abort();
+            }
+            for handle in bootstraps {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            }
             let downloads_empty = self.downloads.lock().is_empty();
             let tasks_drained = {
                 let tasks = self.tasks.lock();
                 tasks.keys().all(|id| login_ids.contains(id))
             };
             let reservations_drained = self.reserved_tasks.lock().is_empty();
-            if downloads_empty && tasks_drained && reservations_drained {
+            let bootstraps_drained = self
+                .bootstrap_tasks
+                .lock()
+                .iter()
+                .all(|handle| handle.is_finished());
+            if downloads_empty && tasks_drained && reservations_drained && bootstraps_drained {
                 break;
             }
             if std::time::Instant::now() >= deadline {
@@ -945,7 +977,14 @@ impl SteamSession {
                 }
             }
         }
-        if !self.legacy_checked.swap(true, Ordering::Relaxed) {
+        if !self.legacy_checked.load(Ordering::Relaxed) {
+            // `legacy_checked` is set only once the migration *definitively*
+            // completes below (no legacy copy, a superseding account file, or a
+            // successful write). A vault read failure, a generation abort, or a
+            // failed migration write leaves it clear so the next `account()`
+            // call retries instead of poisoning the rest of the launch: the
+            // vault caches its own read result, so a retry after a failed read
+            // is cheap until a `put` clears that cache.
             // Generation check around the keychain read: a logout (or a newer sign-in)
             // landing meanwhile must not be undone by this migration writing the old
             // username back to the account file. The read itself runs unlocked (it can
@@ -957,42 +996,71 @@ impl SteamSession {
             // "my write just landed over a completed login" from "my write landed
             // first", and would delete the new login's account name).
             let generation = self.account_generation.load(Ordering::SeqCst);
-            if let Ok(Some(name)) = VAULT.get(SECRET_STEAM_USERNAME) {
-                if self.account_generation.load(Ordering::SeqCst) != generation {
+            match VAULT.get(SECRET_STEAM_USERNAME) {
+                Err(_) => return None,
+                Ok(None) => {
+                    self.legacy_checked.store(true, Ordering::Relaxed);
                     return None;
                 }
-                let _write_guard = self.account_write_lock.lock();
-                if self.account_generation.load(Ordering::SeqCst) != generation {
-                    return None;
-                }
-                // Generation alone is not enough: a sign-in save for the *current*
-                // attempt does not bump the generation while it writes under this
-                // same lock, so a fresh account file it just wrote would still show
-                // `generation` unchanged — and this migration would overwrite the
-                // new sign-in with the legacy name. Require the file to still be
-                // empty/absent under the lock; if a name landed meanwhile, it (not
-                // the legacy copy) is the account.
-                let existing = std::fs::read_to_string(self.account_path())
-                    .map(|current| current.trim().to_string())
-                    .unwrap_or_default();
-                if !existing.is_empty() {
-                    return Some(existing);
-                }
-                let _ = self.set_account_inner(Some(&name));
-                if self.account_generation.load(Ordering::SeqCst) != generation {
-                    // Belt and braces: a generation *bump* landed during the write
-                    // itself (its saver write is blocked on this lock, behind ours):
-                    // undo the migrated name if the file still holds it. The pending
-                    // saver then writes its own name over the cleared file.
-                    let still_migrated = std::fs::read_to_string(self.account_path())
-                        .map(|current| current.trim() == name)
-                        .unwrap_or(false);
-                    if still_migrated {
-                        let _ = self.set_account_inner(None);
+                Ok(Some(raw_name)) => {
+                    let name = raw_name.trim().to_string();
+                    if name.is_empty() {
+                        self.legacy_checked.store(true, Ordering::Relaxed);
+                        return None;
                     }
-                    return None;
+                    if self.account_generation.load(Ordering::SeqCst) != generation {
+                        return None;
+                    }
+                    let _write_guard = self.account_write_lock.lock();
+                    if self.account_generation.load(Ordering::SeqCst) != generation {
+                        return None;
+                    }
+                    // Generation alone is not enough: a sign-in save for the *current*
+                    // attempt does not bump the generation while it writes under this
+                    // same lock, so a fresh account file it just wrote would still show
+                    // `generation` unchanged — and this migration would overwrite the
+                    // new sign-in with the legacy name. Require the file to still be
+                    // empty/absent under the lock; if a name landed meanwhile, it (not
+                    // the legacy copy) is the account.
+                    let existing = std::fs::read_to_string(self.account_path())
+                        .map(|current| current.trim().to_string())
+                        .unwrap_or_default();
+                    if !existing.is_empty() {
+                        self.legacy_checked.store(true, Ordering::Relaxed);
+                        return Some(existing);
+                    }
+                    let write_result = self.set_account_inner(Some(&name));
+                    if self.account_generation.load(Ordering::SeqCst) != generation {
+                        // Belt and braces: a generation *bump* landed during the write
+                        // itself (its saver write is blocked on this lock, behind ours):
+                        // undo the migrated name if the file still holds it. The pending
+                        // saver then writes its own name over the cleared file. The
+                        // migration aborted, so `legacy_checked` stays clear for a retry.
+                        let still_migrated = std::fs::read_to_string(self.account_path())
+                            .map(|current| current.trim() == name)
+                            .unwrap_or(false);
+                        if still_migrated {
+                            let _ = self.set_account_inner(None);
+                        }
+                        return None;
+                    }
+                    match write_result {
+                        Ok(()) => {
+                            self.legacy_checked.store(true, Ordering::Relaxed);
+                        }
+                        Err(err) => {
+                            // Leave `legacy_checked` clear: the next `account()` call
+                            // retries the write. This call still reports the legacy
+                            // account (readable from the vault) rather than flipping
+                            // signed-in state between calls.
+                            tracing::warn!(
+                                "could not migrate the legacy Steam account name to its file \
+                                 ({err}); retrying on the next account read"
+                            );
+                        }
+                    }
+                    return Some(name);
                 }
-                return Some(name);
             }
         }
         None
@@ -1069,6 +1137,7 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     workshop_root: &Path,
     is_active: F,
     active_downloads: Option<&Mutex<HashMap<String, Arc<Notify>>>>,
+    deleting_folders: Option<&Mutex<HashSet<String>>>,
 ) {
     // The active set is re-checked under the registry lock immediately before each
     // folder delete/restore (per entry): a snapshot taken once at entry goes stale
@@ -1077,9 +1146,30 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     // only held for the membership check itself, never across a delete. The folder
     // entries are listed once up front, so a download registering after that works
     // in folders this pass never listed (it creates its staging after registering).
-    let is_active_now = |name: &str| match active_downloads {
-        Some(downloads) => downloads.lock().contains_key(name),
-        None => is_active(name),
+    // Claiming is atomic with the check: the folder id is inserted into
+    // `deleting_folders` while the downloads lock is held, and `track_download`
+    // refuses ids in that set under the same lock — so a download registering
+    // after the claim is refused instead of losing its folder to the delete
+    // below, and one registering before the claim is seen active and skipped.
+    let claim_deleting = |name: &str| -> bool {
+        match active_downloads {
+            Some(downloads) => {
+                let downloads = downloads.lock();
+                if downloads.contains_key(name) {
+                    return false;
+                }
+                if let Some(deleting) = deleting_folders {
+                    deleting.lock().insert(name.to_string());
+                }
+                true
+            }
+            None => !is_active(name),
+        }
+    };
+    let release_deleting = |name: &str| {
+        if let Some(deleting) = deleting_folders {
+            deleting.lock().remove(name);
+        }
     };
     let entries = |dir: PathBuf| {
         std::fs::read_dir(dir)
@@ -1101,8 +1191,9 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             }
         };
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
-        if !is_active_now(&name) {
+        if claim_deleting(&name) {
             recover(&entry.path());
+            release_deleting(&name);
         }
     }
     for entry in entries(sibling_dir(workshop_root, "workshop-staging")) {
@@ -1111,8 +1202,9 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         if name.starts_with('.') {
             continue;
         }
-        if !is_active_now(&name) {
+        if claim_deleting(&name) {
             let _ = std::fs::remove_dir_all(entry.path());
+            release_deleting(&name);
         }
     }
 }
@@ -1164,12 +1256,18 @@ pub async fn sync_library(state: &AppState) -> Result<Vec<WallpaperItem>, String
         let pending = db::pending_delete_dirs(&conn)?;
         // Canonicalized comparison (verbatim tombstones must still match the row paths).
         for w in &found {
-            if !crate::commands::library::tombstone_covers(&pending, &w.install_dir) {
+            // A folder whose removal is in flight is never resurrected here,
+            // even if its tombstone was already cleared by the removal.
+            if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
+                && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
+            {
                 db::upsert_discovered(&conn, w)?;
             }
         }
         for w in &local {
-            if !crate::commands::library::tombstone_covers(&pending, &w.install_dir) {
+            if !crate::commands::library::tombstone_covers(&pending, &w.install_dir)
+                && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
+            {
                 crate::commands::library::upsert_local(&conn, w)?;
             }
         }
@@ -1191,14 +1289,20 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
     if !core_assets_needed(&root).await {
         return;
     }
-    if session.is_shutting_down() {
+    // Shutdown *and* a live quiesce gate refuse: a bootstrap that started before
+    // a sign-out/sign-in switch must not spawn its sidecar into the token
+    // forget/verify window (`quiesce_downloads` also drains bootstrap tasks).
+    if session.is_shutting_down() || session.registrations_quiesced() {
         return;
     }
     // Single-flight with joining: concurrent callers queue on the lock instead of returning
     // immediately, then re-check. A winner that succeeded makes waiters exit via the
     // re-check; a winner that failed lets the next waiter retry as leader.
     let _flight = session.core_assets_bootstrap_lock.lock().await;
-    if session.is_shutting_down() || !core_assets_needed(&root).await {
+    if session.is_shutting_down()
+        || session.registrations_quiesced()
+        || !core_assets_needed(&root).await
+    {
         return;
     }
     let args = match write_core_assets_filelist(&root)
@@ -1213,7 +1317,7 @@ async fn bootstrap_core_assets_if_needed(session: Arc<SteamSession>, root: PathB
     };
     // The shutdown flag was checked before the filelist build above; re-check right before
     // the sidecar run (run_sidecar re-checks again immediately before spawn/register).
-    if session.is_shutting_down() {
+    if session.is_shutting_down() || session.registrations_quiesced() {
         return;
     }
     let result = run_sidecar(
@@ -1277,6 +1381,15 @@ pub async fn steam_download_workshop_item(
     // complete, so a failed or cancelled (re)download never leaves a half-written item.
     let staging_dir = staging_dir_for(&state.workshop_dir(), &workshop_id);
     let backup_dir = backup_dir_for(&state.workshop_dir(), &workshop_id);
+    // A folder removal in flight owns the destination: refuse *before* the
+    // download (and its staging recovery) starts. Registrations landing after
+    // this check are caught at the install/sync commits below.
+    if crate::commands::library::wallpaper_deleting_contains(&out_dir.to_string_lossy()) {
+        return Err(
+            "This wallpaper is being deleted; please try downloading it again in a moment"
+                .to_string(),
+        );
+    }
     // Tidy what a crash or a locked file left behind before this download looks at the folders.
     // The recovery task re-checks the live download registry per entry (instead of a
     // snapshot taken here, before the blocking task even starts): a download that begins
@@ -1288,6 +1401,7 @@ pub async fn steam_download_workshop_item(
             &root,
             |name| session.downloads.lock().contains_key(name),
             Some(&session.downloads),
+            Some(&session.deleting_folders),
         )
     })
     .await;
@@ -1402,6 +1516,12 @@ pub async fn steam_download_workshop_item(
             if install_flag.load(Ordering::SeqCst) {
                 return Err(DOWNLOAD_CANCELLED.to_string());
             }
+            if crate::commands::library::wallpaper_deleting_contains(&target.to_string_lossy()) {
+                return Err(
+                    "This wallpaper is being deleted; please try downloading it again in a moment"
+                        .to_string(),
+                );
+            }
             if truongpaper_steam::local_sync::read_item_dir(&staged, &folder).is_none() {
                 return Err(
                     "Download finished but the item has no readable project.json".to_string(),
@@ -1440,6 +1560,22 @@ pub async fn steam_download_workshop_item(
             crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
                 .await;
             return Err(DOWNLOAD_CANCELLED.to_string());
+        }
+        // A removal that registered during the swap owns the folder: roll the
+        // swap back (like a cancellation) instead of clearing its tombstone
+        // and syncing the just-installed copy back into the library.
+        if matches!(installed, Ok(true))
+            && crate::commands::library::wallpaper_deleting_contains(&out_dir.to_string_lossy())
+        {
+            let rollback_dir = out_dir.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || std::fs::remove_dir_all(rollback_dir)).await;
+            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                .await;
+            return Err(
+                "This wallpaper is being deleted; please try downloading it again in a moment"
+                    .to_string(),
+            );
         }
         // A successful install is a legit recreate of this folder: clear any pending-delete
         // tombstone before syncing, or `sync_library` would filter the new item out.
@@ -1802,17 +1938,24 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     // than wiping the only copy of the name. (The gate is already held, so no sign-in
     // save can land between this read and the bump/cancel below.)
     let mut account = state.steam.account();
-    if account.is_none() {
-        match VAULT.get(SECRET_STEAM_USERNAME) {
-            Ok(Some(name)) if !name.trim().is_empty() => {
+    // The vault read is pre-checked in ALL cases (also with a file account):
+    // a legacy keychain copy left behind would resurrect the sign-in on the
+    // next launch, and `VAULT.clear_all` below is the step that removes it —
+    // its read-side failure must abort here, before the generation bump,
+    // login cancel and download quiesce destroy anything. (A read success is
+    // the clearable pre-check the vault exposes without destroying it; the
+    // clear itself still runs, and still propagates, after the quiesce.)
+    match VAULT.get(SECRET_STEAM_USERNAME) {
+        Ok(Some(name)) if !name.trim().is_empty() => {
+            if account.is_none() {
                 account = Some(name.trim().to_string());
             }
-            Ok(_) => {}
-            Err(err) => {
-                return Err(format!(
-                    "Could not verify the saved Steam account before signing out: {err}"
-                ));
-            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return Err(format!(
+                "Could not verify the saved Steam account before signing out: {err}"
+            ));
         }
     }
     // The check passed: now the destructive steps. Any sign-in completing from here
@@ -1946,6 +2089,33 @@ mod tests {
         assert!(matches!(recv_within(&mut rx, limit).await, Ok(None)));
     }
 
+    #[tokio::test]
+    async fn quiesce_drains_bootstrap_tasks() {
+        let session = SteamSession::default();
+        session.spawn_bootstrap_task(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let started = std::time::Instant::now();
+        let guard = session.quiesce_downloads().await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "quiesce must drain (abort) bootstrap tasks, not wait them out"
+        );
+        assert!(session.bootstrap_tasks.lock().is_empty());
+        // While the guard is held, new bootstrap registrations are refused.
+        session.spawn_bootstrap_task(async {});
+        assert!(session.bootstrap_tasks.lock().is_empty());
+        drop(guard);
+    }
+
+    #[test]
+    fn track_download_refuses_folders_claimed_by_recovery() {
+        let session = SteamSession::default();
+        session.deleting_folders.lock().insert("42".to_string());
+        assert!(session.track_download("42").is_err());
+        assert!(session.track_download("43").is_ok());
+    }
+
     #[test]
     fn cancel_download_only_hits_running_ids() {
         let session = SteamSession::default();
@@ -1972,7 +2142,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
-        recover_install_leftovers(&root, |name| name == "live", None);
+        recover_install_leftovers(&root, |name| name == "live", None, None);
         assert!(
             root.join("lost").is_dir(),
             "a backup whose item vanished comes back"

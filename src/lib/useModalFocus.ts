@@ -118,8 +118,15 @@ export function useModalFocus(
       if (event.key === 'Escape') {
         // An Escape that ends (or is swallowed by) an IME composition must not
         // close the dialog out from under the composing user (keyCode 229 is the
-        // composition keydown in engines that do not set isComposing).
-        if (event.isComposing || event.keyCode === 229) return;
+        // composition keydown in engines that do not set isComposing). Swallow
+        // the keypress here too — stopPropagation/stopImmediatePropagation keep
+        // underlayers (and any handler below this capture listener) from seeing
+        // it and closing on the same press; preventDefault matches the close
+        // path below so the press has no other default effect either.
+        if (event.isComposing || event.keyCode === 229) {
+          event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation();
+          return;
+        }
         if (!isTopEscapeLayer(layer)) return; // a newer layer (a confirm dialog) owns this key press
         event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closeRef.current(); return;
       }

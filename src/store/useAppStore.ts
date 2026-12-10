@@ -826,21 +826,24 @@ export const useAppStore = create<AppState>((set, get) => {
         // A newer load started meanwhile; its snapshot is fresher than this one.
         if (seq !== loadAllSeq) return;
         // Live data that landed during the flight owns its slices; a live fetch that
-        // only *started* does not (see the landed-epoch comment at fetch start), and
-        // a stale slice that is still at its empty pre-load value must not suppress
-        // the only snapshot there is.
+        // only *started* does not (see the landed-epoch comment at fetch start). An
+        // empty slice whose landed seq moved DID land (landed-empty), so it owns
+        // its slice exactly like a non-empty one.
         const photoStale = livePhotoLandedSeq !== startPhotoLandedSeq;
         const monitorsStale = liveMonitorsLandedSeq !== startMonitorsLandedSeq;
         const wallpapersStale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
         const settingsStale = settingsSeq !== startSettingsSeq || settingsLandedSeq !== startSettingsLandedSeq;
         set((state) => {
-          const keepLiveMonitors = monitorsStale && state.monitors.length > 0;
+          // Landed-empty is landed: a slice whose landed seq moved during the
+          // flight keeps its (possibly empty) live value — array emptiness is
+          // not a never-landed signal (the seq only moves on an actual landing).
+          const keepLiveMonitors = monitorsStale;
           return {
             loaded: true,
             photoStatus: photoStale && state.photoStatus ? state.photoStatus : photoStatus,
             monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
             policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
-            wallpapers: wallpapersStale && state.wallpapers.length > 0 ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites),
+            wallpapers: wallpapersStale ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites),
             settings: settingsStale ? state.settings : settings,
             selectedMonitorId: keepLiveMonitors ? state.selectedMonitorId
               : monitors.some((m) => m.monitorId === state.selectedMonitorId)
@@ -884,8 +887,10 @@ export const useAppStore = create<AppState>((set, get) => {
       const albumsStale = albumsSeq !== startAlbumsSeq;
       const presetsStale = presetsSeq !== startPresetsSeq;
       set((state) => {
-        const keepLiveMonitors = monitorsStale && state.monitors.length > 0;
-        const effectiveWallpapers = wallpapersStale && state.wallpapers.length > 0
+        // Landed-empty is landed (see the light path): the landed seq moving
+        // during the flight means a live landing owns the slice, empty or not.
+        const keepLiveMonitors = monitorsStale;
+        const effectiveWallpapers = wallpapersStale
           ? state.wallpapers
           : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
         const effectivePlaylists = playlistsStale ? state.playlists : (playlists ?? state.playlists);
@@ -910,8 +915,11 @@ export const useAppStore = create<AppState>((set, get) => {
           settings: settingsStale ? state.settings : settings,
           playlists: effectivePlaylists,
           // Exact gate for views normalizing a stored playlist filter: true only
-          // when this load's `playlist_list` actually succeeded (null = soft failure).
-          playlistsLoaded: playlists !== null,
+          // when this load's `playlist_list` actually succeeded (null = soft
+          // failure) AND its snapshot was adopted. When a fresher playlists
+          // landing during the flight discards the snapshot, keep the prior
+          // value instead of claiming this (discarded) load succeeded.
+          playlistsLoaded: playlistsStale ? state.playlistsLoaded : playlists !== null,
           selectedPlaylistId: effectivePlaylists.some((p) => p.playlistId === state.selectedPlaylistId)
             ? state.selectedPlaylistId
             : null,
@@ -959,6 +967,8 @@ export const useAppStore = create<AppState>((set, get) => {
       set({ writeError: `Could not save the change: ${errorMessage(error)}` });
       const pendingWrites = capturePendingWrites(get().wallpapers);
       const startWallpapersLandedSeq = liveWallpapersLandedSeq;
+      const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+      const tombstonesAtStart = new Set(deletedWallpaperTombstones);
       try {
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
         // Landed during this fetch (a favorite mark, a delete scrub, a load): that
@@ -972,10 +982,18 @@ export const useAppStore = create<AppState>((set, get) => {
         set((state) => {
           let wallpapers: WallpaperItem[];
           if (stale) {
+            // Same resurrection guard as the download stale branch: an item deleted
+            // during the flight (tombstoned by `deleteWallpaper`, or present at
+            // fetch start and gone now) must not come back from this snapshot.
+            // A still-shown failed item keeps its targeted recovery above all.
+            const resurrectsDeleted = (item: WallpaperItem) =>
+              (deletedWallpaperTombstones.has(item.wallpaperId) && !tombstonesAtStart.has(item.wallpaperId))
+              || (presentAtStart.has(item.wallpaperId)
+                && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId));
             const fresh = wallpaperId ? listed.find((w) => w.wallpaperId === wallpaperId) : undefined;
-            wallpapers = fresh
+            wallpapers = fresh && !resurrectsDeleted(fresh)
               ? replaceWallpaper(state.wallpapers, mergeListedWallpapers(state.wallpapers, [fresh], pendingWrites), fresh.wallpaperId)
-              : mergeNewWallpapers(state.wallpapers, listed);
+              : mergeNewWallpapers(state.wallpapers, listed.filter((item) => !resurrectsDeleted(item)));
           } else {
             wallpapers = mergeListedWallpapers(state.wallpapers, listed, pendingWrites);
           }
@@ -1501,9 +1519,29 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     syncLocalSteamFolders: async () => {
+      const startWallpapersLandedSeq = liveWallpapersLandedSeq;
+      const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+      const tombstonesAtStart = new Set(deletedWallpaperTombstones);
       const listed = await invoke<WallpaperItem[]>('steam_sync_local_folders');
+      // Wallpaper data that landed during the scan (a delete scrub, a favorite
+      // mark, a load) is fresher than this scan's snapshot: skip resurrections
+      // of items deleted during the flight (tombstone / present-at-start-gone),
+      // like the download stale branch. A non-stale scan is authoritative, so
+      // its items spend any earlier delete tombstones.
+      const stale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
       liveWallpapersLandedSeq += 1;
-      set((state) => ({ wallpapers: mergeNewWallpapers(state.wallpapers, listed) }));
+      if (!stale) {
+        for (const item of listed) deletedWallpaperTombstones.delete(item.wallpaperId);
+      }
+      set((state) => {
+        const candidates = stale
+          ? listed.filter((item) =>
+              !((deletedWallpaperTombstones.has(item.wallpaperId) && !tombstonesAtStart.has(item.wallpaperId))
+                || (presentAtStart.has(item.wallpaperId)
+                  && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId))))
+          : listed;
+        return { wallpapers: mergeNewWallpapers(state.wallpapers, candidates) };
+      });
     },
 
     // --- GGNetwork availability & local import (self-contained) ---
@@ -1542,20 +1580,46 @@ export const useAppStore = create<AppState>((set, get) => {
         // unrelated items whose own writes are still pending, and mirror the same
         // playlist/monitor scrub locally so no stale references survive either.
         const pendingWrites = capturePendingWrites(get().wallpapers);
+        const startWallpapersLandedSeq = liveWallpapersLandedSeq;
+        const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+        const tombstonesAtStart = new Set(deletedWallpaperTombstones);
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers').catch(() => null);
+        // Wallpaper/monitor data that landed while this re-list was in flight is
+        // fresher than the snapshot: the wholesale merge must not land over it
+        // (it would drop items added during the flight and resurrect deleted
+        // ones). Stale branch is upsert-only over the scrubbed local list.
+        const stale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
         liveWallpapersLandedSeq += 1;
+        // The scrub below rewrites monitors/playlists locally, so it is a
+        // monitors landing for any snapshot still in flight.
+        liveMonitorsLandedSeq += 1;
         playlistsSeq += 1;
-        set((state) => scrubDeletedWallpaper(
-          state,
-          wallpaperId,
-          listed ? mergeListedWallpapers(state.wallpapers, listed, pendingWrites) : undefined,
-        ));
+        set((state) => {
+          if (!listed) return scrubDeletedWallpaper(state, wallpaperId);
+          if (!stale) {
+            return scrubDeletedWallpaper(
+              state,
+              wallpaperId,
+              mergeListedWallpapers(state.wallpapers, listed, pendingWrites),
+            );
+          }
+          const base = state.wallpapers.filter((w) => w.wallpaperId !== wallpaperId);
+          const candidates = listed.filter((item) =>
+            item.wallpaperId !== wallpaperId
+            && !((deletedWallpaperTombstones.has(item.wallpaperId) && !tombstonesAtStart.has(item.wallpaperId))
+              || (presentAtStart.has(item.wallpaperId)
+                && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId))));
+          return scrubDeletedWallpaper(state, wallpaperId, mergeNewWallpapers(base, candidates));
+        });
         throw error;
       }
       // The backend scrubs the wallpaper out of every playlist (deleting playlists it
       // empties and falling their displays back to Photos); mirror that locally so no
       // stale references survive until the next full refresh.
       liveWallpapersLandedSeq += 1;
+      // The scrub rewrites monitors locally (fallback displays), so a list
+      // snapshot still in flight must see this as a monitors landing.
+      liveMonitorsLandedSeq += 1;
       playlistsSeq += 1;
       set((state) => scrubDeletedWallpaper(state, wallpaperId));
     },
@@ -1618,7 +1682,14 @@ export const useAppStore = create<AppState>((set, get) => {
         const pendingVolumes = pendingVolumeMonitorIds();
         const pendingVolumeSeq = wallpaperWrites.scheduleGeneration();
         const startPolicySeq = policyEventSeq;
+        const startMonitorsLandedSeq = liveMonitorsLandedSeq;
         const monitors = await invoke<MonitorInfo[]>('monitors_list');
+        // Monitor data that landed during this reload (an apply, a changed
+        // event, a refresh) is fresher than this snapshot: landing it would
+        // revert that display, so skip the reload entirely. Otherwise this
+        // landing bumps the epoch so snapshots started before it go stale.
+        if (liveMonitorsLandedSeq !== startMonitorsLandedSeq) return;
+        liveMonitorsLandedSeq += 1;
         set((state) => ({
           // Local paused state and any unsent volume debounce win over this reload.
           monitors: mergeLiveMonitors(state.monitors, monitors, true, pendingVolumes, pendingVolumeSeq),
@@ -1795,11 +1866,19 @@ export const useAppStore = create<AppState>((set, get) => {
       const showList = async () => {
         const pendingVolumes = pendingVolumeMonitorIds();
         const pendingVolumeSeq = wallpaperWrites.scheduleGeneration();
+        const startMonitorsLandedSeq = liveMonitorsLandedSeq;
         const monitors = await invoke<MonitorInfo[]>('monitors_list');
         // An older apply on *this* display can finish after a newer one; its display
         // list would be stale for it. Applies on other displays use their own counter
         // and must not discard this list.
         if (applySeqByMonitor.get(monitorId) !== seq) return;
+        // Any monitors landing during this fetch (a changed event for this
+        // display, a refresh, another apply) is fresher than this snapshot for
+        // the entry below: landing the snapshot would revert that display to
+        // its pre-landing source. Global epoch check (rather than per-monitor)
+        // — the fresher landing already updated local state, and the next
+        // refresh reconciles anything it did not carry.
+        if (liveMonitorsLandedSeq !== startMonitorsLandedSeq) return;
         // This monitor landing is fresher than any list fetch started before it.
         liveMonitorsLandedSeq += 1;
         // Merge per-monitor: only the entry for the display this apply touched is
@@ -1945,14 +2024,31 @@ export const useAppStore = create<AppState>((set, get) => {
         // Not in the local list: take the applied values from the backend instead,
         // pending-aware against the after-drain capture so fields written since the
         // drain keep their local values over the listed snapshot.
+        const startWallpapersLandedSeq = liveWallpapersLandedSeq;
+        const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
+        const tombstonesAtStart = new Set(deletedWallpaperTombstones);
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
-        set((state) => ({
-          wallpapers: replaceWallpaper(
-            state.wallpapers,
-            mergeListedWallpapers(state.wallpapers, listed, pendingAtDrain),
-            wallpaperId,
-          ),
-        }));
+        set((state) => {
+          // A landing during this re-list is fresher than the snapshot, and a
+          // wallpaper deleted during the flight (tombstoned, or present at
+          // fetch start and gone now) must not be brought back by the preset
+          // landing — skip the replace in both cases (the epoch bump above
+          // already landed this preset).
+          const deletedDuringFlight = deletedWallpaperTombstones.has(wallpaperId)
+            && !tombstonesAtStart.has(wallpaperId);
+          const goneNow = presentAtStart.has(wallpaperId)
+            && !state.wallpapers.some((w) => w.wallpaperId === wallpaperId);
+          if (liveWallpapersLandedSeq !== startWallpapersLandedSeq || deletedDuringFlight || goneNow) {
+            return state;
+          }
+          return {
+            wallpapers: replaceWallpaper(
+              state.wallpapers,
+              mergeListedWallpapers(state.wallpapers, listed, pendingAtDrain),
+              wallpaperId,
+            ),
+          };
+        });
       }
     },
 

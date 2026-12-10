@@ -208,9 +208,13 @@ pub fn rasterize_overlay(
             .as_deref()
             .map_or(0.0, |e| line_width(&fonts.sans, layout.exif_px, e));
         let max_width = album_wrap_width(width as f32, exif_width, room);
-        let lines = wrap_words(album, max_width, ALBUM_MAX_LINES, |s| {
-            line_width(&fonts.serif, layout.album_px, s)
-        });
+        let lines = if max_width > 0.0 {
+            wrap_words(album, max_width, ALBUM_MAX_LINES, |s| {
+                line_width(&fonts.serif, layout.album_px, s)
+            })
+        } else {
+            Vec::new()
+        };
         for line in lines.iter().rev() {
             draw_line(
                 &mut cover,
@@ -266,11 +270,12 @@ fn album_wrap_width(display_width: f32, exif_width: f32, room: f32) -> f32 {
     let sane = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
     let (display_width, exif_width) = (sane(display_width), sane(exif_width));
     let explicit_room = (room.is_finite() && room > 0.0).then_some(room);
-    // No room beside the clock (room <= 0 / non-finite): do not substitute the
-    // full display width as the room — album lines would run straight over the
-    // clock column. Fall back to the minimal readable width only.
+    // No room beside the clock (room <= 0 / non-finite): suppress the album
+    // block entirely (width 0, guarded at the call site like the exif line)
+    // instead of falling back to a fraction of the display width that runs
+    // straight over the clock column.
     if explicit_room.is_none() {
-        return display_width * 0.25;
+        return 0.0;
     }
     let room = explicit_room.unwrap_or(display_width);
     let preferred = (display_width * 0.4).max(exif_width);
@@ -821,6 +826,10 @@ mod tests {
         // itself clamped to the room, so lines cannot run over the clock column).
         assert_eq!(album_wrap_width(2000.0, 300.0, 600.0), 600.0);
         assert_eq!(album_wrap_width(2000.0, 300.0, 100.0), 100.0);
+        // No room beside the clock suppresses the album block (width 0).
+        assert_eq!(album_wrap_width(2000.0, 300.0, 0.0), 0.0);
+        assert_eq!(album_wrap_width(2000.0, 300.0, -10.0), 0.0);
+        assert_eq!(album_wrap_width(2000.0, 300.0, f32::NAN), 0.0);
     }
 
     #[test]

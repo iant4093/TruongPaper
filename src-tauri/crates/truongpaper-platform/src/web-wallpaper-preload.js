@@ -127,8 +127,16 @@
   // returned (e.g. a prototype method) as an own value forever, so later
   // prototype replacements would never be seen again.
   const listenerMethodOwn = new WeakMap();
-  const deliverProperties = (propsPayload, generalSettings) => {
-    if (!propertyListener) return;
+  // `consultDelivered` (setter replay only): skip a method that already
+  // received this exact buffered payload (see `deliveredMatches`), so
+  // re-assigning the same listener (A -> B -> A) does not re-deliver.
+  // Regular dispatches pass no flag and always deliver.
+  const deliverProperties = (propsPayload, generalSettings, consultDelivered) => {
+    // Capture the listener once at dispatch start: both methods go to the
+    // same snapshot even if the first callback reassigns
+    // `wallpaperPropertyListener` mid-dispatch.
+    const listener = propertyListener;
+    if (!listener) return;
     for (const [name, payload] of [
       ['applyUserProperties', propsPayload],
       ['applyGeneralProperties', generalSettings],
@@ -150,20 +158,21 @@
         // method replaced on the instance/prototype since is the one called.
         // The read is inside the try: a throwing getter for one method must
         // not break delivery of the other.
-        const fn = propertyListener[name];
+        const fn = listener[name];
         if (typeof fn !== 'function') continue;
-        fn.call(propertyListener, payload);
-        recordDelivery(propertyListener, name, fn, deliveredPayload);
+        if (consultDelivered && deliveredMatches(listener, name, fn, deliveredPayload)) continue;
+        fn.call(listener, payload);
+        recordDelivery(listener, name, fn, deliveredPayload);
         // Also record the watcher-replay marker (shared dedupe): a getter
         // returning a fresh bound function per access defeats fn-identity
         // `deliveredMatches` in the watcher, and without this marker the
         // watcher would replay the same payload again on its next tick.
-        recordWatcherReplay(propertyListener, name, deliveredPayload);
+        recordWatcherReplay(listener, name, deliveredPayload);
       } catch (err) {
         // Mark the attempt (fn-agnostic, per method name) so a throwing
         // fresh-bound method is not retried every watcher tick with the
         // same payload.
-        recordWatcherReplay(propertyListener, name, deliveredPayload);
+        recordWatcherReplay(listener, name, deliveredPayload);
         console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
     }
@@ -230,6 +239,10 @@
         catch (err) { return undefined; }
       }
       if (ownDesc.get === own.getter) {
+        // A value assigned through our setter (`own.hasOwn`) wins over the
+        // original getter captured at instrumentation time: the page's
+        // later assignment replaces the method the getter used to return.
+        if (own.hasOwn) return unwrapFallbackWrapper(own.value);
         // Our accessor replaced the listener's own getter: call that
         // original getter live on every resolve instead of the value it
         // returned at instrumentation time, so later dynamic results
@@ -238,7 +251,6 @@
           try { return unwrapFallbackWrapper(own.sourceGetter.call(listener)); }
           catch (err) { return undefined; }
         }
-        if (own.hasOwn) return unwrapFallbackWrapper(own.value);
       }
       if (!ownDesc.get) return undefined;
     }
@@ -383,6 +395,7 @@
       // here so the getter tracks later prototype changes. An own getter
       // is never snapshot-called: its function is kept (`sourceGetter`)
       // and invoked live at every resolve (see resolveListenerMethod).
+      let preserveForeignSetter = false;
       try {
         const existing = Object.getOwnPropertyDescriptor(listener, name);
         if (existing && 'value' in existing) {
@@ -393,6 +406,15 @@
           own.sourceGetter = existing.get;
           own.hasOwn = false;
           own.value = undefined;
+        } else if (existing && !existing.get && existing.set) {
+          // Setter-only foreign accessor: there is no getter to capture the
+          // method through, so clear the (possibly stale, reused) box and
+          // preserve the foreign setter below instead of overwriting its
+          // descriptor (see the `preserveForeignSetter` guard).
+          own.hasOwn = false;
+          own.value = undefined;
+          own.sourceGetter = undefined;
+          preserveForeignSetter = true;
         } else if (!existing) {
           own.hasOwn = false;
           own.value = undefined;
@@ -424,6 +446,15 @@
           console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
         }
       };
+      if (preserveForeignSetter) {
+        // Do not overwrite the foreign setter-only descriptor (and do not
+        // assign through it either): a write-only method cannot be read
+        // back, so neither our accessor nor the assignment fallback can
+        // discover it. The watcher still notices a later descriptor
+        // replacement (e.g. the page deletes it and assigns a data method).
+        watchListenerMethod(listener, name, own);
+        continue;
+      }
       try {
         // Named getter/setter: `own.getter` lets resolveListenerMethod tell
         // our accessor apart from a foreign/data descriptor installed later.
@@ -499,7 +530,10 @@
       propertyListener = listener;
       if (listener) {
         instrumentPropertyListener(listener);
-        deliverProperties(cachedProps, cachedGeneral);
+        // Setter replay: consult `lastDelivered` (via `deliverProperties`)
+        // so re-assigning a listener that already received the buffered
+        // payloads does not deliver them again.
+        deliverProperties(cachedProps, cachedGeneral, true);
       }
     },
   });

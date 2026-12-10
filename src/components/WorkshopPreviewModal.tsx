@@ -72,6 +72,58 @@ const useStartingById = (): ReadonlyMap<string, WorkshopDownloadSource> =>
   useSyncExternalStore(subscribeStarting, getStartingSnapshot, getStartingSnapshot);
 
 /**
+ * Download errors and Cancelling marks, keyed by workshop id in module
+ * external stores for the same remount reason as `startingById` above: a
+ * download starter captured from a since-unmounted instance must write its
+ * error (and its Cancelling… clear) where the remounted instance can see
+ * it, instead of through that dead instance's useState setters. Writes are
+ * keyed, so a settle for one workshop can never clear or overwrite another
+ * preview's state.
+ */
+let downloadErrorSnapshot: ReadonlyMap<string, string> = new Map();
+const downloadErrorListeners = new Set<() => void>();
+const notifyDownloadErrors = () => { downloadErrorListeners.forEach((l) => l()); };
+const subscribeDownloadErrors = (listener: () => void): (() => void) => {
+  downloadErrorListeners.add(listener);
+  return () => { downloadErrorListeners.delete(listener); };
+};
+const getDownloadErrorSnapshot = (): ReadonlyMap<string, string> => downloadErrorSnapshot;
+const setDownloadErrorEntry = (workshopId: string, message: string | null): void => {
+  if (message === null) {
+    if (!downloadErrorSnapshot.has(workshopId)) return;
+    const next = new Map(downloadErrorSnapshot);
+    next.delete(workshopId);
+    downloadErrorSnapshot = next;
+  } else {
+    if (downloadErrorSnapshot.get(workshopId) === message) return;
+    const next = new Map(downloadErrorSnapshot);
+    next.set(workshopId, message);
+    downloadErrorSnapshot = next;
+  }
+  notifyDownloadErrors();
+};
+const useDownloadErrorsById = (): ReadonlyMap<string, string> =>
+  useSyncExternalStore(subscribeDownloadErrors, getDownloadErrorSnapshot, getDownloadErrorSnapshot);
+
+let cancellingSnapshot: ReadonlySet<string> = new Set();
+const cancellingListeners = new Set<() => void>();
+const notifyCancelling = () => { cancellingListeners.forEach((l) => l()); };
+const subscribeCancelling = (listener: () => void): (() => void) => {
+  cancellingListeners.add(listener);
+  return () => { cancellingListeners.delete(listener); };
+};
+const getCancellingSnapshot = (): ReadonlySet<string> => cancellingSnapshot;
+const setCancellingEntry = (workshopId: string, cancelling: boolean): void => {
+  if (cancelling === cancellingSnapshot.has(workshopId)) return;
+  const next = new Set(cancellingSnapshot);
+  if (cancelling) next.add(workshopId); else next.delete(workshopId);
+  cancellingSnapshot = next;
+  notifyCancelling();
+};
+const useCancellingById = (): ReadonlySet<string> =>
+  useSyncExternalStore(subscribeCancelling, getCancellingSnapshot, getCancellingSnapshot);
+
+/**
  * Per-attempt tokens (apply / cancel / guest probe) in a module-level
  * registry keyed by workshopId + episode, so they survive this component
  * remounting (boundary key) mid-attempt: per-instance refs restart at 0 on
@@ -121,25 +173,53 @@ export const WorkshopPreviewModal: React.FC = () => {
 
   const download = useAppStore((s) => s.downloadWorkshopItem);
   const cancelDownload = useAppStore((s) => s.cancelWorkshopDownload);
-  const [cancelling, setCancelling] = useState(false);
   const openAuth = useAppStore((s) => s.openSteamAuthModal);
   // Starting state is fully derived from the module external store above
   // (no local seed): a deletion by a dead instance rerenders this one, and
   // an absent map entry can never leave a stale local "starting" behind.
   const startingById = useStartingById();
-  const [downloadError, setDownloadError] = useState<string | null>(null);
+  // Download error / Cancelling live in the module stores above for the
+  // same reason: a starter from a dead instance writes there, and this
+  // (possibly remounted) instance derives what it shows from them.
+  const cancellingById = useCancellingById();
+  const downloadErrorsById = useDownloadErrorsById();
+  const cancelling = preview ? cancellingById.has(preview.workshopId) : false;
+  const downloadError = preview ? downloadErrorsById.get(preview.workshopId) ?? null : null;
   const [applying, setApplying] = useState(false);
+  const prevEpisodeIdRef = useRef<string | undefined>(preview?.workshopId);
+  const previewIdRef = useRef<string | undefined>(preview?.workshopId);
+  previewIdRef.current = preview?.workshopId;
   // Episode change (preview opened/switched/closed) invalidates every
   // in-flight attempt token from the previous episode; unmount does too.
   // Close/reopen must not reset the starting download (still pre-progress,
   // no store entry yet) — that state lives in the module store above, not
-  // in this reset.
+  // in this reset. Settled error/Cancelling entries are cleared for the
+  // PREVIOUS episode id (a fresh mount preserves entries whose download is
+  // still in flight, so a remounted instance sees its Cancelling mark and
+  // any error its starter writes after the remount).
   React.useEffect(() => {
     invalidateAttempts();
-    setDownloadError(null);
-    setCancelling(false); setApplying(false);
+    const pid = preview?.workshopId;
+    const prevPid = prevEpisodeIdRef.current;
+    prevEpisodeIdRef.current = pid;
+    if (prevPid && prevPid !== pid) {
+      const prevInFlight = startingSnapshot.has(prevPid)
+        || useAppStore.getState().downloadsById[prevPid]?.state === 'downloading';
+      if (!prevInFlight) {
+        setDownloadErrorEntry(prevPid, null);
+        setCancellingEntry(prevPid, false);
+      }
+    }
+    setApplying(false);
   }, [preview?.workshopId]);
-  useEffect(() => () => { invalidateAttempts(); }, []);
+  useEffect(() => () => {
+    invalidateAttempts();
+    const pid = previewIdRef.current;
+    if (pid && !startingSnapshot.has(pid) && useAppStore.getState().downloadsById[pid]?.state !== 'downloading') {
+      setDownloadErrorEntry(pid, null);
+      setCancellingEntry(pid, false);
+    }
+  }, []);
   // Keep the stale guest status on screen (and the GG download disabled) while a
   // recheck is in flight: deleting the cached entry alone re-enabled the button
   // before the probe answered. The entry is still dropped in the store so the loader
@@ -157,6 +237,12 @@ export const WorkshopPreviewModal: React.FC = () => {
     const workshopId = preview.workshopId;
     const probeToken = nextAttemptToken(workshopId, 'probe');
     const captured = useAppStore.getState().guestAvailability[workshopId];
+    // The stale status this probe retains on screen while it runs (also the
+    // restore point if this probe fails after a superseded probe updated
+    // the displayed stale in the meantime).
+    const retainedStale = captured !== undefined
+      ? { workshopId, status: captured }
+      : staleGuest && staleGuest.workshopId === workshopId ? staleGuest : null;
     // Don't overwrite a retained stale status with undefined (close/reopen
     // recapture after the store entry was dropped for reprobing).
     setStaleGuest((prev) => (captured !== undefined
@@ -183,9 +269,24 @@ export const WorkshopPreviewModal: React.FC = () => {
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
           useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, ...result } }));
+        } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
+          // Superseded by a recheck of the SAME item (close/reopen): its
+          // answer may update the displayed stale status while the current
+          // probe is still running (so the button reads Checking…, not the
+          // seed label), but it must never publish into the store over the
+          // current probe's answer. A current-probe failure restores the
+          // retained stale below.
+          const status = result[workshopId];
+          if (status) setStaleGuest({ workshopId, status });
         }
       } catch {
         // The badge is a hint only; a failed check leaves the item unmarked.
+        // A current probe's failure also restores the stale it retained at
+        // probe start, discarding any superseded probe's displayed update.
+        if (isCurrentAttempt(workshopId, 'probe', probeToken)
+          && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
+          setStaleGuest(retainedStale);
+        }
       }
     })()
       // Settling is the probe's end signal either way (failures included).
@@ -212,7 +313,18 @@ export const WorkshopPreviewModal: React.FC = () => {
     ? startingById.get(preview.workshopId) ?? (progressState === 'downloading' ? 'steam' : null)
     : null;
   // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
-  React.useEffect(() => { if (progressState !== 'downloading') setCancelling(false); }, [progressState]);
+  // Transition-only (same preview id): clearing on mount would erase a
+  // Cancelling mark preserved across a remount for a still-starting download.
+  const prevProgressRef = useRef<{ workshopId: string | undefined; state: typeof progressState }>(
+    { workshopId: preview?.workshopId, state: progressState });
+  React.useEffect(() => {
+    const curId = preview?.workshopId;
+    const prev = prevProgressRef.current;
+    prevProgressRef.current = { workshopId: curId, state: progressState };
+    if (curId && prev.workshopId === curId && prev.state === 'downloading' && progressState !== 'downloading') {
+      setCancellingEntry(curId, false);
+    }
+  }, [progressState, preview?.workshopId]);
   const requestCancel = () => {
     if (!preview || cancelling) return;
     const cancellingFor = preview.workshopId;
@@ -221,29 +333,35 @@ export const WorkshopPreviewModal: React.FC = () => {
     // preview's Cancelling state or toast over it.
     const stillCurrent = () => isCurrentAttempt(cancellingFor, 'cancel', attempt)
       && useAppStore.getState().inspectedWorkshop?.workshopId === cancellingFor;
-    setCancelling(true);
+    setCancellingEntry(cancellingFor, true);
     cancelDownload(cancellingFor)
-      .then((found) => { if (!stillCurrent()) return; if (!found) { setCancelling(false); toast.info('That download is not running yet. Try again in a moment.'); } })
-      .catch((e) => { if (!stillCurrent()) return; setCancelling(false); toast.error(e, 'Could not cancel the download'); });
+      .then((found) => { if (!stillCurrent()) return; if (!found) { setCancellingEntry(cancellingFor, false); toast.info('That download is not running yet. Try again in a moment.'); } })
+      .catch((e) => { if (!stillCurrent()) return; setCancellingEntry(cancellingFor, false); toast.error(e, 'Could not cancel the download'); });
   };
   const startDownload = async (source: WorkshopDownloadSource) => {
     if (!preview || startingSnapshot.has(preview.workshopId)) return;
     const startedFor = preview.workshopId;
     const stillCurrent = () => useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
     setStartingEntry(startedFor, source);
-    setDownloadError(null);
+    setDownloadErrorEntry(startedFor, null);
+    setCancellingEntry(startedFor, false);
     try { await download(preview.workshopId, source); }
     catch (err) {
       if (!stillCurrent()) return;
       if (isCancelMessage(err)) return; // the user stopped it
       const message = errorMessage(err);
-      setDownloadError(message);
+      // Through the module store, not this instance's state: if this
+      // instance has since unmounted and the same preview was reopened,
+      // the live instance derives the error from the store entry.
+      setDownloadErrorEntry(startedFor, message);
       if (source === 'steam' && /^(sign in to steam|steam login required)/i.test(message)) openAuth();
     } finally {
-      // Deleting through the external store rerenders whichever instance
-      // is live now, even if this starter instance has since unmounted.
+      // Deleting/clearing through the external stores rerenders whichever
+      // instance is live now, even if this starter instance has since
+      // unmounted. The Cancelling clear is keyed to this starter's id, so
+      // it cannot clear another preview's mark.
       setStartingEntry(startedFor, null);
-      if (stillCurrent()) { setCancelling(false); }
+      setCancellingEntry(startedFor, false);
     }
   };
 
@@ -370,7 +488,8 @@ export const WorkshopPreviewModal: React.FC = () => {
                         setApplying(true);
                         void (async () => {
                           if (installed.type === 'application' && !await ensureApplicationTrusted(installed)) {
-                            if (isCurrentAttempt(applyingFor, 'apply', attempt)) {
+                            if (isCurrentAttempt(applyingFor, 'apply', attempt)
+                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) {
                               toast.info(`“${installed.title}” was not run — it needs your trust first.`);
                             }
                             return;
@@ -393,13 +512,16 @@ export const WorkshopPreviewModal: React.FC = () => {
                           // Select only once trust passes, so declining leaves selection untouched.
                           selectWallpaper(installed.wallpaperId);
                           await applyMonitorSource(validMonitorId, { kind: 'workshop', wallpaperId: installed.wallpaperId });
-                          // Close only if this preview is still the open one.
-                          if (useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) closeWorkshopPreview();
+                          // Close only if this attempt still owns the open preview:
+                          // the same workshop reopened under a new episode must
+                          // not be closed by this attempt's late settle.
+                          if (isCurrentAttempt(applyingFor, 'apply', attempt)
+                            && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) closeWorkshopPreview();
                         })()
                           // Guarded by attempt token like cancel/download: a
                           // superseded attempt settling late (remount, newer
                           // preview) must not toast over the current one.
-                          .catch((err) => { if (isCurrentAttempt(applyingFor, 'apply', attempt)) toast.error(err, 'Could not set the wallpaper'); })
+                          .catch((err) => { if (isCurrentAttempt(applyingFor, 'apply', attempt) && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) toast.error(err, 'Could not set the wallpaper'); })
                           // Only the attempt that owns the busy state clears it:
                           // a superseded attempt settling late must not unbusy
                           // a newer attempt still in flight.

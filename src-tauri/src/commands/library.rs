@@ -28,6 +28,84 @@ struct CachedProject {
     value: Value,
 }
 
+/// Folders with a wallpaper-folder removal in flight (refcounted by canonicalized
+/// dir spelling). Registration happens under the DB lock together with the
+/// owner/live-row recheck, before the guarded removal loop starts, and stays
+/// registered until the loop finishes. Import/download commits check this set
+/// under the same DB lock and refuse the folder while it is registered, which
+/// closes the check-then-act window between the removal guard (which drops the
+/// DB lock before `remove_dir_all`) and a recreate committing in between: a
+/// commit either lands strictly before registration (the guard then sees the
+/// live row and aborts) or is refused while the removal owns the folder.
+static DELETING_DIRS: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// RAII registration in [`DELETING_DIRS`]; dropping unregisters.
+struct DeletingDirGuard(String);
+
+impl Drop for DeletingDirGuard {
+    fn drop(&mut self) {
+        unregister_wallpaper_deleting(&self.0);
+    }
+}
+
+fn deleting_dir_key(dir: &str) -> String {
+    canonical_or_lexical(Path::new(dir))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn register_wallpaper_deleting(dir: &str) -> DeletingDirGuard {
+    let key = deleting_dir_key(dir);
+    *DELETING_DIRS.lock().entry(key.clone()).or_default() += 1;
+    DeletingDirGuard(key)
+}
+
+fn unregister_wallpaper_deleting(key: &str) {
+    let mut deleting = DELETING_DIRS.lock();
+    match deleting.get_mut(key) {
+        Some(count) if *count > 1 => *count -= 1,
+        _ => {
+            deleting.remove(key);
+        }
+    }
+}
+
+/// Whether a folder removal is in flight for `dir` (canonically; see [`DELETING_DIRS`]).
+pub(crate) fn wallpaper_deleting_contains(dir: &str) -> bool {
+    DELETING_DIRS
+        .lock()
+        .keys()
+        .any(|registered| same_install_dir(registered, dir))
+}
+
+/// Removal guard shared by the pre-registration check and every guarded attempt:
+/// this call must still own the tombstone and no live row may denote the folder.
+fn pending_delete_removal_guard(
+    conn: &rusqlite::Connection,
+    pending_dir: &str,
+    delete_token: &str,
+) -> Result<(), String> {
+    if pending_delete_owner_token(conn, pending_dir).as_deref() != Some(delete_token) {
+        return Err(
+            "Removed from library but deleting files was skipped: the pending \
+             delete is no longer owned by this call"
+                .to_string(),
+        );
+    }
+    match live_row_dirs_covering(conn, pending_dir) {
+        Ok(rows) if rows.is_empty() => Ok(()),
+        Ok(_) => Err(
+            "Removed from library but deleting files was skipped: the folder is live again"
+                .to_string(),
+        ),
+        Err(err) => Err(format!(
+            "Removed from library but deleting files was skipped: \
+             could not verify the folder has no live row: {err}"
+        )),
+    }
+}
+
 impl LibraryCache {
     /// Parsed `project.json` of `install_dir`, from the cache while the file is unchanged.
     pub fn project_json(&self, install_dir: &Path) -> Option<Value> {
@@ -171,13 +249,25 @@ pub async fn list_items(state: &AppState) -> Result<Vec<WallpaperItem>, String> 
     }
     let fit = default_fit(state);
     let cache = state.library.clone();
-    tokio::task::spawn_blocking(move || {
+    let mut items: Vec<WallpaperItem> = tokio::task::spawn_blocking(move || {
         let keep: HashSet<&str> = rows.iter().map(|r| r.install_dir.as_str()).collect();
         cache.retain_dirs(&keep);
         rows.iter().filter_map(|r| cache.item(r, fit)).collect()
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // Re-verify liveness by id (and dir) *after* the blocking project.json read:
+    // a row deleted (or re-imported under a different dir) while the read ran
+    // must not be listed from the stale snapshot taken before it.
+    {
+        let conn = state.db.lock();
+        let live: HashMap<String, String> = db::list_wallpapers(&conn)?
+            .into_iter()
+            .map(|row| (row.wallpaper_id, row.install_dir))
+            .collect();
+        items.retain(|item| live.get(&item.wallpaper_id) == Some(&item.install_dir));
+    }
+    Ok(items)
 }
 
 /// `<app_data>/wallpapers/local`: copies made by `library_import_local`.
@@ -285,8 +375,11 @@ pub(crate) fn clear_pending_delete_dir(
         if same_install_dir(entry, dir) {
             db::remove_pending_delete_dir(conn, entry)?;
             // The tombstone is gone, so its delete-owner token (see
-            // `pending_delete_owner_token`) must not survive it.
-            let _ = clear_pending_delete_owner_token(conn, entry);
+            // `pending_delete_owner_token`) must not survive it. Cleared
+            // canonically: the token key may be stored under a different
+            // spelling than the tombstone entry (e.g. a pre-move path), like
+            // the live-row markers.
+            clear_pending_delete_owner_tokens_canonical(conn, entry);
             matched = true;
         }
     }
@@ -445,6 +538,42 @@ fn set_pending_delete_owner_token(
 fn clear_pending_delete_owner_token(conn: &rusqlite::Connection, dir: &str) -> Result<(), String> {
     truongpaper_core::set_setting(conn, &pending_delete_owner_key(dir), &"")
         .map_err(|e| e.to_string())
+}
+
+/// `(setting key, dir suffix)` for every pending-delete-owner token key currently
+/// stored, under any spelling (see [`live_row_override_entries`]).
+fn pending_delete_owner_entries(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    let mut stmt =
+        match conn.prepare("SELECT key FROM settings WHERE substr(key, 1, length(?1)) = ?1") {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+    let rows = stmt
+        .query_map([PENDING_DELETE_OWNER_PREFIX], |r| r.get::<_, String>(0))
+        .ok();
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter_map(|key| {
+            key.strip_prefix(PENDING_DELETE_OWNER_PREFIX)
+                .map(str::to_string)
+                .map(|suffix| (key.clone(), suffix))
+        })
+        .collect()
+}
+
+/// Clears every pending-delete-owner token denoting `dir`, under any spelling:
+/// the token key suffix is not rewritten by an app-data move (mirroring the
+/// live-row markers), so an exact-key clear by the tombstone's spelling would
+/// leave a token behind for a tombstone that is already gone.
+fn clear_pending_delete_owner_tokens_canonical(conn: &rusqlite::Connection, dir: &str) {
+    for (key, suffix) in pending_delete_owner_entries(conn) {
+        if same_install_dir(&suffix, dir) {
+            let _ = truongpaper_core::set_setting(conn, &key, &"");
+        }
+    }
+    let _ = clear_pending_delete_owner_token(conn, dir);
 }
 
 /// Rolls back the tombstone recorded before a delete whose row removal then failed, so the
@@ -623,6 +752,21 @@ pub async fn library_import_local(
     // folder with open/memory-mapped files.
     let planned_id =
         truongpaper_steam::local_import::planned_local_import_id_in(&source, Some(&root));
+    // A folder removal in flight owns its destination: refuse *before* releasing
+    // the showing copy or copying anything over it. (The commit check under the
+    // DB lock below covers a removal that registers after this check.)
+    if let Some(folder) = planned_id
+        .as_deref()
+        .and_then(|id| id.strip_prefix("local:"))
+    {
+        let dest = root.join(folder);
+        if wallpaper_deleting_contains(&dest.to_string_lossy()) {
+            return Err(
+                "That wallpaper is being deleted; please try importing it again in a moment"
+                    .to_string(),
+            );
+        }
+    }
     let showing = match &planned_id {
         Some(id) => release_wallpaper_files(&app, &state, id).await,
         None => Vec::new(),
@@ -652,6 +796,15 @@ pub async fn library_import_local(
     let outcome = {
         let conn = state.db.lock();
         (|| {
+            // A removal registered while the copy above ran owns this folder:
+            // refuse the commit (no upsert, no tombstone clear) so the imported
+            // copy cannot resurrect a row the in-flight delete is removing.
+            if wallpaper_deleting_contains(&found.install_dir) {
+                return Err(
+                    "That wallpaper is being deleted; please try importing it again in a moment"
+                        .to_string(),
+                );
+            }
             upsert_local(&conn, &found)?;
             // The upserted row is live now, so mark it *before* attempting the tombstone
             // clear: if the clear fails, the marker keeps the row visible in listings and
@@ -825,57 +978,76 @@ pub async fn library_delete_wallpaper(
     let db_for_removal = std::sync::Arc::clone(&state.db);
     let pending_dir_for_removal = pending_dir.clone();
     let delete_token_for_removal = delete_token.clone();
-    let removed = tokio::task::spawn_blocking(move || {
-        if owned {
-            std::thread::sleep(first_delay);
-            // Re-verify ownership + liveness before *every* removal attempt (the
-            // guard runs inside the retry loop, including after each backoff sleep):
-            // this call must still own the tombstone and no live row may denote the
-            // folder again (a recreate / re-import during the settle+switch window,
-            // or during the retries themselves while Windows holds a file). Ownership
-            // or liveness changed underneath us → do not delete; the new owner (or
-            // the startup sweep, which re-checks live rows itself) handles the files.
-            // A live-row read failure also aborts (fail closed).
-            remove_dir_all_with_retry_guarded(
-                &install_dir,
-                DELETE_RETRY_DELAYS,
-                |p| std::fs::remove_dir_all(p),
-                || {
-                    let conn = db_for_removal.lock();
-                    if pending_delete_owner_token(&conn, &pending_dir_for_removal).as_deref()
-                        != Some(delete_token_for_removal.as_str())
-                    {
-                        return Err(
-                            "Removed from library but deleting files was skipped: the pending \
-                             delete is no longer owned by this call"
-                                .to_string(),
-                        );
-                    }
-                    match live_row_dirs_covering(&conn, &pending_dir_for_removal) {
-                        Ok(rows) if rows.is_empty() => Ok(()),
-                        Ok(_) => Err("Removed from library but deleting files was skipped: the \
-                             folder is live again"
-                            .to_string()),
-                        Err(err) => Err(format!(
-                            "Removed from library but deleting files was skipped: \
-                             could not verify the folder has no live row: {err}"
-                        )),
-                    }
-                },
-            )
-            .map_err(|e| {
-                if e.starts_with("Removed from library but deleting files was skipped") {
-                    e
-                } else {
-                    format!("Removed from library but deleting files failed: {e}")
+    // Register the folder in the deleting-set *under the DB lock* together with
+    // the owner/live-row recheck, before the removal loop starts (see
+    // `DELETING_DIRS`): the guard below drops the lock again before each
+    // `remove_dir_all`, so without the registration an import committing in
+    // that window could recreate the folder being deleted. The registration
+    // is held until after the tombstone clear below and dropped on every
+    // return path (RAII).
+    let mut _deleting_registration: Option<DeletingDirGuard> = None;
+    let removed = if owned {
+        let registered = {
+            let conn = state.db.lock();
+            pending_delete_removal_guard(&conn, &pending_dir, &delete_token)
+                .map(|()| register_wallpaper_deleting(&pending_dir))
+        };
+        match registered {
+            Ok(registration) => {
+                _deleting_registration = Some(registration);
+                match tokio::task::spawn_blocking(move || {
+                    std::thread::sleep(first_delay);
+                    // Re-verify ownership + liveness before *every* removal attempt
+                    // (the guard runs inside the retry loop, including after each
+                    // backoff sleep): this call must still own the tombstone and no
+                    // live row may denote the folder again (a recreate / re-import
+                    // during the settle+switch window, or during the retries
+                    // themselves while Windows holds a file). Ownership or liveness
+                    // changed underneath us → do not delete; the new owner (or the
+                    // startup sweep, which re-checks live rows itself) handles the
+                    // files. A live-row read failure also aborts (fail closed).
+                    remove_dir_all_with_retry_guarded(
+                        &install_dir,
+                        DELETE_RETRY_DELAYS,
+                        |p| std::fs::remove_dir_all(p),
+                        || {
+                            let conn = db_for_removal.lock();
+                            if !wallpaper_deleting_contains(&pending_dir_for_removal) {
+                                return Err(
+                                    "Removed from library but deleting files was skipped: \
+                                     the pending delete is no longer registered"
+                                        .to_string(),
+                                );
+                            }
+                            pending_delete_removal_guard(
+                                &conn,
+                                &pending_dir_for_removal,
+                                &delete_token_for_removal,
+                            )
+                        },
+                    )
+                    .map_err(|e| {
+                        if e.starts_with("Removed from library but deleting files was skipped") {
+                            e
+                        } else {
+                            format!("Removed from library but deleting files failed: {e}")
+                        }
+                    })
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(e) => Err(e.to_string()),
                 }
-            })
-        } else {
-            Ok(())
+            }
+            Err(err) => Err(err),
         }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    } else {
+        Ok(())
+    };
+    // `_deleting_registration` is released only after the tombstone clear
+    // below has run (it lives until the end of this function); dropping it
+    // here would reopen the folder to imports before its outcome is recorded.
     // Only clear the tombstone when the files were actually deleted (app-owned). For a
     // Steam-managed folder the files stay, so the tombstone must stay too, or the next
     // sync resurrects the row.
@@ -994,14 +1166,22 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
                 continue;
             }
         }
+        // Register in the deleting-set for the removal (see `DELETING_DIRS`):
+        // held across the guarded loop and its tombstone clear below.
+        let _deleting = register_wallpaper_deleting(&dir);
         match remove_dir_all_with_retry_guarded(
             &path,
             DELETE_RETRY_DELAYS,
             |p| std::fs::remove_dir_all(p),
-            || match live_row_dirs_covering(conn, &dir) {
-                Ok(rows) if rows.is_empty() => Ok(()),
-                Ok(_) => Err(format!("live row denotes '{dir}' again")),
-                Err(err) => Err(err),
+            || {
+                if !wallpaper_deleting_contains(&dir) {
+                    return Err(format!("'{dir}' is no longer registered as deleting"));
+                }
+                match live_row_dirs_covering(conn, &dir) {
+                    Ok(rows) if rows.is_empty() => Ok(()),
+                    Ok(_) => Err(format!("live row denotes '{dir}' again")),
+                    Err(err) => Err(err),
+                }
             },
         ) {
             Ok(()) => {
@@ -1485,6 +1665,49 @@ mod tests {
         ] {
             assert!(!is_preview_image_path(Path::new(bad)), "{bad}");
         }
+    }
+
+    #[test]
+    fn deleting_set_registration_is_canonical_and_refcounted() {
+        let root = std::env::temp_dir()
+            .join(format!("truongpaper-deleting-{}", std::process::id()))
+            .join("item");
+        let dotted = format!("{}/../item", root.parent().unwrap().display());
+        assert!(!wallpaper_deleting_contains(&root.to_string_lossy()));
+        let first = register_wallpaper_deleting(&dotted);
+        let second = register_wallpaper_deleting(&root.to_string_lossy());
+        assert!(wallpaper_deleting_contains(&root.to_string_lossy()));
+        assert!(wallpaper_deleting_contains(&dotted));
+        drop(first);
+        assert!(
+            wallpaper_deleting_contains(&root.to_string_lossy()),
+            "refcounted: second registration still holds"
+        );
+        drop(second);
+        assert!(!wallpaper_deleting_contains(&root.to_string_lossy()));
+    }
+
+    #[test]
+    fn clear_pending_delete_clears_owner_token_under_other_spelling() {
+        let root = std::env::temp_dir().join(format!("truongpaper-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("item")).unwrap();
+        let conn = crate::state::test_db();
+        let canonical = root.join("item").to_string_lossy().into_owned();
+        let dotted = format!("{}/item/../item", root.display());
+        db::add_pending_delete_dir(&conn, &dotted).unwrap();
+        set_pending_delete_owner_token(&conn, &canonical, "tok").unwrap();
+        clear_pending_delete_dir(&conn, &canonical).unwrap();
+        assert!(db::pending_delete_dirs(&conn).unwrap().is_empty());
+        assert_eq!(pending_delete_owner_token(&conn, &canonical), None);
+        // The token key stored under the canonical spelling is gone too, as is
+        // any key stored under the dotted spelling.
+        set_pending_delete_owner_token(&conn, &dotted, "tok2").unwrap();
+        db::add_pending_delete_dir(&conn, &canonical).unwrap();
+        clear_pending_delete_dir(&conn, &dotted).unwrap();
+        assert_eq!(pending_delete_owner_token(&conn, &dotted), None);
+        assert_eq!(pending_delete_owner_token(&conn, &canonical), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

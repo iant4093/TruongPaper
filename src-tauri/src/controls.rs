@@ -261,17 +261,15 @@ pub async fn next_wallpaper_now(app: &AppHandle) -> Result<(), String> {
 /// hashes Application executables and runs via `workshop_playable_async`
 /// (`spawn_blocking` inside `commands/monitor.rs`), never on this async task —
 /// unless the scheduler's 60 s verdict cache already has a fresh entry for
-/// this Application executable, which is reused instead of re-hashing.
+/// this Application executable, which is reused instead of re-hashing. On a
+/// miss `scheduler::workshop_playable_verdict` stores the fresh verdict back
+/// into that cache, so the next simulation step (and the next tick) reuses it
+/// instead of hashing the same executable again within the TTL.
 async fn playlist_item_playable_now(state: &AppState, item: &crate::models::PlaylistItem) -> bool {
     match item {
         crate::models::PlaylistItem::PhotoApiDraw => true,
         crate::models::PlaylistItem::Workshop { wallpaper_id } => {
-            match crate::scheduler::cached_workshop_playable(state, wallpaper_id) {
-                Some(verdict) => verdict,
-                None => {
-                    crate::commands::monitor::workshop_playable_async(state, wallpaper_id).await
-                }
-            }
+            crate::scheduler::workshop_playable_verdict(state, wallpaper_id).await
         }
     }
 }
@@ -434,7 +432,7 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
         .unwrap_or_default();
     match source {
         WallpaperSource::PhotoApi => {
-            rotate_photo_next(app, &photo, Some(monitor_id.to_string())).await?;
+            rotate_photo_next(app, &photo, Some(monitor_id.to_string()), true).await?;
             crate::scheduler::note_manual_rotation(Some(monitor_id), false);
             Ok(())
         }
@@ -463,9 +461,12 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             // `next_on_monitor` is async — its callers are the `playback_next`
             // command and `next_wallpaper_now`.
             // A scheduler reset pending for this monitor (source change /
-            // playlist restart / restore, or an entry-less deferred restart)
-            // re-seeds the index before the forced Next is applied, so the
-            // simulation must start from the reset index, not the raw one.
+            // playlist restart / restore, an entry-less deferred restart, or a
+            // playlist-restart manual note still queued in the scheduler —
+            // drained notes reset to the first item on the next tick, which
+            // then requeues this forced Next) re-seeds the index before the
+            // forced Next is applied, so the simulation must start from the
+            // reset index, not the raw one.
             let live_state = crate::scheduler::live_schedule_state(
                 monitor_id,
                 &WallpaperSource::Playlist {
@@ -478,6 +479,9 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
                 }
                 Some(s) if s.restore_pending => PendingReset::RestoreCurrent,
                 _ if crate::scheduler::live_playlist_restart_pending(monitor_id) => {
+                    PendingReset::FirstItem
+                }
+                _ if crate::scheduler::queued_playlist_restart_pending(monitor_id) => {
                     PendingReset::FirstItem
                 }
                 _ => PendingReset::None,

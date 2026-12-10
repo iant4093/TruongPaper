@@ -65,9 +65,11 @@ fn fs_threshold_downsample(in: VsOut) -> @location(0) vec4<f32> {
         knee = 0.0;
     }
     // NaN tap components survive `c * 0` as NaN: suppress them per-component
-    // instead of poisoning the whole bloom chain.
+    // instead of poisoning the whole bloom chain. Infinite taps (knee 1 on
+    // an infinite luminance) clamp to the f16 range instead of storing Inf.
     let scaled = c * knee;
-    let safe = select(vec3<f32>(0.0), scaled, scaled == scaled);
+    let clamped = clamp(scaled, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let safe = select(vec3<f32>(0.0), clamped, clamped == clamped);
     return vec4<f32>(safe, 1.0);
 }
 
@@ -79,7 +81,11 @@ fn fs_downsample_blur(in: VsOut) -> @location(0) vec4<f32> {
     c += textureSample(src_tex, src_sampler, in.uv + vec2<f32>(2.0 * o.x, 0.0)).rgb * 0.125;
     c += textureSample(src_tex, src_sampler, in.uv + vec2<f32>(0.0, -2.0 * o.y)).rgb * 0.125;
     c += textureSample(src_tex, src_sampler, in.uv + vec2<f32>(0.0, 2.0 * o.y)).rgb * 0.125;
-    return vec4<f32>(c, 1.0);
+    // Clamp each blur stage's sum to the f16 range (NaN -> 0): taps at the
+    // f16 max summed in f32 overflow the half-float target on store.
+    let clamped = clamp(c, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let safe = select(vec3<f32>(0.0), clamped, clamped == clamped);
+    return vec4<f32>(safe, 1.0);
 }
 
 // 9-tap separable-weight Gaussian applied in both axes (3x3 kernel 1-2-1).
@@ -94,7 +100,9 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
             c += textureSample(src_tex, src_sampler, uv).rgb * w;
         }
     }
-    return vec4<f32>(c, 1.0);
+    let clamped = clamp(c, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let safe = select(vec3<f32>(0.0), clamped, clamped == clamped);
+    return vec4<f32>(safe, 1.0);
 }
 
 @fragment

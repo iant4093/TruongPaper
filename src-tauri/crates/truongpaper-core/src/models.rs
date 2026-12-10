@@ -393,7 +393,16 @@ pub struct CatalogPage {
 #[serde(rename_all = "camelCase")]
 pub struct PhotoStatus {
     pub filter_mode: FilterMode,
+    /// Effective featured-only after filter-mode forcing (`All` forces `false`,
+    /// `Featured` forces `true`; see `load_active_filter`).
     pub featured_only: bool,
+    /// Raw persisted `photo_featured_only` setting (`load_photo_settings().featured_only`),
+    /// unforced by the filter mode — the Albums-mode checkbox state the UI round-trips.
+    /// Serialized camelCase as `featuredOnlyPersisted`. The status builder
+    /// (`commands/photo.rs::status`) must populate it from the raw setting; it is NOT
+    /// the effective `featured_only` above.
+    #[serde(default)]
+    pub featured_only_persisted: bool,
     pub unused_queue: Vec<PhotoItem>,
     pub favorite_photos: Vec<PhotoItem>,
     pub current_photo_by_monitor: HashMap<String, Option<PhotoItem>>,

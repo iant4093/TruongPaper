@@ -67,7 +67,12 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
         ))
     };
     let mut offset = 12u64;
-    while offset.saturating_add(8) <= riff_end {
+    // Mirror image-webp's header bound: its scan loop runs `while position <
+    // max_position` and reads a full 8-byte header there, so a header
+    // STARTING at `riff_end-7..riff_end-1` is reachable by the decoder even
+    // though it extends past the nominal end. Requiring `offset+8 <= end`
+    // here missed exactly those trailing headers.
+    while offset < riff_end {
         let Some((fourcc, size)) = read_chunk_at(reader, offset) else {
             break;
         };
@@ -87,9 +92,28 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
         // (after its 16-byte frame header) is reachable by `orientation()` exactly
         // like a top-level EXIF. Scan subchunk headers within this ANMF's bounds.
         if &fourcc == b"ANMF" && size > 16 {
-            let anmf_end = offset.saturating_add(8 + size).min(riff_end);
+            // Claimed (UNCLIPPED) ANMF end: image-webp registers the first
+            // frame's first two subchunks using the claimed frame range, so
+            // a subchunk header inside the claimed end but past `riff_end`
+            // is still reachable. Gate mirroring its loop: the first
+            // subchunk is read unconditionally, the second only while the
+            // advanced position still fits a header inside the claimed end;
+            // beyond the first two, keep the stricter riff-clipped scan.
+            let claimed_end = offset.saturating_add(8 + size);
+            let clipped_end = claimed_end.min(riff_end);
             let mut sub = offset.saturating_add(8 + 16);
-            while sub.saturating_add(8) <= anmf_end {
+            let mut seen = 0usize;
+            loop {
+                let readable = if seen == 0 {
+                    true
+                } else if seen == 1 {
+                    sub.saturating_add(8) <= claimed_end
+                } else {
+                    sub.saturating_add(8) <= clipped_end
+                };
+                if !readable {
+                    break;
+                }
                 let Some((sub_fourcc, sub_size)) = read_chunk_at(reader, sub) else {
                     break;
                 };
@@ -98,6 +122,7 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
                     return true;
                 }
                 sub = sub.saturating_add(8 + sub_size + (sub_size & 1));
+                seen += 1;
             }
         }
         offset = offset.saturating_add(8 + size + (size & 1));
@@ -124,6 +149,92 @@ fn decoder_limits(max_alloc: u64) -> image::Limits {
 /// only, so an oversized ancillary chunk (PNG `iCCP`, WebP EXIF is prescanned
 /// separately) fails fast instead of decompressing up to the full decode budget.
 const INSPECT_MAX_ALLOC_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest encoded input accepted on the inspect path at all. The JPEG decoder
+/// (`image` crate) `read_to_end`s the whole stream inside `into_decoder()` —
+/// before any dimension limits could be checked — so an unbounded file would
+/// allocate unboundedly just to report its dimensions. The inspect path
+/// therefore rejects inputs over this size from the stream LENGTH (seek, no
+/// read) and caps the JPEG read with `take()` as well; dimensions of
+/// over-limit JPEGs are judged from the bounded SOF prescan instead.
+pub const MAX_INSPECT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Bounded JPEG SOF prescan: walks marker segments (seeking over payloads,
+/// never reading them) until a Start-Of-Frame segment yields the declared
+/// dimensions. `Some((w, h))` means "JPEG SOF dims found"; `None` means
+/// "not a JPEG, or no SOF before SOS/EOI/EOF" (the normal decoder path then
+/// decides). The reader position is restored to `start` either way.
+/// Segment count is bounded so a marker-stuffed header cannot spin the scan.
+fn jpeg_prescan_dimensions<R: BufRead + Seek>(reader: &mut R, start: u64) -> Option<(u32, u32)> {
+    let restore = |reader: &mut R| {
+        let _ = reader.seek(SeekFrom::Start(start));
+    };
+    let mut soi = [0u8; 2];
+    if reader.read_exact(&mut soi).is_err() || &soi != b"\xFF\xD8" {
+        restore(reader);
+        return None;
+    }
+    // SOF0..SOF15 except DHT (0xC4), JPG (0xC8) and DAC (0xCC).
+    const SOF_MARKERS: [u8; 13] = [
+        0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+    ];
+    for _ in 0..256 {
+        // Marker: skip any 0xFF padding, then read the marker byte.
+        let marker: u8;
+        loop {
+            let mut b = [0u8; 1];
+            if reader.read_exact(&mut b).is_err() {
+                restore(reader);
+                return None;
+            }
+            if b[0] == 0xFF {
+                continue;
+            }
+            marker = b[0];
+            break;
+        }
+        match marker {
+            0xD8 => continue,               // repeated SOI (padding tolerance)
+            0xD9 => break,                  // EOI before any SOF
+            0xDA => break,                  // SOS: a valid SOF always precedes it
+            0x01 | 0xD0..=0xD7 => continue, // standalone, no length payload
+            _ => {}
+        }
+        let mut len_bytes = [0u8; 2];
+        if reader.read_exact(&mut len_bytes).is_err() {
+            restore(reader);
+            return None;
+        }
+        let seg_len = u64::from(u16::from_be_bytes(len_bytes));
+        if seg_len < 2 {
+            restore(reader);
+            return None;
+        }
+        if SOF_MARKERS.contains(&marker) {
+            // SOF payload: precision(1) height(2 BE) width(2 BE) ...
+            if seg_len < 7 {
+                restore(reader);
+                return None;
+            }
+            let mut sof = [0u8; 5];
+            if reader.read_exact(&mut sof).is_err() {
+                restore(reader);
+                return None;
+            }
+            let height = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+            let width = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+            restore(reader);
+            return Some((width, height));
+        }
+        // Skip this segment's payload by seek (bounded header read: entropy
+        // data is never touched because SOF precedes SOS in a valid stream).
+        if reader.seek(SeekFrom::Current(seg_len as i64 - 2)).is_err() {
+            restore(reader);
+            return None;
+        }
+    }
+    restore(reader);
+    None
+}
 
 /// Rejects a decoder whose header declares absurd dimensions/total_bytes, before
 /// `from_decoder` allocates the full pixel buffer from those untrusted numbers.
@@ -153,14 +264,9 @@ fn swaps_axes(orientation: Orientation) -> bool {
     )
 }
 
-/// Reads the image header + EXIF Orientation (1..8) from any seekable reader without decoding
-/// pixels. Swaps `(width, height)` when the orientation is 5, 6, 7 or 8.
-pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
-    mut reader: R,
-) -> Option<(u32, u32)> {
-    if webp_exif_chunk_over_limit(&mut reader) {
-        return None;
-    }
+/// [`inspect_display_dimensions_from_reader`] body once the size/SOF prescans
+/// have passed: build the decoder under the inspect allocation budget.
+fn inspect_with_decoder<R: BufRead + Seek>(reader: R) -> Option<(u32, u32)> {
     let mut reader = ImageReader::new(reader).with_guessed_format().ok()?;
     reader.limits(decoder_limits(INSPECT_MAX_ALLOC_BYTES));
     let mut decoder = reader.into_decoder().ok()?;
@@ -173,6 +279,47 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
         Some((raw_h, raw_w))
     } else {
         Some((raw_w, raw_h))
+    }
+}
+
+/// Reads the image header + EXIF Orientation (1..8) from any seekable reader without decoding
+/// pixels. Swaps `(width, height)` when the orientation is 5, 6, 7 or 8.
+///
+/// Bounded BEFORE `into_decoder()`: the stream length is taken by seek (no
+/// read) and over-[`MAX_INSPECT_BYTES`] inputs are rejected outright, and a
+/// JPEG's SOF dimensions are prescanned (bounded header walk) so over-limit
+/// dimensions are rejected without the JPEG decoder's construction-time
+/// `read_to_end` ever allocating the whole stream. The JPEG read itself is
+/// additionally capped with `take(MAX_INSPECT_BYTES)`.
+pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
+    mut reader: R,
+) -> Option<(u32, u32)> {
+    if webp_exif_chunk_over_limit(&mut reader) {
+        return None;
+    }
+    let start = reader.stream_position().unwrap_or(0);
+    let stream_len = reader.seek(SeekFrom::End(0)).ok().map(|end| {
+        let _ = reader.seek(SeekFrom::Start(start));
+        end.saturating_sub(start)
+    });
+    let jpeg_dims = jpeg_prescan_dimensions(&mut reader, start);
+    if let Some((w, h)) = jpeg_dims {
+        let over = w == 0
+            || h == 0
+            || w > MAX_DECODE_DIMENSION
+            || h > MAX_DECODE_DIMENSION
+            || u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > MAX_DECODE_BYTES;
+        if over {
+            return None;
+        }
+    }
+    if stream_len.is_some_and(|len| len > MAX_INSPECT_BYTES) {
+        return None;
+    }
+    if jpeg_dims.is_some() {
+        inspect_with_decoder(reader.take(MAX_INSPECT_BYTES))
+    } else {
+        inspect_with_decoder(reader)
     }
 }
 

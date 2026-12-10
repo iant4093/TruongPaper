@@ -37,6 +37,11 @@ const MAX_IMPORT_PLAYLISTS = 1000;
 const MAX_IMPORT_PRESETS = 1000;
 const MAX_IMPORT_ALBUMS = 1000;
 const MAX_PLAYLIST_ITEMS = 1000;
+/** Per-preset property cap, mirroring the other import caps in this file:
+ *  `db::save_preset` imposes no count bound itself, but the frontend restore
+ *  writes every property through its own IPC call, so an unbounded preset
+ *  from a crafted file must not turn an import into unbounded live writes. */
+const MAX_PRESET_PROPERTIES = 1000;
 const MAX_NAME_CHARS = 128;
 const MAX_ID_CHARS = 512;
 const charCount = (s: string) => [...s].length;
@@ -67,7 +72,7 @@ const isValidPropertyValue = (key: string, v: unknown): boolean => {
   if (trimmed === '' || charCount(trimmed) > MAX_NAME_CHARS) return false;
   if (typeof v === 'string') return charCount(v) <= 4096;
   if (typeof v === 'boolean') return true;
-  return typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 3.4028235e38;
+  return typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 3.4028234663852886e38;
 };
 
 /** Mirror the backend `u64` interval: an integer in u64 range (serde rejects
@@ -108,6 +113,7 @@ const isValidPreset = (p: unknown): p is WallpaperPreset =>
   typeof p.wallpaperId === 'string' && p.wallpaperId.trim() !== '' &&
   typeof p.name === 'string' && p.name.trim() !== '' && charCount(p.name.trim()) <= MAX_NAME_CHARS &&
   isPlainRecord(p.properties) &&
+  Object.keys(p.properties).length <= MAX_PRESET_PROPERTIES &&
   Object.entries(p.properties).every(([k, v]) => isValidPropertyValue(k, v)) &&
   isValidAdjustments(p.adjustments);
 
@@ -293,12 +299,14 @@ export const PlaylistsView: React.FC<{
       playlistId: newPlaylistId(),
       name: 'New playlist',
       mode: 'mixed',
-      intervalSeconds: settings?.rotationIntervalSeconds || 1800,
+      intervalSeconds: settings?.rotationIntervalSeconds ?? 1800,
       items: [{ kind: 'photo_api_draw' }],
     });
 
   const editPlaylist = async (playlist: Playlist) => {
+    if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
     if (draftDirty && !(await confirmDiscardDraft())) return;
+    if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
     openDraft(JSON.parse(JSON.stringify(playlist)) as Playlist);
   };
 
@@ -348,14 +356,26 @@ export const PlaylistsView: React.FC<{
   };
 
   const removePlaylist = async (p: Playlist) => {
+    // Registry check (synchronous, survives remounts): deleting during an
+    // import/save would race its writes — a later import save (or this
+    // delete's own Undo below) would resurrect the playlist over them.
+    if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
+    const draftAtDelete = livePlaylistsDraftRef.current;
     const users = usedBy(p.playlistId);
     const ok = await confirmAction(`Delete the playlist “${p.name}”?`, 'Delete playlist',
       users.length ? `${users.join(', ')} ${users.length === 1 ? 'is' : 'are'} playing it right now.` : undefined);
     if (!ok) return;
+    if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
     try {
       await deletePlaylist(p.playlistId);
-      if (livePlaylistsDraftRef.current?.playlistId === p.playlistId) closeDraft();
-      toast.info(`Deleted “${p.name}”`, async () => { await savePlaylist(p); });
+      // Close only the exact draft object captured at delete start: a newer
+      // draft object for the same playlist opened during the flight must
+      // not be discarded by this completion.
+      if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
+      toast.info(`Deleted “${p.name}”`, async () => {
+        if (playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
+        await savePlaylist(p);
+      });
     } catch (err) { toast.error(err, 'Could not delete'); }
   };
 
@@ -413,7 +433,9 @@ export const PlaylistsView: React.FC<{
     const rollbackProps: Record<string, string | number | boolean> = Object.create(null);
     let missingKeys = 0;
     for (const key of Object.keys(importedProps)) {
-      const prior = wallpaper.userProperties[key];
+      // Own-property only: an inherited member (toString, constructor, …)
+      // is not a prior value and must not pose as the rollback target.
+      const prior = Object.hasOwn(wallpaper.userProperties, key) ? wallpaper.userProperties[key] : undefined;
       if (prior !== undefined) rollbackProps[key] = prior;
       else {
         const fallback = wallpaper.projectJson.general?.properties?.[key]?.value;
@@ -592,10 +614,10 @@ export const PlaylistsView: React.FC<{
                   {users.length ? `Playing on: ${users.join(', ')}` : 'Not used by any display'}
                 </div>
               </div>
-              <button type="button" className="button" aria-label={`Edit ${p.name}`} disabled={savingDraft} onClick={() => void editPlaylist(p)}>
+              <button type="button" className="button" aria-label={`Edit ${p.name}`} disabled={savingDraft || importingPlaylists} onClick={() => void editPlaylist(p)}>
                 <Pencil size={13} /> Edit
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={savingDraft} onClick={() => void removePlaylist(p)}>
+              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={savingDraft || importingPlaylists} onClick={() => void removePlaylist(p)}>
                 <Trash2 size={13} /> Delete
               </button>
             </div>
@@ -627,7 +649,7 @@ export const PlaylistsView: React.FC<{
 
       {draft && (
         <div className="card" style={{ padding: 16, marginTop: 12 }}>
-          <PlaylistEditor value={draft} onChange={setDraft} disabled={savingDraft} stash={draftStash} onStashChange={setDraftStash} />
+          <PlaylistEditor value={draft} onChange={setDraft} disabled={savingDraft || importingPlaylists} stash={draftStash} onStashChange={setDraftStash} />
           <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
             <button
               type="button"

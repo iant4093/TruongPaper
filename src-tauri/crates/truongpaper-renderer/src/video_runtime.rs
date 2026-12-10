@@ -117,8 +117,14 @@ impl VideoLoopClock {
             // Sanitise even on the early return: a poisoned (non-finite or
             // negative) preset position must not survive paused/invalid-dt
             // calls forever just because the clock never advances past here.
+            // A finite position at/past the duration wraps into range too,
+            // so a preset `position >= duration` cannot sit unplayed past
+            // the loop boundary on every paused call.
             if !self.position_secs.is_finite() || self.position_secs < 0.0 {
                 self.position_secs = 0.0;
+            } else if self.position_secs >= self.duration_secs {
+                let wrapped = self.position_secs.rem_euclid(self.duration_secs);
+                self.position_secs = if wrapped.is_finite() { wrapped } else { 0.0 };
             }
             return 0;
         }

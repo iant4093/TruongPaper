@@ -354,18 +354,20 @@ it('keeps refreshing until probe 2 settles when probe 1 resolves AFTER probe 2 s
   expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
   // Probe 1 resolves LATE, out of order, claiming 'available': it must not
   // clear probe 2's refreshing state — GG stays disabled until probe 2 (the
-  // current probe) settles. The label is disambiguated independently of the
-  // refreshing flag: with a SEEDED 'unavailable' the button reads exactly
-  // 'Not on GGNetwork' (the seed label wins over 'Checking…') while disabled.
+  // current probe) settles. The refreshing state must WIN the label
+  // disambiguation: seeded 'unavailable' + refreshing reads exactly
+  // 'Checking GGNetwork…' (disabled) until the current probe settles — the
+  // stale seed label returning early would claim the answer is known while
+  // the recheck is still running.
   await act(async () => { probeResolvers[0]({ '1234567890': 'available' }); });
   await act(async () => {});
-  const ggWhileRefreshing = screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement;
+  const ggWhileRefreshing = screen.getByRole('button', { name: 'Checking GGNetwork…' }) as HTMLButtonElement;
   expect(ggWhileRefreshing.disabled).toBe(true);
-  expect(screen.queryByRole('button', { name: 'Checking GGNetwork…' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Not on GGNetwork' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
-  // Probe 2 now FAILS: refreshing clears (the Checking… absence above is
-  // unchanged), but the seeded unavailable label stands and GG stays
-  // disabled — a failed recheck must not flash the enabled download offer.
+  // Probe 2 now FAILS: refreshing clears, so the seeded unavailable label
+  // stands again and GG stays disabled — a failed recheck must not flash
+  // the enabled download offer, and must not leave a stale Checking… behind.
   await act(async () => { probeRejecters[1](new Error('probe down')); });
   await act(async () => {});
   const afterFailure = screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement;

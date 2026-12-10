@@ -423,9 +423,54 @@ pub fn photo_kept_path(path: &Path) -> PathBuf {
 }
 
 pub fn remove_cached_photo_files(path: &Path) {
+    let _ = try_remove_cached_photo_files(path);
+}
+
+/// All kept-replacement siblings of a cached final file: the canonical
+/// `{id}.jpg.kept` plus every `{id}.jpg.kept-<pid>-<n>` alternate (see the
+/// photo-api queue's `secure_kept_copy`: alternates exist when the canonical
+/// kept slot could not be cleared/renamed onto, e.g. a locked prior kept file
+/// on Windows). Removal/eviction credit must take alternates too, or they
+/// squat outside every budget. The canonical path is always included (removal
+/// of a missing file is a no-op); alternates are discovered by scanning the
+/// final file's directory for the `{filename}.kept-` prefix.
+pub fn photo_kept_sibling_paths(path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![photo_kept_path(path)];
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return out;
+    };
+    let prefix = format!("{file_name}.kept-");
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut alternates: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(prefix.as_str()))
+            })
+            .map(|e| e.path())
+            .collect();
+        alternates.sort();
+        out.extend(alternates);
+    }
+    out
+}
+
+/// Removes the final file, its preview and every kept sibling (canonical and
+/// `<pid>-<n>` alternates). Returns `true` when the final file is actually
+/// gone afterwards (a locked final on Windows survives `remove_file`, so
+/// callers must not mark the row evicted on `false`).
+pub fn try_remove_cached_photo_files(path: &Path) -> bool {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(photo_preview_path(path));
-    let _ = std::fs::remove_file(photo_kept_path(path));
+    for kept in photo_kept_sibling_paths(path) {
+        let _ = std::fs::remove_file(&kept);
+    }
+    !path.exists()
 }
 
 /// Total bytes of kept replacements (`*.jpg.kept` / `*.jpg.kept-*`) in the photos
@@ -1221,11 +1266,13 @@ pub fn plan_cache_eviction(
             continue;
         }
         let full_path = app_data_dir.join(&rel_path);
-        // Removing this photo also removes its kept sibling, so its kept bytes
-        // count toward what this eviction frees.
-        let kept_bytes = std::fs::metadata(photo_kept_path(&full_path))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        // Removing this photo also removes its kept siblings (canonical plus
+        // every `.kept-<pid>-<n>` alternate), so all of their bytes count
+        // toward what this eviction frees.
+        let kept_bytes: u64 = photo_kept_sibling_paths(&full_path)
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
         selected.push((id, full_path));
         bytes_to_free = bytes_to_free
             .saturating_sub(file_bytes)
@@ -1262,7 +1309,17 @@ pub fn evict_old_cached_files_preserving_history(
     )?;
     let mut evicted = Vec::with_capacity(plan.len());
     for (id, path) in plan {
-        remove_cached_photo_files(&path);
+        // Only mark the row gone when the file actually went: a removal that
+        // failed (locked file) leaves `file_present = 1` truthful, and the
+        // photo stays evictable on a later pass instead of leaving an orphan
+        // file no row accounts for.
+        if !try_remove_cached_photo_files(&path) {
+            tracing::warn!(
+                "photo cache eviction could not remove {}; leaving its row present",
+                path.display()
+            );
+            continue;
+        }
         mark_file_evicted(conn, &id)?;
         evicted.push(id);
     }
@@ -1310,8 +1367,25 @@ pub fn evict_old_cached_files_preserving_history_unlocked(
             }
         };
         if claimed {
-            remove_cached_photo_files(&path);
-            evicted.push(id);
+            // The claim above flipped `file_present` to 0 under the lock so
+            // nothing can pick the file or favorite it mid-removal. That flip
+            // only STANDS when the removal actually succeeded: if the file
+            // survived (locked on Windows), restore `file_present = 1` so the
+            // row stays truthful and the photo remains evictable later —
+            // `file_present = 0` after a successful removal only.
+            if try_remove_cached_photo_files(&path) {
+                evicted.push(id);
+            } else {
+                tracing::warn!(
+                    "photo cache eviction could not remove {}; restoring its row to present",
+                    path.display()
+                );
+                let conn = db.lock();
+                let _ = conn.execute(
+                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                    params![id],
+                );
+            }
         }
     }
     Ok(evicted)

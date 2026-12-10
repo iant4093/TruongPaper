@@ -96,6 +96,83 @@ fn sane_light_dir(dir: Vec3) -> Vec3 {
     }
 }
 
+/// Inverse-transpose of `model`'s upper 3×3, as a `Mat4` with a zero
+/// translation column (the shader's `u.model` slot feeds only normals,
+/// transformed with `w = 0`). A plain model matrix is wrong for normals
+/// under non-uniform scale; the cofactor form (`C / det`) is computed in
+/// f64, and a singular/non-finite result falls back to `model` unchanged.
+fn normal_matrix(model: Mat4) -> Mat4 {
+    let a = model.x_axis.x as f64;
+    let b = model.y_axis.x as f64;
+    let c = model.z_axis.x as f64;
+    let d = model.x_axis.y as f64;
+    let e = model.y_axis.y as f64;
+    let f = model.z_axis.y as f64;
+    let g = model.x_axis.z as f64;
+    let h = model.y_axis.z as f64;
+    let i = model.z_axis.z as f64;
+    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if !det.is_finite() || det == 0.0 {
+        return model;
+    }
+    let cof = [
+        e * i - f * h,
+        -(d * i - f * g),
+        d * h - e * g,
+        -(b * i - c * h),
+        a * i - c * g,
+        -(a * h - b * g),
+        b * f - c * e,
+        -(a * f - c * d),
+        a * e - b * d,
+    ];
+    let mut cols: [[f32; 3]; 3] = [[0.0; 3]; 3];
+    for col in 0..3 {
+        for row in 0..3 {
+            let v = (cof[row * 3 + col] / det) as f32;
+            if !v.is_finite() {
+                return model;
+            }
+            cols[col][row] = v;
+        }
+    }
+    Mat4::from_cols(
+        Vec4::new(cols[0][0], cols[0][1], cols[0][2], 0.0),
+        Vec4::new(cols[1][0], cols[1][1], cols[1][2], 0.0),
+        Vec4::new(cols[2][0], cols[2][1], cols[2][2], 0.0),
+        Vec4::new(0.0, 0.0, 0.0, 1.0),
+    )
+}
+
+/// Whether `model`'s upper 3×3 has a negative determinant (a mirrored
+/// transform), which flips triangle winding: the pipeline front face must
+/// swap or the material's cull mode culls the visible faces. Computed in
+/// f64 from the axis columns so huge/tiny scales keep their sign.
+fn model_is_mirrored(model: &Mat4) -> bool {
+    let x = (
+        model.x_axis.x as f64,
+        model.x_axis.y as f64,
+        model.x_axis.z as f64,
+    );
+    let y = (
+        model.y_axis.x as f64,
+        model.y_axis.y as f64,
+        model.y_axis.z as f64,
+    );
+    let z = (
+        model.z_axis.x as f64,
+        model.z_axis.y as f64,
+        model.z_axis.z as f64,
+    );
+    let cross = (
+        y.1 * z.2 - y.2 * z.1,
+        y.2 * z.0 - y.0 * z.2,
+        y.0 * z.1 - y.1 * z.0,
+    );
+    let det = x.0 * cross.0 + x.1 * cross.1 + x.2 * cross.2;
+    det < 0.0
+}
+
 fn floats(v: &Value) -> Option<Vec<f32>> {
     // A non-finite component (an `"inf"` string token, or a huge JSON number that
     // overflows f32) rejects the whole value so the caller falls back to its default
@@ -176,6 +253,8 @@ struct PipelineKey {
     cull: ModelCull,
     depth_test: bool,
     depth_write: bool,
+    /// Front face swapped for mirrored (negative-determinant) model matrices.
+    flip_front_face: bool,
 }
 
 #[repr(C)]
@@ -237,8 +316,8 @@ struct DepthTarget {
 /// few group-target sizes); older sizes are evicted FIFO.
 const MAX_DEPTH_TARGETS: usize = 8;
 
-/// Depth-cache key: the colour target's identity (address of its `TextureView`, stable
-/// for the model's lifetime in the renderer's layer/target storage) plus its size.
+/// Depth-cache key: the colour *texture's* identity (see
+/// [`ModelResources::draw_sized_with_color_identity`]) plus its size.
 /// Keying by size alone shared one depth buffer — cleared once per frame — across
 /// different same-sized colour targets, so the second target depth-tested against the
 /// first target's stale depth.
@@ -325,16 +404,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // zero normal and to straight-down for a zero light direction, by
         // scaling with the (clamped-away-from-zero) length instead.
         let n_len = length(in.normal);
+        // Finite-length guard: an infinite length (overflowing vertex
+        // transform) passes `> 1e-12` but normalises to a zero vector;
+        // fall back like the zero case instead.
         let n = select(
             vec3<f32>(0.0, 0.0, 1.0),
             in.normal / max(n_len, 1e-12),
-            n_len > 1e-12,
+            n_len > 1e-12 && n_len <= 3.4028235e38,
         );
         let l_len = length(u.light_dir.xyz);
         let light_dir = select(
             vec3<f32>(0.0, 1.0, 0.0),
             u.light_dir.xyz / max(l_len, 1e-12),
-            l_len > 1e-12,
+            l_len > 1e-12 && l_len <= 3.4028235e38,
         );
         let lambert = max(dot(n, -light_dir), 0.0);
         let mask = textureSample(mask_tex, samp, in.uv).r;
@@ -353,8 +435,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     // Clamp in-shader: even with saturated uniforms, rgb*(ambient+lambert) can
-    // still exceed the f16 range and store infinity into the HDR target.
-    return vec4<f32>(clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0)), a);
+    // still exceed the f16 range and store infinity into the HDR target;
+    // a NaN result (clamp propagates it) selects to 0 like the other shaders.
+    let rgb_clamped = clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let rgb_safe = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
+    return vec4<f32>(rgb_safe, a);
 }
 "#;
 
@@ -499,10 +584,17 @@ impl ModelResources {
         &self,
         device: Option<&wgpu::Device>,
         color: &wgpu::TextureView,
+        color_identity: usize,
         size: (u32, u32),
     ) -> Option<(wgpu::TextureView, bool)> {
         let size = (size.0.max(1), size.1.max(1));
-        let key: DepthKey = (color as *const wgpu::TextureView as usize, size.0, size.1);
+        // Keyed by the colour *texture's* identity (supplied by the texture
+        // owner — see `draw_sized_with_color_identity`), not by the
+        // `TextureView` wrapper: wgpu 23 views of one texture are distinct
+        // allocations, so keying by the view wrapper missed the cache (and
+        // reallocated depth) whenever a caller recreated views per draw.
+        let key: DepthKey = (color_identity.max(1), size.0, size.1);
+        let _ = color;
         let mut cache = self.depth_cache.try_borrow_mut().ok()?;
         let created = if cache.targets.contains_key(&key) {
             // LRU: a hit promotes the target to most-recently-used so the
@@ -540,7 +632,18 @@ impl ModelResources {
             // each evicted target's bytes to the depth budget: the charge
             // at allocation was never returned, so the budget drained
             // monotonically even though settled memory was bounded.
-            while cache.order.len() >= MAX_DEPTH_TARGETS {
+            // Evict LRU until *both* the count bound and this charge fit
+            // (or nothing evictable remains): bounding eviction by count
+            // alone left a budget-tight cache holding stale targets whose
+            // refunds would have covered the allocation, and the draw
+            // skipped instead of allocating.
+            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+            loop {
+                let needs_count = cache.order.len() >= MAX_DEPTH_TARGETS;
+                let needs_budget = self.depth_budget.try_borrow().is_ok_and(|b| *b < bytes);
+                if !needs_count && !needs_budget {
+                    break;
+                }
                 let Some(at) = cache.order.iter().position(|k| {
                     *k != (0, self.initial_depth_size.0, self.initial_depth_size.1)
                         && *k != key
@@ -559,7 +662,6 @@ impl ModelResources {
             // Charge before allocating: an extra depth target the budget
             // still cannot cover after eviction makes this draw skip
             // instead of allocating past the cap every frame.
-            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
             {
                 let mut budget = self.depth_budget.try_borrow_mut().ok()?;
                 if *budget < bytes {
@@ -644,7 +746,11 @@ impl ModelResources {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
+                front_face: if key.flip_front_face {
+                    wgpu::FrontFace::Cw
+                } else {
+                    wgpu::FrontFace::Ccw
+                },
                 cull_mode: match key.cull {
                     ModelCull::None => None,
                     ModelCull::Back => Some(wgpu::Face::Back),
@@ -804,6 +910,10 @@ impl ModelResources {
             ],
         });
         self.ensure_pipeline(device, Self::key(&material));
+        // Mirrored instances draw with the flipped front face (see
+        // `draw_inner`); pipelines are created here because drawing borrows
+        // `&self` and cannot create them.
+        self.ensure_pipeline(device, Self::key_for(&material, true));
         GpuModel {
             vertex_buffer,
             index_buffer,
@@ -815,11 +925,16 @@ impl ModelResources {
     }
 
     fn key(m: &ModelMaterial) -> PipelineKey {
+        Self::key_for(m, false)
+    }
+
+    fn key_for(m: &ModelMaterial, flip_front_face: bool) -> PipelineKey {
         PipelineKey {
             blend: m.blend,
             cull: m.cull,
             depth_test: m.depth_test,
             depth_write: m.depth_write,
+            flip_front_face,
         }
     }
 
@@ -837,12 +952,46 @@ impl ModelResources {
         model: &GpuModel,
         frame: &ModelFrame,
     ) {
+        // Legacy identity: the view wrapper's address. Callers recreating
+        // views per draw should use `draw_sized_with_color_identity`.
+        self.draw_sized_with_color_identity(
+            device,
+            queue,
+            encoder,
+            color,
+            color_size,
+            color as *const wgpu::TextureView as usize,
+            model,
+            frame,
+        );
+    }
+
+    /// Like [`Self::draw_sized`], but the depth cache is keyed by
+    /// `color_identity` — an identity for the colour *texture* (wgpu 23 has
+    /// no `TextureView -> Texture` accessor, so the texture owner supplies
+    /// a stable creation-time identity it stores beside the texture; the
+    /// scene renderer assigns one per target at creation).
+    /// Keying by the view wrapper instead missed on every recreated view of
+    /// the same texture and reallocated its depth target each frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_sized_with_color_identity(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        color_size: (u32, u32),
+        color_identity: usize,
+        model: &GpuModel,
+        frame: &ModelFrame,
+    ) {
         self.draw_inner(
             Some(device),
             queue,
             encoder,
             color,
             (color_size.0.max(1), color_size.1.max(1)),
+            color_identity,
             model,
             frame,
         );
@@ -865,6 +1014,7 @@ impl ModelResources {
             encoder,
             color,
             self.initial_depth_size,
+            color as *const wgpu::TextureView as usize,
             model,
             frame,
         );
@@ -878,6 +1028,7 @@ impl ModelResources {
         encoder: &mut wgpu::CommandEncoder,
         color: &wgpu::TextureView,
         color_size: (u32, u32),
+        color_identity: usize,
         model: &GpuModel,
         frame: &ModelFrame,
     ) {
@@ -890,7 +1041,9 @@ impl ModelResources {
         );
         let uniforms = ModelUniforms {
             mvp: frame.mvp.to_cols_array_2d(),
-            model: frame.model.to_cols_array_2d(),
+            // The shader's `u.model` slot feeds only normals: upload the
+            // inverse-transpose (correct under non-uniform scale).
+            model: normal_matrix(frame.model).to_cols_array_2d(),
             tint: tint.to_array(),
             // Every HDR-bound vector saturated at upload (the emissive/light
             // fields were only saturated where their producers happened to
@@ -919,14 +1072,21 @@ impl ModelResources {
             ],
         };
         queue.write_buffer(&model.uniform, 0, bytemuck::bytes_of(&uniforms));
-        let Some(pipeline) = self.pipelines.get(&Self::key(m)) else {
+        // A mirrored model matrix flips winding: draw with the flipped
+        // front-face pipeline variant (created in `create_model_inner`).
+        let Some(pipeline) = self
+            .pipelines
+            .get(&Self::key_for(m, model_is_mirrored(&frame.model)))
+        else {
             return;
         };
         // A model without indices has an empty index buffer, and slicing it panics.
         if model.index_count == 0 {
             return;
         }
-        let Some((depth_view, clear_depth)) = self.depth_for(device, color, color_size) else {
+        let Some((depth_view, clear_depth)) =
+            self.depth_for(device, color, color_identity, color_size)
+        else {
             return;
         };
         let depth_load = if clear_depth {
@@ -1077,5 +1237,24 @@ mod tests {
         );
         let p = model.transform_point3(Vec3::new(0.0, 0.0, 1.0));
         assert!((p - Vec3::new(3.0, 0.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn normal_matrix_is_inverse_transpose_and_mirror_detects() {
+        // Non-uniform scale: the normal matrix inverts the scale per axis
+        // (the plain model matrix would scale normals by (2, 1, 1)).
+        let model = Mat4::from_scale(Vec3::new(2.0, 1.0, 4.0));
+        let n = normal_matrix(model);
+        assert_eq!(n.x_axis, Vec4::new(0.5, 0.0, 0.0, 0.0));
+        assert_eq!(n.y_axis, Vec4::new(0.0, 1.0, 0.0, 0.0));
+        assert_eq!(n.z_axis, Vec4::new(0.0, 0.0, 0.25, 0.0));
+        assert_eq!(n.w_axis, Vec4::new(0.0, 0.0, 0.0, 1.0));
+        assert!(!model_is_mirrored(&model));
+        assert!(model_is_mirrored(&Mat4::from_scale(Vec3::new(
+            -1.0, 1.0, 1.0
+        ))));
+        assert!(!model_is_mirrored(&Mat4::from_scale(Vec3::new(
+            -1.0, -1.0, 1.0
+        ))));
     }
 }

@@ -36,6 +36,11 @@ export const TrayApp: React.FC = () => {
   // wallpaper://changed. Remember the active-item tuple at click time; the
   // watcher below clears the mark only when that monitor's item changes.
   const pendingSwitchTuplesRef = useRef(new Map<string, string>());
+  const switchFailsafeTimersRef = useRef(new Map<string, number>());
+  useEffect(() => () => {
+    switchFailsafeTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+    switchFailsafeTimersRef.current.clear();
+  }, []);
   const itemTuple = (m: MonitorInfo | undefined, ps: PhotoStatus | null | undefined): string =>
     m ? `${sourceKey(m.activeSource)}|${m.activeWallpaperId ?? ''}|${ps?.currentPhotoByMonitor?.[m.monitorId]?.id ?? ''}` : '';
   const [pausingMonitorIds, setPausingMonitorIds] = useState<ReadonlySet<string>>(new Set());
@@ -185,13 +190,42 @@ export const TrayApp: React.FC = () => {
       // would re-enable Next before wallpaper://changed lands and invite
       // a double-advance. A rejection clears it in the catch instead.
       pendingSwitchTuplesRef.current.set(monitorId, beforeTuple);
-      try {
-        await playbackNext(monitorId);
-      } catch (error) {
+      // Failsafe: if the item never changes (identical next item, backend
+      // no-op), the watcher can never fire — clear the mark after a bound
+      // instead of stranding Next disabled forever (mirrors PlaybackBar).
+      const prevTimer = switchFailsafeTimersRef.current.get(monitorId);
+      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      switchFailsafeTimersRef.current.set(monitorId, window.setTimeout(() => {
+        switchFailsafeTimersRef.current.delete(monitorId);
         if (pendingSwitchTuplesRef.current.get(monitorId) === beforeTuple) {
           pendingSwitchTuplesRef.current.delete(monitorId);
           setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
         }
+      }, 8000));
+      const wasPhotoApi = activeMonitor?.activeSource.kind === 'photo_api';
+      const clearSwitchMark = () => {
+        if (pendingSwitchTuplesRef.current.get(monitorId) === beforeTuple) {
+          pendingSwitchTuplesRef.current.delete(monitorId);
+          setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+        }
+      };
+      try {
+        await playbackNext(monitorId);
+      } catch (error) {
+        // Photo rotation awaits a status refresh after the rotate itself:
+        // that refresh failing does not mean the photo didn't advance.
+        // Re-read live state once; if the item tuple moved, the advance
+        // worked — don't show the rejection as a failure.
+        if (wasPhotoApi) {
+          try { await refreshLive(); } catch { /* fall through to the tuple check */ }
+          const fresh = useAppStore.getState();
+          const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
+          if (freshMonitor && itemTuple(freshMonitor, fresh.photoStatus) !== beforeTuple) {
+            clearSwitchMark();
+            return;
+          }
+        }
+        clearSwitchMark();
         if (seq === refreshSeqRef.current) setActionError(String(error));
       }
       return;

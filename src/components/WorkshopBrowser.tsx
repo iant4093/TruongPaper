@@ -32,6 +32,37 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   const previewRequest = useRef(0);
   const top = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  // Pending debounced search, stored (not discarded) when the debounce
+  // timer fires after the preview token moved: a preview click inside the
+  // debounce window bumps the token, and the typed search must be re-armed
+  // for the latest box value instead of being lost until the next keystroke.
+  // While a preview modal is actually open the search stays pending (pushing
+  // it through setQuery would close that preview); the modal-close effect
+  // below re-arms it.
+  const inputRef = useRef(input);
+  inputRef.current = input;
+  const pendingSearchRef = useRef<string | null>(null);
+  const debounceTimerRef = useRef<number | undefined>(undefined);
+  const armDebounce = useCallback(() => {
+    if (debounceTimerRef.current !== undefined) window.clearTimeout(debounceTimerRef.current);
+    pendingSearchRef.current = inputRef.current;
+    const scheduledForPreviewRequest = previewRequest.current;
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = undefined;
+      const latest = inputRef.current;
+      if (parseImportLink(latest)?.kind === 'steam_workshop') { pendingSearchRef.current = null; return; }
+      if (useAppStore.getState().inspectedWorkshop) { pendingSearchRef.current = latest; return; }
+      if (previewRequest.current !== scheduledForPreviewRequest) {
+        // Token moved again during this window: re-arm for the latest box
+        // value under the current token instead of dropping the search.
+        pendingSearchRef.current = latest;
+        armDebounce();
+        return;
+      }
+      pendingSearchRef.current = null;
+      setQuery((q) => q.search === latest.trim() ? q : { ...q, search: latest.trim(), page: 1 });
+    }, 450);
+  }, []);
   // This view stays mounted but hidden between Workshop tabs. Becoming active again
   // lands focus in the search box (the control that hid may have unmounted/was hidden);
   // becoming hidden cancels any in-flight preview, like unmounting used to.
@@ -60,24 +91,24 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       previewRequest.current += 1;
       closePreview();
       setPreviewing(null);
+      // This bump superseded any debounce armed under the old token:
+      // re-dispatch it now (for the latest box value) instead of losing it.
+      // A debounced search applying itself clears the pending slot before
+      // setQuery, so this does not re-arm its own application.
+      if (pendingSearchRef.current !== null) armDebounce();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, query.search, query.sort, query.days, query.tags, query.page]);
 
   useEffect(() => {
-    // Capture the preview request token this debounce was scheduled under:
-    // a tile click within the debounce window starts a preview (bumping
-    // the token), and this timer firing afterwards must not push the new
-    // search through setQuery — the query-change effect would bump the
-    // token and close the preview that was just opened.
-    const scheduledForPreviewRequest = previewRequest.current;
-    const timer = setTimeout(() => {
-      if (previewRequest.current !== scheduledForPreviewRequest) return;
-      if (parseImportLink(input)?.kind === 'steam_workshop') return;
-      setQuery((q) => q.search === input.trim() ? q : { ...q, search: input.trim(), page: 1 });
-    }, 450);
-    return () => clearTimeout(timer);
-  }, [input]);
+    armDebounce();
+    return () => {
+      if (debounceTimerRef.current !== undefined) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = undefined;
+      }
+    };
+  }, [input, armDebounce]);
 
   useEffect(() => {
     let cancelled = false;
@@ -125,16 +156,25 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   useEffect(() => {
     const prev = prevInspectedRef.current;
     prevInspectedRef.current = inspectedId;
+    if (prev !== null && inspectedId === null) {
+      // The modal that held a pending search back is closed: re-arm its
+      // debounce for the latest box value now.
+      if (pendingSearchRef.current !== null) armDebounce();
+    }
     if (prev !== null && inspectedId === null && activatedTileRef.current) {
       const id = activatedTileRef.current;
       activatedTileRef.current = null;
       if (active && document.activeElement === document.body) focusPreviewTile(id);
     }
-  }, [inspectedId, active, focusPreviewTile]);
+  }, [inspectedId, active, focusPreviewTile, armDebounce]);
   const preview = async (id: string) => {
     const request = ++previewRequest.current;
     activatedTileRef.current = id;
     setPreviewing(id); setPreviewError(null);
+    // This bump superseded the armed debounce's token: re-arm it under the
+    // new token so the pending search is rescheduled, not discarded. If
+    // this preview opens a modal, the timer defers until the modal closes.
+    if (pendingSearchRef.current !== null) armDebounce();
     try { await inspect(id); }
     catch (err) { if (request === previewRequest.current) setPreviewError(err instanceof Error ? err.message : String(err)); }
     finally {

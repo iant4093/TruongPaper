@@ -515,9 +515,10 @@ impl SceneRuntime {
                 }
             }
         }
-        // `init` may also write `thisLayer`.
+        // `init` may also write `thisLayer`. A pull failure degrades only the
+        // failing script (recorded disabled below), never the whole scene.
         if !rt.registered_slots.is_empty() {
-            rt.pull_layers()?;
+            rt.pull_layers_best_effort("init");
         }
         for (slot, mut value) in init_outputs {
             // `init` assigning a bound property through `thisLayer` writes the property
@@ -561,7 +562,7 @@ impl SceneRuntime {
                 if let Err(err) = rt.engine.apply_user_properties(json) {
                     tracing::warn!("scene {scene_path}: applyUserProperties at load: {err}");
                 }
-                rt.pull_layers()?;
+                rt.pull_layers_best_effort("applyUserProperties at load");
             }
         }
         // Nothing plays in a wallpaper host without media integration: tell scripts so.
@@ -569,7 +570,7 @@ impl SceneRuntime {
             if let Err(err) = rt.engine.dispatch_media_idle() {
                 tracing::warn!("scene {scene_path}: media idle events: {err}");
             }
-            rt.pull_layers()?;
+            rt.pull_layers_best_effort("media idle events");
         }
         rt.engine.end_load();
         rt.settle_scripts();
@@ -691,6 +692,14 @@ impl SceneRuntime {
         self.extra_diagnostics.extend(notes);
     }
 
+    /// Replaces the externally produced notes with a fresh set (a property
+    /// reload supersedes the previous renderer's notes, so stale load-time
+    /// notes must not accumulate across reloads).
+    pub fn replace_diagnostics<I: IntoIterator<Item = String>>(&mut self, notes: I) {
+        self.extra_diagnostics = DiagnosticsLog::default();
+        self.extra_diagnostics.extend(notes);
+    }
+
     /// Slot keys whose scripts compiled and initialized.
     pub fn script_slots(&self) -> &[String] {
         &self.registered_slots
@@ -758,7 +767,13 @@ impl SceneRuntime {
         left_64: &[f32; 64],
         right_64: &[f32; 64],
     ) -> anyhow::Result<()> {
-        self.push_layers()?;
+        // Accrue the no-output idle cap on a push failure too (like the
+        // stepped-frame result below): bailing before the accrual froze the
+        // clock while the push error repeated every step.
+        if let Err(err) = self.push_layers() {
+            self.accrue_disable_idle(dt, false);
+            return Err(err);
+        }
         let screen = cursor_screen_position(cursor_norm, self.graph.monitor_size.to_array());
         let stepped = self.engine.step_frame_diff(&FrameInput {
             dt,
@@ -890,8 +905,14 @@ impl SceneRuntime {
     /// Brings back slots the breaker disabled: a property change may be what they were waiting
     /// for, and a disabled slot otherwise stays off for the rest of the scene.
     fn reenable_disabled_slots(&mut self) {
-        self.timer_active_idle_secs = 0.0;
-        for (slot, value) in self.engine.reenable_disabled_slots() {
+        let reenabled = self.engine.reenable_disabled_slots();
+        // Only an actual re-enable resets the no-output idle clock: resetting
+        // on every property change extended the cap indefinitely while no
+        // slot ever came back.
+        if !reenabled.is_empty() {
+            self.timer_active_idle_secs = 0.0;
+        }
+        for (slot, value) in reenabled {
             self.disabled_slots.retain(|s| *s != slot);
             self.failed_slots.retain(|s| *s != slot);
             self.timer_active_slots.retain(|s| *s != slot);
@@ -1314,6 +1335,20 @@ impl SceneRuntime {
     fn pull_layers(&mut self) -> anyhow::Result<usize> {
         let changed = self.engine.changed_layers()?;
         Ok(self.apply_pulled(changed))
+    }
+
+    /// Load-time pull that degrades per script instead of failing the whole
+    /// scene: a pull error logs, drops whatever slots the engine disabled
+    /// while failing, and load continues with the remaining scripts.
+    fn pull_layers_best_effort(&mut self, context: &str) {
+        if let Err(err) = self.pull_layers() {
+            tracing::warn!(
+                "scene {}: pulling script layers after {context} failed: {err}; \
+                 disabling the failing script(s) and continuing the load",
+                self.graph.scene_path
+            );
+            self.drop_disabled_slots(DisableContext::Frame);
+        }
     }
 
     /// Applies script-side layer changes to the graph; layers equal to the synced copy are

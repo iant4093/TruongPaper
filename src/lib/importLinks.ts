@@ -124,11 +124,18 @@ export function parseImportLink(raw: string): ImportTarget | null {
   // Anchored to the whole input: the host must be the first thing (after an
   // optional scheme/www), and the slug must run to the end (optional trailing
   // slashes, query or hash) — a longer slug or extra path segments do not match.
+  // The slug segment is Rust-trimmed after the `/album/` cut and before the
+  // `?#` cut (backend `parse_album_slug` parity), so Rust-whitespace padding
+  // around the slug (`\u0085`, NBSP, …) does not defeat the match; the query/
+  // hash tail may contain line terminators (`[\s\S]*`, not `.`).
   const albumUrlMatch = albumTrimmed.match(
-    /^(?:https?:\/\/)?(?:www\.)?iantruongphotography\.com\/album\/([a-z0-9-]+)(?:\/*(?:[?#].*)?)$/i
+    new RegExp(
+      `^(?:https?:\\/\\/)?(?:www\\.)?iantruongphotography\\.com\\/album\\/${RUST_TRIM_CLASS}*([a-z0-9-]+)${RUST_TRIM_CLASS}*(?:\\/*${RUST_TRIM_CLASS}*(?:[?#][\\s\\S]*)?)$`,
+      'i',
+    )
   );
   if (albumUrlMatch) {
-    return { kind: 'photo_album', albumSlug: albumUrlMatch[1].toLowerCase() };
+    return { kind: 'photo_album', albumSlug: rustTrim(albumUrlMatch[1]).toLowerCase() };
   }
 
   if (/^[a-z0-9]+(?:-[a-z0-9]+)+$/i.test(albumTrimmed)) {

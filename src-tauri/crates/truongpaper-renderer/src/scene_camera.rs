@@ -162,13 +162,27 @@ fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
     // a bounded number of unwrap rounds so a cyclic nesting cannot spin).
     let mut current = raw;
     for _ in 0..32 {
+        // User bindings resolve FIRST, every round: when a `user` binding's
+        // default (or a user property's stored value) is itself a nested
+        // binding object, the *resolved* object must be re-resolved as a
+        // whole next round — extracting its stale `value` directly would
+        // shrink-wrap the inner binding's default and ignore the live
+        // user property. Only a plain (non-`user`) wrapper object's
+        // `value` is unwrapped here.
+        let had_user = current.as_object().is_some_and(|o| o.contains_key("user"));
         match resolve_json_binding(&current, props) {
             serde_json::Value::Number(n) => return n.as_f64().map(|n| n as f32),
             serde_json::Value::String(s) => return s.trim().parse().ok(),
-            serde_json::Value::Object(obj) => match obj.get("value") {
-                Some(inner) => current = inner.clone(),
-                None => return None,
-            },
+            serde_json::Value::Object(obj) => {
+                if had_user {
+                    current = serde_json::Value::Object(obj);
+                } else {
+                    match obj.get("value") {
+                        Some(inner) => current = inner.clone(),
+                        None => return None,
+                    }
+                }
+            }
             _ => return None,
         }
     }
@@ -300,5 +314,16 @@ mod tests {
     fn scene_without_cameras_has_none() {
         let raw = Value::parse(r#"{"objects":[{"image":"x"}]}"#).unwrap();
         assert!(collect_camera_objects(&raw).is_empty());
+    }
+
+    #[test]
+    fn fov_re_resolves_nested_user_binding_default() {
+        // The outer binding's default is itself a user binding: resolving
+        // the outer first yields the inner object, which must resolve
+        // against live props (60), not unwrap to its stale default (50).
+        let v = Value::parse(r#"{"user":"missing","value":{"user":"camfov","value":50}}"#).unwrap();
+        let mut props = UserPropertyMap::new();
+        props.insert("camfov".into(), serde_json::json!(60));
+        assert_eq!(fov_value(&v, &props), Some(60.0));
     }
 }

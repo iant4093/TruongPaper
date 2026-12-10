@@ -166,10 +166,37 @@ export const PlaybackBar: React.FC = () => {
     ));
   };
   const nextLabel = info.kind === 'playlist' ? 'Next in playlist' : 'Next photo';
+  // Disabling the footer while pending drops the focused action's focus to
+  // <body>: remember which action held it (focus or click) and restore it
+  // on re-enable, but only when focus was actually lost to <body>.
+  const footerRef = useRef<HTMLElement>(null);
+  const hadFocusActionRef = useRef<string | null>(null);
+  const prevBusyRef = useRef(false);
+  const busy = pending || nextPending || retryingIds.size > 0;
+  useEffect(() => {
+    const wasBusy = prevBusyRef.current;
+    prevBusyRef.current = busy;
+    const action = hadFocusActionRef.current;
+    if (!action) return;
+    const activeEl = document.activeElement;
+    if (activeEl !== document.body) {
+      // Focus is on a real control (the action itself, or wherever the user
+      // deliberately put it): never steal it back.
+      hadFocusActionRef.current = null;
+      return;
+    }
+    if (!wasBusy || busy) return;
+    hadFocusActionRef.current = null;
+    footerRef.current?.querySelector<HTMLElement>(`[data-playback-action="${action}"]:not(:disabled)`)?.focus();
+  }, [busy, info.monitorId]);
+  const captureAction = (event: React.SyntheticEvent) => {
+    const action = (event.target as HTMLElement).closest?.<HTMLElement>('[data-playback-action]')?.dataset.playbackAction;
+    if (action) hadFocusActionRef.current = action;
+  };
   return (
     <>
       <LoadErrors retryingIds={retryingIds} actionsDisabled={pending || nextPending} onRetry={retryLoadError} />
-      <footer className="playback-bar">
+      <footer ref={footerRef} className="playback-bar" onFocusCapture={captureAction} onClickCapture={captureAction}>
         <div className="now-playing-image"><Thumb src={info.preview} alt={info.title} height={36} /></div>
         <div className="now-playing-copy">
           <div className="now-playing-title">{info.title}</div>
@@ -178,18 +205,18 @@ export const PlaybackBar: React.FC = () => {
           </div>
         </div>
         {!info.canRotate && <span className="playback-hint" id="next-photo-hint">Next is for photos and playlists.</span>}
-        <button type="button" className="button playback-control" disabled={!info.monitorId || none || pending || nextPending || retryingIds.size > 0}
+        <button type="button" className="button playback-control" data-playback-action="remove" disabled={!info.monitorId || none || pending || nextPending || retryingIds.size > 0}
           title="Stop TruongPaper on this display and show the system wallpaper"
           onClick={removeWallpaper}>
           <MonitorOff size={14} />No wallpaper
         </button>
-        <button type="button" className="button playback-control" disabled={!info.monitorId || none || pending || nextPending || retryingIds.size > 0}
+        <button type="button" className="button playback-control" data-playback-action="pause" disabled={!info.monitorId || none || pending || nextPending || retryingIds.size > 0}
           aria-busy={pending || nextPending}
           title={info.paused ? 'Resume playback on this display' : 'Pause playback on this display'}
           onClick={() => { if (info.monitorId) runOnce(() => setPlaybackPaused(!info.paused, info.monitorId).catch((err) => toast.error(err, 'Could not change playback'))); }}>
           {info.paused ? <Play size={14} /> : <Pause size={14} />}{info.paused ? 'Resume' : 'Pause'}
         </button>
-        <button type="button" className="button playback-control" disabled={!info.canRotate || !info.monitorId || pending || nextPending || retryingIds.size > 0}
+        <button type="button" className="button playback-control" data-playback-action="next" disabled={!info.canRotate || !info.monitorId || pending || nextPending || retryingIds.size > 0}
           aria-describedby={info.canRotate ? undefined : 'next-photo-hint'}
           aria-busy={pending || nextPending || retryingIds.size > 0}
           onClick={runNext}>

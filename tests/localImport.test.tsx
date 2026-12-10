@@ -68,6 +68,33 @@ it('resets the Library search and filter when an import lands through the Librar
   expect(document.querySelector('[data-segment-value="favorites"]')?.getAttribute('aria-pressed')).toBe('false');
 });
 
+it('empty-library LocalImport onImported resets search and filter (the empty-state instance, not just the header one)', async () => {
+  const { AllWallpapersView } = await import('../src/components/views/AllWallpapersView');
+  // Empty library: the empty state renders its OWN LocalImport instance
+  // ("Import a video or folder") alongside the header one. Its onImported
+  // must reset search/filter exactly like the header instance's — pinned
+  // here through the empty-state button specifically.
+  useAppStore.setState({ wallpapers: [], playlists: [], loaded: true, loadFailed: false, playlistsLoaded: true, monitors: [], downloadsById: {} });
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  render(<AllWallpapersView onOpenDetails={() => {}} onNavigate={() => {}} />);
+  expect(screen.getByText('Your library is empty besides Photography.')).toBeTruthy();
+  const search = await screen.findByRole('textbox', { name: 'Search library' });
+  fireEvent.change(search, { target: { value: 'zzzz-nothing' } });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Favorites/ })); });
+  expect(document.querySelector('[data-segment-value="favorites"]')?.getAttribute('aria-pressed')).toBe('true');
+  // Import through the EMPTY-STATE instance (distinct label from the header's).
+  fireEvent.click(screen.getByRole('button', { name: 'Import a video or folder' }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  // Reset: search cleared, filter back to All, imported item visible and
+  // the empty state gone.
+  await vi.waitFor(() => expect((search as HTMLInputElement).value).toBe(''));
+  expect(document.querySelector('[data-segment-value="all"]')?.getAttribute('aria-pressed')).toBe('true');
+  expect(document.querySelector('[data-segment-value="favorites"]')?.getAttribute('aria-pressed')).toBe('false');
+  expect(await screen.findByRole('button', { name: 'Details for clip' })).toBeTruthy();
+  expect(screen.queryByText('Your library is empty besides Photography.')).toBeNull();
+});
+
 it('imports a chosen folder and selects it', async () => {
   const status = vi.fn();
   const folderItem = { wallpaperId: 'local:folder-9', title: 'My Wallpaper', type: 'scene' } as unknown as WallpaperItem;
@@ -125,12 +152,16 @@ it('does nothing (no error) when the dialog is cancelled, with onError handlers 
 
 it('reports import errors', async () => {
   const status = vi.fn();
+  const onImported = vi.fn();
   openMock.mockResolvedValue('/bad');
   invokeMock.mockRejectedValue('That folder has no project.json.');
-  render(<LocalImport onStatus={status} />);
+  render(<LocalImport onStatus={status} onImported={onImported} />);
   fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
   await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
   expect(status).toHaveBeenLastCalledWith('That folder has no project.json.');
+  // onImported is success-only: a failed import must not fire the Library's
+  // reset callback (it would clear the user's search/filter for nothing).
+  expect(onImported).not.toHaveBeenCalled();
 });
 
 it('disables every instance while an import is pending, then re-enables them', async () => {
@@ -153,12 +184,14 @@ it('disables every instance while an import is pending, then re-enables them', a
 it('reports failures through onError when the caller provides one', async () => {
   const status = vi.fn();
   const onError = vi.fn();
+  const onImported = vi.fn();
   openMock.mockResolvedValue('/bad');
   invokeMock.mockRejectedValue(new Error('That folder has no project.json.'));
-  render(<LocalImport onStatus={status} onError={onError} />);
+  render(<LocalImport onStatus={status} onError={onError} onImported={onImported} />);
   fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
   await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
   expect(onError).toHaveBeenCalledWith('That folder has no project.json.');
+  expect(onImported).not.toHaveBeenCalled();
   // The error must not be reported as a status message instead.
   expect(status.mock.calls.map((c) => String(c[0]))).not.toContain('That folder has no project.json.');
 });

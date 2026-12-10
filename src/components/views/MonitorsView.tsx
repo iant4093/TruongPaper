@@ -7,7 +7,7 @@ import { currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore
 import { sourceFromKey, sourceKey } from '../../lib/format';
 import { CancelledError, toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
-import type { MonitorInfo, WallpaperSource } from '../../types/ipc';
+import type { MonitorInfo, PhotoItem, PhotoStatus, WallpaperItem, WallpaperSource } from '../../types/ipc';
 import { wallpaperWrites } from '../../lib/writeQueue';
 import { Badge, SectionTitle, ToggleRow, ViewHeader } from '../ui';
 import { ensureApplicationTrusted, isApplicationTrusted } from '../applicationTrust';
@@ -35,6 +35,58 @@ export function describeSource(
     case 'none':
       return 'No wallpaper';
   }
+}
+
+/**
+ * The photo a spanned source actually shows when it reached the span source
+ * (primary/origin) via routing: a playlist/photo apply to a secondary lands
+ * its runtime on the span source, but its `photoStatus` entry stays keyed by
+ * the secondary apply target — so the primary-keyed lookup misses a photo
+ * that is plainly on screen. Deriving from the routed entry's presence (an
+ * exact-source match first, then any playlist entry) finds it instead.
+ */
+export function routedSpanPhoto(
+  source: MonitorInfo | null,
+  monitors: MonitorInfo[],
+  wallpapers: WallpaperItem[],
+  photoStatus: PhotoStatus | null,
+): PhotoItem | null {
+  if (!source || (source.activeSource.kind !== 'playlist' && source.activeSource.kind !== 'photo_api')) return null;
+  const candidates = monitors.filter((m) => m.monitorId !== source.monitorId);
+  const resolvedPhoto = (m: MonitorInfo): PhotoItem | null =>
+    currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
+  const exact = candidates.find(
+    (m) => sourceKey(m.activeSource) === sourceKey(source.activeSource) && resolvedPhoto(m),
+  );
+  if (exact) return resolvedPhoto(exact);
+  if (source.activeSource.kind === 'playlist') {
+    const kindMatch = candidates.find((m) => m.activeSource.kind === 'playlist' && resolvedPhoto(m));
+    if (kindMatch) return resolvedPhoto(kindMatch);
+    const anyEntry = candidates.find((m) => photoStatus?.currentPhotoByMonitor?.[m.monitorId]);
+    if (anyEntry) return photoStatus?.currentPhotoByMonitor?.[anyEntry.monitorId] ?? null;
+    return null;
+  }
+  const anyResolved = candidates.find((m) => resolvedPhoto(m));
+  return anyResolved ? resolvedPhoto(anyResolved) : null;
+}
+
+/** Span eligibility of a source monitor, from routed state: a scene on the
+ *  source, its own photo, or a routed playlist/photo entry under the apply
+ *  target all prove the source can be drawn spanned. */
+export function isSpanEligibleMonitor(
+  source: MonitorInfo | null,
+  monitors: MonitorInfo[],
+  wallpapers: WallpaperItem[],
+  photoStatus: PhotoStatus | null,
+): boolean {
+  if (!source) return false;
+  if (source.activeSource.kind === 'photo_api') return true;
+  const { wallpaper: item, photo: itemPhoto } = currentWallpaperForMonitor(source, wallpapers, photoStatus);
+  if (item) return item.type === 'scene';
+  if (itemPhoto) return true;
+  // A scene stretches; a playlist photo-draw (no workshop item) is a photo —
+  // including one whose photoStatus entry is keyed by the routed target.
+  return routedSpanPhoto(source, monitors, wallpapers, photoStatus) !== null;
 }
 
 const DIAGRAM_HEIGHT = 170;
@@ -191,18 +243,20 @@ export const MonitorsView: React.FC = () => {
     const item = currentWallpaperForMonitor(m ?? undefined, wallpapers, photoStatus).wallpaper;
     return !!item && (item.type === 'video' || item.type === 'web' || item.type === 'application');
   };
-  const isSpanEligibleSource = (m: MonitorInfo | null) => {
-    if (!m) return false;
-    if (m.activeSource.kind === 'photo_api') return true;
-    const { wallpaper: item, photo: itemPhoto } = currentWallpaperForMonitor(m, wallpapers, photoStatus);
-    // A scene stretches; a playlist photo-draw (no workshop item) is a photo.
-    return item?.type === 'scene' || (!!itemPhoto && !item);
-  };
+  const isSpanEligibleSource = (m: MonitorInfo | null) =>
+    isSpanEligibleMonitor(m, monitors, wallpapers, photoStatus);
   const lockSourceMonitor = settings?.multiMonitorMode === 'span' && active && spanSourceMonitor
     && spanSourceMonitor.monitorId !== active.monitorId
     && !isPinnedNative(active) && isSpanEligibleSource(spanSourceMonitor)
     ? spanSourceMonitor : active;
-  const { wallpaper: displayWallpaper, photo: displayPhoto } = currentWallpaperForMonitor(lockSourceMonitor ?? undefined, wallpapers, photoStatus);
+  const { wallpaper: displayWallpaper, photo: primaryDisplayPhoto } = currentWallpaperForMonitor(lockSourceMonitor ?? undefined, wallpapers, photoStatus);
+  // When the lock picture is the spanned source's, a routed playlist photo
+  // may be keyed by the secondary apply target rather than the span source:
+  // fall back to that routed entry so the still can be prepared.
+  const displayPhoto = primaryDisplayPhoto
+    ?? (settings?.multiMonitorMode === 'span' && lockSourceMonitor && lockSourceMonitor.monitorId === spanSourceMonitor?.monitorId
+      ? routedSpanPhoto(lockSourceMonitor, monitors, wallpapers, photoStatus) ?? undefined
+      : undefined);
   // A volume/other message belongs to the display it was produced for.
   useEffect(() => { setMsg(null); }, [active?.monitorId]);
   // Span only stretches photos and scenes; the backend runs video/web/application per display
@@ -283,10 +337,10 @@ export const MonitorsView: React.FC = () => {
           if (primary && primary.monitorId !== monitorId) {
             const landedItem = currentWallpaperForMonitor(landed, state.wallpapers, state.photoStatus).wallpaper;
             const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');
-            const primaryResolved = currentWallpaperForMonitor(primary, state.wallpapers, state.photoStatus);
-            const spanEligible = primary.activeSource.kind === 'photo_api'
-              || primaryResolved.wallpaper?.type === 'scene'
-              || (!!primaryResolved.photo && !primaryResolved.wallpaper);
+            // Eligibility from routed state: a playlist photo that reached
+            // the primary via routing is keyed by the secondary target in
+            // photoStatus, not by the primary.
+            const spanEligible = isSpanEligibleMonitor(primary, state.monitors, state.wallpapers, state.photoStatus);
             if (!pinnedNative && spanEligible) return sourceKey(primary.activeSource) === sourceKey(expected);
           }
         }

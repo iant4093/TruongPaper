@@ -230,6 +230,9 @@ fn error_response(
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        // Content-Length is the (would-be GET) body length even for HEAD
+        // (empty physical body), matching the success branches above.
+        .header(header::CONTENT_LENGTH, body.len().to_string())
         .body(if include_body {
             Cow::Borrowed(body)
         } else {
@@ -480,6 +483,7 @@ mod tests {
         // Missing HEAD: 404 with an empty (but header-identical) body.
         let res = handle_wpe_protocol_request(&sample(), head_req("/nope.mp4", None));
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(hdr(&res, header::CONTENT_LENGTH), "9"); // len("Not Found")
         assert!(res.body().is_empty());
     }
 
@@ -627,6 +631,8 @@ mod tests {
     fn missing_file_returns_404() {
         let res = handle_wpe_protocol_request(&sample(), req("/nope.mp4", None));
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+        assert_eq!(res.body().as_ref(), b"Not Found");
+        assert_eq!(hdr(&res, header::CONTENT_LENGTH), "9");
         let root = handle_wpe_protocol_request(&sample(), req("/", None));
         assert_eq!(root.status(), StatusCode::NOT_FOUND);
     }

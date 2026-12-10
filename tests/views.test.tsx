@@ -248,10 +248,14 @@ describe('Main studio window', () => {
       await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Resume this display' })); });
       expect(trayUi.getByRole('button', { name: 'Pause this display' })).toBeTruthy();
     } finally {
-      await act(async () => {
-        await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-1');
-        await useAppStore.getState().applyMonitorSource('DISPLAY-1', current);
-      });
+      // Independent cleanup ops: a throwing pause-reset must not skip the
+      // source restore (and vice versa), or the shared backend leaks the
+      // paused flag / applied wallpaper into later tests.
+      const cleanupOp = async (op: () => Promise<void>) => {
+        try { await act(async () => { await op(); }); } catch { /* keep cleaning up the rest */ }
+      };
+      await cleanupOp(async () => { await useAppStore.getState().setPlaybackPaused(false, 'DISPLAY-1'); });
+      await cleanupOp(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', current); });
     }
   });
 
@@ -261,15 +265,36 @@ describe('Main studio window', () => {
     });
     await screen.findByRole('combobox', { name: 'Active display' });
     const before = useAppStore.getState().photoStatus!.historyCount;
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /^Next/ }));
-    });
-    await vi.waitFor(() => expect(useAppStore.getState().photoStatus!.historyCount).toBe(before + 1));
+    // Capture the on-screen photo + its favorite state up front: the shared
+    // preview backend persists across tests in this file, so finally must
+    // put THIS photo back on screen (not merely stop asserting) and restore
+    // its original favorite flag, whatever failed above.
+    const beforePhoto = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!;
+    const wasFavorite = (useAppStore.getState().photoStatus!.favoritePhotos ?? []).some((p) => p.id === beforePhoto.id);
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /^Next/ }));
+      });
+      await vi.waitFor(() => expect(useAppStore.getState().photoStatus!.historyCount).toBe(before + 1));
+    } finally {
+      const cleanupOp = async (op: () => Promise<void>) => {
+        try { await act(async () => { await op(); }); } catch { /* keep cleaning up the rest */ }
+      };
+      // Favorite (so it can be applied), apply it back, then restore its
+      // original favorite flag — each step independent.
+      await cleanupOp(async () => { await invoke('photo_set_favorite', { photoId: beforePhoto.id, favorite: true }); });
+      await cleanupOp(async () => { await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: beforePhoto.id }); });
+      await cleanupOp(async () => { await invoke('photo_set_favorite', { photoId: beforePhoto.id, favorite: wasFavorite }); });
+    }
   });
 
   it('shows a saved photo after rotation and reapplies it from Photography favorites', async () => {
     await act(async () => { render(<App />); });
     const before = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!;
+    // Snapshot the OTHER pre-existing favorites before the clearing loop
+    // below: finally must restore them too, not just the current photo.
+    const otherFavoriteIds = (useAppStore.getState().photoStatus!.favoritePhotos ?? [])
+      .filter((fav) => fav.id !== before.id).map((fav) => fav.id);
     // The favorite + rotation this test performs hit the shared preview
     // backend: whatever failed below, finally un-favorites the photo and
     // puts it back on screen so later tests see the state they started from.
@@ -317,6 +342,11 @@ describe('Main studio window', () => {
         await invoke('photo_set_favorite', { photoId: before.id, favorite: true }).catch(() => {});
         await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: before.id }).catch(() => {});
         await invoke('photo_set_favorite', { photoId: before.id, favorite: false }).catch(() => {});
+        // Restore the other favorites cleared at the top of this test, each
+        // guarded so one failure cannot skip the rest.
+        for (const id of otherFavoriteIds) {
+          await invoke('photo_set_favorite', { photoId: id, favorite: true }).catch(() => {});
+        }
       });
     }
   });

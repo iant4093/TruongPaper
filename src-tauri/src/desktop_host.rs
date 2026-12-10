@@ -1228,6 +1228,27 @@ mod platform {
                     slot.extend(retained);
                     slot.extend(created);
                 });
+                // Recheck after staging: a timeout/supersede landing between
+                // the check above and this send must not hand surfaces to a
+                // caller that already moved on — close the staged windows
+                // immediately and report nothing (kept windows stay staged).
+                if CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                    WINDOWS.with(|w| {
+                        let mut slot = w.borrow_mut();
+                        let mut kept = Vec::new();
+                        for (id, window) in slot.drain(..) {
+                            if out.iter().any(|t| t.monitor_id == id) {
+                                window.orderOut(None);
+                                window.close();
+                            } else {
+                                kept.push((id, window));
+                            }
+                        }
+                        *slot = kept;
+                    });
+                    let _ = tx.send(Vec::new());
+                    return;
+                }
                 let _ = tx.send(out);
             });
             if let Err(err) = dispatched {
@@ -1660,10 +1681,19 @@ mod platform {
                         {
                             let hwnd = self.hwnds[index].1;
                             let hidden = self.hwnds[index].3;
-                            if !window_is_ours(hwnd) {
-                                // Dead (or recycled) handle: never reparent it. Force
-                                // a full rebuild, whose recreation drops the entry
-                                // without touching the foreign window.
+                            // Pid+class (`window_is_ours`) cannot tell a kept
+                            // window from a just-created surface window of this
+                            // same loop reusing its handle value: a kept HWND
+                            // colliding with another monitor's live surface
+                            // entry is not this monitor's window to reparent.
+                            let collides_with_surface = self
+                                .hwnds
+                                .iter()
+                                .any(|(id, h, _, _)| id != &m.monitor_id && h.0 == hwnd.0);
+                            if !window_is_ours(hwnd) || collides_with_surface {
+                                // Dead (or recycled/colliding) handle: never reparent
+                                // it. Force a full rebuild, whose recreation drops
+                                // the entry without touching the foreign window.
                                 self.lost_found = true;
                                 self.explorer_restarted = true;
                                 continue;
@@ -2704,26 +2734,58 @@ const SOUND_UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
 /// Whether two sound-plan sets would play identically: same layers in order,
 /// same files, modes, volumes and delays. Candidate bytes compare by content
 /// (a replan re-reads the VFS, so the `Arc`s are fresh even when unchanged).
+/// Random-mode layers shuffle their candidate play order (and with it the
+/// initially selected file) on every replan: that shuffle is inaudible, so
+/// for `Random` the candidate *sets* compare sorted (plus the audible
+/// volumes/delays above) and the initial pick is ignored — otherwise every
+/// property reload restarted random layers from a fresh first sample.
 fn sound_plans_equal(
     a: &[truongpaper_audio::SoundLayerPlan],
     b: &[truongpaper_audio::SoundLayerPlan],
 ) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| {
+            let random = x.mode == truongpaper_audio::SoundPlaybackMode::Random;
             x.object_name == y.object_name
-                && x.path == y.path
+                && (random || (x.path == y.path && x.bytes == y.bytes))
                 && x.mode == y.mode
                 && x.volume.to_bits() == y.volume.to_bits()
                 && x.layer_volume.to_bits() == y.layer_volume.to_bits()
                 && x.master_volume.to_bits() == y.master_volume.to_bits()
                 && x.min_delay_s.to_bits() == y.min_delay_s.to_bits()
                 && x.max_delay_s.to_bits() == y.max_delay_s.to_bits()
-                && x.candidates.len() == y.candidates.len()
-                && x.candidates
-                    .iter()
-                    .zip(&y.candidates)
-                    .all(|((px, bx), (py, by))| px == py && bx == by)
+                && candidates_equal(x, y, random)
         })
+}
+
+/// Candidate comparison for [`sound_plans_equal`]: ordered for ordered modes,
+/// as a sorted multiset (path, then bytes) for `Random` shuffles.
+fn candidates_equal(
+    x: &truongpaper_audio::SoundLayerPlan,
+    y: &truongpaper_audio::SoundLayerPlan,
+    unordered: bool,
+) -> bool {
+    if x.candidates.len() != y.candidates.len() {
+        return false;
+    }
+    if !unordered {
+        return x
+            .candidates
+            .iter()
+            .zip(&y.candidates)
+            .all(|((px, bx), (py, by))| px == py && bx == by);
+    }
+    let mut left: Vec<&(String, std::sync::Arc<[u8]>)> = x.candidates.iter().collect();
+    let mut right: Vec<&(String, std::sync::Arc<[u8]>)> = y.candidates.iter().collect();
+    let by_path_then_bytes = |a: &&(String, std::sync::Arc<[u8]>),
+                              b: &&(String, std::sync::Arc<[u8]>)| {
+        a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
+    };
+    left.sort_by(by_path_then_bytes);
+    right.sort_by(by_path_then_bytes);
+    left.iter()
+        .zip(&right)
+        .all(|((px, bx), (py, by))| px == py && bx == by)
 }
 
 /// True when a property reload may run now.
@@ -2790,8 +2852,16 @@ impl SceneState {
                     now.elapsed()
                 );
             }
-            self.runtime.add_diagnostics(self.renderer.diagnostics());
+            // Replace (not append) the renderer's load-time notes: the reload
+            // supersedes the previous load's set, and appending left stale
+            // notes from earlier loads in the report forever.
+            self.runtime
+                .replace_diagnostics(self.renderer.diagnostics());
             self.diag.load_warnings = warnings;
+        } else {
+            // Sound-only flush: stamp the debounce clock too, so rapid
+            // property changes cannot replan sounds on every pass.
+            self.last_reload = Some(now);
         }
         // Sound layers may have changed even when the GPU epochs did not
         // (visibility/volume bound to the changed properties), and a GPU reload
@@ -2930,6 +3000,16 @@ impl SceneState {
                     sounds.play_plans(plans);
                 } else {
                     sounds.set_master_volume(volume);
+                }
+            }
+            // Keep the stored plans' master/volume in step with the live
+            // volume change: a later replan compares against these, and a
+            // stale master would read as a plan change and restart every
+            // layer on the next property flush.
+            if !first {
+                for plan in &mut self.sound_plans {
+                    plan.master_volume = volume;
+                    plan.volume = truongpaper_audio::effective_volume(plan.layer_volume, volume);
                 }
             }
         }
@@ -3129,14 +3209,26 @@ impl MonitorRenderer {
     }
 
     /// Scene diagnostics to emit now: once after load and once after the first seconds of frames,
-    /// each only when non-empty and changed.
-    fn take_diagnostics(&mut self) -> Option<WallpaperDiagnosticsPayload> {
+    /// each only when non-empty and changed. `running_elsewhere` counts, per
+    /// wallpaper id, the monitors still running a scene of it: a pending
+    /// clear for a wallpaper that is still running on another monitor is
+    /// suppressed (the unconditional empty list would wipe that monitor's
+    /// live notes for the same wallpaper).
+    fn take_diagnostics(
+        &mut self,
+        running_elsewhere: &HashMap<String, usize>,
+    ) -> Option<WallpaperDiagnosticsPayload> {
         if let Some(wallpaper_id) = self.diag_clear.take() {
-            return Some(WallpaperDiagnosticsPayload {
-                monitor_id: self.monitor_id.clone(),
-                wallpaper_id,
-                messages: Vec::new(),
-            });
+            let still_running = wallpaper_id
+                .as_ref()
+                .is_some_and(|id| running_elsewhere.get(id).is_some_and(|&n| n > 0));
+            if !still_running {
+                return Some(WallpaperDiagnosticsPayload {
+                    monitor_id: self.monitor_id.clone(),
+                    wallpaper_id,
+                    messages: Vec::new(),
+                });
+            }
         }
         let Content::Scene(scene) = &mut self.content else {
             return None;
@@ -3198,6 +3290,10 @@ impl MonitorRenderer {
     /// a scene that failed to load. The scene is not restored again.
     fn fail_scene(&mut self, device: &wgpu::Device, rt: Option<&MonitorRuntime>, message: String) {
         let had_scene = matches!(self.content, Content::Scene(_));
+        if let Content::Scene(old) = &self.content {
+            // Dropping the scene strands its UI diagnostics unless cleared.
+            self.diag_clear = Some(old.wallpaper_id.clone());
+        }
         self.content = Content::None;
         self.load_failed = true;
         self.dirty = true;
@@ -3221,6 +3317,11 @@ impl MonitorRenderer {
         max_display: (u32, u32),
         rt: Option<&MonitorRuntime>,
         span_size: Option<[f32; 2]>,
+        // This pass's paused / sound-owner state, synced into a kept scene
+        // *before* its property flush below (the flush replans sounds with
+        // that fresh state, not last frame's).
+        scene_paused: bool,
+        scene_sound_owner: bool,
     ) {
         let (worker, scene_worker) = workers;
         let generation = rt.map_or(0, |r| r.generation);
@@ -3293,6 +3394,16 @@ impl MonitorRenderer {
                 if let Content::Scene(scene) = &mut self.content {
                     if same_scene(&scene.desc, &desc) {
                         if scene.desc.user_properties_json != desc.user_properties_json {
+                            // Fresh paused/owner/volume first (the render loop
+                            // re-syncs idempotently later in the pass): the
+                            // property flush replans sounds, and it must see
+                            // this pass's state, not the previous frame's.
+                            scene.set_paused(scene_paused);
+                            scene.set_sound_owner(scene_sound_owner);
+                            scene.apply_adjustments(
+                                &rt.map(MonitorRuntime::effective_adjustments)
+                                    .unwrap_or_default(),
+                            );
                             scene.apply_properties(device, queue, &desc.user_properties_json);
                         }
                         scene.wallpaper_id = rt.and_then(|r| r.wallpaper_id.clone());
@@ -3375,6 +3486,10 @@ impl MonitorRenderer {
         }
         // Free the old scene before the GPU stage: keeping both held well over 1 GB for large
         // 4K scenes. The poll lets wgpu actually destroy its textures before the heap is trimmed.
+        let mut dropped_wallpaper_id: Option<Option<String>> = None;
+        if let Content::Scene(old) = &self.content {
+            dropped_wallpaper_id = Some(old.wallpaper_id.clone());
+        }
         if matches!(self.content, Content::Scene(_)) {
             self.content = Content::None;
             release_gpu_and_heap(device);
@@ -3406,7 +3521,12 @@ impl MonitorRenderer {
             }
             Err(err) => {
                 tracing::warn!("scene {} failed to load: {err}", desc.scene_file);
-                // A black surface instead of a stale frame.
+                // A black surface instead of a stale frame. The dropped old
+                // scene's diagnostics must clear (no new scene will replace
+                // them on this monitor).
+                if let Some(wallpaper_id) = dropped_wallpaper_id {
+                    self.diag_clear = Some(wallpaper_id);
+                }
                 self.content = Content::None;
                 self.load_failed = true;
                 self.pending_error = Some(WallpaperErrorPayload {
@@ -4749,6 +4869,8 @@ fn run_renderer(
                 max_display,
                 rt,
                 span_size,
+                !playing(&m.monitor_id),
+                owners[index],
             );
             m.finish_scene(&gpu.device, &gpu.queue, rt);
             if let Content::Scene(scene) = &mut m.content {
@@ -4790,6 +4912,18 @@ fn run_renderer(
         // presented generation so a return re-announces `wallpaper://loaded` even when the
         // generation is unchanged, instead of matching the stale record forever.
         presented_per_display.retain(|id, _| monitors.iter().any(|m| &m.monitor_id == id));
+        // Per-wallpaper running counts for `take_diagnostics`' clear
+        // suppression (computed once before the mutable pass below).
+        let running_wallpapers: HashMap<String, usize> = monitors
+            .iter()
+            .filter_map(|m| match &m.content {
+                Content::Scene(scene) => scene.wallpaper_id.clone(),
+                _ => None,
+            })
+            .fold(HashMap::new(), |mut counts, id| {
+                *counts.entry(id).or_insert(0) += 1;
+                counts
+            });
         for (m, sound_owner) in monitors.iter_mut().zip(owners) {
             let rt = rt_of(&m.monitor_id);
             let hide = shows_system_wallpaper(rt);
@@ -4809,7 +4943,7 @@ fn run_renderer(
                 if let Some(err) = m.pending_error.take() {
                     emit_json(app, EVENT_WALLPAPER_ERROR, err);
                 }
-                if let Some(diagnostics) = m.take_diagnostics() {
+                if let Some(diagnostics) = m.take_diagnostics(&running_wallpapers) {
                     emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);
                 }
                 continue;
@@ -4883,7 +5017,7 @@ fn run_renderer(
             if let Some(err) = m.pending_error.take() {
                 emit_json(app, EVENT_WALLPAPER_ERROR, err);
             }
-            if let Some(diagnostics) = m.take_diagnostics() {
+            if let Some(diagnostics) = m.take_diagnostics(&running_wallpapers) {
                 emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);
             }
         }

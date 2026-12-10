@@ -103,6 +103,129 @@ describe('<PropertyInspector />', () => {
     expect(screen.queryByText('Caption')).toBeNull();
   });
 
+  it('renders combo and text DEFAULTS for stored-null values (null is not the empty/placeholder value)', () => {
+    // Combo: a stored null must render the project default OPTION ('Clear',
+    // value 0), not the dropdown placeholder an absent/empty value shows.
+    renderInspector({ enable_rain: true, mode: null } as never);
+    const combo = screen.getByRole('combobox', { name: 'Mode' });
+    expect(combo.textContent).toContain('Clear');
+    expect(combo.textContent).not.toContain('Select…');
+    cleanup();
+    // Text: with the dependent condition satisfied (mode 2), a stored-null
+    // caption renders its project default 'hi', not an empty textbox.
+    renderInspector({ enable_rain: true, mode: 2, caption: null } as never);
+    expect((screen.getByRole('textbox', { name: 'Caption' }) as HTMLInputElement).value).toBe('hi');
+    cleanup();
+    // Contrast control (distinguishes null from a genuinely empty stored
+    // value): an explicitly empty string DOES render empty.
+    renderInspector({ enable_rain: true, mode: 2, caption: '' });
+    expect((screen.getByRole('textbox', { name: 'Caption' }) as HTMLInputElement).value).toBe('');
+  });
+
+  it('degrades a combo with non-array options instead of throwing (string / object / number forms)', () => {
+    for (const options of ['not-an-array', { label: 'Storm', value: 2 }, 42] as never[]) {
+      const badProject: ProjectJsonSchema = {
+        ...project,
+        general: {
+          ...project.general,
+          properties: {
+            ...project.general!.properties,
+            mode: { type: 'combo', text: 'Mode', order: 3, value: 0, options } as never,
+          },
+        },
+      };
+      expect(() => renderInspector({ enable_rain: true, mode: 0 }, badProject), String(options)).not.toThrow();
+      const combo = screen.getByRole('combobox', { name: 'Mode' }) as HTMLButtonElement;
+      // No usable options: the control renders inert (disabled placeholder),
+      // and the rest of the inspector still rendered around it.
+      expect(combo.disabled).toBe(true);
+      expect(combo.textContent).toContain('Select…');
+      expect(screen.getByText('Rain Speed')).toBeTruthy();
+      cleanup();
+    }
+  });
+
+  it('renders defaults for prototype-named properties (constructor/toString) and judges their dependents against them', () => {
+    const protoProject: ProjectJsonSchema = {
+      title: 'Proto',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          constructor: { type: 'text' as const, text: 'Ctor Text', order: 0, value: 'ctor-default' },
+          toString: { type: 'bool' as const, text: 'ToString Bool', order: 1, value: true },
+          dependent: { type: 'text', text: 'Proto Dependent', order: 2, value: 'dep', condition: 'toString.value == true' },
+        },
+      },
+    };
+    renderInspector({}, protoProject);
+    // Inherited members must not pose as stored values: both controls show
+    // their project defaults (a plain-indexing render would show the
+    // Object constructor function / a false checkbox instead).
+    expect((screen.getByRole('textbox', { name: 'Ctor Text' }) as HTMLInputElement).value).toBe('ctor-default');
+    expect((screen.getByRole('checkbox', { name: 'ToString Bool' }) as HTMLInputElement).checked).toBe(true);
+    // The dependent's condition is judged against toString's DEFAULT (true).
+    expect(screen.getByText('Proto Dependent')).toBeTruthy();
+  });
+
+  it('hides the Weather group heading AND its members when the group condition is false (until the next group)', () => {
+    const grouped: ProjectJsonSchema = {
+      ...project,
+      general: {
+        ...project.general,
+        properties: {
+          ...project.general!.properties,
+          zgroup: { type: 'group', text: '<b>Weather</b>', order: 0, condition: 'enable_rain.value == true' },
+          look: { type: 'group', text: 'Look', order: 10 },
+          after: { type: 'text', text: 'After Group', order: 11, value: 'a' },
+        },
+      },
+    };
+    renderInspector({ enable_rain: false, mode: 1 }, grouped);
+    // Heading + members until the next group are hidden — including members
+    // with no condition of their own (Mode). The one exception is the
+    // control the group condition itself reads (Enable Rain): hiding it
+    // would strand the section off with no way back on.
+    expect(screen.queryByText('Weather')).toBeNull();
+    expect(screen.queryByText('Rain Speed')).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Mode' })).toBeNull();
+    expect(screen.getByText('Enable Rain')).toBeTruthy();
+    // The next group resets visibility: its heading and member render again.
+    expect(screen.getByText('Look')).toBeTruthy();
+    expect(screen.getByText('After Group')).toBeTruthy();
+    cleanup();
+    renderInspector({ enable_rain: true, mode: 1 }, grouped);
+    expect(screen.getByText('Weather')).toBeTruthy();
+    expect(screen.getByText('Rain Speed')).toBeTruthy();
+    expect(screen.getByText('Enable Rain')).toBeTruthy();
+  });
+
+  it('renders dependent visibility from ternary and text-member conditions', () => {
+    const depProject: ProjectJsonSchema = {
+      title: 'Dep',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          name: { type: 'text', text: 'Name', order: 0, value: 'xray' },
+          dependent: {
+            type: 'text', text: 'Dependent', order: 1, value: 'd',
+            condition: "(name.value).startsWith('xr') ? name.value.length == 4 : false",
+          },
+        },
+      },
+    };
+    renderInspector({ name: 'xray' }, depProject);
+    expect(screen.getByText('Dependent')).toBeTruthy();
+    cleanup();
+    renderInspector({ name: 'zz' }, depProject);
+    expect(screen.queryByText('Dependent')).toBeNull();
+    cleanup();
+    // Member true but the ternary consequent false (length 3): still hidden.
+    renderInspector({ name: 'xra' }, depProject);
+    expect(screen.queryByText('Dependent')).toBeNull();
+  });
+
   it('fires bool, slider and text change handlers (slider/text writes flush deferred)', async () => {
     const { onPropertyChange } = renderInspector({ enable_rain: true, mode: 2, caption: 'hi' });
     // Bool checkbox: discrete control, written immediately.
@@ -368,6 +491,68 @@ describe('evaluatePropertyCondition edge cases', () => {
     ['c.value == a.value', true],
   ])('%s → %s', (cond, expected) => {
     expect(evaluatePropertyCondition(cond, v)).toBe(expected);
+  });
+
+  it('ternary branches, .length and string members (incl. parenthesized operands) evaluate as values', () => {
+    const vals = { a: 1, b: 'xray', c: true, z: 0, empty: '' };
+    const cases: Array<[string, boolean]> = [
+      // Ternary: branch VALUES are selected (then truthiness at the top)…
+      ['a.value == 1 ? c.value : z.value', true],
+      ['z.value ? c.value : a.value', true], // alternate (1) is truthy
+      // …and compare as values when parenthesized: the chosen branch, not a
+      // booleanized condition, is the operand.
+      ["(a.value == 1 ? b.value : 'nope') == 'xray'", true],
+      ["(z.value ? b.value : 'nope') == 'nope'", true],
+      ["(z.value ? b.value : 'nope') == 'xray'", false],
+      ["(a.value == 2 ? 'x' : a.value == 1 ? 'hit' : 'miss') == 'hit'", true], // right-assoc nest
+      ['(a.value ? b.value.length : 0) == 4', true],
+      ['(z.value ? b.value.length : 0) == 0', true],
+      // .length on props, literals, missing/empty, and parenthesized operands.
+      ['b.value.length == 4', true],
+      ['b.value.length > 3', true],
+      ['b.value.length == 3', false],
+      ["'literal'.length == 7", true],
+      ['empty.value.length == 0', true],
+      ['missing.value.length == 0', true],
+      ['(b.value).length == 4', true],
+      ['((b.value)).length == 4', true],
+      ['(a.value).length == 1', true],
+      // String members on props, literals, missing values, parenthesized.
+      ["b.value.startsWith('xr')", true],
+      ["b.value.startsWith('zz')", false],
+      ["(b.value).startsWith('xr')", true],
+      ["((b.value)).startsWith('xray')", true],
+      ["b.value.endsWith('ay')", true],
+      ["b.value.endsWith('zz')", false],
+      ["(b.value).endsWith('ay')", true],
+      ["b.value.includes('ra')", true],
+      ["b.value.includes('zz')", false],
+      ["(b.value).includes('ra')", true],
+      ["'xray'.startsWith('xr')", true],
+      ["missing.value.includes('x')", false], // haystack '' for missing
+      // A member result feeds comparisons like any other value.
+      ["b.value.startsWith('xr') == c.value", true],
+    ];
+    for (const [cond, expected] of cases) {
+      expect(evaluatePropertyCondition(cond, vals), cond).toBe(expected);
+    }
+  });
+
+  it('prototype keys (constructor/toString) are missing values in the evaluator, while own entries win', () => {
+    const empty = {} as Record<string, string | number | boolean>;
+    // Inherited Object.prototype members must not resolve as property values.
+    expect(evaluatePropertyCondition('constructor.value', empty)).toBe(false);
+    expect(evaluatePropertyCondition('!constructor.value', empty)).toBe(true);
+    expect(evaluatePropertyCondition('toString.value', empty)).toBe(false);
+    expect(evaluatePropertyCondition('toString.value.length == 0', empty)).toBe(true);
+    // Two missing prototype-named props are both missing: missing == missing.
+    expect(evaluatePropertyCondition('constructor.value == toString.value', empty)).toBe(true);
+    expect(evaluatePropertyCondition('constructor.value == missing.value', empty)).toBe(true);
+    // An OWN value under the same name is a real value, members included.
+    const own = { constructor: 1, toString: 'x' };
+    expect(evaluatePropertyCondition('constructor.value == 1', own)).toBe(true);
+    expect(evaluatePropertyCondition("toString.value == 'x'", own)).toBe(true);
+    expect(evaluatePropertyCondition('toString.value.length == 1', own)).toBe(true);
   });
 
   it('treats a runtime-null property as a falsy VALUE, not a parse failure (PARSE_FAILURE sentinel)', () => {

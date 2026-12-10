@@ -526,22 +526,29 @@ fn parse_json_string_token(text: &str, start: usize) -> Option<(String, usize)> 
     };
     let mut out = String::new();
     let mut i = start + 1;
+    // Char-indexed scan: every slice goes through `get(..)` and advances by
+    // the escaped char's full UTF-8 length. The old byte indexing pushed
+    // `other as char` for the byte after `\` (a multibyte char's first byte
+    // became a Latin-1 char and the index landed mid-char, panicking on the
+    // next `text[i..]` slice) and silently dropped the backslash of an
+    // invalid escape, which could forge a target match out of invalid JSON.
     while i < text.len() {
-        match bytes[i] {
-            b'"' => return Some((out, i + 1)),
-            b'\\' => {
-                i += 1;
-                let esc = *bytes.get(i)?;
-                i += 1;
+        let ch = text.get(i..)?.chars().next()?;
+        match ch {
+            '"' => return Some((out, i + 1)),
+            '\\' => {
+                let esc_at = i + 1;
+                let esc = text.get(esc_at..)?.chars().next()?;
+                i = esc_at + esc.len_utf8();
                 match esc {
-                    b'u' => {
+                    'u' => {
                         let code = hex4(i)?;
                         i += 4;
                         if (0xD800..0xDC00).contains(&code) {
                             // High surrogate: combine with a following `\uDC00-\uDFFF`
                             // low surrogate when present; a lone surrogate never
                             // equals our ASCII targets, so decode it as U+FFFD.
-                            let paired = if text[i..].starts_with("\\u") {
+                            let paired = if text.get(i..).is_some_and(|s| s.starts_with("\\u")) {
                                 hex4(i + 2).filter(|low| (0xDC00..0xE000).contains(low))
                             } else {
                                 None
@@ -558,16 +565,23 @@ fn parse_json_string_token(text: &str, start: usize) -> Option<(String, usize)> 
                             out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                         }
                     }
-                    b'n' => out.push('\n'),
-                    b't' => out.push('\t'),
-                    b'r' => out.push('\r'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    other => out.push(other as char),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    '"' | '\\' | '/' => out.push(esc),
+                    // Unknown escape: invalid JSON — keep it literal
+                    // (backslash + char) so it can never decode INTO a target
+                    // string, and advance by the char's full length (above)
+                    // so multibyte chars cannot desync the index.
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
                 }
             }
             _ => {
-                let ch = text[i..].chars().next()?;
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -584,6 +598,11 @@ fn route_not_found_in_truncated(text: &str) -> bool {
     // Next string token is a key of the ROOT object (just after its `{` or a
     // top-level `,`).
     let mut expect_root_key = false;
+    // Duplicate top-level `error` keys: serde_json's map keeps the LAST, so
+    // the scan must not stop at the first — record each top-level error
+    // string value and let the last one win (a first `not_found` shadowed by
+    // a later other value is NOT a route-not-found, and vice versa).
+    let mut last_error_not_found = false;
     let mut i = 0usize;
     while i < text.len() {
         match bytes[i] {
@@ -603,13 +622,19 @@ fn route_not_found_in_truncated(text: &str) -> bool {
                         }
                         if bytes.get(j) == Some(&b'"') {
                             if let Some((value, value_end)) = parse_json_string_token(text, j) {
-                                if value == "not_found" {
-                                    return true;
-                                }
+                                last_error_not_found = value == "not_found";
                                 expect_root_key = false;
                                 i = value_end;
                                 continue;
                             }
+                        } else {
+                            // Non-string error value: last-wins also means a
+                            // later non-string `error` shadows an earlier
+                            // `not_found` string.
+                            last_error_not_found = false;
+                            expect_root_key = false;
+                            i = j;
+                            continue;
                         }
                     }
                 }
@@ -644,7 +669,7 @@ fn route_not_found_in_truncated(text: &str) -> bool {
             }
         }
     }
-    false
+    last_error_not_found
 }
 
 /// Client for the Ian Truong Photography public API.

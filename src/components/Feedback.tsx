@@ -366,16 +366,32 @@ export const StatusBanner: React.FC = () => {
   useEffect(() => {
     const el = bannerElRef.current;
     let hover = pointerInsideBannerRef.current;
-    if (!hover && el && lastPointerRef.current) {
+    if (el && lastPointerRef.current) {
+      // Validate the enter/leave record against the last pointer position
+      // instead of trusting it: a prior banner's mouseleave may never have
+      // fired, leaving a stale "inside" for a banner the pointer is not over.
       const { x, y } = lastPointerRef.current;
+      let decided = false;
       try {
         const at = document.elementFromPoint?.(x, y);
-        if (at && el.contains(at)) hover = true;
+        if (at && el.contains(at)) { hover = true; decided = true; }
+        else if (at && at !== document.documentElement && at !== document.body && !at.contains(el)) {
+          // A definitive hit on an outside occluder: the pointer is not over
+          // the banner even when it sits within the banner's rect underneath.
+          hover = false; decided = true;
+        }
+        // null / html / body / an ancestor slot is inconclusive: fall through.
       } catch { /* elementFromPoint unavailable: bounds check below */ }
-      if (!hover) {
+      if (!decided) {
         const rect = el.getBoundingClientRect?.();
-        if (rect && (rect.width > 0 || rect.height > 0) && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) hover = true;
+        // Bounds are evidence only with a real rect: a zero rect (no layout)
+        // is inconclusive and keeps the enter/leave record, while a point
+        // outside a real rect invalidates a stale "inside".
+        if (rect && (rect.width > 0 || rect.height > 0)) {
+          hover = x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+        }
       }
+      pointerInsideBannerRef.current = hover;
     }
     hoverPausedRef.current = hover;
     focusPausedRef.current = !!(el && document.activeElement && el.contains(document.activeElement));

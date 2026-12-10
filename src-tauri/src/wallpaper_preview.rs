@@ -29,8 +29,9 @@ const MAX_CACHE_FILES: usize = 2048;
 static GENERATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Content hashes by canonical path + stat: hashing up to 64 MiB on every request — cache
 /// hits and 304 revalidations included — is wasted work while the file is unchanged, so a
-/// matching `(size, mtime)` reuses the hash and only a stat change re-reads the source.
-static HASH_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, (u64, SystemTime, u64, u64)>>> =
+/// matching `(size, mtime, ctime, inode)` reuses the hash and only a stat change re-reads
+/// the source. (The `photo_preview` pattern; `ctime` is Unix-only, `0` elsewhere.)
+static HASH_CACHE: std::sync::LazyLock<Mutex<HashMap<PathBuf, (u64, SystemTime, u64, i128, u64)>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Recent decode failures by cache-file path: a corrupt/undecodable source is retried at
 /// most once per TTL instead of re-running the decoder on every tile request.
@@ -183,27 +184,46 @@ fn fnv1a_bytes(hash: u64, bytes: &[u8]) -> u64 {
 /// (never more than [`MAX_SOURCE_BYTES`] + 1): two sources with the same path, size and
 /// mtime but different bytes must not share a fingerprint. Reuses the stat-keyed cache
 /// ([`HASH_CACHE`]) so an unchanged source is not re-read on every request.
+/// Change-time (Unix `ctime`) in nanoseconds, `0` where unavailable.
+fn file_ctime_nanos(metadata: &std::fs::Metadata) -> i128 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        0
+    }
+}
+
 async fn content_hash(
     source: &Path,
     len: u64,
     modified: SystemTime,
     file: &mut tokio::fs::File,
 ) -> anyhow::Result<u64> {
-    // Keyed by stat *and inode* (from this fd): a same-size/same-mtime replacement file
-    // must not inherit the previous file's hash.
-    let inode = file
-        .metadata()
-        .await
-        .map_or(0, |m| crate::photo_preview::file_inode(&m));
-    if let Some(&(_, _, _, hash)) =
-        HASH_CACHE
-            .lock()
-            .get(source)
-            .filter(|&&(cached_len, cached_modified, cached_inode, _)| {
-                cached_len == len && cached_modified == modified && cached_inode == inode
-            })
-    {
-        return Ok(hash);
+    // Keyed by stat *and inode/ctime* (from this fd): a same-size/same-mtime
+    // replacement file must not inherit the previous file's hash. The cache
+    // is only trusted with a ctime (Unix); elsewhere rehash (the
+    // `photo_preview` discipline).
+    let pre = file.metadata().await.ok();
+    let inode = pre
+        .as_ref()
+        .map_or(0, |m| crate::photo_preview::file_inode(m));
+    let ctime = pre.as_ref().map_or(0, file_ctime_nanos);
+    if ctime != 0 {
+        if let Some(&(_, _, _, _, hash)) = HASH_CACHE.lock().get(source).filter(
+            |&&(cached_len, cached_modified, cached_inode, cached_ctime, _)| {
+                cached_len == len
+                    && cached_modified == modified
+                    && cached_inode == inode
+                    && cached_ctime == ctime
+            },
+        ) {
+            return Ok(hash);
+        }
     }
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut total: u64 = 0;
@@ -221,11 +241,23 @@ async fn content_hash(
         total == len,
         "preview source changed while it was being hashed"
     );
+    // Post-read revalidation (like `photo_preview`): a replacement landing
+    // during the read (same size, new mtime/ctime/inode) must not be cached
+    // under the pre-read stat.
+    let post = file.metadata().await?;
+    anyhow::ensure!(
+        post.is_file()
+            && post.len() == len
+            && post.modified().map_or(SystemTime::UNIX_EPOCH, |t| t) == modified
+            && file_ctime_nanos(&post) == ctime
+            && crate::photo_preview::file_inode(&post) == inode,
+        "preview source changed while it was being hashed"
+    );
     let mut cache = HASH_CACHE.lock();
     if cache.len() >= 1024 {
         cache.clear();
     }
-    cache.insert(source.to_path_buf(), (len, modified, inode, hash));
+    cache.insert(source.to_path_buf(), (len, modified, inode, ctime, hash));
     Ok(hash)
 }
 
@@ -301,14 +333,17 @@ async fn load(
         let bytes = encode_from_open_file(std_file, &source, expected_len, modified)?;
         std::fs::create_dir_all(&cache_dir)?;
         let temp = written.with_extension("part");
-        if std::fs::write(&temp, &bytes)
-            .and_then(|()| std::fs::rename(&temp, &written))
-            .is_ok()
+        // A cache-write failure surfaces as a generation failure (the caller
+        // negative-caches it like a decode failure): returning the bytes as
+        // a silent success would re-encode on every request against a
+        // permanently unwritable cache dir.
+        if let Err(err) =
+            std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, &written))
         {
-            evict_cache_dir(&cache_dir, &written);
-        } else {
             let _ = std::fs::remove_file(&temp);
+            return Err(anyhow::anyhow!("could not cache wallpaper preview: {err}"));
         }
+        evict_cache_dir(&cache_dir, &written);
         Ok(bytes)
     })
     .await;

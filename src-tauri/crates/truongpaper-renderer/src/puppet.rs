@@ -404,7 +404,7 @@ fn parse_mdla(
             // whole skeleton (bones + every clip parsed so far).
             let _ = standard;
         } else {
-            if standard.is_err() || !plausible_header(bytes, r.pos) {
+            if standard.is_err() || !exact_header(bytes, r.pos) {
                 // Newer exports append extra per-clip blocks (e.g. float tracks); resync on the
                 // next valid clip header instead of trusting a fixed trailer size.
                 match find_next_header(bytes, tracks_end) {
@@ -517,6 +517,7 @@ fn header_mode_is_anchor(bytes: &[u8], pos: usize) -> bool {
 /// Byte length of the first name cstr of the clip header at `pos` (the
 /// parser's empty-name second read is not followed here), if the id/unk/name
 /// prefix parses at all.
+#[allow(dead_code)]
 fn parsed_first_name_len(bytes: &[u8], pos: usize) -> Option<usize> {
     let mut r = Reader { bytes, pos };
     if r.i32("id").ok()? <= 0 {
@@ -531,6 +532,7 @@ fn parsed_first_name_len(bytes: &[u8], pos: usize) -> Option<usize> {
 /// bytes (printable, no controls/DEL) — the discriminator for shifted
 /// parses whose "name" starts inside the `unk` field (small-integer bytes
 /// there are controls, unlike a real clip name).
+#[allow(dead_code)]
 fn first_name_plausible(bytes: &[u8], pos: usize) -> bool {
     let Some(start) = pos.checked_add(8) else {
         return false;
@@ -554,6 +556,7 @@ fn first_name_plausible(bytes: &[u8], pos: usize) -> bool {
 /// `mirror`). A shifted candidate whose "name" merely runs into some later
 /// NUL (a suffix of the real name field, or the real field plus a shifted
 /// prefix) without its own terminator landing right before the mode fails.
+#[allow(dead_code)]
 fn name_reaches_anchor_terminator(bytes: &[u8], pos: usize) -> bool {
     if !first_name_plausible(bytes, pos) {
         return false;
@@ -589,6 +592,102 @@ fn name_reaches_anchor_terminator(bytes: &[u8], pos: usize) -> bool {
     ]
     .iter()
     .any(|a| a.len() == mode.len() && a.eq_ignore_ascii_case(mode))
+}
+
+/// Score for a candidate clip header at `pos` (higher is a more verbatim
+/// parse), or `None` when it is not plausible at all (and not anchored when
+/// `require_anchor` is set). Shifted parses share the true header's mode and
+/// trailing fields, so they differ only in id/`unk`/name: the true header's
+/// name is printable (a shifted prefix candidate drags `unk` control bytes
+/// into its name), its `unk` trailing byte is a field byte rather than the
+/// name's first printable character (a shifted successor's `unk` last byte),
+/// and its id is a plain small integer rather than a byte-shifted one. The
+/// score ranks those signals so the true header wins over its ±1/±2 shifts
+/// instead of a boolean exactness test certifying whichever shift it met
+/// first.
+fn header_score(bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
+    if !plausible_header(bytes, pos) {
+        return None;
+    }
+    let anchor = header_mode_is_anchor(bytes, pos);
+    if require_anchor && !anchor {
+        return None;
+    }
+    let id = i32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?);
+    let unk_bytes: [u8; 4] = bytes.get(pos + 4..pos + 8)?.try_into().ok()?;
+    let unk = i32::from_le_bytes(unk_bytes);
+    let name_start = pos.checked_add(8)?;
+    let first_rel = bytes.get(name_start..)?.iter().position(|&b| b == 0)?;
+    let (eff, first_empty): (&[u8], bool) = if first_rel == 0 {
+        let second_start = name_start + 1;
+        let second_rel = bytes.get(second_start..)?.iter().position(|&b| b == 0)?;
+        (&bytes[second_start..second_start + second_rel], true)
+    } else {
+        (&bytes[name_start..name_start + first_rel], false)
+    };
+    let printable_ascii = eff.iter().all(|&b| (0x20..=0x7e).contains(&b));
+    let utf8_printable = !printable_ascii
+        && std::str::from_utf8(eff)
+            .map(|s| s.chars().all(|c| !c.is_control()))
+            .unwrap_or(false);
+    let mut score: i32 = 0;
+    if anchor {
+        score += 30;
+    }
+    if first_empty {
+        if printable_ascii && !eff.is_empty() {
+            score += 20;
+        } else if utf8_printable {
+            score += 15;
+        } else {
+            score -= 50;
+        }
+    } else if printable_ascii {
+        score += 50;
+    } else if utf8_printable {
+        score += 40;
+    } else {
+        score -= 50;
+    }
+    if unk == 0 {
+        score += 40;
+    } else if unk_bytes[3] == 0 {
+        score += 15;
+    } else if (0x20..=0x7e).contains(&unk_bytes[3]) {
+        // The last `unk` byte is a printable character: this candidate's
+        // `unk` field swallowed the true name's first byte (shifted parse).
+        score -= 20;
+    }
+    if (1..=10_000).contains(&id) {
+        score += 15;
+    } else if id > 100_000 {
+        score -= 10;
+    }
+    Some(score)
+}
+
+/// Whether the header at `pos` is the verbatim one (not a ±1/±2 shifted
+/// parse): it scores at least the local threshold and no neighbouring
+/// shifted candidate outscores it. Used as the post-trailer gate — a merely
+/// plausible shifted parse must resync instead of being trusted.
+fn exact_header(bytes: &[u8], pos: usize) -> bool {
+    let Some(score) = header_score(bytes, pos, true) else {
+        return false;
+    };
+    if score < 60 {
+        return false;
+    }
+    for delta in [-2i64, -1, 1, 2] {
+        let Some(nb) = pos.checked_add_signed(delta as isize) else {
+            continue;
+        };
+        if let Some(ns) = header_score(bytes, nb, true) {
+            if ns > score {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// First byte offset at or after `from` where a clip header starts.
@@ -642,27 +741,24 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
                 // The walkback above assumes the byte before the name (the
                 // last `unk` byte) is zero: when it is not, the preceding
                 // NUL lies further back and the derived name start (and
-                // every backoff from it) is wrong. Generate scan-back
-                // candidates whenever that assumption fails — the derived
-                // name start's preceding byte (its `unk` last byte) is
-                // nonzero — not only when no NUL exists within 256 bytes
-                // before the name terminator (a NUL further back, e.g. in
-                // the preceding field, still leaves the walkback wrong):
-                // scan back over printable name bytes (bounded at 256)
-                // from the terminator and try the header starts 8 (and 9,
-                // for the empty-name second read) bytes before each
-                // possible name start in that run.
-                let window_start = search_end.saturating_sub(256).max(from).min(search_end);
-                let unk_last_nonzero =
-                    name_start > 0 && bytes.get(name_start - 1).is_some_and(|&b| b != 0);
-                if unk_last_nonzero || !bytes[window_start..search_end].contains(&0) {
+                // every backoff from it) is wrong. (Checking the derived
+                // name start's preceding byte cannot detect this — that
+                // byte is the NUL the walkback found, by construction.)
+                // So scan-back candidates are ALWAYS generated: walk back
+                // over printable name bytes from the terminator (bounded —
+                // long clip names exceed 256 bytes, so the run is capped at
+                // 4096, still bounded by `from`) and try the header starts
+                // 8 (and 9, for the empty-name second read) bytes before
+                // each possible name start in that run. Scoring below picks
+                // the verbatim header among them.
+                {
                     let term = if name_end > 0 && bytes[name_end - 1] == 0 {
                         name_end - 1
                     } else {
                         name_end
                     };
                     let mut run_start = term;
-                    while run_start > from && term - run_start < 256 {
+                    while run_start > from && term - run_start < 4096 {
                         let b = bytes[run_start - 1];
                         if b < 0x20 || b == 0x7f {
                             break;
@@ -693,51 +789,22 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     }
     candidates.sort_unstable();
     candidates.dedup();
-    let finish = |mut p: usize| {
-        // Zero padding before the id can also parse as a shifted header; walk
-        // +1 to the last of the run — but stop at the first *exact* header
-        // (documented choice): a verbatim-anchor parse whose first name cstr
-        // is non-empty and either the last `unk` byte (at `q + 7`) is zero or
-        // the name bytes are all plausible name chars. Exports write
-        // `unk` = 0, so the true header is exact via the zero byte; the
-        // position one byte past it — which the old walk accepted for
-        // ids >= 256 (nonzero second id byte keeps the shifted id positive,
-        // and the shifted name suffix still lands the anchor mode) — has the
-        // name's first byte at `q + 7`, nonzero for any non-empty name, so
-        // the walk stops at the true header. When `unk`'s last byte is
-        // nonzero (the scan-back candidate case) the plausible-name check
-        // stops the walk at the true header instead: shifted starts before
-        // it have `unk` bytes (controls) inside their "name". A shifted
-        // start whose first name read is empty (the byte before the real
-        // name is the zero `unk` byte) is never exact and always advances.
-        // Genuinely empty-first-name clips remain ambiguous by construction
-        // (true and true+1 both parse); the walk takes true+1 there, as
-        // before.
-        let exact_header = |q: usize| -> bool {
-            q + 7 < bytes.len()
-                // The printable-name branch additionally requires the
-                // candidate's own name field to reach its NUL terminator
-                // right before an anchored mode (terminator-consistent):
-                // a shifted parse whose name merely runs into a later NUL
-                // is not exact for its own parse.
-                && (bytes[q + 7] == 0 || name_reaches_anchor_terminator(bytes, q))
-                && parsed_first_name_len(bytes, q).is_some_and(|n| n >= 1)
-                && plausible_header(bytes, q)
-                && header_mode_is_anchor(bytes, q)
-        };
-        while !exact_header(p) {
-            let q = p + 1;
-            if q >= bytes.len() || !plausible_header(bytes, q) || !header_mode_is_anchor(bytes, q) {
-                break;
-            }
-            p = q;
-        }
-        p
-    };
+    // Rank every anchored candidate by verbatim-parse score (see
+    // `header_score`) and take the best; ties keep the earliest candidate.
+    // A boolean exactness walk certified shifted parses (a successor whose
+    // name suffix is printable scored "exact"), so scoring replaces it: the
+    // true header outscores its shifts on name printability, `unk` trailing
+    // bytes and id shape.
+    let mut best: Option<(i32, usize)> = None;
     for p in candidates {
-        if plausible_header(bytes, p) && header_mode_is_anchor(bytes, p) {
-            return Some(finish(p));
+        if let Some(score) = header_score(bytes, p, true) {
+            if best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, p));
+            }
         }
+    }
+    if let Some((_, p)) = best {
+        return Some(p);
     }
     // Fallback for headers with an unusual/empty mode string the anchors miss: a
     // byte scan with a cheap bounded prefilter (id > 0 and short name/mode cstrings)
@@ -776,9 +843,26 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
             None => false,
         }
     };
-    (from..end)
-        .find(|&p| prefilter(p) && plausible_header(bytes, p))
-        .map(finish)
+    // Score fallback candidates too (anchored ones bonus in `header_score`)
+    // and take the best near the first plausible hit, instead of returning
+    // the first merely-plausible byte position: a shifted parse can precede
+    // the true header and win a first-match scan.
+    let mut best: Option<(i32, usize)> = None;
+    for p in from..end {
+        if let Some((_, bp)) = best {
+            if p > bp.saturating_add(4096) {
+                break;
+            }
+        }
+        if prefilter(p) {
+            if let Some(score) = header_score(bytes, p, false) {
+                if best.is_none_or(|(bs, _)| score > bs) {
+                    best = Some((score, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 fn sane_or(v: f32, fallback: f32) -> f32 {
@@ -1311,6 +1395,44 @@ mod resync_tests {
         b.extend(bones.to_le_bytes());
         b.extend(vec![0u8; bones as usize * 8]);
         b
+    }
+
+    fn header_custom(id: i32, unk: [u8; 4], name: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend(id.to_le_bytes());
+        b.extend(unk);
+        b.extend(name);
+        b.push(0);
+        b.extend(b"loop\0");
+        b.extend(30.0f32.to_le_bytes());
+        b.extend(10i32.to_le_bytes());
+        b.extend(0i32.to_le_bytes());
+        b.extend(2u32.to_le_bytes());
+        b.extend(vec![0u8; 16]);
+        b
+    }
+
+    #[test]
+    fn round8_header_resync_prefers_verbatim_over_shifted() {
+        // id >= 256: the +1 shift parses (id 1, name suffix) but must not win.
+        let mut bytes = vec![0xffu8; 9];
+        let at = bytes.len();
+        bytes.extend(header_custom(256, [0, 0, 0, 0], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        assert!(!exact_header(&bytes, at + 1));
+        // Nonzero last `unk` byte: the walkback preceding-NUL derivation is
+        // wrong, scan-back candidates (always generated) carry the truth.
+        let mut bytes = vec![0u8; 32];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [0x41, 0, 0, 1], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        // Long name (>256 bytes) with a nonzero `unk` byte: scan-back bound
+        // reaches past 256 to the true name start.
+        let mut bytes = vec![0u8; 16];
+        let at = bytes.len();
+        bytes.extend(header_custom(9, [0x41, 0, 0, 1], &vec![b'a'; 300]));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
     }
 
     #[test]

@@ -316,6 +316,30 @@ fn open_walk_no_follow(path: &Path) -> io::Result<std::fs::File> {
 /// the open would resolve whatever is at the path *now* and could bless the swap.
 #[cfg(windows)]
 fn verify_final_path(file: &std::fs::File, expected: &Path) -> io::Result<()> {
+    fn normalize(p: &str) -> String {
+        let stripped = p
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .unwrap_or_else(|| p.strip_prefix(r"\\?\").unwrap_or(p).to_string());
+        stripped.replace('/', "\\").to_lowercase()
+    }
+    let final_path = final_path_of_handle(file)?;
+    let expected = expected.to_string_lossy().into_owned();
+    if normalize(&final_path.to_string_lossy()) != normalize(&expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "opened file is not at the expected path",
+        ));
+    }
+    Ok(())
+}
+
+/// The final (verbatim) path of an opened Windows handle
+/// (`GetFinalPathNameByHandleW`, declared directly). The returned form is
+/// verbatim (`\\?\…` / `\\?\UNC\…`) so it compares equal to
+/// `std::fs::canonicalize` results, which are verbatim on Windows.
+#[cfg(windows)]
+fn final_path_of_handle(file: &std::fs::File) -> io::Result<PathBuf> {
     use std::os::windows::io::AsRawHandle;
 
     extern "system" {
@@ -325,13 +349,6 @@ fn verify_final_path(file: &std::fs::File, expected: &Path) -> io::Result<()> {
             cch_file_path: u32,
             dw_flags: u32,
         ) -> u32;
-    }
-    fn normalize(p: &str) -> String {
-        let stripped = p
-            .strip_prefix(r"\\?\UNC\")
-            .map(|rest| format!(r"\\{rest}"))
-            .unwrap_or_else(|| p.strip_prefix(r"\\?\").unwrap_or(p).to_string());
-        stripped.replace('/', "\\").to_lowercase()
     }
     let mut buf = vec![0u16; 1024];
     let len = loop {
@@ -352,15 +369,34 @@ fn verify_final_path(file: &std::fs::File, expected: &Path) -> io::Result<()> {
         }
         buf.resize(n as usize + 1, 0);
     };
-    let final_path = String::from_utf16_lossy(&buf[..len]);
-    let expected = expected.to_string_lossy().into_owned();
-    if normalize(&final_path) != normalize(&expected) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "opened file is not at the expected path",
-        ));
+    let final_path = String::from_utf16_lossy(&buf[..len]).replace('/', "\\");
+    let verbatim = if final_path.starts_with(r"\\?\") {
+        final_path
+    } else if let Some(rest) = final_path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{rest}")
+    } else {
+        format!(r"\\?\{final_path}")
+    };
+    Ok(PathBuf::from(verbatim))
+}
+
+/// Captures the expected preview parent at generation start. On Windows the
+/// capture goes through an opened parent handle's final path (the handle is
+/// opened no-follow against the canonical parent and its *own* final path
+/// is the capture, so a by-path re-canonicalization later cannot redefine
+/// it); elsewhere the canonical parent. Any failure is an error the caller
+/// propagates — there is no write-time derivation fallback.
+fn capture_expected_parent(parent: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let canon = std::fs::canonicalize(parent)?;
+        let handle = open_windows_no_follow(&canon)?;
+        final_path_of_handle(&handle)
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        std::fs::canonicalize(parent)
+    }
 }
 
 /// Windows `BY_HANDLE_FILE_INFORMATION` via `GetFileInformationByHandle`:
@@ -788,12 +824,16 @@ async fn load_preview(
     }
     let root = root.clone();
     // Captured at generation start (before the decode): the Windows atomic-write
-    // fallback pins the preview's canonical parent against this, so a parent
-    // swapped for a symlink before the *write* cannot redefine the expected
-    // parent the way deriving it at write time would.
-    let expected_parent = preview
-        .parent()
-        .and_then(|parent| std::fs::canonicalize(parent).ok());
+    // fallback pins the preview's parent against this, so a parent swapped
+    // for a symlink before the *write* cannot redefine the expected parent
+    // the way deriving it at write time would. On Windows the capture goes
+    // through an opened parent handle's final path; a failed capture fails
+    // the generation (no write-time derivation fallback).
+    let expected_parent = capture_expected_parent(
+        preview
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("preview file has no parent directory"))?,
+    )?;
     let original_for_encode = original.clone();
     let fingerprint_for_encode = fingerprint.clone();
     let preview_for_encode = preview.clone();
@@ -882,7 +922,7 @@ async fn load_preview(
             &preview_for_encode,
             &bytes,
             &fingerprint_for_encode,
-            expected_parent.as_deref(),
+            Some(&expected_parent),
         ) {
             tracing::debug!("could not cache photo preview: {error}");
         }
@@ -1138,12 +1178,15 @@ fn write_atomic_fallback(
     expected_parent: Option<&Path>,
 ) -> io::Result<()> {
     use std::io::Write;
-    // The expected parent is the one captured at generation start when the
-    // caller has one: deriving it here, at write time, would bless a parent
-    // swapped for a symlink since generation began.
-    let expected_parent = match expected_parent {
-        Some(expected) => expected.to_path_buf(),
-        None => std::fs::canonicalize(parent)?,
+    // The expected parent is the one captured at generation start (Windows:
+    // via the opened parent handle's final path): deriving it here, at
+    // write time, would bless a parent swapped for a symlink since
+    // generation began, so a missing capture is refused outright.
+    let Some(expected_parent) = expected_parent.map(Path::to_path_buf) else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "preview parent was not pinned at generation start",
+        ));
     };
     if std::fs::canonicalize(parent)? != expected_parent {
         return Err(io::Error::new(
@@ -1182,10 +1225,24 @@ fn write_atomic_fallback(
         expected_parent.join(target.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "target has no file name")
         })?);
-    std::fs::rename(&temp, &dest).map_err(|err| {
+    if let Err(err) = std::fs::rename(&temp, &dest) {
         let _ = std::fs::remove_file(&temp);
-        err
-    })
+        return Err(err);
+    }
+    // Post-rename verify: the placed file's final parent must be the pinned
+    // parent. A parent swapped between the check above and the rename
+    // redirects the by-path rename; a misplaced file is removed, not kept.
+    let placed_parent = std::fs::canonicalize(&dest)
+        .ok()
+        .and_then(|canon| canon.parent().map(Path::to_path_buf));
+    if placed_parent.as_deref() != Some(expected_parent.as_path()) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "preview landed outside its pinned parent",
+        ));
+    }
+    Ok(())
 }
 
 fn save_preview(

@@ -34,9 +34,24 @@ export const rememberAlbumsFeaturedOnly = (value: boolean): void => {
   rememberedAlbumsFeaturedOnly = value;
   try { localStorage.setItem(ALBUMS_FEATURED_ONLY_KEY, value ? '1' : '0'); } catch { /* storage unavailable: module memory still applies */ }
 };
+/**
+ * The backend-persisted albums-mode preference from a photo status, when the
+ * status carries it (`featuredOnlyPersisted` camelCase, or its backend
+ * snake_case name). This mode-independent field — not the derived
+ * `featuredOnly`, which the filter mode forces — is the authority; the
+ * localStorage mirror is only a fallback before the first such status.
+ */
+export const persistedAlbumsFeaturedOnly = (status: unknown): boolean | null => {
+  if (!status || typeof status !== 'object') return null;
+  const s = status as { featuredOnlyPersisted?: unknown; featured_only_persisted?: unknown; albumsFeaturedOnly?: unknown };
+  if (typeof s.featuredOnlyPersisted === 'boolean') return s.featuredOnlyPersisted;
+  if (typeof s.featured_only_persisted === 'boolean') return s.featured_only_persisted;
+  if (typeof s.albumsFeaturedOnly === 'boolean') return s.albumsFeaturedOnly;
+  return null;
+};
 export const storedAlbumsFeaturedOnly = (): boolean | null => {
-  const status = useAppStore.getState().photoStatus as unknown as { albumsFeaturedOnly?: unknown } | null;
-  if (typeof status?.albumsFeaturedOnly === 'boolean') return status.albumsFeaturedOnly;
+  const persisted = persistedAlbumsFeaturedOnly(useAppStore.getState().photoStatus);
+  if (persisted !== null) return persisted;
   return rememberedAlbumsFeaturedOnly;
 };
 
@@ -73,6 +88,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   const settings = useAppStore((s) => s.settings);
   const mode = useAppStore((s) => s.photoStatus?.filterMode ?? 'all');
   const featuredOnly = useAppStore((s) => s.photoStatus?.featuredOnly ?? false);
+  const persistedFeaturedOnly = useAppStore((s) => persistedAlbumsFeaturedOnly(s.photoStatus));
   const albumCount = useAppStore((s) => s.savedAlbums.filter((a) => a.isEnabled).length);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const setPhotoFilter = useAppStore((s) => s.setPhotoFilter);
@@ -90,7 +106,13 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   const prevModeRef = useRef(mode);
   const seenStatusRef = useRef(mode === 'albums');
   useEffect(() => {
-    if (mode === 'albums') {
+    if (persistedFeaturedOnly !== null) {
+      // The persisted field wins over the mirror in every mode: seed from
+      // it and reconcile the mirror to it on arrival.
+      rememberAlbumsFeaturedOnly(persistedFeaturedOnly);
+      seenStatusRef.current = true;
+      setAlbumsFeaturedOnly(persistedFeaturedOnly);
+    } else if (mode === 'albums') {
       // In albums mode the derived flag IS the persisted preference: remember it.
       rememberAlbumsFeaturedOnly(featuredOnly);
       // Status arriving after mount while already in albums mode seeds once.
@@ -102,7 +124,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
       if (stored !== null) setAlbumsFeaturedOnly(stored);
     }
     prevModeRef.current = mode;
-  }, [mode, featuredOnly]);
+  }, [mode, featuredOnly, persistedFeaturedOnly]);
   const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';
   const rotationSeconds = settings?.rotationIntervalSeconds ?? 1800;
   const rotationOptions = PHOTO_ROTATION_INTERVALS.some((r) => r.seconds === rotationSeconds)

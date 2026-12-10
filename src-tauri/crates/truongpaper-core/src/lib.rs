@@ -381,17 +381,63 @@ fn has_user_tables(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(n > 0)
 }
 
-fn backup_before_migration(conn: &Connection, db_path: &Path, old_version: i64) {
+fn sqlite_io_error(err: std::io::Error) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+        Some(err.to_string()),
+    )
+}
+
+/// Best-effort parent-directory sync after a rename (Unix): makes the rename itself
+/// durable across a crash. Opening a directory is not portable (Windows has no
+/// equivalent), so elsewhere this is a no-op — same shape as `commands::backup`.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+/// Snapshot of the pre-migration database, published as `<db>.bak-v<old_version>`.
+///
+/// Errs (leaving no published backup, so the caller can retry on the next open)
+/// when the WAL checkpoint cannot fold the WAL into the main file (error or
+/// `busy > 0` — the main file alone would then be an incomplete snapshot), when
+/// the copy/sync fails, or when publishing the temp file fails. The copy goes to
+/// a temp sibling that is `sync_all`ed before the rename (and the parent
+/// directory synced after it, best-effort) so a power loss cannot publish an
+/// empty or partially-flushed snapshot as the kept oldest backup.
+fn backup_before_migration(
+    conn: &Connection,
+    db_path: &Path,
+    old_version: i64,
+) -> rusqlite::Result<()> {
     // Fold the WAL into the main file so a plain file copy is a complete snapshot.
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("wal_checkpoint(TRUNCATE) reported busy before migration backup".to_string()),
+        ));
+    }
     let Some(name) = db_path.file_name() else {
-        return;
+        return Ok(());
     };
     let mut backup_name = name.to_os_string();
     backup_name.push(format!(".bak-v{old_version}"));
     let backup = db_path.with_file_name(backup_name);
     if backup.exists() {
-        return; // Keep the first (oldest) snapshot.
+        return Ok(()); // Keep the first (oldest) snapshot.
     }
     // Copy via a temp sibling + rename: a failed/interrupted `fs::copy` straight to the
     // `.bak` name would leave a partial file that every later startup treats as the kept
@@ -404,16 +450,31 @@ fn backup_before_migration(conn: &Connection, db_path: &Path, old_version: i64) 
     if let Err(err) = std::fs::copy(db_path, &tmp) {
         tracing::warn!("could not back up database before migration: {err}");
         let _ = std::fs::remove_file(&tmp);
-        return;
+        return Err(sqlite_io_error(err));
+    }
+    // Flush the temp file's bytes before the rename so a crash cannot publish a
+    // renamed-but-empty snapshot; failure deletes the temp and retries next open.
+    let synced = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .map_err(sqlite_io_error)
+        .and_then(|file| file.sync_all().map_err(sqlite_io_error));
+    if let Err(err) = synced {
+        tracing::warn!("could not sync database backup before migration: {err}");
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
     if backup.exists() {
         let _ = std::fs::remove_file(&tmp);
-        return;
+        return Ok(());
     }
     if let Err(err) = std::fs::rename(&tmp, &backup) {
         tracing::warn!("could not publish database backup before migration: {err}");
         let _ = std::fs::remove_file(&tmp);
+        return Err(sqlite_io_error(err));
     }
+    sync_parent_dir(&backup);
+    Ok(())
 }
 
 /// Upgrades `conn` to [`SCHEMA_VERSION`]. A database with `user_version = 0` is either new or
@@ -452,7 +513,10 @@ pub fn open_and_initialize_db(db_path: &Path) -> rusqlite::Result<Connection> {
     conn.execute_batch(PRAGMAS_SQL)?;
     let version = user_version(&conn)?;
     if version < SCHEMA_VERSION && has_user_tables(&conn)? {
-        backup_before_migration(&conn, db_path, version);
+        // Propagated: without a complete pre-migration snapshot the migration
+        // must not run; the database stays at the old version (and no partial
+        // backup was published) so the next open retries the backup.
+        backup_before_migration(&conn, db_path, version)?;
     }
     migrate(&mut conn)?;
     Ok(conn)

@@ -18,7 +18,7 @@ use rusqlite::Connection;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Photos whose image download was rejected (403/404): id, last rejection, count. The first
 /// rejection refreshes the photo list (signed image links expire); a photo rejected again
@@ -26,6 +26,15 @@ use std::time::{Duration, Instant};
 /// download the whole list again.
 static REJECTED: Mutex<Vec<(String, Instant, u32)>> = parking_lot::const_mutex(Vec::new());
 const REJECTED_HOLD: Duration = Duration::from_secs(6 * 60 * 60);
+/// Age bound for kept files with NO cache row: a just-secured kept copy whose
+/// insert failed is reused by a later attempt, so young orphans are kept; one
+/// older than this (and not on screen — with no row it cannot be a favorite)
+/// is reconciled away instead of squatting outside every budget forever.
+const KEPT_ORPHAN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Cap on local promotion/filesystem failures per refill (skip-set bound, like
+/// the attempts cap): enough to ride out a few locked files, finite enough
+/// that a wedged photos dir cannot make a refill churn candidates forever.
+const MAX_LOCAL_FAILURES: usize = 12;
 const MAX_REJECTED: usize = 512;
 
 /// Entries are keyed by data folder and photo id (one data folder per app; tests use many).
@@ -129,11 +138,14 @@ async fn sweep_stale_parts(photos_dir: &Path) {
 /// when the photo is blacklisted, when a cached row exists and the photo no longer
 /// matches the active filter (album/featured/orientation), when a usable final file
 /// already sits on disk (the kept copy is a duplicate), or when the kept file itself
-/// is unusable (empty/oversized). Kept files with no cache row and no blacklist are
-/// kept: with no row there is nothing to match the filter against, and the file may
-/// be the only copy of its download. Their bytes are additionally counted toward the
-/// cache budget in core's eviction planning, and eviction/clear-cache remove the
-/// kept sibling of every file they delete.
+/// is unusable (empty/oversized — per-FILE: only the bad sibling goes, never its
+/// usable kept siblings; a metadata error is not "empty" and deletes nothing by
+/// itself). Kept files with no cache row are kept while young (the file may be
+/// the only copy of its download, awaiting the retry that inserts its row), but
+/// reconciled once older than [`KEPT_ORPHAN_MAX_AGE`] when the photo is not on
+/// screen (with no row it cannot be a favorite either). Their bytes are
+/// additionally counted toward the cache budget in core's eviction planning, and
+/// eviction/clear-cache remove the kept siblings of every file they delete.
 async fn sweep_kept_files(
     photos_dir: &Path,
     db: &Arc<Mutex<Connection>>,
@@ -141,7 +153,10 @@ async fn sweep_kept_files(
     currently_displayed_ids: &[String],
 ) {
     // Collect candidates first (no DB lock during directory IO).
-    let mut candidates: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+    // Length/modified are `Option`: a metadata error is UNKNOWN, not empty —
+    // conflating the two deleted every kept sibling of the photo.
+    let mut candidates: Vec<(String, std::path::PathBuf, Option<u64>, Option<SystemTime>)> =
+        Vec::new();
     let Ok(mut entries) = tokio::fs::read_dir(photos_dir).await else {
         return;
     };
@@ -155,8 +170,11 @@ async fn sweep_kept_files(
         else {
             continue;
         };
-        let len = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
-        candidates.push((id, entry.path(), len));
+        let (len, modified) = match entry.metadata().await {
+            Ok(m) => (Some(m.len()), m.modified().ok()),
+            Err(_) => (None, None),
+        };
+        candidates.push((id, entry.path(), len, modified));
     }
     if candidates.is_empty() {
         return;
@@ -166,19 +184,30 @@ async fn sweep_kept_files(
         .iter()
         .filter_map(|s| parse_album_slug(s))
         .collect();
-    let delete_ids: HashSet<String> = {
+    let (delete_ids, delete_paths): (HashSet<String>, HashSet<std::path::PathBuf>) = {
         let conn = db.lock();
         let mut delete = HashSet::new();
-        for (id, _, len) in &candidates {
+        let mut delete_paths = HashSet::new();
+        for (id, path, len, modified) in &candidates {
+            // Unusable kept copy (empty/oversized): can never be promoted.
+            // Per-FILE: only this bad sibling goes — a usable alternate kept
+            // copy of the same photo must survive. A metadata error (`None`)
+            // is unknown, not empty: it deletes nothing by itself.
+            if let Some(len) = len {
+                if *len == 0 || *len > MAX_IMAGE_BYTES as u64 {
+                    delete_paths.insert(path.clone());
+                    continue;
+                }
+            }
             if delete.contains(id) {
                 continue;
             }
-            // Unusable kept copy (empty/oversized): can never be promoted.
-            if *len == 0 || *len > MAX_IMAGE_BYTES as u64 {
-                delete.insert(id.clone());
-                continue;
-            }
-            let row = get_cached_photo(&conn, id).ok().flatten();
+            // A DB error is not "no row": keep the file (the per-file rule
+            // above already handled provably unusable copies).
+            let row = match get_cached_photo(&conn, id) {
+                Ok(row) => row,
+                Err(_) => continue,
+            };
             let blacklisted = classify_candidate(
                 &conn,
                 id,
@@ -202,24 +231,39 @@ async fn sweep_kept_files(
                 delete.insert(id.clone());
                 continue;
             }
-            // Filtered out: only decidable when a cached row carries the metadata.
-            if let Some(row) = &row {
-                let filtered_out = (filter.featured_only && !row.featured)
-                    || filter
-                        .required_orientation
-                        .as_deref()
-                        .is_some_and(|req| row.orientation != req)
-                    || (!filter.album_slugs.is_empty()
-                        && !valid_slugs.iter().any(|s| s == &row.album_slug));
-                if filtered_out {
-                    delete.insert(id.clone());
+            match &row {
+                // Filtered out: only decidable when a cached row carries the metadata.
+                Some(row) => {
+                    let filtered_out = (filter.featured_only && !row.featured)
+                        || filter
+                            .required_orientation
+                            .as_deref()
+                            .is_some_and(|req| row.orientation != req)
+                        || (!filter.album_slugs.is_empty()
+                            && !valid_slugs.iter().any(|s| s == &row.album_slug));
+                    if filtered_out {
+                        delete.insert(id.clone());
+                    }
+                }
+                // No row: nothing can match the filter and no favorite flag
+                // exists to protect (favorites live on the row). Reconcile
+                // only past the age bound and only off-screen: a young kept
+                // copy may still be the sole copy awaiting its retry, and an
+                // on-screen photo's kept copy backs what is displayed.
+                None => {
+                    let aged_out = modified
+                        .and_then(|m| SystemTime::now().duration_since(m).ok())
+                        .is_some_and(|age| age > KEPT_ORPHAN_MAX_AGE);
+                    if aged_out && !currently_displayed_ids.contains(id) {
+                        delete.insert(id.clone());
+                    }
                 }
             }
         }
-        delete
+        (delete, delete_paths)
     };
-    for (id, path, _) in &candidates {
-        if delete_ids.contains(id) {
+    for (id, path, _, _) in &candidates {
+        if delete_ids.contains(id) || delete_paths.contains(path) {
             let _ = tokio::fs::remove_file(path).await;
         }
     }
@@ -635,6 +679,15 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 });
             }
             if api_rejections >= MAX_API_REJECTIONS {
+                let unused = unused_count(db, filter)?;
+                return Ok(RefillOutcome::RetryCapReached {
+                    unused_count: unused,
+                });
+            }
+            // Bounded skip-set: local failures stop the refill at the same
+            // order of cap as attempts, instead of churning candidate after
+            // candidate (each a download/promotion attempt) until rounds end.
+            if local_failures >= MAX_LOCAL_FAILURES {
                 let unused = unused_count(db, filter)?;
                 return Ok(RefillOutcome::RetryCapReached {
                     unused_count: unused,
@@ -1114,13 +1167,23 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                             }
                         }
                     }
+                    // Fresh-download failure: the bytes were spent, so charge
+                    // both budgets now (see the rename-failure site below).
+                    if did_download {
+                        *downloads += 1;
+                        if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
+                            tracing::warn!("could not count the photo download: {err}");
+                        }
+                    }
                     return Ok(DownloadStep::LocalFailure);
                 }
             }
         }
         // Commit order: rename into place first, insert the DB row next, and only then evict
-        // and charge the budgets — a failed rename/insert must neither burn a daily download
-        // slot nor cost the user already-cached photos.
+        // and charge the budgets — a failed rename/insert must not cost the user
+        // already-cached photos (no eviction before commit). Fresh-download
+        // bytes ARE charged at the local-failure returns above, though: they
+        // were spent regardless of the local failure.
         if !skip_rename {
             match tokio::fs::rename(&part_path, &final_path).await {
                 Ok(()) => {
@@ -1147,6 +1210,20 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                     );
                     if secured {
                         part_guard.keep();
+                    }
+                    // Fresh-download failure: charge both budgets (refill
+                    // counter + daily record) exactly as on success — the
+                    // network bytes are gone either way, and not charging
+                    // would let repeated local failures blow past
+                    // `max_downloads`/the daily limit. Kept-reuse failures
+                    // (the two earlier LocalFailure returns, where
+                    // `did_download` is false) spend nothing and charge
+                    // nothing; the eventual reuse success charges there.
+                    if did_download {
+                        *downloads += 1;
+                        if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
+                            tracing::warn!("could not count the photo download: {err}");
+                        }
                     }
                     return Ok(DownloadStep::LocalFailure);
                 }
@@ -1306,6 +1383,14 @@ async fn refill_queue_limited<T: PhotoTransport>(
             });
         }
         if api_rejections >= MAX_API_REJECTIONS {
+            return Ok(RefillOutcome::RetryCapReached {
+                unused_count: unused,
+            });
+        }
+        // Same explicit bound as the deck path (attempts already bound this
+        // loop, but the local-failure skip-set gets its own cap value rather
+        // than depending on attempt accounting staying aligned).
+        if local_failures >= MAX_LOCAL_FAILURES {
             return Ok(RefillOutcome::RetryCapReached {
                 unused_count: unused,
             });

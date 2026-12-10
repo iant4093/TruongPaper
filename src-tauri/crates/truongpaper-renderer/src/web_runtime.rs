@@ -35,7 +35,10 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
     // Percent-decode before comparing: `%5f%5fvideo_host%5f%5f.html`, `%2e` dots
     // and encoded separators must not slip a reserved-name request past the
     // predicate (the protocol layer serving it may decode afterwards).
+    // Trim like the VFS `sanitize_virtual_path` (`raw.trim()`): a decoded
+    // path padded with spaces must judge as the bare reserved name.
     let decoded = percent_decode(raw).replace('\\', "/");
+    let decoded = decoded.trim().to_string();
     // A decoded NUL truncates the path at C/NTFS layers (`__video_host__.html%00.png`
     // style smuggling): such a request is never the reserved page.
     if decoded.contains('\0') {
@@ -92,8 +95,12 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
             && digits.bytes().all(|b| b.is_ascii_digit())
             && ext[1..].starts_with("ht")
     };
-    if let Some(rest) = folded.strip_prefix("__vide~") {
-        return digits_then_ht(rest);
+    // Every truncated-stem spelling the VFS resolves to the builtin
+    // (`__VIDE~n`, `__VID~n`, `__VI~n` — mirrors `is_video_host_alias`).
+    for prefix in ["__vide~", "__vid~", "__vi~"] {
+        if let Some(rest) = folded.strip_prefix(prefix) {
+            return digits_then_ht(rest);
+        }
     }
     // NTFS 8.3 hash aliases (`__<4 hex>~<n>.HT…`): Windows also generates a
     // hash-stem short name when the long name cannot be losslessly shortened,

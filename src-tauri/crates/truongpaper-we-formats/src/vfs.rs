@@ -163,9 +163,17 @@ fn is_video_host_alias(folded: &str) -> bool {
     // truncate the cleaned stem differently (`__VIDE~n` first-6, but `__VID~n` /
     // `__VI~n` from shorter-prefix generators), and Windows resolves any of them
     // to the same directory entry when the lookalike file exists on disk.
-    for prefix in ["__vide~", "__vid~", "__vi~"] {
+    for prefix in ["__vide~", "__vid~", "__vi~", "__v~"] {
         if let Some(rest) = folded.strip_prefix(prefix) {
             return digits_then_ht(rest);
+        }
+    }
+    // No-tilde 8.3 truncation: `__VIDEO_.HTM` (the stem truncated to eight
+    // chars `__VIDEO_` and the extension to `HTM`, no `~n` suffix) names the
+    // same directory entry on the generators that produce it.
+    if let Some(ext) = folded.strip_prefix("__video_.") {
+        if ext.starts_with("ht") {
+            return true;
         }
     }
     // NTFS 8.3 hash aliases: Windows also generates `__<4 hex>~<n>.HTM` short names
@@ -586,6 +594,11 @@ impl WeVirtualFileSystem {
                 format!("Rejected path traversal in VFS: {raw}"),
             )
         };
+        // Embedded NUL is rejected outright: it can never appear in a real
+        // VFS entry name, and downstream C-API/open paths truncate at it.
+        if raw.contains('\0') {
+            return Err(rejected());
+        }
         let normalized = raw.trim().replace('\\', "/");
         // A Windows prefix (`C:`) or a rooted path keeps its traversal semantics below:
         // only literal separators at the very start are stripped (existing behavior).
@@ -647,6 +660,7 @@ impl WeVirtualFileSystem {
                     | "LPT9"
             );
             if seg == ".."
+                || seg.contains('\0')
                 || seg.contains(':')
                 || seg.trim().is_empty()
                 || reserved_device
@@ -703,9 +717,16 @@ impl WeVirtualFileSystem {
         if is_reserved_video_host {
             // Look up by the canonical reserved name (an 8.3 alias or folded
             // spelling would not find the builtin under its own spelling).
-            if let Some(bytes) = self.builtin_lookup(RESERVED_VIDEO_HOST_PAGE) {
-                return Ok(VfsAsset::Bytes(bytes));
-            }
+            // Fail closed on a builtin miss: falling through would serve a
+            // wallpaper-supplied loose/pkg file under the reserved name and
+            // shadow the host page.
+            return match self.builtin_lookup(RESERVED_VIDEO_HOST_PAGE) {
+                Some(bytes) => Ok(VfsAsset::Bytes(bytes)),
+                None => Err(Error::new(
+                    ErrorKind::NotFound,
+                    "Reserved video host page unavailable in the built-in layer",
+                )),
+            };
         }
 
         // Layer 1: loose file in the wallpaper directory.

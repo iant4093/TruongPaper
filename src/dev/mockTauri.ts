@@ -507,6 +507,11 @@ export function createMockBackend(
   const photoStatus = (): PhotoStatus => ({
     filterMode,
     featuredOnly: filterMode === 'featured' || (filterMode === 'albums' && featuredOnly),
+    // Raw persisted preference, un-derived from the filter mode (both spellings:
+    // the backend wire name is camelCase, the snake_case alias matches the
+    // backend field name).
+    featuredOnlyPersisted: featuredOnly,
+    featured_only_persisted: featuredOnly,
     unusedQueue: queue.filter(matchesActivePhotoFilter),
     favoritePhotos: [...favorites.values()],
     currentPhotoByMonitor: currentByMonitor,
@@ -543,17 +548,21 @@ export function createMockBackend(
   const retireDisplayPhoto = (monitorId: string) => rememberShownPhoto(currentByMonitor[monitorId] ?? null);
 
   /** Backend `download_budget`: daily limit (`0` = unlimited), but always enough to
-   *  have 3 photos cached. Cached here = queued + on-screen + favorited distinct ids. */
-  const downloadBudget = (): number => {
+   *  have 3 photos cached. Cached counts only photos matching the filter
+   *  (`count_cached_for_filter`: on disk, not blacklisted, filter clause —
+   *  featured/albums scoping here), distinct ids across queued + on-screen +
+   *  favorited + previously-shown pools. Defaults to the active filter; a
+   *  caller-supplied predicate (per-monitor rotation filter) counts its own. */
+  const downloadBudget = (matches: (photo: PhotoItem) => boolean = matchesActivePhotoFilter): number => {
     const perDay = settings.photoDownloadsPerDay ?? 48;
     if (perDay === 0) return Number.POSITIVE_INFINITY;
-    const cached = new Set<string>([
-      ...queue.map((p) => p.id),
-      ...Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
-      ...favorites.keys(),
-      ...shownPool.keys(),
-    ]);
-    return Math.max(perDay - downloadsToday, 3 - cached.size, 0);
+    const cachedById = new Map<string, PhotoItem>();
+    for (const p of queue) cachedById.set(p.id, p);
+    for (const p of Object.values(currentByMonitor)) if (p) cachedById.set(p.id, p);
+    for (const p of favorites.values()) cachedById.set(p.id, p);
+    for (const p of shownPool.values()) cachedById.set(p.id, p);
+    const cached = [...cachedById.values()].filter(matches).length;
+    return Math.max(perDay - downloadsToday, 3 - cached, 0);
   };
 
   /** Refill to the backend target of 5 unused photos *per filter*: with a `matches`
@@ -564,7 +573,7 @@ export function createMockBackend(
     matches?: (photo: PhotoItem) => boolean,
   ) => {
     const queuedCount = () => (matches ? queue.filter(matches).length : queue.length);
-    while (queuedCount() < 5 && downloadBudget() > 0) {
+    while (queuedCount() < 5 && downloadBudget(matches ?? matchesActivePhotoFilter) > 0) {
       // A null override means the active filter matches nothing (e.g. Albums with no
       // album enabled): the backend refill downloads nothing in that case either.
       const overrides = overridesFor ? overridesFor() : {};
@@ -691,11 +700,13 @@ export function createMockBackend(
     historyByAlbum.set(shown.albumSlug, (historyByAlbum.get(shown.albumSlug) ?? 0) + 1);
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
     emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
-    // Background refill once the queue drops to <= 2.
-    if (queue.length <= 2) {
+    // Background refill once the *filtered* unused queue drops to <= 2
+    // (backend `needs_deck_refill` threshold, keyed on the active filter's
+    // unused count, not the raw queue length): top up filtered to 5.
+    if (queue.filter(matchesActivePhotoFilter).length <= 2) {
       isRefilling = true;
       schedule(() => {
-        refillQueue();
+        refillQueue(activePhotoFilterOverrides, matchesActivePhotoFilter);
         isRefilling = false;
         emitEvent('photo-queue://updated', photoStatus());
       }, 800);
@@ -730,6 +741,26 @@ export function createMockBackend(
       counts.set(photo.albumSlug, (counts.get(photo.albumSlug) ?? 0) + 1);
     }
     return counts;
+  };
+
+  /** Backend `reset_exhausted_filter_history` re-queue half: once the history
+   *  rows are deleted (on-screen ids excepted), previously-shown cached photos
+   *  of the reset scope(s) are unused again and return to the queue; the
+   *  shown-pool shrinks to match (on-screen, blacklisted and other albums'
+   *  photos stay put). Evicted photos are gone from the pool, so they cannot
+   *  return — consistent with their files being absent. */
+  const returnShownPoolToQueue = (albumSlug: string | null) => {
+    const displayedIds = new Set(
+      Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
+    );
+    const queuedIds = new Set(queue.map((p) => p.id));
+    for (const photo of [...shownPool.values()]) {
+      if (albumSlug !== null && photo.albumSlug !== albumSlug) continue;
+      if (displayedIds.has(photo.id) || blacklistedIds.has(photo.id) || queuedIds.has(photo.id)) continue;
+      shownPool.delete(photo.id);
+      queue = [...queue, photo];
+      queuedIds.add(photo.id);
+    }
   };
 
   // Mirrors the backend `workshop_id.rs` exactly (via the shared frontend parser):
@@ -951,7 +982,11 @@ export function createMockBackend(
     s.transitionDurationSeconds = Number.isFinite(s.transitionDurationSeconds)
       ? Math.min(3, Math.max(0.3, s.transitionDurationSeconds)) : 1.2;
     if (!['fill', 'fit_blur', 'fit_black', 'stretch'].includes(s.defaultFitMode)) s.defaultFitMode = 'fill';
-    if (!['crossfade', 'smooth_crossfade', 'blur_dissolve', 'liquid_glass', 'liquid_glass_morph'].includes(s.transitionType)) {
+    // Legacy spellings canonicalize (backend `sanitize_settings`): they are
+    // accepted by the renderer parser but never kept as stored values.
+    if (s.transitionType === 'smooth_crossfade') s.transitionType = 'crossfade';
+    else if (s.transitionType === 'liquid_glass_morph') s.transitionType = 'liquid_glass';
+    if (!['crossfade', 'blur_dissolve', 'liquid_glass'].includes(s.transitionType)) {
       s.transitionType = 'liquid_glass';
     }
     if (s.fpsCap !== 'display_native' && ![30, 60, 120].includes(s.fpsCap)) s.fpsCap = 60;
@@ -1001,29 +1036,45 @@ export function createMockBackend(
     return s;
   };
 
-  /** Backend `UniversalAdjustments::sanitized()`: clamp every field to its documented
-   *  range, non-finite/non-number values reset to the field default (missing fields
-   *  take the same defaults via serde). */
+  /** Backend `UniversalAdjustments::sanitized()` over the serde shape: clamp every
+   *  numeric field to its documented range. Serde parity for wrong-typed fields:
+   *  a *present* field with the wrong type (string numbers, non-bool `muted`,
+   *  unknown `fitMode`, null/non-finite numbers) fails deserialization of the
+   *  whole command, so it REJECTS here instead of coercing to a default.
+   *  Missing fields take the serde defaults (which `sanitized()` then clamps). */
   const sanitizeAdjustments = (input: unknown): UniversalAdjustments => {
-    const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
-    const clampOr = (value: unknown, min: number, max: number, fallback: number): number =>
-      (typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback);
-    const fitMode = ['fill', 'fit_blur', 'fit_black', 'stretch'].includes(String(raw.fitMode))
-      ? (raw.fitMode as UniversalAdjustments['fitMode'])
-      : 'fill';
+    const raw = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as Record<string, unknown>;
+    const numericField = (key: string, fallback: number): number => {
+      const value = raw[key];
+      if (value === undefined) return fallback;
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new Error(`Invalid adjustments: ${key} must be a number`);
+      }
+      return value;
+    };
+    const clampOr = (value: number, min: number, max: number): number =>
+      Math.min(max, Math.max(min, value));
+    if (raw.muted !== undefined && typeof raw.muted !== 'boolean') {
+      throw new Error('Invalid adjustments: muted must be a boolean');
+    }
+    const fitModes = ['fill', 'fit_blur', 'fit_black', 'stretch'];
+    if (raw.fitMode !== undefined && !fitModes.includes(raw.fitMode as string)) {
+      throw new Error('Invalid adjustments: unknown fitMode');
+    }
+    const fitMode = (raw.fitMode !== undefined ? raw.fitMode : 'fill') as UniversalAdjustments['fitMode'];
     return {
-      volume: clampOr(raw.volume, 0, 1, 1),
+      volume: clampOr(numericField('volume', 1), 0, 1),
       muted: raw.muted === true,
-      audioSensitivity: clampOr(raw.audioSensitivity, 0, 5, 1),
-      playbackSpeed: clampOr(raw.playbackSpeed, 0.1, 2, 1),
+      audioSensitivity: clampOr(numericField('audioSensitivity', 1), 0, 5),
+      playbackSpeed: clampOr(numericField('playbackSpeed', 1), 0.1, 2),
       fitMode,
-      zoom: clampOr(raw.zoom, 0.5, 2, 1),
-      offsetX: clampOr(raw.offsetX, -1, 1, 0),
-      offsetY: clampOr(raw.offsetY, -1, 1, 0),
-      brightness: clampOr(raw.brightness, -0.5, 0.5, 0),
-      contrast: clampOr(raw.contrast, 0.5, 2, 1),
-      saturation: clampOr(raw.saturation, 0, 2, 1),
-      hueShift: clampOr(raw.hueShift, -Math.PI, Math.PI, 0),
+      zoom: clampOr(numericField('zoom', 1), 0.5, 2),
+      offsetX: clampOr(numericField('offsetX', 0), -1, 1),
+      offsetY: clampOr(numericField('offsetY', 0), -1, 1),
+      brightness: clampOr(numericField('brightness', 0), -0.5, 0.5),
+      contrast: clampOr(numericField('contrast', 1), 0.5, 2),
+      saturation: clampOr(numericField('saturation', 1), 0, 2),
+      hueShift: clampOr(numericField('hueShift', 0), -Math.PI, Math.PI),
     };
   };
 
@@ -1189,31 +1240,32 @@ export function createMockBackend(
       }
       const clamped = Math.min(10 * 1024 * MB, Math.max(100 * MB, bytes));
       settings = { ...settings, maxPhotoCacheBytes: clamped };
-      // Evict over-budget oldest previously-shown non-favorite, non-displayed photos
-      // first (backend plan_cache_eviction order); favorites and on-screen photos are
-      // never evicted. Then emit the new status like the backend command does.
+      // Backend `plan_cache_eviction` (incoming = 0 for a limit change): the
+      // budget counts only NON-favorite cached bytes (favorite bytes never
+      // count, so they can never force an eviction), and the only candidates
+      // are non-favorite, already-shown (in history), non-displayed photos,
+      // oldest `lastShownAt` first. Queued-but-unshown photos are NEVER
+      // evicted, however far over budget the limit drops.
       const displayedIds = new Set(
         Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
       );
-      const poolCandidates = [...shownPool.values()]
-        .filter((p) => !favorites.has(p.id) && !displayedIds.has(p.id) && !blacklistedIds.has(p.id))
-        .sort((a, b) => (a.lastShownAt ?? 0) - (b.lastShownAt ?? 0));
-      for (const photo of poolCandidates) {
-        if (cachedBytes <= clamped) break;
-        shownPool.delete(photo.id);
-        cachedBytes = Math.max(0, cachedBytes - photo.bytes);
+      const evictableById = new Map<string, PhotoItem>();
+      for (const p of queue) if (!favorites.has(p.id) && !blacklistedIds.has(p.id)) evictableById.set(p.id, p);
+      for (const p of shownPool.values()) if (!favorites.has(p.id) && !blacklistedIds.has(p.id)) evictableById.set(p.id, p);
+      for (const p of Object.values(currentByMonitor)) {
+        if (p && !favorites.has(p.id) && !blacklistedIds.has(p.id)) evictableById.set(p.id, p);
       }
-      if (cachedBytes > clamped) {
-        const queueCandidates = queue
+      let bytesToFree = [...evictableById.values()].reduce((sum, p) => sum + p.bytes, 0) - clamped;
+      if (bytesToFree > 0) {
+        const poolCandidates = [...shownPool.values()]
           .filter((p) => !favorites.has(p.id) && !displayedIds.has(p.id) && !blacklistedIds.has(p.id))
-          .sort((a, b) => a.downloadedAt - b.downloadedAt);
-        const evictedIds = new Set<string>();
-        for (const photo of queueCandidates) {
-          if (cachedBytes <= clamped) break;
-          evictedIds.add(photo.id);
+          .sort((a, b) => (a.lastShownAt ?? 0) - (b.lastShownAt ?? 0));
+        for (const photo of poolCandidates) {
+          if (bytesToFree <= 0) break;
+          shownPool.delete(photo.id);
+          bytesToFree -= photo.bytes;
           cachedBytes = Math.max(0, cachedBytes - photo.bytes);
         }
-        if (evictedIds.size > 0) queue = queue.filter((p) => !evictedIds.has(p.id));
       }
       emitEvent('photo-queue://updated', photoStatus());
       return null;
@@ -1237,6 +1289,9 @@ export function createMockBackend(
       if (args.albumSlug === undefined || args.albumSlug === null) {
         historyByAlbum.clear();
         for (const [slug, count] of onScreen) historyByAlbum.set(slug, count);
+        // History rows are gone except on-screen ids: previously-shown cached
+        // photos are unused again and return to the queue (all albums).
+        returnShownPoolToQueue(null);
       } else {
         const slug = parseAlbumSlug(String(args.albumSlug));
         if (!slug) {
@@ -1246,6 +1301,7 @@ export function createMockBackend(
         const keep = onScreen.get(slug) ?? 0;
         if (keep > 0) historyByAlbum.set(slug, keep);
         else historyByAlbum.delete(slug);
+        returnShownPoolToQueue(slug);
       }
       runAwaitedActiveFilterRefill();
       return null;
@@ -1618,8 +1674,10 @@ export function createMockBackend(
       return null;
     },
     monitor_update_adjustments: (args) => {
-      const w = findWallpaper(args.wallpaperId);
+      // Serde deserializes the adjustments argument before the command body
+      // runs, so a wrong-typed field rejects before the wallpaper lookup.
       const adjustments = sanitizeAdjustments(args.adjustments);
+      const w = findWallpaper(args.wallpaperId);
       wallpapers = wallpapers.map((x) => (x === w ? { ...x, adjustments } : x));
       return null;
     },
@@ -1736,30 +1794,58 @@ export function createMockBackend(
       // Workshop item id ≤512 chars (checked in that order).
       const trimmedPlaylistId = String(input.playlistId ?? '').trim();
       if ([...trimmedPlaylistId].length > 512) throw new Error('Playlist id is too long');
+      // Serde parity (backend `Playlist`/`PlaylistItem`/`PlaylistMode` shapes):
+      // unknown item kinds, bogus modes and fractional/string/negative
+      // intervals fail deserialization — reject instead of coercing. A
+      // missing `items`/`mode`/`intervalSeconds` still takes its serde default.
+      if (input.items !== undefined && !Array.isArray(input.items)) {
+        throw new Error('Playlist items must be an array');
+      }
       const rawItems = Array.isArray(input.items) ? input.items : [];
       if (rawItems.length > 1000) throw new Error(`Playlist has too many items (${rawItems.length} > 1000)`);
       const items = rawItems.map((item) => {
+        if (!item || typeof item !== 'object') throw new Error('Playlist items must be objects');
         if (item.kind === 'workshop') {
-          const wallpaperId = String(item.wallpaperId ?? '').trim();
+          if (typeof item.wallpaperId !== 'string') throw new Error('Playlist Workshop items need a wallpaper id');
+          const wallpaperId = item.wallpaperId.trim();
           if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
           if ([...wallpaperId].length > 512) throw new Error('Playlist item id is too long');
           return { kind: 'workshop' as const, wallpaperId };
         }
-        return { kind: 'photo_api_draw' as const };
+        if (item.kind === 'photo_api_draw') {
+          return { kind: 'photo_api_draw' as const };
+        }
+        throw new Error(`Unknown playlist item kind: ${String((item as { kind?: unknown }).kind)}`);
       });
       if (items.length === 0) throw new Error('Playlist must contain at least one item');
+      if (input.mode !== undefined && !['photos_only', 'workshop_only', 'mixed'].includes(input.mode)) {
+        throw new Error(`Unknown playlist mode: ${String(input.mode)}`);
+      }
       const mode = input.mode ?? 'mixed';
       const allowed = items.some((item) =>
         !(mode === 'photos_only' && item.kind === 'workshop') && !(mode === 'workshop_only' && item.kind === 'photo_api_draw'));
       if (!allowed) throw new Error('Playlist has no items its mode allows');
-      const rawInterval = Number(input.intervalSeconds ?? 900);
-      const intervalSeconds = rawInterval === 0 ? 0 : Math.min(86400, Math.max(10, rawInterval));
+      const rawInterval = input.intervalSeconds;
+      if (rawInterval !== undefined
+        && (typeof rawInterval !== 'number' || !Number.isFinite(rawInterval)
+          || !Number.isInteger(rawInterval) || rawInterval < 0 || rawInterval >= 2 ** 64)) {
+        throw new Error('Playlist intervalSeconds must be a non-negative integer');
+      }
+      const intervalSeconds = rawInterval === undefined || rawInterval === 0 ? (rawInterval === 0 ? 0 : 900)
+        : Math.min(86400, Math.max(10, rawInterval));
       let transition = input.transition;
       if (transition) {
+        // Backend alias mapping (`IpcTransitionType::from_setting`): legacy
+        // spellings canonicalize; unknown types fall back to liquid_glass.
+        const alias: Record<string, TransitionType> = {
+          smooth_crossfade: 'crossfade',
+          liquid_glass_morph: 'liquid_glass',
+        };
         const types = ['crossfade', 'blur_dissolve', 'liquid_glass'];
+        const mappedType = alias[String(transition.type)] ?? transition.type;
         const duration = Number(transition.durationSeconds);
         transition = {
-          type: (types.includes(transition.type) ? transition.type : 'liquid_glass') as TransitionType,
+          type: (types.includes(mappedType) ? mappedType : 'liquid_glass') as TransitionType,
           durationSeconds: Number.isFinite(duration) ? Math.min(3, Math.max(0.3, duration)) : 1.2,
         };
       }
@@ -1864,7 +1950,10 @@ export function createMockBackend(
       // Trust is recorded only bound to the reviewed fingerprint (backend verifies
       // atomically), and the expectation is required: a missing or blank one fails
       // closed exactly like a mismatched one, never silently trusted.
-      const expected = typeof args.expectedFingerprint === 'string' ? args.expectedFingerprint.trim() : '';
+      // Rust `trim()` (Unicode White_Space: U+0085 trims, U+FEFF does not),
+      // not JS trim — a NEL-padded reviewed fingerprint must match, a
+      // FEFF-padded one must not.
+      const expected = typeof args.expectedFingerprint === 'string' ? rustTrim(args.expectedFingerprint) : '';
       if (!expected) throw new Error('Missing expected executable fingerprint');
       // Same exe lookup as the fingerprint command, after the blank checks.
       const wallpaper = applicationWallpaperFor(id);

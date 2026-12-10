@@ -13,10 +13,18 @@ pub const MAX_TEXT_BITMAP_DIMENSION: u32 = 4096;
 /// 16.7 Mpx on every text layer; the aggregate cap scales oversized boxes down.
 pub const MAX_TEXT_BITMAP_PIXELS: u64 = 4096 * 4096;
 
-/// Scales `(width, height)` down proportionally until the area fits
-/// [`MAX_TEXT_BITMAP_PIXELS`] (never below 1x1).
+/// Scales `(width, height)` down proportionally until both the per-side cap
+/// ([`MAX_TEXT_BITMAP_DIMENSION`]) and the area fit
+/// ([`MAX_TEXT_BITMAP_PIXELS`], never below 1x1). The area cap alone let a
+/// `100000 x 10` box through at full width.
 fn cap_bitmap_dims(width: u32, height: u32) -> (u32, u32) {
     let (mut w, mut h) = (width.max(1) as u64, height.max(1) as u64);
+    let max_side = w.max(h);
+    if max_side > MAX_TEXT_BITMAP_DIMENSION as u64 {
+        let side_scale = MAX_TEXT_BITMAP_DIMENSION as f64 / max_side as f64;
+        w = ((w as f64 * side_scale).floor() as u64).max(1);
+        h = ((h as f64 * side_scale).floor() as u64).max(1);
+    }
     if w * h <= MAX_TEXT_BITMAP_PIXELS {
         return (w as u32, h as u32);
     }
@@ -1124,6 +1132,9 @@ mod tests {
     #[test]
     fn bitmap_dims_respect_the_aggregate_area_cap() {
         assert_eq!(cap_bitmap_dims(8192, 8192), (4096, 4096));
+        // The per-side cap applies proportionally even when the area fits.
+        let (w, h) = cap_bitmap_dims(100_000, 10);
+        assert!(w <= 4096 && h >= 1, "{w}x{h}");
         let (w, h) = cap_bitmap_dims(8192, 1024);
         assert!(u64::from(w) * u64::from(h) <= MAX_TEXT_BITMAP_PIXELS);
         let bmp = TextBitmap::blank(16384, 16384);

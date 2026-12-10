@@ -556,9 +556,29 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
     let (icon_w, icon_h) = match tray_rect.size {
         tauri::Size::Physical(s) => (s.width as f64, s.height as f64),
         tauri::Size::Logical(l) => {
-            // Convert with the scale of the display the (physical) icon center is on, if
+            // Convert with the scale of the display the icon *center* is on, if
             // any; the monitor lookup below then selects that same display.
-            let center_scale = physical_monitor_for_point(&monitors, icon_x, icon_y)
+            // The top-left can sit on a neighbouring display (or off every
+            // display) for an icon straddling a boundary, so the lookup point
+            // is the center: for a logical position that is the logical
+            // center converted scale-consistently, otherwise the physical
+            // top-left plus half the (fallback-scaled) logical size.
+            let (center_x, center_y) = match &tray_rect.position {
+                Position::Logical(lp) => logical_point_to_physical(
+                    lp.x + l.width / 2.0,
+                    lp.y + l.height / 2.0,
+                    &monitors,
+                )
+                .unwrap_or((
+                    icon_x + l.width * fallback_scale / 2.0,
+                    icon_y + l.height * fallback_scale / 2.0,
+                )),
+                Position::Physical(pp) => (
+                    pp.x as f64 + l.width * fallback_scale / 2.0,
+                    pp.y as f64 + l.height * fallback_scale / 2.0,
+                ),
+            };
+            let center_scale = physical_monitor_for_point(&monitors, center_x, center_y)
                 .map(|m| m.scale)
                 .unwrap_or(fallback_scale);
             (l.width * center_scale, l.height * center_scale)

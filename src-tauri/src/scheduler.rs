@@ -228,6 +228,13 @@ pub struct PlannedRotation {
     /// Global manual-rotation generation (notes with no specific monitor, i.e.
     /// `photo_rotate_next` for every Photo API monitor), stamped likewise.
     pub manual_global_generation: u64,
+    /// Playlist edit revision (see `PLAYLIST_REVISION`) stamped at emission for
+    /// `ShowPlaylistItem` plans from the tick's playlist snapshot (`0` = unstamped
+    /// or not a playlist-item plan). `execute_plan` drops the plan when the
+    /// revision has moved since emission: the playlist was edited after the
+    /// snapshot this plan was derived from, so its index/item may no longer be
+    /// the slot the user now has configured.
+    pub playlist_revision: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -495,6 +502,24 @@ impl RotationScheduler {
         wake_generation: u64,
         clone_photos: bool,
     ) -> Vec<PlannedRotation> {
+        self.plan_inner(now, monitors, wake_generation, clone_photos, None, None)
+    }
+
+    /// [`Self::plan`] with the tick's drain-time stamps: `manual_snapshot` is
+    /// taken atomically with the `MANUAL_NOTES` drain in `run_tick` (before the
+    /// notes reach `self.manual`), and `playlist_revision` is the revision of
+    /// the playlist snapshot `monitors` was built from. Direct `plan` callers
+    /// (tests) pass `None` and get the live generations / current revision
+    /// sampled at the batch take below. See [`take_manual_notes_with_snapshot`].
+    fn plan_inner(
+        &mut self,
+        now: Instant,
+        monitors: &[MonitorTick],
+        wake_generation: u64,
+        clone_photos: bool,
+        manual_snapshot: Option<ManualGenerationsSnapshot>,
+        playlist_revision: Option<u64>,
+    ) -> Vec<PlannedRotation> {
         if !self.launched && monitors.is_empty() {
             // The monitor list is not known yet: keep "Rotate on App Launch" for the first
             // tick that sees a display.
@@ -504,19 +529,27 @@ impl RotationScheduler {
         let woke = std::mem::replace(&mut self.wake_generation, wake_generation) != wake_generation;
         let manual = std::mem::take(&mut self.manual);
         let forced = std::mem::take(&mut self.forced);
-        // Generation snapshot for this tick's plan stamps, taken with the note
-        // batch above — not at emission below. A manual rotation landing
-        // during this (long) `plan` bumps the live generations after the
-        // snapshot was taken, so plans emitted here keep the pre-manual stamp
-        // and `execute_plan` drops them as superseded. Stamping from the live
-        // generations at emission would fold that bump into the stamp and let
-        // the plan overwrite the manual action. Notes landing before the
-        // take are in the batch (applied below) and already bumped, so their
-        // stamp is correctly post-manual.
-        let manual_generations_snapshot = {
-            let generations = MANUAL_GENERATIONS.lock();
-            (generations.per_monitor.clone(), generations.global)
-        };
+        // Generation snapshot for this tick's plan stamps — not sampled live
+        // here in production: `run_tick` passes the snapshot taken atomically
+        // with its `MANUAL_NOTES` drain (`take_manual_notes_with_snapshot`),
+        // before draining. A manual rotation landing after that drain (or
+        // during this long `plan`) bumps the live generations after the
+        // snapshot, so plans emitted here keep the pre-manual stamp and
+        // `execute_plan` drops them as superseded. Sampling the live
+        // generations at the batch take below (the `None` fallback for direct
+        // callers) would fold a bump that landed after the drain — whose note
+        // is not in this tick's batch — into the stamp and let the plan
+        // overwrite the manual action. Notes in the drained batch already
+        // bumped before the snapshot, so their stamp is correctly post-manual.
+        let manual_generations_snapshot =
+            manual_snapshot.unwrap_or_else(current_manual_generations_snapshot);
+        // Playlist revision stamped onto `ShowPlaylistItem` plans: the tick
+        // passes the revision of the snapshot `monitors` was built from, so an
+        // edit landing after that snapshot (including during the playable-hash
+        // awaits before `plan`) moves the live counter and `execute_plan`
+        // drops the stale plan. The fallback samples the live counter for
+        // direct callers.
+        let stamped_playlist_revision = playlist_revision.unwrap_or_else(current_playlist_revision);
         for (id, schedule) in &mut self.monitors {
             if !monitors.iter().any(|m| &m.monitor_id == id) {
                 schedule.restore_pending = true;
@@ -782,6 +815,7 @@ impl RotationScheduler {
                     seq: 0,
                     manual_generation: 0,
                     manual_global_generation: 0,
+                    playlist_revision: 0,
                 });
                 if forced.iter().any(|(id, _)| id == &m.monitor_id) {
                     for entry in forced.iter().filter(|(id, _)| id == &m.monitor_id) {
@@ -827,6 +861,7 @@ impl RotationScheduler {
                         seq: 0,
                         manual_generation: 0,
                         manual_global_generation: 0,
+                        playlist_revision: 0,
                     });
                 }
                 continue;
@@ -870,6 +905,7 @@ impl RotationScheduler {
                     seq: 0,
                     manual_generation: 0,
                     manual_global_generation: 0,
+                    playlist_revision: 0,
                 });
             }
         }
@@ -1071,15 +1107,24 @@ impl RotationScheduler {
             let monitor_id = out[i].monitor_id.clone();
             let (manual_generation, manual_global_generation) = (
                 manual_generations_snapshot
-                    .0
+                    .per_monitor
                     .get(&monitor_id)
                     .copied()
                     .unwrap_or(0),
-                manual_generations_snapshot.1,
+                manual_generations_snapshot.global,
             );
             out[i].seq = seq;
             out[i].manual_generation = manual_generation;
             out[i].manual_global_generation = manual_global_generation;
+            // Stamp the playlist snapshot revision on playlist-item plans
+            // (fresh and revalidated retries alike — both were derived from
+            // this tick's snapshot, so the tick's revision is theirs).
+            out[i].playlist_revision =
+                if matches!(out[i].action, RotationAction::ShowPlaylistItem { .. }) {
+                    stamped_playlist_revision
+                } else {
+                    0
+                };
             self.latest_seq.insert(monitor_id, seq);
         }
         // Mirror the live schedules for `controls::forced_next_can_advance`,
@@ -1353,6 +1398,31 @@ static MANUAL_GENERATIONS: Mutex<ManualGenerations> = parking_lot::const_mutex(M
     global: 0,
 });
 
+/// Point-in-time copy of [`MANUAL_GENERATIONS`], stamped onto a tick's plans.
+/// Taken atomically with the tick's manual-note drain (see
+/// [`take_manual_notes_with_snapshot`]): every bump included in the snapshot has
+/// its note in the drained batch, and every note in the batch has its bump in
+/// the snapshot. A bump landing after the snapshot is in neither, so the plans
+/// stamped from it keep the pre-manual generation and `execute_plan` (and the
+/// cloned draw) drop them as superseded instead of overwriting the manual
+/// action whose note drained a tick later.
+#[derive(Debug, Clone)]
+struct ManualGenerationsSnapshot {
+    per_monitor: std::collections::BTreeMap<String, u64>,
+    global: u64,
+}
+
+fn manual_generations_snapshot(generations: &ManualGenerations) -> ManualGenerationsSnapshot {
+    ManualGenerationsSnapshot {
+        per_monitor: generations.per_monitor.clone(),
+        global: generations.global,
+    }
+}
+
+fn current_manual_generations_snapshot() -> ManualGenerationsSnapshot {
+    manual_generations_snapshot(&MANUAL_GENERATIONS.lock())
+}
+
 fn manual_generations_for(monitor_id: &str) -> (u64, u64) {
     let generations = MANUAL_GENERATIONS.lock();
     (
@@ -1412,6 +1482,19 @@ fn application_playable_cache_hit(
 /// already computed instead of re-hashing the executable for its Next
 /// simulation.
 pub(crate) fn cached_workshop_playable(state: &AppState, wallpaper_id: &str) -> Option<bool> {
+    let identity = application_identity_for(state, wallpaper_id)?;
+    let cache = APPLICATION_PLAYABLE_CACHE.lock();
+    cache
+        .get(wallpaper_id)
+        .and_then(|entry| application_playable_cache_hit(entry, &identity, Instant::now()))
+}
+
+/// Executable identity for an Application workshop item (`None` for every
+/// other wallpaper type or an unresolvable executable — i.e. "do not cache").
+fn application_identity_for(
+    state: &AppState,
+    wallpaper_id: &str,
+) -> Option<ApplicationExeIdentity> {
     let (wallpaper_type, install_dir) = {
         let conn = state.db.lock();
         crate::db::get_wallpaper(&conn, wallpaper_id)
@@ -1422,11 +1505,47 @@ pub(crate) fn cached_workshop_playable(state: &AppState, wallpaper_id: &str) -> 
     if wallpaper_type != "application" {
         return None;
     }
-    let identity = application_exe_identity(&install_dir)?;
-    let cache = APPLICATION_PLAYABLE_CACHE.lock();
-    cache
-        .get(wallpaper_id)
-        .and_then(|entry| application_playable_cache_hit(entry, &identity, Instant::now()))
+    application_exe_identity(&install_dir)
+}
+
+/// Stores a fresh (hashing) verdict in [`APPLICATION_PLAYABLE_CACHE`], bounded
+/// like the tick's own inserts, stamped at insert time.
+fn store_application_playable_verdict(
+    wallpaper_id: &str,
+    identity: ApplicationExeIdentity,
+    playable: bool,
+) {
+    let mut cache = APPLICATION_PLAYABLE_CACHE.lock();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.insert(
+        wallpaper_id.to_string(),
+        ApplicationPlayableEntry {
+            playable,
+            identity,
+            checked_at: Instant::now(),
+        },
+    );
+}
+
+/// Playability verdict for a workshop item for callers outside the tick
+/// (`controls` Next simulation): a fresh cache entry is reused; on a miss the
+/// (hashing) check runs once and its verdict is stored back into
+/// [`APPLICATION_PLAYABLE_CACHE`] — under the identity resolved *before* the
+/// check, so an executable replaced mid-check cannot inherit the verdict — so
+/// the following simulation step and the next tick do not re-hash the same
+/// executable within the TTL.
+pub(crate) async fn workshop_playable_verdict(state: &AppState, wallpaper_id: &str) -> bool {
+    if let Some(verdict) = cached_workshop_playable(state, wallpaper_id) {
+        return verdict;
+    }
+    let identity = application_identity_for(state, wallpaper_id);
+    let verdict = crate::commands::monitor::workshop_playable_async(state, wallpaper_id).await;
+    if let Some(identity) = identity {
+        store_application_playable_verdict(wallpaper_id, identity, verdict);
+    }
+    verdict
 }
 
 /// Identity of the executable an Application wallpaper would run, from its library
@@ -1506,21 +1625,10 @@ async fn playable_workshop_ids(
                     None => {
                         let verdict =
                             crate::commands::monitor::workshop_playable_async(state, id).await;
-                        let mut cache = APPLICATION_PLAYABLE_CACHE.lock();
-                        if cache.len() >= 512 {
-                            cache.clear();
-                        }
-                        cache.insert(
-                            id.clone(),
-                            ApplicationPlayableEntry {
-                                playable: verdict,
-                                identity: identity.clone(),
-                                // Stamp at insert: the hashing check above may
-                                // have taken seconds, and backdating would
-                                // shorten this entry's TTL.
-                                checked_at: Instant::now(),
-                            },
-                        );
+                        // Stamp at insert (inside the helper): the hashing
+                        // check above may have taken seconds, and backdating
+                        // would shorten this entry's TTL.
+                        store_application_playable_verdict(id, identity.clone(), verdict);
                         verdict
                     }
                 }
@@ -1536,6 +1644,29 @@ async fn playable_workshop_ids(
 
 static REPLAN: AtomicBool = AtomicBool::new(true);
 static PLAYLIST_CACHE: Mutex<Option<Arc<Vec<Playlist>>>> = parking_lot::const_mutex(None);
+/// Monotonic playlist-edit counter, bumped by [`invalidate_playlist_cache`]
+/// (under the `PLAYLIST_CACHE` lock, before the cache is cleared) on every write
+/// to the `playlists` table. `1`-based so `0` stays the unstamped sentinel on
+/// [`PlannedRotation::playlist_revision`]. A tick reads the revision under the
+/// cache lock together with the cached snapshot it plans from
+/// ([`cached_playlists_and_revision`]), so the stamped pair always coexisted:
+/// an edit invalidating after the read bumps the counter and a plan stamped
+/// from the older snapshot is dropped at execute instead of showing an item
+/// the edited playlist no longer has at that index.
+static PLAYLIST_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn current_playlist_revision() -> u64 {
+    PLAYLIST_REVISION.load(Ordering::Relaxed)
+}
+
+fn playlist_revision_current(plan: &PlannedRotation) -> bool {
+    match &plan.action {
+        RotationAction::ShowPlaylistItem { .. } => {
+            plan.playlist_revision == 0 || plan.playlist_revision == current_playlist_revision()
+        }
+        _ => true,
+    }
+}
 /// Set by [`stop`] (updater shutdown): the loop exits on its next tick and the
 /// supervisor treats that clean return as final (no restart), so no timer-driven
 /// rotation can respawn wallpaper hosts while the installer overwrites the binary.
@@ -1565,37 +1696,79 @@ pub fn request_replan() {
 }
 
 /// Drops the cached playlists; call after any write to the `playlists` table.
+/// Bumps [`PLAYLIST_REVISION`] under the cache lock *before* clearing it, so a
+/// tick that already took the old snapshot+revision pair observes the bump and
+/// drops its now-stale plans at execute (see [`playlist_revision_current`]).
 pub fn invalidate_playlist_cache() {
-    *PLAYLIST_CACHE.lock() = None;
+    {
+        let mut cache = PLAYLIST_CACHE.lock();
+        // Skip the `0` sentinel on wrap, like `next_plan_seq`.
+        loop {
+            let next = PLAYLIST_REVISION
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1);
+            if next != 0 {
+                break;
+            }
+        }
+        *cache = None;
+    }
     request_replan();
 }
 
 /// Playlists parsed once and kept until [`invalidate_playlist_cache`].
 pub(crate) fn cached_playlists(conn: &rusqlite::Connection) -> Result<Arc<Vec<Playlist>>, String> {
-    if let Some(cached) = PLAYLIST_CACHE.lock().as_ref() {
-        return Ok(cached.clone());
+    Ok(cached_playlists_and_revision(conn)?.0)
+}
+
+/// [`cached_playlists`] plus the [`PLAYLIST_REVISION`] that snapshot belongs to,
+/// read under the cache lock so the pair coexisted (invalidations bump under
+/// the same lock): plans stamped with the returned revision are exactly the
+/// ones derived from the returned playlists.
+pub(crate) fn cached_playlists_and_revision(
+    conn: &rusqlite::Connection,
+) -> Result<(Arc<Vec<Playlist>>, u64), String> {
+    // Hold the cache lock across the refill read: an invalidation landing
+    // between the DB read and the store would otherwise pair the stale
+    // snapshot with the post-edit revision and defeat the execute-time check.
+    // Callers already hold the DB lock, matching the lock order everywhere
+    // (writers invalidate only after releasing it).
+    let mut cache = PLAYLIST_CACHE.lock();
+    if let Some(cached) = cache.as_ref() {
+        return Ok((cached.clone(), current_playlist_revision()));
     }
     let fresh = Arc::new(crate::db::list_playlists(conn)?);
-    *PLAYLIST_CACHE.lock() = Some(fresh.clone());
-    Ok(fresh)
+    *cache = Some(fresh.clone());
+    Ok((fresh, current_playlist_revision()))
 }
 
 static MANUAL_NOTES: parking_lot::Mutex<Vec<ManualNote>> = parking_lot::const_mutex(Vec::new());
 
 /// Called by IPC commands after a user-initiated rotation / apply so the scheduler restarts the
 /// monitor's timer instead of rotating again right away.
+///
+/// Caller lock contract: call while holding the monitor's apply lock
+/// (`commands::monitor::lock_monitor_apply`; for a global `None` note, the apply
+/// locks of every targeted Photo API monitor, as `rotate_photo_next` holds them)
+/// and *before* releasing it. The generation bump below must happen under that
+/// lock: scheduled draws/plans recheck the generation under the same lock, so a
+/// bump that lands only after the lock is released races a draw that acquires
+/// the lock, rechecks (still pre-bump), and overwrites the manual action.
+///
+/// The bump and the queue push are atomic with respect to the tick's drain
+/// snapshot (lock order `MANUAL_GENERATIONS` -> `MANUAL_NOTES`, used here and
+/// in [`take_manual_notes_with_snapshot`]): a tick either drains both the bump
+/// and its note (plans stamped post-manual, note applied that tick) or neither
+/// (plans keep the pre-manual stamp and are dropped at execute when the bump
+/// lands). No path may lock `MANUAL_NOTES` and then `MANUAL_GENERATIONS`.
 pub fn note_manual_rotation(monitor_id: Option<&str>, restart_playlist: bool) {
-    // Bump the generation(s) first: a plan emitted before this note but executing
-    // after it must be dropped as superseded (see `manual_generation_current`).
-    {
-        let mut generations = MANUAL_GENERATIONS.lock();
-        match monitor_id {
-            Some(id) => {
-                *generations.per_monitor.entry(id.to_string()).or_insert(0) += 1;
-            }
-            None => {
-                generations.global += 1;
-            }
+    let mut generations = MANUAL_GENERATIONS.lock();
+    match monitor_id {
+        Some(id) => {
+            *generations.per_monitor.entry(id.to_string()).or_insert(0) += 1;
+        }
+        None => {
+            generations.global += 1;
         }
     }
     let mut notes = MANUAL_NOTES.lock();
@@ -1606,7 +1779,20 @@ pub fn note_manual_rotation(monitor_id: Option<&str>, restart_playlist: bool) {
         monitor_id: monitor_id.map(str::to_string),
         restart_playlist,
     });
+    drop(notes);
+    drop(generations);
     request_replan();
+}
+
+/// Whether a playlist-restarting manual note for `monitor_id` is queued in
+/// [`MANUAL_NOTES`] but not yet drained by a tick. `controls` consults this so
+/// its forced-Next simulation applies the pending reset to the first item even
+/// before the tick (and its live mirror) has consumed the note.
+pub fn queued_playlist_restart_pending(monitor_id: &str) -> bool {
+    MANUAL_NOTES
+        .lock()
+        .iter()
+        .any(|note| note.restart_playlist && note.monitor_id.as_deref() == Some(monitor_id))
 }
 
 /// Queued forced-Next presses with the instant each was requested, so the
@@ -1628,8 +1814,27 @@ fn take_forced_next() -> Vec<(String, Instant)> {
     std::mem::take(&mut *FORCED_NEXT.lock())
 }
 
+#[cfg(test)]
 fn take_manual_notes() -> Vec<ManualNote> {
     std::mem::take(&mut *MANUAL_NOTES.lock())
+}
+
+/// Atomically drains [`MANUAL_NOTES`] together with the
+/// [`ManualGenerationsSnapshot`] stamped onto this tick's plans (lock order
+/// `MANUAL_GENERATIONS` -> `MANUAL_NOTES`, matching [`note_manual_rotation`]).
+/// The tick must stamp from this snapshot, taken *before* the drain hands the
+/// notes to the scheduler — never from the live generations sampled later in
+/// `plan`: a manual bump landing after the drain is absent from both the
+/// snapshot and the batch, so this tick's plans keep the pre-manual stamp and
+/// are dropped at execute; sampling live generations at emission would fold
+/// that bump into the stamp and let the plans overwrite the manual action
+/// whose note only drains next tick.
+fn take_manual_notes_with_snapshot() -> (Vec<ManualNote>, ManualGenerationsSnapshot) {
+    let generations = MANUAL_GENERATIONS.lock();
+    let snapshot = manual_generations_snapshot(&generations);
+    let notes = std::mem::take(&mut *MANUAL_NOTES.lock());
+    drop(generations);
+    (notes, snapshot)
 }
 
 static DISCONNECTED: parking_lot::Mutex<Vec<String>> = parking_lot::const_mutex(Vec::new());
@@ -1790,15 +1995,18 @@ async fn run_tick(
     let snapshot = {
         let conn = state.db.lock();
         crate::db::monitor_sources(&conn).and_then(|assigned| {
-            let playlists = cached_playlists(&conn)?;
+            // Snapshot + its playlist revision, read together under the cache
+            // lock: plans derived from `playlists` stamp this revision, so an
+            // edit invalidating after this read drops them at execute.
+            let (playlists, playlist_revision) = cached_playlists_and_revision(&conn)?;
             let clone = truongpaper_core::get_setting::<String>(&conn, SETTING_MULTI_MONITOR_MODE)
                 .ok()
                 .flatten()
                 .is_some_and(|m| m == "clone");
-            Ok((assigned, playlists, clone))
+            Ok((assigned, playlists, playlist_revision, clone))
         })
     };
-    let (assigned, playlists, clone_photos) = match snapshot {
+    let (assigned, playlists, playlist_revision, clone_photos) = match snapshot {
         Ok(s) => s,
         Err(err) => {
             tracing::warn!("rotation scheduler: cannot read monitor sources: {err}");
@@ -1819,7 +2027,13 @@ async fn run_tick(
     let monitors = build_monitor_ticks(live, &assigned, &playlists, settings_interval, |id| {
         !suspended && state.host.monitor_should_render(id)
     });
-    for note in take_manual_notes() {
+    // Drain + generation snapshot atomically, *before* handing the notes to
+    // the scheduler: plans stamp from this snapshot, so a manual bump landing
+    // after the drain is excluded from both (see
+    // `take_manual_notes_with_snapshot`) instead of being folded into the
+    // stamp at plan emission.
+    let (manual_notes, manual_snapshot) = take_manual_notes_with_snapshot();
+    for note in manual_notes {
         scheduler.note_manual(note);
     }
     for id in take_disconnected() {
@@ -1831,11 +2045,13 @@ async fn run_tick(
     for (plan, outcome) in take_detached_outcomes() {
         note_outcome(scheduler, plan, outcome, Instant::now());
     }
-    let plans = scheduler.plan(
+    let plans = scheduler.plan_inner(
         Instant::now(),
         &monitors,
         crate::power::wake_generation(),
         clone_photos,
+        Some(manual_snapshot),
+        Some(playlist_revision),
     );
     // The launch rotation is committed once its plans are chosen, *before* positions
     // are persisted and plans executed: storing the flag only after the tick meant a
@@ -1999,11 +2215,23 @@ async fn execute(
                 // draw (mirroring `run_plan_with_timeout`/`execute_plan`):
                 // the pre-spawn check above cannot see a manual rotation
                 // that lands while this task waits for the lock — the manual
-                // action itself takes the same lock, so holding it here
+                // action itself takes the same lock and (per
+                // `note_manual_rotation`'s caller contract) bumps its
+                // generation before releasing it, so holding the lock here
                 // means no manual action can slip between the recheck and
-                // the draw. `Ok(None)` = skipped as superseded (default
-                // outcome, like the pre-spawn skip).
-                let _apply = lock_monitor_apply(&monitor_id).await;
+                // the draw. The wait is bounded like plan execution
+                // (`lock_within`, [`LOCK_WAIT_TIMEOUT`]): a monitor stuck in
+                // a long manual apply must not park this draw task forever
+                // (the detached watcher would wait with it). Timeout =
+                // skipped, default outcome, like the pre-spawn skip.
+                // `Ok(None)` = skipped as superseded/timed out.
+                let Some(_apply) = lock_within(&monitor_id, LOCK_WAIT_TIMEOUT).await else {
+                    tracing::debug!(
+                        "rotation scheduler: {} stayed busy for {LOCK_WAIT_TIMEOUT:?}; cloned draw skipped for this monitor",
+                        draw_plan.monitor_id
+                    );
+                    return Ok(None);
+                };
                 if !manual_generation_current(&draw_plan) {
                     tracing::debug!(
                         "rotation scheduler: manual rotation superseded the planned cloned photo draw for {}; draw skipped for this monitor",
@@ -2272,6 +2500,17 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
         );
         return PlanOutcome::default();
     }
+    // The playlist was edited after this plan's snapshot (its revision moved):
+    // the planned index/item may no longer be the slot the edited playlist has
+    // there, and the source/generation checks above cannot see the edit (the
+    // source still names the same playlist). Drop it; the next tick replans
+    // from the edited playlist.
+    if !playlist_revision_current(&p) {
+        tracing::debug!(
+            "rotation scheduler: playlist edited since {id}'s rotation was planned; rotation dropped"
+        );
+        return PlanOutcome::default();
+    }
     if stopped() {
         return PlanOutcome::default();
     }
@@ -2392,6 +2631,7 @@ mod tests {
             seq: 0,
             manual_generation: 0,
             manual_global_generation: 0,
+            playlist_revision: 0,
         }
     }
 
@@ -3551,6 +3791,75 @@ mod tests {
             "a per-monitor manual note supersedes any plan for that monitor"
         );
         let _ = take_manual_notes();
+    }
+
+    #[test]
+    fn playlist_revision_stamps_item_plans_and_invalidate_stales_them() {
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b")]);
+        let ticks = [playlist_tick("REV-MON", &p)];
+        let mut s = RotationScheduler::new(0);
+        let plans = s.plan(t0, &ticks, 0, false);
+        assert_eq!(plans.len(), 1);
+        assert!(
+            matches!(plans[0].action, RotationAction::ShowPlaylistItem { .. }),
+            "{plans:?}"
+        );
+        assert_ne!(
+            plans[0].playlist_revision, 0,
+            "item plan is revision-stamped"
+        );
+        assert!(playlist_revision_current(&plans[0]));
+        // A playlist edit (invalidation) after emission stales the plan even
+        // though the source and manual generations are unchanged.
+        invalidate_playlist_cache();
+        assert!(
+            !playlist_revision_current(&plans[0]),
+            "edit after emission must stale the stamped plan"
+        );
+        // A fresh plan from the edited snapshot stamps the new revision.
+        let mut s = RotationScheduler::new(0);
+        let plans = s.plan(secs(t0, 60), &ticks, 0, false);
+        assert!(playlist_revision_current(&plans[0]));
+        // Non-playlist plans carry no revision and are never staled by edits.
+        assert!(playlist_revision_current(&photo_plan("REV-MON")));
+    }
+
+    #[test]
+    fn queued_restart_mirror_and_drain_snapshot_track_the_atomic_bump() {
+        let before = manual_generations_for("QUEUED-RESTART-MON").0;
+        assert!(!queued_playlist_restart_pending("QUEUED-RESTART-MON"));
+        note_manual_rotation(Some("QUEUED-RESTART-MON"), true);
+        assert!(queued_playlist_restart_pending("QUEUED-RESTART-MON"));
+        assert!(!queued_playlist_restart_pending("QUEUED-NORESTART-MON"));
+        // The drain snapshot includes exactly the queued bump: the note is in
+        // the batch and its generation is in the stamp.
+        let (notes, snapshot) = take_manual_notes_with_snapshot();
+        assert!(notes.iter().any(|n| {
+            n.monitor_id.as_deref() == Some("QUEUED-RESTART-MON") && n.restart_playlist
+        }));
+        assert_eq!(
+            snapshot.per_monitor.get("QUEUED-RESTART-MON"),
+            Some(&(before + 1))
+        );
+        assert!(!queued_playlist_restart_pending("QUEUED-RESTART-MON"));
+    }
+
+    #[test]
+    fn stored_application_verdict_is_a_cache_hit_for_its_identity() {
+        let identity = (
+            std::path::PathBuf::from("/nonexistent/truongpaper-test-exe"),
+            42,
+            std::time::SystemTime::now(),
+        );
+        store_application_playable_verdict("VERDICT-STORE-TEST", identity.clone(), true);
+        let mut cache = APPLICATION_PLAYABLE_CACHE.lock();
+        let entry = cache.get("VERDICT-STORE-TEST").expect("verdict stored");
+        assert_eq!(
+            application_playable_cache_hit(entry, &identity, Instant::now()),
+            Some(true)
+        );
+        cache.remove("VERDICT-STORE-TEST");
     }
 
     #[test]

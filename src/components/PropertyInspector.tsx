@@ -79,7 +79,9 @@ export function propertyBoolValue(value: string | number | boolean | undefined):
  *   "!disable_particles.value"
  * without using eval() or new Function().
  */
-type ConditionValue = string | number | boolean | undefined;
+/** Evaluated values also include `string[]` from a `.split(..)` text call,
+ *  so a following `.length` counts split parts rather than re-stringifying. */
+type ConditionValue = string | number | boolean | string[] | undefined;
 
 /** Parse-failure sentinel for the condition evaluator. Distinct from every
  *  real value — in particular from `null` (a null-valued prop at runtime) and
@@ -116,6 +118,7 @@ function conditionTruthy(value: ConditionValue): boolean {
   // are falsy. (Number.isFinite would wrongly make Infinity falsy.)
   if (typeof value === 'number') return value !== 0 && !Number.isNaN(value);
   if (typeof value === 'string') return value.trim() !== '';
+  if (Array.isArray(value)) return true;
   return false;
 }
 
@@ -195,7 +198,7 @@ type ConditionToken =
   | { kind: 'op'; op: string }
   | { kind: 'not' | 'and' | 'or' | 'lparen' | 'rparen' | 'question' | 'colon' }
   | { kind: 'prop'; name: string }
-  | { kind: 'member'; member: 'length' | 'startsWith' | 'endsWith' | 'includes' }
+  | { kind: 'member'; member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' }
   | { kind: 'value'; value: ConditionValue };
 
 /** Tokenization is memoized per condition string: the same conditions are
@@ -237,7 +240,40 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
       let j = i + 1;
       let text = '';
       while (j < condition.length && condition[j] !== ch) {
-        if (condition[j] === '\\' && j + 1 < condition.length) { text += condition[j + 1]; j += 2; }
+        if (condition[j] === '\\' && j + 1 < condition.length) {
+          // Decode escapes to the characters they denote (\n, \t, \uXXXX, …),
+          // so a literal compares against the real runtime string; an
+          // unrecognized escape keeps the escaped character itself.
+          const esc = condition[j + 1];
+          if (esc === 'n') { text += '\n'; j += 2; }
+          else if (esc === 't') { text += '\t'; j += 2; }
+          else if (esc === 'r') { text += '\r'; j += 2; }
+          else if (esc === 'b') { text += '\b'; j += 2; }
+          else if (esc === 'f') { text += '\f'; j += 2; }
+          else if (esc === 'v') { text += '\v'; j += 2; }
+          else if (esc === '0' && !/[0-9]/.test(condition[j + 2] ?? '')) { text += '\0'; j += 2; }
+          else if (esc === '\n') { j += 2; }
+          else if (esc === '\r') { j += condition[j + 2] === '\n' ? 3 : 2; }
+          else if (esc === 'u') {
+            if (condition[j + 2] === '{') {
+              const close = condition.indexOf('}', j + 3);
+              const hex = close === -1 ? '' : condition.slice(j + 3, close);
+              const cp = /^[0-9a-fA-F]+$/.test(hex) ? parseInt(hex, 16) : NaN;
+              if (close !== -1 && Number.isFinite(cp) && cp <= 0x10ffff) { text += String.fromCodePoint(cp); j = close + 1; }
+              else { text += 'u'; j += 2; }
+            } else {
+              const hex = condition.slice(j + 2, j + 6);
+              if (/^[0-9a-fA-F]{4}$/.test(hex)) { text += String.fromCharCode(parseInt(hex, 16)); j += 6; }
+              else { text += 'u'; j += 2; }
+            }
+          }
+          else if (esc === 'x') {
+            const hex = condition.slice(j + 2, j + 4);
+            if (/^[0-9a-fA-F]{2}$/.test(hex)) { text += String.fromCharCode(parseInt(hex, 16)); j += 4; }
+            else { text += 'x'; j += 2; }
+          }
+          else { text += esc; j += 2; }
+        }
         else { text += condition[j]; j += 1; }
       }
       if (j >= condition.length) return null;
@@ -254,20 +290,21 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     // `.endsWith(..)`, `.includes(..)` — the `.value` is consumed by the
     // word branch below, the member arrives here on the next iteration.
     if (ch === '.') {
-      const member = /^\.(length|startsWith|endsWith|includes)(?![A-Za-z0-9_])/.exec(condition.slice(i));
+      const member = /^\.\s*(length|startsWith|endsWith|includes|indexOf|split)(?![A-Za-z0-9_])/.exec(condition.slice(i));
       if (member) {
-        tokens.push({ kind: 'member', member: member[1] as 'length' | 'startsWith' | 'endsWith' | 'includes' });
+        tokens.push({ kind: 'member', member: member[1] as 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' });
         i += member[0].length;
         continue;
       }
     }
-    const word = /^(?:[A-Za-z_][A-Za-z0-9_]*|\d+[A-Za-z_][A-Za-z0-9_]*)(?:\.value)?/.exec(condition.slice(i));
+    // Whitespace-tolerant `.value`: `a . value`, `a. value` and `a .value`
+    // are the same property reference as `a.value`.
+    const word = /^([A-Za-z_][A-Za-z0-9_]*|\d+[A-Za-z_][A-Za-z0-9_]*)(?:\s*\.\s*value(?![A-Za-z0-9_]))?/.exec(condition.slice(i));
     if (word) {
-      const raw = word[0];
-      const name = raw.endsWith('.value') ? raw.slice(0, -'.value'.length) : raw;
+      const name = word[1];
       const lowered = name.toLowerCase();
       tokens.push(lowered === 'true' || lowered === 'false' ? { kind: 'value', value: lowered === 'true' } : { kind: 'prop', name });
-      i += raw.length;
+      i += word[0].length;
       continue;
     }
     return null;
@@ -309,22 +346,30 @@ export function evaluatePropertyCondition(
   const applyMembers = (base: ConditionValue, depth: number): ConditionValue | typeof PARSE_FAILURE => {
     let value: ConditionValue = base;
     while (peek()?.kind === 'member') {
-      const member = (peek() as { member: 'length' | 'startsWith' | 'endsWith' | 'includes' }).member;
+      const member = (peek() as { member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' }).member;
       pos += 1;
       if (member === 'length') {
-        value = value === undefined || value === null ? 0 : String(value).length;
+        value = value === undefined || value === null ? 0 : Array.isArray(value) ? value.length : String(value).length;
         continue;
       }
       if (peek()?.kind !== 'lparen') return PARSE_FAILURE;
       pos += 1;
-      const arg = parseOperand(depth + 1);
+      // Full value-expression arguments: ternary, logical and comparison
+      // expressions inside the parens, not just a single operand.
+      const arg = parseConditionalValue(depth + 1);
       if (arg === PARSE_FAILURE || peek()?.kind !== 'rparen') return PARSE_FAILURE;
       pos += 1;
       const haystack = value === undefined || value === null ? '' : String(value);
       const needle = arg === undefined || arg === null ? '' : String(arg);
+      if (Array.isArray(value) && (member === 'indexOf' || member === 'includes')) {
+        value = member === 'indexOf' ? value.indexOf(needle) : value.includes(needle);
+        continue;
+      }
       value = member === 'startsWith' ? haystack.startsWith(needle)
         : member === 'endsWith' ? haystack.endsWith(needle)
-          : haystack.includes(needle);
+          : member === 'indexOf' ? haystack.indexOf(needle)
+            : member === 'split' ? haystack.split(needle)
+              : haystack.includes(needle);
     }
     return value;
   };
@@ -343,7 +388,10 @@ export function evaluatePropertyCondition(
       const grouped = parseOperand(depth + 1);
       if (grouped !== PARSE_FAILURE && peek()?.kind === 'rparen') { pos += 1; return applyMembers(grouped, depth); }
       pos = saved + 1;
-      const inner = parseConditional(depth + 1);
+      // Value-space parse: a parenthesized operand preserves its values
+      // through ||/&& (`(a || b) == 'x'` compares the selected operand,
+      // not a booleanized result).
+      const inner = parseConditionalValue(depth + 1);
       if (inner === PARSE_FAILURE || peek()?.kind !== 'rparen') return PARSE_FAILURE;
       pos += 1;
       return applyMembers(inner, depth);
@@ -583,6 +631,15 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     if (immediate) wallpaperWrites.flush(writeKey);
   };
 
+  // Active group visibility for the render loop below: a `group` entry hides
+  // every following property until the next `group`/`groupend` when its own
+  // condition is false. Reinitialized per render and mutated only by the
+  // sequential map, so a double render stays deterministic. Properties the
+  // group condition itself reads stay visible (they are the section's
+  // controls; hiding them would strand the section off with no way back on).
+  let activeGroupVisible = true;
+  let activeGroupRefs = new Set<string>();
+
   return (
     <div className="property-inspector">
       {project.type === 'scene' && (
@@ -636,13 +693,40 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       {sortedProperties.length > 0 && <section>
         <h4>Wallpaper properties</h4>
         {sortedProperties.map((prop) => {
+          const propType = prop.type as string;
           const isVisible = evaluatePropertyCondition(prop.condition, effectiveValues);
-          if (!isVisible) return null;
+
+          // Group end is a pure layout marker (its condition, if any, does
+          // not apply): it closes the section and renders nothing.
+          if (propType === 'groupend') {
+            activeGroupVisible = true;
+            activeGroupRefs = new Set();
+            return null;
+          }
+          if (propType === 'group') {
+            activeGroupVisible = isVisible;
+            activeGroupRefs = new Set(sortedProperties.filter((p) =>
+              typeof prop.condition === 'string'
+              && new RegExp(`(^|[^A-Za-z0-9_])${p.key.replace(/[^A-Za-z0-9_]/g, '\\$&')}(?![A-Za-z0-9_])`).test(prop.condition),
+            ).map((p) => p.key));
+            if (!isVisible) return null;
+            return (
+              <div key={prop.key} className="property-group">
+                {resolveLocalizedText(prop.text, project) || prop.key}
+              </div>
+            );
+          }
+          if (!isVisible || (!activeGroupVisible && !activeGroupRefs.has(prop.key))) return null;
 
           const label = resolveLocalizedText(prop.text, project) || prop.key;
           const currentVal = (Object.hasOwn(values, prop.key) ? values[prop.key] : undefined) ?? prop.value;
 
-          if (prop.type === 'group') {
+          // Title entries are layout headings: display-only static text,
+          // never an editable textbox. A `text` entry with no value (neither
+          // a project default nor a stored user value) is likewise a
+          // display-only description; a `text` carrying a value is an
+          // editable input, as is the WE `textinput` spelling below.
+          if (propType === 'title' || (propType === 'text' && !Object.hasOwn(prop, 'value') && !Object.hasOwn(values, prop.key))) {
             return (
               <div key={prop.key} className="property-group">
                 {label}

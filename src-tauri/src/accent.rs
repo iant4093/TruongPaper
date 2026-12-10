@@ -427,13 +427,30 @@ mod imp {
             supersede_queued_broadcasts_gated(Some(seq));
             return;
         };
-        // Re-read the runtime after the capture above: `photo_color_tracked` /
-        // `apply_tracked` revalidate `seq` at their claims, so a change landing
-        // after this read (a photo shown, a disable, a newer refresh — all bump
-        // `PHOTO_SEQ`) aborts instead of landing this snapshot over newer state.
-        let Some(runtime) = state.host.monitor(&primary.id) else {
-            supersede_queued_broadcasts_gated(Some(seq));
-            return;
+        // Capture a stable (runtime, PHOTO_SEQ) pair: read the runtime, capture
+        // the sequence, then re-read the runtime; while the sequence moved
+        // between the bracketing reads (a photo shown, a disable, a newer
+        // refresh landed mid-capture), re-read until a pair is stable. The
+        // claims below still revalidate `seq` (this refresh's own capture), so
+        // a pair stabilized under a *newer* sequence aborts at the claim
+        // instead of landing this snapshot over newer state — but the
+        // snapshot itself is never the stale pre-change one.
+        let runtime = loop {
+            let Some(first) = state.host.monitor(&primary.id) else {
+                supersede_queued_broadcasts_gated(Some(seq));
+                return;
+            };
+            let seq_seen = PHOTO_SEQ.load(Ordering::Acquire);
+            let Some(second) = state.host.monitor(&primary.id) else {
+                supersede_queued_broadcasts_gated(Some(seq));
+                return;
+            };
+            if PHOTO_SEQ.load(Ordering::Acquire) == seq_seen
+                && first.active == second.active
+                && first.wallpaper_id == second.wallpaper_id
+            {
+                break second;
+            }
         };
         if let ActiveRuntime::Photo { path: Some(path) } = &runtime.active {
             photo_color_tracked(app, &state, path, None, seq);

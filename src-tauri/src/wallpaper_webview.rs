@@ -487,9 +487,10 @@ const SUSPEND_FAILED: u8 = 2;
 
 /// Per window: sequence number of the last suspend / resume request (a late completion of an
 /// older request is ignored), the earliest time the next suspend may be requested, the
-/// queued closure's outcome atomic, and whether that request was a suspend (`true`) or a
-/// resume (`false`).
-type SuspendGate = (u64, Option<Instant>, Arc<AtomicU8>, bool);
+/// queued closure's outcome atomic, whether that request was a suspend (`true`) or a
+/// resume (`false`), and the earliest time the next resume may be requested (the
+/// failed-resume backoff: a failed resume used to retry on every bridge pass).
+type SuspendGate = (u64, Option<Instant>, Arc<AtomicU8>, bool, Option<Instant>);
 static SUSPEND_GATE: LazyLock<Mutex<HashMap<String, SuspendGate>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -499,6 +500,13 @@ fn suspend_allowed(label: &str) -> bool {
     suspend_gate_open(gate.get(label).and_then(|g| g.1), Instant::now())
 }
 
+/// Whether a resume request for `label` may go out now (its failed-resume
+/// backoff has elapsed).
+fn resume_allowed(label: &str) -> bool {
+    let gate = SUSPEND_GATE.lock();
+    suspend_gate_open(gate.get(label).and_then(|g| g.4), Instant::now())
+}
+
 /// Registers a new request for `label` and returns its sequence number and outcome
 /// atomic. A suspend closes the gate until its completion (or [`SUSPEND_RETRY`]); a
 /// resume opens it.
@@ -506,9 +514,15 @@ fn suspend_allowed(label: &str) -> bool {
 fn next_suspend_request(label: &str, suspend: bool) -> (u64, Arc<AtomicU8>) {
     let mut gate = SUSPEND_GATE.lock();
     let outcome = Arc::new(AtomicU8::new(SUSPEND_PENDING));
-    let entry = gate
-        .entry(label.to_string())
-        .or_insert_with(|| (0, None, Arc::new(AtomicU8::new(SUSPEND_PENDING)), false));
+    let entry = gate.entry(label.to_string()).or_insert_with(|| {
+        (
+            0,
+            None,
+            Arc::new(AtomicU8::new(SUSPEND_PENDING)),
+            false,
+            None,
+        )
+    });
     entry.0 += 1;
     entry.1 = suspend.then(|| Instant::now() + SUSPEND_RETRY);
     entry.2 = Arc::clone(&outcome);
@@ -529,11 +543,12 @@ fn sync_suspend_outcomes() -> bool {
     let snapshot: Vec<(String, Arc<AtomicU8>, bool)> = SUSPEND_GATE
         .lock()
         .iter()
-        .map(|(label, (_, _, outcome, suspend))| (label.clone(), Arc::clone(outcome), *suspend))
+        .map(|(label, (_, _, outcome, suspend, _))| (label.clone(), Arc::clone(outcome), *suspend))
         .collect();
     let mut dirty = false;
     for (label, outcome, suspend) in snapshot {
-        match outcome.load(Ordering::Acquire) {
+        let result = outcome.load(Ordering::Acquire);
+        match result {
             SUSPEND_OK if !suspend => {
                 if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
                     w.os_suspended = false;
@@ -541,6 +556,23 @@ fn sync_suspend_outcomes() -> bool {
             }
             SUSPEND_FAILED => dirty = true,
             _ => {}
+        }
+        // Clear every consumed outcome: a FAILED (or OK) left in the gate
+        // re-dirtied every subsequent pass forever, and re-applied a stale
+        // resume. A failed *resume* also arms its backoff timestamp, so the
+        // retry is rate-limited instead of firing on every pass.
+        if result != SUSPEND_PENDING {
+            let mut gate = SUSPEND_GATE.lock();
+            if let Some(entry) = gate.get_mut(&label) {
+                if Arc::ptr_eq(&entry.2, &outcome) {
+                    entry.2.store(SUSPEND_PENDING, Ordering::Release);
+                }
+                if result == SUSPEND_FAILED && !suspend {
+                    entry.4 = Some(Instant::now() + SUSPEND_RETRY);
+                } else if result == SUSPEND_OK && !suspend {
+                    entry.4 = None;
+                }
+            }
         }
     }
     dirty
@@ -754,6 +786,39 @@ fn eval_with_retry(window: &tauri::WebviewWindow, js: &str) -> bool {
     eval_window(window, js) || eval_window(window, js)
 }
 
+/// Marks the registered window `label` not loaded (fresh-page sent-state
+/// reset) and wakes the bridge so the next pass replans against it.
+fn mark_not_loaded(label: &str) {
+    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+        w.loaded = false;
+        w.paused_sent = None;
+        w.audio_sent = None;
+        w.os_suspended = false;
+        w.last_cursor = None;
+        w.load_generation = w.load_generation.wrapping_add(1);
+    }
+    wake_bridge();
+}
+
+/// Navigates a window back to its wallpaper page, retrying a transient
+/// navigation failure a few times (the load handler runs outside any
+/// supervisor that would notice a silently stranded foreign/tokenless page).
+fn navigate_home(window: &tauri::WebviewWindow, home_url: &tauri::Url) -> bool {
+    for attempt in 0..3 {
+        match window.navigate(home_url.clone()) {
+            Ok(()) => return true,
+            Err(err) => {
+                tracing::warn!(
+                    "returning {} to its wallpaper page (attempt {}): {err}",
+                    window.label(),
+                    attempt + 1
+                );
+            }
+        }
+    }
+    false
+}
+
 fn destroy(app: &AppHandle, label: &str) {
     // Labels are unique per build, so a destroyed window's suspend gate would
     // otherwise accumulate in `SUSPEND_GATE` forever.
@@ -855,13 +920,23 @@ pub async fn show(
                 w.load_generation = w.load_generation.wrapping_add(1);
             }
             wake_bridge();
-            if let Some(window) = app.get_webview_window(&label) {
-                if let Err(err) = window.navigate(url.clone()) {
-                    // No reload is coming to recover this window: surface the
-                    // failure to the caller (the window stays visibly not-loaded
-                    // above) instead of reporting a successful show.
-                    tracing::warn!("returning {label} to its wallpaper page: {err}");
-                    return Err(format!("could not reload wallpaper window {label}: {err}"));
+            match app.get_webview_window(&label) {
+                Some(window) => {
+                    if let Err(err) = window.navigate(url.clone()) {
+                        // No reload is coming to recover this window: surface the
+                        // failure to the caller (the window stays visibly not-loaded
+                        // above) instead of reporting a successful show.
+                        tracing::warn!("returning {label} to its wallpaper page: {err}");
+                        return Err(format!("could not reload wallpaper window {label}: {err}"));
+                    }
+                }
+                // The reused window vanished between the reuse check and the
+                // reload: reporting Ok would strand the monitor not-loaded
+                // with no rebuild queued — surface it so the caller rebuilds.
+                None => {
+                    return Err(format!(
+                        "wallpaper window {label} is no longer available (not loaded)"
+                    ));
                 }
             }
             return Ok(());
@@ -953,8 +1028,10 @@ pub async fn show(
                     w.load_generation = w.load_generation.wrapping_add(1);
                 }
                 wake_bridge();
-                if let Err(err) = window.navigate(home_url.clone()) {
-                    tracing::warn!("returning {} to its wallpaper page: {err}", window.label());
+                if !navigate_home(&window, &home_url) {
+                    // Stay not loaded and dirty: the bridge replans this
+                    // registered window instead of stranding it logged-only.
+                    mark_not_loaded(window.label());
                 }
                 return;
             }
@@ -1002,26 +1079,20 @@ pub async fn show(
                 // Reload home (like the off-origin path above): the token arrives
                 // via the init script, so a fresh load can deliver it — leaving
                 // the tokenless page loaded-but-not-loaded strands it forever.
-                if let Err(err) = window.navigate(home_url.clone()) {
-                    tracing::warn!("returning {} to its wallpaper page: {err}", window.label());
+                if !navigate_home(&window, &home_url) {
+                    // Stay not loaded and dirty: the bridge replans this
+                    // registered window instead of stranding it logged-only.
+                    mark_not_loaded(window.label());
                 }
                 return;
             }
-            if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
-                w.loaded = true;
-                // The bridge re-sends the pause and audio state for the fresh page.
-                w.paused_sent = None;
-                w.audio_sent = None;
-                w.os_suspended = false;
-                // Fresh page: cursor transitions restart from no known position, or
-                // the enter edge is computed against the previous page's cursor.
-                w.last_cursor = None;
-                w.load_generation = w.load_generation.wrapping_add(1);
-            }
-            wake_bridge();
             // Load scripts that still fail after the retry are not stranded
             // loaded-but-unconfigured: mark not loaded and reload home (like
-            // the token path), so a fresh load re-runs them.
+            // the token path), so a fresh load re-runs them. The loaded flag
+            // and the bridge wake happen only *after* the scripts succeed
+            // (below): setting them here let a bridge pass dispatch pause/
+            // audio state into a page that had not yet received its load
+            // scripts (e.g. the silent on-load adjustments).
             let mut scripts_delivered = true;
             for js in &load_scripts {
                 scripts_delivered &= eval_with_retry(&window, js);
@@ -1042,8 +1113,10 @@ pub async fn show(
                     w.load_generation = w.load_generation.wrapping_add(1);
                 }
                 wake_bridge();
-                if let Err(err) = window.navigate(home_url.clone()) {
-                    tracing::warn!("returning {} to its wallpaper page: {err}", window.label());
+                if !navigate_home(&window, &home_url) {
+                    // Stay not loaded and dirty: the bridge replans this
+                    // registered window instead of stranding it logged-only.
+                    mark_not_loaded(window.label());
                 }
                 return;
             }
@@ -1052,6 +1125,18 @@ pub async fn show(
             // page as loaded. Setting it at load-finish, before the token/scripts
             // below, passed that gate for a page that then failed both.
             page_loaded.store(true, Ordering::Release);
+            if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                w.loaded = true;
+                // The bridge re-sends the pause and audio state for the fresh page.
+                w.paused_sent = None;
+                w.audio_sent = None;
+                w.os_suspended = false;
+                // Fresh page: cursor transitions restart from no known position, or
+                // the enter edge is computed against the previous page's cursor.
+                w.last_cursor = None;
+                w.load_generation = w.load_generation.wrapping_add(1);
+            }
+            wake_bridge();
             // A recovered load of an already-registered window (the reuse and
             // token/scripts failure paths above navigate home and land here):
             // announce it, since the `show` that dispatched the recovery returned
@@ -1067,7 +1152,24 @@ pub async fn show(
             }
             #[cfg(target_os = "macos")]
             if kind == WebviewKind::Web {
-                eval_with_retry(&window, "window.__truongpaper_signal_ready?.()");
+                // The result is not ignored: a failed signal eval is retried
+                // here, and `show`'s ready gate keeps polling/retrying within
+                // its timeout instead of destroying this loaded window on a
+                // single eval failure.
+                let mut signalled = false;
+                for _ in 0..3 {
+                    signalled = eval_with_retry(&window, "window.__truongpaper_signal_ready?.()");
+                    if signalled {
+                        break;
+                    }
+                }
+                if !signalled {
+                    tracing::warn!(
+                        "ready signal eval on {} failed repeatedly; \
+                         the show gate will keep retrying it",
+                        window.label()
+                    );
+                }
             }
         });
     #[cfg(target_os = "macos")]
@@ -1152,14 +1254,39 @@ pub async fn show(
     #[cfg(target_os = "macos")]
     {
         attach_to_desktop(app, window.clone(), physical);
-        if !matches!(
-            tokio::time::timeout(Duration::from_secs(12), ready).await,
-            Ok(Ok(()))
-        ) {
+        // Poll the ready handshake within the timeout instead of one shot:
+        // a single failed ready-signal eval (load handler) must not destroy
+        // an otherwise loaded window, so while the page is loaded the
+        // signal is re-evaled each slice. Only a page that never loaded at
+        // all (token/scripts never landed) fails the build.
+        let mut ready = ready;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut handshake = false;
+        while Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), &mut ready).await {
+                Ok(Ok(())) => {
+                    handshake = true;
+                    break;
+                }
+                // Sender dropped (window gone): no handshake is coming.
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    if loaded.load(Ordering::Acquire) && spec.kind == WebviewKind::Web {
+                        eval(app, &label, "window.__truongpaper_signal_ready?.()");
+                    }
+                }
+            }
+        }
+        if !handshake && !loaded.load(Ordering::Acquire) {
             host.remove_webview_vfs(&label);
             destroy(app, &label);
             return Err(
                 "The new wallpaper could not load. The previous wallpaper is still active.".into(),
+            );
+        }
+        if !handshake {
+            tracing::warn!(
+                "wallpaper window {label} loaded but its ready handshake timed out; keeping it"
             );
         }
     }
@@ -1779,6 +1906,13 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             };
             let mut resumed_labels: Vec<String> = Vec::new();
             for (label, suspend) in suspend_plan.iter().filter(|(_, s)| !*s) {
+                // Rate-limit resume retries like suspends: a failed resume
+                // arms a backoff in the gate (see `sync_suspend_outcomes`),
+                // and dirtying the pass keeps the retry coming once it opens.
+                if cfg!(target_os = "windows") && !resume_allowed(label) {
+                    dispatch_dirty = true;
+                    continue;
+                }
                 set_os_suspended(&app, label, *suspend);
                 // On Windows the queued closure records into the gate outcome and
                 // the sync at the top of the next pass clears the recorded state
@@ -1913,6 +2047,9 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 })
                 .collect();
             for label in plan_reassert(&windows) {
+                if cfg!(target_os = "windows") && !resume_allowed(&label) {
+                    continue;
+                }
                 set_os_suspended(&app, &label, false);
                 // Recorded through the gate outcome sync on Windows (a confirmed
                 // resume clears the state; a failure leaves it for the next

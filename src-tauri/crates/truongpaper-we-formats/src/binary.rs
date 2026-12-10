@@ -647,34 +647,91 @@ pub fn decode_parsed_tex_mipmap_to_rgba8(tex: &ParsedTex, mipmap: &TexMipmap) ->
     decode_tex_mipmap_to_rgba8(tex.header.format, tex.free_image_format, mipmap)
 }
 
-/// Sniffs a WebP container's top-level RIFF chunks for the retained-buffer probe:
-/// `(animated, lossy+alpha)`. Animated = VP8X feature flag bit 0x02. Lossy+alpha =
-/// a top-level `VP8 ` (lossy) chunk alongside an `ALPH` chunk (or the VP8X alpha
-/// flag 0x10 with a lossy chunk). Non-WebP input yields `(false, false)`. Chunk
-/// payloads are skipped by declared size (bounds-checked, saturating).
-fn sniff_webp_retained(bytes: &[u8]) -> (bool, bool) {
+/// Retained-buffer features of a WebP container, for the decode peak probe.
+/// Mirrors image-webp 0.2.4's actual allocations (see `decode_tex_mipmap_to_rgba8`):
+/// the animated path retains a full-canvas buffer and the current frame
+/// buffer, the lossy path retains VP8 YUV planes while filling RGBA, and
+/// `read_alpha_chunk` for a LOSSLESS-compressed ALPH holds a 4B/px temporary
+/// plus the extracted 1B/px green plane (an uncompressed ALPH holds just the
+/// 1B/px plane). ALPH is only consumed alongside lossy VP8 (a VP8L image
+/// ignores a sibling ALPH), so the ALPH flags are gated on VP8-without-VP8L.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WebpRetained {
+    animated: bool,
+    lossy_vp8: bool,
+    alph_lossless: bool,
+    alph_raw: bool,
+}
+
+/// Sniffs a WebP container's RIFF chunks for [`WebpRetained`]. Only the FIRST
+/// VP8X chunk's flags count (image-webp reads the first chunk only; a later
+/// VP8X is an unknown chunk to it and must not overwrite the flags). Static
+/// `VP8 `/`VP8L`/`ALPH` are top-level; animated frames carry theirs as the
+/// first ANMF's first two subchunks (ALPH then VP8, or VP8L/VP8 directly),
+/// which is all `read_frame` consumes for the first frame. ALPH compression
+/// comes from its first payload byte's low two bits (0 = uncompressed,
+/// 1 = lossless VP8L; anything else is rejected by the decoder before any
+/// temp buffer exists, counted as raw here). Non-WebP input yields defaults.
+/// Chunk payloads are skipped by declared size (bounds-checked, saturating).
+fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
+    let mut out = WebpRetained::default();
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
-        return (false, false);
+        return out;
     }
-    let (mut animated, mut alpha_flag, mut has_vp8, mut has_alph) = (false, false, false, false);
+    let (mut has_vp8, mut has_vp8l, mut has_alph, mut alph_lossless) = (false, false, false, false);
+    let mut seen_vp8x = false;
+    let mut seen_first_anmf = false;
+    let read_size = |at: usize| -> usize {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+    };
+    let alph_is_lossless = |payload: usize, size: usize| -> bool {
+        size >= 1 && bytes.get(payload).is_some_and(|b| b & 0b11 == 1)
+    };
     let mut offset = 12usize;
     while offset.saturating_add(8) <= bytes.len() {
         let fourcc = &bytes[offset..offset + 4];
-        let size = u32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]) as usize;
+        let size = read_size(offset + 4);
         let payload = offset + 8;
         match fourcc {
-            b"VP8X" if size >= 1 && payload < bytes.len() => {
+            b"VP8X" if !seen_vp8x && size >= 1 && payload < bytes.len() => {
+                seen_vp8x = true;
                 let flags = bytes[payload];
-                animated = flags & 0x02 != 0;
-                alpha_flag = flags & 0x10 != 0;
+                out.animated = flags & 0x02 != 0;
             }
             b"VP8 " => has_vp8 = true,
-            b"ALPH" => has_alph = true,
+            b"VP8L" => has_vp8l = true,
+            b"ALPH" => {
+                has_alph = true;
+                alph_lossless = alph_is_lossless(payload, size);
+            }
+            b"ANMF" if !seen_first_anmf && size > 16 => {
+                seen_first_anmf = true;
+                // First frame's first two subchunks, inside the claimed
+                // ANMF bounds clamped to the buffer.
+                let frame_end = payload.saturating_add(size).min(bytes.len());
+                let mut sub = payload.saturating_add(16);
+                for _ in 0..2 {
+                    if sub.saturating_add(8) > frame_end {
+                        break;
+                    }
+                    let sub_fourcc = &bytes[sub..sub + 4];
+                    let sub_size = read_size(sub + 4);
+                    let sub_payload = sub + 8;
+                    match sub_fourcc {
+                        b"VP8 " => has_vp8 = true,
+                        b"VP8L" => has_vp8l = true,
+                        b"ALPH" => {
+                            has_alph = true;
+                            alph_lossless = alph_is_lossless(sub_payload, sub_size);
+                        }
+                        _ => {}
+                    }
+                    sub = sub
+                        .saturating_add(8)
+                        .saturating_add(sub_size)
+                        .saturating_add(sub_size & 1);
+                }
+            }
             _ => {}
         }
         offset = offset
@@ -682,7 +739,14 @@ fn sniff_webp_retained(bytes: &[u8]) -> (bool, bool) {
             .saturating_add(size)
             .saturating_add(size & 1);
     }
-    (animated, has_vp8 && (has_alph || alpha_flag))
+    // image-webp consumes ALPH only on the lossy path (static: the VP8
+    // branch when `has_alpha`; animated: the ALPH subchunk arm). A VP8L
+    // image never reads a sibling ALPH, so no ALPH temp is retained there.
+    let lossy = has_vp8 && !has_vp8l;
+    out.lossy_vp8 = lossy;
+    out.alph_lossless = lossy && has_alph && alph_lossless;
+    out.alph_raw = lossy && has_alph && !alph_lossless;
+    out
 }
 
 pub fn decode_tex_mipmap_to_rgba8(
@@ -728,10 +792,9 @@ pub fn decode_tex_mipmap_to_rgba8(
         // RGBA copy allocates, so native + RGBA together must fit the one budget.
         // A true RGBA8 decode converts in place (no second buffer), so its peak is
         // the RGBA alone — EXCEPT WebP, whose decoder RETAINS buffers alongside the
-        // output RGBA8 image: an animated WebP keeps a full-canvas buffer plus the
-        // current frame buffer while the output buffer is filled (+2× RGBA), and a
-        // lossy+alpha WebP keeps its VP8 YUV planes and ALPH plane during the
-        // conversion (≈ +50% of RGBA). The sniff below accounts for both.
+        // output RGBA8 image (animated canvas+frame, VP8 YUV planes, and the ALPH
+        // temp/green buffers for lossless-compressed alpha). The sniff below
+        // accounts for each per image-webp's internals.
         {
             use image::ImageDecoder as _;
             let probe = make_reader()?;
@@ -747,11 +810,26 @@ pub fn decode_tex_mipmap_to_rgba8(
             } else {
                 px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
             };
-            let (webp_animated, webp_lossy_alpha) = sniff_webp_retained(&mipmap.raw_bytes);
-            if webp_animated {
+            // Retained-buffer peak, mirroring image-webp 0.2.4 internals
+            // (per-pixel, summed conservatively as simultaneous maxima):
+            //   peak = output RGBA (already in `peak_bytes`)
+            //        + animated: canvas 4B/px + frame 4B/px
+            //        + ALPH temp: lossless 4B/px temp + 1B/px green plane,
+            //          uncompressed 1B/px alpha plane
+            //        + lossy VP8: YUV planes 1.5B/px
+            // In `rgba_bytes` (4B/px) units: animated +2, lossless ALPH
+            // +5/4, raw ALPH +1/4, lossy VP8 +3/8.
+            let retained = sniff_webp_retained(&mipmap.raw_bytes);
+            if retained.animated {
                 peak_bytes = peak_bytes.saturating_add(rgba_bytes.saturating_mul(2));
-            } else if webp_lossy_alpha {
-                peak_bytes = peak_bytes.saturating_add(rgba_bytes / 2);
+            }
+            if retained.lossy_vp8 {
+                peak_bytes = peak_bytes.saturating_add(px.saturating_mul(3) / 2);
+            }
+            if retained.alph_lossless {
+                peak_bytes = peak_bytes.saturating_add(px.saturating_mul(5));
+            } else if retained.alph_raw {
+                peak_bytes = peak_bytes.saturating_add(px);
             }
             if peak_bytes > MAX_RGBA_BYTES {
                 return Err(invalid(

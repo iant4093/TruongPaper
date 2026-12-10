@@ -307,9 +307,13 @@ impl Timeline {
             let len = self.length.max(f32::EPSILON);
             s.frozen = if s.last_wall_frame.is_finite() {
                 (s.last_wall_frame.clamp(0.0, len) / self.fps).clamp(0.0, len / self.fps)
+            } else if s.frozen.is_finite() {
+                // No wall frame was ever shown (or `set_frame(non-finite)`
+                // invalidated it): freeze at the recorded frozen frame
+                // instead of jumping to the current system wall clock.
+                s.frozen.clamp(0.0, len / self.fps)
             } else {
-                let secs = system_time_of_day_seconds();
-                (secs / 86_400.0 * len / self.fps).clamp(0.0, len / self.fps)
+                0.0
             };
             s.offset = s.frozen;
         } else {
@@ -330,6 +334,12 @@ impl Timeline {
         s.playing = false;
         s.frozen = if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
             (frame.max(0.0) / self.fps).min(86_400.0 * 365.0)
+        } else if frame.is_finite() {
+            0.0
+        } else if s.frozen.is_finite() {
+            // Non-finite frame: freeze at the currently shown/frozen frame
+            // (consistent with `pause()`'s fallback), not a reset to 0.
+            s.frozen
         } else {
             0.0
         };
@@ -337,9 +347,13 @@ impl Timeline {
         // Invalidate any stale wall-clock frame from an earlier TimeOfDay
         // sample: a `pause()` after `set_frame` + `play()` with no sample in
         // between must freeze at the set frame, not jump back to the frame
-        // the wall clock last showed before the jump.
+        // the wall clock last showed before the jump. For a non-finite
+        // frame the shown frame is the frozen one kept above, recorded
+        // back into `last_wall_frame` so a later pause freezes there too.
         s.last_wall_frame = if frame.is_finite() {
             frame.max(0.0)
+        } else if self.fps.is_finite() && self.fps > 0.0 && s.frozen.is_finite() {
+            (s.frozen * self.fps).clamp(0.0, self.length.max(f32::EPSILON))
         } else {
             f32::NAN
         };
@@ -409,8 +423,14 @@ impl Timeline {
                 // Cache the shown frame so a later `pause()` freezes exactly
                 // what is on screen (the host wall clock may differ from the
                 // system clock `pause()` would otherwise recompute from).
+                // `frozen` tracks it too (in seconds), so every pause path —
+                // including after `last_wall_frame` is invalidated — freezes
+                // at the shown frame.
                 let mut s = s;
                 s.last_wall_frame = frame;
+                if self.fps.is_finite() && self.fps > 0.0 {
+                    s.frozen = frame / self.fps;
+                }
                 self.play_state.set(s);
                 frame
             }
@@ -780,6 +800,29 @@ mod tests {
         t.pause();
         assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
         assert_eq!(t.frame_at_wall(5.0, Some(0.0)), 50.0);
+    }
+
+    #[test]
+    fn pause_fallback_and_nonfinite_set_frame_hold_the_shown_frame() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 10, "length": 100, "mode": "timeofday" } }"#,
+        );
+        assert_eq!(t.frame_at_wall(0.0, Some(43_200.0)), 50.0);
+        // No wall frame cached (invalidated): pause freezes at `frozen`
+        // (the shown frame), not the current system wall clock.
+        let mut s = t.play_state.get();
+        s.last_wall_frame = f32::NAN;
+        t.play_state.set(s);
+        t.pause();
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
+        // `set_frame(NaN)` likewise holds the shown frame, through a
+        // play/pause cycle with no sample in between.
+        t.set_frame(f32::NAN);
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
+        t.play();
+        t.pause();
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
     }
 
     #[test]

@@ -63,6 +63,11 @@ fn fold_case_char(c: char, out: &mut String) {
     match c {
         '\u{017F}' => out.push('s'),
         '\u{0131}' => out.push('i'),
+        // Final sigma lowercases to itself; fold it (and the micro sign,
+        // which `Σ`/`Μ` already reach via `to_lowercase`) to the ordinary
+        // folded forms `σ` / `μ`, as full Unicode case folding does.
+        '\u{03C2}' => out.push('\u{03C3}'),
+        '\u{00B5}' => out.push('\u{03BC}'),
         _ => out.extend(c.to_lowercase()),
     }
 }
@@ -157,9 +162,15 @@ fn path_with_new_prefix(value: &str, old: &str, new: &str) -> String {
 /// equal (`None == None`) would delete the only copy of a database.
 fn files_identical(a: &Path, b: &Path) -> bool {
     use std::io::Read;
-    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+    // `symlink_metadata`, never following links: a symlinked input is not
+    // the regular file it points at, and comparing through a swap-in link
+    // could bless (and delete) the wrong copy.
+    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
         return false;
     };
+    if ma.file_type().is_symlink() || mb.file_type().is_symlink() {
+        return false;
+    }
     if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
         return false;
     }
@@ -215,13 +226,19 @@ fn has_leftover_entries(old_dir: &Path, new_dir: &Path) -> bool {
     // existing in the new folder is the whole question.
     let mut pending: Vec<PathBuf> = vec![old_dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        // Fail closed: a directory that cannot be read may hold leftovers
+        // unseen, so it counts as leftover (the marker is kept and the
+        // move retried) instead of silently clearing the marker.
         let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+            return true;
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
             let path = entry.path();
             let Ok(relative) = path.strip_prefix(old_dir) else {
-                continue;
+                return true;
             };
             if std::fs::symlink_metadata(new_dir.join(relative)).is_err() {
                 return true;
@@ -467,12 +484,14 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
             let _ = std::fs::remove_file(&from);
             continue;
         }
-        if to.exists() {
+        if std::fs::symlink_metadata(&to).is_ok() {
             // `symlink_metadata`: a symlinked dir is never merged through (the
             // merge would move the *target's* entries); the link itself is left
             // in place as a leftover for the marker-retaining retry to report.
-            let from_real_dir = std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_dir());
-            let to_real_dir = std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir());
+            // Presence is `symlink_metadata`, not `exists()`: a broken symlink
+            // at `to` still occupies the name.
+            let from_real_dir = is_real_dir(&from);
+            let to_real_dir = is_real_dir(&to);
             if kind == EntryKind::Other && from_real_dir && to_real_dir {
                 // A colliding directory (e.g. a wallpaper folder): merge it
                 // recursively, moving only entries that do not exist yet,
@@ -545,8 +564,8 @@ fn merge_dir_recursive(
         // real (non-symlink) dirs recurse — a symlinked dir is a leaf that stays
         // behind as a leftover instead of being merged through its target.
         if std::fs::symlink_metadata(&dst).is_ok() {
-            let src_real_dir = std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir());
-            let dst_real_dir = std::fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir());
+            let src_real_dir = is_real_dir(&src);
+            let dst_real_dir = is_real_dir(&dst);
             if src_real_dir && dst_real_dir {
                 merge_dir_recursive(&src, &dst, done, visited)?;
             }
@@ -556,6 +575,14 @@ fn merge_dir_recursive(
         done.push((src, dst));
     }
     Ok(())
+}
+
+/// Whether `path` is a real directory (never a symlink to one). On Windows
+/// `symlink_metadata().is_dir()` reports `true` for a directory symlink,
+/// so the symlink check must come first / be explicit: merging through a
+/// symlinked dir would move the *target's* entries.
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
 fn rollback(done: &[(PathBuf, PathBuf)]) {

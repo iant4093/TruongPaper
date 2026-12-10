@@ -579,73 +579,6 @@ impl WallpaperHost {
         }
     }
 
-    /// Undoes a routed [`Self::set_source`] clobber of the span source monitor: the apply for
-    /// `monitor_id` turned out to be per-display (its runtime just landed there), so the span
-    /// source gets its previous source fields back. Skipped when the span source's fields no
-    /// longer match what the routed write installed (a concurrent apply to the span source
-    /// itself has since replaced them).
-    fn restore_clobbered_span_source(&self, monitor_id: &str) {
-        // Drain only this target's own stashed entries (keyed by target), restoring each to
-        // its *recorded* source — never to whatever the current span source happens to be,
-        // and never skipped just because span mode has turned off in the meantime. Entries
-        // for other targets stay for their own landing (or the span-toggle drain): draining
-        // them here restored a span source a concurrent apply was still writing to.
-        //
-        // Only entries whose restore guard still matches are drained: a later target's
-        // routed write may stand on the source right now (this entry's `written` no
-        // longer matches), in which case removing it anyway lost the link to the
-        // original fields — the later target's restore then installed this entry's
-        // `written` fields as the final state. Failed-guard entries stay stashed until
-        // their own restore (their target lands again, the span toggle drains, or a
-        // direct apply supersedes them), when the guard can match again.
-        // Lock order stash -> monitors, like the routed writes in `set_source`.
-        let mut stash = self.clobbered_span_source.lock();
-        let mut monitors = self.monitors.lock();
-        // Cascade: restoring this target's entry reverts its source to the entry's
-        // `previous` fields, which can expose a chain predecessor on the *same*
-        // source (its `written` now matches again). Loop until no newly-exposed
-        // matched entry remains — but only *landed* predecessors cascade (their
-        // own per-display landing already happened; their restore was deferred
-        // behind this write, so nothing else will ever restore them and the
-        // source would strand at their fields). A still-pending predecessor
-        // stays standing until its own landing.
-        let mut restored_sources: Vec<String> = Vec::new();
-        loop {
-            let key = stash
-                .iter()
-                .filter(|((source_id, target), entry)| {
-                    target == monitor_id || (entry.landed && restored_sources.contains(source_id))
-                })
-                .find(|((source_id, _), entry)| {
-                    monitors
-                        .get(source_id)
-                        .is_some_and(|rt| entry.written.matches(rt))
-                })
-                .map(|(key, _)| key.clone());
-            let Some(key) = key else {
-                if restored_sources.is_empty() {
-                    // This target landed but its guard is deferred behind a
-                    // later write: mark its entries landed so a later cascade
-                    // (that write's own restore) unwinds them.
-                    for ((_, target), entry) in stash.iter_mut() {
-                        if target == monitor_id {
-                            entry.landed = true;
-                        }
-                    }
-                }
-                break;
-            };
-            let Some(entry) = stash.remove(&key) else {
-                break;
-            };
-            if restore_clobbered_entry(&mut monitors, &key.0, entry)
-                && !restored_sources.contains(&key.0)
-            {
-                restored_sources.push(key.0.clone());
-            }
-        }
-    }
-
     /// Refreshes the `written` snapshot of the *standing* stash entry (the latest
     /// routed write on the source, i.e. the one whose `written` matched the source
     /// before the mutator changed it) whose span source a live mutator just changed
@@ -671,10 +604,42 @@ impl WallpaperHost {
             return;
         }
         for (source_id, pre, post) in affected {
-            for ((src, _), entry) in stash.iter_mut() {
-                if src == source_id && entry.written.matches_snapshot(pre) {
-                    entry.written = post.clone();
-                }
+            // Only the *standing* (latest) entry is rewritten: with identical
+            // adjacent writes several entries can carry the same `written`
+            // snapshot, and rewriting every match also rewrote predecessors —
+            // their `written` then no longer matched the fields a later
+            // restore installs from the standing entry's `previous`, stranding
+            // the cascade. The standing entry is the chain head: the match no
+            // other same-source entry builds on (no entry's `previous` matches
+            // its `written`). Ties (disconnected chains with identical
+            // snapshots, or a cycle) break deterministically by key, never by
+            // HashMap iteration order.
+            let mut matching: Vec<(String, String)> = stash
+                .iter()
+                .filter(|((src, _), entry)| src == source_id && entry.written.matches_snapshot(pre))
+                .map(|(key, _)| key.clone())
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            matching.sort();
+            let standing = matching
+                .iter()
+                .find(|key| {
+                    let written = &stash[*key].written;
+                    !stash.iter().any(|((src, _), entry)| {
+                        src == source_id
+                            && entry
+                                .previous
+                                .as_ref()
+                                .is_some_and(|prev| written.matches_snapshot(prev))
+                    })
+                })
+                .or_else(|| matching.first())
+                .expect("matching is non-empty")
+                .clone();
+            if let Some(entry) = stash.get_mut(&standing) {
+                entry.written = post.clone();
             }
         }
     }
@@ -713,23 +678,71 @@ impl WallpaperHost {
             .filter(|((source_id, _), _)| affected.contains(source_id))
             .map(|(key, entry)| (key.clone(), entry.written.clone(), entry.previous.clone()))
             .collect();
-        // New global fit per source, from a qualified (standing, unchanged-source)
-        // entry's just-refreshed `written`.
+        // New global fit per source, from the *standing* qualified entry's
+        // just-refreshed `written` — picked deterministically (chain head,
+        // then sorted key), never by HashMap iteration order: predecessors
+        // can also qualify (same generation/active) while still carrying a
+        // pre-refresh fit, and `or_insert` over an arbitrary order could
+        // propagate that stale fit to the whole chain.
         let mut new_fit: HashMap<String, (u32, u32, u32, crate::models::IpcFitMode)> =
             HashMap::new();
         let mut chain: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
-        for (key, written, previous) in &snaps {
-            if let Some(previous) = previous {
-                if previous.generation == written.generation && previous.active == written.active {
-                    new_fit.entry(key.0.clone()).or_insert((
-                        written.uniforms.from_fit_mode,
-                        written.uniforms.to_fit_mode,
-                        written.uniforms.transition_mode,
-                        written.adjustments.fit_mode,
-                    ));
-                    chain.insert(key.clone());
-                }
+        let qualified: Vec<&(String, String)> = snaps
+            .iter()
+            .filter(|(_, written, previous)| {
+                previous.as_ref().is_some_and(|previous| {
+                    previous.generation == written.generation && previous.active == written.active
+                })
+            })
+            .map(|(key, _, _)| key)
+            .collect();
+        let mut sources: Vec<&String> = qualified.iter().map(|key| &key.0).collect();
+        sources.sort();
+        sources.dedup();
+        for source_id in sources {
+            let mut candidates: Vec<&(String, String)> = qualified
+                .iter()
+                .copied()
+                .filter(|key| &key.0 == source_id)
+                .collect();
+            candidates.sort();
+            // Standing = chain head: no other snapshotted entry for this
+            // source builds on it (its `previous` matches no candidate's
+            // `written`). Sorted-key order breaks any remaining tie.
+            let standing = candidates
+                .iter()
+                .find(|key| {
+                    let written = &snaps
+                        .iter()
+                        .find(|(k, _, _)| k.0 == key.0 && k.1 == key.1)
+                        .expect("qualified candidate is in snaps")
+                        .1;
+                    !snaps.iter().any(|(other_key, _, other_previous)| {
+                        &other_key.0 == source_id
+                            && other_previous
+                                .as_ref()
+                                .is_some_and(|prev| written.matches_snapshot(prev))
+                    })
+                })
+                .or_else(|| candidates.first())
+                .expect("source has a qualified candidate");
+            let written = &snaps
+                .iter()
+                .find(|(k, _, _)| k.0 == standing.0 && k.1 == standing.1)
+                .expect("standing candidate is in snaps")
+                .1;
+            new_fit.insert(
+                source_id.clone(),
+                (
+                    written.uniforms.from_fit_mode,
+                    written.uniforms.to_fit_mode,
+                    written.uniforms.transition_mode,
+                    written.adjustments.fit_mode,
+                ),
+            );
+            for key in &candidates {
+                chain.insert((*key).clone());
             }
         }
         // Transitive cascade predecessors: an entry whose `written` matches a
@@ -901,18 +914,89 @@ impl WallpaperHost {
         // target's routed write interleaved between this apply's `set_source` and
         // the runtime install below (see the routed branch).
         let mut paired_fields: Option<SpanSourceSnapshot> = None;
+        #[cfg(target_os = "windows")]
+        {
+            // Stopped outside the locks below: `stop` waits (bounded) for the
+            // process to exit.
+            let old = self.applications.lock().remove(routed.as_str());
+            if let Some(mut process) = old {
+                process.stop();
+            }
+        }
+        let global = *self.global_paused.lock();
+        // The stash -> monitors locks are held across the capture *and* the
+        // install below: dropping them between the standing check and the
+        // install let an interleaved routed write change the source fields
+        // (and generation) the capture had just validated against.
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
         if routed == monitor_id {
             // The paired `set_source` may have routed this apply's source fields to the span
             // source before the runtime kind was known; undo that clobber (this target's
-            // own stash entries only).
-            self.restore_clobbered_span_source(monitor_id);
+            // own stash entries only, then landed cascade predecessors on the
+            // restored sources — the `restore_clobbered_span_source` drain,
+            // inlined here under the already-held locks).
+            let mut restored_sources: Vec<String> = Vec::new();
+            loop {
+                let key = stash
+                    .iter()
+                    .filter(|((source_id, target), entry)| {
+                        target == monitor_id
+                            || (entry.landed && restored_sources.contains(source_id))
+                    })
+                    .find(|((source_id, _), entry)| {
+                        monitors
+                            .get(source_id)
+                            .is_some_and(|rt| entry.written.matches(rt))
+                    })
+                    .map(|(key, _)| key.clone());
+                let Some(key) = key else {
+                    if restored_sources.is_empty() {
+                        // This target landed but its guard is deferred behind a
+                        // later write: mark its entries landed so a later
+                        // cascade (that write's own restore) unwinds them.
+                        for ((_, target), entry) in stash.iter_mut() {
+                            if target == monitor_id {
+                                entry.landed = true;
+                            }
+                        }
+                    }
+                    break;
+                };
+                let Some(entry) = stash.remove(&key) else {
+                    break;
+                };
+                if restore_clobbered_entry(&mut monitors, &key.0, entry)
+                    && !restored_sources.contains(&key.0)
+                {
+                    restored_sources.push(key.0.clone());
+                }
+            }
             // A direct apply landing on a span source itself supersedes any routed writes
-            // stashed against it (for other targets): drop those entries so a later restore
-            // cannot resurrect the pre-apply fields (the next routed write captures a fresh
-            // `previous`).
-            self.clobbered_span_source
-                .lock()
-                .retain(|(source_id, _), _| source_id != monitor_id);
+            // stashed against it (for other targets): restore their previous
+            // fields (in chain order, while the guard matches) *before*
+            // dropping the entries, so the pre-apply fields are not lost
+            // under the runtime installed below. Entries whose guard no
+            // longer matches are superseded by this apply (its generation
+            // moves on below, so they could never match again) and drop.
+            loop {
+                let key = stash
+                    .iter()
+                    .filter(|((source_id, _), entry)| {
+                        source_id == monitor_id
+                            && monitors
+                                .get(source_id)
+                                .is_some_and(|rt| entry.written.matches(rt))
+                    })
+                    .map(|(key, _)| key.clone())
+                    .next();
+                let Some(key) = key else { break };
+                let Some(entry) = stash.remove(&key) else {
+                    break;
+                };
+                restore_clobbered_entry(&mut monitors, &key.0, entry);
+            }
+            stash.retain(|(source_id, _), _| source_id != monitor_id);
         } else {
             // The routed source fields stand; this target's stash entry is drained. Other
             // targets' entries against the same source stay (their `written` no longer
@@ -925,9 +1009,8 @@ impl WallpaperHost {
             // and reinstall them on the routed runtime below, so the installed
             // runtime and its source fields stay coherent (the other target's
             // entry then gives up cleanly against the new generation).
-            // Lock order stash -> monitors, like the routed writes.
-            let mut stash = self.clobbered_span_source.lock();
-            let monitors = self.monitors.lock();
+            // Lock order stash -> monitors, like the routed writes (held
+            // across the install below — see the lock acquisition above).
             if let Some(entry) = stash.remove(&(routed.clone(), monitor_id.to_string())) {
                 let standing = monitors
                     .get(&routed)
@@ -938,21 +1021,13 @@ impl WallpaperHost {
             }
         }
         let monitor_id = routed.as_str();
-        #[cfg(target_os = "windows")]
-        {
-            // Stopped outside the lock: `stop` waits (bounded) for the process to exit.
-            let old = self.applications.lock().remove(monitor_id);
-            if let Some(mut process) = old {
-                process.stop();
-            }
-        }
-        let global = *self.global_paused.lock();
         // Generation allocation, pending-photo install and the runtime install happen under
-        // one monitors lock: fetching the generation first and installing later let a
-        // concurrent apply for the same monitor take a higher generation and finish first,
-        // after which this older apply overwrote it with its stale generation.
-        // Lock order here is monitors -> pending_photos (no path nests them the other way).
-        let mut monitors = self.monitors.lock();
+        // the monitors lock held since the capture above: fetching the generation first
+        // and installing later let a concurrent apply for the same monitor take a higher
+        // generation and finish first, after which this older apply overwrote it with
+        // its stale generation.
+        // Lock order here is stash -> monitors -> pending_photos (no path nests them
+        // the other way).
         let generation = self.next_generation.fetch_add(1, Ordering::AcqRel) + 1;
         {
             // The image is stored before the new generation becomes visible to the render thread.
@@ -989,6 +1064,7 @@ impl WallpaperHost {
             }
         }
         drop(monitors);
+        drop(stash);
         self.bump();
         (previous, generation)
     }
@@ -1013,15 +1089,20 @@ impl WallpaperHost {
             if routed != monitor_id {
                 let mut stash = self.clobbered_span_source.lock();
                 let monitors = self.monitors.lock();
-                let standing = stash
-                    .get(&(routed.clone(), monitor_id.to_string()))
-                    .is_some_and(|entry| {
-                        monitors
-                            .get(&routed)
-                            .is_some_and(|rt| entry.written.matches(rt))
-                    });
+                let key = (routed.clone(), monitor_id.to_string());
+                let standing = stash.get(&key).is_some_and(|entry| {
+                    monitors
+                        .get(&routed)
+                        .is_some_and(|rt| entry.written.matches(rt))
+                });
                 if standing {
-                    stash.remove(&(routed.clone(), monitor_id.to_string()));
+                    stash.remove(&key);
+                } else if let Some(entry) = stash.get_mut(&key) {
+                    // Not standing (a later routed write stands), but the photo
+                    // already on the source *is* this target's landed runtime:
+                    // mark it landed so the later write's restore cascades
+                    // through it instead of stranding on its pending entry.
+                    entry.landed = true;
                 }
             }
         } else {
@@ -1073,61 +1154,80 @@ impl WallpaperHost {
         // entries whose guard does not match yet (a later target's write still stands)
         // stay stashed for their own restore instead of pairing wrongly with it.
         {
-            let disconnected: Vec<(String, String)> = self
-                .clobbered_span_source
-                .lock()
+            // Stash -> monitors held across the whole drain (the established
+            // lock order): dropping the stash lock mid-drain let a routed
+            // write for the same key interleave and be overwritten by the
+            // re-stash, and it blocked cascading into the stash itself.
+            let mut stash = self.clobbered_span_source.lock();
+            let disconnected: Vec<(String, String)> = stash
                 .keys()
                 .filter(|(_, target)| !connected.contains(target))
                 .cloned()
                 .collect();
             if !disconnected.is_empty() {
-                let mut stash = self.clobbered_span_source.lock();
                 let mut drained: Vec<((String, String), ClobberedSpanSource)> = disconnected
                     .into_iter()
                     .filter_map(|key| stash.remove(&key).map(|entry| (key, entry)))
                     .collect();
-                drop(stash);
                 let mut monitors = self.monitors.lock();
-                let mut progress = true;
-                while progress {
-                    progress = false;
+                let mut restored_sources: Vec<String> = Vec::new();
+                // Restore in chain order. Restoring a drained entry can expose
+                // an already-stashed *landed* predecessor on the same source
+                // (its target landed earlier, its restore deferred behind
+                // this write): cascade into those stash entries too, or the
+                // source strands at the predecessor's fields on disconnect.
+                loop {
                     if let Some(pos) = drained.iter().position(|((source_id, _), entry)| {
                         monitors
                             .get(source_id)
                             .is_some_and(|rt| entry.written.matches(rt))
                     }) {
                         let ((source_id, _), entry) = drained.remove(pos);
-                        progress = restore_clobbered_entry(&mut monitors, &source_id, entry);
+                        if restore_clobbered_entry(&mut monitors, &source_id, entry)
+                            && !restored_sources.contains(&source_id)
+                        {
+                            restored_sources.push(source_id);
+                        }
+                        continue;
                     }
+                    let predecessor = stash
+                        .iter()
+                        .filter(|((source_id, _), entry)| {
+                            entry.landed && restored_sources.contains(source_id)
+                        })
+                        .find(|((source_id, _), entry)| {
+                            monitors
+                                .get(source_id)
+                                .is_some_and(|rt| entry.written.matches(rt))
+                        })
+                        .map(|(key, _)| key.clone());
+                    let Some(key) = predecessor else {
+                        break;
+                    };
+                    let Some(entry) = stash.remove(&key) else {
+                        break;
+                    };
+                    restore_clobbered_entry(&mut monitors, &key.0, entry);
                 }
-                drop(monitors);
-                if !drained.is_empty() {
-                    // Guard never matched (a standing later write): keep the entries so
-                    // that write's own landing / the span-toggle drain can still unwind
-                    // the chain to the original fields. Re-validate under both locks
-                    // before re-stashing: while the stash lock was dropped a routed
-                    // write for the same key may have been inserted (a blind `extend`
-                    // would overwrite it with this stale drained entry), and a drained
-                    // entry whose guard matches again now restores instead of
-                    // re-stashing over the standing fields.
-                    let mut stash = self.clobbered_span_source.lock();
-                    let mut monitors = self.monitors.lock();
-                    for (key, mut entry) in drained {
-                        if stash.contains_key(&key) {
-                            continue;
-                        }
-                        let matches_now = monitors
-                            .get(&key.0)
-                            .is_some_and(|rt| entry.written.matches(rt));
-                        if matches_now {
-                            restore_clobbered_entry(&mut monitors, &key.0, entry);
-                        } else {
-                            // Landed by disconnect: the target never lands its paired
-                            // runtime, so a later cascade must treat this entry as
-                            // landed (its restore was deferred, not pending).
-                            entry.landed = true;
-                            stash.insert(key, entry);
-                        }
+                for (key, mut entry) in drained {
+                    if stash.contains_key(&key) {
+                        continue;
+                    }
+                    let matches_now = monitors
+                        .get(&key.0)
+                        .is_some_and(|rt| entry.written.matches(rt));
+                    if matches_now {
+                        restore_clobbered_entry(&mut monitors, &key.0, entry);
+                    } else {
+                        // Guard never matched (a standing later write): keep the
+                        // entry so that write's own landing / the span-toggle
+                        // drain can still unwind the chain to the original
+                        // fields. Landed by disconnect: the target never lands
+                        // its paired runtime, so a later cascade must treat
+                        // this entry as landed (its restore was deferred, not
+                        // pending).
+                        entry.landed = true;
+                        stash.insert(key, entry);
                     }
                 }
             }

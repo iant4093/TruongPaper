@@ -192,6 +192,11 @@ mod platform {
             observe(distributed, "com.apple.screenIsLocked", "pause", "lock");
             observe(distributed, "com.apple.screenIsUnlocked", "resume", "lock");
         }
+        // Post-registration reseed: a display-sleep or lock transition landing
+        // between the seed in `super::start` and the observer registration
+        // above fires no event we could have caught, so re-read the current
+        // state now that the observers are live.
+        seed_initial_state();
     }
 }
 
@@ -441,6 +446,13 @@ mod platform {
                             "power watcher window creation failed (attempt {attempt}): {err}; \
                              retrying in {delay:?}"
                         );
+                        // Reseed on every failed attempt (like the registration
+                        // retries below): a connect/disconnect/lock transition
+                        // landing while creation keeps failing must still be
+                        // picked up instead of waiting for the next registration.
+                        seed_remote_state();
+                        seed_console_state();
+                        seed_locked_state();
                         std::thread::sleep(delay);
                         delay = (delay * 2).min(std::time::Duration::from_secs(8));
                     }

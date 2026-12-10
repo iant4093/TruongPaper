@@ -329,8 +329,9 @@ pub fn read_exif_line(path: &Path) -> Option<String> {
 /// [`read_exif_line`] confined to a caller-provided cache root (`<app_data>/
 /// wallpapers/photos`, see [`crate::data_dir::photos_root`]): with a root, only
 /// direct children of that exact root are opened; without one, the root pinned
-/// at first use ([`pin_photos_root`]) applies, and only before any pinning does
-/// the legacy `wallpapers/photos` layout confinement below stand in.
+/// at first use ([`pin_photos_root`]) applies, and with no pin (pinning was
+/// refused, e.g. a symlinked component) the read is denied outright rather
+/// than falling back to any directory merely *named* `wallpapers/photos`.
 pub fn read_exif_line_in(path: &Path, photos_root: Option<&Path>) -> Option<String> {
     // Confine to the photo cache layout first (callers only pass cached photos under
     // `<app_data>/wallpapers/photos/…`): a path outside it is never opened. The open
@@ -340,10 +341,7 @@ pub fn read_exif_line_in(path: &Path, photos_root: Option<&Path>) -> Option<Stri
     // us, and the fd metadata check rejects anything that is not a regular file).
     let confined = match photos_root {
         Some(root) => confined_cache_path_in(path, root)?,
-        None => match PINNED_PHOTOS_ROOT.get() {
-            Some(root) => confined_cache_path_in(path, root)?,
-            None => confined_cache_path(path)?,
-        },
+        None => confined_cache_path_in(path, PINNED_PHOTOS_ROOT.get()?)?,
     };
     let file = open_nonblocking(&confined)?;
     let metadata = file.metadata().ok()?;
@@ -375,42 +373,58 @@ pub fn read_exif_line_in(path: &Path, photos_root: Option<&Path>) -> Option<Stri
 /// wins; later pins (the same root in practice) are ignored.
 static PINNED_PHOTOS_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
-/// Pins the photos cache root for [`read_exif_line`]'s confinement. Canonicalized
-/// when the directory exists; a not-yet-created root is stored as given (the
-/// per-read confinement canonicalizes both sides again).
+/// Pins the photos cache root for [`read_exif_line`]'s confinement. The pin
+/// is computed by no-follow walk from the app-data anchor (see
+/// [`canonical_root_no_follow`]): canonicalizing the lexical root alone
+/// would let a `wallpapers`/`photos` symlink swap redefine the root to its
+/// target. A root that cannot be walked that way (missing, not a directory,
+/// or any component a symlink) is *refused* — nothing is pinned, and
+/// unpinned reads deny (see [`read_exif_line_in`]).
 pub fn pin_photos_root(root: &Path) {
-    let pinned = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let _ = PINNED_PHOTOS_ROOT.set(pinned);
+    if let Some(pinned) = canonical_root_no_follow(root) {
+        let _ = PINNED_PHOTOS_ROOT.set(pinned);
+    }
+}
+
+/// The canonical cache root for a lexical `root`, computed without letting
+/// any component below the app-data anchor redefine it: the anchor
+/// (`<app_data>` for the `wallpapers/photos` layout) is canonicalized — the
+/// trusted creation path — then each remaining component (`wallpapers`,
+/// `photos`) is walked with `symlink_metadata` and refused if it is a
+/// symlink or not a directory. A root outside that layout is canonicalized
+/// whole (no components below its own anchor to walk).
+fn canonical_root_no_follow(root: &Path) -> Option<std::path::PathBuf> {
+    let (anchor, components): (&Path, &[&str]) = if root.file_name().is_some_and(|n| n == "photos")
+        && root
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "wallpapers")
+    {
+        (root.parent()?.parent()?, &["wallpapers", "photos"])
+    } else {
+        (root, &[])
+    };
+    let mut current = std::fs::canonicalize(anchor).ok()?;
+    for component in components {
+        let next = current.join(component);
+        let metadata = std::fs::symlink_metadata(&next).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return None;
+        }
+        current = next;
+    }
+    Some(current)
 }
 
 /// The canonical form of `path` when it is a direct child of the given cache
-/// `root` (canonicalized here, so a caller passing the un-resolved
-/// `<app_data>/wallpapers/photos` still confines against the real directory),
-/// else `None`.
+/// `root`, else `None`. The root goes through the same no-follow walk as
+/// the pin ([`canonical_root_no_follow`]) on every read — never a by-path
+/// `canonicalize(root)`, which a swapped-in symlink component would
+/// resolve to its target and happily confine against.
 fn confined_cache_path_in(path: &Path, root: &Path) -> Option<std::path::PathBuf> {
     let canon = std::fs::canonicalize(path).ok()?;
-    let root = std::fs::canonicalize(root).ok()?;
+    let root = canonical_root_no_follow(root)?;
     (canon.parent() == Some(root.as_path())).then_some(canon)
-}
-
-/// The canonical form of `path` when it is a direct child of a `wallpapers/photos/`
-/// cache directory (the layout every caller passes: `app_data_dir.join(file_path)`
-/// with `file_path = wallpapers/photos/<id>.jpg`), else `None`. This function has no
-/// app-data parameter (its callers in `commands/photo.rs` are outside this module's
-/// edit scope for the root-param form), so the cache root is derived from the layout
-/// itself — the same confinement `photo_preview` applies against its known root,
-/// expressed over the canonical path, tightened to the exact one-level layout.
-/// Residual: a file planted directly under *a* `wallpapers/photos` directory is in
-/// bounds; the fd-relative no-follow open still refuses symlink components.
-fn confined_cache_path(path: &Path) -> Option<std::path::PathBuf> {
-    let canon = std::fs::canonicalize(path).ok()?;
-    let parent = canon.parent()?;
-    let confined = parent.file_name().is_some_and(|n| n == "photos")
-        && parent
-            .parent()
-            .and_then(|grandparent| grandparent.file_name())
-            .is_some_and(|n| n == "wallpapers");
-    confined.then_some(canon)
 }
 
 /// Opens `path` for reading without following any symlink component (fd-relative

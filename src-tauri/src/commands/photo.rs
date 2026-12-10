@@ -165,6 +165,11 @@ impl PhotoServiceState {
             rate_limit_remaining: self.limiter.remaining(),
             downloads_today: photo_downloads_on(&conn, &local_day()).unwrap_or(0),
             downloads_per_day,
+            // Raw persisted preference (mode-independent), distinct from the
+            // effective filter.featured_only above (round-8 cross-agent field).
+            featured_only_persisted: truongpaper_core::repo::load_photo_settings(&conn)
+                .map(|s| s.featured_only)
+                .unwrap_or(false),
             album_titles: crate::photo_caption::all_album_titles(&conn),
         })
     }
@@ -583,8 +588,34 @@ fn routed_previous_runtime(
 /// Web/Video/Application as its runtime entry (its window/process was torn down by the
 /// install and is not revived, but the monitor is not misclassified as an empty photo
 /// display invisible to recovery either). `Photo { path: None }` is only installed when
-/// the previous runtime was a photo or none. No-op when the monitor no longer shows the
+/// the restored source actually shows photos (PhotoApi/Playlist); a Workshop/None
+/// source gets its proper `ActiveRuntime::None` runtime instead of being
+/// misclassified as an empty photo display. No-op when the monitor no longer shows the
 /// installed photo (a newer apply replaced it meanwhile).
+///
+/// Installs the empty fallback runtime for `source` on `routed` (the entry the
+/// checked install landed on, so a span-routed Workshop/None restore clears the
+/// routed entry instead of stranding the shown photo there).
+fn install_unshow_fallback_runtime(
+    host: &crate::host::WallpaperHost,
+    routed: &str,
+    source: &WallpaperSource,
+) {
+    let active = match source {
+        WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. } => {
+            crate::host::ActiveRuntime::Photo { path: None }
+        }
+        WallpaperSource::Workshop { .. } | WallpaperSource::None => {
+            crate::host::ActiveRuntime::None
+        }
+    };
+    host.set_runtime(
+        routed,
+        active,
+        crate::models::UniversalAdjustments::default(),
+        false,
+    );
+}
 fn unshow_photo(
     app: &AppHandle,
     monitor_id: &str,
@@ -597,31 +628,31 @@ fn unshow_photo(
     };
     let host = &state.host;
     let shows_shown = |active: &crate::host::ActiveRuntime| matches!(active, crate::host::ActiveRuntime::Photo { path: Some(p) } if p == shown_path);
-    let shown_here = host
-        .monitor(monitor_id)
-        .is_some_and(|rt| shows_shown(&rt.active));
-    // Span routing draws the installed photo on the span source's entry, not the target's:
-    // accept that only when the shown path is on exactly one entry (ours) — with the same
-    // photo legitimately assigned elsewhere there are two, and the target-entry check
-    // above (or nothing) decides. The single elsewhere entry must also be the *current*
-    // routed entry for this monitor, still at the snapshot generation: a stale secondary
-    // entry (span routing moved on, or its runtime was replaced after the snapshot) is
-    // not where this install landed, so it must not license an unshow here.
-    let shown_once_elsewhere = {
-        let matches: Vec<_> = host
-            .monitors_snapshot()
-            .into_iter()
-            .filter(|(_, rt)| shows_shown(&rt.active))
-            .collect();
-        let routed = host.route_apply(monitor_id, true);
-        matches.len() == 1
-            && matches[0].0 != monitor_id
-            && matches[0].0 == routed
-            && host.monitor(&routed).is_some_and(|rt| {
-                rt.generation == matches[0].1.generation && shows_shown(&rt.active)
-            })
-    };
-    if !shown_here && !shown_once_elsewhere {
+    // Both checks are tied to the *routed* entry for this monitor, generation-stable
+    // between one snapshot and a re-read: span routing draws the installed photo on
+    // the span source's entry, not necessarily the target's, so a target-entry
+    // coincidence (the same path legitimately showing there) must not license an
+    // unshow when the install landed elsewhere, and a stale secondary entry (span
+    // routing moved on, or its runtime was replaced after the snapshot) is not
+    // where this install landed either. The routed entry showing the path is
+    // sufficient on its own (`shown_here` when it is the target itself,
+    // `shown_on_routed_elsewhere` when it is the span source): other entries
+    // showing the same path do not veto it.
+    let routed_at_check = host.route_apply(monitor_id, true);
+    let routed_snapshot_generation = host
+        .monitors_snapshot()
+        .into_iter()
+        .find(|(id, _)| id == &routed_at_check)
+        .and_then(|(_, rt)| shows_shown(&rt.active).then_some(rt.generation));
+    let routed_still_shows = routed_snapshot_generation.is_some_and(|generation| {
+        host.route_apply(monitor_id, true) == routed_at_check
+            && host
+                .monitor(&routed_at_check)
+                .is_some_and(|rt| rt.generation == generation && shows_shown(&rt.active))
+    });
+    let shown_here = routed_at_check == monitor_id && routed_still_shows;
+    let shown_on_routed_elsewhere = routed_at_check != monitor_id && routed_still_shows;
+    if !shown_here && !shown_on_routed_elsewhere {
         return;
     }
     let restored_source = match previous {
@@ -652,12 +683,7 @@ fn unshow_photo(
                     );
                 }
                 _ => {
-                    host.set_runtime(
-                        monitor_id,
-                        crate::host::ActiveRuntime::Photo { path: None },
-                        crate::models::UniversalAdjustments::default(),
-                        false,
-                    );
+                    install_unshow_fallback_runtime(host, &routed_at_check, &prev.source);
                 }
             }
             prev.source.clone()
@@ -672,12 +698,7 @@ fn unshow_photo(
             // it on the routed entry with the photo defaults.
             let restored =
                 set_photo_host_source(&state, monitor_id).unwrap_or(WallpaperSource::PhotoApi);
-            host.set_runtime(
-                monitor_id,
-                crate::host::ActiveRuntime::Photo { path: None },
-                crate::models::UniversalAdjustments::default(),
-                false,
-            );
+            install_unshow_fallback_runtime(host, &routed_at_check, &restored);
             restored
         }
     };
@@ -944,9 +965,10 @@ pub async fn photo_rotate_next(
     monitor_id: Option<String>,
 ) -> Result<PhotoItem, String> {
     crate::commands::updater::ensure_not_updater_shutdown()?;
-    let item = rotate_photo_next(&app, &state, monitor_id.clone()).await?;
-    crate::scheduler::note_manual_rotation(monitor_id.as_deref(), false);
-    Ok(item)
+    // Manual rotations bump their generation inside `rotate_photo_next` while it
+    // still holds the monitors' apply locks (scheduler contract), so a waiting
+    // cloned draw rechecks after acquiring the lock and sees the bump.
+    rotate_photo_next(&app, &state, monitor_id.clone(), true).await
 }
 
 /// Body of [`photo_rotate_next`], shared with the rotation scheduler (which must not reset its
@@ -955,6 +977,7 @@ pub(crate) async fn rotate_photo_next(
     app: &AppHandle,
     state: &PhotoServiceState,
     monitor_id: Option<String>,
+    manual: bool,
 ) -> Result<PhotoItem, String> {
     // Register from entry, before the apply-lock wait below: the updater drain must
     // observe this apply even while it is still queued behind another apply (the
@@ -969,7 +992,7 @@ pub(crate) async fn rotate_photo_next(
     let _apply = lock_monitor_applies(targets.iter().map(|(id, _)| id.as_str())).await;
     let current = crate::db::monitor_sources(&state.db.lock())?;
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
-    let targets = targets
+    let targets: Vec<(String, bool)> = targets
         .into_iter()
         .filter(|(id, _)| {
             let source = current.get(id).cloned().unwrap_or_default();
@@ -986,7 +1009,17 @@ pub(crate) async fn rotate_photo_next(
             unchanged && photo_rotation_allowed(&source, monitor_id.is_some(), photo_runtime)
         })
         .collect();
-    rotate_photo_targets(app, state, targets, false).await
+    let target_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+    let result = rotate_photo_targets(app, state, targets, false).await;
+    // Manual bump under the still-held apply locks (see `note_manual_rotation`):
+    // a scheduler cloned draw waiting on these locks rechecks the generation
+    // only after acquiring them, so it observes this bump and stands down.
+    if manual && result.is_ok() {
+        for id in &target_ids {
+            crate::scheduler::note_manual_rotation(Some(id), false);
+        }
+    }
+    result
 }
 
 /// Only called by `show_photo` while its caller holds this monitor's apply lock.
@@ -2085,31 +2118,44 @@ pub async fn photo_blacklist_and_skip(
             // restore the blacklisted photo; a newer user apply that installed
             // anything else also fails the check and is never clobbered to `None`.
             if let Some(app_state) = app.try_state::<AppState>() {
-                let _apply = lock_monitor_apply(&mid).await;
                 // The clear below installs via `set_runtime(&mid, Photo{None})`,
                 // which routes span-eligible runtimes to the span source: guard on
                 // that routed entry, not the target's, which a spanned apply never
-                // touches.
-                let routed = app_state.host.route_apply(&mid, true);
-                let expected_path = blacklisted_path
-                    .as_ref()
-                    .or_else(|| photo_paths_at_entry.get(&routed));
-                let still_shows_blacklisted = expected_path.is_some_and(|want| {
-                    app_state.host.monitor(&routed).is_some_and(|rt| {
-                        matches!(&rt.active, crate::host::ActiveRuntime::Photo { path: Some(p) } if p == want)
-                    })
-                });
-                if still_shows_blacklisted {
-                    // `Photo { path: None }`, not `None`: `empty_photo_displays` only finds
-                    // Photo-API displays still waiting for a photo, so an `ActiveRuntime::None`
-                    // clear would be invisible to the recovery refill forever.
-                    app_state.host.set_runtime(
-                        &mid,
-                        crate::host::ActiveRuntime::Photo { path: None },
-                        crate::models::UniversalAdjustments::default(),
-                        false,
-                    );
-                    retry_empty_displays_later(&app);
+                // touches — and hold the *routed* entry's apply lock (in sorted
+                // order with the target's) across the check + clear, so an apply
+                // to the span source cannot land between them and be clobbered.
+                // Routing is re-read under both locks; if it moved since the
+                // candidate was computed, drop the guards and retry with the
+                // new routed entry.
+                loop {
+                    let routed_candidate = app_state.host.route_apply(&mid, true);
+                    let _apply =
+                        lock_monitor_applies([mid.as_str(), routed_candidate.as_str()]).await;
+                    let routed = app_state.host.route_apply(&mid, true);
+                    if routed != routed_candidate {
+                        continue;
+                    }
+                    let expected_path = blacklisted_path
+                        .as_ref()
+                        .or_else(|| photo_paths_at_entry.get(&routed));
+                    let still_shows_blacklisted = expected_path.is_some_and(|want| {
+                        app_state.host.monitor(&routed).is_some_and(|rt| {
+                            matches!(&rt.active, crate::host::ActiveRuntime::Photo { path: Some(p) } if p == want)
+                        })
+                    });
+                    if still_shows_blacklisted {
+                        // `Photo { path: None }`, not `None`: `empty_photo_displays` only finds
+                        // Photo-API displays still waiting for a photo, so an `ActiveRuntime::None`
+                        // clear would be invisible to the recovery refill forever.
+                        app_state.host.set_runtime(
+                            &mid,
+                            crate::host::ActiveRuntime::Photo { path: None },
+                            crate::models::UniversalAdjustments::default(),
+                            false,
+                        );
+                        retry_empty_displays_later(&app);
+                    }
+                    break;
                 }
             }
         }

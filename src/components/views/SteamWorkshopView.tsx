@@ -264,6 +264,13 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     if (wasLoadFailed.current && !loadFailed && active && document.activeElement === document.body) searchRef.current?.focus();
     wasLoadFailed.current = loadFailed;
   }, [loadFailed, active]);
+  // Refresh library is disabled while syncing, which drops its focus to
+  // <body>: on settle, mirror the Retry recovery above and land on search.
+  const wasSyncing = useRef(false);
+  useEffect(() => {
+    if (wasSyncing.current && !syncing && active && document.activeElement === document.body) searchRef.current?.focus();
+    wasSyncing.current = syncing;
+  }, [syncing, active]);
 
   return (
     <div>
@@ -313,7 +320,9 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             : workshopCount === 0 ? 'No Workshop wallpapers installed yet.' : 'No installed wallpapers match.'}
           <div className="empty-actions">
             <button type="button" className="button button-primary" onClick={onBrowse}>Browse Discover</button>
-            {loadFailed && <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>}
+            {/* Single Retry: with a stale list the banner above already carries
+                it, so the empty state only retries when there is no banner. */}
+            {loadFailed && workshopCount === 0 && <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>}
           </div>
         </div>
       )}

@@ -468,6 +468,21 @@ describe('services/updates', () => {
     expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
   });
 
+  it('does not relaunch — and still rejects with the restore error — when the restore-previous dialog itself rejects', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    invokeMock.mockResolvedValue(undefined);
+    update.install.mockRejectedValueOnce(new Error('failed to install the update and to restore the previous app, which was left at /tmp/x'));
+    // The dialog call in the restore branch must be caught: its rejection
+    // (dialog down) must never replace the original restore error.
+    messageMock.mockRejectedValueOnce(new Error('dialog unavailable'));
+    await expect(m.installUpdate(() => {})).rejects.toThrow('restore the previous app');
+    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('/tmp/x'), expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
+  });
+
   it('still installs if runtime_shutdown_for_update fails', async () => {
     const m = await freshModule();
     const update = fakeUpdate();

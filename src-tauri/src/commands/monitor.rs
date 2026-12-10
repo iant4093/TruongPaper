@@ -95,33 +95,34 @@ pub fn assign_monitor_ids(names: &[Option<String>]) -> Vec<String> {
 /// the connected monitor ([`truongpaper_platform::display_identity`]) and names from its EDID
 /// ("DELL U2720Q", else "Display <n>"). Elsewhere the OS name is stable and readable.
 fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, Vec<String>) {
-    use truongpaper_platform::display_identity::{
-        display_identities, display_names, stable_id_for_gdi_name,
-    };
+    use truongpaper_platform::display_identity::{display_identities, display_names};
     let identities = display_identities();
     if cfg!(target_os = "windows") {
-        let found: Vec<_> = os_names
+        // Clone targets share one GDI name but carry different stable ids and
+        // friendly names. Id and friendly name must come from the *same*
+        // chosen entry — the smallest stable id among the matches, the
+        // platform's deterministic GDI-name resolution
+        // (`stable_id_for_gdi_name`, which returns only the id) — never a
+        // first-enumerated match for one and the minimum for the other:
+        // enumeration order must not rename a display, and the name must
+        // describe the panel the id names.
+        let chosen: Vec<_> = os_names
             .iter()
             .map(|name| {
                 name.as_deref().and_then(|n| {
                     identities
                         .iter()
-                        .find(|d| d.gdi_name.eq_ignore_ascii_case(n))
+                        .filter(|d| d.gdi_name.eq_ignore_ascii_case(n))
+                        .min_by(|a, b| a.stable_id.cmp(&b.stable_id))
                 })
             })
             .collect();
-        // Ids resolve through the platform's deterministic GDI-name lookup (the
-        // smallest stable id among clone targets sharing one GDI name), never a
-        // first-enumerated match: enumeration order must not rename a display.
-        let ids = os_names
+        let ids = chosen
             .iter()
-            .map(|name| {
-                name.as_deref()
-                    .and_then(|n| stable_id_for_gdi_name(&identities, n).map(str::to_string))
-                    .or_else(|| name.clone())
-            })
+            .zip(os_names.iter())
+            .map(|(entry, name)| entry.map(|d| d.stable_id.clone()).or_else(|| name.clone()))
             .collect();
-        let friendly: Vec<Option<String>> = found
+        let friendly: Vec<Option<String>> = chosen
             .iter()
             .map(|d| d.and_then(|d| d.friendly_name.clone()))
             .collect();
@@ -666,7 +667,7 @@ fn sha256_reader<R: std::io::Read>(mut reader: R) -> Result<String, String> {
 /// Streaming SHA-256 of a file's contents, hex-encoded (size-capped; see
 /// [`MAX_APPLICATION_HASH_BYTES`]).
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = open_exe_no_follow(path)?;
     if file.metadata().map_err(|e| e.to_string())?.len() > MAX_APPLICATION_HASH_BYTES {
         return Err(format!(
             "Executable is larger than {} MiB; refusing to fingerprint it",
@@ -765,8 +766,27 @@ fn file_identity_for_handle(file: &std::fs::File) -> Result<FileIdentity, String
 /// (so Windows compares the volume/file index of the file behind the path, not just
 /// size+mtime from a path stat).
 fn file_identity_for_path(path: &Path) -> Result<FileIdentity, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = open_exe_no_follow(path)?;
     file_identity_for_handle(&file)
+}
+
+/// Opens an executable without following symlinks and without ever blocking on
+/// a FIFO/device in place of the file: `path` is canonicalized first (the
+/// `photo_preview` walk requires a canonical path and refuses symlink
+/// components), then opened via `crate::photo_preview::open_no_follow_sync`
+/// (`O_NOFOLLOW | O_NONBLOCK` component walk on Unix; reparse/device-refusing
+/// `CreateFileW` on Windows). A non-regular open result (a FIFO swapped in
+/// after the caller's checks) is refused from its metadata before any read.
+fn open_exe_no_follow(path: &Path) -> Result<std::fs::File, String> {
+    let canon = path.canonicalize().map_err(|e| e.to_string())?;
+    let file = crate::photo_preview::open_no_follow_sync(&canon).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err(format!(
+            "{} is not a regular file; refusing to open it",
+            path.display()
+        ));
+    }
+    Ok(file)
 }
 
 /// Opens `exe` once, hashes it *from that handle*, and verifies the handle still describes
@@ -777,7 +797,7 @@ fn file_identity_for_path(path: &Path) -> Result<FileIdentity, String> {
 /// platform (on Unix a `/dev/fd` exec would close it, but is not portable); the identity +
 /// hash recheck makes the window a bare stat-to-exec race instead of a whole hash duration.
 fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
-    let mut file = std::fs::File::open(exe).map_err(|e| e.to_string())?;
+    let mut file = open_exe_no_follow(exe)?;
     let identity = file_identity_for_handle(&file)?;
     if identity.len > MAX_APPLICATION_HASH_BYTES {
         return Err(format!(
@@ -1151,6 +1171,23 @@ fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Optio
         fn readdir(dir: *mut c_void) -> *mut u8;
         fn closedir(dir: *mut c_void) -> i32;
         fn openat(dirfd: i32, pathname: *const c_char, flags: i32, ...) -> i32;
+        // Errno location, to tell a `readdir` error (NULL with errno set) from
+        // EOF (NULL with errno untouched): Darwin exports `__error`, glibc and
+        // musl export `__errno_location`.
+        #[cfg(target_os = "macos")]
+        fn __error() -> *mut i32;
+        #[cfg(target_os = "linux")]
+        fn __errno_location() -> *mut i32;
+    }
+    fn errno_ptr() -> *mut i32 {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe { __error() }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            unsafe { __errno_location() }
+        }
     }
     // `struct dirent` field offsets: `d_type` then `d_name` (macOS today:
     // ino(8) seekoff(8) reclen(2) namlen(2) type(1) name@21; Linux dirent64:
@@ -1195,8 +1232,17 @@ fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Optio
         }
         let mut names = Vec::new();
         loop {
+            // POSIX: `readdir` returns NULL at EOF *and* on error, with errno
+            // set only on error. Clear errno before each call: EOF (errno
+            // still 0) ends the listing normally, an error discards the
+            // partial listing (`None`) instead of returning it as complete.
+            *errno_ptr() = 0;
             let entry = readdir(dir);
             if entry.is_null() {
+                if *errno_ptr() != 0 {
+                    closedir(dir);
+                    return None;
+                }
                 break;
             }
             let type_byte = *entry.add(TYPE_OFF);
@@ -1236,24 +1282,140 @@ fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Optio
     }
 }
 
+/// Regular-file names under `canon_dir` via `FindFirstFileExW`/`FindNextFileW`
+/// (declared directly: no std fd-based listing on Windows). `Some(vec![])`
+/// for an empty directory (`ERROR_FILE_NOT_FOUND` from `FindFirstFileExW` on
+/// an empty dir); `None` on any other enumeration error. Directories and
+/// reparse points are excluded, matching the Unix `DT_REG`-only listing.
+#[cfg(windows)]
+fn enumerate_windows_dir_file_names(canon_dir: &Path) -> Option<Vec<String>> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Win32FindDataW {
+        file_attributes: u32,
+        creation_time: [u32; 2],
+        last_access_time: [u32; 2],
+        last_write_time: [u32; 2],
+        file_size_high: u32,
+        file_size_low: u32,
+        reserved0: u32,
+        reserved1: u32,
+        file_name: [u16; 260],
+        alternate_file_name: [u16; 260],
+    }
+    extern "system" {
+        fn FindFirstFileExW(
+            file_name: *const u16,
+            info_level_id: u32,
+            find_data: *mut Win32FindDataW,
+            search_op: u32,
+            search_filter: *mut c_void,
+            additional_flags: u32,
+        ) -> *mut c_void;
+        fn FindNextFileW(handle: *mut c_void, find_data: *mut Win32FindDataW) -> i32;
+        fn FindClose(handle: *mut c_void) -> i32;
+    }
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    let directory = canon_dir.to_string_lossy();
+    let pattern = format!(
+        "{}\\*",
+        directory.trim_end_matches(|c| c == '\\' || c == '/')
+    );
+    let wide: Vec<u16> = std::ffi::OsStr::new(&pattern)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = Win32FindDataW {
+        file_attributes: 0,
+        creation_time: [0; 2],
+        last_access_time: [0; 2],
+        last_write_time: [0; 2],
+        file_size_high: 0,
+        file_size_low: 0,
+        reserved0: 0,
+        reserved1: 0,
+        file_name: [0; 260],
+        alternate_file_name: [0; 260],
+    };
+    // SAFETY: `wide` is a valid NUL-terminated pattern and `data` a valid
+    // out-pointer for both calls; the find handle is closed on every path.
+    unsafe {
+        let find = FindFirstFileExW(
+            wide.as_ptr(),
+            0, // FindExInfoStandard
+            &mut data,
+            1, // FindExSearchNameMatch
+            std::ptr::null_mut(),
+            0,
+        );
+        if find.is_null() || find as isize == -1 {
+            let err = std::io::Error::last_os_error();
+            // An empty directory answers ERROR_FILE_NOT_FOUND: a valid,
+            // complete (empty) listing, not an enumeration failure.
+            return (err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)).then_some(Vec::new());
+        }
+        let mut names = Vec::new();
+        let failed = loop {
+            if data.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            {
+                let end = data
+                    .file_name
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(data.file_name.len());
+                let name = String::from_utf16_lossy(&data.file_name[..end]);
+                if name != "." && name != ".." {
+                    names.push(name);
+                }
+            }
+            if FindNextFileW(find, &mut data) == 0 {
+                // ERROR_NO_MORE_FILES ends a complete listing; anything else
+                // truncated it and the partial names must be discarded.
+                break std::io::Error::last_os_error().raw_os_error() != Some(18);
+            }
+        };
+        FindClose(find);
+        (!failed).then_some(names)
+    }
+}
+
 #[cfg(windows)]
 fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
-    // No std fd-based listing on Windows: enumerate the handle-verified final path
-    // while the directory handle is held, then re-verify the handle still names it.
+    // No std fd-based listing on Windows, and a plain `read_dir(canon_dir)`
+    // between final-path verifies would re-resolve the path while a swap
+    // could redirect it: enumerate the handle-verified final path via
+    // `FindFirstFileExW` *while the directory handle is held*, then verify
+    // the path still resolves to that same directory (final path + volume /
+    // file index from a fresh no-follow open of it equals the held handle's).
+    // A mismatch discards the listing and retries once (bounded).
     let expected = normalize_windows_path(&canon_dir.to_string_lossy());
-    if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
-        return None;
+    for _attempt in 0..2 {
+        if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
+            continue;
+        }
+        let Ok(handle_index) = windows_file_index(handle) else {
+            return None;
+        };
+        let Some(names) = enumerate_windows_dir_file_names(canon_dir) else {
+            continue;
+        };
+        if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
+            continue;
+        }
+        let path_index = open_windows_directory_no_follow(canon_dir)
+            .ok()
+            .and_then(|fresh| windows_file_index(&fresh).ok());
+        if path_index != Some(handle_index) {
+            continue;
+        }
+        return Some(names);
     }
-    let entries = std::fs::read_dir(canon_dir).ok()?;
-    let names: Vec<String> = entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
-        return None;
-    }
-    Some(names)
+    None
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -1908,6 +2070,11 @@ pub(crate) async fn show_photo(
             // "already on screen" must be checked there — the target's own entry
             // may carry a stale Photo runtime that is not what is drawn.
             let routed = state.host.route_apply(monitor_id, true);
+            // Initial check only decides whether the decode can be skipped: the
+            // decode await and `set_photo_host_source` below both give a
+            // concurrent apply to the routed entry time to replace it, so the
+            // install decision re-reads the routed entry *after* the source is
+            // installed (see `on_screen_now`).
             let on_screen = state.host.monitor(&routed).is_some_and(|rt| {
                 rt.active
                     == ActiveRuntime::Photo {
@@ -1921,7 +2088,14 @@ pub(crate) async fn show_photo(
             };
             let source = set_photo_host_source(state, monitor_id)?;
             crate::commands::photo::set_host_caption(app, state, &item);
-            if !on_screen {
+            let routed_now = state.host.route_apply(monitor_id, true);
+            let on_screen_now = state.host.monitor(&routed_now).is_some_and(|rt| {
+                rt.active
+                    == ActiveRuntime::Photo {
+                        path: Some(path.clone()),
+                    }
+            });
+            if !on_screen_now {
                 crate::commands::updater::ensure_not_updater_shutdown()?;
                 crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
                 state.host.set_photo(monitor_id, path, decoded);
@@ -1937,6 +2111,41 @@ pub(crate) async fn show_photo(
             );
         }
         None => {
+            // Capture the rollback source *before* the rotate attempt: a failed
+            // rotate's `show_prepared`/`unshow_photo` calls
+            // `set_photo_host_source`, which rewrites the host source fields
+            // from the DB source committed for this show — recomputing the
+            // previous runtime afterwards could read those installed fields and
+            // persist them over the source that preceded this show. Selection:
+            // a *pinned* runtime on the target itself (its own
+            // Web/Video/Application — a per-display window/process that only
+            // ever lives on the target entry) wins when the target has one; it
+            // is this display's own previous wallpaper. Only when the target has
+            // no pinned runtime does the routed entry matter — in span mode a
+            // Scene drawn spanned lives on the span source's entry, and the
+            // target entry's own runtime (often Photo/None) would miss it,
+            // leaving the persisted PhotoApi source over the scene still on
+            // screen.
+            let previous_before_rotate = {
+                let routed = state.host.route_apply(monitor_id, true);
+                let target_pinned = state.host.monitor(monitor_id).filter(|rt| {
+                    matches!(
+                        rt.active,
+                        ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
+                    )
+                });
+                target_pinned
+                    .or_else(|| {
+                        state.host.monitor(&routed).filter(|rt| {
+                            !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
+                        })
+                    })
+                    .or_else(|| {
+                        state.host.monitor(monitor_id).filter(|rt| {
+                            !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
+                        })
+                    })
+            };
             // The source is already persisted; an empty queue / offline API is not fatal here.
             if let Err(err) =
                 rotate_photo_for_locked_monitor(app, photo, monitor_id, draw_new).await
@@ -1963,33 +2172,10 @@ pub(crate) async fn show_photo(
                     );
                     return Ok(());
                 }
-                // For the DB-source restore, a *pinned* runtime on the target itself
-                // (its own Web/Video/Application — a per-display window/process that
-                // only ever lives on the target entry) wins when the target has one:
-                // it is this display's own previous wallpaper. Only when the target
-                // has no pinned runtime does the routed entry matter — in span mode
-                // a Scene drawn spanned lives on the span source's entry, and the
-                // target entry's own runtime (often Photo/None) would miss it,
-                // leaving the persisted PhotoApi source over the scene still on screen.
-                let routed = state.host.route_apply(monitor_id, true);
-                let target_pinned = state.host.monitor(monitor_id).filter(|rt| {
-                    matches!(
-                        rt.active,
-                        ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
-                    )
-                });
-                let previous = target_pinned
-                    .or_else(|| {
-                        state.host.monitor(&routed).filter(|rt| {
-                            !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
-                        })
-                    })
-                    .or_else(|| {
-                        state.host.monitor(monitor_id).filter(|rt| {
-                            !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
-                        })
-                    });
-                if let Some(previous) = previous {
+                // Persist the source captured at rotate entry (above), not a
+                // runtime re-read after the failed rotate rewrote the host
+                // source fields via `set_photo_host_source`.
+                if let Some(previous) = previous_before_rotate {
                     db::set_monitor_source(&state.db.lock(), monitor_id, &previous.source)?;
                     return Err(err);
                 }
@@ -2353,9 +2539,10 @@ pub async fn monitor_apply_wallpaper(
             return Ok(());
         }
         apply_source(&app, &state, &photo, &monitor_id, &source).await?;
+        // Bump while still holding the apply lock (scheduler contract): a cloned
+        // draw rechecks the generation only after acquiring this same lock.
+        crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
     }
-    // The scheduler restarts this monitor's timer (and playlist position) from now.
-    crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
     Ok(())
 }
 
@@ -2648,6 +2835,25 @@ mod tests {
             "directories are rejected"
         );
         assert!(application_exe_path(&install, "  ").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exe_open_refuses_a_fifo_instead_of_blocking_on_it() {
+        let root = std::env::temp_dir().join(format!("truongpaper-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fifo = root.join("app.exe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // A plain File::open of a FIFO for reading blocks until a writer
+        // appears; the no-follow non-blocking open refuses it by metadata.
+        assert!(hash_open_exe(&fifo).is_err());
+        assert!(sha256_file_hex(&fifo).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

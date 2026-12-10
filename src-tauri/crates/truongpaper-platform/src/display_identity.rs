@@ -20,12 +20,16 @@
 //! (see [`uid_with_adapter_suffix`]): `UID` numbers are per-adapter, so identical
 //! panels on different adapters can share a `UID`, and suffixing by the adapter only
 //! while both are connected would rename the survivor when its sibling is unplugged.
-//! A panel with no `UID` is instead suffixed by a hash of its target id plus the
-//! stable segments of its path tail *minus* the adapter-instance segment
-//! (see [`no_uid_primary_discriminator`]), never the full connector discriminator
-//! (whose adapter card-part would rename it on an adapter change). Tradeoff: the
-//! `UID`/adapter encode the connector/port/dock/adapter, so moving a panel to a
-//! different port/dock/adapter changes its id (no serial is exposed to do better).
+//! A panel with no `UID` is instead suffixed by a hash of its target id plus
+//! the stable adapter segment (the same [`adapter_device_path_segment`] the
+//! `UID` panels use) and the stable segments of its path tail beyond it
+//! (see [`no_uid_primary_discriminator`]). Omitting the adapter there made
+//! identical no-`UID` panels on different adapters (same per-adapter target
+//! id and tail) collide in their primary id, so they were only told apart
+//! while both were connected and the survivor was renamed on unplug.
+//! Tradeoff: the `UID`/adapter encode the connector/port/dock/adapter, so
+//! moving a panel to a different port/dock/adapter changes its id (no
+//! serial is exposed to do better).
 //!
 //! Migration note: older builds keyed settings by the full device path
 //! (`DISPLAY#DEL41B8#5&...&UID4352`) and a later build by the bare `DISPLAY#DEL41B8` base.
@@ -200,18 +204,28 @@ fn uid_with_adapter_suffix(path: &str) -> Option<String> {
 }
 
 /// Primary discriminator for a panel with no `UID` segment (or no parsable
-/// base): the QueryDisplayConfig target id plus the path tail's stable
-/// segments minus the adapter-instance segment (see
-/// [`stable_tail_segments`]). Deliberately *not* the full connector
-/// discriminator (target + adapter card-part + `UID`): hashing the
-/// adapter card-part would rename the panel when the adapter/driver
-/// changes, even though the panel never moved. The full discriminator is
-/// kept only for the collision safety net in
+/// base): the QueryDisplayConfig target id plus the stable adapter segment
+/// (see [`adapter_device_path_segment`] — the adapter-instance prefix
+/// before any `UID`, minus the child enumerator, the same segment
+/// [`uid_with_adapter_suffix`] uses for `UID` panels) plus the path tail's
+/// stable segments beyond it (see [`stable_tail_segments`]). Target ids
+/// are per-adapter, so omitting the adapter made identical no-`UID`
+/// panels on different adapters collide in their primary id; they were
+/// then only separated by the full connector discriminator while both
+/// were connected, and the survivor was renamed on unplug. The full
+/// connector discriminator is still kept for the collision safety net in
 /// [`suffix_duplicate_stable_ids`].
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn no_uid_primary_discriminator(target_id: u32, path: Option<&str>) -> String {
     let stable = path.and_then(stable_tail_segments).unwrap_or_default();
-    format!("{target_id}:{stable}")
+    let adapter = path
+        .and_then(adapter_device_path_segment)
+        .unwrap_or_default();
+    if adapter.is_empty() {
+        format!("{target_id}:{stable}")
+    } else {
+        format!("{target_id}:{adapter}:{stable}")
+    }
 }
 
 /// FNV-1a (32-bit) as 8 hex digits: a deterministic, dependency-free hash for the
@@ -438,11 +452,13 @@ mod windows_impl {
     }
 
     /// Primary discriminator hashed into a no-`UID` panel's stable id:
-    /// target id plus the path tail's stable segments minus the
-    /// adapter-instance segment (see [`super::no_uid_primary_discriminator`]).
-    /// Unlike [`connector_discriminator`] (kept for the collision safety
-    /// net) it never includes the adapter card-part, so an adapter/driver
-    /// change alone does not rename a panel that never moved.
+    /// target id plus the stable adapter segment (the same segment
+    /// [`super::adapter_device_path_segment`] gives `UID` panels) plus the
+    /// path tail's stable segments beyond it (see
+    /// [`super::no_uid_primary_discriminator`]). Including the adapter
+    /// unconditionally keeps identical no-`UID` panels on different
+    /// adapters distinct even when only one is connected, so unplugging a
+    /// sibling does not rename the survivor.
     fn primary_discriminator(path: &DISPLAYCONFIG_PATH_INFO, device_path: Option<&str>) -> String {
         super::no_uid_primary_discriminator(path.targetInfo.id, device_path)
     }
@@ -550,10 +566,11 @@ mod windows_impl {
             // for a currently-present collision would rename the survivor on
             // unplug). A panel with no `UID` gets the same always-suffixed
             // treatment from its primary discriminator — target id plus the
-            // tail's stable segments minus the adapter-instance segment,
-            // never the full connector discriminator incl. the adapter
-            // card-part (nor only when a duplicate is currently present, nor
-            // only when the path parsed) — for exactly the same reason. Any
+            // stable adapter segment plus the tail's stable segments beyond
+            // it (nor only when a duplicate is currently present, nor only
+            // when the path parsed) — for exactly the same reason: target
+            // ids are per-adapter, so an adapter-free primary would collide
+            // across adapters and rename the survivor on unplug. Any
             // remaining collision is suffixed for *all* of them below (with
             // the full connector discriminator), not just later ones.
             let tail = super::uid_with_adapter_suffix(&device_path);
@@ -751,7 +768,7 @@ mod tests {
     }
 
     #[test]
-    fn uid_panels_carry_their_adapter_unconditionally_and_no_uid_panels_do_not() {
+    fn uid_and_no_uid_panels_carry_their_adapter_unconditionally() {
         // Identical panels on different adapters sharing a per-adapter
         // `UID`: the primary suffix (stable adapter segment + `UID`) must
         // already differ, so neither id changes when the sibling unplugs.
@@ -775,8 +792,8 @@ mod tests {
         };
         assert_ne!(id_of(path_a), id_of(path_b));
         assert_eq!(id_of(path_a), id_of(path_a));
-        // No-`UID` primary: tail minus the adapter-instance segment only —
-        // an adapter/card-part change alone must not rename the panel.
+        // No-`UID` primary: stable tail segments beyond the adapter segment,
+        // plus that adapter segment (same segment `UID` panels carry).
         assert_eq!(
             stable_tail_segments(r"\\?\DISPLAY#DEL41B8#5&AAAA&0&UID1#{}").as_deref(),
             Some("0&UID1")
@@ -785,9 +802,23 @@ mod tests {
             stable_tail_segments(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}").as_deref(),
             Some("0")
         );
+        // Identical no-`UID` panels on different adapters share the
+        // per-adapter target id and stable tail (`0`), so the primary must
+        // carry the stable adapter segment unconditionally — otherwise
+        // they collide while both are connected and the survivor is
+        // renamed on unplug (exactly the `UID` case above).
         assert_eq!(
             no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
+            "7:5&AAAA:0"
+        );
+        assert_ne!(
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
             no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#9&BBBB&0#{}"))
+        );
+        // Same adapter, same target, same tail: stable.
+        assert_eq!(
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
+            no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}"))
         );
         assert_ne!(
             no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),

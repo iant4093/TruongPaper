@@ -26,7 +26,7 @@ import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, ca
 import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
 import { isWindowsPlatform } from '../WindowControls';
-import { PhotoTransitionControls, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly } from '../SourceDetails';
+import { PhotoTransitionControls, persistedAlbumsFeaturedOnly, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly } from '../SourceDetails';
 
 const MIN_CACHE = 100 * MB;
 const MAX_CACHE = 10 * GB;
@@ -292,12 +292,19 @@ export const PhotosApiView: React.FC = () => {
     ? DOWNLOADS_PER_DAY
     : [...DOWNLOADS_PER_DAY, [downloadsPerDay, downloadsPerDay === 0 ? 'Unlimited' : `${downloadsPerDay} a day`] as const];
   const featuredOnly = photoStatus?.featuredOnly ?? false;
+  const persistedFeaturedOnly = persistedAlbumsFeaturedOnly(photoStatus);
   // Sync only while already in albums mode: entering albums from All/Featured must not
   // overwrite the remembered preference with that mode's derived flag.
   const prevModeRef = useRef(mode);
   const seenStatusRef = useRef(false);
   useEffect(() => {
-    if (mode === 'albums') {
+    if (persistedFeaturedOnly !== null) {
+      // The persisted field wins over the mirror in every mode: seed from
+      // it and reconcile the mirror to it when the status arrives.
+      rememberAlbumsFeaturedOnly(persistedFeaturedOnly);
+      seenStatusRef.current = true;
+      setAlbumsFeaturedOnly(persistedFeaturedOnly);
+    } else if (mode === 'albums') {
       // In albums mode the derived flag is the persisted preference: remember it.
       if (photoStatus) rememberAlbumsFeaturedOnly(featuredOnly);
       // Status arriving after mount (mode was the 'all' fallback until then): seed
@@ -313,7 +320,7 @@ export const PhotosApiView: React.FC = () => {
       if (stored !== null) setAlbumsFeaturedOnly(stored);
     }
     prevModeRef.current = mode;
-  }, [mode, featuredOnly, photoStatus]);
+  }, [mode, featuredOnly, photoStatus, persistedFeaturedOnly]);
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
   const cached = photoStatus?.cachedBytes ?? 0;
   const activeMonitor = monitors.find((monitor) => monitor.monitorId === selectedMonitorId) ?? monitors[0];

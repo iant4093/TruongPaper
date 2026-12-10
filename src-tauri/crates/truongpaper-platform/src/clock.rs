@@ -260,6 +260,16 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         "id" => Some("ID"),
         "ms" => Some("MY"),
         "fil" | "tl" => Some("PH"),
+        "af" => Some("ZA"),
+        "sr" => Some("RS"),
+        "is" => Some("IS"),
+        "et" => Some("EE"),
+        "lv" => Some("LV"),
+        "lt" => Some("LT"),
+        "sl" => Some("SI"),
+        "mk" => Some("MK"),
+        "bs" => Some("BA"),
+        "ga" => Some("IE"),
         _ => None,
     }
 }
@@ -458,6 +468,11 @@ mod tests {
         assert!(!locale_defaults_to_12_hour("ja")); // ja_JP
         assert!(locale_defaults_to_12_hour("ko")); // ko_KR (`h`)
         assert!(locale_defaults_to_12_hour("hi")); // hi_IN (`h`)
+                                                   // Round-8 likely regions (af_ZA, sr_RS, is_IS, et_EE, lv_LV, lt_LT,
+                                                   // sl_SI, mk_MK, bs_BA, ga_IE): none is a bare `h` region above.
+        for lang in ["af", "sr", "is", "et", "lv", "lt", "sl", "mk", "bs", "ga"] {
+            assert!(!locale_defaults_to_12_hour(lang), "{lang}");
+        }
         assert!(locale_defaults_to_12_hour("en")); // en -> US fallback
         assert!(locale_defaults_to_12_hour("xx")); // unknown -> US fallback
         assert!(locale_defaults_to_12_hour("")); // empty -> US fallback

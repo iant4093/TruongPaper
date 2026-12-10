@@ -96,13 +96,6 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
     const layer = pushEscapeLayer();
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
-      // An Escape that ends (or is swallowed by) an IME composition must not
-      // close the picker out from under the composing user (keyCode 229 is
-      // the composition keydown in engines that do not set isComposing).
-      if (event.isComposing || event.keyCode === 229) {
-        event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation();
-        return;
-      }
       // A picker left open inside a drawer that has since been hidden/inert
       // (the details drawer closes over it) must not consume Escape: close
       // silently and let the key reach its real owner. Hidden detection
@@ -139,6 +132,17 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
       }
       if (hiddenOrInert) { popEscapeLayer(layer); setOpen(false); return; }
       if (!isTopEscapeLayer(layer)) return;
+      // IME guard only after the hidden/inert and top-layer verdicts above:
+      // an Escape ending (or swallowed by) an IME composition must not
+      // close the picker out from under the composing user (keyCode 229 is
+      // the composition keydown in engines that do not set isComposing),
+      // but it also must not be preventDefault'ed — the browser needs the
+      // event to run its own IME cancel. stopImmediatePropagation alone
+      // keeps the key from co-layer handlers on this node without that.
+      if (event.isComposing || event.keyCode === 229) {
+        event.stopImmediatePropagation();
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();

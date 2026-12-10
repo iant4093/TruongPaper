@@ -163,23 +163,36 @@ fn adapter_device_path_segment(path: &str) -> Option<String> {
 }
 
 /// The stable segments of a device path's instance tail *minus* the
-/// adapter-instance segment (`0&UID4352` for the example in
-/// [`stable_id_from_device_path`], `0` for a card-part-only tail): the
-/// child enumerator and `UID` port that follow the adapter segment. The
-/// adapter segment itself (`5&1d5ab3f3`) is excluded here — it names the
-/// graphics adapter, not this panel's connector. `None` when nothing
-/// stable remains after stripping it.
+/// adapter-instance segment and the leading child enumerator (`UID4352`
+/// for the example in [`stable_id_from_device_path`]): the `UID` port
+/// that follows the adapter segment. The adapter segment itself
+/// (`5&1d5ab3f3`) is excluded here — it names the graphics adapter, not
+/// this panel's connector — and so is the child enumerator (`0`) right
+/// after it: that counter rotates on driver reinstall (the same reason
+/// [`adapter_device_path_segment`] drops it), so hashing it renamed
+/// no-`UID` panels across reinstalls (round-10 slice 60). `None` when
+/// nothing stable remains after stripping both.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn stable_tail_segments(path: &str) -> Option<String> {
     let tail = device_path_instance_tail(path)?;
     if let Some(adapter) = adapter_device_path_segment(path) {
         if let Some(rest) = tail.strip_prefix(&adapter) {
             let rest = rest.strip_prefix('&').unwrap_or(rest);
-            if !rest.is_empty() {
-                return Some(rest.to_string());
+            // Drop the leading child enumerator (short all-digit segment,
+            // same rule as the adapter segment's trailing enumerator).
+            let mut segs = rest.split('&').filter(|s| !s.is_empty());
+            if let Some(first) = segs.next() {
+                if !(first.len() <= 2 && first.bytes().all(|b| b.is_ascii_digit())) {
+                    // Not an enumerator: the whole rest is stable.
+                    return Some(rest.to_string());
+                }
+                let remaining: Vec<&str> = segs.collect();
+                if !remaining.is_empty() {
+                    return Some(remaining.join("&"));
+                }
             }
-            // The tail is only the adapter segment: nothing stable left
-            // beyond any `UID` segment (which the adapter segment excludes).
+            // Nothing stable left beyond the adapter segment (any `UID`
+            // segment is excluded from the adapter segment itself).
             return stable_device_path_suffix(path);
         }
     }
@@ -223,6 +236,8 @@ fn no_uid_primary_discriminator(target_id: u32, path: Option<&str>) -> String {
         .unwrap_or_default();
     if adapter.is_empty() {
         format!("{target_id}:{stable}")
+    } else if stable.is_empty() {
+        format!("{target_id}:{adapter}")
     } else {
         format!("{target_id}:{adapter}:{stable}")
     }
@@ -794,13 +809,15 @@ mod tests {
         assert_eq!(id_of(path_a), id_of(path_a));
         // No-`UID` primary: stable tail segments beyond the adapter segment,
         // plus that adapter segment (same segment `UID` panels carry).
+        // The child enumerator (`0`) after the adapter segment rotates on
+        // driver reinstall and is excluded, like in the adapter segment.
         assert_eq!(
             stable_tail_segments(r"\\?\DISPLAY#DEL41B8#5&AAAA&0&UID1#{}").as_deref(),
-            Some("0&UID1")
+            Some("UID1")
         );
         assert_eq!(
             stable_tail_segments(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}").as_deref(),
-            Some("0")
+            None
         );
         // Identical no-`UID` panels on different adapters share the
         // per-adapter target id and stable tail (`0`), so the primary must
@@ -809,7 +826,7 @@ mod tests {
         // renamed on unplug (exactly the `UID` case above).
         assert_eq!(
             no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),
-            "7:5&AAAA:0"
+            "7:5&AAAA"
         );
         assert_ne!(
             no_uid_primary_discriminator(7, Some(r"\\?\DISPLAY#DEL41B8#5&AAAA&0#{}")),

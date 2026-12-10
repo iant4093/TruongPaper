@@ -121,14 +121,23 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   }
   // Captured MutationObserver instances: the preload constructs one to scan
   // for pre-existing shadow roots; tests fire its callback explicitly.
-  const mutationObservers: Array<{ cb: (records: unknown) => void; observe: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn>; takeRecords: ReturnType<typeof vi.fn> }> = [];
+  const mutationObservers: Array<{ cb: (records: unknown) => void; observe: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn>; takeRecords: ReturnType<typeof vi.fn>; unobserve: ReturnType<typeof vi.fn>; queuedRecords: unknown[] }> = [];
   class FakeMutationObserver {
     observe = vi.fn();
     disconnect = vi.fn();
-    takeRecords = vi.fn(() => []);
-    constructor(cb: (records: unknown) => void) { mutationObservers.push({ cb, observe: this.observe, disconnect: this.disconnect, takeRecords: this.takeRecords }); }
+    unobserve = vi.fn();
+    // Records queued for the next takeRecords() drain (the preload drains
+    // through its scan on prune instead of discarding): a test enqueues a
+    // record here, then triggers a prune and watches the scan wire its nodes.
+    queuedRecords: unknown[] = [];
+    takeRecords = vi.fn(() => this.queuedRecords.splice(0));
+    constructor(cb: (records: unknown) => void) { mutationObservers.push({ cb, observe: this.observe, disconnect: this.disconnect, takeRecords: this.takeRecords, unobserve: this.unobserve, queuedRecords: this.queuedRecords }); }
   }
   class FakeAudioContext {
+    // Every constructor argument, verbatim (object identity preserved), so a
+    // test can prove the preload wrapper forwards options unchanged.
+    receivedArgs: unknown[] = [];
+    constructor(...args: unknown[]) { this.receivedArgs = args; }
     state = opts.audioContextState ?? 'running';
     destination = {};
     suspend = vi.fn(async () => { this.state = 'suspended'; });
@@ -385,6 +394,34 @@ it('freezes media and animations that start natively while paused, sparing the r
   expect(reveal.playbackRate).toBe(1);
   win.__truongpaper_set_paused(false);
   expect(reveal.playState).toBe('running');
+});
+
+it('animations the PAGE paused itself are not resurrected by a host pause/resume cycle (only host-paused ones replay)', () => {
+  const { win, animation } = page();
+  // Control phase: animation RUNNING at host pause → host pauses it (tracked)
+  // → host resume replays it. Proves the resume replay path is live.
+  win.__truongpaper_set_paused(true);
+  expect(animation.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(animation.playState).toBe('running');
+  // The page pauses its OWN animation while the host is running (its own
+  // pause() — playState flipped outside any host pause). The host pause
+  // sweep must skip it (not running → not tracked), so the following host
+  // resume must NOT resurrect it: replaying every collected animation
+  // would override the page's own pause.
+  animation.pause();
+  expect(animation.playState).toBe('paused');
+  win.__truongpaper_set_paused(true);
+  expect(animation.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(animation.playState).toBe('paused'); // not resurrected
+  // And once the page runs it again on its own, a fresh host cycle tracks
+  // and replays it normally (no permanent blacklist from the page pause).
+  animation.play();
+  win.__truongpaper_set_paused(true);
+  expect(animation.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(animation.playState).toBe('running');
 });
 
 it('document sweeps reach untracked autoplay media via querySelectorAll only — volume-synced, but never play()-tracked for resume replay', async () => {
@@ -650,6 +687,35 @@ it('runs Date.now, performance.now and timers at the playback speed', () => {
   expect(date.now()).toBe(start + 1600);
 });
 
+it('setInterval(fn, 0) clamps the interval to 1ms (not 0), NaN included, scaled by rate like any interval', () => {
+  const p = page();
+  const { win, clock, timeout } = p;
+  clock.t = 0;
+  const tick = vi.fn();
+  // The preload's setInterval wrapper: ms = max(1, Number(delay) || 0), so a
+  // 0 (or negative/NaN) delay becomes a 1ms interval duePage — a missing
+  // clamp would arm a 0-delay native timeout (busy-spin semantics the
+  // native clamp exists to prevent).
+  win.setInterval(tick, 0);
+  expect(timeout.mock.calls.at(-1)![1]).toBe(1);
+  expect(p.latestTimer()![1].delay).toBe(1);
+  win.setInterval(tick, -50);
+  expect(timeout.mock.calls.at(-1)![1]).toBe(1);
+  win.setInterval(tick, Number.NaN);
+  expect(timeout.mock.calls.at(-1)![1]).toBe(1);
+  // The clamped interval actually fires and re-arms at 1ms (fired at its
+  // due time t=1: next due = 2, remaining exactly 1).
+  const zeroArmed = [...p.timerHandles.entries()][0]!;
+  clock.t = 1;
+  p.fireTimerHandle(zeroArmed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+  expect(p.latestTimer()![1].delay).toBe(1);
+  // At rate 2 a fresh 0-interval's 1 page-ms due is 0.5 native ms.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.setInterval(tick, 0);
+  expect(timeout.mock.calls.at(-1)![1]).toBe(0.5);
+});
+
 it('ignores host controls called without the host token (wallpaper self-unpause attempts)', async () => {
   const p = page();
   const { raw, hostToken, animation, playing, root } = p;
@@ -819,6 +885,32 @@ it('AudioContext wrapper forwards new.target to subclasses and throws TypeError 
   expect(ctx.state).toBe('running');
 });
 
+it('AudioContext wrapper forwards ALL constructor arguments verbatim (options object identity preserved)', () => {
+  const p = page();
+  const { win } = p;
+  type CtxCtor = new (...args: unknown[]) => InstanceType<typeof p.FakeAudioContext>;
+  const Ctx = win.AudioContext as unknown as CtxCtor;
+  const options = { latencyHint: 'interactive', sampleRate: 48000 };
+  // Direct construction: the exact options OBJECT reaches the native
+  // constructor (identity, not a copy/clone or a dropped argument).
+  const direct = new Ctx(options);
+  expect(direct.receivedArgs).toHaveLength(1);
+  expect(direct.receivedArgs[0]).toBe(options);
+  // No-arg construction forwards zero arguments.
+  const bare = new Ctx();
+  expect(bare.receivedArgs).toEqual([]);
+  // Multi-arg forwarding through a SUBCLASS: every argument arrives in
+  // order, by identity (the wrapper is a generic Reflect.construct forward,
+  // not a single-options-parameter shim).
+  class SubCtx extends Ctx {}
+  const extra = { marker: 'second-arg' };
+  const sub = new SubCtx(options, extra);
+  expect(sub).toBeInstanceOf(SubCtx);
+  expect(sub.receivedArgs).toHaveLength(2);
+  expect(sub.receivedArgs[0]).toBe(options);
+  expect(sub.receivedArgs[1]).toBe(extra);
+});
+
 it('webkitAudioContext wrapper forwards new.target to subclasses and throws TypeError without new', () => {
   const p = page(true, { withWebkitAudioContext: true });
   const { win } = p;
@@ -866,6 +958,46 @@ it('a context BORN suspended (state !== running at construction) while paused is
   // state is the page/autoplay-policy's business, not the host's pause).
   expect(ctx.resume).not.toHaveBeenCalled();
   expect(ctx.state).toBe('suspended');
+});
+
+it('a context the PAGE suspended before the host pause is not resumed by the host (only host-suspended contexts replay)', () => {
+  const p = page();
+  const { win, AudioNode } = p;
+  type CtxCtor = new () => InstanceType<typeof p.FakeAudioContext>;
+  const Ctx = (win as unknown as { AudioContext: CtxCtor }).AudioContext;
+  win.__truongpaper_set_volume(0.5);
+  // Both contexts CONNECT (master created → both are in the host's live set,
+  // so the pause sweep reaches both): the only difference is who suspended
+  // which. A sweep/resume that replays every suspended live context would
+  // wrongly resume the page-suspended one.
+  const pageSuspended = new Ctx();
+  new AudioNode(pageSuspended).connect(pageSuspended.destination);
+  const control = new Ctx();
+  new AudioNode(control).connect(control.destination);
+  expect(pageSuspended.state).toBe('running');
+  expect(control.state).toBe('running');
+  // The PAGE suspends its own context while the host is running (autoplay
+  // policy / page logic), then clear the spies so only HOST calls count.
+  return pageSuspended.suspend().then(() => {
+    expect(pageSuspended.state).toBe('suspended');
+    (pageSuspended.suspend as ReturnType<typeof vi.fn>).mockClear();
+    (pageSuspended.resume as ReturnType<typeof vi.fn>).mockClear();
+    (control.suspend as ReturnType<typeof vi.fn>).mockClear();
+    (control.resume as ReturnType<typeof vi.fn>).mockClear();
+    // Host pause: the sweep suspends only RUNNING live contexts — the
+    // control (host-suspended now), not the already-page-suspended one.
+    win.__truongpaper_set_paused(true);
+    expect(control.suspend).toHaveBeenCalledTimes(1);
+    expect(pageSuspended.suspend).not.toHaveBeenCalled();
+    // Host resume: only the host-suspended control is resumed; the
+    // page-suspended context stays suspended (its state is the page's
+    // business, exactly like the born-suspended case above).
+    win.__truongpaper_set_paused(false);
+    expect(control.resume).toHaveBeenCalledTimes(1);
+    expect(control.state).toBe('running');
+    expect(pageSuspended.resume).not.toHaveBeenCalled();
+    expect(pageSuspended.state).toBe('suspended');
+  });
 });
 
 it('suspends contexts that connect while paused, bypasses offline rendering, dedupes master gain', () => {
@@ -1089,6 +1221,38 @@ it('draws a frame requested while paused once playback resumes', () => {
   expect(draw).toHaveBeenCalledExactlyOnceWith(200);
 });
 
+it('a self-re-requesting rAF loop keeps looping across pause/resume and stops only on cancel', () => {
+  const { win, frame } = page();
+  const times: number[] = [];
+  let loopId = 0;
+  const loop = (time: number) => {
+    times.push(time);
+    loopId = win.requestAnimationFrame(loop);
+  };
+  win.requestAnimationFrame(loop);
+  frame(100);
+  expect(times).toEqual([100]); // delivered once, re-requested itself
+  // Pause: the pending native frame is cancelled and the loop does NOT run
+  // (and therefore cannot re-request) while paused — across frame pumps.
+  win.__truongpaper_set_paused(true);
+  frame(200);
+  frame(300);
+  expect(times).toEqual([100]);
+  // Resume: the queued frame is re-scheduled, delivers, and the loop's own
+  // re-request keeps the chain alive across subsequent frames (a resume
+  // that dropped the queued frame, or a pause that deleted the frames map,
+  // would stop the loop permanently at [100]).
+  win.__truongpaper_set_paused(false);
+  frame(400);
+  expect(times).toEqual([100, 400]);
+  frame(500);
+  expect(times).toEqual([100, 400, 500]);
+  // Cancelling the loop's latest id stops the chain for good.
+  win.cancelAnimationFrame(loopId);
+  frame(600);
+  expect(times).toEqual([100, 400, 500]);
+});
+
 it('a native frame callback queued pre-pause and delivered while paused is dropped by the schedule guard, then delivers once on resume', () => {
   const p = page();
   const { win, frame } = p;
@@ -1172,6 +1336,90 @@ it('calls interval handlers with window as this and re-arms even when the handle
   p.fireTimerHandle(rearmed[0]);
   expect(handler).toHaveBeenCalledTimes(2);
   expect(thisValue).toBe(win);
+});
+
+it('an interval that clears ITSELF mid-handler is not re-armed (self-clear)', () => {
+  const p = page();
+  const { win } = p;
+  const tick = vi.fn();
+  let selfId = 0;
+  const handler = () => {
+    tick();
+    win.clearInterval(selfId);
+  };
+  selfId = win.setInterval(handler, 50);
+  const armed = p.latestTimer()!;
+  p.fireTimerHandle(armed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+  // Self-clear deleted the entry during the handler: fireTimer's finally
+  // must NOT re-arm it (a re-arm-unconditional bug would keep it firing).
+  expect(p.timerHandles.size).toBe(0);
+  // Even a stale copy of the native callback delivered afterwards is dropped
+  // (the entry is gone from pendingTimers, not merely disarmed).
+  const staleCb = armed[1].cb as () => void;
+  staleCb();
+  expect(tick).toHaveBeenCalledTimes(1);
+  expect(p.timerHandles.size).toBe(0);
+});
+
+it('an interval whose handler PAUSES the host mid-handler does not re-arm until thaw', () => {
+  const p = page();
+  const { win } = p;
+  const tick = vi.fn();
+  win.setInterval(() => {
+    tick();
+    // Pause from inside the handler (as a host-driven state change racing
+    // the tick would): the finally re-arm must respect the paused guard.
+    win.__truongpaper_set_paused(true);
+  }, 50);
+  const armed = p.latestTimer()!;
+  p.fireTimerHandle(armed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+  // Paused mid-handler: nothing is armed natively (scheduleTimer's paused
+  // guard held), and the entry survives pending for the thaw.
+  expect(p.timerHandles.size).toBe(0);
+  win.__truongpaper_set_paused(false);
+  const thawed = p.latestTimer()!;
+  expect(thawed[0]).not.toBe(armed[0]);
+  p.fireTimerHandle(thawed[0]);
+  expect(tick).toHaveBeenCalledTimes(2);
+  // That second firing paused again mid-handler: disarmed once more.
+  expect(p.timerHandles.size).toBe(0);
+  win.__truongpaper_set_paused(false);
+});
+
+it('an interval whose handler CHANGES RATE mid-handler rearms at the new rate and cancels the mid-handler arm', () => {
+  const p = page();
+  const { win, clock, clearTimeoutNative } = p;
+  const tick = vi.fn();
+  let midHandlerHandle: number | undefined;
+  clock.t = 0;
+  win.setInterval(() => {
+    tick();
+    win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+    // The rate-change branch re-armed this entry mid-handler: capture that
+    // native handle before fireTimer's finally gets to it.
+    // (On later firings the rate is already 2, so no mid-handler arm exists
+    // to capture — optional chain.)
+    midHandlerHandle = p.latestTimer()?.[0];
+  }, 1000);
+  const armed = p.latestTimer()!;
+  expect(armed[1].delay).toBe(1000);
+  clock.t = 900;
+  p.fireTimerHandle(armed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+  expect(midHandlerHandle).toBeDefined();
+  // fireTimer's finally cancelled the stale mid-handler handle (it would
+  // otherwise double-fire/fire at the wrong schedule), then re-armed:
+  // duePage advanced to 2000 (900+1000 vs 1000+1000), remaining page-ms
+  // 1100 at the NEW rate 2 = exactly 550 native ms on a FRESH handle.
+  expect(clearTimeoutNative).toHaveBeenCalledWith(midHandlerHandle);
+  expect(p.timerHandles.has(midHandlerHandle!)).toBe(false);
+  const rearmed = p.latestTimer()!;
+  expect(rearmed[0]).not.toBe(midHandlerHandle);
+  expect(rearmed[1].delay).toBe(550);
+  p.fireTimerHandle(rearmed[0]);
+  expect(tick).toHaveBeenCalledTimes(2);
 });
 
 it('media pause/ended events clean up tracking, and ended media is not replayed on resume', async () => {
@@ -1435,6 +1683,124 @@ it('prunes a shadow root when its host disconnects, and rewires it when the host
   expect(shadowAnim.playbackRate).toBe(2);
 });
 
+it('nested prune + reinsert: disconnecting the OUTER host prunes inner roots too, and reinsertion redescends to rewire them', () => {
+  const p = page();
+  const { win } = p;
+  // Pre-existing nested structure inserted at once (neither root wrapped):
+  // outer host -> outer shadow root -> inner host (element of the outer
+  // root) -> inner shadow root carrying an animation.
+  const outerHost = new p.FakeElement();
+  const outerShadow = new p.FakeShadowRoot(outerHost);
+  outerHost.shadowRoot = outerShadow;
+  const innerHost = new p.FakeElement();
+  outerShadow.elements.push(innerHost);
+  const innerShadow = new p.FakeShadowRoot(innerHost);
+  innerHost.shadowRoot = innerShadow;
+  const innerAnim = {
+    id: 'inner-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  innerShadow.animations.push(innerAnim);
+  const outerAnim = {
+    id: 'outer-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  outerShadow.animations.push(outerAnim);
+  p.mutationObservers[0].cb([{ addedNodes: [outerHost] }]);
+  // Both roots wired + observed by the recursive scan.
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(outerShadow, { childList: true, subtree: true });
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(innerShadow, { childList: true, subtree: true });
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(innerAnim.playbackRate).toBe(2);
+  expect(outerAnim.playbackRate).toBe(2);
+  // REMOVE the whole subtree: in a real document both hosts' isConnected
+  // flip (the inner host lives in the detached outer tree), so the prune
+  // must drop BOTH roots — a prune that only checks the outer root would
+  // leave the inner animation walked (rate-synced/frozen) forever.
+  outerHost.isConnected = false;
+  innerHost.isConnected = false;
+  p.mutationObservers[0].cb([]);
+  innerAnim.playbackRate = 1;
+  outerAnim.playbackRate = 1;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+  expect(innerAnim.playbackRate).toBe(1); // pruned: no longer walked
+  expect(outerAnim.playbackRate).toBe(1);
+  innerAnim.playState = 'running';
+  win.__truongpaper_set_paused(true);
+  expect(innerAnim.playState).toBe('running'); // pruned: not frozen either
+  win.__truongpaper_set_paused(false);
+  // REINSERT the subtree: the scan must REDESCEND into the outer root and
+  // rewire the inner root again (its host's scan mark may survive — the
+  // shadow check runs before the scanned-skip), or the inner animation
+  // would silently stop being frozen/synced while back on screen.
+  const observeInnerBefore = p.mutationObservers[0].observe.mock.calls.filter(([target]) => target === innerShadow).length;
+  outerHost.isConnected = true;
+  innerHost.isConnected = true;
+  p.mutationObservers[0].cb([{ addedNodes: [outerHost] }]);
+  expect(p.mutationObservers[0].observe.mock.calls.filter(([target]) => target === innerShadow).length).toBe(observeInnerBefore + 1);
+  innerAnim.playbackRate = 1;
+  outerAnim.playbackRate = 1;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(innerAnim.playbackRate).toBe(2); // redescended + re-synced
+  expect(outerAnim.playbackRate).toBe(2);
+  innerAnim.playState = 'running';
+  win.__truongpaper_set_paused(true);
+  expect(innerAnim.playState).toBe('paused'); // frozen again after rewire
+  win.__truongpaper_set_paused(false);
+  expect(innerAnim.playState).toBe('running');
+});
+
+it('prune drains queued observer records THROUGH the scan and unobserves pruned roots (queue drained, not discarded)', () => {
+  const p = page();
+  const { win } = p;
+  const observer = p.mutationObservers[0];
+  // Host A wired, then disconnected: its root must be pruned AND unobserved
+  // on the shared observer (unobserve execution, not just feature-detect).
+  const hostA = new p.FakeElement();
+  const shadowA = hostA.attachShadow({ mode: 'open' });
+  p.mutationObservers[0].cb([{ addedNodes: [hostA] }]);
+  expect(observer.observe).toHaveBeenCalledWith(shadowA, { childList: true, subtree: true });
+  // Host B is inserted but its record is still QUEUED in the observer (not
+  // yet delivered) when host A disconnects and the next callback prunes:
+  // the prune must drain that queued record THROUGH the scan so host B's
+  // pre-existing root still gets wired — discarding takeRecords() output
+  // would lose host B forever (no later record announces it).
+  const hostB = new p.FakeElement();
+  const shadowB = new p.FakeShadowRoot(hostB);
+  hostB.shadowRoot = shadowB;
+  const animB = {
+    id: 'anim-b',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  shadowB.animations.push(animB);
+  observer.queuedRecords.push({ addedNodes: [hostB] });
+  hostA.isConnected = false;
+  p.mutationObservers[0].cb([]);
+  // Unobserve executed for the pruned root A (exactly that root).
+  expect(observer.unobserve).toHaveBeenCalledTimes(1);
+  expect(observer.unobserve).toHaveBeenCalledWith(shadowA);
+  // The queued record was drained (queue empty — takeRecords spliced it)…
+  expect(observer.queuedRecords).toEqual([]);
+  // …and scanned through: host B's root was wired + observed by the drain.
+  expect(observer.observe).toHaveBeenCalledWith(shadowB, { childList: true, subtree: true });
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(animB.playbackRate).toBe(2); // wired via the drain, so it syncs
+  // Host B was NOT pruned by the drain-triggering pass (still connected):
+  // a later pause still freezes its animation.
+  win.__truongpaper_set_paused(true);
+  expect(animB.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+});
+
 it('wires shadow roots that already existed before the preload ran (initial scan)', () => {
   const p = page(true, { withPreExistingShadow: true });
   const { win, idle } = p;
@@ -1552,6 +1918,41 @@ it('FrozenDate: subclass extends Date, Date() call returns a string, statics par
   const SubStatics = Sub as unknown as { parse: (s: string) => number; UTC: (...a: number[]) => number };
   expect(SubStatics.parse('1970-01-01T00:00:00.000Z')).toBe(0);
   expect(SubStatics.UTC(1970, 0, 1)).toBe(0);
+});
+
+it('FrozenDate forwards multi-argument construction to the native Date (values and new.target subclass)', () => {
+  const p = page(true, { realDate: true });
+  const { win } = p;
+  const WinDate = (win as unknown as { Date: (new (...args: any[]) => Date) & { now: () => number } }).Date;
+  // Multi-arg (year, month, day, ...) construction delegates verbatim: the
+  // instant is exactly the native constructor's for the same arguments, NOT
+  // the frozen page clock (only NO-arg construction joins the page clock)
+  // and not a single-argument truncation at the first value.
+  const multi = new WinDate(2024, 0, 15, 10, 30, 45, 123);
+  expect(multi.getTime()).toBe(new Date(2024, 0, 15, 10, 30, 45, 123).getTime());
+  expect(multi.getFullYear()).toBe(2024);
+  expect(multi.getMonth()).toBe(0);
+  expect(multi.getDate()).toBe(15);
+  expect(multi.getHours()).toBe(10);
+  expect(multi.getMinutes()).toBe(30);
+  expect(multi.getSeconds()).toBe(45);
+  expect(multi.getMilliseconds()).toBe(123);
+  // Single string-argument construction likewise delegates (parsed natively).
+  const fromString = new WinDate('2020-01-02T03:04:05.000Z');
+  expect(fromString.getTime()).toBe(Date.parse('2020-01-02T03:04:05.000Z'));
+  // Explicit args stay native even while paused (the freeze only governs
+  // no-arg construction / now()).
+  win.__truongpaper_set_paused(true);
+  expect(new WinDate(2024, 0, 15, 10, 30, 45, 123).getTime()).toBe(new Date(2024, 0, 15, 10, 30, 45, 123).getTime());
+  win.__truongpaper_set_paused(false);
+  // Subclass with multi-arg construction: prototype chain via new.target
+  // AND the forwarded values both survive.
+  const WinDateCtor = WinDate as unknown as new (...args: any[]) => Date;
+  class SubDate extends WinDateCtor {}
+  const sub = new SubDate(1999, 11, 31, 23, 59, 58);
+  expect(sub).toBeInstanceOf(SubDate);
+  expect(sub).toBeInstanceOf(Date);
+  expect(sub.getTime()).toBe(new Date(1999, 11, 31, 23, 59, 58).getTime());
 });
 
 it('event timeStamp is cached per event: re-reads across pause and rate changes keep the first mapped value', () => {

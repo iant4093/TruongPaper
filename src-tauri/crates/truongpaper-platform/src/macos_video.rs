@@ -230,6 +230,18 @@ fn release_retained_on_main_reclaimable(
                 let item = item.into_inner();
                 let output = output.into_inner();
                 let token = token.map(|t| t.into_inner());
+                // Detach before dropping: without `removeObserver:` the
+                // center retains the loop block (and its player), so parked
+                // entries would keep the player alive/playing after drop.
+                // SAFETY: plain messages to live objects, on the main queue.
+                unsafe {
+                    if let Some(token) = &token {
+                        let center: Retained<AnyObject> =
+                            msg_send![class!(NSNotificationCenter), defaultCenter];
+                        let _: () = msg_send![&*center, removeObserver: &**token];
+                    }
+                    let _: () = msg_send![&*player, pause];
+                }
                 // Dropping on the main queue (via these bindings going out
                 // of scope at the end of the block) is the point.
                 drop(player);
@@ -922,8 +934,14 @@ impl MacVideoDecoder {
     /// main-queue message actually ran (on timeout the decoder stays paused
     /// and the shared rate stays zeroed, for the next sync to retry).
     pub fn play(&mut self) -> bool {
-        let player = SendRetained(self.player_retained());
         let rate = self.rate;
+        // Store BEFORE dispatch (like `set_rate`): a loop-seek completion
+        // queued behind the `setRate:` block reads this cell on the main
+        // queue and must see the rate it's about to re-assert, not stale 0.
+        let prev_shared = self.shared_rate.load(std::sync::atomic::Ordering::Relaxed);
+        self.shared_rate
+            .store(rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let player = SendRetained(self.player_retained());
         let applied = on_main(move || {
             let player = player.into_inner();
             // SAFETY: `player` is a live AVPlayer; a non-zero rate starts playback.
@@ -934,8 +952,9 @@ impl MacVideoDecoder {
         .is_some();
         if applied {
             self.paused = false;
+        } else {
             self.shared_rate
-                .store(rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                .store(prev_shared, std::sync::atomic::Ordering::Relaxed);
         }
         applied
     }
@@ -1125,6 +1144,10 @@ impl MacVideoDecoder {
     /// The fields live in a shared cell so a failed spawn attempt does not
     /// drop them (the closure would be dropped unrun on this thread).
     fn spawn_detached_release(&mut self, token: Option<SendRetained<AnyObject>>) {
+        // Retry earlier parked releases on this drop path too (previously only
+        // the inline-success Drop path flushed, so parked entries could leak
+        // for the process lifetime if no such drop followed).
+        flush_pending_av_releases();
         let Some(fields) = self.take_retained_fields() else {
             return;
         };

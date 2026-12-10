@@ -392,6 +392,7 @@ fn wrap_words(
         let Some(last) = lines.last_mut() else {
             return lines;
         };
+        let mut skip_last = false;
         loop {
             let with_ellipsis = format!("{}…", last.trim_end_matches([' ', ',', '-', '&']));
             if measure(&with_ellipsis) <= max_width {
@@ -404,10 +405,18 @@ fn wrap_words(
             } else if last.chars().count() > 1 {
                 // Single hard-broken chunk: drop chars until the ellipsis fits.
                 last.pop();
-            } else {
+            } else if measure("…") <= max_width {
                 *last = "…".to_string();
                 break;
+            } else {
+                // Even a lone ellipsis overruns the column: skip the line
+                // entirely instead of emitting an over-wide ellipsis.
+                skip_last = true;
+                break;
             }
+        }
+        if skip_last {
+            lines.pop();
         }
     }
     lines
@@ -436,22 +445,26 @@ fn line_width(font: &FontVec, px: f32, text: &str) -> f32 {
     x
 }
 
-/// `line_width` with early exit: returns as soon as the accumulated width
-/// exceeds `cap` (the value is then only known to be `> cap`, which is all
-/// `wrap_words`/`hard_break_word` compare against). Measuring a long
-/// prefix that is already over the line width no longer walks every glyph.
+/// `line_width` measured in full, with a work bound: an intermediate
+/// overflow does *not* early-exit, because later negative kerning can bring
+/// the total back under `cap` (a prefix over the line width was wrongly
+/// reported as over-wide). Only once the character budget is exhausted may
+/// the walk stop early — past it, a still-over-`cap` accumulation is
+/// reported as-is, which is all `wrap_words`/`hard_break_word` compare
+/// against. The budget keeps pathological megabyte strings bounded.
 fn line_width_capped(font: &FontVec, px: f32, text: &str, cap: f32) -> f32 {
+    const MAX_MEASURE_CHARS: usize = 8192;
     let scaled = font.as_scaled(PxScale::from(px));
     let mut x = 0.0;
     let mut prev = None;
-    for c in text.chars() {
+    for (n, c) in text.chars().enumerate() {
+        if n >= MAX_MEASURE_CHARS && x > cap {
+            return x;
+        }
         if let Some(fb) = crate::text::fallback_font_for(font, c) {
             let fs = fb.as_scaled(PxScale::from(px));
             x += fs.h_advance(fs.glyph_id(c));
             prev = None;
-            if x > cap {
-                return x;
-            }
             continue;
         }
         let id = scaled.glyph_id(c);
@@ -460,9 +473,6 @@ fn line_width_capped(font: &FontVec, px: f32, text: &str, cap: f32) -> f32 {
         }
         x += scaled.h_advance(id);
         prev = Some(id);
-        if x > cap {
-            return x;
-        }
     }
     x
 }

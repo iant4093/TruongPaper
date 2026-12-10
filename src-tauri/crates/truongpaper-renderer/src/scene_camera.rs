@@ -7,6 +7,8 @@
 //! +Y up, rotated by `angles` (radians, the same Euler order as layers). Camera paths are not
 //! applied: the packages seen so far ship empty `paths` lists.
 
+use std::collections::{HashMap, HashSet};
+
 use glam::{EulerRot, Quat, Vec3};
 use truongpaper_we_formats::{
     parse_vec3_or, resolve_bound_bool, resolve_bound_value, resolve_json_binding, SceneObject,
@@ -64,6 +66,12 @@ pub fn camera_basis(origin: Vec3, angles: Vec3) -> (Vec3, Vec3, Vec3) {
     let origin = sane(origin);
     let angles = sane(angles);
     let rot = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
+    camera_basis_from_quat(origin, rot)
+}
+
+/// Eye/look-at/up for a camera at `origin` with an already-composed world
+/// rotation (ancestor transforms applied by [`active_camera`]).
+fn camera_basis_from_quat(origin: Vec3, rot: Quat) -> (Vec3, Vec3, Vec3) {
     let forward = rot * Vec3::NEG_Z;
     let mut up = rot * Vec3::Y;
     // Defensive: a finite rotation of finite axes is finite, but never hand
@@ -190,19 +198,81 @@ fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
 }
 
 /// The camera Wallpaper Engine uses: the last (bottom-most) visible camera object.
+/// Visibility and transform resolve through the ancestor chain: a camera under
+/// a hidden parent is not visible, and its eye/orientation compose every
+/// ancestor's origin/angles/scale (parents by id, first index wins; missing,
+/// self and cyclic parents terminate the walk, mirroring the scene graph).
 pub fn active_camera(
     refs: &[CameraObjectRef],
     objects: &[SceneObject],
     props: &UserPropertyMap,
 ) -> Option<CameraView> {
+    let mut id_to_index: HashMap<i32, usize> = HashMap::new();
+    for (i, obj) in objects.iter().enumerate() {
+        if let Some(id) = obj.id {
+            id_to_index.entry(id).or_insert(i);
+        }
+    }
+    let sane = |v: Vec3| {
+        Vec3::new(
+            if v.x.is_finite() { v.x } else { 0.0 },
+            if v.y.is_finite() { v.y } else { 0.0 },
+            if v.z.is_finite() { v.z } else { 0.0 },
+        )
+    };
     refs.iter().rev().find_map(|r| {
-        let obj = objects.get(r.object_index)?;
-        if !resolve_bound_bool(&obj.visible, props) {
+        // Ancestor chain, camera first: walk `parent` ids up to the root.
+        let mut chain: Vec<usize> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut cur = r.object_index;
+        loop {
+            if !seen.insert(cur) {
+                break;
+            }
+            let Some(obj) = objects.get(cur) else {
+                return None;
+            };
+            chain.push(cur);
+            match obj.parent {
+                Some(pid) => match id_to_index.get(&pid) {
+                    Some(&p) if p != cur => cur = p,
+                    _ => break,
+                },
+                None => break,
+            }
+        }
+        // A hidden ancestor hides the camera, exactly like any other layer.
+        if chain
+            .iter()
+            .any(|&i| !resolve_bound_bool(&objects[i].visible, props))
+        {
             return None;
         }
-        let origin = parse_vec3_or(&resolve_bound_value(&obj.origin, props), Vec3::ZERO);
-        let angles = parse_vec3_or(&resolve_bound_value(&obj.angles, props), Vec3::ZERO);
-        let (eye, center, up) = camera_basis(origin, angles);
+        let local_trs = |idx: usize| -> (Vec3, Quat, Vec3) {
+            let obj = &objects[idx];
+            let origin = sane(parse_vec3_or(
+                &resolve_bound_value(&obj.origin, props),
+                Vec3::ZERO,
+            ));
+            let angles = sane(parse_vec3_or(
+                &resolve_bound_value(&obj.angles, props),
+                Vec3::ZERO,
+            ));
+            let scale = sane(parse_vec3_or(
+                &resolve_bound_value(&obj.scale, props),
+                Vec3::ONE,
+            ));
+            let quat = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
+            (origin, quat, scale)
+        };
+        // Compose nearest-parent-first: eye = T (R (S eye)), quat = Rq * q.
+        let (mut eye, mut quat, _) = local_trs(r.object_index);
+        for &anc in &chain[1..] {
+            let (a_origin, a_quat, a_scale) = local_trs(anc);
+            eye = a_origin + a_quat * (a_scale * eye);
+            quat = a_quat * quat;
+        }
+        let (eye, center, up) = camera_basis_from_quat(eye, quat);
         Some(CameraView {
             eye,
             center,

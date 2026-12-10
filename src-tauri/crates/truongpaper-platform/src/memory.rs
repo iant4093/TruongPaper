@@ -394,6 +394,30 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
             if !creation_parent_bound_ok(created_100ns, parent_created_100ns) {
                 continue;
             }
+            // Transitive bound (round-10 slice 66): the direct-parent check
+            // alone admits a child through a rejected intermediate link.
+            // Walk the whole known ancestor chain; an ancestor with a known
+            // creation `0` (unreadable/absent from captures) passes its hop.
+            let mut reject = false;
+            let mut cur = parent_pid;
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..64 {
+                let Some(&(_, pp)) = parents2.iter().find(|&&(p, _)| p == cur) else {
+                    break;
+                };
+                if !seen.insert(pp) {
+                    break;
+                }
+                let anc = created_by_pid.get(&pp).copied().unwrap_or(0);
+                if !creation_parent_bound_ok(created_100ns, anc) {
+                    reject = true;
+                    break;
+                }
+                cur = pp;
+            }
+            if reject {
+                continue;
+            }
         }
         if !descendants2.contains(&pid)
             && !(created_100ns != 0

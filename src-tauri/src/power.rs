@@ -120,6 +120,11 @@ mod platform {
             // registration reseed must also clear a stale true (display woke
             // between the first seed and observer registration), not only set.
             DISPLAY_ASLEEP.store(CGDisplayIsAsleep(CGMainDisplayID()) != 0, Ordering::Relaxed);
+            // Absent key/dictionary reads as *not locked* and is stored as
+            // such: leaving a stale `true` in place when the value vanishes
+            // (or cannot be read) would keep rendering suspended after an
+            // unlock that removed the key.
+            let mut locked = false;
             let dict = CGSessionCopyCurrentDictionary();
             if !dict.is_null() {
                 // kCFStringEncodingUTF8
@@ -131,14 +136,15 @@ mod platform {
                 if !key.is_null() {
                     let value = CFDictionaryGetValue(dict, key);
                     if !value.is_null() {
-                        // Both directions, like the display flag above: a
-                        // reseed after an unlock must clear a stale locked=true.
-                        SESSION_LOCKED.store(CFBooleanGetValue(value) != 0, Ordering::Relaxed);
+                        locked = CFBooleanGetValue(value) != 0;
                     }
                     CFRelease(key);
                 }
                 CFRelease(dict);
             }
+            // Both directions, like the display flag above: a reseed after
+            // an unlock must clear a stale locked=true.
+            SESSION_LOCKED.store(locked, Ordering::Relaxed);
         }
     }
     use block2::RcBlock;
@@ -433,14 +439,17 @@ mod platform {
             while hwnd_opt.is_none() {
                 attempt += 1;
                 if !class_registered {
+                    // RegisterClassExW returns the class atom (`u16`), not a
+                    // `Result` (windows 0.62): 0 means registration failed.
                     match RegisterClassExW(&wc) {
-                        Ok(_) => class_registered = true,
-                        Err(err) => {
+                        0 => {
+                            let err = std::io::Error::last_os_error();
                             tracing::warn!(
                                 "power watcher window class registration failed \
                                  (attempt {attempt}): {err}; retrying with creation"
                             );
                         }
+                        _ => class_registered = true,
                     }
                 }
                 match CreateWindowExW(

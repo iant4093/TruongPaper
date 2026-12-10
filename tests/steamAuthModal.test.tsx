@@ -550,6 +550,55 @@ describe('<SteamAuthModal />', () => {
     }
   });
 
+  it('SUPERSEDING a sign-in that is still awaiting the cancel settlement: the superseded attempt never publishes or invokes', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(1);
+      // Hold the backend cancellation pending; close + reopen + Show QR
+      // starts attempt 2, which now AWAITS that same pending cancel before
+      // it may publish its token or invoke (attempt 1's events are untagged).
+      let releaseCancel!: () => void;
+      const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'steam_cancel_login') { await cancelGate; return null; }
+        if (cmd === 'steam_login_qr') return new Promise<string>(() => {});
+        return null;
+      });
+      fireEvent.click(screen.getByText('Close'));
+      expect(invokeMock).toHaveBeenCalledWith('steam_cancel_login', undefined);
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      // Attempt 2 is awaiting the cancel: unpublished, no second invoke yet.
+      expect(useAppStore.getState().steamSigningIn).toBe(false);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(1);
+      const attempt2Token = useAppStore.getState().steamLoginAttempt;
+      // SUPERSEDE attempt 2 while it is still awaiting: signingIn reads false
+      // during the await, so the Show QR button is live again — clicking it
+      // starts attempt 3, which bumps the run past attempt 2's token.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      expect(useAppStore.getState().steamLoginAttempt).not.toBe(attempt2Token);
+      expect(useAppStore.getState().steamSigningIn).toBe(false);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(1);
+      // The cancel settles: attempt 2 must return null at its stale-token
+      // guard (no publish, no invoke); only attempt 3 publishes and invokes
+      // — exactly ONE new QR login, not two.
+      await act(async () => { releaseCancel(); });
+      await vi.waitFor(() => expect(useAppStore.getState().steamSigningIn).toBe(true));
+      expect(useAppStore.getState()).toMatchObject({ authModalOpen: true });
+      expect(useAppStore.getState().steamLoginAttempt).not.toBe(attempt2Token);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(2);
+      expect(useAppStore.getState().steamAccount).toBeNull();
+    } finally {
+      unlisten();
+    }
+  });
+
   it('credentials path: a sign-in submitted while steam_cancel_login is still pending does not publish or invoke until the cancel settles', async () => {
     const unlisten = await initStoreListeners();
     try {

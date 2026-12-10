@@ -179,6 +179,7 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 // then resume normal scanning — the rest of the line is ordinary
                 // VDF tokens again, braces and comments included.
                 i += 4;
+                let after_base = i;
                 // Mirror the parser's `skip` between `#base` and its value exactly:
                 // whitespace, then any number of (`//` line comment + whitespace) —
                 // the same skip the main scanner applies between tokens.
@@ -198,7 +199,24 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                         break;
                     }
                 }
-                if chars.get(i) == Some(&'"') {
+                // Backtrack (pest `base_macro` failure): the directive is
+                // `#base` + skip + a quoted/unquoted VALUE. If after the
+                // skip there is no value token — EOF, or a structural
+                // `{`/`}` (the attached-comment form `#base//…` with no
+                // value before EOL/EOF lands here) — the macro fails and
+                // the parser treats `#base//…` as an ordinary unquoted KEY
+                // with a structural object value. Resume normal token
+                // scanning right after `#base` (do NOT swallow the comment
+                // as directive skip): the `//…` text scans as ordinary
+                // token chars and any following brace counts structurally.
+                if !chars.get(i).is_some_and(|n| !matches!(*n, '{' | '}')) {
+                    i = after_base;
+                    at_token_boundary = false;
+                    if depth == 0 {
+                        root_seen = true;
+                        root_pair_closed = false;
+                    }
+                } else if chars.get(i) == Some(&'"') {
                     i += 1;
                     // The parser consumes the #base value as a RAW quoted string
                     // (`quoted_raw_string`): it ends at the FIRST next `"`, with no

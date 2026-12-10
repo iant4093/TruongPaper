@@ -38,7 +38,7 @@ function pointerInsideElement(el: HTMLElement, point: { x: number; y: number } |
   } catch { /* elementFromPoint unavailable: bounds decide */ }
   const rect = el.getBoundingClientRect?.();
   if (!rect || !(rect.width > 0 || rect.height > 0)) return fallback;
-  if (x < rect.left || x >= rect.right || y < rect.top || y < rect.bottom) return false;
+  if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom) return false;
   let radius = 8;
   try {
     const parsed = parseFloat(getComputedStyle(el).borderRadius);
@@ -64,7 +64,15 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
   // Mount/promotion under a stationary cursor fires no mouseenter: recompute
   // hover from the last known pointer (elementFromPoint/bounds) on mount.
   useEffect(() => {
-    if (rootRef.current) hovered.current = pointerInsideElement(rootRef.current, lastKnownPointer, hovered.current);
+    const sample = () => {
+      if (rootRef.current) hovered.current = pointerInsideElement(rootRef.current, lastKnownPointer, hovered.current);
+    };
+    sample();
+    // The entrance animation (toast-in, 140ms) still has the toast shifted
+    // at mount, so a stationary cursor over its settled spot can miss the
+    // first sample: re-sample once the entrance has settled.
+    const timer = window.setTimeout(sample, 140);
+    return () => window.clearTimeout(timer);
   }, []);
   useEffect(() => {
     // Pause auto-dismiss while an Undo is in flight: the timer must not take the

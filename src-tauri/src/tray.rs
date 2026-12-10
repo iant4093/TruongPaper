@@ -128,14 +128,28 @@ fn tray_rect_raw(rect: &Rect) -> IRect {
 /// zero size (ksni may report a zero/default rect) anchor the rect at the event's own
 /// position instead. Applied to both halves of a click so `Down`/`Up` pairing and the
 /// popover anchor compare the same rect.
-fn tray_rect_or_position(rect: &Rect, position: PhysicalPosition<f64>) -> Rect {
+///
+/// The event position from ksni's SNI `Activate` is in *logical* coordinates
+/// (Qt/GDK report logical points), while every consumer below works in
+/// physical pixels: convert it through the picked display's scale (Linux
+/// only — other backends report physical positions already).
+fn tray_rect_or_position(
+    rect: &Rect,
+    position: PhysicalPosition<f64>,
+    monitors: &[PhysicalMonitor],
+) -> Rect {
     let raw = tray_rect_raw(rect);
     if raw.w == 0.0 && raw.h == 0.0 {
+        #[cfg(target_os = "linux")]
+        let (px, py) = match logical_point_pick(position.x, position.y, monitors) {
+            Some((point, _scale)) => (point.0.round() as i32, point.1.round() as i32),
+            None => (position.x.round() as i32, position.y.round() as i32),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (px, py) = (position.x.round() as i32, position.y.round() as i32);
+        let _ = monitors;
         Rect {
-            position: Position::Physical(PhysicalPosition::new(
-                position.x.round() as i32,
-                position.y.round() as i32,
-            )),
+            position: Position::Physical(PhysicalPosition::new(px, py)),
             size: rect.size,
         }
     } else {
@@ -144,6 +158,27 @@ fn tray_rect_or_position(rect: &Rect, position: PhysicalPosition<f64>) -> Rect {
             size: rect.size,
         }
     }
+}
+
+/// Every connected display in physical pixels (see [`PhysicalMonitor`]).
+fn collect_physical_monitors(app: &AppHandle) -> Vec<PhysicalMonitor> {
+    app.available_monitors()
+        .map(|list| {
+            list.iter()
+                .map(|m| {
+                    let p = m.position();
+                    let s = m.size();
+                    PhysicalMonitor {
+                        x: p.x as f64,
+                        y: p.y as f64,
+                        w: s.width as f64,
+                        h: s.height as f64,
+                        scale: m.scale_factor(),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// One connected display in physical pixels, for locating the tray icon.
@@ -405,7 +440,11 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 if button == MouseButton::Left {
                     // Same zero-rect substitution as the `Up` handler, so the stored press
                     // rect pairs with the release rect on backends reporting a zero rect.
-                    let rect = tray_rect_or_position(&rect, position);
+                    let rect = tray_rect_or_position(
+                        &rect,
+                        position,
+                        &collect_physical_monitors(tray.app_handle()),
+                    );
                     CLICK_PAIRING
                         .lock()
                         .on_down(std::time::Instant::now(), tray_rect_raw(&rect));
@@ -420,7 +459,11 @@ pub fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             } => {
                 // ksni (Linux) may report a zero/default rect: anchor the popover at the
                 // event's own position instead of the primary display's origin.
-                let rect = tray_rect_or_position(&rect, position);
+                let rect = tray_rect_or_position(
+                    &rect,
+                    position,
+                    &collect_physical_monitors(tray.app_handle()),
+                );
                 // Only a release that pairs with a press on the icon toggles the popover.
                 let (paired, down_at) = {
                     let mut pairing = CLICK_PAIRING.lock();
@@ -533,24 +576,7 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
     // the icon in physical pixels (the space `monitor_from_point` and the monitors' bounds
     // use), converting a logical rect through the scale of the display it actually sits on —
     // never the popover's scale, which breaks on scaled multi-monitor setups.
-    let monitors: Vec<PhysicalMonitor> = app
-        .available_monitors()
-        .map(|list| {
-            list.iter()
-                .map(|m| {
-                    let p = m.position();
-                    let s = m.size();
-                    PhysicalMonitor {
-                        x: p.x as f64,
-                        y: p.y as f64,
-                        w: s.width as f64,
-                        h: s.height as f64,
-                        scale: m.scale_factor(),
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let monitors = collect_physical_monitors(app);
     let fallback_scale = app
         .primary_monitor()
         .ok()
@@ -567,14 +593,36 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         tauri::Size::Physical(_) => (0.0, 0.0),
     };
     let (icon_x, icon_y, icon_scale) = match &tray_rect.position {
-        Position::Physical(p) => (
-            p.x as f64,
-            p.y as f64,
-            // The icon display's scale from the physical rect pick (never the
-            // primary/popover fallback scale, which is wrong on scaled
-            // multi-monitor setups when the icon sits on another display).
-            physical_monitor_for_point(&monitors, p.x as f64, p.y as f64).map(|m| m.scale),
-        ),
+        Position::Physical(p) => {
+            // Pick by the physical *center* (like the logical branch below):
+            // the top-left can sit on a neighbouring display when the icon
+            // straddles a boundary. A logical size needs a provisional scale
+            // for its physical center, so pick by the top-left first there.
+            let (cx, cy) = match &tray_rect.size {
+                tauri::Size::Physical(s) => (
+                    p.x as f64 + s.width as f64 / 2.0,
+                    p.y as f64 + s.height as f64 / 2.0,
+                ),
+                tauri::Size::Logical(_) => {
+                    let provisional = physical_monitor_for_point(&monitors, p.x as f64, p.y as f64)
+                        .map(|m| m.scale)
+                        .unwrap_or(fallback_scale);
+                    (
+                        p.x as f64 + logical_size.0 * provisional / 2.0,
+                        p.y as f64 + logical_size.1 * provisional / 2.0,
+                    )
+                }
+            };
+            (
+                p.x as f64,
+                p.y as f64,
+                // The icon display's scale from the physical center pick
+                // (never the primary/popover fallback scale, which is wrong
+                // on scaled multi-monitor setups when the icon sits on
+                // another display).
+                physical_monitor_for_point(&monitors, cx, cy).map(|m| m.scale),
+            )
+        }
         Position::Logical(l) => {
             // Pick by the logical *center* (the top-left can sit on a
             // neighbouring display or off every display), then convert the
@@ -639,14 +687,13 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
                 })
         })
         .or_else(|| popover.current_monitor().ok().flatten());
-    // The single pick's scale (the icon's display); the located monitor's
-    // scale only when no pick landed on a display.
-    let scale = icon_scale.unwrap_or_else(|| {
-        monitor
-            .as_ref()
-            .map(|m| m.scale_factor())
-            .unwrap_or(fallback_scale)
-    });
+    // The located monitor's scale factor is authoritative for the popover
+    // size/placement below; the heuristic icon pick's scale is only a
+    // fallback when no monitor was located at the icon.
+    let scale = monitor
+        .as_ref()
+        .map(|m| m.scale_factor())
+        .unwrap_or_else(|| icon_scale.unwrap_or(fallback_scale));
     let popover_size = PhysicalSize::new(
         (POPOVER_WIDTH * scale).round() as u32,
         (POPOVER_HEIGHT * scale).round() as u32,

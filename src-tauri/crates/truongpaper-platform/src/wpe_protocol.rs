@@ -227,9 +227,13 @@ fn error_response(
     body: &'static [u8],
     include_body: bool,
 ) -> Response<Cow<'static, [u8]>> {
-    Response::builder()
+    let mut builder = Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8");
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        builder = builder.header(header::ALLOW, "GET, HEAD, OPTIONS");
+    }
+    builder
         // Content-Length is the (would-be GET) body length even for HEAD
         // (empty physical body), matching the success branches above.
         .header(header::CONTENT_LENGTH, body.len().to_string())

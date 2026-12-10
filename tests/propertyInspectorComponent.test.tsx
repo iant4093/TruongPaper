@@ -35,7 +35,10 @@ const project: ProjectJsonSchema = {
       mode: { type: 'combo', text: 'Mode', order: 3, value: 0, options: [{ label: 'ui_clear', value: 0 }, { label: 'ui_storm', value: 2 }] },
       color: { type: 'color', text: 'ui_browse_properties_scheme_color', order: 4, value: '1 0 0' },
       logo: { type: 'file', text: 'Logo', order: 5 },
-      caption: { type: 'text', text: 'Caption', order: 6, value: 'hi', condition: 'mode.value == 2' },
+      // `textinput` is the editable text type (WE `text` is a display-only
+      // description): the caption assertions below exercise an editable
+      // input's stored-null/empty/default handling, which is textinput's.
+      caption: { type: 'textinput', text: 'Caption', order: 6, value: 'hi', condition: 'mode.value == 2' },
     },
   },
 };
@@ -152,7 +155,7 @@ describe('<PropertyInspector />', () => {
       file: 'scene.json',
       general: {
         properties: {
-          constructor: { type: 'text' as const, text: 'Ctor Text', order: 0, value: 'ctor-default' },
+          constructor: { type: 'textinput' as const, text: 'Ctor Text', order: 0, value: 'ctor-default' },
           toString: { type: 'bool' as const, text: 'ToString Bool', order: 1, value: true },
           dependent: { type: 'text', text: 'Proto Dependent', order: 2, value: 'dep', condition: 'toString.value == true' },
         },
@@ -175,8 +178,8 @@ describe('<PropertyInspector />', () => {
     // its project default — a plain-indexing render would resolve
     // values['__proto__'] to Object.prototype and show garbage/empty.
     const protoProps = Object.fromEntries([
-      ['__proto__', { type: 'text' as const, text: 'Proto Text', order: 0, value: 'proto-default' }],
-      ['after', { type: 'text' as const, text: 'After Proto', order: 1, value: 'after-default' }],
+      ['__proto__', { type: 'textinput' as const, text: 'Proto Text', order: 0, value: 'proto-default' }],
+      ['after', { type: 'textinput' as const, text: 'After Proto', order: 1, value: 'after-default' }],
     ]);
     const protoProject: ProjectJsonSchema = {
       title: 'Proto',
@@ -188,6 +191,40 @@ describe('<PropertyInspector />', () => {
     expect((screen.getByRole('textbox', { name: 'Proto Text' }) as HTMLInputElement).value).toBe('proto-default');
     // The following ordinary property still renders its own default.
     expect((screen.getByRole('textbox', { name: 'After Proto' }) as HTMLInputElement).value).toBe('after-default');
+  });
+
+  it('a dependent condition on a "__proto__"-named property judges against its DEFAULT (and a stored false hides it)', () => {
+    // The __proto__ property above renders its own default; its DEPENDENTS
+    // must judge their conditions against that same default. effectiveValues
+    // substitutes defaults via `out[key] = value` — for '__proto__' that
+    // assignment targets the prototype setter, not an own entry, so a
+    // dependent on '__proto__.value == true' would wrongly read MISSING
+    // (hidden) unless the own entry is created properly. Both directions
+    // pinned: default true shows the ==true dependent (and hides ==false);
+    // a stored own false flips both.
+    const protoProps = Object.fromEntries([
+      ['__proto__', { type: 'bool' as const, text: 'Proto Bool', order: 0, value: true }],
+      ['proto_dep_on', { type: 'textinput' as const, text: 'Proto Dependent On', order: 1, value: 'on', condition: '__proto__.value == true' }],
+      ['proto_dep_off', { type: 'textinput' as const, text: 'Proto Dependent Off', order: 2, value: 'off', condition: '__proto__.value == false' }],
+    ]);
+    const protoProject: ProjectJsonSchema = {
+      title: 'Proto',
+      type: 'scene',
+      file: 'scene.json',
+      general: { properties: protoProps },
+    };
+    // Nothing stored: the default (true) governs both dependents.
+    renderInspector({}, protoProject);
+    expect((screen.getByRole('checkbox', { name: 'Proto Bool' }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByText('Proto Dependent On')).toBeTruthy();
+    expect(screen.queryByText('Proto Dependent Off')).toBeNull();
+    cleanup();
+    // Stored own false (fromEntries — an own entry, as a backend row would
+    // deserialize): the checkbox unchecks and both dependents flip.
+    renderInspector(Object.fromEntries([['__proto__', false]]), protoProject);
+    expect((screen.getByRole('checkbox', { name: 'Proto Bool' }) as HTMLInputElement).checked).toBe(false);
+    expect(screen.queryByText('Proto Dependent On')).toBeNull();
+    expect(screen.getByText('Proto Dependent Off')).toBeTruthy();
   });
 
   it('hides the Weather group heading AND its members when the group condition is false (until the next group)', () => {

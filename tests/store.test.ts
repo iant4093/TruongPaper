@@ -1523,6 +1523,87 @@ describe('round-9 landing/tombstone race pins', () => {
     expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: { kind: 'photo_api' }, activeWallpaperId: null });
   });
 
+  it('deleteWallpaper PRE-row failure leaves local state intact when the re-list still contains the row', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} } as never,
+      ],
+      playlists: [{ playlistId: 'pl1', name: 'P1', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }] } as never],
+      selectedPlaylistId: 'pl1',
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1' } as never],
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') throw new Error('Wallpaper is not in the library');
+      if (cmd === 'library_list_wallpapers') {
+        // Row still there: the backend aborted BEFORE the row delete, so no
+        // playlist/monitor scrub has happened backend-side either.
+        return [
+          { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} },
+          { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} },
+        ];
+      }
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().deleteWallpaper('workshop:1')).rejects.toThrow('not in the library');
+    // Pre-row intact (the `listed !== null` rowGone branch): the failed
+    // delete must not scrub the wallpaper, its playlist references, its
+    // display, or the selection locally.
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1', 'workshop:2']);
+    expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['pl1']);
+    expect(useAppStore.getState().selectedPlaylistId).toBe('pl1');
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1' });
+  });
+
+  it('deleteWallpaper error path with a FAILED re-list scrubs on the post-row wording branch', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} } as never,
+      ],
+      playlists: [{ playlistId: 'pl1', name: 'P1', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }] } as never],
+      selectedPlaylistId: 'pl1',
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1' } as never],
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') throw new Error('Removed from library but deleting files failed: locked');
+      if (cmd === 'library_list_wallpapers') throw new Error('list down');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().deleteWallpaper('workshop:1')).rejects.toThrow('Removed from library but');
+    // The re-list failed, so `rowGone` came from the post-row error wording
+    // alone: the local scrub must still land (target gone, emptied playlist
+    // dropped, display falls back to Photos, selection repaired).
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:2']);
+    expect(useAppStore.getState().playlists).toEqual([]);
+    expect(useAppStore.getState().selectedPlaylistId).toBeNull();
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: { kind: 'photo_api' }, activeWallpaperId: null });
+  });
+
+  it('deleteWallpaper error path with a FAILED re-list leaves state intact on the pre-row wording branch', async () => {
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} } as never,
+      ],
+      playlists: [{ playlistId: 'pl1', name: 'P1', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }] } as never],
+      selectedPlaylistId: 'pl1',
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1' } as never],
+    });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_delete_wallpaper') throw new Error('files locked');
+      if (cmd === 'library_list_wallpapers') throw new Error('list down');
+      return responses[cmd] ?? null;
+    });
+    await expect(useAppStore.getState().deleteWallpaper('workshop:1')).rejects.toThrow('files locked');
+    // Same failed re-list, generic wording: NOT a confirmed post-row
+    // failure, so nothing is scrubbed locally (the other wording branch).
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1', 'workshop:2']);
+    expect(useAppStore.getState().playlists.map((p) => p.playlistId)).toEqual(['pl1']);
+    expect(useAppStore.getState().selectedPlaylistId).toBe('pl1');
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1' });
+  });
+
   it('deleteWallpaper error-path scrub bumps the monitors landed-epoch: an in-flight load snapshot must not overwrite the scrubbed monitors', async () => {
     useAppStore.setState({
       wallpapers: [

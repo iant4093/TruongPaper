@@ -62,22 +62,73 @@ function removeFlag(flag) {
 const notes = peekValueFlag('--notes') ?? '';
 removeFlag('--notes');
 const targetArg = peekValueFlag('--target');
-const configArg = peekValueFlag('--config');
-/** @type {{ version?: string, plugins?: { updater?: { endpoints?: string[] } } }} */
-let override = {};
-if (configArg !== undefined) {
+// Tauri accepts `--config`, its `-c` alias, and `--config=<json>`, and merges
+// repeated occurrences in order (later values win). Mirror that here: collect
+// EVERY occurrence, validate each one (Tauri would reject a malformed config
+// anywhere in the list), deep-merge them in order, and extract version /
+// endpoint from the merged result — otherwise the manifest's version could
+// name a different release than the archive Tauri actually built (the
+// archive-version check below would catch that only after a full build).
+/** @returns {string[]} */
+function collectConfigValues() {
+  /** @type {string[]} */
+  const values = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--config' || a === '-c') {
+      const value = args[i + 1];
+      if (value === undefined || value.startsWith('--')) {
+        fail('--config requires a value.');
+      }
+      values.push(value);
+      i += 1;
+    } else if (a.startsWith('--config=')) {
+      values.push(a.slice('--config='.length));
+    }
+  }
+  return values;
+}
+/**
+ * Deep-merge `source` into `target`: plain objects merge key by key, every
+ * other value (scalars, arrays, null) replaces — later configs win.
+ * @param {Record<string, unknown>} target
+ * @param {Record<string, unknown>} source
+ * @returns {Record<string, unknown>}
+ */
+function mergeConfig(target, source) {
+  for (const [key, value] of Object.entries(source)) {
+    const existing = target[key];
+    if (
+      value !== null && typeof value === 'object' && !Array.isArray(value)
+      && existing !== null && typeof existing === 'object' && !Array.isArray(existing)
+    ) {
+      mergeConfig(/** @type {Record<string, unknown>} */ (existing), /** @type {Record<string, unknown>} */ (value));
+    } else {
+      target[key] = value;
+    }
+  }
+  return target;
+}
+/** @type {Record<string, unknown>} */
+let mergedOverride = {};
+for (const configArg of collectConfigValues()) {
   if (!configArg.trim().startsWith('{')) {
     fail('--config must be an inline JSON object (e.g. --config \'{"version":"1.2.3"}\').');
   }
+  /** @type {unknown} */
+  let parsed;
   try {
-    override = JSON.parse(configArg);
+    parsed = JSON.parse(configArg);
   } catch (err) {
     fail(`--config is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (override === null || typeof override !== 'object' || Array.isArray(override)) {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     fail('--config must be a JSON object.');
   }
+  mergedOverride = mergeConfig(mergedOverride, /** @type {Record<string, unknown>} */ (parsed));
 }
+/** @type {{ version?: string, plugins?: { updater?: { endpoints?: string[] } } }} */
+const override = /** @type {{ version?: string, plugins?: { updater?: { endpoints?: string[] } } }} */ (mergedOverride);
 
 const conf = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
 const version = override.version ?? conf.version;

@@ -337,6 +337,61 @@ describe('GpuPicker', () => {
     expect(highlighted()).toBe(1);
   });
 
+  it('a genuine mouseEnter with ONLY the vertical coordinate changed still highlights (stationary guard compares both axes)', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
+    await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(highlighted()).toBe(1);
+    // Seed the last real pointer position at (10, 10) over the menu.
+    await act(async () => { fireEvent.mouseMove(screen.getByRole('listbox', { name: 'Test' }), { clientX: 10, clientY: 10 }); });
+    // Genuine re-entry onto Alpha at (10, 30): ONLY clientY moved. The
+    // stationary guard must compare BOTH coordinates — an x-only (or
+    // y-only) comparison would wrongly drop this real pointer move and
+    // leave the keyboard-active Alpine highlighted.
+    await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 30 }); });
+    expect(highlighted()).toBe(0);
+    expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[0].id);
+    // Contrast: a same-coordinates re-entry (item scrolled under a truly
+    // stationary cursor) is still guarded after that genuine move.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(highlighted()).toBe(1);
+    await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 30 }); });
+    expect(highlighted()).toBe(1);
+  });
+
+  it('scroll closes an open dropdown only when its trigger has scrolled fully offscreen', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']];
+    await act(async () => { render(<Dropdown label="Test" value="a" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' }) as HTMLButtonElement;
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    const rect = (top: number) => ({
+      x: 0, y: top, left: 0, right: 120, top, bottom: top + 32, width: 120, height: 32,
+      toJSON() { return {}; },
+    }) as DOMRect;
+    // Onscreen trigger: a scroll-triggered placement pass must NOT close.
+    combo.getBoundingClientRect = () => rect(10);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // Trigger fully below the viewport: the placement pass on scroll closes
+    // the detached menu (no change emitted) instead of leaving it floating
+    // over unrelated content.
+    combo.getBoundingClientRect = () => rect(window.innerHeight + 100);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it('passes disabled through while saving: trigger inert and no change emitted', async () => {
     invokeMock.mockResolvedValue(twoGpus);
     const onChange = vi.fn();

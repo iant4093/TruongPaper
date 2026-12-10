@@ -853,6 +853,13 @@ export const useAppStore = create<AppState>((set, get) => {
         const monitorsStale = liveMonitorsLandedSeq !== startMonitorsLandedSeq;
         const wallpapersStale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
         const settingsStale = settingsSeq !== startSettingsSeq || settingsLandedSeq !== startSettingsLandedSeq;
+        // Displays this snapshot removes (captured pre-landing): their per-monitor
+        // landed seqs bump with the landing too, so an in-flight per-display list
+        // fetch for one cannot re-insert it (same rule as `refreshLive`).
+        const snapshotMonitorIds = new Set(monitors.map((m) => m.monitorId));
+        const removedMonitorIds = monitorsStale
+          ? []
+          : get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id));
         set((state) => {
           // Landed-empty is landed: a slice whose landed seq moved during the
           // flight keeps its (possibly empty) live value — array emptiness is
@@ -876,7 +883,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // Per-monitor: only the displays this snapshot actually landed (not the
         // ones kept live) count as landed for in-flight per-display fetches.
         liveMonitorsLandedSeq += 1;
-        if (!monitorsStale) bumpMonitorsLanded(monitors.map((m) => m.monitorId));
+        if (!monitorsStale) bumpMonitorsLanded([...monitors.map((m) => m.monitorId), ...removedMonitorIds]);
         liveWallpapersLandedSeq += 1;
         // Invalidate only live fetches that started *before* this load: a refresh
         // that started during the flight is fresher than this snapshot and may land
@@ -909,6 +916,13 @@ export const useAppStore = create<AppState>((set, get) => {
       const playlistsStale = playlistsSeq !== startPlaylistsSeq;
       const albumsStale = albumsSeq !== startAlbumsSeq;
       const presetsStale = presetsSeq !== startPresetsSeq;
+      // Displays this snapshot removes (captured pre-landing): bumped with the
+      // landing below so an in-flight per-display fetch cannot re-insert them
+      // (same rule as the light path / `refreshLive`).
+      const snapshotMonitorIds = new Set(monitors.map((m) => m.monitorId));
+      const removedMonitorIds = monitorsStale
+        ? []
+        : get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id));
       set((state) => {
         // Landed-empty is landed (see the light path): the landed seq moving
         // during the flight means a live landing owns the slice, empty or not.
@@ -953,7 +967,7 @@ export const useAppStore = create<AppState>((set, get) => {
       // Per-monitor: only the displays this snapshot actually landed (not the
       // ones kept live) count as landed for in-flight per-display fetches.
       liveMonitorsLandedSeq += 1;
-      if (!monitorsStale) bumpMonitorsLanded(monitors.map((m) => m.monitorId));
+      if (!monitorsStale) bumpMonitorsLanded([...monitors.map((m) => m.monitorId), ...removedMonitorIds]);
       liveWallpapersLandedSeq += 1;
       // This snapshot supersedes live fetches that started before it; one that
       // started during the flight may still land after (and fresher).
@@ -1158,7 +1172,14 @@ export const useAppStore = create<AppState>((set, get) => {
         landedRefreshLiveSeq = Math.max(landedRefreshLiveSeq, seq);
         photoStatusSeq += 1;
         liveMonitorsLandedSeq += 1;
-        bumpMonitorsLanded(monitors.map((m) => m.monitorId));
+        // Displays this snapshot REMOVED count as landed too: bumping their
+        // per-monitor seq makes an in-flight `applyMonitorSource` list fetch
+        // for one fail its staleness check instead of re-inserting it.
+        const snapshotMonitorIds = new Set(monitors.map((m) => m.monitorId));
+        bumpMonitorsLanded([
+          ...monitors.map((m) => m.monitorId),
+          ...get().monitors.map((m) => m.monitorId).filter((id) => !snapshotMonitorIds.has(id)),
+        ]);
         livePhotoLandedSeq += 1;
         set((state) => ({
           photoStatus,
@@ -1659,7 +1680,10 @@ export const useAppStore = create<AppState>((set, get) => {
         const stale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
         liveWallpapersLandedSeq += 1;
         // The scrub below rewrites monitors/playlists locally, so it is a
-        // monitors landing for any snapshot still in flight.
+        // monitors landing for any snapshot still in flight. Bumping
+        // `refreshLiveSeq` too invalidates a pre-delete `refreshLive` whose
+        // snapshot would otherwise resurrect the scrubbed monitors.
+        refreshLiveSeq += 1;
         liveMonitorsLandedSeq += 1;
         bumpMonitorsLanded(get().monitors.map((m) => m.monitorId));
         playlistsSeq += 1;
@@ -1688,7 +1712,11 @@ export const useAppStore = create<AppState>((set, get) => {
       // stale references survive until the next full refresh.
       liveWallpapersLandedSeq += 1;
       // The scrub rewrites monitors locally (fallback displays), so a list
-      // snapshot still in flight must see this as a monitors landing.
+      // snapshot still in flight must see this as a monitors landing. Bumping
+      // `refreshLiveSeq` too invalidates a pre-delete `refreshLive` whose
+      // snapshot would otherwise resurrect the scrubbed monitors (no
+      // `wallpaper://changed` cover is guaranteed for the scrub itself).
+      refreshLiveSeq += 1;
       liveMonitorsLandedSeq += 1;
       bumpMonitorsLanded(get().monitors.map((m) => m.monitorId));
       playlistsSeq += 1;
@@ -1749,6 +1777,13 @@ export const useAppStore = create<AppState>((set, get) => {
         deleteError = error;
       }
       playlistsSeq += 1;
+      // The local repair below is a monitors landing (globally, not just for
+      // the affected displays): bump the landed epoch and invalidate any
+      // pre-delete `refreshLive` flight, so a snapshot read before the delete
+      // cannot resurrect the deleted playlist as still playing. The reload
+      // below captures its start epoch after this bump, so it is unaffected.
+      refreshLiveSeq += 1;
+      liveMonitorsLandedSeq += 1;
       bumpMonitorsLanded(get().monitors
         .filter((m) => m.activeSource?.kind === 'playlist' && m.activeSource.playlistId === playlistId)
         .map((m) => m.monitorId));
@@ -1776,7 +1811,12 @@ export const useAppStore = create<AppState>((set, get) => {
         // landing bumps the epoch so snapshots started before it go stale.
         if (liveMonitorsLandedSeq === startMonitorsLandedSeq) {
           liveMonitorsLandedSeq += 1;
-          bumpMonitorsLanded(monitors.map((m) => m.monitorId));
+          // Displays this reload removes count as landed too (see `refreshLive`).
+          const reloadMonitorIds = new Set(monitors.map((m) => m.monitorId));
+          bumpMonitorsLanded([
+            ...monitors.map((m) => m.monitorId),
+            ...get().monitors.map((m) => m.monitorId).filter((id) => !reloadMonitorIds.has(id)),
+          ]);
           set((state) => ({
             // Local paused state and any unsent volume debounce win over this reload.
             monitors: mergeLiveMonitors(state.monitors, monitors, true, pendingVolumes, pendingVolumeSeq),

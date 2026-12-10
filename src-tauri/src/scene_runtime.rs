@@ -804,7 +804,18 @@ impl SceneRuntime {
             .as_ref()
             .is_ok_and(|out| !out.slots.is_empty() || !out.layers.is_empty());
         self.accrue_disable_idle(dt, produced_output);
-        let out = stepped?;
+        // A non-hang trap out of `step_frame_diff` records no strike in the
+        // engine (only its overrun path does): strike via the layer-states
+        // re-issue like the pull/push paths before propagating, so a slot
+        // whose update traps every frame is disabled at threshold instead
+        // of aborting every step forever.
+        let out = match stepped {
+            Ok(out) => out,
+            Err(err) => {
+                self.strike_layer_exchange();
+                return Err(err);
+            }
+        };
         let mut changed: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(out.slots.len());
         for (slot, value) in out.slots {

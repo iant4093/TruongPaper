@@ -381,6 +381,22 @@ export const PlaylistsView: React.FC<{
       users.length ? `${users.join(', ')} ${users.length === 1 ? 'is' : 'are'} playing it right now.` : undefined);
     if (!ok) return;
     if (anyPlaylistsBusy()) return;
+    // Undo holds the busy registry for the whole savePlaylist (a bare
+    // start-of-click busy check would let a save/import/delete started
+    // DURING the undo write race / resurrect over it) and refuses to
+    // overwrite a playlist recreated under the same id since the delete.
+    const undoDelete = async () => {
+      // Fail visibly while busy (throwing keeps the toast for a retry)
+      // instead of silently returning and losing the Undo.
+      if (anyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
+      setDeletingPlaylist(true);
+      try {
+        if (useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === p.playlistId.trim())) {
+          throw new Error(`“${p.name}” already exists again, so undo did not overwrite it.`);
+        }
+        await savePlaylist(p);
+      } finally { setDeletingPlaylist(false); }
+    };
     setDeletingPlaylist(true);
     try {
       await deletePlaylist(p.playlistId);
@@ -388,17 +404,28 @@ export const PlaylistsView: React.FC<{
       // draft object for the same playlist opened during the flight must
       // not be discarded by this completion.
       if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
-      toast.info(`Deleted “${p.name}”`, async () => {
-        // Fail visibly while busy (throwing keeps the toast for a retry)
-        // instead of silently returning and losing the Undo.
-        if (anyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
-        await savePlaylist(p);
-      });
-    } catch (err) { toast.error(err, 'Could not delete'); }
+      toast.info(`Deleted “${p.name}”`, undoDelete);
+    } catch (err) {
+      // Post-row backend failure ("Playlist deleted, but …" — the row is
+      // gone and the store already repaired local state before rethrowing):
+      // the playlist WAS deleted, so close its draft and offer Undo like
+      // the success path instead of a plain "Could not delete" error.
+      const message = err instanceof Error ? err.message : String(err);
+      const rowGone = !useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === p.playlistId.trim());
+      if (message.startsWith('Playlist deleted, but') && rowGone) {
+        if (draftAtDelete?.playlistId === p.playlistId && livePlaylistsDraftRef.current === draftAtDelete) closeDraft();
+        toast.info(message, undoDelete);
+      } else {
+        toast.error(err, 'Could not delete');
+      }
+    }
     finally { setDeletingPlaylist(false); }
   };
 
   const exportPlaylists = async () => {
+    // No export snapshot mid save/import/delete: the file would capture a
+    // half-written library (the button is disabled in those states too).
+    if (anyPlaylistsBusy()) return;
     const referenced = new Set(
       playlists.flatMap((p) => p.items.flatMap((i) => (i.kind === 'workshop' ? [i.wallpaperId] : [])))
     );
@@ -631,7 +658,7 @@ export const PlaylistsView: React.FC<{
         subtitle="Mix photos and wallpapers. Pick a playlist for each display in Displays."
         actions={
           <>
-            <button type="button" className="button" onClick={() => void exportPlaylists()}>
+            <button type="button" className="button" disabled={savingDraft || importingPlaylists || deletingPlaylist} onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
             <button type="button" className="button" disabled={importingPlaylists || savingDraft || deletingPlaylist} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>

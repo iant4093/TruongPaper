@@ -74,6 +74,17 @@ fn clear_spawn_retry() {
     *SPAWN_RETRY_AT.lock() = None;
 }
 
+/// Clears the spawn retry only if it is still the timestamp the caller
+/// captured: a withdrawal (`set_demand(None)`) must not wipe a *newer*
+/// claim's retry that a concurrent failed spawn scheduled after the
+/// withdrawal captured its timestamp (that demand would then never retry).
+fn clear_spawn_retry_if(captured: Option<Instant>) {
+    let mut retry = SPAWN_RETRY_AT.lock();
+    if *retry == captured {
+        *retry = None;
+    }
+}
+
 /// `true` once when a scheduled spawn retry has come due (consuming it).
 fn take_spawn_retry_due() -> bool {
     let mut retry = SPAWN_RETRY_AT.lock();
@@ -146,11 +157,26 @@ pub fn sensitivity_gain(sensitivity: f32) -> f32 {
 /// The capture device is started and stopped outside the `BRIDGE` mutex, so
 /// [`latest_frame`] never waits on a slow device open or on a worker join.
 pub fn set_demand(demand: Option<f32>) {
+    set_demand_gated(demand, None);
+}
+
+/// [`set_demand`] with an expected demand sequence: when `expected_seq` is
+/// `Some`, the claim is published only if the demand sequence is still
+/// exactly that (checked atomically under the `DEMAND` lock at claim time).
+/// The demand-path retry in [`latest_frame`] passes the sequence it captured
+/// so a withdrawal (or a newer claim) landing between its check and this
+/// call cannot be resurrected by the retry.
+fn set_demand_gated(demand: Option<f32>, expected_seq: Option<u64>) {
     match demand {
         Some(sensitivity) => {
             let gain = sensitivity_gain(sensitivity).to_bits();
             let seq = {
                 let mut demand = DEMAND.lock();
+                if let Some(expected) = expected_seq {
+                    if demand.seq != expected || !demand.wanted {
+                        return;
+                    }
+                }
                 demand.seq += 1;
                 demand.wanted = true;
                 demand.gain = gain;
@@ -256,6 +282,9 @@ pub fn set_demand(demand: Option<f32>) {
             }
         }
         None => {
+            // Capture the pending retry timestamp before claiming: only that
+            // exact retry is cleared below (see `clear_spawn_retry_if`).
+            let retry_at = *SPAWN_RETRY_AT.lock();
             // Claim withdrawal first, so a worker start already in flight fails its
             // publish check. Removal is sequence-checked under the same lock publishes
             // take: a delayed `None` must not remove a bridge a newer `Some` has since
@@ -266,7 +295,7 @@ pub fn set_demand(demand: Option<f32>) {
                 demand.wanted = false;
                 demand.seq
             };
-            clear_spawn_retry();
+            clear_spawn_retry_if(retry_at);
             let old = {
                 let mut current = BRIDGE.lock();
                 if DEMAND.lock().seq == seq {
@@ -290,7 +319,10 @@ pub fn latest_frame() -> Option<Arc<AudioSpectrumFrame>> {
     if take_spawn_retry_due() {
         let demand = *DEMAND.lock();
         if demand.wanted {
-            set_demand(Some(f32::from_bits(demand.gain)));
+            // Seq-revalidate at the claim (`set_demand_gated`): a withdrawal
+            // or newer claim landing between this read and the retry's claim
+            // must not be resurrected/overwritten by the stale retry.
+            set_demand_gated(Some(f32::from_bits(demand.gain)), Some(demand.seq));
         }
     }
     let current = BRIDGE.lock();

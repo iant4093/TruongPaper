@@ -324,13 +324,21 @@ impl Timeline {
             // the host wall clock it was sampled with); only when nothing was
             // ever shown fall back to the current system wall clock.
             let len = self.length.max(f32::EPSILON);
+            // frame/fps in f64, then clamped: in f32 a huge length over a
+            // tiny fps overflowed the bound to infinity (or the quotient
+            // to inf) before the clamp could apply.
+            let (len64, fps64) = (len as f64, self.fps as f64);
             s.frozen = if s.last_wall_frame.is_finite() {
-                (s.last_wall_frame.clamp(0.0, len) / self.fps).clamp(0.0, len / self.fps)
+                ((s.last_wall_frame as f64).clamp(0.0, len64) / fps64)
+                    .clamp(0.0, len64 / fps64)
+                    .clamp(0.0, f32::MAX as f64) as f32
             } else if s.frozen.is_finite() {
                 // No wall frame was ever shown (or `set_frame(non-finite)`
                 // invalidated it): freeze at the recorded frozen frame
                 // instead of jumping to the current system wall clock.
-                s.frozen.clamp(0.0, len / self.fps)
+                (s.frozen as f64)
+                    .clamp(0.0, len64 / fps64)
+                    .clamp(0.0, f32::MAX as f64) as f32
             } else {
                 0.0
             };
@@ -356,7 +364,8 @@ impl Timeline {
         // instead of adding the delta since a pre-jump sample.
         s.last = f32::NAN;
         s.frozen = if self.fps.is_finite() && self.fps > 0.0 && frame.is_finite() {
-            (frame.max(0.0) / self.fps).min(86_400.0 * 365.0)
+            // No one-year cap: frame/fps in f64, saturated to the f32 range.
+            ((frame as f64).max(0.0) / self.fps as f64).clamp(0.0, f32::MAX as f64) as f32
         } else if frame.is_finite() {
             0.0
         } else if s.frozen.is_finite() {
@@ -376,7 +385,9 @@ impl Timeline {
         s.last_wall_frame = if frame.is_finite() {
             frame.max(0.0)
         } else if self.fps.is_finite() && self.fps > 0.0 && s.frozen.is_finite() {
-            (s.frozen * self.fps).clamp(0.0, self.length.max(f32::EPSILON))
+            ((s.frozen as f64 * self.fps as f64)
+                .clamp(0.0, self.length.max(f32::EPSILON) as f64)
+                .clamp(0.0, f32::MAX as f64)) as f32
         } else {
             f32::NAN
         };
@@ -441,7 +452,12 @@ impl Timeline {
                 if !s.playing {
                     // Start-paused (never played) or explicitly paused/set: hold.
                     return if s.stateful {
-                        (s.frozen * self.fps).clamp(0.0, len)
+                        // frozen (seconds) × fps in f64, then clamped: the
+                        // f32 product overflowed to infinity for a huge
+                        // frozen/fps pair before the clamp bound applied.
+                        (s.frozen as f64 * self.fps as f64)
+                            .clamp(0.0, len as f64)
+                            .clamp(0.0, f32::MAX as f64) as f32
                     } else {
                         0.0
                     };
@@ -700,7 +716,10 @@ fn sample_channel(
     if frame <= first.frame as f64 {
         if wrap_loop && first.frame > 0.0 && len > 0.0 {
             let mut a = *keys.last().unwrap();
-            a.frame = (a.frame as f64 - len) as f32;
+            // Saturate the f64→f32 cast explicitly: a plain `as f32` of an
+            // out-of-range f64 yields ±∞ (float→float casts do not saturate),
+            // which then poisoned the wrap segment's span.
+            a.frame = (a.frame as f64 - len).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
             if (a.frame as f64) < first.frame as f64 {
                 return sample_segment(&a, &first, frame, base as f64, timeline_relative);
             }
@@ -716,7 +735,7 @@ fn sample_channel(
     let last = keys[keys.len() - 1];
     if wrap_loop && len > last.frame as f64 {
         let mut b = first;
-        b.frame = (b.frame as f64 + len) as f32;
+        b.frame = (b.frame as f64 + len).clamp(f32::MIN as f64, f32::MAX as f64) as f32;
         if (b.frame as f64) > last.frame as f64 {
             return sample_segment(&last, &b, frame, base as f64, timeline_relative);
         }

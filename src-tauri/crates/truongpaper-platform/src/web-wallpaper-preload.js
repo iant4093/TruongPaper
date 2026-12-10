@@ -160,7 +160,8 @@
         // not break delivery of the other.
         const fn = listener[name];
         if (typeof fn !== 'function') continue;
-        if (consultDelivered && deliveredMatches(listener, name, fn, deliveredPayload)) continue;
+        if (consultDelivered && (deliveredMatches(listener, name, fn, deliveredPayload)
+          || watcherReplayMatches(listener, name, deliveredPayload))) continue;
         fn.call(listener, payload);
         recordDelivery(listener, name, fn, deliveredPayload);
         // Also record the watcher-replay marker (shared dedupe): a getter

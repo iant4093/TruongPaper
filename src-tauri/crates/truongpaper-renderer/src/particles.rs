@@ -681,8 +681,14 @@ impl ParticleSystemInstance {
         // 1. Update cursor-bound control points
         for cp in &self.spec.controlpoint {
             if cp.id < 8 && (cp.locktopointer || (cp.flags & 1) != 0) {
-                self.control_points[cp.id] =
-                    cursor_layer_pos + parse_vec3_str(&cp.offset, Vec3::ZERO);
+                // Cursor + offset in f64, clamped: the f32 sum overflowed
+                // to infinity for huge finite cursor/offset values.
+                let off = parse_vec3_str(&cp.offset, Vec3::ZERO);
+                self.control_points[cp.id] = Vec3::new(
+                    clamp_f64_to_f32(cursor_layer_pos.x as f64 + off.x as f64),
+                    clamp_f64_to_f32(cursor_layer_pos.y as f64 + off.y as f64),
+                    clamp_f64_to_f32(cursor_layer_pos.z as f64 + off.z as f64),
+                );
             }
         }
 
@@ -739,16 +745,25 @@ impl ParticleSystemInstance {
                 }
                 spawned_this += 1;
                 let mut p = self.spawn_one_particle(emitter);
+                // Anchor addition in f64, clamped: the f32 adds overflowed
+                // to infinity for huge finite anchor/position values.
+                let anchored = |v: Vec3| {
+                    Vec3::new(
+                        clamp_f64_to_f32(v.x as f64 + self.anchor.x as f64),
+                        clamp_f64_to_f32(v.y as f64 + self.anchor.y as f64),
+                        clamp_f64_to_f32(v.z as f64 + self.anchor.z as f64),
+                    )
+                };
                 if self.worldspace {
-                    p.position += self.anchor;
-                    p.initial_position += self.anchor;
+                    p.position = anchored(p.position);
+                    p.initial_position = anchored(p.initial_position);
                 }
                 self.next_id += 1;
                 p.id = self.next_id;
                 self.spawn_events.push(if self.worldspace {
                     p.position
                 } else {
-                    self.anchor + p.position
+                    anchored(p.position)
                 });
                 self.particles.push(p);
             }
@@ -830,10 +845,14 @@ impl ParticleSystemInstance {
         let dirs = parse_vec3_str(&emitter.directions, Vec3::ONE);
 
         let pos = if emitter.name == "boxrandom" {
-            let dmax = parse_vec3_json(Some(&emitter.distancemax), Vec3::splat(100.0));
-            let rx = self.rand_range(-dmax.x, dmax.x);
-            let ry = self.rand_range(-dmax.y, dmax.y);
-            let rz = self.rand_range(-dmax.z, dmax.z);
+            // Saturating parsers like the sphere path below (`as_f64` +
+            // `rand_range_f64`): a huge finite distancemax (1e308) saturates
+            // to the f32 range instead of falling back to the 100 default
+            // through the f32 casts in `parse_vec3_json`.
+            let dmax = parse_vec3_json_saturating(Some(&emitter.distancemax), Vec3::splat(100.0));
+            let rx = self.rand_range_f64(-(dmax.x as f64), dmax.x as f64);
+            let ry = self.rand_range_f64(-(dmax.y as f64), dmax.y as f64);
+            let rz = self.rand_range_f64(-(dmax.z as f64), dmax.z as f64);
             Vec3::new(
                 clamp_f64_to_f32(origin64[0] + rx as f64 * dirs.x as f64),
                 clamp_f64_to_f32(origin64[1] + ry as f64 * dirs.y as f64),
@@ -939,31 +958,64 @@ impl ParticleSystemInstance {
         }
 
         let ov = self.overrides;
-        p.lifetime = (p.lifetime * ov.lifetime).max(0.05);
-        if !p.lifetime.is_finite() {
-            p.lifetime = 5.0;
-        }
-        p.size *= ov.size;
-        p.initial_size *= ov.size;
-        if !p.size.is_finite() {
+        // Override scaling in f64, saturating to the f32 range: a huge-but-
+        // finite f32 product overflowed to infinity in f32 and reset the
+        // whole field to its default; in f64 it saturates instead. Only a
+        // NaN product (inf × 0 inputs) keeps the old defaults.
+        let prod = |v: f32, f: f32| v as f64 * f as f64;
+        p.lifetime = clamp_f64_to_f32(prod(p.lifetime, ov.lifetime)).max(0.05);
+        let (size64, initial_size64) = (prod(p.size, ov.size), prod(p.initial_size, ov.size));
+        if size64.is_nan() || initial_size64.is_nan() {
             p.size = 20.0;
             p.initial_size = 20.0;
+        } else {
+            p.size = clamp_f64_to_f32(size64);
+            p.initial_size = clamp_f64_to_f32(initial_size64);
         }
-        p.alpha *= ov.alpha;
-        p.initial_alpha *= ov.alpha;
-        if !p.alpha.is_finite() {
+        let (alpha64, initial_alpha64) = (prod(p.alpha, ov.alpha), prod(p.initial_alpha, ov.alpha));
+        if alpha64.is_nan() || initial_alpha64.is_nan() {
             p.alpha = 1.0;
             p.initial_alpha = 1.0;
+        } else {
+            p.alpha = clamp_f64_to_f32(alpha64);
+            p.initial_alpha = clamp_f64_to_f32(initial_alpha64);
         }
-        p.velocity *= ov.speed;
-        if !p.velocity.is_finite() {
+        let vel64 = [
+            prod(p.velocity.x, ov.speed),
+            prod(p.velocity.y, ov.speed),
+            prod(p.velocity.z, ov.speed),
+        ];
+        if vel64.iter().any(|v| v.is_nan()) {
             p.velocity = Vec3::ZERO;
+        } else {
+            p.velocity = Vec3::new(
+                clamp_f64_to_f32(vel64[0]),
+                clamp_f64_to_f32(vel64[1]),
+                clamp_f64_to_f32(vel64[2]),
+            );
         }
-        p.color *= ov.color * ov.brightness;
-        p.initial_color *= ov.color * ov.brightness;
-        if !p.color.is_finite() {
+        let color64 = |c: Vec3| {
+            [
+                c.x as f64 * ov.color.x as f64 * ov.brightness as f64,
+                c.y as f64 * ov.color.y as f64 * ov.brightness as f64,
+                c.z as f64 * ov.color.z as f64 * ov.brightness as f64,
+            ]
+        };
+        let (col64, initial_col64) = (color64(p.color), color64(p.initial_color));
+        if col64.iter().chain(&initial_col64).any(|v| v.is_nan()) {
             p.color = Vec3::ONE;
             p.initial_color = Vec3::ONE;
+        } else {
+            p.color = Vec3::new(
+                clamp_f64_to_f32(col64[0]),
+                clamp_f64_to_f32(col64[1]),
+                clamp_f64_to_f32(col64[2]),
+            );
+            p.initial_color = Vec3::new(
+                clamp_f64_to_f32(initial_col64[0]),
+                clamp_f64_to_f32(initial_col64[1]),
+                clamp_f64_to_f32(initial_col64[2]),
+            );
         }
         p
     }
@@ -1295,29 +1347,32 @@ impl Operator {
                 mask,
             } => {
                 // Velocity form of `scale * cos(freq * age + phase)`, per axis.
-                let mut delta = Vec3::ZERO;
+                // The raw delta stays unclamped in f64 and the mask is
+                // multiplied *before* clamping: clamping the delta to f32
+                // first (then × a tiny mask) still moved the particle by a
+                // huge amount, and `position += delta*mask` in f32
+                // overflowed for a position near the f32 maximum.
+                let mut delta64 = [0.0f64; 3];
                 for axis in 0..3 {
                     let k = axis as f32;
                     let w = lerp(frequency.0, frequency.1, seeded(p.noise_seed, 1.0 + k));
                     let s = lerp(scale.0, scale.1, seeded(p.noise_seed, 4.0 + k));
                     let ph = lerp(phase.0, phase.1, seeded(p.noise_seed, 7.0 + k));
-                    // `scale * freq` (and the sine argument) in f64, clamped
-                    // to f32: in f32 the product overflowed to infinity and
-                    // poisoned the position (sin argument inf -> NaN delta).
-                    delta[axis] = clamp_f64_to_f32(
-                        -(s as f64)
-                            * (w as f64)
-                            * (w as f64 * p.age as f64 + ph as f64).sin()
-                            * dt as f64,
-                    );
+                    delta64[axis] = -(s as f64)
+                        * (w as f64)
+                        * (w as f64 * p.age as f64 + ph as f64).sin()
+                        * dt as f64;
                 }
-                // Apply in f64 clamped: the delta itself is already clamped,
-                // but `position += delta*mask` in f32 overflowed for a
-                // position near the f32 maximum.
                 p.position = Vec3::new(
-                    clamp_f64_to_f32(p.position.x as f64 + delta.x as f64 * mask.x as f64),
-                    clamp_f64_to_f32(p.position.y as f64 + delta.y as f64 * mask.y as f64),
-                    clamp_f64_to_f32(p.position.z as f64 + delta.z as f64 * mask.z as f64),
+                    clamp_f64_to_f32(
+                        p.position.x as f64 + clamp_f64_to_f32(delta64[0] * mask.x as f64) as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.position.y as f64 + clamp_f64_to_f32(delta64[1] * mask.y as f64) as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.position.z as f64 + clamp_f64_to_f32(delta64[2] * mask.z as f64) as f64,
+                    ),
                 );
             }
             Self::Turbulence {
@@ -1327,14 +1382,23 @@ impl Operator {
                 phase,
                 mask,
             } => {
-                let t = phase + wrap_turbulence_time(time_scale, time);
+                // t and the noise arguments in f64: `phase + wrapped` in f32
+                // overflowed to infinity for a huge phase (sin(inf) = NaN
+                // poisoned the velocity), and `q + t` in f32 lost the small
+                // time term entirely beside a huge clamped q.
+                let t = phase as f64 + wrap_turbulence_time(time_scale, time) as f64;
                 // q in f64, clamped: `position * scale` in f32 overflowed to
                 // infinity for huge scales/positions, and sin(inf) = NaN poisoned
                 // the velocity permanently.
                 let qx = clamp_f64_to_f32(p.position.x as f64 * scale as f64 * 2.0);
                 let qy = clamp_f64_to_f32(p.position.y as f64 * scale as f64 * 2.0);
-                let nx = ((qy + t + p.noise_seed).sin() + (qx * 0.7 - t).cos()) * 0.5;
-                let ny = ((qx + t * 1.3 + p.noise_seed).cos() - (qy * 0.7 + t).sin()) * 0.5;
+                let nx = ((qy as f64 + t + p.noise_seed as f64).sin()
+                    + (qx as f64 * 0.7 - t).cos())
+                    * 0.5;
+                let ny = ((qx as f64 + t * 1.3 + p.noise_seed as f64).cos()
+                    - (qy as f64 * 0.7 + t).sin())
+                    * 0.5;
+                let (nx, ny) = (nx as f32, ny as f32);
                 let dir = Vec3::new(nx, ny, 0.0).normalize_or_zero();
                 // Accumulate in f64 clamped: dir*speed*dt in f32 overflowed the
                 // velocity to infinity for huge finite speeds.
@@ -1456,6 +1520,32 @@ fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
                 default
             }
         }
+        _ => default,
+    }
+}
+
+/// Like [`parse_vec3_json`], but components saturate to the f32 range
+/// (parsed in f64, then clamped) instead of rejecting out-of-f32-range
+/// values to the default — the boxrandom counterpart of the sphere path's
+/// `as_f64` distances.
+fn parse_vec3_json_saturating(val: Option<&Value>, default: Vec3) -> Vec3 {
+    match val {
+        Some(Value::String(s)) => {
+            let mut it = s.split_whitespace().filter_map(|p| p.parse::<f64>().ok());
+            match (it.next(), it.next(), it.next()) {
+                (Some(x), Some(y), Some(z)) => Vec3::new(
+                    clamp_f64_to_f32(x),
+                    clamp_f64_to_f32(y),
+                    clamp_f64_to_f32(z),
+                ),
+                (Some(x), Some(y), None) => {
+                    Vec3::new(clamp_f64_to_f32(x), clamp_f64_to_f32(y), 0.0)
+                }
+                (Some(x), None, None) => Vec3::splat(clamp_f64_to_f32(x)),
+                _ => default,
+            }
+        }
+        Some(Value::Number(n) | Value::BigNumber(n, _)) => Vec3::splat(clamp_f64_to_f32(*n)),
         _ => default,
     }
 }

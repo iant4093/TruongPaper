@@ -271,7 +271,15 @@ impl EffectCondition {
             "le" => actual <= self.value,
             "lt" => actual < self.value,
             "ne" => (actual - self.value).abs() > 1e-9,
-            "in" => self.values.iter().any(|v| (actual - *v).abs() < 1e-9),
+            // A scalar `op: "in"` carries its single candidate in `value`
+            // (`values` empty): match equality against it, not the empty list.
+            "in" => {
+                if self.values.is_empty() {
+                    (actual - self.value).abs() < 1e-9
+                } else {
+                    self.values.iter().any(|v| (actual - *v).abs() < 1e-9)
+                }
+            }
             _ => (actual - self.value).abs() < 1e-9,
         }
     }
@@ -293,6 +301,7 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
     }
     if let Value::Object(_) = v {
         // Comparison-object form: `{ "op": "ge", "value": 4 }`.
+        let op_present = get_str(v, "op").is_some_and(|s| !s.trim().is_empty());
         let op_raw = get_str(v, "op").unwrap_or_else(|| "eq".to_string());
         let op = match op_raw.trim().to_ascii_lowercase().as_str() {
             "ge" | ">=" => "ge",
@@ -310,9 +319,13 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
             if values.is_empty() {
                 return None;
             }
+            // An array value keeps the declared op: only `op: "in"` (or an
+            // absent op) reads the list as in-list candidates; a declared
+            // comparison (`ge`/`le`/…) compares against the first value.
+            let field_op = if !op_present || op == "in" { "in" } else { op };
             return Some(EffectCondition {
                 name,
-                op: "in".to_string(),
+                op: field_op.to_string(),
                 value: values[0],
                 values,
             });
@@ -322,7 +335,8 @@ fn condition_from_value(name: &str, v: &Value) -> Option<EffectCondition> {
             name,
             op: op.to_string(),
             value,
-            values: Vec::new(),
+            // Scalar `op: "in"`: the single value is the only candidate.
+            values: if op == "in" { vec![value] } else { Vec::new() },
         });
     }
     if let Value::Array(items) = v {
@@ -729,6 +743,47 @@ mod tests {
         // A fractional index is rejected, not truncated to a neighbouring slot.
         let src = r#"{ "passes": [ { "bind": [ { "name": "x", "index": 1.5 } ] } ] }"#;
         assert!(EffectFile::from_json_str(src).is_err());
+    }
+
+    #[test]
+    fn round10_condition_ops_and_fit_cap() {
+        // An array value keeps its declared comparison op.
+        let c = condition_from_value("X", &Value::parse(r#"{"op":"ge","value":[2,3]}"#).unwrap())
+            .unwrap();
+        assert_eq!(c.op, "ge");
+        assert!(c.matches(5.0));
+        assert!(!c.matches(1.0));
+        // Scalar `op: "in"` matches equality against its single value.
+        let c =
+            condition_from_value("X", &Value::parse(r#"{"op":"in","value":4}"#).unwrap()).unwrap();
+        assert!(c.matches(4.0));
+        assert!(!c.matches(5.0));
+        // A hand-built scalar `in` (empty candidate list) also matches equality.
+        let manual = EffectCondition {
+            name: "X".into(),
+            op: "in".into(),
+            value: 4.0,
+            values: Vec::new(),
+        };
+        assert!(manual.matches(4.0));
+        assert!(!manual.matches(5.0));
+        // `fit` is a longest-side cap: scale down only, never upscale.
+        let spec = EffectFboSpec {
+            fit: 1000,
+            ..EffectFboSpec::default()
+        };
+        assert_eq!(
+            crate::effect_chain::fbo_size_for_spec(100, 50, &spec),
+            (100, 50)
+        );
+        let spec = EffectFboSpec {
+            fit: 25,
+            ..EffectFboSpec::default()
+        };
+        assert_eq!(
+            crate::effect_chain::fbo_size_for_spec(100, 50, &spec),
+            (25, 13)
+        );
     }
 
     #[test]

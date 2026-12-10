@@ -2331,6 +2331,59 @@ impl SceneGraph {
         }
     }
 
+    /// Capture/view matrix alone for an eye offset: the projection-free part
+    /// of [`Self::view_projection`] (same sanitisation and shifted-eye maths,
+    /// minus the projection multiply). Model cull flipping keys to
+    /// model × capture determinants, which must exclude the projection —
+    /// its upper-3×3 determinant sign (the RH z-flip) says nothing about
+    /// framebuffer winding.
+    pub fn view_matrix(&self, eye_offset: Vec2) -> Mat4 {
+        let eye_offset = finite_or_vec2(eye_offset, Vec2::ZERO);
+        match self.camera.projection {
+            SceneProjection::Orthographic { width, height } => {
+                let (width, height) = sane_ortho_size(width, height);
+                let center = Vec3::new(width * 0.5, height * 0.5, 0.0);
+                let zoom = sane_zoom(self.camera.zoom);
+                mat4_mul_sane(
+                    mat4_mul_sane(
+                        mat4_mul_sane(
+                            Mat4::from_translation(center),
+                            Mat4::from_scale(Vec3::new(zoom, zoom, 1.0)),
+                        ),
+                        Mat4::from_translation(-center),
+                    ),
+                    Mat4::from_translation(Vec3::new(-eye_offset.x, -eye_offset.y, 0.0)),
+                )
+            }
+            SceneProjection::Perspective {
+                fov_degrees,
+                aspect,
+                nearz,
+                farz,
+                eye,
+                center,
+                up,
+            } => {
+                let off = Vec3::new(eye_offset.x, eye_offset.y, 0.0);
+                let (eye64, delta64) = shifted_eye_center_f64(eye, center, off);
+                let forward_dir = normalized_delta_f64(delta64);
+                let shifted_eye = Vec3::new(eye64[0] as f32, eye64[1] as f32, eye64[2] as f32);
+                let (_fov_degrees, _aspect, _nearz, _farz, eye, center, up) =
+                    sane_perspective_params(
+                        fov_degrees,
+                        aspect,
+                        nearz,
+                        farz,
+                        shifted_eye,
+                        shifted_eye,
+                        up,
+                        forward_dir,
+                    );
+                look_at_rh_sane_dir(eye, center, up, forward_dir)
+            }
+        }
+    }
+
     /// Per-pass matrices for layer `index` (`g_ModelViewProjectionMatrix` etc.), including the
     /// parent chain, parallax (scaled by the layer's `parallaxDepth`) and camera shake.
     pub fn layer_pass_matrices(&self, index: usize, camera: &CameraState) -> PassMatrices {
@@ -2358,6 +2411,11 @@ impl SceneGraph {
         } else {
             self.view_projection(eye)
         };
+        let view = if simple_ortho {
+            base.view
+        } else {
+            self.view_matrix(eye)
+        };
         let model = layer.world_matrix;
         if view_projection == base.view_projection && model == base.model {
             return base;
@@ -2369,6 +2427,7 @@ impl SceneGraph {
             model,
             model_inverse: finite_inverse(&model),
             view_projection,
+            view,
         }
     }
 

@@ -161,10 +161,11 @@ fn path_with_new_prefix(value: &str, old: &str, new: &str) -> String {
 /// drops the old file when this says identical, so two failed reads comparing
 /// equal (`None == None`) would delete the only copy of a database.
 /// Opens `path` without following a final-component symlink where the
-/// platform exposes it (`O_NOFOLLOW` on macOS/Linux): a symlink swapped in
-/// after the path check fails the open instead of being read through.
-/// Windows has no std no-follow open, so it falls back to a plain open and
-/// the handle-identity comparison in [`files_identical`] is the guard there.
+/// platform exposes it (`O_NOFOLLOW` on macOS/Linux,
+/// `FILE_FLAG_OPEN_REPARSE_POINT` on Windows): a symlink swapped in after
+/// the path check fails the open (or opens as the reparse point itself)
+/// instead of being read through, and the opened-handle identity
+/// comparison in [`files_identical`] is the guard there.
 fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -182,8 +183,32 @@ fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
             .custom_flags(O_NOFOLLOW | O_CLOEXEC)
             .open(path);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a swapped-in symlink as the
+        // reparse point itself instead of following it to its target, so the
+        // opened handle's identity (checked in `files_identical`) is the
+        // link's own, never the target's.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     std::fs::File::open(path)
+}
+
+/// Whether `path` is gone for migration-resume purposes: `symlink_metadata`
+/// reports NotFound, or the path is a dangling symlink (its target is gone).
+/// A dangling symlink at the old folder must not keep the marker retrying a
+/// move from a folder that no longer exists as a folder.
+fn path_gone_or_dangling_symlink(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) => meta.file_type().is_symlink() && !path.exists(),
+    }
 }
 
 fn files_identical(a: &Path, b: &Path) -> bool {
@@ -211,6 +236,12 @@ fn files_identical(a: &Path, b: &Path) -> bool {
         return false;
     };
     if !ha.is_file() || !hb.is_file() || ha.len() != ma.len() || hb.len() != mb.len() {
+        return false;
+    }
+    // The opened handles themselves must not be links: on Windows a reparse
+    // point opened with FILE_FLAG_OPEN_REPARSE_POINT reports as a symlink
+    // here, so a swapped-in link never compares identical to a regular file.
+    if ha.file_type().is_symlink() || hb.file_type().is_symlink() {
         return false;
     }
     #[cfg(unix)]
@@ -402,8 +433,7 @@ pub fn choose_and_migrate(
                 Ok(()) => (new_dir.to_path_buf(), Some(marker_old)),
                 Err(err)
                     if err.kind() == std::io::ErrorKind::NotFound
-                        && std::fs::symlink_metadata(&marker_old)
-                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                        && path_gone_or_dangling_symlink(&marker_old) =>
                 {
                     // The old folder was deleted after the database rename
                     // committed (previous launch moved the DB, then the folder
@@ -442,8 +472,7 @@ pub fn choose_and_migrate(
                 // Old folder deleted out from under the move: nothing remains
                 // to move, so clear the marker instead of retrying forever.
                 if err.kind() == std::io::ErrorKind::NotFound
-                    && std::fs::symlink_metadata(&marker_old)
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && path_gone_or_dangling_symlink(&marker_old)
                 {
                     clear_marker(new_dir);
                     return (new_dir.to_path_buf(), None);
@@ -543,9 +572,12 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
             ))
         })?;
     }
+    // Entry errors propagate: silently dropping one could move the database
+    // (committing the migration) while stranding the dropped entry in the
+    // old folder under a cleared marker.
     let mut entries: Vec<PathBuf> = std::fs::read_dir(old_dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
     let kind_of = |p: &Path| {
         classify_entry(
             &p.file_name().and_then(|n| n.to_str()).unwrap_or_default(),
@@ -565,7 +597,21 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
         let kind = kind_of(&from);
         let to = new_dir.join(name);
         if kind == EntryKind::WalSidecar {
-            let _ = std::fs::remove_file(&from);
+            // A failed deletion surfaces (and aborts the move, keeping the
+            // marker for a retry): ignoring it could move the database past
+            // a WAL sidecar that still exists, to be replayed or misread on
+            // the next open in the new folder. A vanished sidecar is fine.
+            match std::fs::remove_file(&from) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    rollback(&done);
+                    return Err(std::io::Error::new(
+                        err.kind(),
+                        format!("{}: {err}", from.display()),
+                    ));
+                }
+            }
             continue;
         }
         if std::fs::symlink_metadata(&to).is_ok() {

@@ -222,6 +222,49 @@ describe('createMockBackend (browser preview)', () => {
     }
   });
 
+  it('settings_update renderGpu sanitizer: keywords match EXACTLY (padded/cased reset to auto) and adapter names cap at 200 RAW chars', () => {
+    // Backend `GpuPreference::is_valid_setting` (gpu_select.rs): the keywords
+    // match byte-exactly with NO trim (' auto ', 'Auto', 'integrated ' are
+    // invalid and reset to 'auto'), and an `adapter:` name is valid iff its
+    // Rust-trim is non-empty and its RAW char count (padding included) is
+    // <= 200. A valid value is stored verbatim; only invalid ones reset.
+    const backend = createMockBackend(() => {}, () => {});
+    const get = () => (backend.handle('settings_get') as { renderGpu: string }).renderGpu;
+    const update = (renderGpu: string) => backend.handle('settings_update', { settings: { renderGpu } });
+    // Seed a non-auto value first so every reset below is observable (a
+    // padded keyword stored verbatim would read ' auto ', not 'auto').
+    update('dedicated');
+    expect(get()).toBe('dedicated');
+    for (const padded of [' auto ', 'auto ', ' auto', 'AUTO', 'Auto', 'integrated ', ' INTEGRATED', 'dedicated\t']) {
+      update(padded);
+      expect(get(), JSON.stringify(padded)).toBe('auto');
+      update('dedicated');
+    }
+    // Exact keywords pass through unchanged.
+    for (const keyword of ['auto', 'integrated', 'dedicated']) {
+      update(keyword);
+      expect(get(), keyword).toBe(keyword);
+    }
+    // Adapter names: 200 raw chars pass verbatim (padding included in the
+    // count), 201 raw chars reset to auto — even when the TRIMMED name would
+    // be exactly 200 (the cap counts raw chars, not the trimmed name).
+    const at200 = `adapter:${'x'.repeat(200)}`;
+    update(at200);
+    expect(get()).toBe(at200);
+    update(`adapter:${'x'.repeat(201)}`);
+    expect(get()).toBe('auto');
+    update(`adapter:${'x'.repeat(200)} `);
+    expect(get()).toBe('auto');
+    const padded200 = `adapter:${' '}${'y'.repeat(199)}`;
+    update(padded200);
+    expect(get()).toBe(padded200);
+    // Empty / whitespace-only adapter names are invalid (trimmed-empty).
+    for (const bad of ['adapter:', 'adapter:   ', 'adapter:\t ']) {
+      update(bad);
+      expect(get(), JSON.stringify(bad)).toBe('auto');
+    }
+  });
+
   it('validates playlist_export path and format like the Rust command', () => {
     const backend = createMockBackend(() => {}, () => {});
     const okContents = JSON.stringify({ format: 'truongpaper-playlists', version: 1, playlists: [] });
@@ -230,6 +273,76 @@ describe('createMockBackend (browser preview)', () => {
     expect(() => backend.handle('playlist_export', { path: '/tmp/playlists.json', contents: 'not json' })).toThrow(/playlist export/i);
     expect(() => backend.handle('playlist_export', { path: '/tmp/playlists.json', contents: JSON.stringify({ format: 'other' }) })).toThrow(/playlist export/i);
     expect(() => backend.handle('playlist_export', {})).toThrow();
+  });
+
+  it('photo_set_favorite unknown asymmetry: a never-cached id fails even to UNfavorite, an evicted (known) id unfavorites fine', () => {
+    // Backend `photo_set_favorite`: the cache ROW must exist (a never-seen id
+    // errors "not in the cache" for either favorite value), while an evicted
+    // row (file_present = 0) may be UNfavorited but not favorited. The mock's
+    // knownPhotoIds set is that row-existence memory.
+    const backend = createMockBackend(() => {}, (fn) => fn());
+    const status = () => backend.handle('photo_get_status') as {
+      unusedQueue: Array<{ id: string }>; favoritePhotos: Array<{ id: string }>;
+    };
+    // Never-cached id: BOTH directions throw the not-in-cache error (the
+    // unfavorite below would be a silent no-op if the mock short-circuited).
+    for (const favorite of [true, false]) {
+      expect(() => backend.handle('photo_set_favorite', { photoId: 'demo-photo-9999', favorite }), String(favorite))
+        .toThrow(/not in the cache/);
+    }
+    // Evict a known queued photo via cache clear (row survives, file gone)…
+    const evictedId = status().unusedQueue[0].id;
+    expect(status().favoritePhotos.map((p) => p.id)).not.toContain(evictedId);
+    backend.handle('photo_clear_cache');
+    // …favoriting it now fails as not-downloaded, but UNfavoriting succeeds.
+    expect(() => backend.handle('photo_set_favorite', { photoId: evictedId, favorite: true })).toThrow(/not downloaded/);
+    expect(backend.handle('photo_set_favorite', { photoId: evictedId, favorite: false })).toBeNull();
+    expect(status().favoritePhotos.map((p) => p.id)).not.toContain(evictedId);
+  });
+
+  it('photo_toggle_album and photo_set_filter land their refill INLINE before returning (counters moved, nothing scheduled)', async () => {
+    // Backend `photo_toggle_album`/`photo_set_filter` AWAIT the refill inside
+    // the command (like reset-history): downloadsToday/rateLimit/cachedBytes/
+    // queue must already reflect the refill when the command returns, with
+    // no scheduled step owed. A scheduled (tick) refill would leave every
+    // counter at its old value at assertion time.
+    const scenarios: Array<[string, (backend: ReturnType<typeof createMockBackend>) => void]> = [
+      ['photo_toggle_album', (backend) => backend.handle('photo_toggle_album', { albumSlug: 'bald-mountain-11-1', enabled: false })],
+      ['photo_set_filter', (backend) => backend.handle('photo_set_filter', { mode: 'featured', featuredOnly: true })],
+    ];
+    for (const [name, run] of scenarios) {
+      const events: Array<[string, unknown]> = [];
+      const queued: Array<() => void> = [];
+      const backend = createMockBackend(
+        (e, p) => events.push([e, p]),
+        (fn) => { queued.push(fn); },
+      );
+      const status = () => backend.handle('photo_get_status') as {
+        cachedBytes: number; downloadsToday: number; rateLimitRemaining: number; unusedQueue: unknown[]; isRefilling: boolean;
+      };
+      const before = { ...status(), queueLength: status().unusedQueue.length };
+      expect(before.downloadsToday, name).toBe(0);
+      expect(before.queueLength, name).toBe(3);
+      run(backend);
+      const after = status();
+      // Inline BEFORE return: two featured photos downloaded (queue topped
+      // to the 5-per-filter target), counters moved, schedule queue empty.
+      expect(after.downloadsToday, name).toBe(2);
+      expect(after.rateLimitRemaining, name).toBe(before.rateLimitRemaining - 2);
+      expect(after.cachedBytes, name).toBeGreaterThan(before.cachedBytes);
+      expect(after.unusedQueue, name).toHaveLength(5);
+      expect(after.isRefilling, name).toBe(false);
+      expect(queued, name).toHaveLength(0);
+      const queueEvents = events.filter(([e]) => e === 'photo-queue://updated').map(([, p]) => p as { isRefilling: boolean; downloadsToday: number });
+      expect(queueEvents.length, name).toBeGreaterThanOrEqual(2);
+      expect(queueEvents[0], name).toMatchObject({ isRefilling: true, downloadsToday: 0 });
+      expect(queueEvents.at(-1), name).toMatchObject({ isRefilling: false, downloadsToday: 2 });
+      // A later tick changes nothing: the refill already landed.
+      await Promise.resolve();
+      for (const step of queued.splice(0)) step();
+      expect(status().downloadsToday, name).toBe(2);
+      expect(status().unusedQueue, name).toHaveLength(5);
+    }
   });
 
   it('unknown-id favorite/delete semantics: favoriting or deleting an unknown wallpaper fails, unfavoriting one is a no-op success', () => {
@@ -284,6 +397,65 @@ describe('createMockBackend (browser preview)', () => {
     expect(Object.fromEntries(pausedFlags())).toEqual({ 'DISPLAY-1': true, 'DISPLAY-2': false });
   });
 
+  it('serde parity: wrong-typed paused/volume/enabled/featuredOnly/favorite reject the whole command with no mutation or emit', () => {
+    // Rust argument types are `paused: bool`, `volume: f32`, `enabled: bool`,
+    // `featured_only: bool`, `favorite: bool` — a JSON string/number/null/
+    // missing value fails deserialization BEFORE any state change (no
+    // Boolean()/Number() coercion rescue in the mock either).
+    const events: Array<[string, unknown]> = [];
+    const backend = createMockBackend((e, p) => events.push([e, p]), () => {});
+    const status = () => backend.handle('photo_get_status') as {
+      filterMode: string; featuredOnlyPersisted: boolean; favoritePhotos: Array<{ id: string }>;
+    };
+    const badBools: unknown[] = ['true', 1, 0, null, {}, []];
+    // playback_set_paused: paused wrong-typed (and missing) rejects.
+    const pausedBefore = backend.state().monitors.map((m) => [m.monitorId, m.userPaused]);
+    for (const paused of badBools) {
+      expect(() => backend.handle('playback_set_paused', { monitorId: 'DISPLAY-1', paused }), JSON.stringify(paused)).toThrow(/paused/);
+    }
+    expect(() => backend.handle('playback_set_paused', { monitorId: 'DISPLAY-1' })).toThrow(/paused/);
+    expect(backend.state().monitors.map((m) => [m.monitorId, m.userPaused])).toEqual(pausedBefore);
+    // monitor_set_volume: volume wrong-typed / non-finite / missing rejects.
+    const volumeBefore = backend.state().monitors.find((m) => m.monitorId === 'DISPLAY-1')!.volume;
+    for (const volume of ['0.5', null, true, {}, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => backend.handle('monitor_set_volume', { monitorId: 'DISPLAY-1', volume }), String(volume)).toThrow();
+    }
+    expect(() => backend.handle('monitor_set_volume', { monitorId: 'DISPLAY-1' })).toThrow();
+    expect(backend.state().monitors.find((m) => m.monitorId === 'DISPLAY-1')!.volume).toBe(volumeBefore);
+    // photo_toggle_album: enabled wrong-typed (and missing) rejects; the
+    // saved album keeps its enabled flag.
+    const albumBefore = backend.state().savedAlbums.find((a) => a.albumSlug === 'bald-mountain-11-1')!.isEnabled;
+    for (const enabled of badBools) {
+      expect(() => backend.handle('photo_toggle_album', { albumSlug: 'bald-mountain-11-1', enabled }), JSON.stringify(enabled)).toThrow(/enabled/);
+    }
+    expect(() => backend.handle('photo_toggle_album', { albumSlug: 'bald-mountain-11-1' })).toThrow(/enabled/);
+    expect(backend.state().savedAlbums.find((a) => a.albumSlug === 'bald-mountain-11-1')!.isEnabled).toBe(albumBefore);
+    // photo_set_filter: featuredOnly wrong-typed (and missing) rejects; the
+    // persisted filter preference is untouched.
+    const filterBefore = { mode: status().filterMode, featuredOnlyPersisted: status().featuredOnlyPersisted };
+    for (const featuredOnly of badBools) {
+      expect(() => backend.handle('photo_set_filter', { mode: 'all', featuredOnly }), JSON.stringify(featuredOnly)).toThrow(/featuredOnly/);
+    }
+    expect(() => backend.handle('photo_set_filter', { mode: 'all' })).toThrow(/featuredOnly/);
+    expect({ mode: status().filterMode, featuredOnlyPersisted: status().featuredOnlyPersisted }).toEqual(filterBefore);
+    // photo_set_favorite + library_set_favorite: favorite wrong-typed
+    // (and missing) rejects; favorites are untouched.
+    const photoId = status().favoritePhotos[0].id;
+    const sceneId = 'workshop:2841928371';
+    const sceneFavBefore = backend.state().wallpapers.find((w) => w.wallpaperId === sceneId)!.isFavorite;
+    for (const favorite of badBools) {
+      expect(() => backend.handle('photo_set_favorite', { photoId, favorite }), JSON.stringify(favorite)).toThrow(/favorite/);
+      expect(() => backend.handle('library_set_favorite', { wallpaperId: sceneId, favorite }), JSON.stringify(favorite)).toThrow(/favorite/);
+    }
+    expect(() => backend.handle('photo_set_favorite', { photoId })).toThrow(/favorite/);
+    expect(() => backend.handle('library_set_favorite', { wallpaperId: sceneId })).toThrow(/favorite/);
+    expect(status().favoritePhotos.map((p) => p.id)).toEqual([photoId]);
+    expect(backend.state().wallpapers.find((w) => w.wallpaperId === sceneId)!.isFavorite).toBe(sceneFavBefore);
+    // Nothing above emitted anything: a rejected command must not publish
+    // a status/pause snapshot other windows would act on.
+    expect(events).toEqual([]);
+  });
+
   it('playlist_save rejects over-cap names, ids and items without storing anything (and accepts the exact caps)', () => {
     const backend = createMockBackend(() => {}, () => {});
     const before = backend.state().playlists.map((p) => p.playlistId);
@@ -332,6 +504,70 @@ describe('createMockBackend (browser preview)', () => {
       playlist: { ...base, playlistId: 'thousand', items: Array.from({ length: 1000 }, () => ({ kind: 'photo_api_draw' })) },
     }) as { items: unknown[] };
     expect(thousand.items).toHaveLength(1000);
+  });
+
+  it('playlist_save transition canonicalization/clamp and interval boundaries mirror the backend', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const base = { playlistId: 'tr-test', name: 'Transitions', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] };
+    const save = (extra: Record<string, unknown>) =>
+      backend.handle('playlist_save', { playlist: { ...base, ...extra } }) as {
+        intervalSeconds: number;
+        transition?: { type: string; durationSeconds: number };
+      };
+    // Transition type canonicalization (backend IpcTransitionType::from_setting
+    // via db::save_playlist): legacy spellings map, canonical names pass,
+    // unknown falls back to liquid_glass.
+    for (const [input, expected] of [
+      ['smooth_crossfade', 'crossfade'],
+      ['liquid_glass_morph', 'liquid_glass'],
+      ['crossfade', 'crossfade'],
+      ['blur_dissolve', 'blur_dissolve'],
+      ['liquid_glass', 'liquid_glass'],
+      ['wipe', 'liquid_glass'],
+      ['', 'liquid_glass'],
+    ] as const) {
+      expect(save({ transition: { type: input, durationSeconds: 1.5 } }).transition, input)
+        .toEqual({ type: expected, durationSeconds: 1.5 });
+    }
+    // Duration clamp [0.3, 3.0] with the exact boundaries passing through,
+    // out-of-range clamping, and non-finite falling back to 1.2 (db clamp).
+    for (const [input, expected] of [
+      [0.3, 0.3], [3, 3], [1.2, 1.2], [0.1, 0.3], [0, 0.3], [99, 3],
+      [Number.NaN, 1.2], [Number.POSITIVE_INFINITY, 1.2], [Number.NEGATIVE_INFINITY, 1.2],
+    ] as const) {
+      expect(save({ transition: { type: 'crossfade', durationSeconds: input } }).transition?.durationSeconds, String(input))
+        .toBe(expected);
+    }
+    // Serde shape (`PlaylistTransition` fields are required and typed, no
+    // defaults/coercion): a non-object transition, a missing/wrong-typed
+    // type or durationSeconds rejects and stores nothing new.
+    const countBefore = backend.state().playlists.length;
+    for (const transition of [
+      'crossfade',
+      42,
+      ['crossfade'],
+      { durationSeconds: 1 },
+      { type: 'crossfade' },
+      { type: 123, durationSeconds: 1 },
+      { type: null, durationSeconds: 1 },
+      { type: 'crossfade', durationSeconds: '1' },
+      { type: 'crossfade', durationSeconds: null },
+    ]) {
+      expect(() => save({ transition }), JSON.stringify(transition)).toThrow(/transition/i);
+      expect(backend.state().playlists).toHaveLength(countBefore);
+    }
+    // Interval boundaries (db::save_playlist): 0 is the manual-only sentinel
+    // (preserved), other values clamp to [10, 86400], exact bounds pass, and
+    // a missing interval takes the serde default of 900.
+    for (const [input, expected] of [
+      [0, 0], [1, 10], [9, 10], [10, 10], [60, 60], [86400, 86400], [86401, 86400], [10 ** 15, 86400],
+    ] as const) {
+      expect(save({ intervalSeconds: input }).intervalSeconds, String(input)).toBe(expected);
+    }
+    const withoutInterval = backend.handle('playlist_save', {
+      playlist: { playlistId: 'tr-default-interval', name: 'Default', mode: 'mixed', items: [{ kind: 'photo_api_draw' }] },
+    }) as { intervalSeconds: number };
+    expect(withoutInterval.intervalSeconds).toBe(900);
   });
 
   it('parses steam_cancel_download ids and reports whether a download was running', () => {
@@ -1050,6 +1286,171 @@ describe('createMockBackend (browser preview)', () => {
     expect(status().blacklistCount).toBe(1);
   });
 
+  it('blacklist decrements cachedBytes EXACTLY once per photo (pooled, queued and on-screen) and emits status on every call', () => {
+    // Backend `photo_blacklist_and_skip` deletes the cached file (its bytes
+    // leave cached_bytes exactly once — the count is distinct ids) and ALWAYS
+    // ends with emit_status, for every pool placement and every repeat.
+    const make = () => {
+      const events: Array<[string, unknown]> = [];
+      const queued: Array<() => void> = [];
+      const backend = createMockBackend(
+        (e, p) => events.push([e, p]),
+        (fn) => { queued.push(fn); },
+      );
+      const status = () => backend.handle('photo_get_status') as {
+        cachedBytes: number; blacklistCount: number;
+        unusedQueue: Array<{ id: string; bytes: number }>;
+        favoritePhotos: Array<{ id: string; bytes: number }>;
+        currentPhotoByMonitor: Record<string, { id: string; bytes: number } | null>;
+      };
+      const queueEvents = () => events.filter(([e]) => e === 'photo-queue://updated').map(([, p]) => p as { cachedBytes: number });
+      return { backend, events, status, queueEvents };
+    };
+    // Pooled (previously-shown, not queued/current/favorite): bytes leave
+    // exactly once; a repeat blacklist neither decrements again nor skips
+    // the status emit the backend sends unconditionally.
+    {
+      const { backend, status, queueEvents } = make();
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+      const pooled = status().currentPhotoByMonitor['DISPLAY-1']!;
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }); // pooled now
+      const cachedBefore = status().cachedBytes;
+      const emitsBefore = queueEvents().length;
+      backend.handle('photo_blacklist_and_skip', { photoId: pooled.id });
+      expect(status().cachedBytes).toBe(cachedBefore - pooled.bytes);
+      expect(status().blacklistCount).toBe(1);
+      // Exactly one emit (no rotation on this path) carrying post bytes.
+      expect(queueEvents().length).toBe(emitsBefore + 1);
+      expect(queueEvents().at(-1)!.cachedBytes).toBe(cachedBefore - pooled.bytes);
+      backend.handle('photo_blacklist_and_skip', { photoId: pooled.id });
+      expect(status().cachedBytes).toBe(cachedBefore - pooled.bytes);
+      expect(status().blacklistCount).toBe(1);
+      expect(queueEvents().length).toBe(emitsBefore + 2);
+      expect(queueEvents().at(-1)!.cachedBytes).toBe(cachedBefore - pooled.bytes);
+    }
+    // Queued-but-never-shown (non-pool): same exact-once + emit contract.
+    {
+      const { backend, status, queueEvents } = make();
+      const queuedPhoto = status().unusedQueue[0];
+      const cachedBefore = status().cachedBytes;
+      backend.handle('photo_blacklist_and_skip', { photoId: queuedPhoto.id });
+      expect(status().cachedBytes).toBe(cachedBefore - queuedPhoto.bytes);
+      expect(status().blacklistCount).toBe(1);
+      expect(queueEvents().length).toBe(1);
+      expect(queueEvents()[0].cachedBytes).toBe(cachedBefore - queuedPhoto.bytes);
+      backend.handle('photo_blacklist_and_skip', { photoId: queuedPhoto.id });
+      expect(status().cachedBytes).toBe(cachedBefore - queuedPhoto.bytes);
+      expect(status().blacklistCount).toBe(1);
+      expect(queueEvents().length).toBe(2);
+    }
+    // On-screen: bytes leave exactly once even though the skip rotation
+    // replaces the photo; the repeat call (photo now in no pool) must not
+    // decrement again and must still emit.
+    {
+      const { backend, status, queueEvents } = make();
+      const onScreen = status().currentPhotoByMonitor['DISPLAY-1']!;
+      const cachedBefore = status().cachedBytes;
+      backend.handle('photo_blacklist_and_skip', { photoId: onScreen.id });
+      expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).not.toBe(onScreen.id);
+      expect(status().cachedBytes).toBe(cachedBefore - onScreen.bytes);
+      expect(status().blacklistCount).toBe(1);
+      expect(queueEvents().length).toBeGreaterThanOrEqual(1);
+      expect(queueEvents().at(-1)!.cachedBytes).toBe(cachedBefore - onScreen.bytes);
+      const emitsAfterFirst = queueEvents().length;
+      backend.handle('photo_blacklist_and_skip', { photoId: onScreen.id });
+      expect(status().cachedBytes).toBe(cachedBefore - onScreen.bytes);
+      expect(status().blacklistCount).toBe(1);
+      expect(queueEvents().length).toBeGreaterThan(emitsAfterFirst);
+      expect(queueEvents().at(-1)!.cachedBytes).toBe(cachedBefore - onScreen.bytes);
+    }
+  });
+
+  it('photo_set_cache_limit at the EXACT budget evicts only up to zero remaining, and at/above the evictable total evicts nothing (but still emits)', () => {
+    const MBYTES = 1024 * 1024;
+    // Same setup discipline as the multi-candidate test above: refill, switch
+    // to the ALL filter so every queued photo counts, rotate four times so
+    // three candidates pool (oldest-shown first) behind the favorite.
+    const setup = () => {
+      const events: Array<[string, unknown]> = [];
+      const queued: Array<() => void> = [];
+      const backend = createMockBackend(
+        (e, p) => events.push([e, p]),
+        (fn) => { queued.push(fn); },
+      );
+      const status = () => backend.handle('photo_get_status') as {
+        cachedBytes: number; favoritePhotos: Array<{ id: string; bytes: number }>;
+        unusedQueue: Array<{ id: string; bytes: number }>; currentPhotoByMonitor: Record<string, { id: string; bytes: number } | null>;
+      };
+      const bytesById = new Map<string, number>();
+      const rememberAll = () => {
+        status().unusedQueue.forEach((p) => bytesById.set(p.id, p.bytes));
+        status().favoritePhotos.forEach((p) => bytesById.set(p.id, p.bytes));
+        Object.values(status().currentPhotoByMonitor).filter(Boolean).forEach((p) => bytesById.set((p as { id: string }).id, (p as { bytes: number }).bytes));
+      };
+      rememberAll();
+      backend.handle('photo_trigger_refill');
+      for (const step of queued.splice(0)) step();
+      rememberAll();
+      backend.handle('photo_set_filter', { mode: 'all', featuredOnly: false });
+      rememberAll();
+      const shown: string[] = [];
+      for (let i = 0; i < 4; i += 1) {
+        backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+        shown.push(status().currentPhotoByMonitor['DISPLAY-1']!.id);
+        rememberAll();
+      }
+      const candidates = shown.slice(0, 3);
+      const favoriteId = status().favoritePhotos[0].id;
+      const evictableIds = new Set<string>([
+        ...status().unusedQueue.map((p) => p.id),
+        ...candidates,
+        ...Object.values(status().currentPhotoByMonitor).filter(Boolean).map((p) => (p as { id: string }).id),
+      ]);
+      evictableIds.delete(favoriteId);
+      const evictableBytes = [...evictableIds].reduce((sum, id) => sum + bytesById.get(id)!, 0);
+      return { backend, events, status, bytesById, candidates, evictableBytes, cachedBefore: status().cachedBytes };
+    };
+    // EXACT budget: the excess over the limit equals theFIRST candidate's
+    // bytes precisely, so freeing it brings the remaining bytes-to-free to
+    // exactly ZERO — eviction must stop there (an off-by-one `<=` loop would
+    // also evict the next candidate). The limit must stay within the
+    // mock's 100MB..10GB clamp range for the arithmetic to be exact.
+    {
+      const { backend, events, status, bytesById, candidates, evictableBytes, cachedBefore } = setup();
+      const [first, second] = candidates;
+      const exactLimit = evictableBytes - bytesById.get(first)!;
+      expect(exactLimit).toBeGreaterThanOrEqual(100 * MBYTES);
+      events.length = 0;
+      backend.handle('photo_set_cache_limit', { maxBytes: exactLimit });
+      // Capture the limit-change emit NOW: the favorite probes below emit too.
+      const emitted = events.filter(([e]) => e === 'photo-queue://updated').map(([, p]) => p as { cachedBytes: number });
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0].cachedBytes).toBe(cachedBefore - bytesById.get(first)!);
+      expect(() => backend.handle('photo_set_favorite', { photoId: first, favorite: true })).toThrow(/not downloaded/);
+      // Stopped at exactly zero remaining: the next candidate survives.
+      expect(backend.handle('photo_set_favorite', { photoId: second, favorite: true })).toBeNull();
+      expect(status().cachedBytes).toBe(cachedBefore - bytesById.get(first)!);
+    }
+    // AT and ABOVE the evictable total: no eviction at all (every candidate
+    // survives favoritable, cachedBytes unchanged) — but the status emit
+    // still fires exactly once (the backend emits unconditionally).
+    for (const extra of [0, 50 * MBYTES]) {
+      const { backend, events, status, candidates, evictableBytes, cachedBefore } = setup();
+      const limit = evictableBytes + extra;
+      expect(limit).toBeGreaterThanOrEqual(100 * MBYTES);
+      events.length = 0;
+      backend.handle('photo_set_cache_limit', { maxBytes: limit });
+      // Capture the limit-change emit NOW: the favorite probes below emit too.
+      const emitted = events.filter(([e]) => e === 'photo-queue://updated').map(([, p]) => p as { cachedBytes: number });
+      expect(emitted, String(extra)).toHaveLength(1);
+      expect(emitted[0].cachedBytes, String(extra)).toBe(cachedBefore);
+      expect(status().cachedBytes, String(extra)).toBe(cachedBefore);
+      for (const id of candidates) {
+        expect(backend.handle('photo_set_favorite', { photoId: id, favorite: true }), `${extra}:${id}`).toBeNull();
+      }
+    }
+  });
+
   it('simulates download progress and adds the item to the library', async () => {
     const progress: Array<{ progressPercent: number; state: string }> = [];
     const backend = createMockBackend(
@@ -1181,6 +1582,37 @@ describe('createMockBackend (browser preview)', () => {
       .toThrow(/not an Application wallpaper/);
     expect(() => backend.handle('application_set_trusted', { wallpaperId: 'workshop:9999999999', expectedFingerprint: '0'.repeat(64) }))
       .toThrow(/is not in the library/);
+  });
+
+  it('padded VALID application ids are looked up RAW (Rust trims only for the blank check): rejected as not-in-library', () => {
+    // Rust `application_is_trusted`/`application_fingerprint`/
+    // `application_set_trusted` trim ONLY to test emptiness
+    // (`wallpaper_id.trim().is_empty()`), then pass the RAW id to the library
+    // lookup — a padded valid id is therefore NOT the library row: fingerprint
+    // and set_trusted fail "is not in the library" and is_trusted answers
+    // false. Trimming before lookup (the round-9 mock bug) would accept the
+    // padded forms and record trust under the trimmed key.
+    const backend = createMockBackend();
+    const id = 'workshop:1100550912';
+    const hex = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+    for (const padded of [`  ${id}  `, `\t${id}`, `${id}\n`, ` ${id}`]) {
+      expect(() => backend.handle('application_fingerprint', { wallpaperId: padded }), JSON.stringify(padded))
+        .toThrow(/is not in the library/);
+      expect(() => backend.handle('application_set_trusted', { wallpaperId: padded, expectedFingerprint: hex }), JSON.stringify(padded))
+        .toThrow(/is not in the library/);
+      expect(backend.handle('application_is_trusted', { wallpaperId: padded }), JSON.stringify(padded)).toBe(false);
+    }
+    // Nothing was trusted under the padded key by the rejected calls above…
+    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+    // …and even after the REAL id is trusted, the padded form still does not
+    // resolve to that row (raw lookup misses; no trimmed-key aliasing).
+    expect(backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: hex })).toBeNull();
+    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
+    for (const padded of [`  ${id}  `, `${id} `]) {
+      expect(backend.handle('application_is_trusted', { wallpaperId: padded }), JSON.stringify(padded)).toBe(false);
+      expect(() => backend.handle('application_fingerprint', { wallpaperId: padded }), JSON.stringify(padded))
+        .toThrow(/is not in the library/);
+    }
   });
 
   it('accepts the full "<exe>|sha256:<hex>" fingerprint form as well as the bare hex (Rust)', () => {

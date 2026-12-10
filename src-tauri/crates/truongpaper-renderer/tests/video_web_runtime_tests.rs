@@ -654,4 +654,13 @@ fn loop_clock_survives_overflow_and_poisoned_positions() {
     preset.position_secs = 10.0;
     assert_eq!(preset.advance(0.0, 1.0), 0);
     assert_eq!(preset.position_secs, 0.0);
+    // Active advance: a preset position past the duration is normalised
+    // *before* advancing, so the preset excess does not count as a wrap.
+    let mut active = VideoLoopClock::new(10.0);
+    active.position_secs = 25.0;
+    assert_eq!(active.advance(1.0, 1.0), 0);
+    assert_eq!(active.position_secs, 6.0);
+    // frame_index wraps a preset position into the loop before indexing.
+    active.position_secs = 25.0;
+    assert_eq!(active.frame_index(2.0), 10);
 }

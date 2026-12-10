@@ -126,14 +126,36 @@ fn normal_matrix(model: Mat4) -> Mat4 {
         -(a * f - c * d),
         a * e - b * d,
     ];
-    let mut cols: [[f32; 3]; 3] = [[0.0; 3]; 3];
-    for col in 0..3 {
-        for row in 0..3 {
-            let v = (cof[row * 3 + col] / det) as f32;
+    // Exact inverse-transpose first (`cof / det`); if any entry overflows
+    // f32 (tiny/huge determinants from extreme scales), fall back to the
+    // positively rescaled cofactor matrix — `cof` normalised by its max
+    // abs entry, signed by `det` — instead of the plain model matrix. The
+    // shader normalises normals, so a positive rescale preserves every
+    // direction (and the det sign flip for mirrored models) while keeping
+    // all entries finite in [-1, 1].
+    let exact: Vec<f32> = cof.iter().map(|&c| (c / det) as f32).collect::<Vec<_>>();
+    let entries: [f32; 9] = if exact.iter().all(|v| v.is_finite()) {
+        exact.try_into().unwrap()
+    } else {
+        let scale = cof.iter().fold(0.0f64, |m, &c| m.max(c.abs()));
+        if !(scale > 0.0) || !scale.is_finite() {
+            return model;
+        }
+        let sign = det.signum();
+        let mut scaled = [0f32; 9];
+        for (i, &c) in cof.iter().enumerate() {
+            let v = ((c / scale) * sign) as f32;
             if !v.is_finite() {
                 return model;
             }
-            cols[col][row] = v;
+            scaled[i] = v;
+        }
+        scaled
+    };
+    let mut cols: [[f32; 3]; 3] = [[0.0; 3]; 3];
+    for col in 0..3 {
+        for row in 0..3 {
+            cols[col][row] = entries[row * 3 + col];
         }
     }
     Mat4::from_cols(
@@ -148,8 +170,8 @@ fn normal_matrix(model: Mat4) -> Mat4 {
 /// transform), which flips triangle winding: the pipeline front face must
 /// swap or the material's cull mode culls the visible faces. Computed in
 /// f64 from the axis columns so huge/tiny scales keep their sign. The draw
-/// keys this to the frame's full MVP, whose determinant decides winding in
-/// framebuffer space.
+/// combines this for the model and capture/view matrices (projection
+/// excluded — see `draw_inner`).
 fn model_is_mirrored(model: &Mat4) -> bool {
     let x = (
         model.x_axis.x as f64,
@@ -285,6 +307,9 @@ struct ModelUniforms {
 pub struct ModelFrame {
     pub mvp: Mat4,
     pub model: Mat4,
+    /// Capture/view matrix alone (no projection): cull flipping keys to
+    /// det(model) × det(view), excluding the projection.
+    pub view: Mat4,
     /// Layer `color * brightness` (rgb) and `alpha` (w).
     pub tint: Vec4,
     pub ambient: Vec3,
@@ -333,12 +358,11 @@ struct DepthCache {
     cleared: HashSet<DepthKey>,
 }
 
-/// Shared 3D state: shader, bind-group layout, pipelines and the depth buffers
+/// Shared 3D state: bind-group layout, pipelines and the depth buffers
 /// (one per colour-target size the models are drawn into).
 pub struct ModelResources {
     bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    shader: wgpu::ShaderModule,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     color_format: wgpu::TextureFormat,
     initial_depth_size: (u32, u32),
@@ -500,10 +524,6 @@ impl ModelResources {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("model3d_shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
         let initial_depth_size = (width.max(1), height.max(1));
         let mut depth_cache = DepthCache::default();
         // Key 0 = the pre-created scene-size target, adopted by the first real colour
@@ -516,7 +536,6 @@ impl ModelResources {
         Self {
             bgl,
             sampler,
-            shader,
             pipelines: HashMap::new(),
             color_format,
             initial_depth_size,
@@ -652,11 +671,29 @@ impl ModelResources {
                 if !needs_count && !needs_budget {
                     break;
                 }
-                let Some(at) = cache.order.iter().position(|k| {
-                    *k != (0, self.initial_depth_size.0, self.initial_depth_size.1)
-                        && *k != key
-                        && !cache.cleared.contains(k)
-                }) else {
+                // Last resort for the *count* bound only: when every other
+                // target was cleared this frame (or is exempt), evict the
+                // least-recently-used cleared target anyway — exceeding
+                // MAX_DEPTH_TARGETS unboundedly is worse. Its depth contents
+                // this frame are lost (a later draw of that key re-creates
+                // and re-clears it; the re-clear cost is acknowledged), but
+                // the count bound holds. Budget pressure alone never takes
+                // this path.
+                let exempt = |k: &(usize, u32, u32)| {
+                    *k == (0, self.initial_depth_size.0, self.initial_depth_size.1) || *k == key
+                };
+                let at = cache
+                    .order
+                    .iter()
+                    .position(|k| !exempt(k) && !cache.cleared.contains(k))
+                    .or_else(|| {
+                        if needs_count {
+                            cache.order.iter().position(|k| !exempt(k))
+                        } else {
+                            None
+                        }
+                    });
+                let Some(at) = at else {
                     break;
                 };
                 let evicted = cache.order.remove(at);
@@ -730,31 +767,31 @@ impl ModelResources {
             },
         ];
         // The additive blend (`src*alpha + dst`) saturates nowhere in the
-        // blend unit: its shader variant pre-clamps the source rgb to half
-        // the f16 range so the sum keeps headroom (bounded approach — a
-        // destination already at the maximum can still saturate, but the
-        // common overflow-to-infinity on ordinary HDR destinations is gone).
-        let variant;
-        let module = if key.blend == ModelBlend::Additive {
-            variant = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("model3d_additive_bounded"),
-                source: wgpu::ShaderSource::Wgsl(
-                    SHADER
-                        .replace(
-                            "const TP_BLEND_SRC_MIN: f32 = -65504.0;",
-                            "const TP_BLEND_SRC_MIN: f32 = -32752.0;",
-                        )
-                        .replace(
-                            "const TP_BLEND_SRC_MAX: f32 = 65504.0;",
-                            "const TP_BLEND_SRC_MAX: f32 = 32752.0;",
-                        )
-                        .into(),
-                ),
-            });
-            &variant
-        } else {
-            &self.shader
-        };
+        // blend unit. *Every* model pipeline (opaque/alpha/additive) uses
+        // the half-range (±32752) source-clamped variant, so every model
+        // write is ≤32752 and a following additive model draw (src ≤32752
+        // with alpha ≤1 over a model-written dst ≤32752) sums to ≤65504 —
+        // the destination invariant for model draw stacks (see
+        // `scene_renderer::blend_bounded_wgsl` for the particle side).
+        // Tradeoff: HDR highlights above 32752 from model draws are
+        // clipped at write time; a model additive over a destination
+        // written by other pipelines can still saturate (residual risk).
+        let variant = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("model3d_bounded"),
+            source: wgpu::ShaderSource::Wgsl(
+                SHADER
+                    .replace(
+                        "const TP_BLEND_SRC_MIN: f32 = -65504.0;",
+                        "const TP_BLEND_SRC_MIN: f32 = -32752.0;",
+                    )
+                    .replace(
+                        "const TP_BLEND_SRC_MAX: f32 = 65504.0;",
+                        "const TP_BLEND_SRC_MAX: f32 = 32752.0;",
+                    )
+                    .into(),
+            ),
+        });
+        let module = &variant;
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("model3d_pipeline"),
             layout: Some(&layout),
@@ -780,10 +817,16 @@ impl ModelResources {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
+                // Baseline (unmirrored model × capture): RH view space puts
+                // front faces CCW in NDC (y-up), which the y-down framebuffer
+                // reads as CW — so the unflipped pipeline is CW and a
+                // mirrored transform flips it to CCW. (Previously the flip
+                // keyed off the full MVP determinant, whose projection z-flip
+                // made the baseline come out CW only by accident.)
                 front_face: if key.flip_front_face {
-                    wgpu::FrontFace::Cw
-                } else {
                     wgpu::FrontFace::Ccw
+                } else {
+                    wgpu::FrontFace::Cw
                 },
                 cull_mode: match key.cull {
                     ModelCull::None => None,
@@ -1034,6 +1077,16 @@ impl ModelResources {
     /// Draws `model` into `color` (the scene target), depth-testing against the
     /// shared buffer of [`Self::depth_size`]. For differently-sized targets use
     /// [`Self::draw_sized`].
+    ///
+    /// Deprecated: the depth cache is keyed by the view *wrapper's* address
+    /// (wgpu 23 exposes no `TextureView -> Texture` accessor), which is not
+    /// the texture's identity — recreated views of one texture miss the
+    /// cache and reallocate depth every frame. Route through
+    /// [`Self::draw_sized_with_color_identity`] with a stable per-texture
+    /// identity supplied by the texture owner instead.
+    #[deprecated(
+        note = "depth cache keyed by view-wrapper address; use draw_sized_with_color_identity with a stable per-texture identity"
+    )]
     pub fn draw(
         &self,
         queue: &wgpu::Queue,
@@ -1106,15 +1159,14 @@ impl ModelResources {
             ],
         };
         queue.write_buffer(&model.uniform, 0, bytemuck::bytes_of(&uniforms));
-        // Mirroring is keyed to the full MVP determinant, not the model
-        // matrix: winding in framebuffer space is decided by the whole
-        // transform (a mirrored view/projection flips faces even with an
-        // unmirrored model, and vice versa). Draw with the matching
-        // front-face pipeline variant (created in `create_model_inner`).
-        let Some(pipeline) = self
-            .pipelines
-            .get(&Self::key_for(m, model_is_mirrored(&frame.mvp)))
-        else {
+        // Mirroring is keyed to det(model) × det(capture/view), excluding
+        // the projection: the projection's upper-3×3 determinant sign (the
+        // RH z-flip, or a far/near swap) says nothing about framebuffer
+        // winding, while a mirrored model or a mirrored capture rotation
+        // flips every face. Draw with the matching front-face pipeline
+        // variant (created in `create_model_inner`).
+        let mirrored = model_is_mirrored(&frame.model) ^ model_is_mirrored(&frame.view);
+        let Some(pipeline) = self.pipelines.get(&Self::key_for(m, mirrored)) else {
             return;
         };
         // A model without indices has an empty index buffer, and slicing it panics.

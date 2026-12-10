@@ -694,11 +694,23 @@ struct WebWindow {
     /// every fresh load; set when a reveal dispatch succeeds, so recovery
     /// and reuse paths know whether another removable cover is up.
     revealed: bool,
-    /// A load-handler navigation home exhausted its retries for this window:
-    /// the bridge re-navigates home for it (it stays `!loaded` meanwhile).
-    /// Cleared when a navigation home is accepted, so an in-flight recovery
-    /// load is never restarted by the bridge.
+    /// A navigation home is owed for this window (its load-handler
+    /// navigation home exhausted retries, or a reuse-failure reload was
+    /// queued): the bridge navigates home for it (it stays `!loaded`
+    /// meanwhile). Cleared only when a load finishes successfully (the load
+    /// handler), never when a navigation is merely queued — a queued
+    /// navigation can still fail to load.
     awaiting_home: bool,
+    /// The load generation for which a home navigation is already in
+    /// flight (queued by the bridge, a load-handler failure branch, or a
+    /// reuse-failure reload): the bridge must not restart that in-flight
+    /// load. A load finishing bumps `load_generation`, which stale-matches
+    /// this marker and re-arms the bridge retry if the load failed.
+    home_queued_generation: Option<u64>,
+    /// Load scripts of the *latest* spec applied to this window (updated on
+    /// every reuse): a recovery reload's load handler delivers these, not
+    /// the scripts captured when the window was built.
+    on_load_scripts: Vec<String>,
     preview_ready_at: Instant,
     paused_sent: Option<bool>,
     /// Bumped on every page-load state reset (off-origin, token failure, fresh
@@ -832,8 +844,18 @@ fn mark_not_loaded(label: &str) {
         // its only caller): flag the window so the bridge pass re-navigates
         // home for it instead of stranding it logged-only.
         w.awaiting_home = true;
+        w.home_queued_generation = None;
     }
     wake_bridge();
+}
+
+/// Records that a home navigation for `label`'s current load generation is
+/// in flight (queued): the bridge must not restart that load, and
+/// `awaiting_home` stays set until a load actually finishes (see the field).
+fn mark_home_queued(label: &str) {
+    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+        w.home_queued_generation = Some(w.load_generation);
+    }
 }
 
 /// Navigates a window back to its wallpaper page, retrying a transient
@@ -936,6 +958,9 @@ pub async fn show(
                 // The reused window must follow the new spec's audio-reactivity
                 // (the previous value was recorded for the earlier application).
                 w.audio_reactive = spec.audio_reactive;
+                // A reload triggered below (or by the bridge) must deliver
+                // *this* spec's scripts, not the build-captured ones.
+                w.on_load_scripts = spec.on_load_scripts.clone();
             }
         }
         // Same retry discipline as the load handler: a script that fails both
@@ -974,13 +999,34 @@ pub async fn show(
                 "reused wallpaper window {label}: load scripts could not be delivered; \
                  marking it not loaded and reloading home"
             );
-            if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+            // Generation-gated reset: a fresh load completing during the
+            // evals above bumped the generation and is already being handled
+            // by the load handler (which delivers this spec's scripts from
+            // the entry updated above) — resetting/navigating here would
+            // clobber that fresh page. Only the still-current generation is
+            // ours to reset and reload.
+            let reset_applied = if let Some(w) = WINDOWS
+                .lock()
+                .values_mut()
+                .find(|w| w.label == label && w.load_generation == reuse_generation)
+            {
                 w.loaded = false;
                 w.paused_sent = None;
                 w.audio_sent = None;
                 w.os_suspended = false;
                 w.last_cursor = None;
                 w.load_generation = w.load_generation.wrapping_add(1);
+                // The reload queued below owes the bridge a home load: flag
+                // it (cleared by the load handler on load-finish) so a failed
+                // recovery load is retried home instead of stranded.
+                w.awaiting_home = true;
+                w.home_queued_generation = Some(w.load_generation);
+                true
+            } else {
+                false
+            };
+            if !reset_applied {
+                return Ok(());
             }
             wake_bridge();
             match app.get_webview_window(&label) {
@@ -1107,6 +1153,8 @@ pub async fn show(
                     // Stay not loaded and dirty: the bridge replans this
                     // registered window instead of stranding it logged-only.
                     mark_not_loaded(window.label());
+                } else {
+                    mark_home_queued(window.label());
                 }
                 return;
             }
@@ -1158,6 +1206,8 @@ pub async fn show(
                     // Stay not loaded and dirty: the bridge replans this
                     // registered window instead of stranding it logged-only.
                     mark_not_loaded(window.label());
+                } else {
+                    mark_home_queued(window.label());
                 }
                 return;
             }
@@ -1168,8 +1218,18 @@ pub async fn show(
             // (below): setting them here let a bridge pass dispatch pause/
             // audio state into a page that had not yet received its load
             // scripts (e.g. the silent on-load adjustments).
+            // Latest spec's scripts for an already-registered window (a reuse
+            // updated them; recovery reloads must not re-run the scripts the
+            // window was originally built with). The first load has no entry
+            // yet and uses the build-captured scripts.
+            let handler_scripts = WINDOWS
+                .lock()
+                .values()
+                .find(|w| w.label == load_label)
+                .map(|w| w.on_load_scripts.clone())
+                .unwrap_or_else(|| load_scripts.clone());
             let mut scripts_delivered = true;
-            for js in &load_scripts {
+            for js in &handler_scripts {
                 scripts_delivered &= eval_with_retry(&window, js);
             }
             if !scripts_delivered {
@@ -1192,6 +1252,8 @@ pub async fn show(
                     // Stay not loaded and dirty: the bridge replans this
                     // registered window instead of stranding it logged-only.
                     mark_not_loaded(window.label());
+                } else {
+                    mark_home_queued(window.label());
                 }
                 return;
             }
@@ -1203,9 +1265,12 @@ pub async fn show(
             if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
                 w.loaded = true;
                 // Fresh page: its stage cover is up again (reveal pending) and
-                // no bridge home navigation is owed for it any more.
+                // no bridge home navigation is owed for it any more. This
+                // load-finish is where `awaiting_home` clears (never at
+                // navigation-queue time).
                 w.revealed = false;
                 w.awaiting_home = false;
+                w.home_queued_generation = None;
                 // The bridge re-sends the pause and audio state for the fresh page.
                 w.paused_sent = None;
                 w.audio_sent = None;
@@ -1221,19 +1286,26 @@ pub async fn show(
             // announce it, since the `show` that dispatched the recovery returned
             // without emitting (or is the original build, which emits itself for
             // a first load — no registry entry exists yet then, so no duplicate).
-            if let Some((monitor_id, wallpaper_id)) = WINDOWS
+            if let Some((monitor_id, wallpaper_id, generation)) = WINDOWS
                 .lock()
                 .iter()
                 .find(|(_, w)| w.label == load_label)
-                .map(|(id, w)| (id.clone(), w.wallpaper_id.clone()))
+                .map(|(id, w)| (id.clone(), w.wallpaper_id.clone(), w.load_generation))
             {
                 emit_loaded(window.app_handle(), &monitor_id, Some(wallpaper_id));
                 // Recovery loads are loaded paths too: the fresh page's stage
                 // cover must come down here as well, not only on the new-build
                 // path in `show` (which never runs for a recovered window).
+                // Generation-tagged like the other reveal recordings: only
+                // mark revealed if this load is still the current one when
+                // the eval completes.
                 #[cfg(target_os = "macos")]
                 if reveal_window(&window) {
-                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                    if let Some(w) = WINDOWS
+                        .lock()
+                        .values_mut()
+                        .find(|w| w.label == load_label && w.load_generation == generation)
+                    {
                         w.revealed = true;
                     }
                 }
@@ -1419,6 +1491,8 @@ pub async fn show(
             loaded: loaded.load(Ordering::Acquire),
             revealed: false,
             awaiting_home: false,
+            home_queued_generation: None,
+            on_load_scripts: spec.on_load_scripts.clone(),
             preview_ready_at,
             paused_sent: None,
             load_generation: 0,
@@ -1438,8 +1512,20 @@ pub async fn show(
         // Checked dispatch with one retry (was an ignored eval): a failed
         // reveal left the page concealed with no later retry point, and the
         // recovery/reuse paths now re-dispatch when `revealed` stayed false.
+        // Generation-tagged: a reload landing during the eval bumps the
+        // generation and re-conceals the fresh page, so only record the
+        // reveal if the generation is still the one dispatched against.
+        let reveal_generation = WINDOWS
+            .lock()
+            .values()
+            .find(|w| w.label == label)
+            .map(|w| w.load_generation);
         if reveal_label(app, &label) {
-            if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+            if let Some(w) = WINDOWS
+                .lock()
+                .values_mut()
+                .find(|w| w.label == label && Some(w.load_generation) == reveal_generation)
+            {
                 w.revealed = true;
             }
         }
@@ -1952,17 +2038,23 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             }
 
             // 1b. Re-navigate home for registered windows whose load-handler
-            // navigation home exhausted its retries (`awaiting_home`, set only
-            // by `mark_not_loaded`): without this they stay `!loaded` forever,
-            // since every other bridge dispatch filters loaded windows out.
-            // The flag (not mere `!loaded`) gates this, so a recovery load
-            // already in flight is never restarted; a failed attempt dirties
-            // the next pass for a paced retry.
+            // navigation home exhausted its retries (`awaiting_home`, set by
+            // `mark_not_loaded` / a reuse-failure reload): without this they
+            // stay `!loaded` forever, since every other bridge dispatch
+            // filters loaded windows out. A home navigation already in flight
+            // for the current generation (`home_queued_generation`) is never
+            // restarted; `awaiting_home` itself clears only when a load
+            // finishes (the load handler), not when a navigation merely
+            // queues — a failed attempt dirties the next pass for a retry.
             {
                 let stranded: Vec<(String, String, String, u64)> = WINDOWS
                     .lock()
                     .iter()
-                    .filter(|(_, w)| w.awaiting_home && !w.loaded)
+                    .filter(|(_, w)| {
+                        w.awaiting_home
+                            && !w.loaded
+                            && w.home_queued_generation != Some(w.load_generation)
+                    })
                     .map(|(_, w)| {
                         (
                             w.label.clone(),
@@ -1992,12 +2084,44 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                         continue;
                     };
                     if navigate_home(&window, &home_url) {
+                        // Queue success only: record the in-flight generation
+                        // so the next pass does not restart this load, but
+                        // leave `awaiting_home` set — the load handler clears
+                        // it on load-finish, and a load that never finishes
+                        // (or fails) must stay retryable here.
                         if let Some(w) = WINDOWS.lock().values_mut().find(|w| {
                             w.label == label
                                 && w.host_token == token
                                 && w.load_generation == generation
                         }) {
-                            w.awaiting_home = false;
+                            w.home_queued_generation = Some(generation);
+                        }
+                    } else {
+                        dispatch_dirty = true;
+                    }
+                }
+            }
+
+            // 1c. Re-dispatch reveal for loaded windows whose stage cover
+            // never came down (a one-shot reveal eval failed at build /
+            // recovery / reuse time): checked eval with retry, recorded
+            // generation-tagged; a failure dirties the next pass.
+            #[cfg(target_os = "macos")]
+            {
+                let unrevealed: Vec<(String, u64)> = WINDOWS
+                    .lock()
+                    .iter()
+                    .filter(|(_, w)| w.loaded && !w.revealed)
+                    .map(|(_, w)| (w.label.clone(), w.load_generation))
+                    .collect();
+                for (label, generation) in unrevealed {
+                    if reveal_label(&app, &label) {
+                        if let Some(w) = WINDOWS
+                            .lock()
+                            .values_mut()
+                            .find(|w| w.label == label && w.load_generation == generation)
+                        {
+                            w.revealed = true;
                         }
                     } else {
                         dispatch_dirty = true;
@@ -2577,6 +2701,8 @@ mod tests {
             loaded: true,
             revealed: false,
             awaiting_home: false,
+            home_queued_generation: None,
+            on_load_scripts: vec![],
             preview_ready_at: Instant::now(),
             paused_sent: None,
             load_generation: 0,

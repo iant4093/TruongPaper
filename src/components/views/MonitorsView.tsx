@@ -60,10 +60,18 @@ export function routedSpanPhoto(
   const candidates = monitors.filter((m) => m.monitorId !== source.monitorId);
   const resolvedPhoto = (m: MonitorInfo): PhotoItem | null =>
     currentWallpaperForMonitor(m, wallpapers, photoStatus).photo ?? null;
-  const exact = candidates.find((m) => sourceKey(m.activeSource) === sourceKey(source.activeSource));
-  if (!exact) return null;
-  if (resolvedPhoto(exact)) return resolvedPhoto(exact);
-  return photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null;
+  // Check EVERY exact-source candidate: the first match's resolved/direct
+  // photo being null (suppressed resolved photo, no direct entry keyed by
+  // it) must not stop the search — a later display carrying the same
+  // exact source may hold the on-screen photo.
+  for (const exact of candidates) {
+    if (sourceKey(exact.activeSource) !== sourceKey(source.activeSource)) continue;
+    const resolved = resolvedPhoto(exact);
+    if (resolved) return resolved;
+    const direct = photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null;
+    if (direct) return direct;
+  }
+  return null;
 }
 
 /** Span eligibility of a source monitor, from routed state: a scene on the

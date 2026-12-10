@@ -104,8 +104,91 @@ impl MappedPkg {
 /// dot and would never equal plain `i`). ASCII-only `eq_ignore_ascii_case`
 /// rejects none of these spellings, so a wallpaper file named with one could
 /// shadow the reserved builtin.
+/// Compatibility fold for a single char whose compatibility decomposition
+/// is exactly one ASCII letter/digit: circled alphanumerics
+/// (`ⓥ`→`v`, `①`→`1`), modifier/superscript/subscript small letters
+/// (`ᵥ`→`v`, `ₕ`→`h`, `ᴬ`→`a`), and the like. Layers that NFKC-fold a
+/// name (or render it through a compatibility-normalizing filesystem/zip
+/// layer) see the ASCII letter; a DOS/reserved check that only folds case
+/// misses the spelling entirely (`COM①`, `__ᵥideo…`).
+fn compat_fold(c: char) -> Option<char> {
+    let cp = c as u32;
+    let folded = match cp {
+        0x24B6..=0x24CF => char::from_u32(cp - 0x24B6 + 'a' as u32)?,
+        0x24D0..=0x24E9 => char::from_u32(cp - 0x24D0 + 'a' as u32)?,
+        0x2460..=0x2468 => char::from_digit(cp - 0x2460 + 1, 10)?,
+        0x24FF => '0',
+        _ => match c {
+            '\u{1D2C}' => 'a',
+            '\u{1D2E}' => 'b',
+            '\u{1D30}' => 'd',
+            '\u{1D31}' => 'e',
+            '\u{1D33}' => 'g',
+            '\u{1D34}' => 'h',
+            '\u{1D35}' => 'i',
+            '\u{1D36}' => 'j',
+            '\u{1D37}' => 'k',
+            '\u{1D38}' => 'l',
+            '\u{1D39}' => 'm',
+            '\u{1D3A}' => 'n',
+            '\u{1D3C}' => 'o',
+            '\u{1D3E}' => 'p',
+            '\u{1D3F}' => 'r',
+            '\u{1D40}' => 't',
+            '\u{1D41}' => 'u',
+            '\u{1D42}' => 'w',
+            '\u{1D43}' => 'a',
+            '\u{1D47}' => 'b',
+            '\u{1D48}' => 'd',
+            '\u{1D49}' => 'e',
+            '\u{1D4D}' => 'g',
+            '\u{1D4F}' => 'k',
+            '\u{1D50}' => 'm',
+            '\u{1D52}' => 'o',
+            '\u{1D56}' => 'p',
+            '\u{1D57}' => 't',
+            '\u{1D58}' => 'u',
+            '\u{1D5B}' => 'v',
+            '\u{1D62}' => 'i',
+            '\u{1D63}' => 'r',
+            '\u{1D64}' => 'u',
+            '\u{1D65}' => 'v',
+            '\u{1D9C}' => 'c',
+            '\u{1DA0}' => 'f',
+            '\u{207F}' => 'n',
+            '\u{2090}' => 'a',
+            '\u{2091}' => 'e',
+            '\u{2092}' => 'o',
+            '\u{2093}' => 'x',
+            '\u{2095}' => 'h',
+            '\u{2096}' => 'k',
+            '\u{2097}' => 'l',
+            '\u{2098}' => 'm',
+            '\u{2099}' => 'n',
+            '\u{209A}' => 'p',
+            '\u{209B}' => 's',
+            '\u{209C}' => 't',
+            '\u{02B0}' => 'h',
+            '\u{02B2}' => 'j',
+            '\u{02B3}' => 'r',
+            '\u{02B7}' => 'w',
+            '\u{02B8}' => 'y',
+            '\u{02E1}' => 'l',
+            '\u{02E2}' => 's',
+            '\u{02E3}' => 'x',
+            _ => return None,
+        },
+    };
+    Some(folded)
+}
+
 fn fold_case(s: &str) -> String {
-    s.chars()
+    // Decomposed dotted capital I (`i` + U+0307 combining dot above, the
+    // canonical decomposition of `İ`) folds to plain `i` before the
+    // per-char mapping, which cannot see the sequence.
+    let decomp = s.replace("i\u{0307}", "i").replace("I\u{0307}", "i");
+    decomp
+        .chars()
         .flat_map(|c| match c {
             'ſ' => 's'.to_lowercase().collect::<Vec<_>>(),
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0)
@@ -137,7 +220,28 @@ fn fold_case(s: &str) -> String {
                 .collect::<Vec<_>>(),
             // Ideographic / one-dot-leader full stops fold to ASCII '.'
             // (`__video_host__。html` is the reserved page name).
-            '\u{3002}' | '\u{2024}' => '.'.to_lowercase().collect::<Vec<_>>(),
+            '\u{3002}' | '\u{2024}' | '\u{2025}' | '\u{FE52}' | '\u{FF61}' => {
+                '.'.to_lowercase().collect::<Vec<_>>()
+            }
+            // Small presentation forms: colon, reverse solidus, underscore
+            // and dollar fold to their ASCII forms (`CONIN﹩`, a fullwidth-
+            // style ADS colon spelled small-form, …).
+            '\u{FE55}' | '\u{FE13}' => ':'.to_lowercase().collect::<Vec<_>>(),
+            '\u{FE68}' => '\\'.to_lowercase().collect::<Vec<_>>(),
+            '\u{FE4D}' => '_'.to_lowercase().collect::<Vec<_>>(),
+            '\u{FE69}' => '$'.to_lowercase().collect::<Vec<_>>(),
+            // Unicode space separators (Zs, incl. NBSP and ideographic
+            // space) fold to a plain space for the trailing/leading-junk
+            // checks that follow.
+            '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}' => ' '.to_lowercase().collect::<Vec<_>>(),
+            _ if compat_fold(c).is_some() => {
+                compat_fold(c).unwrap().to_lowercase().collect::<Vec<_>>()
+            }
             _ => c.to_lowercase().collect::<Vec<_>>(),
         })
         .collect()
@@ -162,8 +266,30 @@ fn fold_dos_char(c: char) -> char {
         '\u{2079}' => '9',
         '\u{2080}'..='\u{2089}' => char::from_digit(c as u32 - 0x2080, 10).unwrap_or(c),
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
-        '\u{3000}' => ' ',
-        other => other,
+        // Dot-like full stops fold to '.': a trailing one is DOS trailing
+        // junk and an embedded one splits the stem (`COM1。txt`, `．．`).
+        '\u{3002}' | '\u{2024}' | '\u{2025}' | '\u{FE52}' | '\u{FF61}' => '.',
+        // Small presentation forms (see `fold_case`): ︰/﹕ → ':', ﹨ → '\\',
+        // ﹍ → '_', ﹩ → '$'.
+        '\u{FE55}' | '\u{FE13}' => ':',
+        '\u{FE68}' => '\\',
+        '\u{FE4D}' => '_',
+        '\u{FE69}' => '$',
+        // Dotted/dotless I fold to plain `I` in the DOS fold too
+        // (`to_uppercase` alone leaves `İ` unchanged), Kelvin sign → `K`.
+        '\u{0130}' | '\u{0131}' => 'I',
+        '\u{212A}' => 'K',
+        // Unicode space separators (Zs incl. NBSP) fold to a plain space
+        // so the trailing/leading-junk trims below see them.
+        '\u{00A0}'
+        | '\u{1680}'
+        | '\u{2000}'..='\u{200A}'
+        | '\u{202F}'
+        | '\u{205F}'
+        | '\u{3000}' => ' ',
+        // Compatibility letters/digits that NFKC to one ASCII alnum
+        // (`ᵥ`, `ₕ`, `ⓥ`, `①`) fold the same way.
+        other => compat_fold(other).unwrap_or(other),
     }
 }
 
@@ -173,13 +299,17 @@ fn fold_dos_char(c: char) -> char {
 /// `folded` must already be case-folded. Extension must start with `HT`
 /// (`HTM`/`HTML` forms), matching how the 8.3 view truncates `.html`.
 fn is_video_host_alias(folded: &str) -> bool {
-    fn digits_then_ht(rest: &str) -> bool {
+    fn suffix_then_ht(rest: &str) -> bool {
         let Some(dot) = rest.find('.') else {
             return false;
         };
-        let (digits, ext) = rest.split_at(dot);
-        !digits.is_empty()
-            && digits.bytes().all(|b| b.is_ascii_digit())
+        let (suffix, ext) = rest.split_at(dot);
+        // The `~n` counter is not decimal-only: Windows continues it in
+        // base36 (`~A`, `~B`, …, `~10`, …) once decimal suffixes collide,
+        // and hash-style generators emit hex-letter suffixes — any single
+        // (or short) alphanumeric suffix counts.
+        !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
             && ext[1..].starts_with("ht")
     }
     // Truncated-stem VFAT aliases of `__video_host__`: different alias generators
@@ -188,7 +318,7 @@ fn is_video_host_alias(folded: &str) -> bool {
     // to the same directory entry when the lookalike file exists on disk.
     for prefix in ["__vide~", "__vid~", "__vi~", "__v~"] {
         if let Some(rest) = folded.strip_prefix(prefix) {
-            return digits_then_ht(rest);
+            return suffix_then_ht(rest);
         }
     }
     // No-tilde 8.3 truncation: `__VIDEO_.HTM` (the stem truncated to eight
@@ -210,7 +340,7 @@ fn is_video_host_alias(folded: &str) -> bool {
     bytes.len() > 5
         && bytes[..4].iter().all(|b| b.is_ascii_hexdigit())
         && bytes[4] == b'~'
-        && digits_then_ht(&rest[5..])
+        && suffix_then_ht(&rest[5..])
 }
 
 /// Whether the OPENED handle still denotes the file at `path`. Both sides use
@@ -652,12 +782,35 @@ impl WeVirtualFileSystem {
             // separators and trailing junk written in fullwidth forms
             // (`ＣＯＭ１．txt`, `ＣＯＮ　`), and ASCII-only upper-casing misses
             // non-ASCII letters that Unicode-uppercase to the reserved stems.
-            let seg_folded: String = seg.chars().map(fold_dos_char).collect();
-            let stem = seg_folded.split('.').next().unwrap_or(&seg_folded);
+            // Decomposed dotted I (`i` + U+0307) folds as a sequence — the
+            // per-char DOS fold cannot see it — before the char fold.
+            let seg_decomp = seg.replace("i\u{0307}", "i").replace("I\u{0307}", "I");
+            let seg_folded: String = seg_decomp.chars().map(fold_dos_char).collect();
+            // Trim leading DOS junk (space/tab/dot/comma and Zs spaces,
+            // folded to plain space above) BEFORE splitting at the first
+            // dot: a stem spelled `.COM1.txt` / `,COM1` has its device stem
+            // only after that leading junk comes off — splitting first
+            // yielded an empty stem and let it through.
+            let stem_src = seg_folded.trim_start_matches(|c: char| {
+                matches!(
+                    c,
+                    ' ' | '\t' | '.' | ',' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                        ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+                )
+            });
+            let stem = stem_src.split('.').next().unwrap_or(stem_src);
             // Trim BOTH ends (leading-space stems like ` COM1` normalize to
             // the device name in the layers that strip them): space, tab,
             // dot and comma are all DOS trailing/leading junk here.
-            let stem_upper = stem.trim_matches([' ', '\t', '.', ',']).to_uppercase();
+            let stem_upper = stem
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        ' ' | '\t' | '.' | ',' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                            ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+                    )
+                })
+                .to_uppercase();
             let reserved_device = matches!(
                 stem_upper.as_str(),
                 "CON"
@@ -693,9 +846,27 @@ impl WeVirtualFileSystem {
             if seg_folded == ".."
                 || seg_folded.contains('\0')
                 || seg_folded.contains(':')
+                // Folded separators: folding created a `/` or `\` INSIDE
+                // this segment (fullwidth `／`/`＼`, small-form `﹨`) that
+                // the separator split above never saw. Other layers fold
+                // first and split, so the segment is really two segments
+                // (`a／..／b` is `a/../b`) — reject fail-closed rather
+                // than push a segment carrying a hidden separator.
+                || seg_folded.contains(['/', '\\'])
                 || seg_folded.trim().is_empty()
                 || reserved_device
-                || (seg_folded.len() > 1 && seg_folded.ends_with([' ', '\t', ',', '.']))
+                || (seg_folded.len() > 1
+                    && seg_folded.ends_with([
+                        ' ',
+                        '\t',
+                        ',',
+                        '.',
+                        '\u{00A0}',
+                        '\u{1680}',
+                        '\u{202F}',
+                        '\u{205F}',
+                        '\u{3000}',
+                    ]))
             {
                 return Err(rejected());
             }
@@ -750,6 +921,11 @@ impl WeVirtualFileSystem {
             .split(':')
             .next()
             .unwrap_or(&folded_rel)
+            // Leading DOS junk (comma/dot/space incl. Zs spaces, folded to
+            // plain space by `fold_case`) comes off too: `,__video_host__…`
+            // and `.__video_host__…` spellings are judged as the reserved
+            // name, mirroring the DOS stem leading-trim in sanitize.
+            .trim_start_matches(['.', ',', ' ', '\t'])
             .trim_end_matches(['.', ' ', '\t', ',']);
         let is_reserved_video_host = !rel.contains('/')
             && (reserved_candidate == RESERVED_VIDEO_HOST_PAGE

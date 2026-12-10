@@ -110,6 +110,59 @@ describe('Library downloads', () => {
   });
 });
 
+  it('a FOCUSED downloading→error flip retains focus on the card action (now Retry, never <body>); a focused Dismiss unmounting on the reverse flip recovers to Search', async () => {
+    await openApp();
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    // Negative control first: focus sits on a real control (the All filter)
+    // when the flip lands — recovery must NOT steal it (it only reclaims
+    // focus actually lost to <body>).
+    act(() => {
+      useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'downloading' } } });
+    });
+    const downloading = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const allFilter = screen.getByRole('button', { name: 'All' });
+    allFilter.focus();
+    expect(document.activeElement).toBe(allFilter);
+    await act(async () => {
+      useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'Network died' } } });
+    });
+    expect(within(downloading).getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(document.activeElement).toBe(allFilter);
+    // Focused flip: focus the card's Cancel button while downloading (pinned
+    // precondition, so the assertion cannot pass vacuously from focus never
+    // having been on Cancel), then flip downloading→error. The action
+    // button becomes Retry in the SAME DOM node (React reuses it in place),
+    // so focus is RETAINED on the card's primary action — it must never be
+    // lost to <body>, and the transition effect must not steal it to Search.
+    await act(async () => {
+      useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'downloading' } } });
+    });
+    const cancelBtn = within(downloading).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+    await act(async () => {
+      useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'Network died' } } });
+    });
+    expect(within(downloading).getByRole('button', { name: 'Retry' })).toBeTruthy();
+    expect(within(downloading).queryByRole('button', { name: 'Cancel download: Aurora Peaks' })).toBeNull();
+    expect(document.activeElement).toBe(cancelBtn);
+    expect(cancelBtn.textContent).toBe('Retry');
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).not.toBe(searchBox);
+    // Reverse flip with the SECOND button (Dismiss) focused: Dismiss
+    // genuinely unmounts (downloading renders only Cancel), focus drops to
+    // <body>, and the downloadsById transition effect recovers it to Search.
+    const dismissBtn = within(downloading).getByRole('button', { name: 'Dismiss' }) as HTMLButtonElement;
+    dismissBtn.focus();
+    expect(document.activeElement).toBe(dismissBtn);
+    await act(async () => {
+      useAppStore.setState({ downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'downloading' } } });
+    });
+    expect(within(downloading).getByRole('button', { name: 'Cancel download: Aurora Peaks' })).toBeTruthy();
+    expect(within(downloading).queryByRole('button', { name: 'Dismiss' })).toBeNull();
+    await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
+  });
+
   it('cancels from the Library card optimistically and resets when the backend has no such download', async () => {
     await openApp();
     let releaseCancel!: () => void;

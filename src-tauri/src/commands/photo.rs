@@ -1143,17 +1143,20 @@ pub(crate) async fn rotate_photo_next(
                 && photo_rotation_allowed(&source, monitor_id.is_some(), photo_runtime)
         })
         .collect();
-    let target_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
-    let result = rotate_photo_targets(app, state, targets, false).await;
+    let (result, applied_ids) = rotate_photo_targets(app, state, targets, false).await;
     // Manual bump under the still-held apply locks (see `note_manual_rotation`):
     // a scheduler cloned draw waiting on these locks rechecks the generation
     // only after acquiring them, so it observes this bump and stands down. The
-    // bump covers every monitor sharing the drawn runtime — the drawn targets,
-    // their routed span sources, and siblings routed to the same source —
-    // restricted to the monitors locked above (bumping a monitor whose lock
-    // is not held would race its draw's generation recheck).
-    if manual && result.is_ok() {
-        for id in manual_note_ids(host.as_deref(), &target_ids, &candidate_ids)
+    // bump covers every monitor sharing a drawn runtime — the *applied*
+    // monitors, their routed span sources, and siblings routed to the same
+    // source — restricted to the monitors locked above (bumping a monitor
+    // whose lock is not held would race its draw's generation recheck). It
+    // runs for the applied monitors even when the rotation as a whole
+    // failed (partial failure): those monitors did rotate manually, so
+    // their timers/generations must say so; monitors that applied nothing
+    // are not bumped.
+    if manual && !applied_ids.is_empty() {
+        for id in manual_note_ids(host.as_deref(), &applied_ids, &candidate_ids)
             .into_iter()
             .filter(|id| locked_ids.contains(id))
         {
@@ -1164,15 +1167,63 @@ pub(crate) async fn rotate_photo_next(
 }
 
 /// Only called by `show_photo` while its caller holds this monitor's apply lock.
+/// Also locks the monitor's routed span source (when it is a different
+/// entry): the drawn runtime lives there in span mode, so a concurrent apply
+/// to the source must not land between this draw's re-reads and its show.
+/// The target lock itself is *not* re-acquired (the caller holds it; the
+/// apply mutexes are non-reentrant) — only the routed entry is taken, after
+/// the target, under a bounded wait: an unbounded wait could deadlock
+/// against `lock_photo_action_monitors`' sorted-order acquisition when the
+/// routed id sorts before the target, so a timeout refuses the draw instead
+/// of parking forever. Routing is re-read after locking; if it moved, the
+/// guard is dropped and the new routed entry is locked instead.
 pub(crate) async fn rotate_photo_for_locked_monitor(
     app: &AppHandle,
     state: &PhotoServiceState,
     monitor_id: &str,
     mix_favorites: bool,
 ) -> Result<PhotoItem, String> {
+    let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
+    let mut _routed_apply: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+    if let Some(host) = host.as_ref() {
+        let mut settled = false;
+        for _attempt in 0..4 {
+            let routed = host.route_apply(monitor_id, true);
+            if routed == monitor_id {
+                settled = true;
+                break;
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                crate::commands::monitor::lock_monitor_apply(&routed),
+            )
+            .await
+            {
+                Ok(guard) => {
+                    if host.route_apply(monitor_id, true) == routed {
+                        _routed_apply = Some(guard);
+                        settled = true;
+                        break;
+                    }
+                    // Routing moved while waiting: drop and lock the new entry.
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "display {routed} stayed busy; photo rotation for {monitor_id} skipped"
+                    ));
+                }
+            }
+        }
+        if !settled {
+            return Err(format!(
+                "photo routing for {monitor_id} kept changing; rotation skipped"
+            ));
+        }
+    }
     let live = live_monitor_orientations(app);
     let targets = select_rotation_targets(&live, &HashMap::new(), Some(monitor_id));
-    rotate_photo_targets(app, state, targets, mix_favorites).await
+    let (result, _applied_ids) = rotate_photo_targets(app, state, targets, mix_favorites).await;
+    result
 }
 
 /// Whether a cached row still matches `filter`, mirroring the SQL `filter_clause`
@@ -1211,31 +1262,48 @@ fn photo_rotation_allowed(source: &WallpaperSource, explicit: bool, photo_runtim
         || (explicit && photo_runtime && matches!(source, WallpaperSource::Playlist { .. }))
 }
 
+/// Rotates every target monitor, collecting per-monitor outcomes instead of
+/// aborting on the first failure: a monitor whose pick/decode/show fails
+/// records the first such error and the remaining monitors still rotate,
+/// the status emit and refill below still run, and the caller learns both
+/// the overall result and exactly which monitors applied (for manual-bump
+/// coverage on a partial failure). The overall result is `Ok` when at
+/// least one monitor applied (mirroring the post-show recording-error
+/// pattern), else the first collected failure (or the no-photo message).
 async fn rotate_photo_targets(
     app: &AppHandle,
     state: &PhotoServiceState,
     target_monitors: Vec<(String, bool)>,
     mix_favorites: bool,
-) -> Result<PhotoItem, String> {
+) -> (Result<PhotoItem, String>, Vec<String>) {
     if target_monitors.is_empty() {
-        return Err("No monitor is showing the Photos API source".into());
+        return (
+            Err("No monitor is showing the Photos API source".into()),
+            Vec::new(),
+        );
     }
     let (_, mut base_filter, max_cache_bytes, mut displayed_ids) =
-        state.load_active_filter(None)?;
+        match state.load_active_filter(None) {
+            Ok(loaded) => loaded,
+            Err(err) => return (Err(err), Vec::new()),
+        };
     base_filter.image_width = Some(photo_width_for_displays(app, state));
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
     // Every display draws its own photo; "span" is a presentation mode handled by the renderer
     // (the source display's runtime is stretched), so there is no clone branch here.
     let skip_mismatched: bool = {
         let conn = state.db.lock();
-        get_setting(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION)
-            .map_err(e)?
-            .unwrap_or(true)
+        match get_setting(&conn, SETTING_SKIP_MISMATCHED_ORIENTATION).map_err(e) {
+            Ok(setting) => setting.unwrap_or(true),
+            Err(err) => return (Err(err), Vec::new()),
+        }
     };
     let mut last_applied_item: Option<PhotoItem> = None;
+    let mut applied_monitors: Vec<String> = Vec::new();
     let mut refill_needed = false;
-    // First post-show recording failure, collected instead of aborting the rotation
-    // (see the `post_show` error arm below): reported only when nothing applied.
+    // First per-monitor failure (pick, candidate, show, or post-show
+    // recording — see the sites below), collected instead of aborting the
+    // rotation: reported only when nothing applied.
     let mut first_recording_error: Option<String> = None;
 
     for (mid, is_portrait) in &target_monitors {
@@ -1267,7 +1335,16 @@ async fn rotate_photo_targets(
         // during the refill await above, and picking with the stale pre-refill filter
         // would show photos the user just filtered out.
         let _rotating = state.rotation_mutex.lock().await;
-        let (_, mut active_filter, _, on_screen) = state.load_active_filter(None)?;
+        let (_, mut active_filter, _, on_screen) = match state.load_active_filter(None) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                tracing::warn!("photo rotation for {mid} failed to load its filter: {err}");
+                if first_recording_error.is_none() {
+                    first_recording_error = Some(err);
+                }
+                continue;
+            }
+        };
         active_filter.image_width = base_filter.image_width;
         active_filter.required_orientation = base_filter.required_orientation.clone();
         for id in on_screen {
@@ -1275,7 +1352,17 @@ async fn rotate_photo_targets(
                 displayed_ids.push(id);
             }
         }
-        let mut item = pick_for_rotation(state, &active_filter, &displayed_ids, prefer_favorite)?;
+        let mut item =
+            match pick_for_rotation(state, &active_filter, &displayed_ids, prefer_favorite) {
+                Ok(item) => item,
+                Err(err) => {
+                    tracing::warn!("photo rotation for {mid} failed to pick a photo: {err}");
+                    if first_recording_error.is_none() {
+                        first_recording_error = Some(err);
+                    }
+                    continue;
+                }
+            };
 
         let mut attempts = 0;
         while let Some(chosen) = item.take() {
@@ -1289,7 +1376,16 @@ async fn rotate_photo_targets(
                     displayed_ids.push(chosen.id.clone());
                     attempts += 1;
                     if attempts < MAX_DECODE_ATTEMPTS {
-                        item = state.rotation_candidate(&active_filter, &displayed_ids, false)?;
+                        item = match state.rotation_candidate(&active_filter, &displayed_ids, false)
+                        {
+                            Ok(candidate) => candidate,
+                            Err(err) => {
+                                if first_recording_error.is_none() {
+                                    first_recording_error = Some(err);
+                                }
+                                break;
+                            }
+                        };
                     }
                     continue;
                 }
@@ -1302,30 +1398,50 @@ async fn rotate_photo_targets(
                 // history/assignment are recorded only after the photo actually shows
                 // (below), so a failed show never enters history.
                 let eligible = {
-                    let conn = state.db.lock();
-                    let (_, mut post_filter, _) =
-                        truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
-                    post_filter.image_width = active_filter.image_width;
-                    post_filter.required_orientation = active_filter.required_orientation.clone();
-                    active_filter = post_filter;
-                    let blacklisted: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
-                            rusqlite::params![chosen.id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(false);
-                    get_cached_photo(&conn, &chosen.id)
-                        .map_err(e)?
-                        .is_some_and(|row| {
-                            row.file_present && cached_row_matches_filter(&row, &active_filter)
-                        })
-                        && !blacklisted
-                        && !current_photo_by_monitor(&conn, &state.app_data_dir)
+                    let checked: Result<bool, String> = (|| {
+                        let conn = state.db.lock();
+                        let (_, mut post_filter, _) =
+                            truongpaper_photo_api::load_active_filter(&conn, None).map_err(e)?;
+                        post_filter.image_width = active_filter.image_width;
+                        post_filter.required_orientation =
+                            active_filter.required_orientation.clone();
+                        active_filter = post_filter;
+                        let blacklisted: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                                rusqlite::params![chosen.id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false);
+                        Ok(get_cached_photo(&conn, &chosen.id)
                             .map_err(e)?
-                            .values()
-                            .flatten()
-                            .any(|shown| shown.id == chosen.id)
+                            .is_some_and(|row| {
+                                row.file_present && cached_row_matches_filter(&row, &active_filter)
+                            })
+                            && !blacklisted
+                            && !current_photo_by_monitor(&conn, &state.app_data_dir)
+                                .map_err(e)?
+                                .values()
+                                .flatten()
+                                .any(|shown| shown.id == chosen.id))
+                    })();
+                    match checked {
+                        Ok(eligible) => eligible,
+                        Err(err) => {
+                            // A revalidation DB failure reads as ineligible
+                            // for this candidate (collected like the other
+                            // per-monitor failures) instead of aborting the
+                            // monitors that already applied.
+                            tracing::warn!(
+                                "photo {} could not be revalidated for {mid}: {err}",
+                                chosen.id
+                            );
+                            if first_recording_error.is_none() {
+                                first_recording_error = Some(err);
+                            }
+                            false
+                        }
+                    }
                 };
                 if !eligible {
                     tracing::warn!(
@@ -1335,7 +1451,16 @@ async fn rotate_photo_targets(
                     displayed_ids.push(chosen.id.clone());
                     attempts += 1;
                     if attempts < MAX_DECODE_ATTEMPTS {
-                        item = state.rotation_candidate(&active_filter, &displayed_ids, false)?;
+                        item = match state.rotation_candidate(&active_filter, &displayed_ids, false)
+                        {
+                            Ok(candidate) => candidate,
+                            Err(err) => {
+                                if first_recording_error.is_none() {
+                                    first_recording_error = Some(err);
+                                }
+                                break;
+                            }
+                        };
                     }
                     continue;
                 }
@@ -1345,7 +1470,18 @@ async fn rotate_photo_targets(
             // can undo this show instead of leaving the photo on screen unrecorded.
             let previous_runtime = routed_previous_runtime(app, mid);
             let chosen_path = PathBuf::from(&chosen.file_path);
-            state.show_prepared(app, mid, &chosen, decoded)?;
+            if let Err(err) = state.show_prepared(app, mid, &chosen, decoded) {
+                // Show failure on this monitor: collect it and move on to
+                // the remaining monitors (status emit, refill and the
+                // caller's manual bump for the monitors that did apply
+                // still run) instead of aborting the whole rotation.
+                tracing::warn!("photo {} failed to show on {mid}: {err}", chosen.id);
+                if first_recording_error.is_none() {
+                    first_recording_error = Some(err);
+                }
+                displayed_ids.push(chosen.id.clone());
+                break;
+            }
             let post_show: Result<bool, String> = (|| {
                 // Record under one lock, re-checking eligibility at commit time (the show
                 // took time): a photo blacklisted/evicted/filtered out — or assigned to
@@ -1429,11 +1565,20 @@ async fn rotate_photo_targets(
                 displayed_ids.push(chosen.id.clone());
                 attempts += 1;
                 if attempts < MAX_DECODE_ATTEMPTS {
-                    item = state.rotation_candidate(&active_filter, &displayed_ids, false)?;
+                    item = match state.rotation_candidate(&active_filter, &displayed_ids, false) {
+                        Ok(candidate) => candidate,
+                        Err(err) => {
+                            if first_recording_error.is_none() {
+                                first_recording_error = Some(err);
+                            }
+                            break;
+                        }
+                    };
                 }
                 continue;
             }
             displayed_ids.push(chosen.id.clone());
+            applied_monitors.push(mid.clone());
             last_applied_item = Some(chosen);
         }
         refill_needed |= needs_deck_refill(
@@ -1457,10 +1602,11 @@ async fn rotate_photo_targets(
         });
     }
 
-    match last_applied_item {
+    let result = match last_applied_item {
         Some(item) => Ok(item),
         None => Err(first_recording_error.unwrap_or_else(no_other_photo_ready)),
-    }
+    };
+    (result, applied_monitors)
 }
 
 fn no_other_photo_ready() -> String {
@@ -1737,11 +1883,13 @@ fn show_photos_on_empty_displays(app: &AppHandle) {
     // `empty_photo_displays` reports *host-entry* ids: in span mode the empty
     // photo runtime lives on the routed span source's entry, so the entry id
     // is the span source, not the logical display(s) left empty. The scheduler
-    // tracks logical monitors, so note every logical monitor whose drawn
-    // runtime is that empty routed entry (itself routed there and not pinned
-    // to a per-display window), never the routed entry id as if it were the
-    // disconnected display. An unrouted empty entry is its own logical
-    // monitor, so it is noted as itself through the same mapping.
+    // tracks logical monitors, so note one logical monitor per empty routed
+    // entry — the first (in candidate order) whose drawn runtime is that
+    // entry and which is not pinned to a per-display window — never the
+    // routed entry id as if it were the disconnected display, and never
+    // every sibling sharing the entry (they share one drawn runtime, so one
+    // recovery note/draw covers them). An unrouted empty entry is its own
+    // logical monitor, so it is noted as itself through the same mapping.
     let empty_entries = empty_photo_displays(app);
     if empty_entries.is_empty() {
         return;
@@ -1758,8 +1906,10 @@ fn show_photos_on_empty_displays(app: &AppHandle) {
             candidates.push(id);
         }
     }
+    let mut noted_entries: Vec<String> = Vec::new();
     for logical_id in candidates {
-        if !empty_entries.contains(&state.host.route_apply(&logical_id, true)) {
+        let routed = state.host.route_apply(&logical_id, true);
+        if !empty_entries.contains(&routed) || noted_entries.contains(&routed) {
             continue;
         }
         let pinned = state
@@ -1768,6 +1918,7 @@ fn show_photos_on_empty_displays(app: &AppHandle) {
             .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
         if !pinned {
             crate::scheduler::note_monitor_disconnected(&logical_id);
+            noted_entries.push(routed);
         }
     }
 }
@@ -2130,6 +2281,23 @@ pub async fn photo_apply_favorite(
             }
         }
     };
+    // Pinned-target check before the source commit (mirroring the rotation
+    // filter in `rotate_photo_next`): a target showing its own
+    // Web/Video/Application runtime draws that per-display runtime whatever
+    // the routed source would show, so committing PhotoApi here and then
+    // showing the favorite would clobber the pinned wallpaper instead of
+    // drawing on the target. Checked under the still-held apply locks,
+    // immediately before the commit that persists PhotoApi.
+    let target_pinned = runtime
+        .host
+        .monitor(&monitor_id)
+        .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
+    if target_pinned {
+        return Err(format!(
+            "Display {monitor_id} is showing a Web, video or application wallpaper; \
+             switch it to Photos before applying a favorite"
+        ));
+    }
     {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(e)?;
@@ -2322,16 +2490,31 @@ pub async fn photo_blacklist_and_skip(
                 // The clear below installs via `set_runtime(&mid, Photo{None})`,
                 // which routes span-eligible runtimes to the span source: guard on
                 // that routed entry, not the target's, which a spanned apply never
-                // touches — and hold the *routed* entry's apply lock (in sorted
-                // order with the target's) across the check + clear, so an apply
-                // to the span source cannot land between them and be clobbered.
-                // Routing is re-read under both locks; if it moved since the
+                // touches — and hold the target's, the *routed* entry's and every
+                // sibling sharing that routed entry's apply locks (via
+                // `lock_photo_action_monitors`, sorted/re-snapshotted) across the
+                // check + clear, so an apply to the span source or a sibling's
+                // scheduled draw cannot land between them and be clobbered.
+                // Routing is re-read under the locks; if it moved since the
                 // candidate was computed, drop the guards and retry with the
                 // new routed entry.
                 loop {
                     let routed_candidate = app_state.host.route_apply(&mid, true);
-                    let _apply =
-                        lock_monitor_applies([mid.as_str(), routed_candidate.as_str()]).await;
+                    let mut candidates: Vec<String> = live_monitor_orientations(&app)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    for (id, _) in app_state.host.monitors_snapshot() {
+                        if !candidates.contains(&id) {
+                            candidates.push(id);
+                        }
+                    }
+                    let (_locked_ids, _apply) = lock_photo_action_monitors(
+                        Some(&*app_state.host),
+                        std::slice::from_ref(&mid),
+                        &candidates,
+                    )
+                    .await;
                     let routed = app_state.host.route_apply(&mid, true);
                     if routed != routed_candidate {
                         continue;
@@ -2354,6 +2537,17 @@ pub async fn photo_blacklist_and_skip(
                             crate::models::UniversalAdjustments::default(),
                             false,
                         );
+                        // Accent for the empty install: the accent API takes
+                        // a `&Path` (no `None`-path variant), so the
+                        // `photo_installed` equivalent for `Photo { None }`
+                        // is an empty path with no decoded image — it still
+                        // bumps `PHOTO_SEQ` unconditionally at install time
+                        // (so any refresh pair straddling this clear re-reads
+                        // and no color decoded from the blacklisted photo can
+                        // land over the empty display) and claims no photo
+                        // color. Without it, a queued broadcast from the
+                        // blacklisted photo could land after the clear.
+                        crate::accent::photo_installed(&app, &mid, Path::new(""), None);
                         retry_empty_displays_later(&app);
                     }
                     break;

@@ -574,8 +574,12 @@ fn descendants_from_map(
 /// `children` only under its *current* parent would otherwise be killed on a stale
 /// parent link after pid reuse.
 #[cfg(windows)]
-fn sidecar_descendant_pids(root: u32, force_fresh: bool) -> Vec<DescendantPid> {
-    windows_descendant_snapshot(root, force_fresh)
+fn sidecar_descendant_pids(
+    root: u32,
+    force_fresh: bool,
+    spawn_stamp: Option<String>,
+) -> Vec<DescendantPid> {
+    windows_descendant_snapshot(root, force_fresh, spawn_stamp)
 }
 
 /// Bounded CIM listing: spawns PowerShell with a hard timeout (a hung CIM/WMI call
@@ -661,7 +665,11 @@ fn windows_process_rows() -> Vec<(u32, u32, String)> {
 /// so both facts come from a single atomic query instead of two listings
 /// that can disagree across a pid recycle.
 #[cfg(windows)]
-fn windows_descendants_from_rows(root: u32, rows: &[(u32, u32, String)]) -> Vec<DescendantPid> {
+fn windows_descendants_from_rows(
+    root: u32,
+    rows: &[(u32, u32, String)],
+    spawn_stamp: Option<&str>,
+) -> Vec<DescendantPid> {
     let stamps: std::collections::HashMap<u32, String> = rows
         .iter()
         .map(|(pid, _, created)| (*pid, created.clone()))
@@ -674,27 +682,32 @@ fn windows_descendants_from_rows(root: u32, rows: &[(u32, u32, String)]) -> Vec<
     // Creation check: only processes created at/after the leader can be its
     // descendants (guards against pid reuse between spawn and snapshot).
     // `CreationDate` strings are round-trip formatted, so lexical order is
-    // chronological order.
+    // chronological order. The bound is the SPAWN STAMP when known (the
+    // leader's own creation as captured at spawn), never a bound derived
+    // from the candidates themselves.
+    let known_spawn_stamp = spawn_stamp.filter(|s| !s.is_empty());
     let lower_bound: Option<String> = match &leader_created {
-        Some(created) => Some(created.clone()),
+        Some(created) => Some(
+            known_spawn_stamp
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| created.clone()),
+        ),
         None => {
-            // Leader absent from this snapshot (already exited): the
-            // snapshot-time lower bound is the earliest creation among the
-            // descendants reachable through the unfiltered parent map —
-            // anything claiming descent but created before ALL of them is
-            // not part of this tree. (Kill-time stamp re-verification in
-            // `kill_process_group` is the hard pid-reuse guard; this bound
-            // only prunes the candidate set shape.)
-            let mut unfiltered: std::collections::HashMap<u32, Vec<u32>> =
-                std::collections::HashMap::new();
-            for (pid, parent, _) in rows {
-                unfiltered.entry(*parent).or_default().push(*pid);
+            // Leader absent from this snapshot (already exited): candidates
+            // must have been created at/after the SPAWN stamp. (The old
+            // bound — the earliest creation among the candidates reachable
+            // through the unfiltered parent map — was tautological: every
+            // reachable candidate is at/after its own minimum, so it pruned
+            // nothing and a recycled root pid's new tree passed it.) With
+            // NO known spawn stamp, a fresh absent-leader snapshot proves
+            // nothing about descent: return no candidates — only the
+            // parent-chain-verified descendants already accumulated from
+            // pre-reap snapshots (the callers' accumulated sets, killed
+            // with per-pid stamp re-verification) may be used then.
+            match known_spawn_stamp {
+                Some(stamp) => Some(stamp.to_string()),
+                None => return Vec::new(),
             }
-            descendants_from_map(root, &unfiltered, &stamps)
-                .into_iter()
-                .map(|(_, created)| created)
-                .filter(|c| !c.is_empty())
-                .min()
         }
     };
     for (pid, parent, created) in rows {
@@ -713,38 +726,53 @@ fn windows_descendants_from_rows(root: u32, rows: &[(u32, u32, String)]) -> Vec<
 /// the pair). On non-Windows the snapshot is the platform walk and the
 /// root-absent proof is unavailable (`false`).
 #[cfg(windows)]
-fn descendant_snapshot_with_root_absent(root: u32) -> (Vec<DescendantPid>, bool) {
+fn descendant_snapshot_with_root_absent(
+    root: u32,
+    spawn_stamp: Option<String>,
+) -> (Vec<DescendantPid>, bool) {
     let rows = windows_process_rows();
     let root_absent = !rows.is_empty() && rows.iter().all(|(p, _, _)| *p != root);
-    let snapshot = windows_descendants_from_rows(root, &rows);
+    let snapshot = windows_descendants_from_rows(root, &rows, spawn_stamp.as_deref());
     (snapshot, root_absent)
 }
 
 #[cfg(all(not(windows), any(unix, windows)))]
-fn descendant_snapshot_with_root_absent(root: u32) -> (Vec<DescendantPid>, bool) {
-    (descendant_snapshot(root, false), false)
+fn descendant_snapshot_with_root_absent(
+    root: u32,
+    spawn_stamp: Option<String>,
+) -> (Vec<DescendantPid>, bool) {
+    (descendant_snapshot(root, false, spawn_stamp), false)
 }
 
 /// Windows descendant snapshot, cached per root for a couple of seconds (a CIM spawn
 /// is hundreds of ms; the kill paths call this repeatedly). `force` bypasses the cache
 /// for the post-kill re-snapshot that catches descendants spawned after the first one.
 #[cfg(windows)]
-fn windows_descendant_snapshot(root: u32, force: bool) -> Vec<DescendantPid> {
-    static CACHE: std::sync::Mutex<Option<(u32, Instant, Vec<DescendantPid>)>> =
+fn windows_descendant_snapshot(
+    root: u32,
+    force: bool,
+    spawn_stamp: Option<String>,
+) -> Vec<DescendantPid> {
+    // The cache key includes the spawn stamp: the creation bound (and, for
+    // an absent leader, whether any candidate may be returned at all)
+    // depends on it, so a snapshot taken under a different stamp must not
+    // be served for this one.
+    static CACHE: std::sync::Mutex<Option<(u32, Option<String>, Instant, Vec<DescendantPid>)>> =
         std::sync::Mutex::new(None);
     const TTL: Duration = Duration::from_secs(2);
     if !force {
         if let Ok(guard) = CACHE.lock() {
-            if let Some((cached_root, at, descendants)) = guard.as_ref() {
-                if *cached_root == root && at.elapsed() < TTL {
+            if let Some((cached_root, cached_stamp, at, descendants)) = guard.as_ref() {
+                if *cached_root == root && cached_stamp == &spawn_stamp && at.elapsed() < TTL {
                     return descendants.clone();
                 }
             }
         }
     }
-    let descendants = windows_descendants_from_rows(root, &windows_process_rows());
+    let descendants =
+        windows_descendants_from_rows(root, &windows_process_rows(), spawn_stamp.as_deref());
     if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((root, Instant::now(), descendants.clone()));
+        *guard = Some((root, spawn_stamp, Instant::now(), descendants.clone()));
     }
     descendants
 }
@@ -1084,11 +1112,16 @@ fn unix_group_members(_pgid: u32) -> Vec<DescendantPid> {
 /// orphans reparent to init the moment the leader is reaped and their parent link
 /// to it is lost).
 #[cfg(any(unix, windows))]
-fn descendant_snapshot(root: u32, force_fresh: bool) -> Vec<DescendantPid> {
+fn descendant_snapshot(
+    root: u32,
+    force_fresh: bool,
+    spawn_stamp: Option<String>,
+) -> Vec<DescendantPid> {
     let _ = force_fresh; // Unix snapshots are never cached; only Windows uses it.
+    let _ = &spawn_stamp; // Unix walks ignore the stamp bound (parent links).
     #[cfg(windows)]
     {
-        sidecar_descendant_pids(root, force_fresh)
+        sidecar_descendant_pids(root, force_fresh, spawn_stamp)
     }
     #[cfg(unix)]
     {
@@ -1139,7 +1172,14 @@ fn kill_process_group(
         // creation stamp still matches the spawn stamp. (Kill-time stamp
         // re-verification below still applies to every candidate either way.)
         let root = pid.or(pgid);
-        let caller_verified_root = pgid.is_some() && pid == pgid;
+        // A PRESENT spawn stamp that does not match is never bypassed by
+        // caller verification (`pid == pgid`): caller identity stands in
+        // only when NO stamp is on record (the spawn-window case). With a
+        // stamp on record, a mismatch means the pid was recycled/gone —
+        // trusting the caller's capture-time identity would kill the new
+        // owner's tree on every path that checks it.
+        let stamp_present = leader_stamp.is_some_and(|s| !s.is_empty());
+        let caller_verified_root = pgid.is_some() && pid == pgid && !stamp_present;
         let leader_verified_root = root.is_some_and(|root| {
             leader_stamp.is_some_and(|stamp| leader_stamp_matches(root, stamp))
         });
@@ -1166,7 +1206,11 @@ fn kill_process_group(
                         .iter()
                         .any(|(d, s)| d == mpid && !s.is_empty() && s == mstamp)
             });
-            let caller_verified = pid == Some(group);
+            // Caller verification must not bypass a present-but-mismatched
+            // spawn stamp here either (see `caller_verified_root` above):
+            // with a stamp on record the group kill needs the stamp match
+            // (leader or member proof), never capture-time identity alone.
+            let caller_verified = pid == Some(group) && !stamp_present;
             if leader_verified || member_verified || caller_verified {
                 if Instant::now() >= deadline {
                     tracing::warn!(
@@ -1318,7 +1362,11 @@ fn kill_process_group(
             // fresh (cache bypassed): the 2-second cache can omit grandchildren
             // spawned just before the kill.
             let root_trusted = target.is_some_and(|t| {
-                (pid == Some(t) && pgid == Some(t))
+                // Caller verification must not bypass a present-mismatched
+                // spawn stamp (mirrors the Unix gate): it stands in only
+                // when no stamp is on record.
+                ((pid == Some(t) && pgid == Some(t))
+                    && leader_stamp.is_none_or(|stamp| stamp.is_empty()))
                     || leader_stamp.is_some_and(|stamp| {
                         !stamp.is_empty() && fresh_stamps.get(&t).map(|s| s.as_str()) == Some(stamp)
                     })
@@ -1332,7 +1380,11 @@ fn kill_process_group(
                     );
                 } else if root_trusted {
                     if let Some(target) = target {
-                        for (d, stamp) in windows_descendant_snapshot(target, true) {
+                        for (d, stamp) in windows_descendant_snapshot(
+                            target,
+                            true,
+                            leader_stamp.map(|s| s.to_string()),
+                        ) {
                             if !stamp.is_empty() && fresh_stamps.get(&d) == Some(&stamp) {
                                 upsert_descendant(&mut known, d, stamp);
                             }
@@ -1471,12 +1523,19 @@ fn kill_process_group(
                 match (target, leader_stamp.filter(|s| !s.is_empty())) {
                     (Some(t), Some(stamp)) if !over_budget() => {
                         let rows = windows_process_rows();
-                        let trusted_now = match rows.iter().find(|(p, _, _)| *p == t) {
-                            Some((_, _, created)) => created == stamp,
-                            None => !rows.is_empty(),
-                        };
-                        if trusted_now && root_trusted {
-                            windows_descendants_from_rows(t, &rows)
+                        let found = rows.iter().find(|(p, _, _)| *p == t);
+                        let root_absent_proof = found.is_none() && !rows.is_empty();
+                        let root_present_match =
+                            matches!(found, Some((_, _, created)) if created == stamp);
+                        // Either suffices: entry-time trust PLUS a present
+                        // stamp match in this listing, OR the root-absent
+                        // proof from THIS SAME listing (the killed leader is
+                        // gone entirely; a recycled pid would be present as
+                        // the new process) — the entry-time requirement is
+                        // dropped when the absent proof comes from the same
+                        // listing the candidates are taken from.
+                        if (root_present_match && root_trusted) || root_absent_proof {
+                            windows_descendants_from_rows(t, &rows, Some(stamp))
                         } else {
                             Vec::new()
                         }
@@ -1542,7 +1601,7 @@ async fn kill_process_group_async(
     leader_stamp: Option<String>,
 ) {
     let deadline = Instant::now() + KILL_BUDGET;
-    let mut task = tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         kill_process_group(
             pgid,
             pid,
@@ -1551,18 +1610,36 @@ async fn kill_process_group_async(
             deadline,
         )
     });
-    match tokio::time::timeout(KILL_BUDGET + KILL_ASYNC_GRACE, &mut task).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => tracing::warn!("sidecar tree kill task failed: {err}"),
+    // Register the kill as pending AT SPAWN (not only on the timeout
+    // branch below): a lightweight tracker task owns the blocking handle
+    // and forwards its result over a oneshot, and the tracker's JoinHandle
+    // is registered immediately. If THIS call's future is cancelled (abort)
+    // or times out, the tracker — and with it the blocking kill — survives
+    // detached but registered, so the next run's `await_pending_kills`
+    // (which drains repeatedly, picking up registrations made while it
+    // runs) still awaits it instead of losing the handle. Cancellation of
+    // the tracker itself is not possible from here (nobody holds its
+    // handle to abort it; the pending vec only awaits it).
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<(), tokio::task::JoinError>>();
+    let tracker = tokio::spawn(async move {
+        let result = task.await;
+        let _ = done_tx.send(result);
+    });
+    register_pending_kill(tracker);
+    match tokio::time::timeout(KILL_BUDGET + KILL_ASYNC_GRACE, done_rx).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => tracing::warn!("sidecar tree kill task failed: {err}"),
+        Ok(Err(_)) => {
+            tracing::warn!("sidecar tree kill tracker closed without a result")
+        }
         Err(_) => {
-            // Explicit kills are tracked too: register the still-running task so
-            // the NEXT run awaits it (bounded) instead of losing the handle when
-            // this call times out and returns. Its internal shared deadline has
-            // already stopped further kills, so it can only be finishing up.
+            // The blocking kill was registered pending at spawn above, so
+            // the NEXT run awaits it (bounded) even though this call returns
+            // now. Its internal shared deadline has already stopped further
+            // kills, so it can only be finishing up.
             tracing::warn!(
                 "sidecar tree kill exceeded its time budget; kill task registered pending for the next run"
             );
-            register_pending_kill(task);
         }
     }
 }
@@ -1657,20 +1734,31 @@ impl Drop for KillOnAbort {
             let leader_stamp = self.leader_stamp.clone();
             let deadline = Instant::now() + KILL_BUDGET;
             let verified_kill = move || {
-                // Pass the captured leader pid through even when its stamp could
-                // not be verified (spawn-window abort before stamp capture, or a
-                // stamp mismatch): an armed guard implies the leader is our
-                // UNREAPED child (every reap path disarms first), so its pid
-                // cannot have been recycled yet — that is the caller-verified
-                // identity `kill_process_group` gates on. The stamp still gates
-                // the dangerous parts inside: Unix group/fallback kills re-verify
-                // it (or the member/caller checks), Windows root `/T` requires
-                // it, and every descendant kill is stamp-verified per pid. The
-                // old `(None, None)` downgrade killed NOTHING on Windows (the
-                // whole branch keyed off the root target) and leaked the Unix
-                // leader/group in the spawn window.
+                // Re-verify at EXECUTION time (inside this blocking task,
+                // not at Drop/capture time): the task may run queued, after
+                // the leader exited and was reaped and its pid recycled, so
+                // the capture-time "armed ⇒ unreaped" assumption is stale by
+                // execution. When a spawn stamp is on record, the captured
+                // pid is passed as caller-verified ONLY if it still carries
+                // that stamp right now; on mismatch the leader identity is
+                // dropped entirely (accumulated descendants still kill
+                // per-pid under their own stamp re-verification inside).
+                // With NO stamp on record (spawn-window abort), the armed
+                // guard's unreaped-child identity is the only proof
+                // available and is passed through, gated inside by the
+                // member/stamp checks of `kill_process_group`.
                 let (pgid, pid) = match captured_pgid {
-                    Some(leader) => (Some(leader), Some(leader)),
+                    Some(leader) => {
+                        let stamp_still_matches = leader_stamp
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|stamp| leader_stamp_matches(leader, stamp));
+                        if stamp_still_matches {
+                            (Some(leader), Some(leader))
+                        } else {
+                            (None, None)
+                        }
+                    }
                     None => (None, None),
                 };
                 kill_process_group(pgid, pid, &descendants, leader_stamp.as_deref(), deadline)
@@ -1726,8 +1814,9 @@ where
     // the pin keeps the streams/wait futures valid across ticks.
     #[cfg(any(unix, windows))]
     if let Some(root) = root_pid {
+        let spawn_stamp = abort_guard.leader_stamp.clone();
         if let Ok(snapshot) =
-            tokio::task::spawn_blocking(move || descendant_snapshot(root, false)).await
+            tokio::task::spawn_blocking(move || descendant_snapshot(root, false, spawn_stamp)).await
         {
             for (pid, stamp) in snapshot {
                 upsert_descendant(&mut abort_guard.descendants, pid, stamp);
@@ -1749,8 +1838,11 @@ where
                 // cannot have been recycled) until the caller disarms it.
                 #[cfg(any(unix, windows))]
                 if let Some(root) = root_pid {
-                    if let Ok(snapshot) =
-                        tokio::task::spawn_blocking(move || descendant_snapshot(root, false)).await
+                    let spawn_stamp = abort_guard.leader_stamp.clone();
+                    if let Ok(snapshot) = tokio::task::spawn_blocking(move || {
+                        descendant_snapshot(root, false, spawn_stamp)
+                    })
+                    .await
                     {
                         for (pid, stamp) in snapshot {
                             upsert_descendant(&mut abort_guard.descendants, pid, stamp);
@@ -1769,8 +1861,9 @@ where
                 // grandchild spawned just before the leader exited.
                 #[cfg(any(unix, windows))]
                 if let Some(root) = root_pid {
+                    let spawn_stamp = abort_guard.leader_stamp.clone();
                     if let Ok(snapshot) = tokio::task::spawn_blocking(move || {
-                        descendant_snapshot(root, true)
+                        descendant_snapshot(root, true, spawn_stamp)
                     })
                     .await
                     {
@@ -1800,9 +1893,10 @@ where
                         // pairs can reappear and this is a no-op there).
                         #[cfg(any(unix, windows))]
                         if let Some(root) = root_pid {
+                            let spawn_stamp = abort_guard.leader_stamp.clone();
                             if let Ok((snapshot, root_absent)) =
                                 tokio::task::spawn_blocking(move || {
-                                    descendant_snapshot_with_root_absent(root)
+                                    descendant_snapshot_with_root_absent(root, spawn_stamp)
                                 })
                                 .await
                             {
@@ -1871,8 +1965,9 @@ where
                                         // facts atomically (snapshot +
                                         // root-absent from the same CIM
                                         // rows on Windows).
+                                        let spawn_stamp = abort_guard.leader_stamp.clone();
                                         let proof = tokio::task::spawn_blocking(move || {
-                                            descendant_snapshot_with_root_absent(root)
+                                            descendant_snapshot_with_root_absent(root, spawn_stamp)
                                         })
                                         .await;
                                         if let Ok((snapshot, root_absent)) = proof {
@@ -2120,8 +2215,11 @@ pub async fn run_depot_downloader_sidecar(
             let mut union = abort_guard.descendants.clone();
             #[cfg(any(unix, windows))]
             if let Some(root) = pgid {
-                if let Ok(snapshot) =
-                    tokio::task::spawn_blocking(move || descendant_snapshot(root, false)).await
+                let spawn_stamp = abort_guard.leader_stamp.clone();
+                if let Ok(snapshot) = tokio::task::spawn_blocking(move || {
+                    descendant_snapshot(root, false, spawn_stamp)
+                })
+                .await
                 {
                     for (pid, stamp) in snapshot {
                         upsert_descendant(&mut union, pid, stamp);

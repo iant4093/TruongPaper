@@ -177,6 +177,14 @@ const useStaleGuestById = (): ReadonlyMap<string, GuestAvailability> =>
  *  probe settled, unmount/episode-end clears it (the store entry, published
  *  by a settled current probe, recaptures it on a genuine reopen). */
 const probeInFlightCounts = new Map<string, number>();
+/** Latest probe per workshop id + whether it has settled. The settled flag
+ *  (not the in-flight count) gates superseded probes' stale-display writes:
+ *  a superseded answer may update the displayed stale only while the
+ *  LATEST probe is still unsettled — once the latest settled (published,
+ *  or failure-restored its retained stale), a late superseded answer must
+ *  never overwrite that verdict, even in the window before the latest
+ *  probe's finally decrements the in-flight count. */
+const latestProbeByWorkshop = new Map<string, { token: number; settled: boolean }>();
 
 /** Cancelling marks clear on a downloading→finished transition derived from
  *  the app store itself (module subscriber), not from a per-instance
@@ -307,6 +315,7 @@ export const WorkshopPreviewModal: React.FC = () => {
     if (!preview) return;
     const workshopId = preview.workshopId;
     const probeToken = nextAttemptToken(workshopId, 'probe');
+    latestProbeByWorkshop.set(workshopId, { token: probeToken, settled: false });
     const captured = useAppStore.getState().guestAvailability[workshopId];
     // The stale status this probe retains on screen while it runs (also the
     // restore point if this probe fails after a superseded probe updated
@@ -338,19 +347,23 @@ export const WorkshopPreviewModal: React.FC = () => {
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
           useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, ...result } }));
-        } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId
-          && (probeInFlightCounts.get(workshopId) ?? 0) > 1) {
-          // Superseded by a recheck of the SAME item (close/reopen) whose probe
-          // is STILL in flight: its answer may update the displayed stale status
-          // while the current probe runs (so the button reads Checking…, not the
-          // seed label), but it must never publish into the store over the
-          // current probe's answer — and once the current probe has settled
-          // (success or failure-restored stale), a late superseded answer must
-          // not overwrite the displayed stale at all (in-flight count back to
-          // just this probe). A current-probe failure restores the retained
-          // stale below.
-          const status = result[workshopId];
-          if (status) setStaleGuestEntry(workshopId, status);
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest?.token === probeToken) latest.settled = true;
+        } else if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
+          // Superseded by a recheck of the SAME item (close/reopen): its
+          // answer may update the displayed stale status ONLY while the
+          // latest probe is still unsettled (so the button reads
+          // Checking…, not the seed label), but it must never publish into
+          // the store over the current probe's answer — and once the
+          // latest probe has settled (success or failure-restored stale),
+          // a late superseded answer must not overwrite the displayed
+          // stale at all. Gated on the latest probe's settled flag, not
+          // the in-flight count (which lags the settle by a finally).
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest && latest.token !== probeToken && !latest.settled) {
+            const status = result[workshopId];
+            if (status) setStaleGuestEntry(workshopId, status);
+          }
         }
       } catch {
         // The badge is a hint only; a failed check leaves the item unmarked.
@@ -359,11 +372,15 @@ export const WorkshopPreviewModal: React.FC = () => {
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
           setStaleGuestEntry(workshopId, retainedStale?.status ?? null);
+          const latest = latestProbeByWorkshop.get(workshopId);
+          if (latest?.token === probeToken) latest.settled = true;
         }
       }
     })()
       // Settling is the probe's end signal either way (failures included).
       .finally(() => {
+        const latest = latestProbeByWorkshop.get(workshopId);
+        if (latest?.token === probeToken) latest.settled = true;
         const remaining = (probeInFlightCounts.get(workshopId) ?? 1) - 1;
         if (remaining > 0) probeInFlightCounts.set(workshopId, remaining); else probeInFlightCounts.delete(workshopId);
         if (isCurrentAttempt(workshopId, 'probe', probeToken)
@@ -400,15 +417,15 @@ export const WorkshopPreviewModal: React.FC = () => {
     const stillCurrent = () => isCurrentAttempt(cancellingFor, 'cancel', attempt)
       && useAppStore.getState().inspectedWorkshop?.workshopId === cancellingFor;
     setCancellingEntry(cancellingFor, true);
+    // The Cancelling mark clears ONLY on the downloading→finished
+    // transition (module subscriber above) — not on this RPC acking
+    // `found`: the download is still running until that transition lands,
+    // and clearing on ack would re-enable Cancel mid-cancel. The ack path
+    // clears only when nothing was found to cancel; a rejection clears
+    // because no cancel is in flight any more.
     cancelDownload(cancellingFor)
       .then((found) => { if (!stillCurrent()) return; if (!found) { setCancellingEntry(cancellingFor, false); toast.info('That download is not running yet. Try again in a moment.'); } })
-      .catch((e) => { if (!stillCurrent()) return; setCancellingEntry(cancellingFor, false); toast.error(e, 'Could not cancel the download'); })
-      // A token-suppressed settle still clears the shared entry in finally,
-      // guarded against a newer attempt: the episode-keyed registry holds
-      // no newer token for this id (0 after an episode bump with no new
-      // attempt, or this attempt itself), so clearing cannot erase a
-      // newer attempt's mark.
-      .finally(() => { if (attemptsFor(cancellingFor).cancel <= attempt) setCancellingEntry(cancellingFor, false); });
+      .catch((e) => { if (!stillCurrent()) return; setCancellingEntry(cancellingFor, false); toast.error(e, 'Could not cancel the download'); });
   };
   const startDownload = async (source: WorkshopDownloadSource) => {
     if (!preview || startingSnapshot.has(preview.workshopId)) return;

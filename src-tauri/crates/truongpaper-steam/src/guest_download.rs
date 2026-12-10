@@ -707,16 +707,50 @@ fn cd_extra_fields_valid(extra: &[u8], header: &[u8; 46]) -> bool {
     let mut i = 0usize;
     while i < extra.len() {
         let remaining = extra.len() - i;
-        if remaining == 1 {
-            break;
-        }
-        let id = u16::from_le_bytes([extra[i], extra[i + 1]]);
-        if remaining == 2 {
+        if remaining < 4 {
+            // Trailing remainder too short for a subfield header: a single
+            // padding byte is tolerated (as zip tolerates it), and a
+            // trailing UNKNOWN id with a truncated length is tolerated too,
+            // but a KNOWN id truncated before its length rejects — zip's
+            // parse returns an error for a known field header here rather
+            // than padding. (Reads nothing at/after `i + remaining`.)
+            if remaining == 1 {
+                break;
+            }
+            let id = u16::from_le_bytes([extra[i], extra[i + 1]]);
             return !KNOWN_IDS.contains(&id);
         }
+        let id = u16::from_le_bytes([extra[i], extra[i + 1]]);
         let data_len = u16::from_le_bytes([extra[i + 2], extra[i + 3]]) as usize;
-        if data_len > remaining - 4 {
-            return false;
+        let next = match i
+            .checked_add(4)
+            .and_then(|start| start.checked_add(data_len))
+        {
+            Some(next) if next <= extra.len() => next,
+            _ => return false,
+        };
+        match id {
+            0x5455 => {
+                // Extended Timestamp (zip `try_from_reader`, central):
+                // an empty field is rejected outright.
+                if data_len == 0 {
+                    return false;
+                }
+            }
+            0x7075 | 0x6375 => {
+                // Unicode Path / Comment: version byte + CRC-32 minimum.
+                if data_len < 5 {
+                    return false;
+                }
+            }
+            0xa11e | 0xd935 => {
+                // Data-stream / Android alignment: the 2-byte alignment
+                // multiple must be present.
+                if data_len < 2 {
+                    return false;
+                }
+            }
+            _ => {}
         }
         if id == 0x0001 {
             // ZIP64 extended information: 8 bytes per sentinel field
@@ -735,7 +769,7 @@ fn cd_extra_fields_valid(extra: &[u8], header: &[u8; 46]) -> bool {
                 return false;
             }
         }
-        i += 4 + data_len;
+        i = next;
     }
     true
 }
@@ -748,7 +782,13 @@ fn cd_extra_fields_valid(extra: &[u8], header: &[u8; 46]) -> bool {
 /// directories whose walked end is `<=` the EOCD/record position), not only
 /// an exact-abutting one. This mirrors the record walk `ZipArchive` performs,
 /// without decoding entry data.
-fn cd_walk_end(file: &mut File, cd_start: u64, limit_end: u64, total: u64) -> Option<u64> {
+fn cd_walk_end(
+    file: &mut File,
+    cd_start: u64,
+    limit_end: u64,
+    total: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Option<u64> {
     if total == 0 {
         return (cd_start <= limit_end).then_some(cd_start);
     }
@@ -758,6 +798,12 @@ fn cd_walk_end(file: &mut File, cd_start: u64, limit_end: u64, total: u64) -> Op
     let mut pos = cd_start;
     let mut header = [0u8; 46];
     for _ in 0..total {
+        // Cancellation is polled per record: a hostile CD of very many
+        // small records must not keep the walk (and the download) running
+        // after the user cancelled.
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         if limit_end - pos < 46 || file.read_exact(&mut header).is_err() {
             return None;
         }
@@ -863,17 +909,25 @@ fn zip_entry_count_eocd(
                 // candidate record checks are cheap constant-size reads).
                 // The FIRST candidate passing the zip checks (record size
                 // abutting the locator, single-disk + locator/record disk
-                // agreement, on-disk == total, CD-fit) is the one zip would
-                // select: return its declared total WITHOUT walking the CD,
-                // so an over-cap total is rejected by the callers before
-                // `ZipArchive::new` walks anything. Candidate reads use
-                // offset reads (`pread`, via `read_span_at`) on a cloned
-                // handle: a seek+read would share the file offset with the
-                // scan and corrupt its sequential position.
+                // agreement, on-disk == total, CD-fit) AND a bounded CD
+                // count-walk from its declared CD start ending at or before
+                // the record position is the one zip would select: return
+                // its declared total only after that walk, so an over-cap
+                // total is rejected by the callers before `ZipArchive::new`
+                // walks anything, and a candidate whose CD does not walk
+                // (zip's own walk would fail it) is skipped in favour of
+                // the next record candidate, exactly like zip's fallback.
+                // Walks are memoised per (cd_start, record pos, total): a
+                // planted-signature range can present several candidates
+                // resolving to the same walk. Candidate reads use offset
+                // reads (`pread`, via `read_span_at`) on a cloned handle: a
+                // seek+read would share the file offset with the scan and
+                // corrupt its sequential position.
                 let Ok(cand_file) = file.try_clone() else {
                     return None;
                 };
                 let mut selected: Option<(u64, u64)> = None;
+                let mut zip64_walk_cache: HashMap<(u64, u64, u64), Option<u64>> = HashMap::new();
                 scan_sigs_in_range(
                     file,
                     loc_offset,
@@ -928,6 +982,26 @@ fn zip_entry_count_eocd(
                         let Some(archive_off) = pos.checked_sub(loc_offset) else {
                             return true;
                         };
+                        // Bounded CD walk validation (memoised): `num_total`
+                        // CDFH records from the declared CD start (archive
+                        // offset applied) must walk to an end at or before
+                        // this record's position. A walk failure rejects
+                        // only THIS candidate — scanning continues to the
+                        // next ZIP64 record candidate.
+                        let Some(cd_start_abs) = cd_off.checked_add(archive_off) else {
+                            return true;
+                        };
+                        let walk_key = (cd_start_abs, pos, num_total);
+                        if !zip64_walk_cache.contains_key(&walk_key) {
+                            let walked = cand_file.try_clone().ok().and_then(|mut walk_file| {
+                                cd_walk_end(&mut walk_file, cd_start_abs, pos, num_total, cancelled)
+                            });
+                            zip64_walk_cache.insert(walk_key, walked);
+                        }
+                        let walked_end = zip64_walk_cache.get(&walk_key).copied().flatten();
+                        if !matches!(walked_end, Some(end) if end <= pos) {
+                            return true;
+                        }
                         selected = Some((num_total, archive_off));
                         false
                     },
@@ -982,20 +1056,21 @@ fn zip_entry_count_eocd(
         };
         // CD count-walk: `total` CDFH records from `cd_start`, bounded by
         // EOF (zip walks the declared headers to EOF; the EOCD position
-        // is not the walk bound). The walked length must be consistent
-        // with the declared `cd_size` (`cd_start + cd_size == walked
-        // end` — a non-abutting end at/before the EOCD is still accepted,
-        // e.g. a prepended archive), and every record's extra field must
-        // parse (see `cd_walk_end`): a walk failure rejects the candidate
-        // (zip's walk would fail it too) instead of accepting the count.
-        // Results are memoised.
+        // is not the walk bound). Acceptance mirrors zip: a successful
+        // walk whose end is at or before the EOCD record position is
+        // enough — the declared `cd_size` need NOT abut the walked end
+        // exactly (non-abutting/prepended archives, and ZIP64-style
+        // `cd_size` overrun past the record, are tolerated by zip), and
+        // every record's extra field must parse (see `cd_walk_end`): a
+        // walk failure rejects the candidate (zip's walk would fail it
+        // too) instead of accepting the count. Results are memoised.
         let walk_key = (cd_start, len, u64::from(total));
         if !walk_cache.contains_key(&walk_key) {
-            let walked = cd_walk_end(file, cd_start, len, u64::from(total));
+            let walked = cd_walk_end(file, cd_start, len, u64::from(total), cancelled);
             walk_cache.insert(walk_key, walked);
         }
         let walked_end = walk_cache.get(&walk_key).copied().flatten()?;
-        if cd_start.checked_add(cd_size) != Some(walked_end) {
+        if walked_end > eocd_abs {
             return None;
         }
         let archive_off = cd_start - cd_off;
@@ -1093,19 +1168,34 @@ fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBo
                 |at: u64| read_span_at(&magic_file, at, 4).is_some_and(|sig| sig == b"PK\x03\x04");
             let mut magic_ok = has_magic(archive_offset) || has_magic(0);
             if !magic_ok {
+                // Bounded fallback: CDFH signature positions are examined
+                // ON THE FLY (no collected-position list) and the count
+                // examined is capped — past the cap the scan stops and
+                // fails closed (magic stays not-ok), instead of an
+                // unbounded Vec over a signature-stuffed archive. A hit
+                // stops the scan immediately.
+                const MAX_CDFH_POSITIONS: usize = 1 << 20;
                 let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                let mut cdfh_positions: Vec<u64> = Vec::new();
+                let mut examined = 0usize;
+                let mut found_magic = false;
                 scan_sigs_in_range(&mut file, 0, len, b"PK\x01\x02", cancelled, &mut |pos| {
-                    cdfh_positions.push(pos);
-                    true
-                });
-                magic_ok = cdfh_positions.iter().any(|&pos| {
-                    read_span_at(&file, pos.saturating_add(42), 4)
+                    examined += 1;
+                    if examined > MAX_CDFH_POSITIONS {
+                        return false;
+                    }
+                    if read_span_at(&magic_file, pos.saturating_add(42), 4)
                         .and_then(|b| b.try_into().ok())
                         .map(|b| u64::from(u32::from_le_bytes(b)))
                         .and_then(|local| local.checked_add(archive_offset))
                         .is_some_and(has_magic)
+                    {
+                        found_magic = true;
+                        false
+                    } else {
+                        true
+                    }
                 });
+                magic_ok = found_magic;
             }
             ensure!(magic_ok, "GGNetwork did not return a ZIP archive.");
         }

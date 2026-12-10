@@ -410,6 +410,7 @@ impl Default for UniformValues {
                 model: Mat4::IDENTITY,
                 model_inverse: Mat4::IDENTITY,
                 view_projection: Mat4::IDENTITY,
+                view: Mat4::IDENTITY,
             },
             time: 0.0,
             daytime: 0.5,
@@ -924,16 +925,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// feedback hazard — compare the bloom snapshot in `bloom.wgsl`) the
 /// source range is pre-clamped so the blend stays in range:
 /// multiply `[-1, 1]` and screen `[0, 1]` bound their results by the
-/// destination magnitude; additive keeps half-range headroom (`±32752`),
-/// which bounds the common cases but cannot guarantee saturation when
-/// the destination is already at the f16 maximum. Normal/translucent
-/// pipelines keep the full-range clamp.
+/// destination magnitude; additive keeps half-range headroom (`±32752`).
+/// Particle pipelines apply this rewrite for *every* blend mode —
+/// including normal/translucent, which also clamp to `±32752` — so the
+/// destination invariant holds within particle/model draw stacks: every
+/// particle/model write is ≤32752, hence a following additive draw
+/// (src ≤32752 with alpha ≤1, dst ≤32752) sums to ≤65504 and cannot
+/// overflow to infinity in the blend unit. Tradeoff: HDR highlights
+/// above 32752 written by particle/model draws are clipped at write
+/// time (composite/layer pipelines keep the full-range clamp; a
+/// particle additive over a destination written by those pipelines can
+/// still saturate — the residual risk round 9 documented).
 fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
     let (min, max) = match blend {
         BlendMode::Additive => (-32752.0f32, 32752.0f32),
         BlendMode::Multiply => (-1.0, 1.0),
         BlendMode::Screen => (0.0, 1.0),
-        BlendMode::Normal | BlendMode::Translucent => return base.to_string(),
+        BlendMode::Normal | BlendMode::Translucent => (-32752.0f32, 32752.0f32),
     };
     base.replace(
         "const TP_BLEND_SRC_MIN: f32 = -65504.0;",
@@ -1380,7 +1388,6 @@ pub struct SceneRenderer {
     color_blend_layout: wgpu::BindGroupLayout,
     color_blend_pipeline: wgpu::RenderPipeline,
     color_blend_backdrop: wgpu::BindGroup,
-    particle_module: wgpu::ShaderModule,
     bloom_module: wgpu::ShaderModule,
     composite_pipelines: HashMap<(wgpu::TextureFormat, BlendMode), wgpu::RenderPipeline>,
     particle_pipelines: HashMap<BlendMode, wgpu::RenderPipeline>,
@@ -2249,7 +2256,12 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
                 // Floor by the total uncompressed payload bytes: a video
                 // whose header/mip dims are all zero (or bogus-small) still
                 // reserves at least the size of the payload being carried.
-                .max(dims.payload_total_bytes);
+                .max(dims.payload_total_bytes)
+                // And by the file size itself: when the probe misses (e.g.
+                // an LZ4 payload over the 64 MiB sniff bound, or a march
+                // that stopped early) the payload total can understate the
+                // carrier, so the estimate floors at the file size.
+                .max(bytes.len() as u64);
         }
         let w = [
             dims.texture_width,
@@ -2281,18 +2293,26 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
                 .saturating_mul(4)
                 .max(decompressed)
                 .max(dims.mip_total_bytes)
-                .max(dims.payload_total_bytes);
+                .max(dims.payload_total_bytes)
+                // File-size floor for probe misses (see the MP4 branch):
+                // a >64 MiB LZ4 payload whose header probe was skipped
+                // must not under-reserve below the carrier size.
+                .max(bytes.len() as u64);
         }
         if decompressed > 0 {
             return decompressed
                 .max(dims.mip_total_bytes)
-                .max(dims.payload_total_bytes);
+                .max(dims.payload_total_bytes)
+                .max(bytes.len() as u64);
         }
         if dims.mip_total_bytes > 0 {
-            return dims.mip_total_bytes.max(dims.payload_total_bytes);
+            return dims
+                .mip_total_bytes
+                .max(dims.payload_total_bytes)
+                .max(bytes.len() as u64);
         }
         if dims.payload_total_bytes > 0 {
-            return dims.payload_total_bytes;
+            return dims.payload_total_bytes.max(bytes.len() as u64);
         }
     }
     (bytes.len() as u64).saturating_mul(4)
@@ -2777,7 +2797,6 @@ impl SceneRenderer {
             })
         };
         let composite_module = module("scene_composite", SCENE_COMPOSITE_WGSL);
-        let particle_module = module("scene_particles", SCENE_PARTICLE_WGSL);
         let bloom_module = module("bloom.wgsl", crate::BLOOM_WGSL);
         let sampler = |label: &str, mode: wgpu::AddressMode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2885,7 +2904,6 @@ impl SceneRenderer {
             color_blend_layout,
             color_blend_pipeline,
             color_blend_backdrop,
-            particle_module,
             bloom_module,
             composite_pipelines: HashMap::new(),
             particle_pipelines: HashMap::new(),
@@ -3159,21 +3177,15 @@ impl SceneRenderer {
             bind_group_layouts: &[&self.simple_layout],
             push_constant_ranges: &[],
         });
-        // Additive/multiply/screen get a source-clamped shader variant (see
-        // `blend_bounded_wgsl`); the pipeline keeps the module alive itself.
-        let variant;
-        let module = match blend {
-            BlendMode::Additive | BlendMode::Multiply | BlendMode::Screen => {
-                variant = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("scene_particles_bounded"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        blend_bounded_wgsl(SCENE_PARTICLE_WGSL, blend).into(),
-                    ),
-                });
-                &variant
-            }
-            _ => &self.particle_module,
-        };
+        // Every blend gets the source-clamped variant (see
+        // `blend_bounded_wgsl`): normal/translucent particle writes clamp
+        // to ±32752 too, upholding the dst invariant for a following
+        // additive draw. The pipeline keeps the module alive itself.
+        let variant = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene_particles_bounded"),
+            source: wgpu::ShaderSource::Wgsl(blend_bounded_wgsl(SCENE_PARTICLE_WGSL, blend).into()),
+        });
+        let module = &variant;
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scene_particles"),
             layout: Some(&layout),
@@ -5615,6 +5627,7 @@ impl SceneRenderer {
                     &ModelFrame {
                         mvp: matrices.model_view_projection,
                         model: matrices.model,
+                        view: matrices.view,
                         tint: hdr_tint(layer.color, layer.brightness, layer.alpha),
                         ambient: saturating_add3(
                             base_values.ambient_color,
@@ -5763,6 +5776,7 @@ impl SceneRenderer {
                     model: Mat4::IDENTITY,
                     model_inverse: Mat4::IDENTITY,
                     view_projection: local,
+                    view: matrices.view,
                 },
                 alpha: tint.w,
                 color: tint.truncate(),
@@ -5939,6 +5953,7 @@ impl SceneRenderer {
                 model: Mat4::IDENTITY,
                 model_inverse: Mat4::IDENTITY,
                 view_projection: local,
+                view: matrices.view,
             },
             alpha: hdr_scalar(layer.alpha),
             color: Vec3::new(
@@ -5960,6 +5975,7 @@ impl SceneRenderer {
                 model: Mat4::IDENTITY,
                 model_inverse: Mat4::IDENTITY,
                 view_projection: Mat4::IDENTITY,
+                view: Mat4::IDENTITY,
             },
             ..local_values.clone()
         };
@@ -6252,6 +6268,7 @@ mod perf_tests {
             format: FBO_FORMAT,
             clear: true,
             uvs: None,
+            unique: false,
         };
         EffectChainPlan {
             width: 8,

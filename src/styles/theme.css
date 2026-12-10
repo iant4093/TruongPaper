@@ -311,9 +311,9 @@ input.button { cursor: text; }
 .dropdown-trigger[aria-expanded='true'] { border-color: #757575; }
 .dropdown-menu { position: fixed; z-index: 1550; margin: 0; padding: 4px; overflow: auto; overscroll-behavior: contain; list-style: none; color: var(--text-primary); background: #2a2a2a; border: 1px solid #4c4c4c; border-radius: 8px; box-shadow: 0 8px 24px #0008; font-size: 12px; }
 .dropdown-menu li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 30px; padding: 5px 8px; border-radius: 4px; cursor: pointer; }
-.dropdown-menu li:hover { background: #3a3a3a; }
+.dropdown-menu li:hover:not(.is-disabled):not([aria-disabled='true']) { background: #3a3a3a; }
 .dropdown-menu .is-highlighted { background: #444; }
-.dropdown-menu li:hover.is-highlighted { background: #505050; }
+.dropdown-menu li:hover.is-highlighted:not(.is-disabled):not([aria-disabled='true']) { background: #505050; }
 .dropdown-menu li.is-disabled:hover, .dropdown-menu li.is-disabled.is-highlighted { background: transparent; }
 .dropdown-menu li svg { flex-shrink: 0; }
 .context-menu { min-width: 180px; outline: none; z-index: 1600; }

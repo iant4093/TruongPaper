@@ -39,6 +39,24 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
     let restore = |reader: &mut R| {
         let _ = reader.seek(SeekFrom::Start(start));
     };
+    // Iteration budget for the chunk walks below: each iteration reads one
+    // 8-byte chunk header, so the number of headers that can exist in the
+    // remaining stream is `remaining/8`; cap that further at an absolute
+    // 1<<20 iterations so a header-stuffed (or seek-stuffed) stream cannot
+    // turn the prescan into unbounded seek/read work. Past the budget the
+    // prescan gives up (not flagged) and the decoder path decides.
+    let mut iter_budget: usize = match reader.seek(SeekFrom::End(0)) {
+        Ok(end) => {
+            let _ = reader.seek(SeekFrom::Start(start));
+            (end.saturating_sub(start) / 8)
+                .saturating_add(1)
+                .min(1 << 20) as usize
+        }
+        Err(_) => {
+            let _ = reader.seek(SeekFrom::Start(start));
+            1 << 20
+        }
+    };
     // All offsets below are RELATIVE to the saved start position: the reader may be
     // positioned mid-stream (embedded image), and absolute offsets would scan the
     // wrong bytes (and restore to the wrong place only by luck).
@@ -73,6 +91,11 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
     // though it extends past the nominal end. Requiring `offset+8 <= end`
     // here missed exactly those trailing headers.
     while offset < riff_end {
+        if iter_budget == 0 {
+            restore(reader);
+            return false;
+        }
+        iter_budget -= 1;
         let Some((fourcc, size)) = read_chunk_at(reader, offset) else {
             break;
         };
@@ -113,6 +136,10 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
             // while `sub` keeps advancing by the assumed offsets.
             let mut first_payload_start: Option<u64> = None;
             loop {
+                if iter_budget == 0 {
+                    break;
+                }
+                iter_budget -= 1;
                 let readable = if seen == 0 {
                     true
                 } else if seen == 1 {
@@ -270,6 +297,11 @@ fn jpeg_prescan_dimensions<R: BufRead + Seek>(reader: &mut R, start: u64) -> Opt
 /// `from_decoder` allocates the full pixel buffer from those untrusted numbers.
 fn check_decoder_limits<D: ImageDecoder>(decoder: &D) -> PhotoApiResult<()> {
     let (width, height) = decoder.dimensions();
+    if width == 0 || height == 0 {
+        return Err(PhotoApiError::Rejected(format!(
+            "image dimensions {width}x{height} are invalid (zero dimension)"
+        )));
+    }
     if width > MAX_DECODE_DIMENSION || height > MAX_DECODE_DIMENSION {
         return Err(PhotoApiError::Rejected(format!(
             "image dimensions {width}x{height} exceed the {MAX_DECODE_DIMENSION}px decode limit"
@@ -324,18 +356,18 @@ fn inspect_with_decoder<R: BufRead + Seek>(reader: R) -> Option<(u32, u32)> {
 pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
     mut reader: R,
 ) -> Option<(u32, u32)> {
-    if webp_exif_chunk_over_limit(&mut reader) {
-        return None;
-    }
     let start = reader.stream_position().unwrap_or(0);
     let stream_len = reader.seek(SeekFrom::End(0)).ok().map(|end| {
         let _ = reader.seek(SeekFrom::Start(start));
         end.saturating_sub(start)
     });
-    // Size enforcement BEFORE any prescan scan: an over-limit stream is
-    // rejected from its seek-derived length without walking a single
-    // marker segment.
+    // Size enforcement BEFORE any prescan scan (WebP chunk walk or JPEG SOF
+    // walk): an over-limit stream is rejected from its seek-derived length
+    // without walking a single chunk/marker segment.
     if stream_len.is_some_and(|len| len > MAX_INSPECT_BYTES) {
+        return None;
+    }
+    if webp_exif_chunk_over_limit(&mut reader) {
         return None;
     }
     let jpeg_dims = jpeg_prescan_dimensions(&mut reader, start);
@@ -349,11 +381,10 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
             return None;
         }
     }
-    if jpeg_dims.is_some() {
-        inspect_with_decoder(reader.take(MAX_INSPECT_BYTES))
-    } else {
-        inspect_with_decoder(reader)
-    }
+    // Always cap the reader handed to the decoder: even when the SOF prescan
+    // found nothing (or the stream length was unknown to the seek check
+    // above), the decoder construction must never read past the inspect cap.
+    inspect_with_decoder(reader.take(MAX_INSPECT_BYTES))
 }
 
 /// [`inspect_display_dimensions_from_reader`] for a file on disk.

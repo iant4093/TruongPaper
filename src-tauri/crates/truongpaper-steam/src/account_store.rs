@@ -562,16 +562,36 @@ pub struct ForgetOutcome {
     pub failed_stores: Vec<PathBuf>,
 }
 
+/// Whether a required known-folder root could not be resolved, so a
+/// non-empty root list still does not prove the scan covered every
+/// location .NET may use. On macOS the known-folder roots are HOME-derived
+/// (`~/Library/Application Support/IsolatedStorage` etc.): an XDG-only root
+/// list (absolute `XDG_DATA_HOME` set, but no HOME-derived candidate at all)
+/// is NOT sufficient on its own — the token may sit in the Library location
+/// under a home this process failed to resolve. (On Windows the roots are
+/// built only from the known folder itself, so the plain empty-roots guard
+/// already covers it; on other Unix the XDG root is authoritative when set.)
+fn missing_required_known_folder_root() -> bool {
+    cfg!(target_os = "macos") && home_dir_candidates().is_empty()
+}
+
 fn forget(account: &str, remove: &[u64]) -> ForgetOutcome {
     let account = account.trim();
     if account.is_empty() {
-        return ForgetOutcome::default();
+        // Fail closed: an empty account name cannot prove any token gone,
+        // so record a failure (empty-path sentinel) instead of a clean
+        // no-op success — mirroring the scan side, which reports `true`.
+        tracing::warn!("cannot forget login data for an empty account name");
+        let mut outcome = ForgetOutcome::default();
+        outcome.failed_stores.push(PathBuf::new());
+        return outcome;
     }
     let mut outcome = ForgetOutcome::default();
     let roots = isolated_storage_roots();
-    if roots.is_empty() {
-        // Fail closed: with no resolved root the token cannot be proven
-        // gone, so the pass records a failure (empty-path sentinel)
+    if roots.is_empty() || missing_required_known_folder_root() {
+        // Fail closed: with no resolved root — or, on macOS, only an
+        // XDG-derived root and no HOME-derived root — the token cannot be
+        // proven gone, so the pass records a failure (empty-path sentinel)
         // instead of reporting a clean no-op success.
         tracing::warn!("no isolated storage roots resolved; cannot forget login data");
         outcome.failed_stores.push(PathBuf::new());
@@ -655,11 +675,15 @@ fn store_has_login_entry(raw: &[u8], account: &str, include_guard: bool) -> bool
 fn scan_has_login_entry(account: &str, include_guard: bool) -> bool {
     let account = account.trim();
     if account.is_empty() {
-        return false;
+        // Fail closed (mirrors `forget`): an empty account name can never
+        // prove absence, so report a possible leftover instead of a clean
+        // "no token" answer.
+        return true;
     }
     let roots = isolated_storage_roots();
-    if roots.is_empty() {
-        // Fail closed: no resolved root means a store may exist in a
+    if roots.is_empty() || missing_required_known_folder_root() {
+        // Fail closed: no resolved root — or, on macOS, only an XDG-derived
+        // root with no HOME-derived root — means a store may exist in a
         // location this scan never looked at.
         return true;
     }

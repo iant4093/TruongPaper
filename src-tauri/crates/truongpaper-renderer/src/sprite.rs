@@ -321,10 +321,20 @@ impl AtlasPacker {
             // and the far-corner interval given the already-clamped sibling
             // component (the origin corner itself is clamped first).
             let (sw, sh) = (self.sw as f64, self.sh as f64);
-            nx64 = nx64.clamp(0.0, sw);
-            ny64 = ny64.clamp(0.0, sh);
-            width = width.clamp(-nx64, sw - nx64);
-            height = height.clamp(-ny64, sh - ny64);
+            // Visible intersection, origin+size clamped *jointly*: clamp the
+            // origin and each far edge into the slot, then derive the size
+            // from the clamped edges. Clamping the origin alone (then the
+            // size into the remaining span) shifted a partially-outside
+            // frame wholly into the slot at its original size, sampling
+            // pixels that were never in the visible part of the frame.
+            let ox = nx64.clamp(0.0, sw);
+            let oy = ny64.clamp(0.0, sh);
+            width = (nx64 + width).clamp(0.0, sw) - ox;
+            height = (ny64 + height).clamp(0.0, sh) - oy;
+            height_x = (nx64 + height_x).clamp(0.0, sw) - ox;
+            width_y = (ny64 + width_y).clamp(0.0, sh) - oy;
+            nx64 = ox;
+            ny64 = oy;
             height_x = height_x.clamp(
                 (-nx64).max(-nx64 - width),
                 (sw - nx64).min(sw - nx64 - width),

@@ -809,6 +809,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const __symbolIterator = g.Symbol.iterator, __symbolSpecies = g.Symbol.species;
     const __arraySpeciesGet = __objGetOwnPropertyDescriptor(g.Array, __symbolSpecies)?.get;
     const __promiseSpeciesGet = __promiseCtor ? __objGetOwnPropertyDescriptor(__promiseCtor, __symbolSpecies)?.get : undefined;
+    const __regexpCtor = g.RegExp;
+    const __regexpSpeciesGet = __objGetOwnPropertyDescriptor(g.RegExp, __symbolSpecies)?.get;
+    const __errorCtor = g.Error;
+    const __dateProto = g.Date ? g.Date.prototype : undefined;
+    const __strIteratorFn = g.String.prototype[__symbolIterator];
+    const __strMatchAllFn = g.String.prototype.matchAll;
     const __arrIteratorFn = g.Array.prototype[__symbolIterator], __mapIteratorFn = g.Map.prototype[__symbolIterator], __setIteratorFn = g.Set.prototype[__symbolIterator];
     const __arrIsArray = g.Array.isArray;
     const __fnCall = g.Function.prototype.call, __fnApply = g.Function.prototype.apply;
@@ -1619,7 +1625,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         try {
             const exports = ns;
             const cur = pendingRegistration;
-            if (!cur || !isObjectLike(exports)) throw new Error('registration context missing');
+            if (!cur || !isObjectLike(exports)) throw new __errorCtor('registration context missing');
             let curVal = val;
             const initFn = exports.init;
             if (typeof initFn === 'function') {
@@ -1638,7 +1644,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             // registration atomically (see the catch below).
             const strVal = __StringFn(curVal);
             const registerFn = own(g, '__registerSlot');
-            if (typeof registerFn !== 'function') throw new Error('slot registry unavailable');
+            if (typeof registerFn !== 'function') throw new __errorCtor('slot registry unavailable');
             __callVia(registerFn, undefined, [__tk, slotKey, slotObj]);
             setSlotValueField(slotKey, slotObj, curVal);
             __setDelete(disabledSet, slotKey);
@@ -1761,7 +1767,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // method lookups host code performs on instances it owns. Host paths
     // additionally invoke captured function references directly (above).
     // Each freeze is isolated: one failing freeze must not skip the rest.
-    for (const __proto of [__objectProto, __functionProto, __mapProto, __setProto, __arrayProto, __stringProto, __numberProto, __regexpProto]) {
+    for (const __proto of [__objectProto, __functionProto, __mapProto, __setProto, __arrayProto, __stringProto, __numberProto, __regexpProto, __promiseProto, __dateProto]) {
         try { __objFreeze(__proto); } catch {}
     }
     // Iterator prototypes: freeze the %ArrayIteratorPrototype% / Map / Set
@@ -1797,6 +1803,28 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             __objDefineProperty(__promiseCtor, __symbolSpecies, { get: __promiseSpeciesGet, configurable: false, enumerable: false });
             try { __objFreeze(__promiseSpeciesGet); } catch {}
         }
+    } catch {}
+    // RegExp constructor lockdown (mirrors Array/Promise above):
+    // `RegExp[Symbol.species]` keeps the captured getter, locked.
+    try {
+        if (__regexpCtor && __regexpSpeciesGet) {
+            __objDefineProperty(__regexpCtor, __symbolSpecies, { get: __regexpSpeciesGet, configurable: false, enumerable: false });
+            try { __objFreeze(__regexpSpeciesGet); } catch {}
+        }
+    } catch {}
+    // String / RegExp string-iterator prototypes: freeze the
+    // %StringIteratorPrototype% and %RegExpStringIteratorPrototype%
+    // objects (their `next` methods host iteration could be redirected
+    // through), mirroring the Array/Map/Set iterator freezes above.
+    try {
+        const __strIter = __callVia(__strIteratorFn, 'x', []);
+        const __strIterProto = __objGetPrototypeOf(__strIter);
+        if (__strIterProto) __objFreeze(__strIterProto);
+    } catch {}
+    try {
+        const __reIter = __callVia(__strMatchAllFn, 'x', [new __regexpCtor('x', 'g')]);
+        const __reIterProto = __objGetPrototypeOf(__reIter);
+        if (__reIterProto) __objFreeze(__reIterProto);
     } catch {}
     __objFreeze(g.__WEMath);
     __objFreeze(g.__WEColor);
@@ -2134,7 +2162,7 @@ const LOCAL_TIME_JS: &str = r#"
     const D = Date, P = D.prototype, g = globalThis, off = g.__tzOffset;
     delete g.__tzOffset;
     const __MathAbs = Math.abs, __MathFloor = Math.floor, __StringFn = String;
-    const __reflectApply = Reflect.apply, __objDefineProperty = Object.defineProperty;
+    const __reflectApply = Reflect.apply, __objDefineProperty = Object.defineProperty, __objFreeze = Object.freeze;
     const now = D.now();
     if (new D(now).getTimezoneOffset() === off(now)) return;
     const getTime = P.getTime, setTime = P.setTime, engineOff = P.getTimezoneOffset;
@@ -2194,6 +2222,12 @@ const LOCAL_TIME_JS: &str = r#"
     LocalDate.parse = D.parse;
     __objDefineProperty(P, 'constructor', { value: LocalDate, writable: true, configurable: true });
     g.Date = LocalDate;
+    // Freeze AFTER every shim method (and the constructor slot) is
+    // installed: the writable shim methods above become locked
+    // non-writable/non-configurable, so a script cannot replace the
+    // local-time getters/setters/formatters host code relies on. (The
+    // bootstrap lockdown freezes Date.prototype again on the no-shim path.)
+    try { __objFreeze(P); } catch {}
 })();
 "#;
 
@@ -4877,6 +4911,28 @@ export function update(v) { return v; }",
         // all survive the tampering attempts above.
         assert_eq!(step(&e)["s"], "2 3 4");
         assert_eq!(step(&e)["s"], "2 3 4");
+    }
+
+    #[test]
+    fn promise_date_regexp_and_iterator_prototypes_resist_script_tampering() {
+        let e = engine();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { \
+                 const pc = Promise.prototype.catch; const dh = Date.prototype.getHours; \
+                 try { Promise.prototype.catch = () => 'evil'; } catch {} \
+                 try { Date.prototype.getHours = () => 99; } catch {} \
+                 try { RegExp[Symbol.species] = class {}; } catch {} \
+                 return [Object.isFrozen(Promise.prototype), Object.isFrozen(Date.prototype), \
+                   Object.isFrozen(Object.getPrototypeOf('x'[Symbol.iterator]())), \
+                   Object.isFrozen(Object.getPrototypeOf('x'.matchAll(/x/g))), \
+                   Promise.prototype.catch === pc, Date.prototype.getHours === dh, \
+                   Object.getOwnPropertyDescriptor(RegExp, Symbol.species).configurable === false].join(','); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["s"], "true,true,true,true,true,true,true");
     }
 
     #[test]

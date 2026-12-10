@@ -514,6 +514,14 @@ impl WallpaperHost {
     /// match what the routed write installed, instead of leaving the stash to leak or to be
     /// restored against a source that is no longer spanning.
     pub fn set_span_source(&self, source: Option<String>) {
+        // Publish + drain under one stash hold (lock order stash -> monitors
+        // -> span_source, as in `route_apply_locked`): publishing first and
+        // draining after releasing the stash let a routed write land on the
+        // *new* source between the two steps, and the drain then restored
+        // (undid) that fresh write; conversely a routed write decided on the
+        // old source could stash an entry the drain missed.
+        let mut stash_guard = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
         let changed = {
             let mut current = self.span_source.lock();
             if *current == source {
@@ -524,28 +532,31 @@ impl WallpaperHost {
             }
         };
         if changed {
-            self.restore_all_clobbered_span_sources();
+            let restored = Self::drain_clobbered_stash_locked(&mut stash_guard, &mut monitors);
+            drop(monitors);
+            drop(stash_guard);
+            if restored {
+                self.bump();
+            }
         }
     }
 
-    /// Drains every stashed routed write, restoring each span source that still matches.
-    /// Entries for one source chain (a later target's `previous` is an earlier target's
-    /// `written`): restore in match order so the chain unwinds to the original fields —
-    /// whichever entry's `written` currently matches goes first, then the next matches the
-    /// fields just restored.
-    fn restore_all_clobbered_span_sources(&self) {
-        // Stash -> monitors held across the whole drain + restore: taking the
-        // stash, dropping its lock, and only then locking monitors let a routed
-        // write interleave between the drain and the restore (its fresh entry
-        // then restored against fields the drain had already moved on from).
-        let mut stash_guard = self.clobbered_span_source.lock();
-        let stash: HashMap<(String, String), ClobberedSpanSource> =
-            std::mem::take(&mut *stash_guard);
-        if stash.is_empty() {
-            return;
+    /// Drains every stashed routed write in `stash`, restoring each span source that
+    /// still matches. Entries for one source chain (a later target's `previous` is an
+    /// earlier target's `written`): restore in match order so the chain unwinds to the
+    /// original fields — whichever entry's `written` currently matches goes first, then
+    /// the next matches the fields just restored. Callers hold stash -> monitors.
+    /// Returns whether anything was restored.
+    fn drain_clobbered_stash_locked(
+        stash: &mut HashMap<(String, String), ClobberedSpanSource>,
+        monitors: &mut HashMap<String, MonitorRuntime>,
+    ) -> bool {
+        let drained: HashMap<(String, String), ClobberedSpanSource> = std::mem::take(stash);
+        if drained.is_empty() {
+            return false;
         }
-        let mut pending: Vec<((String, String), ClobberedSpanSource)> = stash.into_iter().collect();
-        let mut monitors = self.monitors.lock();
+        let mut pending: Vec<((String, String), ClobberedSpanSource)> =
+            drained.into_iter().collect();
         let mut restored = false;
         while let Some(pos) = pending.iter().position(|((source_id, _), entry)| {
             monitors
@@ -553,13 +564,9 @@ impl WallpaperHost {
                 .is_some_and(|rt| entry.written.matches(rt))
         }) {
             let ((source_id, _), entry) = pending.remove(pos);
-            restored |= restore_clobbered_entry(&mut monitors, &source_id, entry);
+            restored |= restore_clobbered_entry(monitors, &source_id, entry);
         }
-        drop(monitors);
-        drop(stash_guard);
-        if restored {
-            self.bump();
-        }
+        restored
     }
 
     /// The monitor an apply for `target` should be recorded on (see [`span_route`]).
@@ -571,6 +578,27 @@ impl WallpaperHost {
     /// Only a source pinned to its own per-display window (Web/Video/Application) blocks
     /// routing, because the renderer would not draw its runtime on `target`.
     pub fn route_apply(&self, target: &str, incoming_is_gpu: bool) -> String {
+        // Decided under the stash lock (stash -> monitors, then span_source
+        // inside `route_apply_locked`): reading the span source and then the
+        // source's eligibility as two separate snapshots let a span publish
+        // (or its drain) land between them, routing on a source/eligibility
+        // pair that never coexisted.
+        let _stash = self.clobbered_span_source.lock();
+        let monitors = self.monitors.lock();
+        self.route_apply_locked(target, incoming_is_gpu, &monitors)
+    }
+
+    /// [`Self::route_apply`] against an already-locked monitors map. Callers
+    /// hold stash -> monitors across the decision *and* the write it steers,
+    /// so no span publish/drain or routed write can interleave between the
+    /// two. Lock order inside is stash -> monitors -> span_source, matching
+    /// [`Self::set_span_source`].
+    fn route_apply_locked(
+        &self,
+        target: &str,
+        incoming_is_gpu: bool,
+        monitors: &HashMap<String, MonitorRuntime>,
+    ) -> String {
         let source = self.span_source.lock().clone();
         if !incoming_is_gpu {
             return target.to_string();
@@ -581,7 +609,7 @@ impl WallpaperHost {
         if source == target {
             return target.to_string();
         }
-        let source_eligible = self.monitors.lock().get(source).is_none_or(|rt| {
+        let source_eligible = monitors.get(source).is_none_or(|rt| {
             !matches!(
                 rt.active,
                 ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
@@ -936,16 +964,28 @@ impl WallpaperHost {
         decoded: Option<Arc<RgbaImageData>>,
     ) -> (ActiveRuntime, u64) {
         // Only span-eligible runtimes (photos / scenes) are routed to the span source; every
-        // other runtime lands on the monitor it was applied to.
-        let routed = self.route_apply(monitor_id, active.span_eligible());
+        // other runtime lands on the monitor it was applied to. The stash lock is
+        // taken *before* the routing decision and held through the install
+        // below: deciding first and locking after let a span publish/drain or
+        // another routed write change the span source (or its eligibility)
+        // between the decision and the install, landing this runtime on a
+        // monitor its paired `set_source` fields never targeted.
+        let mut stash = self.clobbered_span_source.lock();
+        #[cfg(target_os = "windows")]
+        let routed = {
+            let monitors = self.monitors.lock();
+            self.route_apply_locked(monitor_id, active.span_eligible(), &monitors)
+        };
         // Paired source fields to (re)install on the routed runtime when another
         // target's routed write interleaved between this apply's `set_source` and
         // the runtime install below (see the routed branch).
         let mut paired_fields: Option<SpanSourceSnapshot> = None;
         #[cfg(target_os = "windows")]
         {
-            // Stopped outside the locks below: `stop` waits (bounded) for the
-            // process to exit.
+            // Stopped with only the stash held (monitors dropped above):
+            // `stop` waits (bounded) for the process to exit, and the stash
+            // hold is what keeps the routing decision above still valid
+            // afterwards.
             let old = self.applications.lock().remove(routed.as_str());
             if let Some(mut process) = old {
                 process.stop();
@@ -955,8 +995,12 @@ impl WallpaperHost {
         // install below: dropping them between the standing check and the
         // install let an interleaved routed write change the source fields
         // (and generation) the capture had just validated against.
-        let mut stash = self.clobbered_span_source.lock();
         let mut monitors = self.monitors.lock();
+        // Re-decided under the held locks (the stash hold above froze the
+        // span source and every routed write, so this matches the first
+        // decision except when a non-routed monitors-only mutator moved the
+        // source's eligibility in between).
+        let routed = self.route_apply_locked(monitor_id, active.span_eligible(), &monitors);
         // Snapshot the global pause only now, under the held locks: reading it
         // before them let a pause-all landing in between be missed by the
         // runtime installed below (it would start unpaused against the flag).
@@ -1581,15 +1625,22 @@ impl WallpaperHost {
         // that installs it), so routing assumes a span-eligible apply. When the paired runtime
         // lands per-display instead, `replace_runtime` restores the span source's previous
         // fields from the stash taken here.
-        let routed = self.route_apply(monitor_id, true);
+        //
+        // The routing decision, the global-pause snapshot and the write all
+        // happen under one stash -> monitors hold: deciding/snapshotting
+        // before the locks let a span publish or a pause-all land in between
+        // (a new entry created below then missed the pause, or routed to a
+        // source that had just stopped being the span source).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let routed = self.route_apply_locked(monitor_id, true, &monitors);
         let global = *self.global_paused.lock();
         if routed != monitor_id {
-            // Capture, write and snapshot under one stash -> monitors lock pair: the stash
-            // keeps the fields from before the first routed write, while the written snapshot
-            // is refreshed on every routed write (a second routed `set_source` must not leave
-            // the restore guard comparing against the first write's fields).
-            let mut stash = self.clobbered_span_source.lock();
-            let mut monitors = self.monitors.lock();
+            // Capture, write and snapshot under the held stash -> monitors
+            // pair: the stash keeps the fields from before the first routed
+            // write, while the written snapshot is refreshed on every routed
+            // write (a second routed `set_source` must not leave the restore
+            // guard comparing against the first write's fields).
             let previous = monitors.get(&routed).map(SpanSourceSnapshot::of);
             {
                 let rt = monitors
@@ -1635,12 +1686,11 @@ impl WallpaperHost {
         } else {
             // Direct write to this monitor: stash entries recorded against it as a span
             // source (from earlier routed writes) are superseded — drop them so the next
-            // routed write captures these fields as its `previous`. Stash -> monitors
-            // held across the drop and the write: releasing the stash lock between
-            // them let a routed write land in between and capture a `previous` the
-            // direct write was about to overwrite (or lose its entry to the drop).
-            let mut stash = self.clobbered_span_source.lock();
-            let mut monitors = self.monitors.lock();
+            // routed write captures these fields as its `previous`. The held
+            // stash -> monitors pair spans the drop and the write: releasing
+            // them between let a routed write land in between and capture a
+            // `previous` the direct write was about to overwrite (or lose its
+            // entry to the drop).
             stash.retain(|(source_id, _), _| source_id != monitor_id);
             let rt = monitors
                 .entry(monitor_id.to_string())
@@ -1734,15 +1784,20 @@ impl WallpaperHost {
 
     /// Sets the per-display volume (`0..=1`, callers validate).
     pub fn set_monitor_volume(&self, monitor_id: &str, volume: f32) {
+        // Global snapshot inside the monitors lock (monitors -> global, as
+        // in `set_user_paused`): reading it before locking let a pause-all
+        // land in between, and a first-seen display created below then
+        // started unpaused against the flag.
+        let mut monitors = self.monitors.lock();
         let global = *self.global_paused.lock();
-        self.monitors
-            .lock()
+        monitors
             .entry(monitor_id.to_string())
             .or_insert_with(|| MonitorRuntime {
                 user_paused: global,
                 ..MonitorRuntime::default()
             })
             .monitor_volume = volume;
+        drop(monitors);
         self.bump();
     }
 
@@ -1751,11 +1806,13 @@ impl WallpaperHost {
     /// source's runtime that actually draws, and a later per-display restore undoes it via
     /// the stash (the written snapshot is refreshed here too).
     pub fn set_transition_secs(&self, monitor_id: &str, secs: Option<f32>) {
-        let routed = self.route_apply(monitor_id, true);
+        // Routing decision + global-pause snapshot under the same
+        // stash -> monitors hold as the write (see `set_source`).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let routed = self.route_apply_locked(monitor_id, true, &monitors);
         if routed != monitor_id {
             let global = *self.global_paused.lock();
-            let mut stash = self.clobbered_span_source.lock();
-            let mut monitors = self.monitors.lock();
             let previous = monitors.get(&routed).map(SpanSourceSnapshot::of);
             // Entry-less span source: create the entry (like a routed `set_source`)
             // so the transition is stored and carried by a stash entry, instead of
@@ -1768,7 +1825,21 @@ impl WallpaperHost {
                 });
             rt.transition_secs = secs;
             let written = SpanSourceSnapshot::of(&monitors[&routed]);
-            match stash.entry((routed.clone(), monitor_id.to_string())) {
+            let written_snapshot = written.clone();
+            let previous_snapshot = previous.clone();
+            // Standing (chain head) test by seq, like
+            // `refresh_clobbered_written_locked`: this target's entry is the
+            // latest routed write on the source iff its seq is maximal among
+            // the source's entries.
+            let key = (routed.clone(), monitor_id.to_string());
+            let standing = stash.get(&key).is_some_and(|own| {
+                stash
+                    .iter()
+                    .filter(|((src, _), _)| src == &routed)
+                    .all(|(_, other)| other.seq <= own.seq)
+            });
+            let mut refresh_standing = false;
+            match stash.entry(key) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(ClobberedSpanSource {
                         previous,
@@ -1786,15 +1857,32 @@ impl WallpaperHost {
                             entry.get_mut().previous = previous.clone();
                         }
                     }
-                    entry.get_mut().written = written;
-                    entry.get_mut().seq = self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    if standing {
+                        entry.get_mut().written = written;
+                        entry.get_mut().seq =
+                            self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    } else {
+                        // Not standing: this target's entry must not become
+                        // the chain head just because its transition changed
+                        // (refreshing its `written`/`seq` unconditionally did
+                        // exactly that, stranding the real head's restore).
+                        // Refresh the *standing* entry's `written` instead so
+                        // its guard recognises the new transition.
+                        refresh_standing = true;
+                    }
+                }
+            }
+            if refresh_standing {
+                if let Some(pre) = &previous_snapshot {
+                    Self::refresh_clobbered_written_locked(
+                        &mut stash,
+                        &[(routed.clone(), pre.clone(), written_snapshot)],
+                    );
                 }
             }
         } else {
-            // Stash -> monitors across mutation + refresh (see
+            // The held stash -> monitors pair spans mutation + refresh (see
             // `refresh_clobbered_written_locked`).
-            let mut stash = self.clobbered_span_source.lock();
-            let mut monitors = self.monitors.lock();
             let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> =
                 match monitors.get_mut(monitor_id) {
                     Some(rt) => {
@@ -1859,16 +1947,19 @@ impl WallpaperHost {
     }
 
     pub fn set_policy(&self, monitor_id: &str, policy: MonitorPlaybackPolicy) {
-        // A display seen for the first time here must still honor "pause all".
+        // A display seen for the first time here must still honor "pause all":
+        // snapshot the global flag inside the monitors lock (see
+        // `set_monitor_volume`).
+        let mut monitors = self.monitors.lock();
         let global = *self.global_paused.lock();
-        self.monitors
-            .lock()
+        monitors
             .entry(monitor_id.to_string())
             .or_insert_with(|| MonitorRuntime {
                 user_paused: global,
                 ..MonitorRuntime::default()
             })
             .policy = policy;
+        drop(monitors);
         self.bump();
     }
 

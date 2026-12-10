@@ -288,13 +288,21 @@ async fn load(
     // refuses non-regular files before any open; metadata + hash then come from the one
     // opened fd (fstat on the fd, hashed from the same file) so they cannot describe
     // different files the way separate metadata/hash opens could.
-    anyhow::ensure!(
-        tokio::fs::metadata(&source).await?.is_file(),
-        "preview is not a regular file"
-    );
-    let mut source_file = tokio::fs::File::open(&source).await?;
+    let path_meta = tokio::fs::metadata(&source).await?;
+    anyhow::ensure!(path_meta.is_file(), "preview is not a regular file");
+    let path_inode = crate::photo_preview::file_inode(&path_meta);
+    // Open through the no-follow walk (canonicalized path, each component
+    // opened relative to the previous dir fd): a symlink swapped in after
+    // canonicalization is refused instead of followed out of the folder,
+    // and the post-open inode compare pins the fd to the checked path.
+    let mut source_file =
+        tokio::fs::File::from_std(crate::photo_preview::open_no_follow_sync(&source)?);
     let meta = source_file.metadata().await?;
     anyhow::ensure!(meta.is_file(), "preview is not a regular file");
+    anyhow::ensure!(
+        crate::photo_preview::file_inode(&meta) == path_inode,
+        "preview changed after its path check"
+    );
     anyhow::ensure!(meta.len() <= MAX_SOURCE_BYTES, "preview file is too large");
     let modified = meta.modified()?;
     let hash = content_hash(&source, meta.len(), modified, &mut source_file).await?;

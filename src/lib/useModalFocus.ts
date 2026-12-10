@@ -5,7 +5,7 @@ import { useEffect, useRef, type RefObject } from 'react';
 import { hasNewerEscapeLayer, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './escapeStack';
 
 const FOCUSABLE =
-  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"]), summary, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls]';
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"]), summary, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
 
 /** Actually tabbable right now: positive/zero tabIndex, not hidden, not inert. */
 function isTabbable(el: HTMLElement): boolean {
@@ -22,6 +22,21 @@ function isTabbable(el: HTMLElement): boolean {
     isFirstSummary
     || ((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))
     || (contentEditableAttr !== null && contentEditableAttr.toLowerCase() !== 'false');
+  // Nested contenteditable: an editing host inside another editing host is part
+  // of that host's single tab stop, not a stop of its own — only the outermost
+  // host is exposed. The NEAREST contenteditable ancestor decides: `false`
+  // re-enables this element as its own host, a true/empty ancestor absorbs it.
+  if (contentEditableAttr !== null && contentEditableAttr.toLowerCase() !== 'false') {
+    let ancestor = el.parentElement;
+    while (ancestor) {
+      const ancestorAttr = ancestor.getAttribute('contenteditable');
+      if (ancestorAttr !== null) {
+        if (ancestorAttr.toLowerCase() !== 'false') return false;
+        break;
+      }
+      ancestor = ancestor.parentElement;
+    }
+  }
   if (el.tabIndex < 0 && !(naturallyTabbable && !el.hasAttribute('tabindex'))) return false;
   // The `[tabindex]` selector branch would otherwise admit disabled controls
   // (e.g. a disabled button carrying a tabindex).
@@ -88,7 +103,32 @@ function isTabbable(el: HTMLElement): boolean {
 /** Tabbable elements in tab order: positive tabIndex first (ascending), then document order. */
 function tabbableIn(root: HTMLElement): HTMLElement[] {
   const items = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(isTabbable);
-  return items
+  // Radio groups (same name + same form owner): only the checked radio — or,
+  // when none is checked, the first enabled one — is a tab stop; every other
+  // member is reachable with arrow keys once the group has focus. Unnamed
+  // radios are singleton groups and always stay. Grouping is scoped to this
+  // root's candidates (disabled members are already filtered out above, so
+  // "first enabled" is the first surviving member in document order).
+  const radioGroups = new Map<HTMLFormElement | null, Map<string, HTMLElement[]>>();
+  for (const el of items) {
+    if (el instanceof HTMLInputElement && el.type === 'radio' && el.name) {
+      const formKey = el.form;
+      if (!radioGroups.has(formKey)) radioGroups.set(formKey, new Map());
+      const byName = radioGroups.get(formKey)!;
+      if (!byName.has(el.name)) byName.set(el.name, []);
+      byName.get(el.name)!.push(el);
+    }
+  }
+  const radioTabStops = new Set<HTMLElement>();
+  for (const byName of radioGroups.values()) {
+    for (const members of byName.values()) {
+      radioTabStops.add(members.find((m) => (m as HTMLInputElement).checked) ?? members[0]);
+    }
+  }
+  const groupFiltered = radioTabStops.size === 0
+    ? items
+    : items.filter((el) => !(el instanceof HTMLInputElement && el.type === 'radio' && el.name) || radioTabStops.has(el));
+  return groupFiltered
     .map((el, index) => ({ el, index, rank: el.tabIndex > 0 ? el.tabIndex : Number.POSITIVE_INFINITY }))
     .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
     .map(({ el }) => el);
@@ -118,13 +158,12 @@ export function useModalFocus(
       if (event.key === 'Escape') {
         // An Escape that ends (or is swallowed by) an IME composition must not
         // close the dialog out from under the composing user (keyCode 229 is the
-        // composition keydown in engines that do not set isComposing). Swallow
-        // the keypress here too — stopPropagation/stopImmediatePropagation keep
-        // underlayers (and any handler below this capture listener) from seeing
-        // it and closing on the same press; preventDefault matches the close
-        // path below so the press has no other default effect either.
+        // composition keydown in engines that do not set isComposing). Shield
+        // the escape layers with stopImmediatePropagation ONLY — never
+        // preventDefault: the browser's default handling is what CANCELS the
+        // composition, and preventing it would strand the composing user.
         if (event.isComposing || event.keyCode === 229) {
-          event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation();
+          event.stopImmediatePropagation();
           return;
         }
         if (!isTopEscapeLayer(layer)) return; // a newer layer (a confirm dialog) owns this key press

@@ -43,7 +43,14 @@ const anyModalListeners = new Set<() => void>();
 let anyModalObserver: MutationObserver | null = null;
 const subscribeAnyModalOpen = (listener: () => void): (() => void) => {
   anyModalListeners.add(listener);
-  anyModalOpenSnapshot = anyModalOpenInDom();
+  // Never rewrite the snapshot silently: an existing subscriber would keep
+  // rendering the stale value (and React flags a snapshot that changed
+  // without notification). Recompute and notify everyone on a change.
+  const nextSnapshot = anyModalOpenInDom();
+  if (nextSnapshot !== anyModalOpenSnapshot) {
+    anyModalOpenSnapshot = nextSnapshot;
+    anyModalListeners.forEach((l) => l());
+  }
   if (!anyModalObserver && typeof MutationObserver !== 'undefined' && document.body) {
     anyModalObserver = new MutationObserver(() => {
       const next = anyModalOpenInDom();
@@ -105,6 +112,11 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // click-away (focus deliberately abandoned), unlike the programmatic
   // disable-blur from Apply's own click, whose press landed inside the card.
   const pointerAwayRef = useRef(false);
+  // A press outside this card (outside any modal) that a later settle must
+  // honour as a click-away even when it landed on a non-focusable element
+  // and focus never moved — unlike pointerAwayRef it survives pointerup,
+  // and is cleared by a focus return to this card or a new apply cycle.
+  const clickAwayRef = useRef(false);
   const modalSuppressedRecoveryRef = useRef(false);
   const modalOpenPresent = useAnyModalOpen();
   // Focus inside a modal (the Application trust prompt opened from Apply)
@@ -119,13 +131,26 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   useEffect(() => {
     const onFocusIn = (event: FocusEvent) => {
       const target = event.target;
+      if (target instanceof Node && cardRef.current && cardRef.current.contains(target)) {
+        // Focus returning into this card (notably back to Apply) cancels
+        // any earlier click-away / away-press record.
+        clickAwayRef.current = false;
+        if (target === applyRef.current) pointerAwayRef.current = false;
+        return;
+      }
       if (target instanceof Node && cardRef.current && !cardRef.current.contains(target)) {
-        if (!inModal(target)) applyHadFocusRef.current = false;
+        if (!inModal(target)) { applyHadFocusRef.current = false; clickAwayRef.current = false; }
       }
     };
     const onPointerDown = (event: Event) => {
       const target = event.target;
-      pointerAwayRef.current = !!(target instanceof Node && cardRef.current && !cardRef.current.contains(target));
+      const outside = !!(target instanceof Node && cardRef.current && !cardRef.current.contains(target));
+      pointerAwayRef.current = outside;
+      if (outside) {
+        if (!inModal(target)) clickAwayRef.current = true;
+      } else {
+        clickAwayRef.current = false;
+      }
     };
     const onPointerUp = () => { pointerAwayRef.current = false; };
     document.addEventListener('focusin', onFocusIn);
@@ -135,6 +160,10 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     document.addEventListener('mouseup', onPointerUp, true);
     document.addEventListener('pointercancel', onPointerUp, true);
     document.addEventListener('lostpointercapture', onPointerUp, true);
+    // Release outside the window may never reach the document: clear the
+    // away-press at window level too (window blur already handled below).
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('mouseup', onPointerUp, true);
     window.addEventListener('blur', onPointerUp);
     return () => {
       document.removeEventListener('focusin', onFocusIn);
@@ -144,6 +173,8 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       document.removeEventListener('mouseup', onPointerUp, true);
       document.removeEventListener('pointercancel', onPointerUp, true);
       document.removeEventListener('lostpointercapture', onPointerUp, true);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('mouseup', onPointerUp, true);
       window.removeEventListener('blur', onPointerUp);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -160,7 +191,12 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     const applyDisabled = !canApply || !!active || !!applying;
     const wasDisabled = wasApplyDisabledRef.current;
     wasApplyDisabledRef.current = applyDisabled;
-    if (!applyHadFocusRef.current) { modalSuppressedRecoveryRef.current = false; return; }
+    // A new apply cycle starts here: a click-away registered BEFORE it
+    // (already spent by the press that applied, or a stale record) must
+    // not block this cycle's recovery. Clicks away during the cycle set
+    // the flag again after this pass.
+    if (applying) clickAwayRef.current = false;
+    if (!applyHadFocusRef.current) { modalSuppressedRecoveryRef.current = false; clickAwayRef.current = false; return; }
     const activeEl = document.activeElement;
     // While a modal owns focus (the trust prompt from this Apply), recovery
     // is suppressed, not forfeited: keep the rights so the settle after the
@@ -178,6 +214,16 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     if (activeEl !== document.body && activeEl !== applyRef.current) {
       applyHadFocusRef.current = false;
       modalSuppressedRecoveryRef.current = false;
+      clickAwayRef.current = false;
+      return;
+    }
+    // Click-away on a non-focusable outside element during the in-flight
+    // apply registered no focus change at all: consume the flag here so
+    // the settle does not steal focus back to the tile.
+    if (clickAwayRef.current && !applying && activeEl === document.body) {
+      applyHadFocusRef.current = false;
+      modalSuppressedRecoveryRef.current = false;
+      clickAwayRef.current = false;
       return;
     }
     if ((applyDisabled || wasDisabled || modalSuppressedRecoveryRef.current) && !applying && activeEl === document.body) {
@@ -239,7 +285,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         <div className="wallpaper-actions">
           <button ref={applyRef} type="button" className="button wallpaper-apply" disabled={!canApply || active || applying}
             aria-label={`${active ? 'Currently using' : applying ? 'Applying' : 'Set as wallpaper:'} ${title}`}
-            onFocus={() => { applyHadFocusRef.current = true; }}
+            onFocus={() => { applyHadFocusRef.current = true; pointerAwayRef.current = false; clickAwayRef.current = false; }}
             onBlur={(event) => {
               // Moving focus to a real control outside this card ends recovery
               // rights; losing it to <body> (our own disable) keeps them.

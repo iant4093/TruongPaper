@@ -82,7 +82,7 @@ export interface ProjectJsonComboOption {
 }
 
 export interface ProjectJsonProperty {
-  type: 'slider' | 'bool' | 'color' | 'combo' | 'text' | 'file' | 'scenetexture' | 'directory' | 'group';
+  type: 'slider' | 'bool' | 'color' | 'combo' | 'text' | 'file' | 'scenetexture' | 'directory' | 'group' | 'groupend' | 'title' | 'textinput';
   text?: string;
   value?: string | number | boolean;
   order?: number;

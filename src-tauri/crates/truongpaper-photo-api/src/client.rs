@@ -590,6 +590,85 @@ fn parse_json_string_token(text: &str, start: usize) -> Option<(String, usize)> 
     None
 }
 
+/// Decoded prefix of a JSON string token that may be unterminated: decodes
+/// exactly like [`parse_json_string_token`] until the closing quote, the end
+/// of input, or a malformed escape (which decodes to U+FFFD, as a lone
+/// surrogate does). Used only to tell whether a truncated duplicate `error`
+/// value can still become a given target: once the decoded prefix is no
+/// longer a prefix of the target, the value can never equal it.
+fn parse_json_string_prefix(text: &str, start: usize) -> String {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return String::new();
+    }
+    let hex4 = |at: usize| -> Option<u32> {
+        let digits = text.get(at..at.checked_add(4)?)?;
+        if digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            u32::from_str_radix(digits, 16).ok()
+        } else {
+            None
+        }
+    };
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < text.len() {
+        let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        match ch {
+            '"' => break,
+            '\\' => {
+                let esc_at = i + 1;
+                let Some(esc) = text.get(esc_at..).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                i = esc_at + esc.len_utf8();
+                match esc {
+                    'u' => {
+                        let Some(code) = hex4(i) else {
+                            out.push('\u{FFFD}');
+                            break;
+                        };
+                        i += 4;
+                        if (0xD800..0xDC00).contains(&code) {
+                            let paired = if text.get(i..).is_some_and(|s| s.starts_with("\\u")) {
+                                hex4(i + 2).filter(|low| (0xDC00..0xE000).contains(low))
+                            } else {
+                                None
+                            };
+                            match paired {
+                                Some(low) => {
+                                    let c = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                    out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                                    i += 6;
+                                }
+                                None => out.push('\u{FFFD}'),
+                            }
+                        } else {
+                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                        }
+                    }
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    '"' | '\\' | '/' => out.push(esc),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            }
+            _ => {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
 /// Fallback scan for bodies serde_json could not parse (truncated/oversized):
 /// depth-aware search for a top-level `"error": "not_found"` pair, exact value.
 fn route_not_found_in_truncated(text: &str) -> bool {
@@ -629,6 +708,19 @@ fn route_not_found_in_truncated(text: &str) -> bool {
                                 i = value_end;
                                 continue;
                             }
+                            // Unterminated duplicate error value: the token
+                            // runs to the end of the truncated input. Once
+                            // its decoded prefix can no longer become exactly
+                            // "not_found", THIS value is the last one and it
+                            // is not "not_found" — override the recorded
+                            // earlier value even though the string never
+                            // terminates. A prefix that could still complete
+                            // to "not_found" leaves the recorded value.
+                            let prefix = parse_json_string_prefix(text, j);
+                            if !"not_found".starts_with(&prefix) {
+                                last_error_not_found = false;
+                            }
+                            return last_error_not_found;
                         } else if bytes.get(j).is_some() {
                             // Non-string error value: last-wins also means a
                             // later non-string `error` shadows an earlier

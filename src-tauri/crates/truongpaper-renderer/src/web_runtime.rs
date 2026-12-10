@@ -46,10 +46,14 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
     }
     let segments: Vec<String> = decoded
         .split('/')
+        // Trim each segment: leading whitespace after a slash (`/ __video…`)
+        // and trailing whitespace before one must not change the verdict —
+        // only the whole-string edges were trimmed before.
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty() && *s != ".")
         // Strip an NTFS alternate-data-stream suffix (`name.html:$DATA`,
         // `name.html:stream`): the base file is what would be served.
-        .map(|s| s.split(':').next().unwrap_or(s).to_string())
+        .map(|s| s.split(':').next().unwrap_or(s).trim().to_string())
         .collect();
     // Unicode case-fold, not ASCII-only, mirroring the VFS `fold_case`:
     // characters whose Unicode lowercase is not their case-insensitive match
@@ -72,6 +76,29 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
                 '\u{0131}' => 'i'.to_lowercase().collect::<Vec<_>>(),
                 '\u{0130}' => 'i'.to_lowercase().collect::<Vec<_>>(),
                 '\u{212A}' => 'k'.to_lowercase().collect::<Vec<_>>(),
+                // Superscript/subscript digits fold to ASCII digits, mirroring
+                // the VFS fold (`__VIDE~₁.HTM`, `~²` aliases are reserved).
+                '\u{2070}' | '\u{2080}'..='\u{2089}' => {
+                    let d = if c == '\u{2070}' {
+                        0
+                    } else {
+                        c as u32 - 0x2080
+                    };
+                    char::from_digit(d, 10)
+                        .unwrap_or(c)
+                        .to_lowercase()
+                        .collect::<Vec<_>>()
+                }
+                '\u{00B9}' => '1'.to_lowercase().collect::<Vec<_>>(),
+                '\u{00B2}' => '2'.to_lowercase().collect::<Vec<_>>(),
+                '\u{00B3}' => '3'.to_lowercase().collect::<Vec<_>>(),
+                '\u{2074}'..='\u{2079}' => char::from_digit(c as u32 - 0x2070, 10)
+                    .unwrap_or(c)
+                    .to_lowercase()
+                    .collect::<Vec<_>>(),
+                // Ideographic / one-dot-leader full stops fold to ASCII '.'
+                // (`__video_host__。html` is the reserved page name).
+                '\u{3002}' | '\u{2024}' => '.'.to_lowercase().collect::<Vec<_>>(),
                 _ => c.to_lowercase().collect::<Vec<_>>(),
             })
             .collect()
@@ -79,7 +106,16 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
     if segments.len() != 1 {
         return false;
     }
-    let folded = fold(&segments[0]);
+    // Strip ADS on the *folded* segment too (a fullwidth colon folds to ':'
+    // only now), and apply the per-segment trailing trim (spaces/dots are
+    // stripped by DOS-style layers at open time).
+    let folded_raw = fold(&segments[0]);
+    let folded = folded_raw
+        .split(':')
+        .next()
+        .unwrap_or(&folded_raw)
+        .trim_end_matches([' ', '\t', '.'])
+        .to_string();
     if folded == fold(VIDEO_HOST_PAGE) {
         return true;
     }

@@ -72,8 +72,14 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   useEffect(() => {
     if (active && !wasActiveRef.current) searchInputRef.current?.focus();
     wasActiveRef.current = active;
-    if (!active) { previewRequest.current++; closePreview(); setPreviewing(null); }
-  }, [active, closePreview]);
+    if (!active) {
+      previewRequest.current++; closePreview(); setPreviewing(null); previewingRef.current = null;
+      // The token bump superseded any debounce armed under the old token:
+      // re-arm the pending search under the new token so it is not lost
+      // while this tab is hidden (it applies on return / its timer defers).
+      if (pendingSearchRef.current !== null) armDebounce();
+    }
+  }, [active, closePreview, armDebounce]);
 
   // A preview error belongs to the search/filter context it failed in: changing
   // the search, a filter/sort, the page, or the tab must clear it, not only
@@ -193,6 +199,11 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
           if (request !== previewRequest.current) return;
           if (!useAppStore.getState().inspectedWorkshop && document.activeElement === document.body) focusPreviewTile(id);
         });
+      } else if (pendingSearchRef.current !== null) {
+        // Superseded settle (e.g. the tab-hide bump above): its token no
+        // longer owns the armed debounce, so re-arm a still-pending
+        // search under the current token instead of dropping it.
+        armDebounce();
       }
     }
   };

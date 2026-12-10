@@ -263,6 +263,49 @@ describe('context menu', () => {
     }
   });
 
+  it('outside pointerdown, scroll and window blur each dismiss the menu (plain close: no restore, nothing runs); inside pointerdown does not', async () => {
+    const openSettings = vi.fn();
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    const outside = document.createElement('button');
+    outside.textContent = 'outside';
+    document.body.append(opener, outside);
+    opener.focus();
+    render(<ContextMenu onOpenSettings={openSettings} />);
+    try {
+      // Inside pointerdown (on the menu list itself) does NOT dismiss: the
+      // contains() guard keeps the menu for the ensuing click/hover.
+      await act(async () => { fireEvent.contextMenu(opener); });
+      const menu = screen.getByRole('menu');
+      await act(async () => { fireEvent.pointerDown(menu); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      // Outside pointerdown (capture listener): plain close — menu gone,
+      // no item ran, and focus is NOT restored to the opener (that is
+      // closeAndRestore's Escape/Tab/activation behaviour, not this path).
+      await act(async () => { fireEvent.pointerDown(outside); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(openSettings).not.toHaveBeenCalled();
+      expect(document.activeElement).not.toBe(opener);
+      // Scroll anywhere (document capture listener): dismisses, no restore.
+      await act(async () => { fireEvent.contextMenu(opener); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      await act(async () => { fireEvent.scroll(document.body); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(openSettings).not.toHaveBeenCalled();
+      expect(document.activeElement).not.toBe(opener);
+      // Window blur (window loses focus): dismisses, no restore.
+      await act(async () => { fireEvent.contextMenu(opener); });
+      expect(screen.getByRole('menu')).toBeTruthy();
+      await act(async () => { window.dispatchEvent(new Event('blur')); });
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(openSettings).not.toHaveBeenCalled();
+      expect(document.activeElement).not.toBe(opener);
+    } finally {
+      opener.remove();
+      outside.remove();
+    }
+  });
+
   it('closes with Escape', async () => {
     render(<ContextMenu onOpenSettings={() => {}} />);
     await act(async () => { fireEvent.contextMenu(document.body); });

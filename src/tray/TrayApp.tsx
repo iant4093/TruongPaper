@@ -272,6 +272,23 @@ export const TrayApp: React.FC = () => {
     // render), so monitors+photoStatus are the real triggers.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [monitors, photoStatus]);
+  // Hide (blacklist-and-skip) shares the switching busy set with Next:
+  // Hide is disabled while switching, and Next is disabled while hiding,
+  // so the two advancing actions can never run over each other.
+  const hidePhoto = async () => {
+    if (!activeMonitorId || !currentPhoto || switching || retryingLoad) return;
+    const monitorId = activeMonitorId;
+    const photoId = currentPhoto.id;
+    const seq = ++refreshSeqRef.current;
+    setActionError(null);
+    setSwitchingMonitorIds((set) => new Set(set).add(monitorId));
+    try { await blacklistAndSkipPhoto(photoId); }
+    catch (error) {
+      if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+    } finally {
+      setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+    }
+  };
   const pausing = !!activeMonitorId && pausingMonitorIds.has(activeMonitorId);
   const togglePause = async () => {
     if (!activeMonitorId || pausing) return;
@@ -372,7 +389,7 @@ export const TrayApp: React.FC = () => {
                 style={{ flex: 1 }}
                 disabled={switching}
                 aria-busy={switching}
-                onClick={() => run(() => blacklistAndSkipPhoto(currentPhoto.id))}
+                onClick={() => void hidePhoto()}
               >
                 Hide
               </button>

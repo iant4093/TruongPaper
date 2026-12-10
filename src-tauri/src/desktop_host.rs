@@ -243,6 +243,10 @@ pub struct IdleState {
     /// The minute turned while a photo caption shows the clock: it must be redrawn, paused or
     /// not.
     pub clock_ticked: bool,
+    /// Scene diagnostics are still pending (a deferred clear, or a scene whose
+    /// settle snapshot has not been emitted): skipping would strand them
+    /// until the next unrelated host change.
+    pub diagnostics_pending: bool,
 }
 
 /// `true` when the pass can be skipped entirely (no snapshot clone, no settings lookups).
@@ -254,6 +258,7 @@ pub fn can_skip_idle_pass(s: IdleState) -> bool {
         && !s.platform_event
         && !s.photo_ready
         && !s.clock_ticked
+        && !s.diagnostics_pending
 }
 
 /// The current minute while some display's caption shows the clock (`None` otherwise); the
@@ -1028,6 +1033,11 @@ mod platform {
     /// no-ops instead of creating desktop windows nobody owns (the caller already
     /// returned empty surfaces and may have torn down / retried without them).
     static CREATE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// The dispatch generation whose caller timed out and abandoned its (already
+    /// sent) surfaces. Distinguishes a timeout bump of `CREATE_GENERATION` from a
+    /// newer dispatch's bump: only the former means nobody took the surfaces.
+    static CREATE_ABANDONED_GENERATION: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
     static SCREENS_CHANGED: AtomicBool = AtomicBool::new(false);
     static SPACE_CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -1255,15 +1265,16 @@ mod platform {
                 // close exactly them.
                 let staged_ids: Vec<String> = out.iter().map(|t| t.monitor_id.clone()).collect();
                 let send_failed = tx.send(out).is_err();
-                // Recheck generation AFTER the send attempt: a timeout landing
-                // between the pre-send check and now (the caller bumps the
-                // generation and returns empty surfaces) or a dropped receiver
-                // means nobody takes these surfaces — close the staged windows
-                // recovered from the WINDOWS registry instead of leaking them
-                // staged on the desktop. (A send that beats the caller's
-                // timeout bump by a hair can still slip this recheck; the next
-                // create/teardown drains the registry and closes them.)
-                if send_failed || CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                // Close the staged windows only when nobody took the
+                // surfaces: the send failed (receiver gone), or this
+                // dispatch's own caller timed out and abandoned them
+                // (`CREATE_ABANDONED_GENERATION`, set by the timeout path).
+                // A *newer dispatch's* generation bump alone must not close
+                // them: the send succeeded, the render thread owns the
+                // surfaces now, and closing their windows under it leaves it
+                // drawing into closed windows (the next create/teardown
+                // drains the registry and closes them in order).
+                if send_failed || CREATE_ABANDONED_GENERATION.load(Ordering::SeqCst) == generation {
                     WINDOWS.with(|w| {
                         let mut slot = w.borrow_mut();
                         let mut kept = Vec::new();
@@ -1288,6 +1299,11 @@ mod platform {
                 Err(_) => {
                     // Invalidate the still-queued closure (generation token above):
                     // it must not create desktop windows after this timeout.
+                    // Record the abandonment so a closure that already sent
+                    // its surfaces (into the channel buffer) knows this
+                    // caller never took them — unlike a newer dispatch's
+                    // bump, which leaves ownership with the render thread.
+                    CREATE_ABANDONED_GENERATION.store(generation, Ordering::SeqCst);
                     CREATE_GENERATION.fetch_add(1, Ordering::SeqCst);
                     Vec::new()
                 }
@@ -3257,68 +3273,93 @@ impl MonitorRenderer {
     /// clear for a wallpaper that is still running on another monitor is
     /// suppressed (the unconditional empty list would wipe that monitor's
     /// live notes for the same wallpaper).
+    ///
+    /// A pending clear is emitted *together with* the replacement scene's
+    /// first diagnostics (clear first), never ahead of them: returning the
+    /// clear alone consumed it on the pass the new scene loaded, and the
+    /// new scene's first emit then depended on a later pass that an idle
+    /// loop could skip. While a scene is present but its emit is not ready
+    /// this pass (pre-settle, or nothing new post-settle) the clear stays
+    /// pending; with no scene installed it emits alone.
     fn take_diagnostics(
         &mut self,
         running_elsewhere: &HashMap<String, usize>,
-    ) -> Option<WallpaperDiagnosticsPayload> {
+    ) -> Vec<WallpaperDiagnosticsPayload> {
         // Peek first, consume only when actually emitting: taking it up front
         // lost the clear when suppression applied (the wallpaper still
         // running elsewhere), so no later pass ever emitted it.
-        if let Some(wallpaper_id) = self.diag_clear.clone() {
-            let still_running = wallpaper_id
+        let clear_id = self.diag_clear.clone().filter(|wallpaper_id| {
+            !wallpaper_id
                 .as_ref()
-                .is_some_and(|id| running_elsewhere.get(id).is_some_and(|&n| n > 0));
-            if !still_running {
+                .is_some_and(|id| running_elsewhere.get(id).is_some_and(|&n| n > 0))
+        });
+        let scene_payload = match &mut self.content {
+            Content::Scene(scene) => {
+                let current = scene.diagnostics();
+                match scene.diag.stage {
+                    0 => {
+                        scene.diag.stage = 1;
+                        // Every new load replaces the UI's list (an empty list
+                        // clears the previous scene's messages).
+                        scene.diag.last_sent = current.clone();
+                        Some(WallpaperDiagnosticsPayload {
+                            monitor_id: self.monitor_id.clone(),
+                            wallpaper_id: scene.wallpaper_id.clone(),
+                            messages: current,
+                        })
+                    }
+                    1 if scene.runtime.elapsed() >= DIAGNOSTICS_SETTLE_SECS => {
+                        scene.diag.stage = 2;
+                        // The settle snapshot only adds when something new showed up.
+                        diagnostics_to_emit(&current, &scene.diag.last_sent).map(|messages| {
+                            scene.diag.last_sent = messages.clone();
+                            WallpaperDiagnosticsPayload {
+                                monitor_id: self.monitor_id.clone(),
+                                wallpaper_id: scene.wallpaper_id.clone(),
+                                messages,
+                            }
+                        })
+                    }
+                    1 => None,
+                    // Post-settle: a later property reload (`flush_pending_reload`)
+                    // replaces the load warnings, and new runtime diagnostics can
+                    // appear — emit when something new showed up instead of stranding
+                    // the reload warnings (returning nothing forever after stage 2
+                    // kept them from ever reaching the UI).
+                    _ => diagnostics_to_emit(&current, &scene.diag.last_sent).map(|messages| {
+                        scene.diag.last_sent = messages.clone();
+                        WallpaperDiagnosticsPayload {
+                            monitor_id: self.monitor_id.clone(),
+                            wallpaper_id: scene.wallpaper_id.clone(),
+                            messages,
+                        }
+                    }),
+                }
+            }
+            _ => None,
+        };
+        let mut out = Vec::new();
+        if let Some(payload) = scene_payload {
+            if let Some(wallpaper_id) = clear_id {
                 self.diag_clear.take();
-                return Some(WallpaperDiagnosticsPayload {
+                out.push(WallpaperDiagnosticsPayload {
+                    monitor_id: self.monitor_id.clone(),
+                    wallpaper_id,
+                    messages: Vec::new(),
+                });
+            }
+            out.push(payload);
+        } else if !matches!(self.content, Content::Scene(_)) {
+            if let Some(wallpaper_id) = clear_id {
+                self.diag_clear.take();
+                out.push(WallpaperDiagnosticsPayload {
                     monitor_id: self.monitor_id.clone(),
                     wallpaper_id,
                     messages: Vec::new(),
                 });
             }
         }
-        let Content::Scene(scene) = &mut self.content else {
-            return None;
-        };
-        let current = scene.diagnostics();
-        let first = match scene.diag.stage {
-            0 => {
-                scene.diag.stage = 1;
-                true
-            }
-            1 if scene.runtime.elapsed() >= DIAGNOSTICS_SETTLE_SECS => {
-                scene.diag.stage = 2;
-                false
-            }
-            1 => return None,
-            // Post-settle: a later property reload (`flush_pending_reload`)
-            // replaces the load warnings, and new runtime diagnostics can
-            // appear — emit when something new showed up instead of stranding
-            // the reload warnings (`take_diagnostics` returning `None` forever
-            // after stage 2 kept them from ever reaching the UI).
-            _ => {
-                let messages = diagnostics_to_emit(&current, &scene.diag.last_sent)?;
-                scene.diag.last_sent = messages.clone();
-                return Some(WallpaperDiagnosticsPayload {
-                    monitor_id: self.monitor_id.clone(),
-                    wallpaper_id: scene.wallpaper_id.clone(),
-                    messages,
-                });
-            }
-        };
-        // Every new load replaces the UI's list (an empty list clears the previous scene's
-        // messages); the settle snapshot only adds when something new showed up.
-        let messages = if first {
-            current
-        } else {
-            diagnostics_to_emit(&current, &scene.diag.last_sent)?
-        };
-        scene.diag.last_sent = messages.clone();
-        Some(WallpaperDiagnosticsPayload {
-            monitor_id: self.monitor_id.clone(),
-            wallpaper_id: scene.wallpaper_id.clone(),
-            messages,
-        })
+        out
     }
 
     fn monitor_aspect(&self) -> f32 {
@@ -4616,11 +4657,19 @@ fn run_renderer(
                         kept.push(m);
                     } else if diff.unchanged.contains(&m.monitor_id) {
                         carried.insert(m.monitor_id.clone(), m.into_carry());
-                    } else if let Some(wallpaper_id) = m.diag_clear.clone() {
-                        removed_diag_clears.push((m.monitor_id.clone(), wallpaper_id));
-                    } else if let Content::Scene(scene) = &m.content {
-                        removed_diag_clears
-                            .push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
+                    } else {
+                        // Both, independently: a monitor can hold a pending
+                        // clear for the *previous* scene and a live scene
+                        // whose own diagnostics are showing — dropping it
+                        // must queue clears for both, not just the first an
+                        // else-if chain sees.
+                        if let Some(wallpaper_id) = m.diag_clear.clone() {
+                            removed_diag_clears.push((m.monitor_id.clone(), wallpaper_id));
+                        }
+                        if let Content::Scene(scene) = &m.content {
+                            removed_diag_clears
+                                .push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
+                        }
                     }
                 }
                 // Only displays that still had a renderer keep their window.
@@ -4657,8 +4706,9 @@ fn run_renderer(
                 // with its Carry: queue its diagnostics clear the same way.
                 for (monitor_id, carry) in carried {
                     if let Some(wallpaper_id) = carry.diag_clear.clone() {
-                        removed_diag_clears.push((monitor_id, wallpaper_id));
-                    } else if let Content::Scene(scene) = &carry.content {
+                        removed_diag_clears.push((monitor_id.clone(), wallpaper_id));
+                    }
+                    if let Content::Scene(scene) = &carry.content {
                         removed_diag_clears.push((monitor_id, scene.wallpaper_id.clone()));
                     }
                 }
@@ -4867,6 +4917,12 @@ fn run_renderer(
             platform_event,
             photo_ready,
             clock_ticked: clock_minute != last_clock_minute,
+            // A deferred diagnostics clear or an un-emitted scene settle must
+            // not be stranded by the idle skip (see `take_diagnostics`).
+            diagnostics_pending: monitors.iter().any(|m| {
+                m.diag_clear.is_some()
+                    || matches!(&m.content, Content::Scene(scene) if scene.diag.stage < 2)
+            }),
         }) {
             host.wait_for_change(epoch, IDLE_WAIT);
             continue;
@@ -4983,15 +5039,41 @@ fn run_renderer(
                 owners[index],
             );
             m.finish_scene(&gpu.device, &gpu.queue, rt);
+        }
+        // Recompute sound owners AFTER the `finish_scene` installs above and
+        // BEFORE the property-flush loop below: the pre-pass snapshot predates
+        // those installs, so flushing with it gave a newly installed scene
+        // the previous content's ownership (or none) for a whole pass.
+        // Two-phase again: every loser stops before any gainer starts, then
+        // the fresh owner/volume is synced into each scene before the flush
+        // and the frame pass.
+        let owners = sound_owners(
+            &monitors
+                .iter()
+                .map(|m| match &m.content {
+                    Content::Scene(scene) => Some((scene_key(&scene.desc), playing(&m.monitor_id))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        for (m, owner) in monitors.iter_mut().zip(&owners) {
             if let Content::Scene(scene) = &mut m.content {
-                // Sync paused/owner/volume from this pass's runtime *before* the
-                // property flush, so a sound replan triggered by the properties
-                // below starts with fresh state (previously it used last frame's
-                // sync, and `frame()` only caught up after the flush had already
-                // snapshotted the stale volume). Hidden monitors skip `frame()`
-                // and its sync too, so they are skipped here as well; ownership
-                // loss was already applied in the pre-pass above regardless.
-                // `frame()` re-syncs idempotently later in the pass.
+                if scene.sound_owner && !*owner {
+                    scene.set_sound_owner(false);
+                }
+            }
+        }
+        // Flush loop, under the recomputed owners: sync paused/owner/volume
+        // from this pass's runtime *before* the property flush, so a sound
+        // replan triggered by the properties starts with fresh state
+        // (previously it used last frame's sync, and `frame()` only caught
+        // up after the flush had already snapshotted the stale volume).
+        // Hidden monitors skip `frame()` and its sync too, so they are
+        // skipped here as well; ownership loss was already applied in the
+        // pre-passes above regardless. `frame()` re-syncs idempotently later.
+        for (index, m) in monitors.iter_mut().enumerate() {
+            let rt = rt_of(&m.monitor_id);
+            if let Content::Scene(scene) = &mut m.content {
                 if !shows_system_wallpaper(rt) {
                     scene.set_paused(!playing(&m.monitor_id));
                     scene.set_sound_owner(owners[index]);
@@ -5011,28 +5093,6 @@ fn run_renderer(
                 }
                 // A debounced property reload still waiting: keep ticking until it ran.
                 animating |= scene.flush_pending_reload(&gpu.device, &gpu.queue);
-            }
-        }
-        // Recompute sound owners AFTER the scene swaps in the pass above:
-        // the pre-pass snapshot predates `finish_scene` installs, so a newly
-        // installed scene was property-flushed/framed with the previous
-        // content's ownership (or none) for a whole pass. Two-phase again:
-        // every loser stops before any gainer starts, then the fresh
-        // owner/volume is synced into each scene before the frame pass.
-        let owners = sound_owners(
-            &monitors
-                .iter()
-                .map(|m| match &m.content {
-                    Content::Scene(scene) => Some((scene_key(&scene.desc), playing(&m.monitor_id))),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-        );
-        for (m, owner) in monitors.iter_mut().zip(&owners) {
-            if let Content::Scene(scene) = &mut m.content {
-                if scene.sound_owner && !*owner {
-                    scene.set_sound_owner(false);
-                }
             }
         }
         for (index, m) in monitors.iter_mut().enumerate() {
@@ -5087,7 +5147,7 @@ fn run_renderer(
                 if let Some(err) = m.pending_error.take() {
                     emit_json(app, EVENT_WALLPAPER_ERROR, err);
                 }
-                if let Some(diagnostics) = m.take_diagnostics(&running_wallpapers) {
+                for diagnostics in m.take_diagnostics(&running_wallpapers) {
                     emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);
                 }
                 continue;
@@ -5161,7 +5221,7 @@ fn run_renderer(
             if let Some(err) = m.pending_error.take() {
                 emit_json(app, EVENT_WALLPAPER_ERROR, err);
             }
-            if let Some(diagnostics) = m.take_diagnostics(&running_wallpapers) {
+            for diagnostics in m.take_diagnostics(&running_wallpapers) {
                 emit_json(app, EVENT_WALLPAPER_DIAGNOSTICS, diagnostics);
             }
         }
@@ -5192,6 +5252,32 @@ fn run_renderer(
     // flight crashed the NVIDIA Vulkan driver when switching GPUs.
     if end != RunEnd::DeviceLost {
         let _ = gpu.device.poll(wgpu::Maintain::Wait);
+    }
+    if end == RunEnd::DeviceLost {
+        // The monitors are dropped without a carry (a rebuilt device starts
+        // from fresh renderers): queue diagnostics clears for every dropped
+        // monitor first, or the UI keeps the dead scenes' messages forever.
+        // Both a pending clear and a live scene's list are cleared.
+        let mut clears: Vec<(String, Option<String>)> = Vec::new();
+        for m in &monitors {
+            if let Some(wallpaper_id) = &m.diag_clear {
+                clears.push((m.monitor_id.clone(), wallpaper_id.clone()));
+            }
+            if let Content::Scene(scene) = &m.content {
+                clears.push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
+            }
+        }
+        for (monitor_id, wallpaper_id) in clears {
+            emit_json(
+                app,
+                EVENT_WALLPAPER_DIAGNOSTICS,
+                WallpaperDiagnosticsPayload {
+                    monitor_id,
+                    wallpaper_id,
+                    messages: Vec::new(),
+                },
+            );
+        }
     }
     monitors.clear();
     let _ = gpu.device.poll(wgpu::Maintain::Wait);
@@ -5896,6 +5982,7 @@ mod tests {
             platform_event: false,
             photo_ready: false,
             clock_ticked: false,
+            diagnostics_pending: false,
         };
         assert!(can_skip_idle_pass(idle));
         for changed in [
@@ -5925,6 +6012,10 @@ mod tests {
             },
             IdleState {
                 clock_ticked: true,
+                ..idle
+            },
+            IdleState {
+                diagnostics_pending: true,
                 ..idle
             },
         ] {

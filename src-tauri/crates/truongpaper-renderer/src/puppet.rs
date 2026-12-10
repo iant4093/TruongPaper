@@ -606,6 +606,18 @@ fn name_reaches_anchor_terminator(bytes: &[u8], pos: usize) -> bool {
 /// instead of a boolean exactness test certifying whichever shift it met
 /// first.
 fn header_score(bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
+    header_score_inner(bytes, pos, require_anchor, true)
+}
+
+/// `header_score` with the successor-peer penalty optionally disabled: the
+/// peer-credibility check inside the penalty must not recurse (each raw
+/// neighbour score would re-enter the penalty for its own successor).
+fn header_score_inner(
+    bytes: &[u8],
+    pos: usize,
+    require_anchor: bool,
+    apply_peer_penalty: bool,
+) -> Option<i32> {
     if !plausible_header(bytes, pos) {
         return None;
     }
@@ -636,7 +648,22 @@ fn header_score(bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
     }
     if first_empty {
         if printable_ascii && !eff.is_empty() {
-            score += 20;
+            // Shift signature: for an id >= 256 header, the +1 successor
+            // parse reads id>>8 (the low id byte shifted out). When that
+            // successor id matches exactly, this empty-first candidate is
+            // the verbatim header (a shifted *predecessor* parse whose
+            // absorbed byte was the empty terminator would not reproduce
+            // it), so its second name earns the normal-name bonus (+50)
+            // instead of the discounted empty-first one (+20).
+            let successor_id = bytes
+                .get(pos + 1..pos + 5)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes);
+            if id >= 256 && successor_id == Some(id >> 8) {
+                score += 50;
+            } else {
+                score += 20;
+            }
         } else if utf8_printable {
             score += 15;
         } else {
@@ -660,23 +687,44 @@ fn header_score(bytes: &[u8], pos: usize, require_anchor: bool) -> Option<i32> {
     }
     // Shifted predecessor: this candidate sits one byte before the true
     // header, so its name absorbed the true header's last `unk` byte. When
-    // that absorbed byte is printable and the next parse is a credible
-    // anchored header (plausible, anchored mode, small positive id other
-    // than the degenerate id-1 successor parse of an id>=256 header),
-    // penalise heavily: otherwise the predecessor's extended printable
-    // name plus its zero-`unk` bonus outscores the true header (whose own
-    // printable `unk` byte just drew the penalty above). The peer's field
-    // bytes are read directly (no recursive scoring).
-    if !first_empty {
-        if let Some(name0) = bytes.get(name_start).copied() {
-            if (0x20..=0x7e).contains(&name0) {
+    // the next parse is itself credible-exact — not merely plausible, and
+    // not merely the `id>>8` shift-signature of *this* candidate read as a
+    // successor parse — penalise heavily: otherwise the predecessor's
+    // extended printable name plus its zero-`unk` bonus outscores the true
+    // header (whose own printable `unk` byte just drew the penalty above).
+    // This applies to empty-first candidates too: a predecessor whose
+    // absorbed byte was the NUL terminator reads empty-first with the true
+    // name as its second string, so the effective-name first byte (not the
+    // raw first-name byte) decides printability. Peer credibility is the
+    // peer's raw (penalty-free) score reaching the exact-header threshold
+    // without the successor `unk`-swallow signature: a shifted successor
+    // parse of this very header has `unk` byte 3 == this name's first
+    // (printable) byte, which exempts this candidate — including the
+    // degenerate id-1 successor of an id>=256 header — via that unk byte
+    // instead of a blanket `peer_id > 1` exclusion (which also exempted a
+    // genuine id-1 header's predecessor).
+    if apply_peer_penalty {
+        if let Some(eff0) = eff.first().copied() {
+            if (0x20..=0x7e).contains(&eff0) {
                 let peer = pos + 1;
                 if plausible_header(bytes, peer) && header_mode_is_anchor(bytes, peer) {
                     if let Some(peer_id_bytes) = bytes.get(peer..peer + 4) {
                         let peer_id =
                             i32::from_le_bytes(peer_id_bytes.try_into().unwrap_or([0; 4]));
                         let peer_unk3 = bytes.get(peer + 7).copied();
-                        if peer_id > 1 && peer_id <= 10_000 && peer_unk3 == Some(name0) {
+                        let successor_swallow = peer_unk3
+                            .is_some_and(|b| (0x20..=0x7e).contains(&b) && b == eff0)
+                            // Empty-first successor shift: the +1 parse of an
+                            // empty-first id>=256 header reads id>>8 with its
+                            // `unk` last byte at this candidate's empty
+                            // terminator — a mere shift successor, however
+                            // credible its raw score, never penalises it.
+                            || (first_empty && id >= 256 && peer_id == (id >> 8));
+                        let peer_credible = (1..=10_000).contains(&peer_id)
+                            && !successor_swallow
+                            && header_score_inner(bytes, peer, true, false)
+                                .is_some_and(|s| s >= 60);
+                        if peer_credible {
                             score -= 70;
                         }
                     }
@@ -872,8 +920,12 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
         if !name_scan(&mut pos) {
             return false;
         }
-        if pos > p + 8 && bytes[pos - 2] == 0 && pos - 1 == p + 8 {
-            // Empty first name: the parser reads a second cstr as the name.
+        // Empty first name: the terminator the scan just consumed sits at
+        // the name start (`pos - 1 == p + 8`). Test that terminator byte —
+        // not `unk`'s last byte (`bytes[pos - 2]`), which is an unrelated
+        // field byte and rejected empty-name headers with a nonzero one.
+        if pos == p + 9 && bytes.get(pos - 1) == Some(&0) {
+            // The parser reads a second cstr as the name.
             if !name_scan(&mut pos) {
                 return false;
             }
@@ -1485,6 +1537,15 @@ mod resync_tests {
         let at = bytes.len();
         bytes.extend(header_custom(9, [0x41, 0, 0, 1], &vec![b'a'; 300]));
         assert_eq!(find_next_header(&bytes, 0), Some(at));
+    }
+
+    #[test]
+    fn round10_empty_first_shift_signature_header() {
+        // Empty first name with id>=256: the successor parse reads id>>8 (=1)
+        // and the second name earns the full normal bonus.
+        let bytes = header_custom(256, [0, 0, 0, 0], b"\x00wave");
+        assert_eq!(header_score(&bytes, 0, true), Some(135));
+        assert!(exact_header(&bytes, 0));
     }
 
     #[test]

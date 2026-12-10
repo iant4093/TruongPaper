@@ -218,6 +218,46 @@ describe('WindowsCaptionButtons', () => {
     }
   });
 
+  it('focus AFTER backoff exhaustion re-queries and RESETS the retry budget (a fresh 500ms backoff runs)', async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockRejectedValue(new Error('ipc down'));
+      await act(async () => { render(<WindowsCaptionButtons />); });
+      // Drive to exhaustion exactly as the exhaustion test above: initial
+      // query + 5 retries (500/1000/2000/4000/8000) = 6 calls, then stopped.
+      for (const delay of [500, 1000, 2000, 4000, 8000]) {
+        await act(async () => { await vi.advanceTimersByTimeAsync(delay); });
+      }
+      expect(invokeMock.mock.calls.length).toBe(6);
+      await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+      expect(invokeMock.mock.calls.length).toBe(6); // exhausted: nothing fires
+      // Focus after exhaustion: the handler resets attempt=0 and re-queries
+      // IMMEDIATELY (call #7, still failing → fail-closed Close label)…
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      expect(invokeMock.mock.calls.length).toBe(7);
+      expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy();
+      // …and because the budget reset, a FRESH backoff is armed: nothing at
+      // 499ms, the retry fires at exactly 500ms (call #8). Without the reset
+      // (attempt still at MAX_RETRIES) the post-focus failure would schedule
+      // nothing and #8 would never happen.
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(invokeMock.mock.calls.length).toBe(7);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(invokeMock.mock.calls.length).toBe(8);
+      // The reset ladder continues: next retry at 1000ms (#9), where a now-
+      // succeeding query flips the label to Hide and stops the ladder.
+      invokeMock.mockResolvedValue(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(invokeMock.mock.calls.length).toBe(9);
+      expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+      expect(invokeMock.mock.calls.length).toBe(9);
+    } finally {
+      invokeMock.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
   it('the mac/linux traffic-light variant closes through the same reopenable gate', async () => {
     // Platform stub: App picks WindowsCaptionButtons only on Windows
     // (isWindowsPlatform reads navigator.platform); elsewhere the traffic

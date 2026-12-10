@@ -292,7 +292,11 @@ export const AllWallpapersView: React.FC<{
   const canApply = !!activeMonitorId;
   const loaded = useAppStore((s) => s.loaded);
   const loadFailed = useAppStore((s) => s.loadFailed);
-  const emptyLibrary = loaded && wallpapers.length === 0
+  const playlistsLoaded = useAppStore((s) => s.playlistsLoaded);
+  // Not "empty besides Photography" when playlists exist, and not when the
+  // playlist list is still unknown (playlistsLoaded false — soft failure
+  // or not yet landed): both would assert an emptiness we cannot know.
+  const emptyLibrary = loaded && playlistsLoaded && wallpapers.length === 0 && playlists.length === 0
     && !Object.values(downloadsById).some((d) => d.state !== 'completed');
   // When the empty state unmounts (e.g. after an import from it), focus would fall to
   // <body>; move it to the search box instead.
@@ -313,7 +317,6 @@ export const AllWallpapersView: React.FC<{
   // Soft playlist failure: the library loaded but playlist_list failed
   // (playlistsLoaded stays false, loadFailed false) — the playlists slice
   // gets its own Retry instead of silently showing a stale/empty list.
-  const playlistsLoaded = useAppStore((s) => s.playlistsLoaded);
   const softPlaylistsFailed = loaded && !loadFailed && !playlistsLoaded;
   const wasSoftPlaylistsFailed = useRef(false);
   useEffect(() => {

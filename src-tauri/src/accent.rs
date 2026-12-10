@@ -264,12 +264,37 @@ mod imp {
             .any(|m| m.is_primary && m.id == monitor_id)
     }
 
+    /// The span source `item`'s apply actually landed on, when it routed
+    /// there: the routed entry is a span-eligible runtime showing this
+    /// wallpaper. `None` for per-display applies (Web/Video/Application) and
+    /// for span-eligible applies whose routed entry shows something else.
+    fn landed_span_source(
+        state: &AppState,
+        monitor_id: &str,
+        wallpaper_id: &str,
+    ) -> Option<String> {
+        let routed = state.host.route_apply(monitor_id, true);
+        if routed == monitor_id {
+            return None;
+        }
+        let rt = state.host.monitor(&routed)?;
+        (rt.active.span_eligible() && rt.wallpaper_id.as_deref() == Some(wallpaper_id))
+            .then_some(routed)
+    }
+
     /// `item` was just applied to `monitor_id`.
     pub fn wallpaper_applied(app: &AppHandle, monitor_id: &str, item: &WallpaperItem) {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
-        if !enabled(&state) || !is_primary(app, monitor_id) {
+        // Primary-drawn check: the target itself, or the span source this
+        // apply landed on (a scene applied *via* a secondary display draws
+        // on the primary when the span source is primary, so its scheme
+        // color is the primary's accent even though the target was not).
+        let on_primary = is_primary(app, monitor_id)
+            || landed_span_source(&state, monitor_id, &item.wallpaper_id)
+                .is_some_and(|routed| is_primary(app, &routed));
+        if !enabled(&state) || !on_primary {
             return;
         }
         // A photo's color still being worked out must not land after this wallpaper's.
@@ -297,7 +322,12 @@ mod imp {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
-        if !enabled(&state) || !is_primary(app, monitor_id) {
+        // Photos are span-eligible: a photo shown via a secondary display
+        // draws from the span source, so the routed entry counts for the
+        // primary check exactly like in `wallpaper_applied`.
+        let routed = state.host.route_apply(monitor_id, true);
+        let on_primary = is_primary(app, monitor_id) || is_primary(app, &routed);
+        if !enabled(&state) || !on_primary {
             return;
         }
         photo_color(app, &state, path, decoded);

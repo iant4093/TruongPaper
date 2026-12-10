@@ -402,10 +402,13 @@ pub fn list_unused_queue(
     Ok(items)
 }
 
-/// Favorites belong to the local collection regardless of the active rotation filter.
+/// Favorites belong to the local collection regardless of the active rotation filter,
+/// but a blacklisted photo never lists (mirroring the Favorites rotation pool: a
+/// backup/pending-favorite restore can re-mark a blacklisted row favorite+present).
 pub fn list_favorite_photos(conn: &Connection, app_data_dir: &Path) -> CoreResult<Vec<PhotoItem>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {PHOTO_ITEM_COLUMNS} FROM photos_cache WHERE file_present = 1 AND is_favorite = 1
+         AND id NOT IN (SELECT photo_id FROM photos_blacklist)
          ORDER BY last_shown_at DESC, downloaded_at DESC, id"
     ))?;
     let photos = stmt
@@ -2441,6 +2444,18 @@ mod tests {
         let ids: Vec<_> = plan.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["keep"]);
         assert_eq!(cached_bytes_total(&conn).unwrap(), 15);
+    }
+
+    #[test]
+    fn list_favorite_photos_excludes_blacklisted_rows() {
+        let conn = db();
+        let dir = TempDir::new();
+        add(&conn, &dir, &photo("fav", "s", 1, 1, 5, 1));
+        set_favorite(&conn, "fav", true).unwrap();
+        conn.execute("INSERT INTO photos_blacklist VALUES ('fav', 's', 1)", [])
+            .unwrap();
+        let favorites = list_favorite_photos(&conn, &dir.0).unwrap();
+        assert!(favorites.is_empty(), "blacklisted favorite must not list");
     }
 
     #[test]

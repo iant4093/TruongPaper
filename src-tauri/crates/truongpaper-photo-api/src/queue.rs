@@ -982,7 +982,6 @@ async fn download_and_cache_photo<T: PhotoTransport>(
     // A non-reusable leftover (zero-byte/oversized) is NOT deleted yet: it is only removed
     // once a replacement download has been secured (just before the rename below), so a
     // throttled/offline/rejected attempt leaves the previous file untouched.
-    let mut did_download = false;
     let mut skip_rename = false;
     // Reuse a secured replacement kept by an earlier attempt whose final-path removal
     // failed: verify it (non-empty, within the size cap, and exactly the API byte count
@@ -992,6 +991,18 @@ async fn download_and_cache_photo<T: PhotoTransport>(
     // been secured, so a throttled/offline/rejected re-download leaves it untouched.
     let mut stale_kept: Vec<std::path::PathBuf> = Vec::new();
     let mut reused_kept = false;
+    // Whether THIS call promoted a file onto the final path (kept-candidate
+    // rename, or the fresh-download rename below): a kept promotion spends
+    // no network bytes, and a
+    // pre-existing reusable/usable final was NOT promoted by this call — the
+    // insert-failure restoration gate must cover the former without moving
+    // or deleting the latter.
+    let mut promoted_final = false;
+    // A verified kept candidate whose promotion rename failed: alternate
+    // verified candidates are tried next, and if none promotes, the candidate
+    // is skipped (LocalFailure) instead of falling through to a re-download
+    // of bytes already secured on disk.
+    let mut kept_promotion_failed = false;
     if !reusable {
         let candidates = kept_candidate_paths(photos_dir, &meta.id).await;
         for (idx, candidate) in candidates.iter().enumerate() {
@@ -1045,9 +1056,10 @@ async fn download_and_cache_photo<T: PhotoTransport>(
             match tokio::fs::rename(candidate, &final_path).await {
                 Ok(()) => {
                     reused_kept = true;
-                    // Kept-reuse is not a network fetch: `did_download` stays
-                    // false so the success/failure charge sites below never
-                    // count it against the per-refill or daily download budget.
+                    promoted_final = true;
+                    // Kept-reuse is not a network fetch: it is never charged
+                    // (charging happens only at a successful network fetch,
+                    // below).
                     // Replacement secured at the final path: unverified/duplicate
                     // kept copies may now go (the promoted copy is the final).
                     for stale in stale_kept.drain(..) {
@@ -1060,17 +1072,27 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                 }
                 Err(e) => {
                     // Promotion failed: the kept file is still the only copy of
-                    // the download; leave it in place, skip this candidate, and
-                    // let the refill continue with others.
+                    // the download; leave it in place and try the NEXT verified
+                    // candidate (an alternate kept copy may promote cleanly).
+                    // Only if no verified candidate promotes is this candidate
+                    // skipped for this refill (see the post-loop gate below).
                     tracing::warn!(
                         id = %meta.id,
                         kept = %candidate.display(),
                         err = %e,
-                        "could not promote kept photo replacement; keeping it and skipping candidate"
+                        "could not promote kept photo replacement; keeping it and trying alternates"
                     );
-                    return Ok(DownloadStep::LocalFailure);
+                    kept_promotion_failed = true;
                 }
             }
+        }
+        if kept_promotion_failed && !reused_kept && !skip_rename {
+            // Every verified kept candidate failed to promote: the secured
+            // bytes stay at their kept names for a later attempt. Skip this
+            // candidate instead of spending a re-download on bytes already
+            // on disk (they would charge at fetch and likely fail to promote
+            // the same way).
+            return Ok(DownloadStep::LocalFailure);
         }
     }
     if !reusable && !reused_kept && !skip_rename {
@@ -1084,7 +1106,16 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         let _downloaded_bytes = match downloaded {
             Ok(bytes) => {
                 limiter.note_success();
-                did_download = true;
+                // Charge the download ONCE, here at the successful network
+                // fetch: the bytes are spent whatever local step fails next
+                // (final-path removal, promotion rename, DB insert). Later
+                // reuse of the secured kept copy charges 0, so the download
+                // is counted exactly once across attempts — never double-
+                // charged on reuse, never free on an insert failure.
+                *downloads += 1;
+                if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
+                    tracing::warn!("could not count the photo download: {err}");
+                }
                 bytes
             }
             Err(e) if e.is_throttle() => {
@@ -1138,9 +1169,10 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                         "could not remove leftover photo file; keeping the existing usable file"
                     );
                     skip_rename = true;
-                    // The kept file was already on disk: a later insert failure must not
-                    // delete it as an orphaned fresh download, nor burn a download slot.
-                    did_download = false;
+                    // The existing final was already on disk and was NOT
+                    // promoted by this call (`promoted_final` stays false), so
+                    // a later insert failure leaves it untouched. The dropped
+                    // duplicate download was already charged at fetch time.
                     let _ = tokio::fs::remove_file(&part_path).await;
                     // The existing usable final is the secured replacement: stale
                     // kept copies are duplicates now and may go.
@@ -1177,26 +1209,22 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                             }
                         }
                     }
-                    // Fresh-download failure: the bytes were spent, so charge
-                    // both budgets now (see the rename-failure site below).
-                    if did_download {
-                        *downloads += 1;
-                        if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
-                            tracing::warn!("could not count the photo download: {err}");
-                        }
-                    }
+                    // Fresh-download failure: already charged once at fetch
+                    // (the network bytes are spent regardless of this local
+                    // failure); do not charge again here.
                     return Ok(DownloadStep::LocalFailure);
                 }
             }
         }
         // Commit order: rename into place first, insert the DB row next, and only then evict
-        // and charge the budgets — a failed rename/insert must not cost the user
-        // already-cached photos (no eviction before commit). Fresh-download
-        // bytes ARE charged at the local-failure returns above, though: they
-        // were spent regardless of the local failure.
+        // — a failed rename/insert must not cost the user already-cached photos
+        // (no eviction before commit). The download budget was already charged
+        // once at fetch time above: the bytes were spent regardless of any
+        // local failure that follows.
         if !skip_rename {
             match tokio::fs::rename(&part_path, &final_path).await {
                 Ok(()) => {
+                    promoted_final = true;
                     // Replacement secured at the final path: unverified kept
                     // copies from earlier attempts are duplicates now.
                     for stale in stale_kept.drain(..) {
@@ -1221,20 +1249,12 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                     if secured {
                         part_guard.keep();
                     }
-                    // Fresh-download failure: charge both budgets (refill
-                    // counter + daily record) exactly as on success — the
-                    // network bytes are gone either way, and not charging
-                    // would let repeated local failures blow past
-                    // `max_downloads`/the daily limit. Kept-reuse (where
-                    // `did_download` is false) spends no network bytes and
-                    // charges nothing, on failure or on the eventual
-                    // reuse success.
-                    if did_download {
-                        *downloads += 1;
-                        if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
-                            tracing::warn!("could not count the photo download: {err}");
-                        }
-                    }
+                    // Fresh-download failure: already charged once at fetch
+                    // (see the fetch site) — the network bytes are gone
+                    // either way, and charging here again would double-count
+                    // the same download on its eventual kept-reuse success.
+                    // Kept-reuse spends no network bytes and charges nothing,
+                    // on failure or on the eventual reuse success.
                     return Ok(DownloadStep::LocalFailure);
                 }
             }
@@ -1280,11 +1300,17 @@ async fn download_and_cache_photo<T: PhotoTransport>(
             downloaded_at: now_ms(),
         },
     ) {
-        if did_download {
-            // Not committed: restore the promoted/downloaded final to its kept name
-            // instead of deleting the only copy, so the daily budget stays unspent
-            // and the next attempt can re-promote it without a re-download. Only
-            // when no kept name could be secured at all does the file go (an
+        if promoted_final {
+            // Not committed: restore the final THIS call promoted (a fresh
+            // download's rename, or a kept candidate promoted onto the final
+            // path) to its kept name instead of deleting the only copy, so
+            // the next attempt can re-promote it without a re-download. The
+            // download was already charged once at fetch time (a kept
+            // promotion charged nothing and its reuse stays free), so the
+            // restored copy is never double-charged. A pre-existing final
+            // (reusable, or the usable final kept when removal failed) was
+            // not promoted by this call and is left untouched. Only when no
+            // kept name could be secured at all does the file go (an
             // orphaned final with no DB row would burn cache budget forever).
             let kept_dest = secure_kept_copy(&final_path, photos_dir, &meta.id).await;
             if kept_dest == final_path {
@@ -1299,12 +1325,8 @@ async fn download_and_cache_photo<T: PhotoTransport>(
     for kept in kept_candidate_paths(photos_dir, &meta.id).await {
         let _ = tokio::fs::remove_file(&kept).await;
     }
-    if did_download {
-        *downloads += 1;
-        if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
-            tracing::warn!("could not count the photo download: {err}");
-        }
-    }
+    // No charge here: a fresh download was charged once at fetch time, and
+    // kept/reusable reuse charges 0.
     // Evict after the commit: the new row is in place (and not itself evictable), and a
     // failed eviction only leaves the cache temporarily over its limit. Incoming bytes are
     // 0 here: the row just inserted already counts toward the current total, so passing

@@ -610,7 +610,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // value (`<div title="<script id='valve-ssr-data'>">`), or another script's
     // text is rejected — the marker is only real inside an actual `<script …>`
     // start tag. (Bounded: this runs at most once per candidate occurrence.)
-    let marker_context_ok = |at: usize| -> bool {
+    let marker_context_ok = |at: usize| -> Option<usize> {
         // Element contents that are raw text / RCDATA (plus inert template
         // contents): a `<script …>` spelled inside them is text, not a tag, so the
         // scan skips to the matching end tag. `plaintext` never ends.
@@ -630,10 +630,114 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // not modelled: content under them stays foreign here, which can
         // only reject a marker that spec parsing would accept (safe side).
         let mut foreign_stack: Vec<String> = Vec::new();
+        // Special HTML elements opened inside foreign content: while one is
+        // the current node, a `</svg>`/`</math>` end tag is ignored by the
+        // "in body" end-tag rule (only a foreign current node pops the
+        // matching foreign element), so the foreign stack only pops when
+        // this is empty. Shared by the main scanner and the template
+        // scanner (svg-in-template).
+        let mut foreign_html_open: Vec<String> = Vec::new();
+        // HTML "special" category elements (subset sufficient for the
+        // current-node test above): an end tag for one of these inside
+        // foreign content makes it the current node.
+        const SPECIAL_HTML_TAGS: [&str; 81] = [
+            "address",
+            "applet",
+            "area",
+            "article",
+            "aside",
+            "base",
+            "basefont",
+            "bgsound",
+            "blockquote",
+            "body",
+            "br",
+            "button",
+            "caption",
+            "center",
+            "col",
+            "colgroup",
+            "dd",
+            "details",
+            "dir",
+            "div",
+            "dl",
+            "dt",
+            "embed",
+            "fieldset",
+            "figcaption",
+            "figure",
+            "footer",
+            "form",
+            "frame",
+            "frameset",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "head",
+            "header",
+            "hgroup",
+            "hr",
+            "html",
+            "iframe",
+            "img",
+            "input",
+            "li",
+            "link",
+            "listing",
+            "main",
+            "marquee",
+            "menu",
+            "meta",
+            "nav",
+            "noembed",
+            "noframes",
+            "noscript",
+            "object",
+            "ol",
+            "p",
+            "param",
+            "plaintext",
+            "pre",
+            "script",
+            "section",
+            "select",
+            "source",
+            "style",
+            "summary",
+            "table",
+            "tbody",
+            "td",
+            "template",
+            "textarea",
+            "tfoot",
+            "th",
+            "thead",
+            "title",
+            "tr",
+            "track",
+            "ul",
+            "wbr",
+            "xmp",
+        ];
+        // Frameset context (bounded model per spec's "in frameset" /
+        // "after frameset" insertion modes, where a script start tag is an
+        // ignored token): latched by a `<frameset>` start tag in the main
+        // scanner and never cleared — content after a frameset document's
+        // frameset is still frameset-context content for script purposes.
+        let mut frameset_context = false;
         let mut in_cdata = false;
         let mut in_tag = false;
         let mut tag_closing = false;
         let mut tag_name = String::new();
+        // Start offset of the tag currently being scanned in `in_tag`
+        // (the `<'` position): the marker's script start tag is reported
+        // from the main forward scanner state (comment/tag/rawtext aware)
+        // rather than re-derived by a backward search.
+        let mut cur_tag_start = 0usize;
         let mut scanner = TagAttrScanner::default();
         // Raw-text state: the end-tag prefix (`</script` …) that closes it, the tag
         // name, script-data escape state (0 plain, 1 `<!--`-escaped, 2 double-escaped
@@ -738,12 +842,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             continue;
                         }
                         if end_tag_at(i, b"</script") {
-                            let after = skip_tag_tail(i + b"</script".len());
                             if template_script_escape == 2 {
+                                // Double-escaped `</script`: this end tag is
+                                // script DATA, not a tag token — re-enter the
+                                // single-escaped state WITHOUT consuming the
+                                // tag tail, so the delimiter after the name
+                                // is re-consumed in escaped data (mirroring
+                                // the main scanner and the dash-state rules:
+                                // a following `-->` then exits to plain via
+                                // the escaped dash-dash check below, and a
+                                // quoted `>` in the would-be attributes stays
+                                // data instead of being skipped as a tail).
                                 template_script_escape = 1;
-                                i = after;
+                                i += b"</script".len();
                                 continue;
                             }
+                            let after = skip_tag_tail(i + b"</script".len());
                             template_nested.clear();
                             template_script_escape = 0;
                             i = after;
@@ -803,6 +917,22 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     if window.starts_with(b"<!--") {
                         template_in_comment = true;
                         i += 4;
+                        continue;
+                    }
+                    // CDATA inside foreign content nested in the template
+                    // (`<svg><![CDATA[ … ]]>` in template contents) is a real
+                    // CDATA section: the shared foreign stack (svg/math
+                    // tracked below) makes this a tokenizer-level CDATA
+                    // ending at `]]>`, handled by the top-of-loop cdata
+                    // state — not a bogus comment ending at the first `>`.
+                    if !foreign_stack.is_empty()
+                        && html
+                            .as_bytes()
+                            .get(i..)
+                            .is_some_and(|s| s.starts_with(b"<![CDATA["))
+                    {
+                        in_cdata = true;
+                        i += 9;
                         continue;
                     }
                     // Bogus comments inside template contents (`<?…`, `<!…`
@@ -878,13 +1008,35 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 // a template still enters its raw text, so a
                                 // `</template>` in its text stays data.
                                 if ended && !closing {
-                                    if tname == "script" {
+                                    if tname == "svg" || tname == "math" {
+                                        // Foreign content inside the template
+                                        // shares the main foreign stack: a
+                                        // `<script>`/`<style>` under it is a
+                                        // foreign element (not HTML raw text)
+                                        // and `<![CDATA[` is a real section.
+                                        if !self_closing {
+                                            foreign_stack.push(tname.clone());
+                                        }
+                                    } else if !foreign_stack.is_empty() {
+                                        // Foreign element inside the template:
+                                        // no HTML raw-text/nested-template
+                                        // state; only the current-node
+                                        // (special HTML) bookkeeping applies.
+                                        if !self_closing
+                                            && SPECIAL_HTML_TAGS.contains(&tname.as_str())
+                                        {
+                                            foreign_html_open.push(tname.clone());
+                                        }
+                                    } else if tname == "script" {
                                         template_nested = "script".to_string();
                                         template_script_escape = 0;
                                     } else if tname == "template" {
-                                        if !self_closing {
-                                            template_depth += 1;
-                                        }
+                                        // HTML ignores the self-closing
+                                        // solidus on `<template>` too: a
+                                        // nested `<template/>` still opens a
+                                        // template element and increments the
+                                        // depth its `</template>` must close.
+                                        template_depth += 1;
                                     } else if matches!(
                                         tname.as_str(),
                                         "style"
@@ -899,12 +1051,30 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                     ) {
                                         template_nested = tname;
                                     }
-                                } else if ended
-                                    && closing
-                                    && tname == "template"
-                                    && template_depth > 1
-                                {
-                                    template_depth -= 1;
+                                } else if ended && closing {
+                                    if tname == "svg" || tname == "math" {
+                                        // Same current-node rule as the main
+                                        // scanner: ignored while a special
+                                        // HTML element is open inside it.
+                                        if foreign_html_open.is_empty() {
+                                            if let Some(pos) =
+                                                foreign_stack.iter().rposition(|n| n == &tname)
+                                            {
+                                                foreign_stack.truncate(pos);
+                                            }
+                                        }
+                                    } else if tname == "template"
+                                        && template_depth > 1
+                                        && foreign_stack.is_empty()
+                                    {
+                                        template_depth -= 1;
+                                    } else if !foreign_stack.is_empty() {
+                                        if let Some(pos) =
+                                            foreign_html_open.iter().rposition(|n| n == &tname)
+                                        {
+                                            foreign_html_open.truncate(pos);
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -912,28 +1082,32 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                             // checks below / generic raw-end handling.
                         }
                     }
-                    if end_tag_at(i, b"<script") {
+                    // Fallthrough recognitions only in HTML content: inside
+                    // foreign content in the template a `<script>`/`<style>`
+                    // is a foreign element and a `</template>` does not
+                    // close the HTML template depth.
+                    if foreign_stack.is_empty() && end_tag_at(i, b"<script") {
                         template_nested = "script".to_string();
                         template_script_escape = 0;
                         i += 7;
                         continue;
                     }
-                    if end_tag_at(i, b"<style") {
+                    if foreign_stack.is_empty() && end_tag_at(i, b"<style") {
                         template_nested = "style".to_string();
                         i += 6;
                         continue;
                     }
-                    if end_tag_at(i, b"<template") {
+                    if foreign_stack.is_empty() && end_tag_at(i, b"<template") {
                         template_depth += 1;
                         i += 9;
                         continue;
                     }
-                    if end_tag_at(i, &raw_end) && template_depth > 1 {
+                    if foreign_stack.is_empty() && end_tag_at(i, &raw_end) && template_depth > 1 {
                         template_depth -= 1;
                         i += raw_end.len();
                         continue;
                     }
-                    if !end_tag_at(i, &raw_end) {
+                    if !end_tag_at(i, &raw_end) || !foreign_stack.is_empty() {
                         i += 1;
                         continue;
                     }
@@ -962,6 +1136,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     }
                     // Real end tag: switch to parsing it as a (closing) tag.
                     in_tag = true;
+                    cur_tag_start = i;
                     tag_closing = true;
                     tag_name = raw_tag.clone();
                     scanner = TagAttrScanner::default();
@@ -1028,8 +1203,23 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     ) && lower_bytes.get(i.wrapping_sub(2)) == Some(&b'/');
                     if tag_closing {
                         if tag_name == "svg" || tag_name == "math" {
-                            if let Some(pos) = foreign_stack.iter().rposition(|n| n == &tag_name) {
-                                foreign_stack.truncate(pos);
+                            // Only pop the matching foreign element when the
+                            // current node is foreign: while a special HTML
+                            // element opened inside the foreign content is
+                            // still open (`foreign_html_open`), this end tag
+                            // is ignored and the foreign element stays open.
+                            if foreign_html_open.is_empty() {
+                                if let Some(pos) =
+                                    foreign_stack.iter().rposition(|n| n == &tag_name)
+                                {
+                                    foreign_stack.truncate(pos);
+                                }
+                            }
+                        } else if was_foreign {
+                            if let Some(pos) =
+                                foreign_html_open.iter().rposition(|n| n == &tag_name)
+                            {
+                                foreign_html_open.truncate(pos);
                             }
                         }
                     } else if (tag_name == "svg" || tag_name == "math") && !self_closing {
@@ -1038,8 +1228,25 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // an inner `</svg>` pops only the inner element
                         // (the rposition truncate above), never the outer.
                         foreign_stack.push(tag_name.clone());
+                    } else if was_foreign
+                        && !self_closing
+                        && SPECIAL_HTML_TAGS.contains(&tag_name.as_str())
+                    {
+                        // A special HTML element inside foreign content
+                        // becomes the current node until its end tag.
+                        foreign_html_open.push(tag_name.clone());
                     }
-                    if !tag_closing && !was_foreign && RAW_TEXT_TAGS.contains(&tag_name.as_str()) {
+                    if !tag_closing && !was_foreign && tag_name == "frameset" {
+                        // Bounded frameset-context latch (see the variable
+                        // declaration): script tags from here on are ignored
+                        // tokens, in frameset and in after-frameset alike.
+                        frameset_context = true;
+                    }
+                    if !tag_closing
+                        && !was_foreign
+                        && !frameset_context
+                        && RAW_TEXT_TAGS.contains(&tag_name.as_str())
+                    {
                         raw_end = format!("</{tag_name}").into_bytes();
                         raw_tag = tag_name.clone();
                         script_escape = 0;
@@ -1048,7 +1255,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         template_in_comment = false;
                         template_in_bogus_comment = false;
                         template_script_escape = 0;
-                    } else if !tag_closing && !was_foreign && tag_name == "plaintext" {
+                    } else if !tag_closing
+                        && !was_foreign
+                        && !frameset_context
+                        && tag_name == "plaintext"
+                    {
                         raw_end = b"</plaintext".to_vec();
                         raw_tag = tag_name.clone();
                     }
@@ -1129,6 +1340,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 tag_name = String::from_utf8_lossy(&lower_bytes[name_start..j]).into_owned();
                 in_tag = true;
+                cur_tag_start = i;
                 scanner = TagAttrScanner::default();
                 i = j;
                 continue;
@@ -1150,12 +1362,26 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         };
         // A `<script>` inside foreign content (svg/math) is a foreign
         // element, not an HTML script element: never a marker carrier.
-        in_tag && tag_name == "script" && !tag_closing && foreign_stack.is_empty() && quote_ok
+        // The same holds in frameset context (script tokens are ignored
+        // there). On a hit, report the script tag's start as tracked by
+        // this forward scan (comment/rawtext/template state included), so
+        // callers never re-derive it with a state-free backward search.
+        if in_tag
+            && tag_name == "script"
+            && !tag_closing
+            && foreign_stack.is_empty()
+            && !frameset_context
+            && quote_ok
+        {
+            Some(cur_tag_start)
+        } else {
+            None
+        }
     };
     let is_marker_at = |at: usize| -> bool {
-        if !marker_context_ok(at) {
+        let Some(tag_start) = marker_context_ok(at) else {
             return false;
-        }
+        };
         // End boundary: the marker must be the WHOLE id value — the MATCHING
         // closing quote (an `id="valve-ssr-data'` mismatched-quote decoy ends
         // somebody else's string, not this value), or (unquoted) whitespace/`>`
@@ -1172,9 +1398,10 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             (None, Some(&b)) if b.is_ascii_whitespace() || b == b'>' => {}
             _ => return false,
         }
-        let Some(tag_start) = find_script_tag_start(at) else {
-            return false;
-        };
+        // The script tag start (`tag_start`, from the forward scanner
+        // above) is used for the boundary/id-count checks below; the old
+        // state-free backward search could land on a `<script` spelled
+        // inside a comment or another context the forward scan tracked.
         // Walk backwards from the marker value: optional quote, whitespace*, `=`,
         // whitespace*, `id`, then whitespace (the attribute-name boundary).
         let mut i = at;
@@ -1213,25 +1440,39 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // state machine only counts `id` read as an attribute NAME (boundaries:
         // whitespace, `/`, post-quoted-value), never `id=` inside a quoted or
         // unquoted value, and `data-id` accumulates as a different name.
-        let mut scanner = TagAttrScanner::default();
-        let mut j = tag_start + 1;
-        if lower_bytes.get(j) == Some(&b'/') {
-            j += 1;
-        }
-        while j < i
-            && !lower_bytes[j].is_ascii_whitespace()
-            && lower_bytes[j] != b'/'
-            && lower_bytes[j] != b'>'
-        {
-            j += 1;
-        }
-        while j < i {
-            if scanner.feed(lower_bytes[j]) {
-                break;
+        let count_ids_before = |ts: usize| -> usize {
+            let mut scanner = TagAttrScanner::default();
+            let mut j = ts + 1;
+            if lower_bytes.get(j) == Some(&b'/') {
+                j += 1;
             }
-            j += 1;
-        }
-        scanner.id_count == 0
+            while j < i
+                && !lower_bytes[j].is_ascii_whitespace()
+                && lower_bytes[j] != b'/'
+                && lower_bytes[j] != b'>'
+            {
+                j += 1;
+            }
+            while j < i {
+                if scanner.feed(lower_bytes[j]) {
+                    break;
+                }
+                j += 1;
+            }
+            scanner.id_count
+        };
+        count_ids_before(tag_start) == 0
+            || find_script_tag_start(at).is_some_and(|alt| {
+                // Legacy merged-tag fallback (mismatched-quote decoy above):
+                // the forward scanner's tag start is the decoy tag whose
+                // unterminated quoted value swallowed the real opener, so
+                // its earlier `id` counts against the real marker. The
+                // backward search's nearest `<script` is the real opener
+                // in that shape; it is only consulted when the forward
+                // (comment/rawtext-aware) start fails this check, and the
+                // marker itself has already passed the forward scan.
+                alt != tag_start && count_ids_before(alt) == 0
+            })
     };
     // Candidate positions come from the lowercased copy (tag/attribute NAMES are
     // case-insensitive), but the id VALUE match is case-sensitive: only the exact
@@ -1246,7 +1487,8 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // Scan from the tag's `<` (not from inside the id value) with the attribute
     // state machine, so the start tag's real `>` is found even when a quoted
     // value contains one (and a `>` right after `=` still ends the tag).
-    let tag_start = find_script_tag_start(marker).unwrap_or(marker);
+    let tag_start = marker_context_ok(marker)
+        .unwrap_or_else(|| find_script_tag_start(marker).unwrap_or(marker));
     let mut scanner = TagAttrScanner::default();
     let mut start = None;
     {

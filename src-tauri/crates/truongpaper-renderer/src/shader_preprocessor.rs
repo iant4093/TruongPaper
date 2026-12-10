@@ -330,22 +330,41 @@ fn expand_includes_recursive(
 /// old literal single-space prefixes missed entirely. Returns
 /// `(kind, width, declarators)` with declarators as the remaining text.
 fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
-    let core = core.trim();
-    let sp1 = core.find(char::is_whitespace)?;
-    let kind = &core[..sp1];
+    fn take_token<'a>(s: &'a str) -> Option<(&'a str, &'a str)> {
+        let s = s.trim_start();
+        let end = s.find(char::is_whitespace).unwrap_or(s.len());
+        if end == 0 {
+            None
+        } else {
+            Some((&s[..end], &s[end..]))
+        }
+    }
+    let (first, rest) = take_token(core.trim())?;
+    // A precision qualifier may precede the storage qualifier
+    // (`highp varying vec4 …`) or sit between it and the type
+    // (`varying highp vec4 …`); skip either spelling.
+    let (kind, rest) = if matches!(first, "highp" | "mediump" | "lowp") {
+        let (k, r) = take_token(rest)?;
+        (k, r)
+    } else {
+        (first, rest)
+    };
     if !matches!(kind, "varying" | "in" | "out") {
         return None;
     }
-    let rest = core[sp1..].trim_start();
-    let sp2 = rest.find(char::is_whitespace)?;
-    let ty = &rest[..sp2];
+    let (tok, rest) = take_token(rest)?;
+    let (ty, rest) = if matches!(tok, "highp" | "mediump" | "lowp") {
+        take_token(rest)?
+    } else {
+        (tok, rest)
+    };
     let width = match ty {
         "vec2" | "float2" | "ivec2" | "uvec2" | "bvec2" => 2,
         "vec3" | "float3" | "ivec3" | "uvec3" | "bvec3" => 3,
         "vec4" | "float4" | "ivec4" | "uvec4" | "bvec4" => 4,
         _ => return None,
     };
-    Some((kind, width, rest[sp2..].trim_start()))
+    Some((kind, width, rest.trim_start()))
 }
 
 /// Rule 4: Upgrades `varying vec2 <name>;` in the vertex shader to `varying vec4 <name>;`
@@ -468,6 +487,24 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
         .join("\n")
 }
 
+/// Strips leading declaration qualifiers (`const`, `varying`, precision, …)
+/// with whitespace-flexible separation: the qualifier must be followed by any
+/// whitespace run (tabs included), not a literal single space — `varying\tvec4`
+/// or `const  float` otherwise read the qualifier itself as the type token
+/// and the declaration vanished from width/integer collection.
+fn strip_qualifier_words<'a>(mut rest: &'a str, quals: &[&str]) -> &'a str {
+    loop {
+        let trimmed = rest.trim_start();
+        let hit = quals.iter().find(|q| {
+            trimmed.starts_with(**q) && trimmed[q.len()..].starts_with(char::is_whitespace)
+        });
+        match hit {
+            Some(q) => rest = trimmed[q.len()..].trim_start(),
+            None => return trimmed,
+        }
+    }
+}
+
 /// Declared vector/scalar widths in `src` (line- and statement-scoped declarations,
 /// grouped declarators included), used to size linked-varying widening correctly.
 fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
@@ -482,26 +519,20 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
     for line in src.lines() {
         let code = line.split("//").next().unwrap_or(line);
         for segment in code.split([';', '{', '}']) {
-            let mut rest = segment.trim();
-            loop {
-                let stripped = [
-                    "const ",
-                    "varying ",
-                    "uniform ",
-                    "attribute ",
-                    "in ",
-                    "out ",
-                    "highp ",
-                    "mediump ",
-                    "lowp ",
-                ]
-                .iter()
-                .find_map(|p| rest.strip_prefix(p).map(str::trim_start));
-                match stripped {
-                    Some(r) => rest = r,
-                    None => break,
-                }
-            }
+            let rest = strip_qualifier_words(
+                segment.trim(),
+                &[
+                    "const",
+                    "varying",
+                    "uniform",
+                    "attribute",
+                    "in",
+                    "out",
+                    "highp",
+                    "mediump",
+                    "lowp",
+                ],
+            );
             let mut parts = rest.splitn(2, char::is_whitespace);
             let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
                 continue;
@@ -565,18 +596,10 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
                     if clause_idx > 0 {
                         inherited_width = None;
                     }
-                    let mut rest = clause.trim();
-                    loop {
-                        let stripped = [
-                            "const ", "in ", "out ", "inout ", "highp ", "mediump ", "lowp ",
-                        ]
-                        .iter()
-                        .find_map(|p| rest.strip_prefix(p).map(str::trim_start));
-                        match stripped {
-                            Some(r) => rest = r,
-                            None => break,
-                        }
-                    }
+                    let rest = strip_qualifier_words(
+                        clause.trim(),
+                        &["const", "in", "out", "inout", "highp", "mediump", "lowp"],
+                    );
                     let mut parts = rest.split_whitespace();
                     let (Some(first), second) = (parts.next(), parts.next()) else {
                         continue;
@@ -659,27 +682,22 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
             )
     };
     let mut names: HashSet<String> = HashSet::new();
-    fn strip_qualifiers<'a>(mut rest: &'a str) -> &'a str {
-        loop {
-            let stripped = [
-                "const ",
-                "varying ",
-                "uniform ",
-                "attribute ",
-                "in ",
-                "out ",
-                "inout ",
-                "highp ",
-                "mediump ",
-                "lowp ",
-            ]
-            .iter()
-            .find_map(|p| rest.strip_prefix(p).map(str::trim_start));
-            match stripped {
-                Some(r) => rest = r,
-                None => return rest,
-            }
-        }
+    fn strip_qualifiers<'a>(rest: &'a str) -> &'a str {
+        strip_qualifier_words(
+            rest,
+            &[
+                "const",
+                "varying",
+                "uniform",
+                "attribute",
+                "in",
+                "out",
+                "inout",
+                "highp",
+                "mediump",
+                "lowp",
+            ],
+        )
     }
     let clean_name = |raw: &str| -> String {
         raw.split(['[', '='])
@@ -1433,7 +1451,7 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
             out.push_str(&frag_src[pos..at]);
             let proj = matches!(
                 inside_sample_call(&frag_src[..at]).as_deref(),
-                Some("textureProj" | "textureLodProj")
+                Some("textureProj" | "textureLodProj" | "textureProjGrad")
             );
             out.push_str(if proj { from } else { to });
             pos = at + from.len();
@@ -1445,16 +1463,19 @@ pub fn apply_fragment_texcoord_compatibility(frag_src: &str) -> String {
 
 /// The innermost texture-sampling call enclosing the end of `src` (any
 /// spelling, at any nesting depth below the sampler), if any. The caller
-/// needs the *name*: `textureProj`/`textureLodProj` take vec4 projected
-/// coordinates and must never see a `.xy` truncation.
+/// needs the *name*: `textureProj`/`textureLodProj`/`textureProjGrad` take
+/// vec4 projected coordinates and must never see a `.xy` truncation, while
+/// `textureGrad` takes a plain vec2 coordinate like `texture` and truncates.
 fn inside_sample_call(src: &str) -> Option<String> {
     const CALLS: &[&str] = &[
         "texSample2D",
         "texSample2DLod",
         "texture",
         "textureLod",
+        "textureGrad",
         "textureProj",
         "textureLodProj",
+        "textureProjGrad",
     ];
     let chars: Vec<char> = src.chars().collect();
     let mut stack: Vec<String> = Vec::new();
@@ -2004,7 +2025,7 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             let sample_call = inside_sample_call(&so_far);
             let proj_sampled = matches!(
                 sample_call.as_deref(),
-                Some("textureProj" | "textureLodProj")
+                Some("textureProj" | "textureLodProj" | "textureProjGrad")
             );
             let sampled = matches!(prev, Some(',') | Some('('))
                 && matches!(next, Some(',') | Some(')'))
@@ -2042,6 +2063,10 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                     if let Some(n) = total {
                         let candidates: Vec<&Vec<usize>> =
                             overloads.iter().filter(|ws| ws.len() == n).collect();
+                        // Fallback: skip placeholder-width (0) candidates when a
+                        // known-width overload exists — taking the first
+                        // candidate blindly picked a 0-width parameter and
+                        // suppressed the truncation another overload decides.
                         let chosen = src_width
                             .and_then(|sw| {
                                 candidates
@@ -2049,7 +2074,13 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                                     .find(|ws| ws.get(arg_idx).copied() == Some(sw))
                                     .copied()
                             })
-                            .or_else(|| candidates.first().copied());
+                            .or_else(|| {
+                                candidates
+                                    .iter()
+                                    .find(|ws| width_at(ws).is_some())
+                                    .copied()
+                                    .or_else(|| candidates.first().copied())
+                            });
                         width = chosen.and_then(|ws| width_at(ws));
                     }
                     if width.is_none()
@@ -2066,9 +2097,12 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                         if overloads.len() == 1 {
                             width = width_at(&overloads[0]);
                         } else {
+                            // Placeholder width 0 carries no information: skip
+                            // it when a known width exists among the overloads.
                             let mut distinct: Vec<usize> = overloads
                                 .iter()
                                 .filter_map(|ws| ws.get(arg_idx).copied())
+                                .filter(|w| *w > 0)
                                 .collect();
                             distinct.sort_unstable();
                             distinct.dedup();
@@ -2832,7 +2866,12 @@ fn operand_is_integer_typed(op: &str, int_names: &HashSet<String>) -> bool {
                 if j < bytes.len() && bytes[j] == b'(' && !is_int_cast {
                     has_call = true;
                 }
-                if !is_int_cast {
+                // A word right after `.` is a swizzle/member suffix of the
+                // previous identifier (`iv.xy`, `v.z`), not an identifier of
+                // its own: counting `xy`/`z` as variables made every swizzled
+                // integer operand read as non-integer-typed.
+                let after_dot = inner[..start].trim_end().ends_with('.');
+                if !is_int_cast && !after_dot {
                     idents.push(word.to_string());
                 }
                 continue;
@@ -2909,8 +2948,30 @@ fn operand_is_int_literal(op: &str) -> bool {
 /// vector constructors, the widest operand for a binary chain, and `None`
 /// for unknown (call results etc. — treated as scalar by the caller).
 fn modulo_operand_width(op: &str, widths: &HashMap<String, usize>) -> Option<usize> {
+    modulo_operand_width_depth(op, widths, 0)
+}
+
+/// Depth-capped worker for [`modulo_operand_width`]: a long binary chain
+/// (`a+a+a+…`) recursed once per operator and overflowed the stack on
+/// pathological operands. Past the cap the width is unknown (`None`,
+/// fail-closed) instead of recursing further.
+fn modulo_operand_width_depth(
+    op: &str,
+    widths: &HashMap<String, usize>,
+    level: usize,
+) -> Option<usize> {
+    if level > 256 {
+        return None;
+    }
     let mut s = op.trim();
     loop {
+        s = s.trim();
+        // Unary signs do not change width (`-v.xy`, `-(a + b)`, `-vec2(…)`):
+        // strip them (interleaved with paren unwrapping) before classifying.
+        if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+            s = rest;
+            continue;
+        }
         if s.starts_with('(') {
             if let Some(close) = matching_close_after(s.as_bytes(), 0, b'(', b')') {
                 if close == s.len() - 1 {
@@ -2968,8 +3029,8 @@ fn modulo_operand_width(op: &str, widths: &HashMap<String, usize>) -> Option<usi
                         && i > 0
                         && !(b == b'-' && i > 0 && matches!(bytes[i - 1], b'e' | b'E')) =>
                 {
-                    let lw = modulo_operand_width(&s[..i], widths);
-                    let rw = modulo_operand_width(&s[i + 1..], widths);
+                    let lw = modulo_operand_width_depth(&s[..i], widths, level + 1);
+                    let rw = modulo_operand_width_depth(&s[i + 1..], widths, level + 1);
                     return match (lw, rw) {
                         (Some(a), Some(bv)) => Some(a.max(bv)),
                         (Some(a), None) => Some(a),
@@ -3037,9 +3098,12 @@ fn rewrite_modulo_typed(
     widths: &HashMap<String, usize>,
 ) -> String {
     let mut s = expr.to_string();
-    let mut rewritten = 0usize;
     let mut searched = 0usize;
-    while rewritten < 8 {
+    // Loop until no `%` remains (integer-kept `%`s are searched past): the
+    // old 8-rewrite cap left later float `%` operators unrewritten, which
+    // naga's GLSL front end rejects outright. Each rewrite removes the
+    // targeted `%`, so this terminates.
+    loop {
         let Some(rel) = s[searched..].find('%') else {
             break;
         };
@@ -3130,7 +3194,6 @@ fn rewrite_modulo_typed(
             right_wrapped,
             &r[rlen..]
         );
-        rewritten += 1;
         searched = 0;
     }
     s
@@ -4678,5 +4741,47 @@ mod compat_tests {
         assert!(out.contains("textureProj(t, v_TexCoord)"), "{out}");
         assert!(out.contains("uvOf(v_TexCoord.xyz)"), "{out}");
         assert!(out.contains("uvOf(v_TexCoord.xy, 1.0)"), "{out}");
+    }
+
+    #[test]
+    fn round10_modulo_depth_signs_swizzles_and_texture_grad() {
+        // More than 8 `%` operators: all of them rewrite.
+        let many = rewrite_modulo("a % b % c % d % e % f % g % h % i % j");
+        assert!(!many.contains('%'), "{many}");
+        assert_eq!(many.matches("mod(").count(), 9, "{many}");
+        // Unary signs strip before width classification.
+        let widths: HashMap<String, usize> = [("v".to_string(), 2usize)].into_iter().collect();
+        assert_eq!(modulo_operand_width("-v", &widths), Some(2));
+        assert_eq!(modulo_operand_width("-(v)", &widths), Some(2));
+        assert_eq!(modulo_operand_width("-vec3(1.0)", &widths), Some(3));
+        // A 300-deep binary chain bottoms out at the depth cap (unknown
+        // width) instead of overflowing the stack.
+        let deep = "zzz+".repeat(300) + "zzz";
+        assert_eq!(modulo_operand_width(&deep, &HashMap::new()), None);
+        // Swizzle suffixes are not identifiers for integer-typedness.
+        let int_names: HashSet<String> = ["iv".to_string()].into_iter().collect();
+        assert!(operand_is_integer_typed("iv.xy + iv.z", &int_names));
+        assert_eq!(
+            rewrite_modulo_typed("iv.xy % 2", &int_names, &HashMap::new()),
+            "iv.xy % 2"
+        );
+        // Precision-qualified varyings parse with their true width.
+        let (kind, width, rest) = parse_varying_decl("varying highp vec4 v_X;").unwrap();
+        assert_eq!((kind, width, rest), ("varying", 4, "v_X;"));
+        // Tab-separated qualifiers still collect widths.
+        let widths = declared_vector_widths("varying\tvec4 v_X;\nuniform\tfloat u_Y;\n");
+        assert_eq!(widths.get("v_X"), Some(&4), "{widths:?}");
+        // textureGrad truncates like texture; textureProjGrad is exempt.
+        let out = apply_fragment_texcoord_compatibility(
+            "varying vec4 v_TexCoord;\nvec4 a = textureGrad(t, v_TexCoord, dx, dy);\nvec4 b = textureProjGrad(t, v_TexCoord, dx, dy);\n",
+        );
+        assert!(
+            out.contains("textureGrad(t, v_TexCoord.xy, dx, dy)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("textureProjGrad(t, v_TexCoord, dx, dy)"),
+            "{out}"
+        );
     }
 }

@@ -175,18 +175,56 @@ export const PlaybackBar: React.FC = () => {
   const prevBusyRef = useRef(false);
   // Focus leaving the footer for a real outside control ends the remembered
   // action immediately, instead of leaving it stale until the next busy
-  // settle could steal focus back.
+  // settle could steal focus back. A WKWebView outside click on a
+  // non-focusable element fires no focusin elsewhere — focus just drops
+  // to <body> (focusout with no relatedTarget) — so clear on that too,
+  // except for our own programmatic disable-blur, which the busy state
+  // (and the away-press record below) distinguish from a user click-away.
+  const pointerAwayRef = useRef(false);
+  const busyRef = useRef(false);
   useEffect(() => {
     const onFocusIn = (event: FocusEvent) => {
       const target = event.target;
+      if (target instanceof Node && footerRef.current && footerRef.current.contains(target)) {
+        pointerAwayRef.current = false;
+        return;
+      }
       if (target instanceof Node && footerRef.current && !footerRef.current.contains(target)) {
         hadFocusActionRef.current = null;
       }
     };
+    const onPointerDown = (event: Event) => {
+      const target = event.target;
+      pointerAwayRef.current = !!(target instanceof Node && footerRef.current && !footerRef.current.contains(target));
+    };
+    const onPointerUp = () => { pointerAwayRef.current = false; };
+    const onFocusOut = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node) || !footerRef.current?.contains(target)) return;
+      const next = event.relatedTarget as Node | null;
+      if (next) {
+        if (!footerRef.current.contains(next)) hadFocusActionRef.current = null;
+      } else if (pointerAwayRef.current || !busyRef.current) {
+        // Lost to <body>: a user click-away (away press, or idle — our own
+        // disable-blur only happens while busy) ends the remembered action.
+        hadFocusActionRef.current = null;
+      }
+    };
     document.addEventListener('focusin', onFocusIn);
-    return () => document.removeEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('pointerup', onPointerUp, true);
+    document.addEventListener('pointercancel', onPointerUp, true);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('pointerup', onPointerUp, true);
+      document.removeEventListener('pointercancel', onPointerUp, true);
+    };
   }, []);
   const busy = pending || nextPending || retryingIds.size > 0;
+  busyRef.current = busy;
   useEffect(() => {
     const wasBusy = prevBusyRef.current;
     prevBusyRef.current = busy;

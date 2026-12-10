@@ -196,7 +196,10 @@ describe('Library cards', () => {
 
   it('guides an empty library to the Workshop', async () => {
     await openApp();
-    await act(async () => { useAppStore.setState({ wallpapers: [] }); });
+    // The empty state now requires the playlist list to be KNOWN and empty
+    // too (playlistsLoaded + no playlists): seeding only wallpapers: []
+    // would leave the sample playlists (or the unknown gate) suppressing it.
+    await act(async () => { useAppStore.setState({ wallpapers: [], playlists: [], playlistsLoaded: true }); });
     expect(screen.getByText(/Your library is empty/)).toBeTruthy();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Browse Workshop' })); });
     expect(await screen.findByRole('heading', { level: 2, name: 'Workshop' })).toBeTruthy();
@@ -372,6 +375,20 @@ describe('Playlists', () => {
     // whatever it showed before this test applied the playlist to it.
     const eveningBefore = useAppStore.getState().playlists.find((p) => p.playlistId === 'demo-playlist-1');
     const display2Before = useAppStore.getState().monitors[1].activeSource;
+    // Capture every playlist id this test's saves RETURN (the creation save,
+    // the rename save, any undo re-save): finally deletes by those returned
+    // ids, not by finding playlists named 'Calm'/'Calmer' afterwards — names
+    // are not unique, so a name find could delete a pre-existing playlist
+    // and leak the actually-created one into the shared backend.
+    const savedIds: string[] = [];
+    const realSavePlaylist = useAppStore.getState().savePlaylist;
+    useAppStore.setState({
+      savePlaylist: async (playlist) => {
+        const savedPlaylist = await realSavePlaylist(playlist);
+        savedIds.push(savedPlaylist.playlistId);
+        return savedPlaylist;
+      },
+    });
     try {
     const evening = useAppStore.getState().playlists.find((p) => p.playlistId === 'demo-playlist-1')!;
     await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'playlist', playlistId: 'demo-playlist-1' }); });
@@ -415,10 +432,13 @@ describe('Playlists', () => {
       const cleanupOp = async (op: () => Promise<void>) => {
         try { await act(async () => { await op(); }); } catch { /* keep cleaning up the rest */ }
       };
-      const calmer = useAppStore.getState().playlists.find((p) => p.name === 'Calmer');
-      if (calmer) await cleanupOp(async () => { await useAppStore.getState().deletePlaylist(calmer.playlistId); });
-      const calm = useAppStore.getState().playlists.find((p) => p.name === 'Calm');
-      if (calm) await cleanupOp(async () => { await useAppStore.getState().deletePlaylist(calm.playlistId); });
+      // Restore the real save action first, then delete by the RETURNED ids
+      // captured above (deduped; the Evening Mix re-save inside the try also
+      // flowed through the wrapper and must NOT be deleted).
+      useAppStore.setState({ savePlaylist: realSavePlaylist });
+      for (const id of [...new Set(savedIds)].filter((savedId) => savedId !== eveningBefore?.playlistId)) {
+        await cleanupOp(async () => { await useAppStore.getState().deletePlaylist(id); });
+      }
       if (eveningBefore && !useAppStore.getState().playlists.some((p) => p.playlistId === eveningBefore.playlistId)) {
         await cleanupOp(async () => { await useAppStore.getState().savePlaylist(eveningBefore); });
       }
@@ -482,8 +502,16 @@ describe('Settings: backup & restore', () => {
         // library item in the shared backend: delete those completed ids
         // (found in the BACKEND list, awaited) so the sample library keeps
         // its original contents for later tests. Each delete is guarded so
-        // one failure cannot skip the others.
-        const listed = await invoke<Array<{ wallpaperId: string; workshopId?: string }>>('library_list_wallpapers');
+        // one failure cannot skip the others — and the list invoke itself
+        // is guarded too (per-op catch): if it rejects, fall back to the
+        // local store list instead of aborting the whole cleanup with the
+        // deletes unattempted.
+        let listed: Array<{ wallpaperId: string; workshopId?: string }>;
+        try {
+          listed = await invoke<Array<{ wallpaperId: string; workshopId?: string }>>('library_list_wallpapers');
+        } catch {
+          listed = useAppStore.getState().wallpapers as Array<{ wallpaperId: string; workshopId?: string }>;
+        }
         for (const wallpaper of listed.filter((w) => w.workshopId && downloads.includes(w.workshopId))) {
           try { await useAppStore.getState().deleteWallpaper(wallpaper.wallpaperId); } catch { /* keep deleting the rest */ }
         }
@@ -907,6 +935,19 @@ describe('status banner and photo timer', () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
     let createdId: string | undefined;
+    // Capture the created id from the SAVE action's RETURNED playlist (the
+    // same returned-id discipline as the playlist-form test below), not by
+    // finding a playlist named 'New playlist' afterwards: names are not
+    // unique, so a name find could latch onto a pre-existing playlist (and
+    // leak/delete the wrong one) in the shared backend.
+    const realSavePlaylist = useAppStore.getState().savePlaylist;
+    useAppStore.setState({
+      savePlaylist: async (playlist) => {
+        const savedPlaylist = await realSavePlaylist(playlist);
+        createdId = savedPlaylist.playlistId;
+        return savedPlaylist;
+      },
+    });
     try {
       await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 10000 })); });
       const interval = await screen.findByRole('combobox', { name: 'Change every' }, { timeout: 10000 });
@@ -918,12 +959,15 @@ describe('status banner and photo timer', () => {
       await act(async () => { fireEvent.click(screen.getByRole('option', { name: '1 min' })); });
       expect(interval.textContent).toBe('1 min');
       // Saving the playlist persists the chosen interval as seconds.
+      // createdId was captured from the returned save above (before any
+      // assertion below can throw) — otherwise finally has no id to delete.
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
-      await waitFor(() => expect(useAppStore.getState().playlists.some((p) => p.name === 'New playlist')).toBe(true));
-      const created = useAppStore.getState().playlists.find((p) => p.name === 'New playlist')!;
-      createdId = created.playlistId;
+      expect(createdId).toBeTruthy();
+      await waitFor(() => expect(useAppStore.getState().playlists.some((p) => p.playlistId === createdId)).toBe(true));
+      const created = useAppStore.getState().playlists.find((p) => p.playlistId === createdId)!;
       expect(created.intervalSeconds).toBe(60);
     } finally {
+      useAppStore.setState({ savePlaylist: realSavePlaylist });
       // The created playlist is removed from the shared backend even when an
       // assertion above failed.
       if (createdId) await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); });

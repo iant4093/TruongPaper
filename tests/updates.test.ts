@@ -198,6 +198,11 @@ describe('services/updates', () => {
     releaseInstall();
     await installing;
     expect(order).toEqual(['download', 'runtime_shutdown_for_update', 'install-start', 'install-done', 'restart_app_after_update']);
+    // The download carries an explicit minutes-scale timeout as its SECOND
+    // argument (30 * 60 * 1000): without it the plugin would reuse the 20s
+    // check timeout as the total download timeout and abort real downloads.
+    // The fake records its args, so dropping the option fails here.
+    expect(update.download).toHaveBeenCalledWith(expect.any(Function), { timeout: 1800000 });
     expect(progress).toEqual([
       [0, 300],
       [100, 300],

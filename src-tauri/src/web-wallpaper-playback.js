@@ -45,6 +45,11 @@
   // page's own shadow roots, and pruned (below) as soon as a root's host
   // leaves the document, so removed trees do not accumulate here.
   const wiredShadowRoots = new Set();
+  // Per-root shadow handlers (stable refs): the prune path removes exactly
+  // these listeners from a pruned root, instead of leaving anonymous
+  // closures wired on a root the scan may later re-wire (duplicates) or the
+  // page keeps alive after the root left the document.
+  const wiredShadowHandlers = new WeakMap();
   // ShadowRoot -> its host element, so a root can be pruned when the host is
   // no longer contained in the document (shadow roots have no
   // disconnectedCallback of their own).
@@ -268,15 +273,45 @@
   // scan mark is forgotten for re-insertion, and queued records are drained
   // through the scan rather than discarded.
   function pruneDisconnectedShadowRoots() {
+    // Closed audio contexts held in `suspendedContexts` must not accumulate
+    // for as long as the page stays paused (strong refs): drop them on
+    // every sweep — this prune runs from the observer and animation sweeps.
+    for (const context of [...suspendedContexts]) {
+      try {
+        if (!context || context.state === 'closed') suspendedContexts.delete(context);
+      } catch { suspendedContexts.delete(context); }
+    }
     for (const root of [...wiredShadowRoots]) {
       let host = null;
       try { host = wiredShadowHosts.get(root) ?? root.host ?? null; } catch {}
       if (host && host.isConnected === false) {
         wiredShadowRoots.delete(root);
         wiredShadowHosts.delete(root);
-        // Forget the host's scan mark so a later re-insertion (moved subtree)
-        // is scanned and re-wired instead of skipped as already-scanned.
-        try { scannedNodes.delete(host); } catch {}
+        // Remove this root's listeners (stable refs recorded at wiring)
+        // before forgetting it: a re-wire must not stack duplicates, and a
+        // root the page keeps alive must not keep driving this preload.
+        try {
+          const handlers = wiredShadowHandlers.get(root);
+          if (handlers) {
+            root.removeEventListener('play', handlers.onPlay, true);
+            root.removeEventListener('animationstart', handlers.onShadowAnimation, true);
+            root.removeEventListener('transitionrun', handlers.onShadowAnimation, true);
+            wiredShadowHandlers.delete(root);
+          }
+        } catch {}
+        // Forget the host's scan mark *and its ancestors'* so a later
+        // re-insertion (moved subtree) is scanned and re-wired instead of
+        // skipped at the first scan-marked ancestor: the scan only descends
+        // through unmarked nodes, so unmarking just the host left a pruned
+        // nested host unreachable under a marked ancestor. The parent chain
+        // ends at the detached root (or hops a shadow root to its host).
+        try {
+          let anc = host;
+          while (anc) {
+            scannedNodes.delete(anc);
+            anc = anc.parentNode ?? anc.host ?? null;
+          }
+        } catch {}
         // Stop observing the pruned root where the engine supports per-target
         // unobserve (MutationObserver.unobserve, modern Chrome/WebView2;
         // feature-detected): the shared observer otherwise keeps the
@@ -404,6 +439,8 @@
     };
     root.addEventListener('animationstart', onShadowAnimation, true);
     root.addEventListener('transitionrun', onShadowAnimation, true);
+    // Stable refs for the prune path's removeEventListener (above).
+    wiredShadowHandlers.set(root, { onPlay, onShadowAnimation });
     // A document-level observer cannot see insertions inside a shadow tree:
     // observe this root too (its callback rescans recursively, below).
     try { shadowObserver?.observe(root, { childList: true, subtree: true }); } catch {}
@@ -437,7 +474,19 @@
             stack.push(cur.shadowRoot);
           }
         } catch {}
-        if (scannedNodes.has(cur)) continue;
+        if (scannedNodes.has(cur)) {
+          // A shadow root keeps its scan mark even when nested hosts below
+          // it were pruned (their marks/ascent may not reach it): still
+          // descend into its elements — their shadow pre-checks above
+          // re-wire pruned roots — because the scanned-skip would otherwise
+          // strand a re-inserted subtree's inner roots unwired.
+          try {
+            if (cur.host && typeof cur.querySelectorAll === 'function') {
+              cur.querySelectorAll('*').forEach((el) => stack.push(el));
+            }
+          } catch {}
+          continue;
+        }
         scannedNodes.add(cur);
         try {
           if (cur.shadowRoot) {

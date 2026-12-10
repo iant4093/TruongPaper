@@ -192,6 +192,9 @@ pub struct FboDesc {
     /// Declared `[u0, v0, u1, v1]` sub-rectangle this target is sampled
     /// through, when declared.
     pub uvs: Option<[f32; 4]>,
+    /// Declared `unique`: a per-layer-instance accumulation buffer, not a
+    /// shared scratch target (plumbed from [`EffectFboSpec::unique`]).
+    pub unique: bool,
 }
 
 /// One material pass of an effect.
@@ -276,7 +279,9 @@ pub fn fbo_size(layer_w: u32, layer_h: u32, scale: u32) -> (u32, u32) {
 pub fn fbo_size_for_spec(layer_w: u32, layer_h: u32, spec: &EffectFboSpec) -> (u32, u32) {
     let (mut w, mut h) = if spec.fit > 0 {
         let max_dim = layer_w.max(layer_h).max(1) as f64;
-        let k = spec.fit as f64 / max_dim;
+        // `fit` is a longest-side *cap*: scale down only when the layer
+        // exceeds it, never upscale a smaller layer to reach it.
+        let k = (spec.fit as f64 / max_dim).min(1.0);
         (
             ((layer_w as f64 * k).round() as u32).max(1),
             ((layer_h as f64 * k).round() as u32).max(1),
@@ -466,6 +471,7 @@ impl EffectChainPlan {
                     format: rgba,
                     clear: true,
                     uvs: None,
+                    unique: false,
                 },
                 FboDesc {
                     id: RenderTargetId::FboB,
@@ -474,6 +480,7 @@ impl EffectChainPlan {
                     format: rgba,
                     clear: true,
                     uvs: None,
+                    unique: false,
                 },
             ],
             fbos: Vec::new(),
@@ -524,21 +531,83 @@ impl EffectChainPlan {
             // fewer descriptors than the effect declares, so the rollback
             // length cannot be derived from `effect.fbos.len()` any more.
             let fbos_before = plan.fbos.len();
-            // FBO conditions gate allocation, evaluated against the union of
-            // this effect's pass-override combos (and user properties) —
-            // the only combo context available before any pass material is
-            // loaded. A gated-out target is not declared to the resolver
-            // either, so a pass that still names it rolls back like any
-            // unknown target.
+            // FBO conditions gate allocation, evaluated against the merged
+            // combos of *their own referencing pass* (material combos merged
+            // with that pass's scene override, then user properties) — not
+            // the union over every pass, whose last-wins flattening let a
+            // later pass's override silently kill an FBO an earlier pass
+            // (with different combos) needs. An FBO is allocated when any
+            // referencing pass's context satisfies its conditions; with no
+            // referencing pass field at all, fall back to the union context.
+            // A gated-out target is not declared to the resolver either, so
+            // a pass that still names it rolls back like any unknown target.
             let effect_combo_ctx: HashMap<String, i32> = effect_ref
                 .passes
                 .iter()
                 .flat_map(|p| p.combos.iter().map(|(k, v)| (k.clone(), *v)))
                 .collect();
+            let fbo_active = |fbo: &EffectFboSpec| -> bool {
+                if fbo.conditions.is_empty() {
+                    return true;
+                }
+                let name = fbo.name.trim();
+                let references = |raw: &str| -> bool {
+                    let n = raw.trim();
+                    if n == name {
+                        return true;
+                    }
+                    // `unique` spelling `<name>_<kind>_<id>` (see `Resolver`).
+                    match n.rsplit_once('_') {
+                        Some((rest, id))
+                            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) =>
+                        {
+                            rest.rsplit_once('_')
+                                .is_some_and(|(base, _)| base.trim() == name)
+                        }
+                        _ => false,
+                    }
+                };
+                let mut any_ref = false;
+                for (pass_index, pass) in effect.passes.iter().enumerate() {
+                    let referenced = pass.target.as_deref().is_some_and(|s| references(s))
+                        || pass.source.as_deref().is_some_and(|s| references(s))
+                        || pass.bind.iter().any(|b| references(&b.name));
+                    if !referenced {
+                        continue;
+                    }
+                    any_ref = true;
+                    let over = effect_ref.passes.get(pass_index);
+                    let merged = (|| -> HashMap<String, i32> {
+                        if let Some(material_path) = pass
+                            .material
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                        {
+                            if let Ok(material) = vfs
+                                .read_string(material_path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|s| {
+                                    MaterialFile::from_json_str(&s).map_err(|e| e.to_string())
+                                })
+                            {
+                                if let Some(first) = material.passes.first() {
+                                    return merge_combos(&first.combos, over);
+                                }
+                            }
+                        }
+                        over.map(|o| o.combos.clone()).unwrap_or_default()
+                    })();
+                    if conditions_met(&fbo.conditions, &merged, user_props) {
+                        return true;
+                    }
+                }
+                !any_ref && conditions_met(&fbo.conditions, &effect_combo_ctx, user_props)
+            };
             let active_fbos: Vec<EffectFboSpec> = effect
                 .fbos
                 .iter()
-                .filter(|f| conditions_met(&f.conditions, &effect_combo_ctx, user_props))
+                .filter(|f| fbo_active(f))
                 .cloned()
                 .collect();
             for fbo in &active_fbos {
@@ -562,6 +631,7 @@ impl EffectChainPlan {
                     format: fbo_texture_format(&fbo.format),
                     clear: fbo.clear,
                     uvs: fbo.uvs,
+                    unique: fbo.unique,
                 });
             }
             let resolver = Resolver {
@@ -657,7 +727,14 @@ impl EffectChainPlan {
                     continue;
                 }
 
-                let Some(material_path) = pass.material.clone() else {
+                // Trimmed before lookup: a padded material path (`" materials/x.json "`)
+                // must resolve like the bare name, not fail the VFS read.
+                let Some(material_path) = pass
+                    .material
+                    .as_deref()
+                    .map(|m| m.trim().to_string())
+                    .filter(|m| !m.is_empty())
+                else {
                     plan.warn(format!(
                         "effect {} pass {pass_index} has neither material nor command",
                         effect_ref.file
@@ -832,6 +909,11 @@ impl EffectChainPlan {
             } else if plan.steps.len() == rollback.0 {
                 // Every pass was skipped (unreadable materials, self-copies): the effect
                 // produced nothing, so it must not burn a runnable slot either.
+                // A `swap` pass may still have toggled `current` (it draws
+                // nothing, so it produced no step): restore the pre-effect
+                // current, or the composite would read the other (empty)
+                // ping-pong buffer instead of the base image.
+                current = rollback.1;
                 runnable_effects = runnable_effects.saturating_sub(1);
                 // Its FBO declarations were pushed before the passes ran: truncate
                 // them back to the pre-effect length like the rollback above, or

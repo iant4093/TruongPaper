@@ -238,7 +238,7 @@ type ConditionToken =
   | { kind: 'arith'; op: string }
   | { kind: 'not' | 'and' | 'or' | 'lparen' | 'rparen' | 'question' | 'colon' | 'comma' | 'lbracket' | 'rbracket' }
   | { kind: 'prop'; name: string }
-  | { kind: 'member'; member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'trim' | 'replace' | 'join' }
+  | { kind: 'member'; member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'toUpperCase' | 'trim' | 'replace' | 'join' }
   | { kind: 'value'; value: ConditionValue };
 
 /** Tokenization is memoized per condition string: the same conditions are
@@ -332,15 +332,15 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     // Numbers support exponent notation, but a digit-led token that continues with
     // identifier characters is an identifier (3d_mode), not a number prefix: the
     // exponent form must end at a non-identifier character to count as a number.
-    const num = /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?![A-Za-z0-9_])/.exec(condition.slice(i));
+    const num = /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?)(?![A-Za-z0-9_])/.exec(condition.slice(i));
     if (num) { tokens.push({ kind: 'value', value: Number(num[0].replace(/_/g, '')) }); i += num[0].length; continue; }
     // Documented WE text members: `.value.length`, `.value.startsWith(..)`,
     // `.endsWith(..)`, `.includes(..)` — the `.value` is consumed by the
     // word branch below, the member arrives here on the next iteration.
     if (ch === '.') {
-      const member = /^\.\s*(length|startsWith|endsWith|includes|indexOf|split|toLowerCase|trim|replace|join)(?![A-Za-z0-9_])/.exec(condition.slice(i));
+      const member = /^\.\s*(length|startsWith|endsWith|includes|indexOf|split|toLowerCase|toUpperCase|trim|replace|join)(?![A-Za-z0-9_])/.exec(condition.slice(i));
       if (member) {
-        tokens.push({ kind: 'member', member: member[1] as 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'trim' | 'replace' | 'join' });
+        tokens.push({ kind: 'member', member: member[1] as 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'toUpperCase' | 'trim' | 'replace' | 'join' });
         i += member[0].length;
         continue;
       }
@@ -410,18 +410,20 @@ export function evaluatePropertyCondition(
         continue;
       }
       if (peek()?.kind !== 'member') break;
-      const member = (peek() as { member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'trim' | 'replace' | 'join' }).member;
+      const member = (peek() as { member: 'length' | 'startsWith' | 'endsWith' | 'includes' | 'indexOf' | 'split' | 'toLowerCase' | 'toUpperCase' | 'trim' | 'replace' | 'join' }).member;
       pos += 1;
       if (member === 'length') {
         value = value === undefined || value === null ? 0 : Array.isArray(value) ? value.length : String(value).length;
         continue;
       }
       // Zero-argument text members may be written with or without parens.
-      const optionalParens = member === 'toLowerCase' || member === 'trim';
+      const optionalParens = member === 'toLowerCase' || member === 'toUpperCase' || member === 'trim';
       if (peek()?.kind !== 'lparen') {
         if (!optionalParens) return PARSE_FAILURE;
         const haystack0 = value === undefined || value === null ? '' : String(value);
-        value = member === 'toLowerCase' ? haystack0.toLowerCase() : haystack0.trim();
+        value = member === 'toLowerCase' ? haystack0.toLowerCase()
+          : member === 'toUpperCase' ? haystack0.toUpperCase()
+            : haystack0.trim();
         continue;
       }
       pos += 1;
@@ -463,8 +465,9 @@ export function evaluatePropertyCondition(
             : member === 'split' ? haystack.split(args[0] as unknown as string, numArg(1))
               : member === 'replace' ? haystack.replace(jsArg(0), jsArg(1))
                 : member === 'toLowerCase' ? haystack.toLowerCase()
-                  : member === 'trim' ? haystack.trim()
-                    : haystack.includes(jsArg(0), numArg(1));
+                  : member === 'toUpperCase' ? haystack.toUpperCase()
+                    : member === 'trim' ? haystack.trim()
+                      : haystack.includes(jsArg(0), numArg(1));
     }
     return value;
   };
@@ -541,34 +544,60 @@ export function evaluatePropertyCondition(
   const parseMultiplicative = arithLevel(parsePower, ['*', '/', '%']);
   const parseAdditive = arithLevel(parseMultiplicative, ['+', '-']);
   const parseShift = arithLevel(parseAdditive, ['<<', '>>', '>>>']);
-  const parseBitwiseAnd = arithLevel(parseShift, ['&']);
-  const parseBitwiseXor = arithLevel(parseBitwiseAnd, ['^']);
-  const parseBitwiseOrValue = arithLevel(parseBitwiseXor, ['|']);
-  const parsePrimaryInternal = (depth = 0, asValue = false): ConditionValue | typeof PARSE_FAILURE => {
-    const first = parseBitwiseOrValue(depth);
-    if (first === PARSE_FAILURE) return PARSE_FAILURE;
-    // Chained comparisons associate left: a < b < c is ((a < b) < c), with the
-    // boolean result feeding the next comparison — instead of leaving the
-    // second operator as trailing tokens.
-    let lhs: ConditionValue = first;
-    let compared = false;
-    while (peek()?.kind === 'op') {
+  // JS precedence above the arithmetic chain: relational binds tighter
+  // than equality, equality tighter than bitwise &, then ^, then | — so
+  // bitwise binds LOOSER than comparisons (a & b == c is a & (b == c);
+  // a == b & c is (a == b) & c), not tighter as a plain operand chain
+  // would parse it. Each level consumes its own operators left-to-right
+  // (chained comparisons feed their boolean result into the next).
+  const parseRelationalValue: ArithParseFn = (depth = 0) => {
+    let lhs: ConditionValue | typeof PARSE_FAILURE = parseShift(depth);
+    if (lhs === PARSE_FAILURE) return PARSE_FAILURE;
+    while (peek()?.kind === 'op' && ['>', '>=', '<', '<='].includes((peek() as { op: string }).op)) {
       const op = (peek() as { op: string }).op;
       pos += 1;
-      const rhs = parseBitwiseOrValue(depth);
+      const rhs = parseShift(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
-      if (op === '==') lhs = conditionEquals(lhs, rhs);
-      else if (op === '!=') lhs = !conditionEquals(lhs, rhs);
-      else {
-        const rel = conditionRelational(op, lhs, rhs);
-        if (rel === null) return PARSE_FAILURE;
-        lhs = rel;
-      }
-      compared = true;
+      const rel = conditionRelational(op, lhs, rhs);
+      if (rel === null) return PARSE_FAILURE;
+      lhs = rel;
     }
+    return lhs;
+  };
+  const parseEqualityValue: ArithParseFn = (depth = 0) => {
+    let lhs: ConditionValue | typeof PARSE_FAILURE = parseRelationalValue(depth);
+    if (lhs === PARSE_FAILURE) return PARSE_FAILURE;
+    while (peek()?.kind === 'op' && ((peek() as { op: string }).op === '==' || (peek() as { op: string }).op === '!=')) {
+      const op = (peek() as { op: string }).op;
+      pos += 1;
+      const rhs = parseRelationalValue(depth);
+      if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
+      lhs = op === '==' ? conditionEquals(lhs, rhs) : !conditionEquals(lhs, rhs);
+    }
+    return lhs;
+  };
+  const bitwiseLevel = (next: ArithParseFn, op: string): ArithParseFn => (depth = 0) => {
+    let lhs: ConditionValue | typeof PARSE_FAILURE = next(depth);
+    if (lhs === PARSE_FAILURE) return PARSE_FAILURE;
+    while (peek()?.kind === 'arith' && (peek() as { op: string }).op === op) {
+      pos += 1;
+      const rhs = next(depth);
+      if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
+      lhs = applyArithmetic(op, lhs, rhs);
+    }
+    return lhs;
+  };
+  const parseBitwiseAndValue = bitwiseLevel(parseEqualityValue, '&');
+  const parseBitwiseXorValue = bitwiseLevel(parseBitwiseAndValue, '^');
+  const parseBitwiseOrValue = bitwiseLevel(parseBitwiseXorValue, '|');
+  const parsePrimaryInternal = (depth = 0, asValue = false): ConditionValue | typeof PARSE_FAILURE => {
+    const result = parseBitwiseOrValue(depth);
+    if (result === PARSE_FAILURE) return PARSE_FAILURE;
     // Boolean contexts booleanize a bare operand; ternary branches keep
     // the operand value itself (so `(a ? n.value : 0) == 3` compares 3).
-    return compared ? lhs : (asValue ? lhs : conditionTruthy(lhs));
+    // A comparison/bitwise result booleanizes identically, so no
+    // separate compared-flag is needed.
+    return asValue ? result : conditionTruthy(result);
   };
   const parsePrimary = (depth = 0): boolean | typeof PARSE_FAILURE => parsePrimaryInternal(depth) as boolean;
   const parseUnary = (depth = 0): boolean | typeof PARSE_FAILURE => parsePrimary(depth);
@@ -722,7 +751,11 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       // Own-property check: an inherited Object.prototype member under the
       // prop key must not pose as a stored value and block the default.
       if ((!Object.hasOwn(out, prop.key) || out[prop.key] === undefined || (out[prop.key] as unknown) === null) && prop.value !== undefined) {
-        out[prop.key] = prop.value;
+        // defineProperty (not assignment): a literal `__proto__` key must
+        // become an own entry, not invoke the prototype setter (round-10 pin).
+        Object.defineProperty(out, prop.key, {
+          value: prop.value, enumerable: true, configurable: true, writable: true,
+        });
       }
     }
     return out;
@@ -858,16 +891,31 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           const currentVal = (Object.hasOwn(values, prop.key) ? values[prop.key] : undefined) ?? prop.value;
 
           // Title entries are layout headings: display-only static text,
-          // never an editable textbox. A `text` entry with no value (neither
-          // a project default nor a stored user value) is likewise a
-          // display-only description; a `text` carrying a value is an
-          // editable input, as is the WE `textinput` spelling below.
-          if (propType === 'title' || (propType === 'text' && !Object.hasOwn(prop, 'value') && !Object.hasOwn(values, prop.key))) {
+          // never an editable textbox. WE `text` entries are likewise
+          // display-only descriptions — they routinely carry `"value": ""`,
+          // which must not turn the description into an editable empty
+          // box. Only the WE `textinput` spelling is an editable input.
+          if (propType === 'title' || propType === 'text') {
             return (
               <div key={prop.key} className="property-group">
                 {label}
               </div>
             );
+          }
+
+          // Layout elements render as elements, not as a heading showing
+          // the entry's key: a divider is a rule, an image is an image
+          // (or a placeholder when its value is not a loadable URL — WE
+          // values are install-relative paths the webview cannot fetch).
+          if (propType === 'divider') {
+            return <hr key={prop.key} className="property-divider" aria-hidden="true" />;
+          }
+          if (propType === 'image') {
+            const imageAlt = resolveLocalizedText(prop.text, project);
+            const src = typeof currentVal === 'string' && /^(?:https?:|data:)/i.test(currentVal) ? currentVal : null;
+            return src
+              ? <img key={prop.key} className="property-image" src={src} alt={imageAlt} />
+              : <div key={prop.key} className="property-image-placeholder" role="img" aria-label={imageAlt || 'Wallpaper image'} />;
           }
 
           if (prop.type === 'slider') {
@@ -976,10 +1024,11 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             );
           }
 
-          // Only genuine text inputs are editable here. `image` and every
-          // other layout/unknown type are display-only static text — never
-          // a textbox a user could type an arbitrary value into.
-          if (propType !== 'text' && propType !== 'textinput') {
+          // Only genuine text inputs (`textinput`) are editable here.
+          // `text` descriptions returned above; every other layout/unknown
+          // type is display-only static text — never a textbox a user
+          // could type an arbitrary value into.
+          if (propType !== 'textinput') {
             return (
               <div key={prop.key} className="property-group">
                 {label}

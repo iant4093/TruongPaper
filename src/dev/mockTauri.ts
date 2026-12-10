@@ -338,6 +338,19 @@ export function createMockBackend(
     ['mt-rainier-astro', 2],
   ]);
   const totalHistory = () => [...historyByAlbum.values()].reduce((sum, n) => sum + n, 0);
+  /** Distinct photo ids currently counted in history (backend `photos_history`
+   *  is keyed by photo_id with an upsert: showing the same photo again updates
+   *  its row, it does not add a second one). The two on-screen photos are part
+   *  of the seeded per-album counts above; every later first show adds its id. */
+  const historyPhotoIds = new Map<string, string>([
+    [current1.id, current1.albumSlug],
+    [current2.id, current2.albumSlug],
+  ]);
+  const recordShownInHistory = (photo: PhotoItem) => {
+    if (historyPhotoIds.has(photo.id)) return;
+    historyPhotoIds.set(photo.id, photo.albumSlug);
+    historyByAlbum.set(photo.albumSlug, (historyByAlbum.get(photo.albumSlug) ?? 0) + 1);
+  };
   /** Distinct blacklisted photo ids (the backend count is a row count with
    *  ON CONFLICT DO NOTHING, so blacklisting the same photo twice counts once). */
   const blacklistedIds = new Set<string>();
@@ -626,7 +639,11 @@ export function createMockBackend(
       throw new Error('This display has no wallpaper: nothing to advance');
     }
     if (monitor.activeSource.kind === 'playlist' && !fromPlaylistAdvance) {
-      const photoRuntime = monitor.activeWallpaperId === null && !!currentByMonitor[monitorId];
+      // Backend `photo_rotation_allowed`: explicit + Photo runtime (path Some
+      // OR None) allows. An empty Photo{None} runtime (e.g. after a blacklist
+      // with no replacement) has activeWallpaperId null and no current photo,
+      // and an explicit rotation must be allowed to draw a replacement.
+      const photoRuntime = monitor.activeWallpaperId === null;
       if (!photoRuntime) throw new Error('No monitor is showing the Photos API source');
     }
     // The picked photo must match the active filter like the backend: featured-only
@@ -697,7 +714,7 @@ export function createMockBackend(
     shownPool.delete(next.id);
     const shown = { ...next, lastShownAt: Date.now() };
     currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
-    historyByAlbum.set(shown.albumSlug, (historyByAlbum.get(shown.albumSlug) ?? 0) + 1);
+    recordShownInHistory(shown);
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
     emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
     // Background refill once the *filtered* unused queue drops to <= 2
@@ -992,8 +1009,8 @@ export function createMockBackend(
       s.transitionType = 'liquid_glass';
     }
     if (s.fpsCap !== 'display_native' && ![30, 60, 120].includes(s.fpsCap)) s.fpsCap = 60;
-    s.nextHotkey = s.nextHotkey.trim().slice(0, 64);
-    s.pauseHotkey = s.pauseHotkey.trim().slice(0, 64);
+    s.nextHotkey = rustTrim(s.nextHotkey).slice(0, 64);
+    s.pauseHotkey = rustTrim(s.pauseHotkey).slice(0, 64);
     if (!['low', 'medium', 'high', 'ultra'].includes(s.qualityPreset)) s.qualityPreset = 'high';
     // Legacy "continue" canonicalizes to continue_playing (backend sanitize_settings).
     if ((s.batteryPolicy as string) === 'continue') {
@@ -1027,11 +1044,12 @@ export function createMockBackend(
       }
     }
     if (s.photoCaptionByMonitor) {
-      // Mirror backend sanitize + the capped deserializer: drop empty/whitespace,
-      // overlong (>256 chars) or control-character monitor ids, keep at most 64
+      // Mirror backend sanitize + the capped deserializer: drop empty/Rust-
+      // whitespace-only, overlong (>256 chars) or control-character (C0/C1,
+      // U+0000–U+009F, Rust `char::is_control`) monitor ids, keep at most 64
       // entries, and default missing caption parts to false.
       const entries = Object.entries(s.photoCaptionByMonitor)
-        .filter(([k]) => k.trim().length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f]/.test(k))
+        .filter(([k]) => rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u009f]/.test(k))
         .slice(0, 64)
         .map(([k, parts]): [string, typeof parts] => [k, {
           time: parts?.time === true,
@@ -1117,7 +1135,7 @@ export function createMockBackend(
       const known = catalog.find((c) => c.slug === slug);
       // The backend proves the album exists (a sample photo for the slug) before saving.
       if (!known) throw new Error(`Album '${slug}' not found or has no public photos`);
-      const wantedName = args.displayName ? String(args.displayName).trim() : '';
+      const wantedName = args.displayName ? rustTrim(String(args.displayName)) : '';
       const created: SavedAlbum = {
         albumSlug: slug,
         displayName: wantedName || known?.title || slug.replace(/-/g, ' '),
@@ -1217,7 +1235,7 @@ export function createMockBackend(
       queue = queue.filter((p) => p.id !== photo.id);
       favorites.set(photo.id, shown);
       // Shown first, recorded second (history rule): a successful apply enters history.
-      historyByAlbum.set(shown.albumSlug, (historyByAlbum.get(shown.albumSlug) ?? 0) + 1);
+      recordShownInHistory(shown);
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
       emitEvent('photo-queue://updated', photoStatus());
       return null;
@@ -1266,6 +1284,8 @@ export function createMockBackend(
           currentByMonitor = { ...currentByMonitor, [monitorId]: null };
         }
       }
+      // Backend ends `photo_blacklist_and_skip` with `emit_status` unconditionally.
+      emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
     photo_set_cache_limit: (args) => {
@@ -1332,6 +1352,11 @@ export function createMockBackend(
       if (args.albumSlug === undefined || args.albumSlug === null) {
         historyByAlbum.clear();
         for (const [slug, count] of onScreen) historyByAlbum.set(slug, count);
+        // Only the distinct on-screen photos keep a history row (per-photo_id).
+        historyPhotoIds.clear();
+        for (const p of Object.values(currentByMonitor)) {
+          if (p) historyPhotoIds.set(p.id, p.albumSlug);
+        }
         // History rows are gone except on-screen ids: previously-shown cached
         // photos are unused again and return to the queue (all albums).
         returnShownPoolToQueue(null);
@@ -1344,6 +1369,15 @@ export function createMockBackend(
         const keep = onScreen.get(slug) ?? 0;
         if (keep > 0) historyByAlbum.set(slug, keep);
         else historyByAlbum.delete(slug);
+        // Prune this album's history ids except the on-screen ones, which keep
+        // their row (and stay counted in `keep` above).
+        const onScreenIds = new Set(
+          Object.values(currentByMonitor).filter((p) => p?.albumSlug === slug).map((p) => p!.id),
+        );
+        for (const [id, album] of [...historyPhotoIds]) {
+          if (album === slug && !onScreenIds.has(id)) historyPhotoIds.delete(id);
+        }
+        for (const id of onScreenIds) historyPhotoIds.set(id, slug);
         returnShownPoolToQueue(slug);
       }
       runAwaitedActiveFilterRefill();
@@ -1366,8 +1400,18 @@ export function createMockBackend(
     steam_guest_availability: (args) => {
       const ids = (args.workshopIds ?? []) as string[];
       if (ids.length > 30) throw new Error('Check at most 30 wallpapers at a time.');
-      // Browser preview: odd last digit is on GGNetwork, 8 is unreachable, the rest are not.
-      return Object.fromEntries(ids.map((id) => [id, id.endsWith('8') ? 'unknown' : Number(id.slice(-1)) % 2 === 1 ? 'available' : 'unavailable']));
+      // Backend (`guest_download::valid_guest_id`): only a canonical Workshop id
+      // (ASCII digits, leading zeros stripped, 6–12 significant digits, non-zero)
+      // is probed; anything else is reported 'unknown' under the caller's own
+      // spelling, never a definitive available/unavailable.
+      const isValidGuestId = (id: string): boolean => {
+        if (!/^\d+$/.test(id)) return false;
+        const stripped = id.replace(/^0+/, '');
+        return stripped.length >= 6 && stripped.length <= 12;
+      };
+      // Browser preview heuristic for valid ids: odd last digit is on GGNetwork,
+      // 8 is unreachable, the rest are not.
+      return Object.fromEntries(ids.map((id) => [id, !isValidGuestId(id) || id.endsWith('8') ? 'unknown' : Number(id.slice(-1)) % 2 === 1 ? 'available' : 'unavailable']));
     },
     steam_inspect_url: (args) => previewFor(parseWorkshopId(args.urlOrId)),
     steam_download_workshop_item: (args) => {
@@ -1471,7 +1515,7 @@ export function createMockBackend(
       return promise;
     },
     steam_submit_2fa_code: (args) => {
-      if (!/^[A-Za-z0-9]{4,10}$/.test(String(args.code ?? '').trim())) throw new Error('Invalid Steam Guard code');
+      if (!/^[A-Za-z0-9]{4,10}$/.test(rustTrim(String(args.code ?? '')))) throw new Error('Invalid Steam Guard code');
       // Format first, then the waiting sign-in (backend order): a valid code with no
       // credentials sign-in in flight is an error, not a silent success.
       if (!finishSteamLogin) throw new Error('No Steam sign-in is waiting for a code');
@@ -1514,7 +1558,7 @@ export function createMockBackend(
       // Mirror check_playlist_export: a chosen file and our export format are required.
       const path = String(args.path ?? '');
       const contents = String(args.contents ?? '');
-      if (!path.trim()) throw new Error('Choose a file for the playlists');
+      if (!rustTrim(path)) throw new Error('Choose a file for the playlists');
       if (new TextEncoder().encode(contents).length > 10 * 1024 * 1024) throw new Error('Playlist export is larger than 10 MB');
       let parsed: unknown;
       try {
@@ -1837,11 +1881,18 @@ export function createMockBackend(
       // Mirror the backend's save_playlist validation/clamping so the preview rejects
       // exactly what the real app would (and returns the normalized playlist).
       const input = (args.playlist ?? {}) as Partial<Playlist>;
-      const name = String(input.name ?? '').trim();
+      // Serde parity: `name`/`playlistId` are Rust Strings — a present non-string
+      // (or a missing name) fails deserialization; never String()-coerce. The
+      // backend then Rust-trims (NEL trims, FEFF kept), not JS trim.
+      if (typeof input.name !== 'string') throw new Error('Playlist name must be a string');
+      const name = rustTrim(input.name);
       if (!name || [...name].length > 128) throw new Error('Playlist name must be 1-128 characters');
+      if (input.playlistId !== undefined && typeof input.playlistId !== 'string') {
+        throw new Error('Playlist id must be a string');
+      }
       // Backend db::save_playlist caps: playlist id ≤512 chars, ≤1000 items, each
       // Workshop item id ≤512 chars (checked in that order).
-      const trimmedPlaylistId = String(input.playlistId ?? '').trim();
+      const trimmedPlaylistId = rustTrim(input.playlistId ?? '');
       if ([...trimmedPlaylistId].length > 512) throw new Error('Playlist id is too long');
       // Serde parity (backend `Playlist`/`PlaylistItem`/`PlaylistMode` shapes):
       // unknown item kinds, bogus modes and fractional/string/negative
@@ -1856,7 +1907,7 @@ export function createMockBackend(
         if (!item || typeof item !== 'object') throw new Error('Playlist items must be objects');
         if (item.kind === 'workshop') {
           if (typeof item.wallpaperId !== 'string') throw new Error('Playlist Workshop items need a wallpaper id');
-          const wallpaperId = item.wallpaperId.trim();
+          const wallpaperId = rustTrim(item.wallpaperId);
           if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
           if ([...wallpaperId].length > 512) throw new Error('Playlist item id is too long');
           return { kind: 'workshop' as const, wallpaperId };
@@ -1915,7 +1966,7 @@ export function createMockBackend(
         };
       }
       const playlist: Playlist = {
-        playlistId: String(input.playlistId ?? '').trim() || `playlist-${Date.now().toString(36)}-${playlists.length}`,
+        playlistId: trimmedPlaylistId || `playlist-${Date.now().toString(36)}-${playlists.length}`,
         name,
         mode,
         intervalSeconds,
@@ -1939,10 +1990,16 @@ export function createMockBackend(
         if (!Object.hasOwn(settings, key)) continue;
         const current = settings[key as keyof AppSettings];
         if (key === 'fpsCap') {
-          if (typeof value !== 'string' && typeof value !== 'number') {
-            throw new Error('Invalid settings: fpsCap must be a number or string');
-          }
+          // Backend `fps_cap` is a serde_json::Value: any JSON value deserializes
+          // and `sanitize_settings` maps anything but 30/60/120/'display_native'
+          // to 60. Never reject bool/null/object/array here.
         } else if (key === 'photoCaptionByMonitor') {
+          // Backend deserializer (`deserialize_any`): an explicit null reads as
+          // an empty map instead of rejecting the whole settings object.
+          if (value === null) {
+            (merged as unknown as Record<string, unknown>)[key] = {};
+            continue;
+          }
           if (!value || typeof value !== 'object' || Array.isArray(value)) {
             throw new Error('Invalid settings: photoCaptionByMonitor must be an object');
           }
@@ -1968,7 +2025,11 @@ export function createMockBackend(
           throw new Error(`Invalid settings: ${key} must be a ${typeof current}`);
         } else if (typeof value === 'number' && !Number.isFinite(value)) {
           throw new Error(`Invalid settings: ${key} must be finite`);
-        } else if (integerKeys.has(key) && typeof value === 'number' && (!Number.isInteger(value) || value < 0)) {
+        } else if (integerKeys.has(key) && typeof value === 'number'
+          && (!Number.isInteger(value) || value < 0
+            // Serde bounds (reject, never clamp): u64 fields overflow at 2^64,
+            // `photoDownloadsPerDay` is u32 and overflows above 2^32-1.
+            || (key === 'photoDownloadsPerDay' ? value > 0xffff_ffff : value >= 2 ** 64))) {
           throw new Error(`Invalid settings: ${key} must be a non-negative integer`);
         }
         (merged as unknown as Record<string, unknown>)[key] = value;
@@ -1995,24 +2056,28 @@ export function createMockBackend(
     runtime_get_memory_usage: () => ({ residentBytes: 164 * MB }),
     tray_is_reopenable: () => true,
     application_is_trusted: (args) => {
-      // Rust trim (NEL trims, FEFF doesn't), not JS trim — blank-check parity.
-      const id = rustTrim(String(args.wallpaperId ?? ''));
-      if (!id) throw new Error('Invalid wallpaper id');
-      return trustedApplications.has(id);
+      // Rust trim (NEL trims, FEFF doesn't), not JS trim — blank-check ONLY.
+      // The lookup/trust store use the RAW id: Rust trims solely for the blank
+      // check, so a padded id misses the library (false, not an error here).
+      const rawId = String(args.wallpaperId ?? '');
+      if (!rustTrim(rawId)) throw new Error('Invalid wallpaper id');
+      return trustedApplications.has(rawId);
     },
     application_fingerprint: (args) => {
       // An explicitly blank id is invalid; otherwise the Rust library/type gate
       // applies (scene and unknown wallpapers error instead of fingerprinting).
+      // Blank-check by Rust trim, lookup by the RAW id (padded ids miss).
       if (args.wallpaperId !== undefined && !rustTrim(String(args.wallpaperId))) {
         throw new Error('Invalid wallpaper id');
       }
-      const id = rustTrim(String(args.wallpaperId ?? ''));
-      applicationWallpaperFor(id);
-      return mockFingerprint(id);
+      const rawId = String(args.wallpaperId ?? '');
+      applicationWallpaperFor(rawId);
+      return mockFingerprint(rawId);
     },
     application_set_trusted: (args) => {
-      const id = rustTrim(String(args.wallpaperId ?? ''));
-      if (!id) throw new Error('Invalid wallpaper id');
+      // Blank-check by Rust trim, lookup/store by the RAW id (padded ids miss).
+      const rawId = String(args.wallpaperId ?? '');
+      if (!rustTrim(rawId)) throw new Error('Invalid wallpaper id');
       // Trust is recorded only bound to the reviewed fingerprint (backend verifies
       // atomically), and the expectation is required: a missing or blank one fails
       // closed exactly like a mismatched one, never silently trusted.
@@ -2022,8 +2087,8 @@ export function createMockBackend(
       const expected = typeof args.expectedFingerprint === 'string' ? rustTrim(args.expectedFingerprint) : '';
       if (!expected) throw new Error('Missing expected executable fingerprint');
       // Same exe lookup as the fingerprint command, after the blank checks.
-      const wallpaper = applicationWallpaperFor(id);
-      const hex = mockFingerprint(id);
+      const wallpaper = applicationWallpaperFor(rawId);
+      const hex = mockFingerprint(rawId);
       const exePath = wallpaper.projectJson.file
         ? `${wallpaper.installDir}/${wallpaper.projectJson.file}`
         : wallpaper.installDir;
@@ -2031,7 +2096,7 @@ export function createMockBackend(
       if (expected !== hex && expected !== fullForm) {
         throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
       }
-      trustedApplications.add(id);
+      trustedApplications.add(rawId);
       return null;
     },
   };
@@ -2068,11 +2133,11 @@ export function createMockBackend(
       return null;
     },
     backup_export: (args) => {
-      if (!String(args.path ?? '')) throw new Error('Choose where to save the backup.');
+      if (!rustTrim(String(args.path ?? ''))) throw new Error('Choose where to save the backup.');
       return null;
     },
     backup_import: (args): BackupImportSummary => {
-      if (!String(args.path ?? '')) throw new Error('Choose a backup file.');
+      if (!rustTrim(String(args.path ?? ''))) throw new Error('Choose a backup file.');
       return {
         settings: true,
         hotkeysSkipped: false,

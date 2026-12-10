@@ -193,6 +193,56 @@ it('holds a keyword typed inside the debounce window while a preview opened in t
   }
 });
 
+it('holds a keyword typed inside the debounce window while a SLOW preview inspect (>450ms) is still in flight, then after it opens', async () => {
+  // Slow-inspect variant of the fast test above: the preview click starts an
+  // inspect that stays pending past the 450ms debounce. The debounce firing
+  // in that window must be HELD via the previewing branch (no modal yet, but
+  // a preview IS in flight) — firing it would setQuery, whose change cancels
+  // the in-flight preview token and the late inspect could never open.
+  let resolveInspect!: (value: typeof item) => void;
+  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
+  const input = screen.getByLabelText('Search Steam Workshop');
+  await screen.findByRole('button', {name:'Preview Test mountain'});
+  invokeMock.mockClear();
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') return page;
+    if (cmd === 'steam_guest_availability') return {};
+    if (cmd === 'steam_inspect_url') return new Promise<typeof item>((resolve) => { resolveInspect = resolve; });
+    return {};
+  });
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(input, { target: { value: 'mountain' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    // Open the preview INSIDE the debounce window; its inspect stays pending.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Preview Test mountain' })); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toEqual([['steam_inspect_url', { urlOrId: item.workshopId }]]);
+    expect(screen.queryByRole('dialog', { name: 'Workshop Preview' })).toBeNull();
+    // The debounce expires while the inspect is STILL in flight (slow,
+    // >450ms from the click): the typed search must be held — not fired
+    // (which would cancel this preview) and not discarded.
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+    // The slow inspect now resolves and the preview opens AFTER the debounce
+    // already fired once: the held search must stay held behind the modal.
+    await act(async () => { resolveInspect(item); });
+    expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+    expect(useAppStore.getState().inspectedWorkshop?.workshopId).toBe(item.workshopId);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+    // Closing the preview releases the held search exactly once.
+    await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+    expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(1);
+    expectLastBrowse({ query: expect.objectContaining({ search: 'mountain', page: 1 }) });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('debounces a typed keyword from page 3 with NON-default days+sort with the full query preserved (page reset to 1)', async () => {
   render(<WorkshopBrowser />);
   const input = screen.getByLabelText('Search Steam Workshop');

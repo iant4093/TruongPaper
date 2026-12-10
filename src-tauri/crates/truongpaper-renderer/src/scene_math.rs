@@ -142,6 +142,10 @@ pub struct PassMatrices {
     pub model_inverse: Mat4,
     /// `g_ViewProjectionMatrix`.
     pub view_projection: Mat4,
+    /// Capture/view matrix alone (the projection-free part of
+    /// `view_projection`): model draws key their cull flip to
+    /// model × capture determinants, which must exclude the projection.
+    pub view: Mat4,
 }
 
 /// Builds every matrix uniform for a layer pass.
@@ -151,7 +155,8 @@ pub fn build_pass_matrices(
     eye_offset: Vec2,
 ) -> PassMatrices {
     let projection = scene_orthographic_projection(scene_size.x, scene_size.y);
-    let view_projection = mat4_mul_sane(projection, scene_view_matrix(eye_offset));
+    let view = scene_view_matrix(eye_offset);
+    let view_projection = mat4_mul_sane(projection, view);
     let model = layer_model_matrix(layer);
     let mvp = mat4_mul_sane(view_projection, model);
     // Sanitise the inverses at the source: a singular/huge layer transform
@@ -172,6 +177,7 @@ pub fn build_pass_matrices(
         model,
         model_inverse: finite_inverse(&model),
         view_projection,
+        view,
     }
 }
 

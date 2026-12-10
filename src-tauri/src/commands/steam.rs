@@ -1252,8 +1252,12 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     }
 }
 
-/// Replaces `target` with the finished `staged` folder. The old `target` is kept in `backup`
-/// until the swap succeeds and restored if it does not.
+/// Replaces `target` with the finished `staged` folder. The old `target` is kept in
+/// `backup` across the swap (restored in place if the swap rename itself fails) and
+/// deliberately *not* deleted here: the caller deletes it only after its
+/// scan/commit succeeds, and restores it on rollback (cancelled/refused commit), so a
+/// commit failure after the swap cannot strand the item with no previous copy. A
+/// crash in between leaves the backup for `recover_install_leftovers`.
 fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Result<()> {
     if let Some(parent) = target.parent().filter(|p| !p.exists()) {
         std::fs::create_dir_all(parent)?;
@@ -1272,8 +1276,25 @@ fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Resul
         }
         return Err(err);
     }
-    let _ = std::fs::remove_dir_all(backup);
     Ok(())
+}
+
+/// Undoes a completed [`install_staged`] swap whose commit was cancelled,
+/// refused or failed: removes the new folder at `target` and puts the kept
+/// backup (the previous copy) back in its place. Without a backup (first
+/// install) the new folder is simply removed.
+fn rollback_installed_target(target: &Path, backup: &Path) {
+    let had_backup = std::fs::symlink_metadata(backup).is_ok();
+    let _ = std::fs::remove_dir_all(target);
+    if had_backup {
+        if let Err(err) = std::fs::rename(backup, target) {
+            tracing::warn!(
+                "could not restore the previous copy {} to {}: {err}",
+                backup.display(),
+                target.display()
+            );
+        }
+    }
 }
 
 /// Scans `<app_data>/wallpapers/workshop` + local Steam `431960` folders (blocking work
@@ -1316,6 +1337,7 @@ fn upsert_synced(
     // re-upserting its row here. Legit recreates clear their tombstone explicitly
     // (local import, Workshop re-download) before syncing.
     let pending = db::pending_delete_dirs(conn)?;
+    let mut upserted: Vec<(String, String)> = Vec::new();
     // Canonicalized comparison (verbatim tombstones must still match the row paths).
     for w in found {
         // A folder whose removal is in flight is never resurrected here,
@@ -1324,6 +1346,7 @@ fn upsert_synced(
             && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
         {
             db::upsert_discovered(conn, w)?;
+            upserted.push((w.wallpaper_id.clone(), w.install_dir.clone()));
         }
     }
     for w in local {
@@ -1331,6 +1354,19 @@ fn upsert_synced(
             && !crate::commands::library::wallpaper_deleting_contains(&w.install_dir)
         {
             crate::commands::library::upsert_local(conn, w)?;
+            upserted.push((w.wallpaper_id.clone(), w.install_dir.clone()));
+        }
+    }
+    // Recheck inside this same lock scope, after the upserts: the scan that
+    // produced `found`/`local` ran before the lock, so a folder deleted on
+    // disk meanwhile (Steam update, external removal), or one whose removal
+    // registered during the upserts, would otherwise leave an orphan row
+    // for a folder that is gone/being deleted. The caller holds the DB
+    // lock, so the row deletions are atomic with the upserts above.
+    for (wallpaper_id, install_dir) in &upserted {
+        let gone = !Path::new(install_dir).join("project.json").is_file();
+        if gone || crate::commands::library::wallpaper_deleting_contains(install_dir) {
+            db::delete_wallpaper(conn, wallpaper_id)?;
         }
     }
     Ok(())
@@ -1456,12 +1492,37 @@ pub async fn steam_download_workshop_item(
     let backup_dir = backup_dir_for(&state.workshop_dir(), &workshop_id);
     // A folder removal in flight owns the destination: refuse *before* the
     // download (and its staging recovery) starts. Registrations landing after
-    // this check are caught at the install/sync commits below.
-    if crate::commands::library::wallpaper_deleting_contains(&out_dir.to_string_lossy()) {
-        return Err(
-            "This wallpaper is being deleted; please try downloading it again in a moment"
-                .to_string(),
-        );
+    // this check are caught at the install/sync commits below. The check,
+    // the importing registration and the delete-generation snapshot run
+    // under one DB-lock hold (a delete registers/bumps under the same
+    // lock), and the guard is held for the whole download until after the
+    // commit/rollback below: a delete completing during the download
+    // (tombstone cleared, deleting-set unregistered) still refuses the
+    // commit via the generation.
+    let mut _import_guard: Option<crate::commands::library::WallpaperImportGuard> = None;
+    let mut import_generation: u64 = 0;
+    {
+        let refused = {
+            let _conn = state.db.lock();
+            let out_dir_string = out_dir.to_string_lossy().into_owned();
+            if crate::commands::library::wallpaper_deleting_contains(&out_dir_string)
+                || crate::commands::library::wallpaper_importing_contains(&out_dir_string)
+            {
+                true
+            } else {
+                let (guard, generation) =
+                    crate::commands::library::begin_wallpaper_import(&out_dir_string);
+                _import_guard = Some(guard);
+                import_generation = generation;
+                false
+            }
+        };
+        if refused {
+            return Err(
+                "This wallpaper is being deleted; please try downloading it again in a moment"
+                    .to_string(),
+            );
+        }
     }
     // Tidy what a crash or a locked file left behind before this download looks at the folders.
     // The recovery task re-checks the live download registry per entry (instead of a
@@ -1579,6 +1640,7 @@ pub async fn steam_download_workshop_item(
             })
         };
         let install_flag = Arc::clone(&download_cancelled);
+        let generation_snapshot = import_generation;
         // The closure reports whether the swap actually happened (`Ok(true)`): a cancel
         // arriving before `install_staged`'s rename aborts the retries with `Ok(false)`
         // and the previous folder (if any) is untouched, while a cancel arriving during
@@ -1589,7 +1651,12 @@ pub async fn steam_download_workshop_item(
             if install_flag.load(Ordering::SeqCst) {
                 return Err(DOWNLOAD_CANCELLED.to_string());
             }
-            if crate::commands::library::wallpaper_deleting_contains(&target.to_string_lossy()) {
+            if crate::commands::library::wallpaper_deleting_contains(&target.to_string_lossy())
+                || crate::commands::library::wallpaper_delete_changed_since(
+                    &target.to_string_lossy(),
+                    generation_snapshot,
+                )
+            {
                 return Err(
                     "This wallpaper is being deleted; please try downloading it again in a moment"
                         .to_string(),
@@ -1616,19 +1683,20 @@ pub async fn steam_download_workshop_item(
         // Undo a completed swap whenever cancellation is observed at any post-install
         // checkpoint (after the join, after the tombstone clear, after the sync):
         // leaving the new folder (and, after sync, its library row) behind would make a
-        // cancelled download succeed anyway. `install_staged` already removed the old
-        // folder's backup on success, so for a re-download this cannot restore the
-        // previous copy — the monitors are still reapplied (and simply keep showing
-        // photos if the item is gone).
+        // cancelled download succeed anyway. `install_staged` keeps the old folder's
+        // backup until the commit succeeds, so the rollback restores the previous
+        // copy (`rollback_installed_target`) instead of just dropping the new one.
         let rollback_if_cancelled = |installed: &Result<bool, String>| {
             download_cancelled.load(Ordering::SeqCst) && matches!(installed, Ok(true))
         };
         if download_cancelled.load(Ordering::SeqCst) {
             cancel_watcher.abort();
             if rollback_if_cancelled(&installed) {
-                let rollback_dir = out_dir.clone();
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(rollback_dir))
-                    .await;
+                let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    rollback_installed_target(&rollback_dir, &rollback_backup)
+                })
+                .await;
             }
             crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
                 .await;
@@ -1651,9 +1719,12 @@ pub async fn steam_download_workshop_item(
                 state.library.invalidate_all();
                 let conn = state.db.lock();
                 if installed.is_ok()
-                    && crate::commands::library::wallpaper_deleting_contains(
+                    && (crate::commands::library::wallpaper_deleting_contains(
                         &out_dir.to_string_lossy(),
-                    )
+                    ) || crate::commands::library::wallpaper_delete_changed_since(
+                        &out_dir.to_string_lossy(),
+                        import_generation,
+                    ))
                 {
                     refused_deleting = true;
                     Err(
@@ -1677,9 +1748,17 @@ pub async fn steam_download_workshop_item(
             Err(err) => Err(err.clone()),
         };
         if refused_deleting && matches!(installed, Ok(true)) {
-            let rollback_dir = out_dir.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || std::fs::remove_dir_all(rollback_dir)).await;
+            // Like every other exit after the watcher spawned: abort it, or
+            // it leaks pending on the download's cancel `Notify`. The delete
+            // owns the folder outright, so neither copy is restored — the
+            // new folder and the kept backup both go.
+            cancel_watcher.abort();
+            let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(&rollback_dir);
+                let _ = std::fs::remove_dir_all(&rollback_backup);
+            })
+            .await;
             crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
                 .await;
             return Err(
@@ -1692,14 +1771,17 @@ pub async fn steam_download_workshop_item(
             Err(err) => Err(err),
         };
         if download_cancelled.load(Ordering::SeqCst) {
-            // Cancelled during the sync: roll the swap back (folder removed; the synced
-            // row then points at a missing folder and drops out of listings) *before*
-            // reapplying, so monitors are not restored onto the folder being removed.
+            // Cancelled during the sync: roll the swap back (previous copy
+            // restored from the kept backup; the synced row then points at
+            // the restored folder again) *before* reapplying, so monitors
+            // are not restored onto the folder being removed.
             cancel_watcher.abort();
             if rollback_if_cancelled(&installed) {
-                let rollback_dir = out_dir.clone();
-                let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(rollback_dir))
-                    .await;
+                let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    rollback_installed_target(&rollback_dir, &rollback_backup)
+                })
+                .await;
             }
             crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
                 .await;
@@ -1707,14 +1789,42 @@ pub async fn steam_download_workshop_item(
         }
         crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing).await;
         cancel_watcher.abort();
+        let was_swapped = matches!(installed, Ok(true));
         installed?;
-        let items = items?;
-        if !items.iter().any(|w| w.wallpaper_id == wallpaper_id) {
-            if !existed {
-                let _ = std::fs::remove_dir_all(&out_dir);
+        let items = match items {
+            Ok(items) => items,
+            Err(err) => {
+                // The scan/commit/listing failed after the swap: restore the
+                // previous copy from the backup kept by `install_staged`
+                // instead of stranding the uncommitted new folder.
+                if was_swapped {
+                    let (rollback_dir, rollback_backup) =
+                        (out_dir.clone(), backup_dir.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        rollback_installed_target(&rollback_dir, &rollback_backup)
+                    })
+                    .await;
+                }
+                return Err(err);
             }
+        };
+        if !items.iter().any(|w| w.wallpaper_id == wallpaper_id) {
+            // Not committed (e.g. hidden by a tombstone): restore the
+            // previous copy where there was one, else remove the new folder.
+            let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                rollback_installed_target(&rollback_dir, &rollback_backup)
+            })
+            .await;
             return Err("Download finished but the item has no readable project.json".to_string());
         }
+        // Committed: the backup `install_staged` kept is finally deletable.
+        // A failure here only leaves it for `recover_install_leftovers`.
+        let committed_backup = backup_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(committed_backup);
+        })
+        .await;
         Ok(wallpaper_id)
     }
     .await;
@@ -2035,19 +2145,28 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     // build the name may live only in the keychain, and `account()` migrates it to
     // the account file on first read. (The gate is already held, so no sign-in
     // save can land between this read and the bump/cancel below. A vault *read*
-    // failure no longer fails closed here — see the pre-check below.)
+    // failure fails closed here only when no account file names the account
+    // either — see the pre-check below.)
     let mut account = state.steam.account();
     // The vault read is pre-checked in ALL cases (also with a file account)
-    // to discover a legacy-only account name. A read *failure* must not abort
-    // the sign-out, though: `VAULT.clear_all` below deletes the vault item
-    // without reading it, so an undecodable entry (decode failure after a
-    // successful read) is just as clearable as a readable one, and the vault
-    // API collapses its error kinds to a plain string — a transient keychain
-    // IO failure is indistinguishable here from a decode failure. Proceed and
-    // let the clear itself be the verdict: it still runs after the quiesce
-    // and its failure still propagates (`?` below), leaving the account file
-    // in place. Only the legacy-name discovery is lost on a failed read —
-    // the account file (or `None`) already held in `account` stands.
+    // to discover a legacy-only account name. With a file account in hand a
+    // read *failure* must not abort the sign-out: `VAULT.clear_all` below
+    // deletes the vault item without reading it, so an undecodable entry
+    // (decode failure after a successful read) is just as clearable as a
+    // readable one, and the vault API collapses its error kinds to a plain
+    // string — a transient keychain IO failure is indistinguishable here
+    // from a decode failure. Proceed and let the clear itself be the
+    // verdict: it still runs after the quiesce and its failure still
+    // propagates (`?` below), leaving the account file in place.
+    //
+    // With *no* account anywhere, though, a failed read fails closed below:
+    // the vault may hold the only copy of a legacy account name, and the
+    // vault API returns no partial name on error to forget the
+    // DepotDownloader token by — clearing the vault and reporting success
+    // would strand that token usable while claiming a sign-out that never
+    // named its account. (A *successful* read with a name sets `account`
+    // above, and the forget/verify below then runs for it as usual.)
+    let mut vault_read_failed = false;
     match VAULT.get(SECRET_STEAM_USERNAME) {
         Ok(Some(name)) if !name.trim().is_empty() => {
             if account.is_none() {
@@ -2056,11 +2175,19 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
         }
         Ok(_) => {}
         Err(err) => {
+            vault_read_failed = true;
             tracing::warn!(
                 "could not read the legacy vault entry before signing out ({err}); \
-                 proceeding — the vault clear below surfaces any real failure"
+                 proceeding only if an account file names the account to forget"
             );
         }
+    }
+    if vault_read_failed && account.is_none() {
+        return Err(
+            "Could not read the saved Steam account before signing out; \
+             you are still signed in"
+                .to_string(),
+        );
     }
     // The check passed: now the destructive steps. Any sign-in completing from here
     // on must not resurrect the account being cleared.
@@ -2280,7 +2407,28 @@ mod tests {
             std::fs::read_to_string(target.join("project.json")).unwrap(),
             "new"
         );
-        assert!(!staged.exists() && !backup.exists());
+        // The previous copy stays in `backup` until the caller commits (the
+        // caller deletes it then, or restores it on rollback).
+        assert!(!staged.exists());
+        assert_eq!(
+            std::fs::read_to_string(backup.join("project.json")).unwrap(),
+            "old"
+        );
+        // Rollback restores the previous copy and drops the new one.
+        rollback_installed_target(&target, &backup);
+        assert_eq!(
+            std::fs::read_to_string(target.join("project.json")).unwrap(),
+            "old"
+        );
+        assert!(!backup.exists());
+        // Re-install the new copy for the failure assertions below.
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("project.json"), "new").unwrap();
+        install_staged(&staged, &target, &backup).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("project.json")).unwrap(),
+            "new"
+        );
         // A missing staged folder fails and the installed item stays intact.
         assert!(install_staged(&staged, &target, &backup).is_err());
         assert_eq!(

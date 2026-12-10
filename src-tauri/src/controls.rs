@@ -269,19 +269,17 @@ async fn playlist_item_playable_now(state: &AppState, item: &crate::models::Play
     }
 }
 
-/// Whether the scheduler's forced-Next path will advance `playlist` from the raw
-/// persisted index.
+/// Whether the scheduler's forced-Next path will advance `playlist`.
 ///
-/// Mirrors the scheduler exactly, using the persisted position as the accessible
-/// mirror of its in-memory schedule index: `rotation_action` wraps the raw index
-/// (`playlist_index % len`) and searches forward for the first mode-allowed *and
-/// playable* item, whether or not the raw item itself is allowed/playable — a
-/// persisted index pointing at a since-removed/untrusted item therefore still
-/// advances (wrap to the playable item), rather than falling back to the first
-/// playable item overall and reporting a dead Next. With no persisted position the
-/// schedule is seeded with the first allowed+playable item (its creation fallback),
-/// and the advance searches from there. The unchanged-single-Workshop rule also
-/// compares against the raw index, exactly as `rotation_action` does.
+/// Mirrors the scheduler's seeding exactly, using the persisted position as the
+/// accessible mirror of its in-memory schedule index: a persisted index counts
+/// only when it is in range and its item is mode-allowed *and* playable (the
+/// scheduler's `saved_index` gate); an invalid persisted index — out of range,
+/// disallowed, or unplayable — and no persisted position at all seed a fresh
+/// schedule with the first allowed+playable item, exactly like schedule
+/// creation. From that seeded index `rotation_action` searches forward
+/// (wrapping) for the first allowed+playable item, and its
+/// unchanged-single-Workshop rule compares against the seeded index.
 async fn forced_next_can_advance(
     state: &AppState,
     playlist: &crate::models::Playlist,
@@ -291,8 +289,21 @@ async fn forced_next_can_advance(
     if len == 0 {
         return false;
     }
-    let (search_from, unchanged_index) = match persisted {
-        Some(raw) => (raw % len, raw),
+    let seeded = match persisted {
+        Some(raw) if raw < len => {
+            let item = &playlist.items[raw];
+            if crate::scheduler::playlist_item_allowed(playlist.mode, item)
+                && playlist_item_playable_now(state, item).await
+            {
+                Some(raw)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let (search_from, unchanged_index) = match seeded {
+        Some(raw) => (raw, raw),
         None => {
             let Some(first) =
                 crate::commands::monitor::first_playable_playlist_index_async(state, playlist)
@@ -551,7 +562,14 @@ fn track_orphan_not_registered(shortcut: Shortcut) {
 
 fn track_orphan_kind(shortcut: Shortcut, kind: OrphanKind) {
     let mut orphans = ORPHANED.lock();
-    if !orphans.iter().any(|o| o.shortcut == shortcut) {
+    if let Some(existing) = orphans.iter_mut().find(|o| o.shortcut == shortcut) {
+        // StillRegistered dominates: a shortcut tracked as not-registered can be
+        // re-registered later, and if the cleanup unregister then fails it is a
+        // live zombie that must be retried by unregistering — never downgraded.
+        if kind == OrphanKind::StillRegistered {
+            existing.kind = OrphanKind::StillRegistered;
+        }
+    } else {
         orphans.push(OrphanedShortcut { shortcut, kind });
     }
 }
@@ -1075,7 +1093,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forced_next_simulation_mirrors_the_scheduler_raw_index() {
+    async fn forced_next_simulation_mirrors_the_scheduler_seeding() {
         use crate::models::{Playlist, PlaylistItem, PlaylistMode};
         let conn = test_db();
         let dir =
@@ -1087,12 +1105,14 @@ mod tests {
         )
         .unwrap();
         // One playable (installed/readable scene) and one missing Workshop item.
-        conn.execute(
-            "INSERT INTO wallpaper_configs (wallpaper_id, title, wallpaper_type, install_dir, updated_at)
-             VALUES ('workshop:ok', 'OK', 'scene', ?1, 1)",
-            [dir.to_string_lossy().into_owned()],
-        )
-        .unwrap();
+        for id in ["workshop:ok", "workshop:ok2"] {
+            conn.execute(
+                "INSERT INTO wallpaper_configs (wallpaper_id, title, wallpaper_type, install_dir, updated_at)
+                 VALUES (?1, 'OK', 'scene', ?2, 1)",
+                rusqlite::params![id, dir.to_string_lossy().into_owned()],
+            )
+            .unwrap();
+        }
         let state = AppState::new(conn, std::env::temp_dir(), reqwest::Client::new());
         let workshop = |id: &str| PlaylistItem::Workshop {
             wallpaper_id: id.into(),
@@ -1107,18 +1127,20 @@ mod tests {
         };
         let results = {
             let pair = mk(vec![workshop("workshop:ok"), workshop("workshop:missing")]);
+            let two_ok = mk(vec![workshop("workshop:ok"), workshop("workshop:ok2")]);
             (
-                // Raw index points at the unplayable item: the scheduler wraps
-                // from it and advances to the playable item — not a dead Next.
+                // Persisted index points at the unplayable item: the scheduler's
+                // seeding rejects it (not allowed+playable) and fresh-seeds the
+                // first playable item — unchanged single Workshop, dead Next.
                 forced_next_can_advance(&state, &pair, Some(1)).await,
-                // Raw index is the only playable Workshop item: unchanged, dead.
+                // Persisted index is the only playable Workshop item: dead.
                 forced_next_can_advance(&state, &pair, Some(0)).await,
                 // No persisted position seeds the first playable item: dead.
                 forced_next_can_advance(&state, &pair, None).await,
-                // Raw index wraps before searching, and the unchanged rule
-                // compares against the raw (unwrapped) index.
+                // Out-of-range persisted index also fresh-seeds: dead here.
                 forced_next_can_advance(&state, &pair, Some(99)).await,
-                // Photo draws always advance (redraw), even wrapping to self.
+                // Photo draws always advance (redraw), even wrapping to self;
+                // the invalid persisted index fresh-seeds the PhotoApiDraw.
                 forced_next_can_advance(
                     &state,
                     &mk(vec![
@@ -1129,10 +1151,16 @@ mod tests {
                 )
                 .await,
                 forced_next_can_advance(&state, &mk(vec![]), Some(0)).await,
+                // Valid persisted indexes with a second playable item advance.
+                forced_next_can_advance(&state, &two_ok, Some(0)).await,
+                forced_next_can_advance(&state, &two_ok, Some(1)).await,
             )
         };
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(results, (true, false, false, true, true, false));
+        assert_eq!(
+            results,
+            (false, false, false, false, true, false, true, true)
+        );
     }
 
     #[test]
@@ -1142,13 +1170,15 @@ mod tests {
         let missing = parse_accelerator("CmdOrCtrl+Alt+F24").unwrap().unwrap();
         track_orphan(zombie);
         track_orphan_not_registered(missing);
-        // Re-tracking the same shortcut (either kind) is a no-op: the first
-        // kind wins, so a zombie is never downgraded to not-registered.
+        // StillRegistered dominates: re-tracking a zombie as not-registered
+        // never downgrades it, while re-tracking a not-registered orphan as
+        // still-registered (re-register succeeded, cleanup unregister failed)
+        // upgrades it.
         track_orphan_not_registered(zombie);
         track_orphan(missing);
         let (zombies, not_registered) = orphan_kind_counts();
-        assert_eq!(zombies, zombies_before + 1);
-        assert_eq!(not_registered, not_registered_before + 1);
+        assert_eq!(zombies, zombies_before + 2);
+        assert_eq!(not_registered, not_registered_before);
         ORPHANED
             .lock()
             .retain(|o| o.shortcut != zombie && o.shortcut != missing);

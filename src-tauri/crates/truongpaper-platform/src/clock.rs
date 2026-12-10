@@ -215,6 +215,8 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     fn locale_override(language: &str, region: &str) -> Option<bool> {
         match (language, region) {
             ("fr", "CA") => Some(false),
+            // Kurdish (Syria) prefers `H` although bare `SY` prefers `h`.
+            ("ku", "SY") => Some(false),
             ("en", "001") => Some(true),
             // `ar_001` (Arabic, world) prefers `h` although `001` prefers `H`.
             ("ar", "001") => Some(true),
@@ -355,6 +357,9 @@ mod tests {
         // Language+region preferred cycle wins over the bare region: fr_CA is `H`.
         assert!(!locale_defaults_to_12_hour("fr_CA"));
         assert!(locale_defaults_to_12_hour("en_CA"));
+        // Kurdish/Syria overrides bare SY (12-hour) to 24-hour.
+        assert!(!locale_defaults_to_12_hour("ku_SY"));
+        assert!(locale_defaults_to_12_hour("en_SY"));
         assert!(!locale_defaults_to_12_hour("fr_FR"));
         // `ar_001` prefers `h` although bare `001` prefers `H`.
         assert!(locale_defaults_to_12_hour("ar_001"));

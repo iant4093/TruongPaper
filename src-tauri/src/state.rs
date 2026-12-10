@@ -182,11 +182,13 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     ) {
         s.quality_preset = "high".into();
     }
-    if !matches!(
-        s.battery_policy.as_str(),
-        "continue_playing" | "pause_animations" | "switch_to_photo"
-    ) {
-        s.battery_policy = "pause_animations".into();
+    match s.battery_policy.as_str() {
+        // Legacy name for "continue_playing" (core's sanitize does not map it, and
+        // the platform parser merely accepts it): canonicalize instead of
+        // falling through to the default.
+        "continue" => s.battery_policy = "continue_playing".into(),
+        "continue_playing" | "pause_animations" | "switch_to_photo" => {}
+        _ => s.battery_policy = "pause_animations".into(),
     }
     if !matches!(
         s.multi_monitor_mode.as_str(),
@@ -564,6 +566,18 @@ mod tests {
             ..AppSettings::default()
         });
         assert_eq!(native.fps_cap, json!("display_native"));
+        // Legacy battery policy "continue" canonicalizes to "continue_playing"
+        // (core's sanitize leaves it untouched); unknown values still default.
+        let legacy = sanitize_settings(AppSettings {
+            battery_policy: "continue".into(),
+            ..AppSettings::default()
+        });
+        assert_eq!(legacy.battery_policy, "continue_playing");
+        let unknown = sanitize_settings(AppSettings {
+            battery_policy: "bogus".into(),
+            ..AppSettings::default()
+        });
+        assert_eq!(unknown.battery_policy, "pause_animations");
     }
 
     #[test]

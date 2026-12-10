@@ -88,15 +88,17 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
     // Never replace the visible question: it resolves false today, and a click or Enter
     // aimed at it could land on the replacement. Queue behind it instead.
     // `confirmQueue` is guarded: an external partial reset may have dropped it.
+    // Settled questions (resolved by a reset) are dropped here too: promoting a settled
+    // head would show a phantom prompt whose answer can never settle its promise again.
     const { confirm, confirmQueue } = get();
-    const queue = confirmQueue ?? [];
+    const queue = (confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
     if (confirm) set({ confirmQueue: [...queue, entry] });
     else if (queue.length > 0) {
       // A partial external reset cleared `confirm` but left the queue: promote the
       // oldest queued question rather than stranding it behind this new one.
       const [head, ...rest] = queue;
       set({ confirm: head, confirmQueue: [...rest, entry] });
-    } else set({ confirm: entry });
+    } else set({ confirm: entry, confirmQueue: queue });
   }),
   answer: (ok, id) => {
     const current = get().confirm;
@@ -105,7 +107,8 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
     // reset-detection subscription firing during `set` does not resolve this one
     // `false` ahead of the real answer (and a reset-dropped queue cannot throw here).
     settledConfirmIds.add(current.id);
-    const queue = get().confirmQueue ?? [];
+    // Skip (and drop) any settled heads a reset left queued: they must never be promoted.
+    const queue = (get().confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
     set({ confirm: queue[0] ?? null, confirmQueue: queue.slice(1) });
     const resolver = rawConfirmResolvers.get(current) ?? current.resolve;
     resolver?.(ok);
@@ -137,6 +140,14 @@ useFeedback.subscribe((state, prev) => {
   if (clearedWithoutPromotion) {
     for (const queued of state.confirmQueue ?? []) {
       if (!settledConfirmIds.has(queued.id)) queued.resolve(false);
+    }
+    // Remove the just-settled questions from the queue instead of leaving resolved
+    // entries behind for a later `ask`/`answer` promotion to resurrect as phantoms.
+    // (The nested `set` re-runs this subscription with `prev.confirm` already null, so
+    // `clearedWithoutPromotion` is false there and this cannot loop.)
+    const remaining = (state.confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
+    if (remaining.length !== (state.confirmQueue ?? []).length) {
+      useFeedback.setState({ confirmQueue: remaining });
     }
   }
   // Prune settled ids that are no longer visible or queued so the set stays bounded

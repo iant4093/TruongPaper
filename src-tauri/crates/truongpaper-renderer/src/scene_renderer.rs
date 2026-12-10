@@ -58,8 +58,8 @@ use crate::scene_graph::{CameraState, SceneGraph, SceneLayer, SceneLayerKind};
 use crate::scene_math::PassMatrices;
 use crate::shader_preprocessor::{
     compile_we_shader_pair, parse_uniform_comment_metadata, preprocess_we_shader_pair,
-    we_extra_sampler_slots, ReflectedUniformField, UniformCommentMetadata,
-    WE_SAMPLER_BINDING_OFFSET,
+    sampler2d_declarator_names, we_extra_sampler_slots, ReflectedUniformField,
+    UniformCommentMetadata, WE_SAMPLER_BINDING_OFFSET,
 };
 use crate::sprite::{sprite_atlas_count, AtlasPacker, SpriteSheet};
 use crate::text::{
@@ -286,17 +286,14 @@ pub fn reflect_texture_slots(sources: &[&str]) -> Vec<u32> {
     };
     for src in sources {
         for line in src.lines() {
-            let Some(rest) = line.trim().strip_prefix("uniform sampler2D ") else {
+            // Shared whitespace-flexible parser with the emitter and the extra-slot
+            // allocation, so a tab-aligned declaration reflects at the same slot it
+            // is emitted at (array samplers reflect under their base name, which is
+            // what the parser returns).
+            let Some(declared) = sampler2d_declarator_names(line) else {
                 continue;
             };
-            let decl = rest.split("//").next().unwrap_or(rest);
-            for segment in decl.split(',') {
-                let name = segment.trim().trim_end_matches(';').trim();
-                let name = name.split_whitespace().next().unwrap_or("");
-                // Array samplers (`g_Texture0[2]`) reflect under their base name: the
-                // base slot carries element 0's binding (see the sampler emission in
-                // `upgrade_to_naga_glsl450`).
-                let name = name.split('[').next().unwrap_or(name);
+            for name in &declared {
                 if let Some(n) = name
                     .strip_prefix("g_Texture")
                     .and_then(|d| d.parse::<u32>().ok())
@@ -1014,6 +1011,10 @@ enum GpuStep {
     Pass(Option<Box<GpuPass>>),
     Copy {
         draw: SimpleDraw,
+        /// Where the copy reads from, checked at draw time: a copy whose source
+        /// target was never allocated (budget) must be skipped, not white-filled
+        /// from the fallback binding `target_binding` built the draw with.
+        source: RenderTargetId,
         target: RenderTargetId,
     },
     Composite {
@@ -1068,41 +1069,77 @@ fn plain_image_blend(plan: &EffectChainPlan) -> Option<BlendMode> {
     }
 }
 
-/// Whether a composition layer's base must be the scene copy: decided by the first
-/// step that consumes an input after `DrawBase`. A leading `Copy` from a chain buffer
-/// (or the full-frame buffer) consumes the base; so does a first pass binding a chain
-/// buffer in any slot. Only a first pass reading another layer's output in slot 0 —
-/// with no chain-buffer binding anywhere — skips the scene base.
+/// Whether a composition layer's base must be the scene copy. Simulated over the
+/// *whole* chain, not just the first consuming step: a pass binding a chain
+/// buffer (`FboA`/`FboB`/`Named`/`FullFrame`) that no earlier step has written
+/// reads the `DrawBase` output, so the base must be the scene copy. That covers
+/// the later-pass trap the first-step check missed: a first pass reading a
+/// `LayerOutput` in slot 0 but writing a *non-swapping* named target leaves
+/// `current` at `FboA`, so a later pass's default slot 0 (`FboA`, inserted by the
+/// plan builder) reads the never-written base. Chain targets an earlier pass
+/// actually wrote are intermediates and do not force the scene base.
 fn composition_samples_scene(plan: &EffectChainPlan) -> bool {
+    use std::collections::HashSet;
+    // Chain targets written so far (DrawBase's FboA is the placeholder base, not
+    // a definition).
+    let mut defined: HashSet<RenderTargetId> = HashSet::new();
+    // Ping-pong `current` for passes with no explicit slot-0 binding (manually
+    // built plans may omit it; builder-made plans always insert slot 0).
+    let mut current = RenderTargetId::FboA;
+    let consumes_undefined_base =
+        |defined: &HashSet<RenderTargetId>, id: &RenderTargetId| -> bool {
+            matches!(
+                id,
+                RenderTargetId::FboA
+                    | RenderTargetId::FboB
+                    | RenderTargetId::Named { .. }
+                    | RenderTargetId::FullFrame
+            ) && !defined.contains(id)
+        };
     for step in &plan.steps {
         match step {
             EffectStep::DrawBase { .. } => continue,
-            EffectStep::Copy { source, .. } => {
-                return !matches!(source, RenderTargetId::LayerOutput(_));
+            EffectStep::Copy { source, target } => {
+                if consumes_undefined_base(&defined, source) {
+                    return true;
+                }
+                defined.insert(target.clone());
+                if matches!(target, RenderTargetId::FboA | RenderTargetId::FboB)
+                    && *target != current
+                {
+                    current = target.clone();
+                }
             }
             EffectStep::Pass(p) => {
-                let slot0_layer_output = matches!(
-                    p.textures.get(&0),
-                    Some(TextureBinding::Target(RenderTargetId::LayerOutput(_)))
-                );
-                let consumes_chain = p.textures.values().any(|b| {
-                    matches!(
-                        b,
-                        TextureBinding::Target(
-                            RenderTargetId::FboA
-                                | RenderTargetId::FboB
-                                | RenderTargetId::Named { .. }
-                                | RenderTargetId::FullFrame
-                        )
-                    )
-                });
-                return !(slot0_layer_output && !consumes_chain);
+                let mut consumed: Vec<&RenderTargetId> = p
+                    .textures
+                    .values()
+                    .filter_map(|b| match b {
+                        TextureBinding::Target(id) => Some(id),
+                        TextureBinding::Asset(_) => None,
+                    })
+                    .collect();
+                if !p.textures.contains_key(&0) {
+                    consumed.push(&current);
+                }
+                if consumed
+                    .iter()
+                    .any(|id| consumes_undefined_base(&defined, id))
+                {
+                    return true;
+                }
+                defined.insert(p.target.clone());
+                if p.swaps {
+                    current = p.target.clone();
+                }
             }
             // A bare composite consumes the DrawBase output directly.
-            EffectStep::Composite { .. } => return true,
+            EffectStep::Composite { source, .. } => {
+                return consumes_undefined_base(&defined, source);
+            }
         }
     }
-    true
+    false
 }
 
 /// Whether any step of `plan` writes, reads or samples the target `id`. Targets nothing uses
@@ -1655,6 +1692,41 @@ struct TexHeaderDims {
     is_mp4: bool,
     /// First mip's LZ4 decompressed length (0 when uncompressed/absent).
     decompressed_len: i32,
+    /// Summed per-mip decoded-size estimate over every image/mip header marched
+    /// (0 when the march could not read past the first mip).
+    mip_total_bytes: u64,
+}
+
+/// Whether a first-mip payload is an MP4 (`ftyp` at offset 4). An LZ4-compressed
+/// payload is decompressed first (bounded: the sniff never allocates more than
+/// 8 MiB for a header peek) — sniffing the compressed bytes read garbage and
+/// routed LZ4 MP4s to the image path (and vice versa).
+fn tex_payload_is_mp4(
+    bytes: &[u8],
+    payload_pos: usize,
+    byte_count: i32,
+    lz4: bool,
+    decompressed_len: i32,
+) -> bool {
+    if byte_count < 0 {
+        return false;
+    }
+    let Some(payload) = bytes.get(payload_pos..payload_pos.saturating_add(byte_count as usize))
+    else {
+        return false;
+    };
+    if lz4 {
+        const MAX_SNIFF_BYTES: usize = 8 * 1024 * 1024;
+        if decompressed_len <= 0 || decompressed_len as usize > MAX_SNIFF_BYTES {
+            return false;
+        }
+        match lz4_flex::block::decompress(payload, decompressed_len as usize) {
+            Ok(decoded) => decoded.get(4..8) == Some(b"ftyp".as_slice()),
+            Err(_) => false,
+        }
+    } else {
+        payload.get(4..8) == Some(b"ftyp".as_slice())
+    }
 }
 
 fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
@@ -1740,6 +1812,7 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         mip_height: 0,
         is_mp4: fif == FIF_MP4,
         decompressed_len: 0,
+        mip_total_bytes: 0,
     };
     if image_count == 0 {
         return Some(dims);
@@ -1748,28 +1821,81 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
     if mipmap_count <= 0 {
         return Some(dims);
     }
-    if version == 4 {
-        let _p1 = i32_at(&mut pos)?;
-        let _p2 = i32_at(&mut pos)?;
-        let _condition = cstr(&mut pos, 4096)?;
-        let _p3 = i32_at(&mut pos)?;
+    // March every mip header (all images, all mips) by skipping each payload via
+    // its byte_count — no decompression — and sum the per-mip decoded estimates.
+    // The old first-mip-only read under-reserved multi-mip textures by the whole
+    // chain below mip 0. The march stops at the first unreadable header and keeps
+    // the partial total (this is an estimate, not a parse).
+    let mut first_payload: Option<(usize, i32, bool, i32)> = None;
+    let mut total: u64 = 0;
+    'images: for img in 0..image_count {
+        let count = if img == 0 {
+            mipmap_count
+        } else {
+            match i32_at(&mut pos) {
+                Some(c) if c > 0 => c.min(1024),
+                _ => break 'images,
+            }
+        };
+        if img == 0 && count <= 0 {
+            break 'images;
+        }
+        for _ in 0..count {
+            if version == 4 {
+                if i32_at(&mut pos).is_none()
+                    || i32_at(&mut pos).is_none()
+                    || cstr(&mut pos, 4096).is_none()
+                    || i32_at(&mut pos).is_none()
+                {
+                    break 'images;
+                }
+            }
+            let (Some(mw), Some(mh)) = (i32_at(&mut pos), i32_at(&mut pos)) else {
+                break 'images;
+            };
+            if !dim_ok(mw) || !dim_ok(mh) {
+                break 'images;
+            }
+            let (lz4, decomp) = if version >= 2 {
+                let (Some(l), Some(d)) = (i32_at(&mut pos), i32_at(&mut pos)) else {
+                    break 'images;
+                };
+                (l == 1, d)
+            } else {
+                (false, 0)
+            };
+            let Some(byte_count) = i32_at(&mut pos) else {
+                break 'images;
+            };
+            if byte_count < 0 {
+                break 'images;
+            }
+            if first_payload.is_none() {
+                dims.mip_width = mw;
+                dims.mip_height = mh;
+                dims.decompressed_len = decomp;
+                first_payload = Some((pos, byte_count, lz4, decomp));
+            }
+            let cw = u64::try_from(mw).unwrap_or(0).clamp(1, 16384);
+            let ch = u64::try_from(mh).unwrap_or(0).clamp(1, 16384);
+            let mut est = cw.saturating_mul(ch).saturating_mul(4);
+            if lz4 {
+                est = est.max(u64::try_from(decomp).unwrap_or(0));
+            }
+            total = total.saturating_add(est);
+            match pos.checked_add(byte_count as usize) {
+                Some(next) if next <= bytes.len() => pos = next,
+                _ => break 'images,
+            }
+        }
     }
-    let mip_width = i32_at(&mut pos)?;
-    let mip_height = i32_at(&mut pos)?;
-    if !dim_ok(mip_width) || !dim_ok(mip_height) {
-        return None;
-    }
-    dims.mip_width = mip_width;
-    dims.mip_height = mip_height;
-    if version >= 2 {
-        let _lz4 = i32_at(&mut pos)?;
-        dims.decompressed_len = i32_at(&mut pos)?;
-    }
-    let _byte_count = i32_at(&mut pos)?;
-    if texb0003_fif35 {
-        dims.is_mp4 = bytes.get(pos + 4..pos + 8) == Some(b"ftyp");
-    } else if !dims.is_mp4 && flags & 32 != 0 {
-        dims.is_mp4 = bytes.get(pos + 4..pos + 8) == Some(b"ftyp");
+    dims.mip_total_bytes = total;
+    if let Some((payload_pos, byte_count, lz4, decomp)) = first_payload {
+        if texb0003_fif35 {
+            dims.is_mp4 = tex_payload_is_mp4(bytes, payload_pos, byte_count, lz4, decomp);
+        } else if !dims.is_mp4 && flags & 32 != 0 {
+            dims.is_mp4 = tex_payload_is_mp4(bytes, payload_pos, byte_count, lz4, decomp);
+        }
     }
     Some(dims)
 }
@@ -1807,10 +1933,19 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
             .max()
             .unwrap_or(0);
         if w > 0 && h > 0 {
-            return w.saturating_mul(h).saturating_mul(4).max(decompressed);
+            // The marched all-mips total (every image/mip header) is a floor too:
+            // the decode allocates the whole chain, not just mip 0.
+            return w
+                .saturating_mul(h)
+                .saturating_mul(4)
+                .max(decompressed)
+                .max(dims.mip_total_bytes);
         }
         if decompressed > 0 {
-            return decompressed;
+            return decompressed.max(dims.mip_total_bytes);
+        }
+        if dims.mip_total_bytes > 0 {
+            return dims.mip_total_bytes;
         }
     }
     (bytes.len() as u64).saturating_mul(4)
@@ -3687,10 +3822,16 @@ impl SceneRenderer {
             .enumerate()
             .map(|(li, l)| (l.object_index, li))
             .collect();
-        let is_group = |li: usize| {
-            matches!(graph.layers[li].kind, SceneLayerKind::Composition { .. })
-                && matches!(self.layers[li], Some(GpuLayer::Effects(_)))
-        };
+        // Precomputed (not a closure over `self`): the group-build loop below
+        // mutably borrows `self` (budget, group targets) while re-parenting
+        // walks this predicate.
+        let is_group: Vec<bool> = (0..n)
+            .map(|li| {
+                matches!(graph.layers[li].kind, SceneLayerKind::Composition { .. })
+                    && matches!(self.layers[li], Some(GpuLayer::Effects(_)))
+            })
+            .collect();
+        let is_group = |li: usize| is_group[li];
         let mut owner = vec![None; n];
         for (li, slot) in owner.iter_mut().enumerate() {
             let mut cur = graph.layers[li].parent_object;
@@ -3708,6 +3849,9 @@ impl SceneRenderer {
                 }
             }
         }
+        // Groups whose target allocation failed, so re-parenting can skip them
+        // (an ancestor processed later that fails re-parents again from there).
+        let mut failed_groups: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for gi in 0..n {
             let members: Vec<usize> = (0..n).filter(|&li| owner[li] == Some(gi)).collect();
             if members.is_empty() {
@@ -3721,11 +3865,46 @@ impl SceneRenderer {
             };
             let (gw, gh) = (fx.plan.width, fx.plan.height);
             let Some((gw, gh)) = self.budget_fbo(device, gw, gh, HDR_FORMAT) else {
-                // No group target: the children must degrade to top-level draws
-                // instead of staying assigned to a group that is never drawn.
+                // No group target: re-parent the children to the nearest
+                // *surviving* ancestor group instead of clearing them to
+                // top-level (their nearest surviving composition still captures
+                // them, and a top-level draw would double-draw against the
+                // ancestor's backdrop). Only when no ancestor group survives do
+                // they degrade to top-level.
+                failed_groups.insert(gi);
+                let mut ancestor: Option<usize> = None;
+                let mut cur = graph.layers[gi].parent_object;
+                let mut hops = 0;
+                while let (Some(obj), true) = (cur, hops <= n) {
+                    hops += 1;
+                    match by_object.get(&obj) {
+                        Some(&pi) if is_group(pi) && pi != gi && !failed_groups.contains(&pi) => {
+                            ancestor = Some(pi);
+                            break;
+                        }
+                        Some(&pi) => cur = graph.layers[pi].parent_object,
+                        None => cur = graph.object_parent(obj),
+                    }
+                }
+                let reparented: Vec<usize> = members
+                    .iter()
+                    .copied()
+                    .filter(|li| owner[*li] == Some(gi))
+                    .collect();
                 for slot in owner.iter_mut() {
                     if *slot == Some(gi) {
-                        *slot = None;
+                        *slot = ancestor;
+                    }
+                }
+                // An already-built ancestor group captured its members by value:
+                // fold the re-parented children into its list (index order kept).
+                if let Some(ai) = ancestor {
+                    if let Some(GpuLayer::Effects(fx)) = self.layers[ai].as_mut() {
+                        if let Some(group) = fx.group.as_mut() {
+                            group.members.extend(reparented);
+                            group.members.sort_unstable();
+                            group.members.dedup();
+                        }
                     }
                 }
                 continue;
@@ -3833,13 +4012,9 @@ impl SceneRenderer {
         let is_composition = matches!(layer.kind, SceneLayerKind::Composition { .. });
         let fullscreen = matches!(&layer.kind, SceneLayerKind::Composition { model, model_path, .. }
             if model.fullscreen == Some(true) || model_path.eq_ignore_ascii_case("models/util/fullscreenlayer.json"));
-        // Only the *first consuming* step decides the scene-copy base: a leading
-        // Copy from the chain buffer, a first pass whose slot 0 reads the chain
-        // buffer, or any first-pass slot consuming the DrawBase output all need the
-        // scene copy as the composition's base. `samples_scene` is false only when
-        // that first consumer is a pass whose slot 0 reads another layer's finished
-        // output and no other slot touches a chain buffer — later passes' LayerOutput
-        // inputs (intermediates/masks) never disable the base the first consumer needs.
+        // The scene-copy base is needed when any step consumes a chain buffer no
+        // earlier step wrote (see `composition_samples_scene` for the simulation,
+        // including later passes' default slot 0 after a non-swapping write).
         let samples_scene = is_composition && composition_samples_scene(&plan);
 
         // Phase 1 (mutable): textures and pipelines.
@@ -3928,10 +4103,17 @@ impl SceneRenderer {
                 .unwrap_or([1.0, 1.0]);
             let tex0_format = tex0.and_then(|t| t.tex_format);
             // No base texture slot -> white (solid-style image); a named but missing one -> clear.
+            // `_rt_FullFrameBuffer` in slot 0 is the scene copy source, not a
+            // missing texture: the plain-copy fallback must copy the full frame,
+            // not fill white (the shader path already binds it via target_binding).
             let named = texture_paths
                 .first()
                 .is_some_and(|p| p.as_deref().is_some_and(|p| !p.starts_with("_rt_")));
-            let fallback = if named {
+            let slot0_is_full_frame =
+                matches!(texture_paths.first(), Some(Some(p)) if p == RT_FULL_FRAME_BUFFER);
+            let fallback = if slot0_is_full_frame {
+                &self.full_frame.view
+            } else if named {
                 &self.transparent.view
             } else {
                 &self.white.view
@@ -3993,6 +4175,15 @@ impl SceneRenderer {
                         );
                         tracing::warn!("{msg}");
                         warnings.push(msg);
+                        local_diag.push(format!(
+                            "Effect {} skipped: pass {} has no usable render target",
+                            short_name(&p.effect_file),
+                            p.pass_index
+                        ));
+                        // Mark the whole effect failed like a compile failure: its
+                        // later passes would otherwise run against the missing
+                        // target's stale neighbours instead of being skipped with it.
+                        failed_effects.insert(p.effect_index);
                         GpuStep::Pass(None)
                     }
                     Some(fmt) => {
@@ -4062,6 +4253,7 @@ impl SceneRenderer {
                                             device,
                                             self.target_binding(&source, &targets).view,
                                         ),
+                                        source,
                                         target: p.target.clone(),
                                     }
                                 } else {
@@ -4071,10 +4263,30 @@ impl SceneRenderer {
                         }
                     }
                 },
-                EffectStep::Copy { source, target } => GpuStep::Copy {
-                    draw: self.make_simple_draw(device, self.target_binding(source, &targets).view),
-                    target: target.clone(),
-                },
+                EffectStep::Copy { source, target } => {
+                    // A copy from a target that was never allocated (budget) would
+                    // white-fill from `target_binding`'s fallback; the draw step
+                    // checks `source` at render time and skips, and the miss is
+                    // diagnosed here at build time.
+                    let source_available = match source {
+                        RenderTargetId::Scene | RenderTargetId::FullFrame => true,
+                        RenderTargetId::LayerOutput(id) => self.layer_outputs.contains_key(id),
+                        other => targets.contains_key(other),
+                    };
+                    if !source_available {
+                        local_diag.push(format!(
+                            "Layer '{}' copy from {:?} skipped: source not allocated",
+                            layer.key(),
+                            source
+                        ));
+                    }
+                    GpuStep::Copy {
+                        draw: self
+                            .make_simple_draw(device, self.target_binding(source, &targets).view),
+                        source: source.clone(),
+                        target: target.clone(),
+                    }
+                }
                 EffectStep::Composite { source, blending } => GpuStep::Composite {
                     draw: self.make_simple_draw(device, self.target_binding(source, &targets).view),
                     blending: *blending,
@@ -4100,6 +4312,7 @@ impl SceneRenderer {
                     GpuStep::Copy {
                         draw: self
                             .make_simple_draw(device, self.target_binding(&source, &targets).view),
+                        source,
                         target: p.target.clone(),
                     }
                 } else {
@@ -4389,8 +4602,20 @@ impl SceneRenderer {
             };
             let uniforms = BloomUniforms {
                 texel_size: [1.0 / source.width as f32, 1.0 / source.height as f32],
-                strength: plan.strength,
-                threshold: plan.threshold,
+                // Finite-only at plan build is not enough (a hand-built plan, or a
+                // huge finite strength): strength multiplies the bloom colour
+                // into the HDR half-float scene, so clamp to the sane range the
+                // plan builder enforces.
+                strength: if plan.strength.is_finite() {
+                    plan.strength.clamp(0.0, 16.0)
+                } else {
+                    0.0
+                },
+                threshold: if plan.threshold.is_finite() {
+                    plan.threshold.clamp(0.0, 65504.0)
+                } else {
+                    0.0
+                },
             };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("scene_bloom_uniforms"),
@@ -4557,26 +4782,37 @@ impl SceneRenderer {
                 1.0 / self.scene.width as f32,
                 1.0 / self.scene.height as f32,
             ),
-            ambient_color: general
-                .ambientcolor
-                .as_deref()
-                .map(|s| truongpaper_we_formats::parse_vec3_or(s, Vec3::splat(0.3)))
-                .unwrap_or(Vec3::splat(0.3)),
-            skylight_color: general
-                .skylightcolor
-                .as_deref()
-                .map(|s| truongpaper_we_formats::parse_vec3_or(s, Vec3::splat(0.3)))
-                .unwrap_or(Vec3::splat(0.3)),
+            // Raw parsed values saturated like every other HDR-bound uniform:
+            // a huge/NaN ambient term uploaded verbatim overflowed the f16
+            // half-float range (or poisoned every lit shader with NaN).
+            ambient_color: {
+                let c = general
+                    .ambientcolor
+                    .as_deref()
+                    .map(|s| truongpaper_we_formats::parse_vec3_or(s, Vec3::splat(0.3)))
+                    .unwrap_or(Vec3::splat(0.3));
+                Vec3::new(hdr_scalar(c.x), hdr_scalar(c.y), hdr_scalar(c.z))
+            },
+            skylight_color: {
+                let c = general
+                    .skylightcolor
+                    .as_deref()
+                    .map(|s| truongpaper_we_formats::parse_vec3_or(s, Vec3::splat(0.3)))
+                    .unwrap_or(Vec3::splat(0.3));
+                Vec3::new(hdr_scalar(c.x), hdr_scalar(c.y), hdr_scalar(c.z))
+            },
             audio_left: frame.audio_64[0].map(|v| finite_or(v, 0.0)),
             audio_right: frame.audio_64[1].map(|v| finite_or(v, 0.0)),
             ..UniformValues::default()
         };
 
         let clear = if graph.clear_enabled {
+            // Clamped to the f16 range: the scene target is Rgba16Float, and a
+            // finite-but-huge clear colour became infinity on store.
             wgpu::Color {
-                r: graph.clear_color.x as f64,
-                g: graph.clear_color.y as f64,
-                b: graph.clear_color.z as f64,
+                r: hdr_scalar(graph.clear_color.x) as f64,
+                g: hdr_scalar(graph.clear_color.y) as f64,
+                b: hdr_scalar(graph.clear_color.z) as f64,
                 a: 1.0,
             }
         } else {
@@ -5090,10 +5326,42 @@ impl SceneRenderer {
             && graph.effective_visible(li)
             && into_scene;
         let backdrop = fx.group.as_ref().is_some_and(|g| g.backdrop.is_some());
+        // A group layer's own flags say nothing about its children: a member
+        // (or nested-group descendant) that binds `_rt_FullFrameBuffer` or
+        // samples the scene still needs the copy before it draws into the
+        // group target, and its own gate never fires there (`into_scene` is
+        // false against the group target). Aggregate the members' flags (OR
+        // over the whole descendant tree) into this layer's gating.
+        let members_need_full_frame = {
+            let mut need = false;
+            if let Some(group) = &fx.group {
+                let mut stack: Vec<usize> = group.members.clone();
+                let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+                while let Some(mi) = stack.pop() {
+                    if !seen.insert(mi) {
+                        continue;
+                    }
+                    if let Some(Some(GpuLayer::Effects(mfx))) = self.layers.get(mi) {
+                        if mfx.plan.uses_full_frame_buffer
+                            || mfx.base_uses_full_frame
+                            || mfx.samples_scene
+                        {
+                            need = true;
+                            break;
+                        }
+                        if let Some(mg) = &mfx.group {
+                            stack.extend(mg.members.iter().copied());
+                        }
+                    }
+                }
+            }
+            need
+        };
         if into_scene
             && (fx.plan.uses_full_frame_buffer
                 || fx.base_uses_full_frame
                 || fx.samples_scene
+                || members_need_full_frame
                 || color_blend
                 || backdrop)
         {
@@ -5329,7 +5597,22 @@ impl SceneRenderer {
                     });
                 }
                 GpuStep::Pass(None) => {}
-                GpuStep::Copy { draw, target } => {
+                GpuStep::Copy {
+                    draw,
+                    source,
+                    target,
+                } => {
+                    // No allocated source (budget): the draw's bind group fell back
+                    // to the white texture at build time — skip the copy instead of
+                    // white-filling the target (diagnosed at build time).
+                    let source_available = match source {
+                        RenderTargetId::Scene | RenderTargetId::FullFrame => true,
+                        RenderTargetId::LayerOutput(id) => self.layer_outputs.contains_key(id),
+                        other => fx.targets.contains_key(other),
+                    };
+                    if !source_available {
+                        continue;
+                    }
                     let Some(view) = target_view(target) else {
                         continue;
                     };

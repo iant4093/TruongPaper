@@ -513,9 +513,13 @@ pub fn parse_vec4_or(raw: &str, default: Vec4) -> Vec4 {
     Vec4::from_array(fill_components(raw, default.to_array()))
 }
 
-/// Parses a `scene.json` document.
+/// Parses a `scene.json` document. The document goes through `Value` first so
+/// duplicate ROOT keys are last-wins (the `Value` map keeps the last occurrence),
+/// exactly like nested sections — deserializing the struct directly would abort
+/// the whole scene on the first duplicated root key.
 pub fn parse_scene_json(json: &str) -> serde_json::Result<SceneFile> {
-    serde_json::from_str(json)
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    serde_json::from_value(value)
 }
 
 /// Parses a JSON object of user-property values into a [`UserPropertyMap`].
@@ -541,6 +545,25 @@ where
     }
     // One mistyped known field must not abort the whole scene parse: treat it as missing.
     Ok(serde_json::from_value(v).ok())
+}
+
+/// Model dimensions (`width`/`height`): like [`unbound`] (a user-property binding
+/// object contributes its `value`), but i32 dims accept integer floats and numeric
+/// strings too (the generic `unbound` i32 path rejected `960.0`/`"960"`), and a
+/// non-positive dimension is rejected to the default (`None`) instead of becoming
+/// a zero/negative model size downstream.
+fn de_model_dim<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut v = serde_json::Value::deserialize(deserializer)?;
+    if let Some(inner) = v.as_object_mut().and_then(|o| o.remove("value")) {
+        v = inner;
+    }
+    if v.is_null() {
+        return Ok(None);
+    }
+    Ok(tolerant_int_value::<i32>(&v).filter(|n| *n > 0))
 }
 
 /// Whole-section tolerance: explicit `null` AND wrong-typed sections (a string where
@@ -645,6 +668,37 @@ where
     })
 }
 
+/// Effect-pass binds: like [`tolerant_list`], but entries whose texture slot
+/// `index` is out of range are skipped — only `g_Texture0`..`g_Texture7` exist
+/// (mirrors the renderer's mirrored parser, which restricts bind indices to
+/// 0–7), so an index ≥ 8 would otherwise alias/wrap downstream.
+fn bind_slots<'de, D>(deserializer: D) -> Result<Vec<EffectBindSlot>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(match v {
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|e| {
+                // Judge the RAW index first: the struct's tolerant field would
+                // default an out-of-range index (e.g. 1e30) to 0, which reads as
+                // a valid first slot. A present-but-unusable or ≥ 8 index skips
+                // the whole bind entry; a missing index keeps the tolerant 0.
+                if let Some(raw_index) = e.get("index") {
+                    match tolerant_int_value::<usize>(raw_index) {
+                        Some(i) if i < 8 => {}
+                        _ => return None,
+                    }
+                }
+                serde_json::from_value::<EffectBindSlot>(e.clone()).ok()
+            })
+            .filter(|b| b.index < 8)
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 /// `Option<HashMap<String, Value>>` (instanceoverride): null or wrong-typed → `None`
 /// instead of aborting the containing object.
 fn opt_value_map<'de, D>(
@@ -657,9 +711,52 @@ where
     Ok(serde_json::from_value(v).ok())
 }
 
+/// Integer-from-finite-float conversion with an explicit range check: an
+/// integral float outside the target type's range is REJECTED (the caller then
+/// takes its default) instead of saturating-cast (`1e30 as i32` would silently
+/// become `i32::MAX`, `-1.0 as usize` would become `usize::MAX`).
+trait FloatIntegralInt: Sized {
+    fn from_integral_f64(f: f64) -> Option<Self>;
+}
+/// Bounds are exact powers-of-two edges: `max_exclusive` is one past the type's
+/// maximum, exactly representable in `f64` for every instantiated type.
+macro_rules! impl_float_integral_int {
+    ($t:ty, $min:expr, $max_exclusive:expr) => {
+        impl FloatIntegralInt for $t {
+            fn from_integral_f64(f: f64) -> Option<Self> {
+                (f.is_finite() && f.fract() == 0.0 && f >= $min && f < $max_exclusive)
+                    .then(|| f as $t)
+            }
+        }
+    };
+}
+impl_float_integral_int!(i32, -2147483648.0, 2147483648.0);
+impl_float_integral_int!(u32, 0.0, 4294967296.0);
+impl_float_integral_int!(usize, 0.0, usize::MAX as f64);
+
+/// Tolerant integer from a JSON value: exact typed integers, integer-valued
+/// floats within range, and numeric strings (trimmed; plain integers, then
+/// integer-valued floats like `"12.0"`). Anything else is `None`.
+fn tolerant_int_value<T>(v: &serde_json::Value) -> Option<T>
+where
+    T: serde::de::DeserializeOwned + FloatIntegralInt + std::str::FromStr,
+{
+    serde_json::from_value::<T>(v.clone())
+        .ok()
+        .or_else(|| v.as_f64().and_then(T::from_integral_f64))
+        .or_else(|| {
+            v.as_str().and_then(|s| {
+                let t = s.trim();
+                t.parse::<T>()
+                    .ok()
+                    .or_else(|| t.parse::<f64>().ok().and_then(T::from_integral_f64))
+            })
+        })
+}
+
 /// Tolerant scalar fields: present-null or wrong-typed values take the documented
 /// default (0 / false / scale 1) instead of aborting the containing entry.
-/// Integer-valued floats are accepted for the integer fields.
+/// Integer-valued floats (range-checked) and numeric strings are accepted.
 macro_rules! tolerant_int_field {
     ($name:ident, $t:ty, $def:expr) => {
         fn $name<'de, D>(deserializer: D) -> Result<$t, D::Error>
@@ -667,19 +764,24 @@ macro_rules! tolerant_int_field {
             D: Deserializer<'de>,
         {
             let v = serde_json::Value::deserialize(deserializer)?;
-            Ok(serde_json::from_value::<$t>(v.clone())
-                .ok()
-                .or_else(|| {
-                    v.as_f64()
-                        .and_then(|f| (f.is_finite() && f.fract() == 0.0).then(|| f as $t))
-                })
-                .unwrap_or($def))
+            Ok(tolerant_int_value::<$t>(&v).unwrap_or($def))
         }
     };
 }
 tolerant_int_field!(de_i32_zero, i32, 0);
 tolerant_int_field!(de_usize_zero, usize, 0);
-tolerant_int_field!(de_scale_u32, u32, 1);
+
+/// FBO scale: tolerant u32, clamped to a minimum of 1 — a zero or negative
+/// scale would size the framebuffer to nothing (0) or wrap, so both take the
+/// documented minimum (explicit `0` parses as 0 and is clamped, not defaulted
+/// through the missing-field path).
+fn de_scale_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(tolerant_int_value::<u32>(&v).unwrap_or(1).max(1))
+}
 
 fn de_bool_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
 where
@@ -713,17 +815,7 @@ where
     Ok(match v {
         serde_json::Value::Object(obj) => obj
             .into_iter()
-            .filter_map(|(k, val)| {
-                let n = serde_json::from_value::<i32>(val.clone())
-                    .ok()
-                    .or_else(|| {
-                        val.as_f64()
-                            .filter(|f| f.is_finite() && f.fract() == 0.0)
-                            .map(|f| f as i32)
-                    })
-                    .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i32>().ok()));
-                n.map(|n| (k, n))
-            })
+            .filter_map(|(k, val)| tolerant_int_value::<i32>(&val).map(|n| (k, n)))
             .collect(),
         _ => HashMap::new(),
     })
@@ -1017,9 +1109,9 @@ pub struct ModelJsonFile {
     pub material: String,
     #[serde(default, deserialize_with = "unbound")]
     pub puppet: Option<String>,
-    #[serde(default, deserialize_with = "unbound")]
+    #[serde(default, deserialize_with = "de_model_dim")]
     pub width: Option<i32>,
-    #[serde(default, deserialize_with = "unbound")]
+    #[serde(default, deserialize_with = "de_model_dim")]
     pub height: Option<i32>,
     #[serde(default, deserialize_with = "unbound")]
     pub autosize: Option<bool>,
@@ -1060,7 +1152,7 @@ pub struct EffectPassSpec {
     pub target: Option<String>,
     #[serde(default, deserialize_with = "unbound")]
     pub source: Option<String>,
-    #[serde(default, deserialize_with = "tolerant_list")]
+    #[serde(default, deserialize_with = "bind_slots")]
     pub bind: Vec<EffectBindSlot>,
 }
 
@@ -1599,5 +1691,66 @@ mod tests {
             resolve_json_binding(&json!("plain"), &props),
             json!("plain")
         );
+    }
+
+    #[test]
+    fn tolerant_ints_reject_out_of_range_and_accept_numeric_strings() {
+        // Out-of-range integral floats take the default instead of saturating.
+        let effect: EffectFile = serde_json::from_value(json!({
+            "passes": [{ "bind": [
+                { "name": "ok", "index": 7 },
+                { "name": "too-big", "index": 8 },
+                { "name": "huge", "index": 1e30 }
+            ]}],
+            "fbos": [{ "scale": 0 }, { "scale": -3 }, { "scale": 2.0 }, { "scale": "4" }]
+        }))
+        .unwrap();
+        let binds = &effect.passes[0].bind;
+        assert_eq!(binds.len(), 1, "binds with index >= 8 are skipped");
+        assert_eq!(binds[0].name, "ok");
+        assert_eq!(
+            effect.fbos[0].scale, 1,
+            "zero scale clamps to the minimum of 1"
+        );
+        assert_eq!(
+            effect.fbos[1].scale, 1,
+            "negative scale takes the default of 1"
+        );
+        assert_eq!(effect.fbos[2].scale, 2, "integral float scale accepted");
+        assert_eq!(effect.fbos[3].scale, 4, "numeric-string scale accepted");
+
+        #[derive(Deserialize)]
+        struct Probe {
+            #[serde(default, deserialize_with = "de_i32_zero")]
+            n: i32,
+            #[serde(default, deserialize_with = "de_usize_zero")]
+            u: usize,
+        }
+        let p: Probe = serde_json::from_value(json!({"n": 1e30, "u": -1.0})).unwrap();
+        assert_eq!((p.n, p.u), (0, 0), "out-of-range floats must not saturate");
+        let p: Probe = serde_json::from_value(json!({"n": " -12.0 ", "u": "34"})).unwrap();
+        assert_eq!((p.n, p.u), (-12, 34));
+    }
+
+    #[test]
+    fn model_dims_accept_floats_and_strings_but_not_nonpositive() {
+        let model: ModelJsonFile =
+            serde_json::from_value(json!({"width": 960.0, "height": "540"})).unwrap();
+        assert_eq!((model.width, model.height), (Some(960), Some(540)));
+        let model: ModelJsonFile =
+            serde_json::from_value(json!({"width": -5, "height": 0})).unwrap();
+        assert_eq!((model.width, model.height), (None, None));
+        let model: ModelJsonFile =
+            serde_json::from_value(json!({"width": {"user": "w", "value": "800.0"}})).unwrap();
+        assert_eq!(model.width, Some(800));
+    }
+
+    #[test]
+    fn duplicate_root_keys_are_last_wins() {
+        let scene = parse_scene_json(
+            r#"{"camera": {"center": "1 1 1"}, "camera": {"center": "2 2 2"}, "objects": []}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.camera.center, "2 2 2");
     }
 }

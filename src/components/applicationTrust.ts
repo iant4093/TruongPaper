@@ -61,7 +61,17 @@ export async function ensureApplicationTrusted(
   );
   if (!ok) return false;
   // Re-check right before recording trust: another window may have trusted meanwhile.
-  if (await isApplicationTrusted(wallpaper.wallpaperId)) return true;
+  // The shortcut only stands for the bytes the user reviewed: if the executable was
+  // swapped after the prompt (and the new bytes trusted elsewhere), the current
+  // fingerprint no longer matches the prompt-time one — refuse instead of running
+  // bytes nobody reviewed in this prompt.
+  if (await isApplicationTrusted(wallpaper.wallpaperId)) {
+    const currentAtShortcut = await currentFingerprint(wallpaper.wallpaperId);
+    if (currentAtShortcut && fingerprintMatches(expectedFingerprint, currentAtShortcut)) return true;
+    if (currentAtShortcut) return false;
+    // Fingerprint unreadable right now: fall through — `application_set_trusted`
+    // verifies the prompt-time fingerprint atomically backend-side.
+  }
   const returned = await invoke<unknown>('application_set_trusted', {
     wallpaperId: wallpaper.wallpaperId,
     expectedFingerprint,

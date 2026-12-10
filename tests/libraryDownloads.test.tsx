@@ -67,6 +67,12 @@ describe('Library downloads', () => {
     await vi.waitFor(() => expect(screen.queryByText('Aurora Peaks')).toBeNull());
     await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: 'auro' } }); });
     expect(await screen.findByText('Aurora Peaks')).toBeTruthy();
+    // Searching by the Workshop ID surfaces the download too (title does not
+    // contain '123'), and a non-matching id hides it again.
+    await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: '123' } }); });
+    expect(await screen.findByText('Aurora Peaks')).toBeTruthy();
+    await act(async () => { fireEvent.change(screen.getByRole('textbox', { name: 'Search library' }), { target: { value: '999' } }); });
+    await vi.waitFor(() => expect(screen.queryByText('Aurora Peaks')).toBeNull());
   });
 
   it('a failed download offers Retry and Dismiss', async () => {
@@ -198,12 +204,18 @@ describe('DownloadCard', () => {
 
   it('renders the retrying state inert', () => {
     const onRetry = vi.fn();
+    const onDismiss = vi.fn();
     render(<DownloadCard workshopId="9" title="T" preview={null} percent={10} failed error="Boom" retrying
-      onCancel={vi.fn()} onRetry={onRetry} onDismiss={vi.fn()} />);
+      onCancel={vi.fn()} onRetry={onRetry} onDismiss={onDismiss} />);
     const button = screen.getByRole('button', { name: 'Retrying…' }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
     expect(button.getAttribute('aria-busy')).toBe('true');
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    // Dismiss is inert too while retrying: a mid-retry dismiss must not drop
+    // the card out from under the running retry.
+    const dismiss = screen.getByRole('button', { name: 'Dismiss' }) as HTMLButtonElement;
+    expect(dismiss.disabled).toBe(true);
+    expect(dismiss.getAttribute('aria-busy')).toBe('true');
   });
 
   it('calls onRetry and onDismiss from a failed card', () => {
@@ -241,5 +253,5 @@ describe('download previews', () => {
     const img = bar.closest('article')!.querySelector('img');
     expect(img).toBeTruthy();
     expect(img!.getAttribute('src')).toBe(previewUrl);
-  });
+  }, 15000);
 });

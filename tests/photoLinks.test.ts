@@ -1,4 +1,6 @@
 // tests/photoLinks.test.ts — album names and album links shown for photos.
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { photoAlbumTitle, safeAlbumUrl } from '../src/lib/format';
 import { CancelledError, toast, useFeedback } from '../src/store/feedback';
@@ -53,6 +55,25 @@ describe('photo album helpers', () => {
     for (const albumUrl of ['https://evil.example/album/a', 'http://iantruongphotography.com/album/a', 'javascript:alert(1)', 'not a url', 'https://iantruongphotography.com.evil.example/']) {
       expect(safeAlbumUrl({ albumSlug: 'a b', albumUrl })).toBe('https://iantruongphotography.com/album/a%20b');
     }
+  });
+
+  it('every safeAlbumUrl output matches the shell-open regex in tauri.conf.json', () => {
+    // The shell plugin only opens URLs matching plugins.shell.open in
+    // tauri.conf.json. safeAlbumUrl's fallback is encodeURIComponent(slug),
+    // which leaves ! ' ( ) * ~ unescaped — the conf charset must cover the
+    // whole emitted set (incl. those sub-delims) or "visit album" silently
+    // fails for such slugs. Pin the two sides together from the actual files.
+    const conf = JSON.parse(readFileSync(join(process.cwd(), 'src-tauri/tauri.conf.json'), 'utf8')) as {
+      plugins: { shell: { open: string } };
+    };
+    const shellOpen = new RegExp(conf.plugins.shell.open);
+    const slugs = ['cape-horn-11-7', 'a', "it's", 'a!b', 'a(b)', '*star*', 'a~b_1.2', 'a b', '100%'];
+    for (const albumSlug of slugs) {
+      const url = safeAlbumUrl({ albumSlug, albumUrl: 'not a url' });
+      expect(shellOpen.test(url), `${albumSlug} -> ${url}`).toBe(true);
+    }
+    // And the canonical stored form (already-valid albumUrl) is accepted too.
+    expect(shellOpen.test(safeAlbumUrl({ albumSlug: 'a', albumUrl: 'https://iantruongphotography.com/album/a' }))).toBe(true);
   });
 
   it('does not report a declined confirmation as an error', () => {

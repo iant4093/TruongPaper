@@ -130,17 +130,19 @@ fn parse_workshop_id_depth(input: &str, depth: usize) -> Option<String> {
                     })?;
                     // Mirror the url crate's preprocessing before the nested-steam
                     // guard/recursion: remove ALL tab/LF/CR anywhere, then strip
-                    // leading/trailing C0 controls and space. Without this, padding
-                    // like `ste\tam://` or `\x01steam://` (which `Url::parse` above
-                    // already stripped) would smuggle a nested `steam://` past the
-                    // raw trimmed check.
+                    // leading/trailing C0 controls and space (`c <= ' '`, incl. the
+                    // other C0 controls the JS trim set does not cover). Without
+                    // this, padding like `ste\tam://` or `\x01steam://` (which
+                    // `Url::parse` above already stripped) would smuggle a nested
+                    // `steam://` past the raw trimmed check. The guard's strip set
+                    // is the UNION of the url-crate C0/space set and the JS trim
+                    // set (NBSP/U+FEFF, which a plain `c <= ' '` missed); the
+                    // initial input trim above stays JS-exact (U+0085 NOT trimmed).
                     let cleaned: String = rest
                         .chars()
                         .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
                         .collect();
-                    // JS-whitespace trim (incl. NBSP/U+FEFF, which the old `c <= ' '`
-                    // guard missed and let a padded nested `steam://` slip through).
-                    let rest = trim_js_whitespace(&cleaned);
+                    let rest = cleaned.trim_matches(|c: char| c <= ' ' || is_js_trim_char(c));
                     if rest.to_ascii_lowercase().starts_with("steam://") {
                         return None;
                     }
@@ -271,6 +273,19 @@ mod tests {
         );
         // U+0085 (NEL) is Rust-whitespace but NOT JS trim whitespace: not trimmed.
         assert_eq!(parse_workshop_id("\u{85}2841928371"), None);
+        // C0 padding inside a nested openurl is stripped by the url-crate guard:
+        // a C0-padded nested steam:// is still caught, a C0-padded https:// is not
+        // (the stripped rest is what recurses).
+        assert_eq!(
+            parse_workshop_id("steam://openurl/\u{1}steam://url/CommunityFilePage/2841928371"),
+            None
+        );
+        assert_eq!(
+            parse_workshop_id(
+                "steam://openurl/\u{1}\u{2}https://steamcommunity.com/sharedfiles/filedetails/?id=2841928371"
+            ),
+            id
+        );
     }
 
     #[test]

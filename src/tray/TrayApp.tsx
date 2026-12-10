@@ -30,7 +30,12 @@ export const TrayApp: React.FC = () => {
   const nextRef = useRef<HTMLButtonElement>(null);
   const [switching, setSwitching] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  // Focus-refresh sequence: a refresh started on focus may only clear/set the
+  // action error while it is still the latest word — a newer action (or a
+  // newer focus) supersedes it.
+  const refreshSeqRef = useRef(0);
   const run = (action: () => Promise<unknown>) => {
+    refreshSeqRef.current += 1;
     setActionError(null);
     action().catch((error) => {
       // A parked untrusted-Application prompt (rendered below) owns that outcome;
@@ -64,7 +69,12 @@ export const TrayApp: React.FC = () => {
       .onFocusChanged(({ payload: focused }) => {
         if (focused) {
           // Only what changes while the popover is closed; library and settings arrive by event.
-          refreshLive().then(() => setActionError(null)).catch((error) => setActionError(String(error)));
+          // Seq-guarded: a stale refresh must not clear a newer action's error
+          // (or overwrite it with its own) when it finally settles.
+          const seq = ++refreshSeqRef.current;
+          refreshLive()
+            .then(() => { if (seq === refreshSeqRef.current) setActionError(null); })
+            .catch((error) => { if (seq === refreshSeqRef.current) setActionError(String(error)); });
           // Never move focus behind a pending trust prompt: it owns focus while open.
           // The store slot alone isn't enough — the wrapper-held prompt stays mounted
           // (with its backdrop) while a confirm is in flight after the slot cleared.
@@ -113,7 +123,10 @@ export const TrayApp: React.FC = () => {
   const failedTitle = loadFailure
     ? wallpapers.find((w) => w.wallpaperId === loadFailure.wallpaperId)?.title ?? 'Wallpaper'
     : '';
-  const [retryingLoad, setRetryingLoad] = useState(false);
+  // Scoped to the monitor the retry is for: a boolean would keep showing
+  // "Trying…" (and block retry) on another display after switching mid-retry.
+  const [retryingMonitorId, setRetryingMonitorId] = useState<string | null>(null);
+  const retryingLoad = retryingMonitorId !== null && retryingMonitorId === activeMonitorId;
   const retryLoad = () => {
     if (!activeMonitor || !loadFailure || retryingLoad) return;
     // The display's own source (a playlist stays a playlist), not only the item that failed.
@@ -121,18 +134,26 @@ export const TrayApp: React.FC = () => {
     const monitorId = activeMonitor.monitorId;
     // Keep the card until the retry settles so a failure doesn't lose it (and its error).
     const failureAtStart = loadFailure;
-    setRetryingLoad(true);
+    refreshSeqRef.current += 1;
+    setRetryingMonitorId(monitorId);
     setActionError(null);
     applyMonitorSource(monitorId, source)
       // Dismiss only the error instance captured at retry start: a fresh error
       // landing during the retry must survive this settle.
       .then(() => { if (useAppStore.getState().wallpaperErrors[monitorId] === failureAtStart) dismissWallpaperError(monitorId); })
       .catch((error) => { if (!(error instanceof CancelledError)) setActionError(String(error)); })
-      .finally(() => setRetryingLoad(false));
+      .finally(() => setRetryingMonitorId((cur) => (cur === monitorId ? null : cur)));
+  };
+  const switchDisplay = (monitorId: string) => {
+    // The previous display's error/retry state must not follow the switch.
+    refreshSeqRef.current += 1;
+    setActionError(null);
+    selectMonitor(monitorId);
   };
 
   const showPhotos = async () => {
     if (!activeMonitorId) return;
+    refreshSeqRef.current += 1;
     setSwitching(true);
     setActionError(null);
     try {
@@ -146,6 +167,7 @@ export const TrayApp: React.FC = () => {
   };
   const togglePause = async () => {
     if (!activeMonitorId) return;
+    refreshSeqRef.current += 1;
     setActionError(null);
     try { await setPlaybackPaused(!isPaused, activeMonitorId); }
     catch (error) { setActionError(String(error)); }
@@ -181,7 +203,7 @@ export const TrayApp: React.FC = () => {
 
       {monitors.length > 1 && (
         <Dropdown label="Display" className="tray-display" value={activeMonitorId ?? ''}
-          options={monitors.map((m) => [m.monitorId, m.name] as const)} onChange={selectMonitor} />
+          options={monitors.map((m) => [m.monitorId, m.name] as const)} onChange={switchDisplay} />
       )}
 
       <div className="card tray-wallpaper-card">

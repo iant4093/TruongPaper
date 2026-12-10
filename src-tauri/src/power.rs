@@ -334,48 +334,65 @@ mod platform {
     fn seed_locked_state() {
         const UOI_NAME: i32 = 2;
         const DESKTOP_READOBJECTS: u32 = 0x0001;
+        const DESKTOP_WRITEOBJECTS: u32 = 0x0002;
         const READ_CONTROL: u32 = 0x0002_0000;
+        // Request WRITEOBJECTS as well as READOBJECTS: opening the secure (Winlogon)
+        // desktop for a name query is refused with READ_CONTROL/READOBJECTS alone on
+        // some configurations. The plainer mask stays as a fallback: an access check
+        // requires every requested right, so asking for more can also be the refusal
+        // cause where WRITEOBJECTS is not granted — try both before giving up.
+        const MASKS: [u32; 2] = [
+            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | READ_CONTROL,
+            DESKTOP_READOBJECTS | READ_CONTROL,
+        ];
         // SAFETY: plain user32 queries. The desktop handle is closed on every path; the
         // name buffer is sized from the first (null-buffer) call's needed length.
         unsafe {
-            let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS | READ_CONTROL);
-            if desk.is_null() {
-                tracing::debug!(
-                    "power watcher: could not open the input desktop to seed lock state"
+            for mask in MASKS {
+                let desk = OpenInputDesktop(0, 0, mask);
+                if desk.is_null() {
+                    continue;
+                }
+                let mut needed: u32 = 0;
+                GetUserObjectInformationW(desk, UOI_NAME, std::ptr::null_mut(), 0, &mut needed);
+                if needed == 0 {
+                    CloseDesktop(desk);
+                    continue;
+                }
+                let mut buf = vec![0u16; (needed as usize / 2) + 1];
+                let ok = GetUserObjectInformationW(
+                    desk,
+                    UOI_NAME,
+                    buf.as_mut_ptr() as *mut c_void,
+                    (buf.len() * 2) as u32,
+                    &mut needed,
                 );
-                return;
-            }
-            let mut needed: u32 = 0;
-            GetUserObjectInformationW(desk, UOI_NAME, std::ptr::null_mut(), 0, &mut needed);
-            if needed == 0 {
                 CloseDesktop(desk);
+                if ok == 0 {
+                    continue;
+                }
+                let name = String::from_utf16_lossy(&buf)
+                    .trim_end_matches('\0')
+                    .trim()
+                    .to_ascii_lowercase();
+                if name == "winlogon" {
+                    record("pause", "lock");
+                } else if name == "default" {
+                    record("resume", "lock");
+                }
                 return;
             }
-            let mut buf = vec![0u16; (needed as usize / 2) + 1];
-            let ok = GetUserObjectInformationW(
-                desk,
-                UOI_NAME,
-                buf.as_mut_ptr() as *mut c_void,
-                (buf.len() * 2) as u32,
-                &mut needed,
-            );
-            CloseDesktop(desk);
-            if ok == 0 {
-                return;
-            }
-            let name = String::from_utf16_lossy(&buf)
-                .trim_end_matches('\0')
-                .trim()
-                .to_ascii_lowercase();
-            if name == "winlogon" {
-                record("pause", "lock");
-            } else if name == "default" {
-                record("resume", "lock");
-            }
+            tracing::debug!("power watcher: could not open the input desktop to seed lock state");
         }
     }
 
     pub fn seed_initial_state() {
+        // Residual: the display-asleep flag is *not* seeded on Windows. There is no
+        // supported query for the console display's current power state (the vendored
+        // `windows` 0.62 exposes no `DISPLAYCONFIG_TARGET_POWERTARGET` query, and
+        // `RegisterPowerSettingNotification` only reports *changes*), so a launch
+        // while the display is already off leaves `DISPLAY_ASLEEP` false until the
+        // next display transition. macOS seeds it via `CGDisplayIsAsleep`.
         seed_remote_state();
         seed_console_state();
         seed_locked_state();
@@ -393,11 +410,15 @@ mod platform {
                 ..Default::default()
             };
             RegisterClassExW(&wc);
-            // Bounded retries: a transient failure at login must not silently leave this
-            // thread dead (no lock/display detection for the whole session), and an
-            // unrecoverable one must not spin forever either.
+            // Indefinite retries with backoff (200 ms doubling to 8 s): this thread is
+            // the only lock/display watcher, so it must never exit permanently on a
+            // transient creation failure at login — a bounded retry here silently
+            // disabled lock/display detection for the whole session.
             let mut hwnd_opt = None;
-            for attempt in 0..5u32 {
+            let mut delay = std::time::Duration::from_millis(200);
+            let mut attempt: u32 = 0;
+            while hwnd_opt.is_none() {
+                attempt += 1;
                 match CreateWindowExW(
                     WS_EX_TOOLWINDOW,
                     class_name,
@@ -414,18 +435,14 @@ mod platform {
                 ) {
                     Ok(hwnd) => {
                         hwnd_opt = Some(hwnd);
-                        break;
                     }
                     Err(err) => {
                         tracing::error!(
-                            "power watcher window creation failed (attempt {}): {err}",
-                            attempt + 1
+                            "power watcher window creation failed (attempt {attempt}): {err}; \
+                             retrying in {delay:?}"
                         );
-                        if attempt < 4 {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                200 * u64::from(attempt + 1),
-                            ));
-                        }
+                        std::thread::sleep(delay);
+                        delay = (delay * 2).min(std::time::Duration::from_secs(8));
                     }
                 }
             }
@@ -500,18 +517,35 @@ mod platform {
                     waited += delay;
                     delay = (delay * 2).min(std::time::Duration::from_secs(8));
                 }
-                if !power_registered {
-                    match RegisterPowerSettingNotification(
-                        HANDLE(hwnd.0),
-                        &GUID_CONSOLE_DISPLAY_STATE,
-                        REGISTER_NOTIFICATION_FLAGS(0),
-                    ) {
-                        Ok(_) => {}
-                        Err(err) => {
-                            tracing::warn!(
-                                "display-power notification registration failed ({err}); \
-                                 display on/off will be missed until restart"
-                            );
+                // The WTS loop above already retries the power registration while it
+                // waits; if it is *still* unregistered after WTS succeeded, keep
+                // retrying here (pumping messages meanwhile, on the same backoff)
+                // instead of one final attempt that strands display on/off detection
+                // for the whole session.
+                {
+                    let mut delay = std::time::Duration::from_millis(500);
+                    while !power_registered {
+                        match RegisterPowerSettingNotification(
+                            HANDLE(hwnd.0),
+                            &GUID_CONSOLE_DISPLAY_STATE,
+                            REGISTER_NOTIFICATION_FLAGS(0),
+                        ) {
+                            Ok(_) => power_registered = true,
+                            Err(err) => {
+                                tracing::warn!(
+                                    "display-power notification registration still \
+                                     failing ({err}); retrying in {delay:?}"
+                                );
+                                let deadline = std::time::Instant::now() + delay;
+                                let mut msg = MSG::default();
+                                while std::time::Instant::now() < deadline {
+                                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                                        let _ = DispatchMessageW(&msg);
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(10));
+                                }
+                                delay = (delay * 2).min(std::time::Duration::from_secs(8));
+                            }
                         }
                     }
                 }

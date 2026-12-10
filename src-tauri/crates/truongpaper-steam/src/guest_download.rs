@@ -35,6 +35,25 @@ const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 12_000;
 const MAX_PROJECT_BYTES: u64 = 1024 * 1024;
 
+/// Typed size-cap failure: a mirror whose archive exceeds [`MAX_ARCHIVE_BYTES`]
+/// is mirror-local (another server may serve a different/smaller payload), so
+/// the caller distinguishes it by TYPE (`downcast_ref`) instead of matching on
+/// the human-readable message text, which wording changes would silently break.
+#[derive(Debug)]
+struct ArchiveTooLarge;
+
+impl std::fmt::Display for ArchiveTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("This wallpaper exceeds the 2 GiB guest download limit.")
+    }
+}
+
+impl std::error::Error for ArchiveTooLarge {}
+
+fn archive_too_large() -> anyhow::Error {
+    anyhow::Error::new(ArchiveTooLarge)
+}
+
 #[derive(Deserialize)]
 struct ProviderReply {
     result: u32,
@@ -288,10 +307,9 @@ async fn download_from_cdn<F: Fn(f32) + Sync>(
         Err(_) => bail!("GGNetwork server {host} did not answer in time"),
     };
     let expected = response.content_length();
-    ensure!(
-        expected.is_none_or(|size| size <= MAX_ARCHIVE_BYTES),
-        "This wallpaper exceeds the 2 GiB guest download limit."
-    );
+    if expected.is_some_and(|size| size > MAX_ARCHIVE_BYTES) {
+        return Err(archive_too_large());
+    }
     let mut file = tokio::fs::File::create(archive_path).await?;
     let mut received = 0u64;
     let mut last_report = 0.0;
@@ -310,12 +328,20 @@ async fn download_from_cdn<F: Fn(f32) + Sync>(
         if magic_prefix.len() < 4 {
             let take = (4 - magic_prefix.len()).min(chunk.len());
             magic_prefix.extend_from_slice(&chunk[..take]);
+            // Reject a non-ZIP first response (error page) as soon as the magic
+            // is complete, instead of downloading the whole body first: this
+            // mirror is never going to become acceptable.
+            if magic_prefix.len() == 4 {
+                ensure!(
+                    magic_prefix == b"PK\x03\x04",
+                    "GGNetwork server {host} did not return a ZIP archive."
+                );
+            }
         }
         received += chunk.len() as u64;
-        ensure!(
-            received <= MAX_ARCHIVE_BYTES,
-            "This wallpaper exceeds the 2 GiB guest download limit."
-        );
+        if received > MAX_ARCHIVE_BYTES {
+            return Err(archive_too_large());
+        }
         file.write_all(&chunk).await?;
         if let Some(total) = expected.filter(|size| *size > 0) {
             let progress = 95.0 * (received as f64 / total as f64) as f32;
@@ -392,6 +418,7 @@ pub async fn download_guest_workshop(
     // server — an idle/interrupted/incomplete body falls through to the next server with the
     // archive truncated and progress state reset.
     let mut downloaded = false;
+    let mut project_found: Option<PathBuf> = None;
     let mut last_error = String::new();
     for url in &urls {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
@@ -404,17 +431,20 @@ pub async fn download_guest_workshop(
                 // archive falls through to the next mirror instead of failing at
                 // unpack with healthy mirrors untried.
                 let validate_path = archive_path.clone();
-                match tokio::task::spawn_blocking(move || validate_archive(&validate_path)).await {
-                    Ok(Ok(())) => {
-                        downloaded = true;
-                        break;
-                    }
+                let validate_cancelled = std::sync::Arc::clone(&cancelled);
+                match tokio::task::spawn_blocking(move || {
+                    validate_archive(&validate_path, &validate_cancelled)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
                     Ok(Err(err)) => {
                         last_error = format!("corrupt archive: {err}");
                         tracing::warn!(
                             "GGNetwork server {} returned a corrupt archive: {err}; trying the next server",
                             url.host_str().unwrap_or_default()
                         );
+                        continue;
                     }
                     Err(join_err) => {
                         last_error = format!("archive validation failed: {join_err}");
@@ -422,13 +452,58 @@ pub async fn download_guest_workshop(
                             "GGNetwork server {} archive validation did not finish: {join_err}; trying the next server",
                             url.host_str().unwrap_or_default()
                         );
+                        continue;
+                    }
+                }
+                // Unsampled corruption can still surface only at unpack: run the
+                // unpack + project check INSIDE the mirror loop so that failure
+                // also falls through to the next mirror (with a clean extraction
+                // dir) instead of aborting with healthy mirrors untried.
+                let unpack_path = archive_path.clone();
+                let extracted = staging.path().join("unpacked");
+                let unpack_cancelled = std::sync::Arc::clone(&cancelled);
+                let unpacked = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+                    if unpack_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                        bail!("Download cancelled.");
+                    }
+                    let _ = fs::remove_dir_all(&extracted);
+                    unpack_archive(&unpack_path, &extracted, &unpack_cancelled)?;
+                    find_project(&extracted)
+                })
+                .await;
+                match unpacked {
+                    Ok(Ok(project)) => {
+                        project_found = Some(project);
+                        downloaded = true;
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        last_error = format!("corrupt archive: {err}");
+                        tracing::warn!(
+                            "GGNetwork server {} archive failed to unpack: {err}; trying the next server",
+                            url.host_str().unwrap_or_default()
+                        );
+                    }
+                    Err(join_err) => {
+                        last_error = format!("archive unpack failed: {join_err}");
+                        tracing::warn!(
+                            "GGNetwork server {} archive unpack did not finish: {join_err}; trying the next server",
+                            url.host_str().unwrap_or_default()
+                        );
                     }
                 }
             }
             Err(err) => {
                 last_error = err.to_string();
-                if last_error.contains("2 GiB") {
-                    return Err(err);
+                // Typed size-cap failure: mirror-local oversize is NOT fatal here —
+                // another mirror may serve a smaller payload. (It only surfaces as
+                // the final error when every mirror was oversize.)
+                if err.downcast_ref::<ArchiveTooLarge>().is_some() {
+                    tracing::warn!(
+                        "GGNetwork server {}: archive too large; trying the next server",
+                        url.host_str().unwrap_or_default()
+                    );
+                    continue;
                 }
                 tracing::warn!(
                     "GGNetwork server {}: {err}; trying the next server",
@@ -444,16 +519,8 @@ pub async fn download_guest_workshop(
     on_progress(95.0);
 
     let destination = destination.to_owned();
+    let project = project_found.expect("downloaded implies a validated project path");
     tokio::task::spawn_blocking(move || {
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            bail!("Download cancelled.");
-        }
-        let extracted = staging.path().join("unpacked");
-        unpack_archive(&archive_path, &extracted, &cancelled)?;
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            bail!("Download cancelled.");
-        }
-        let project = find_project(&extracted)?;
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("Download cancelled.");
         }
@@ -490,9 +557,17 @@ fn safe_relative(path: &Path) -> bool {
 /// file tail WITHOUT parsing the whole central directory: `ZipArchive::new` walks
 /// every CD entry before the caller can check [`MAX_ENTRIES`], so an archive
 /// declaring millions of entries would burn that work first. `None` when no EOCD
-/// is found (or it carries the ZIP64 0xFFFF sentinel, where the count lives in the
-/// ZIP64 record and the post-parse check in [`unpack_archive`] still applies).
-fn zip_entry_count_eocd(archive_path: &Path) -> Option<u32> {
+/// is found (or a ZIP64 sentinel carries no usable ZIP64 record, where the
+/// post-parse check in [`unpack_archive`] still applies).
+///
+/// A candidate signature is only accepted as THE EOCD when its comment-length
+/// field exactly accounts for the remaining tail bytes (`22 + comment_len`):
+/// a signature planted inside the archive comment (or anywhere in the tail)
+/// fails that arithmetic and the scan keeps looking backwards for the real
+/// record. The ZIP64 0xFFFF sentinel is resolved through the ZIP64 EOCD
+/// locator (the 20 bytes immediately before the EOCD) to the ZIP64 record,
+/// whose 8-byte total-entries field is the count.
+fn zip_entry_count_eocd(archive_path: &Path) -> Option<u64> {
     let mut file = File::open(archive_path).ok()?;
     let len = file.metadata().ok()?.len();
     if len < 22 {
@@ -504,23 +579,53 @@ fn zip_entry_count_eocd(archive_path: &Path) -> Option<u32> {
     file.read_exact(&mut tail).ok()?;
     // Scan backwards for the EOCD signature; the total-entries field is at +10.
     for i in (0..=tail.len() - 22).rev() {
-        if &tail[i..i + 4] == b"PK\x05\x06" {
-            let total = u16::from_le_bytes([tail[i + 10], tail[i + 11]]) as u32;
-            return (total != 0xFFFF).then_some(total);
+        if &tail[i..i + 4] != b"PK\x05\x06" {
+            continue;
         }
+        let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+        if tail.len() - i != 22 + comment_len {
+            // Signature inside the comment (or a truncated tail): not the EOCD.
+            continue;
+        }
+        let total = u16::from_le_bytes([tail[i + 10], tail[i + 11]]);
+        if total != 0xFFFF {
+            return Some(u64::from(total));
+        }
+        // ZIP64 sentinel: the locator sits in the 20 bytes right before this EOCD.
+        if i < 20 || &tail[i - 20..i - 16] != b"PK\x06\x07" {
+            return None;
+        }
+        let zip64_offset = u64::from_le_bytes(tail[i - 12..i - 4].try_into().ok()?);
+        if zip64_offset.checked_add(56).is_none_or(|end| end > len) {
+            return None;
+        }
+        let mut record = [0u8; 56];
+        file.seek(SeekFrom::Start(zip64_offset)).ok()?;
+        file.read_exact(&mut record).ok()?;
+        if &record[..4] != b"PK\x06\x06" {
+            return None;
+        }
+        // ZIP64 EOCD record: version fields (4) + disks (8) precede the 8-byte
+        // per-disk and total entry counts at +24/+32.
+        return Some(u64::from_le_bytes(record[32..40].try_into().ok()?));
     }
     None
 }
 
 /// Mirror-acceptance validation: entry-count pre-scan, full central-directory
-/// parse, extracted-size bound from CD metadata, and CRC verification of a
-/// spread sample of entries (reading to EOF makes the zip reader check each
-/// entry's CRC). A corrupt/truncated archive is rejected here so the caller
-/// tries the next mirror.
-fn validate_archive(archive_path: &Path) -> Result<()> {
+/// parse, per-entry path safety (the same enclosed-name / safe-relative /
+/// symlink checks unpack applies, so a hostile archive is rejected HERE and
+/// falls through to the next mirror), extracted-size bound from CD metadata,
+/// and CRC verification (reading to EOF makes the zip reader check each
+/// entry's CRC; bytes read are asserted against the declared size). Small
+/// archives are CRC-checked in full; larger ones get a spread sample of up to
+/// 128 entries (any unsampled corruption then surfaces at unpack, which the
+/// caller also treats as mirror-local). `cancelled` is polled throughout.
+/// A corrupt/truncated archive is rejected here so the caller tries the next mirror.
+fn validate_archive(archive_path: &Path, cancelled: &std::sync::atomic::AtomicBool) -> Result<()> {
     if let Some(count) = zip_entry_count_eocd(archive_path) {
         ensure!(
-            (count as usize) <= MAX_ENTRIES,
+            count <= MAX_ENTRIES as u64,
             "The wallpaper archive contains too many files."
         );
     }
@@ -531,38 +636,74 @@ fn validate_archive(archive_path: &Path) -> Result<()> {
         archive.len() <= MAX_ENTRIES,
         "The wallpaper archive contains too many files."
     );
-    let total_size: u64 = (0..archive.len())
-        .filter_map(|i| archive.by_index_raw(i).ok().map(|e| e.size()))
-        .fold(0u64, |acc, s| acc.saturating_add(s));
+    // One raw pass: path safety per entry (failures PROPAGATE as a corrupt
+    // archive — silently dropping unreadable entries would understate the
+    // extracted size) plus the size total.
+    let mut total_size: u64 = 0;
+    for i in 0..archive.len() {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Download cancelled.");
+        }
+        let entry = archive
+            .by_index_raw(i)
+            .context("The wallpaper archive is corrupt.")?;
+        let relative = entry
+            .enclosed_name()
+            .context("The wallpaper archive contains an unsafe path.")?;
+        ensure!(
+            safe_relative(&relative) && !entry.is_symlink(),
+            "The wallpaper archive contains an unsafe path."
+        );
+        total_size = total_size.saturating_add(entry.size());
+    }
     ensure!(
         total_size <= MAX_EXTRACTED_BYTES,
         "The wallpaper archive exceeds the 4 GiB extraction limit."
     );
-    // CRC-sample: first, last, middle, and an even spread (<= 16 entries).
+    // CRC scope: full check when the archive is small (<= 64 MiB uncompressed
+    // or <= 32 entries); otherwise an even spread of up to 128 entries + last.
     let len = archive.len();
-    let mut sample: Vec<usize> = Vec::new();
-    for step in 0..16usize {
-        let idx = step * len / 16;
-        if !sample.contains(&idx) {
-            sample.push(idx);
+    let sample: Vec<usize> = if total_size <= 64 * 1024 * 1024 || len <= 32 {
+        (0..len).collect()
+    } else {
+        let mut v: Vec<usize> = Vec::new();
+        for step in 0..128usize {
+            let idx = (step * len / 128).min(len - 1);
+            if !v.contains(&idx) {
+                v.push(idx);
+            }
         }
-    }
-    if !sample.contains(&(len - 1)) {
-        sample.push(len - 1);
-    }
+        if !v.contains(&(len - 1)) {
+            v.push(len - 1);
+        }
+        v
+    };
     let mut buf = [0u8; 64 * 1024];
     for idx in sample {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("Download cancelled.");
+        }
         let mut entry = archive
             .by_index(idx)
             .context("The wallpaper archive is corrupt.")?;
+        let declared_size = entry.size();
+        let mut bytes_read: u64 = 0;
         loop {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                bail!("Download cancelled.");
+            }
             let read = entry
                 .read(&mut buf)
                 .context("The wallpaper archive is corrupt.")?;
             if read == 0 {
                 break;
             }
+            bytes_read += read as u64;
         }
+        ensure!(
+            bytes_read == declared_size,
+            "The wallpaper archive is corrupt."
+        );
     }
     Ok(())
 }
@@ -576,7 +717,7 @@ fn unpack_archive(
     // central directory (see zip_entry_count_eocd).
     if let Some(count) = zip_entry_count_eocd(archive_path) {
         ensure!(
-            (count as usize) <= MAX_ENTRIES,
+            count <= MAX_ENTRIES as u64,
             "The wallpaper archive contains too many files."
         );
     }
@@ -846,5 +987,96 @@ mod tests {
         )
         .is_err());
         assert!(!stage.path().join("outside").exists());
+    }
+
+    #[test]
+    fn eocd_scan_skips_a_signature_planted_in_the_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spoof.zip");
+        // Planted EOCD inside the comment: bogus count 9999, comment_len 0, but
+        // padding follows it, so its length arithmetic cannot match the tail.
+        let mut fake = b"PK\x05\x06".to_vec();
+        fake.extend([0u8; 6]);
+        fake.extend(9999u16.to_le_bytes()); // +10 total entries (bogus)
+        fake.extend([0u8; 8]);
+        fake.extend(0u16.to_le_bytes()); // +20 comment length
+        let mut comment = fake;
+        comment.extend_from_slice(b"padpad!");
+        // Real EOCD: total 2 entries, comment covering the planted signature.
+        let mut real = b"PK\x05\x06".to_vec();
+        real.extend([0u8; 4]);
+        real.extend(2u16.to_le_bytes());
+        real.extend(2u16.to_le_bytes());
+        real.extend([0u8; 8]);
+        real.extend((comment.len() as u16).to_le_bytes());
+        let mut bytes = b"PK\x03\x04payload".to_vec();
+        bytes.extend_from_slice(&real);
+        bytes.extend_from_slice(&comment);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(zip_entry_count_eocd(&path), Some(2));
+    }
+
+    #[test]
+    fn eocd_scan_resolves_the_zip64_sentinel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zip64.zip");
+        let prefix = b"PK\x03\x04payload";
+        let record_offset = prefix.len() as u64;
+        // ZIP64 EOCD record (56 bytes): total entries 99999 at +32.
+        let mut record = vec![0u8; 56];
+        record[..4].copy_from_slice(b"PK\x06\x06");
+        record[4..12].copy_from_slice(&44u64.to_le_bytes());
+        record[24..32].copy_from_slice(&99999u64.to_le_bytes());
+        record[32..40].copy_from_slice(&99999u64.to_le_bytes());
+        // ZIP64 locator (20 bytes) pointing at the record.
+        let mut locator = Vec::new();
+        locator.extend_from_slice(b"PK\x06\x07");
+        locator.extend(0u32.to_le_bytes());
+        locator.extend(record_offset.to_le_bytes());
+        locator.extend(1u32.to_le_bytes());
+        // Plain EOCD with the 0xFFFF/0xFFFFFFFF sentinels.
+        let mut eocd = b"PK\x05\x06".to_vec();
+        eocd.extend([0u8; 4]);
+        eocd.extend(0xFFFFu16.to_le_bytes());
+        eocd.extend(0xFFFFu16.to_le_bytes());
+        eocd.extend(u32::MAX.to_le_bytes());
+        eocd.extend(u32::MAX.to_le_bytes());
+        eocd.extend(0u16.to_le_bytes());
+        let mut bytes = prefix.to_vec();
+        bytes.extend_from_slice(&record);
+        bytes.extend_from_slice(&locator);
+        bytes.extend_from_slice(&eocd);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(zip_entry_count_eocd(&path), Some(99999));
+        // And the pre-parse cap rejects it without opening the archive.
+        assert!(validate_archive(&path, &std::sync::atomic::AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn validate_rejects_unsafe_paths_and_accepts_a_good_archive() {
+        let stage = tempfile::tempdir().unwrap();
+        let archive = stage.path().join("unsafe.zip");
+        let mut writer = ZipWriter::new(File::create(&archive).unwrap());
+        writer
+            .start_file("../outside", SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"unexpected").unwrap();
+        writer.finish().unwrap();
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        assert!(validate_archive(&archive, &cancelled).is_err());
+
+        let good = stage.path().join("good.zip");
+        let mut writer = ZipWriter::new(File::create(&good).unwrap());
+        writer
+            .start_file("wrapper/project.json", SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(br#"{"type":"video","file":"wallpaper.mp4"}"#)
+            .unwrap();
+        writer.finish().unwrap();
+        assert!(validate_archive(&good, &cancelled).is_ok());
+        // Cancellation is honoured even before the CRC pass gets going.
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert!(validate_archive(&good, &cancelled).is_err());
     }
 }

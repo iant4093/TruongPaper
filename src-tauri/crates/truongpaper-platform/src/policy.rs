@@ -176,13 +176,20 @@ pub fn decide_occlusion_win32_with_foreground_zoomed(
     normal_windows: &[SnapshotWindow],
     prefs: OcclusionPrefs,
 ) -> MonitorPlaybackPolicy {
-    // 1. Foreground fullscreen app/game (a zoomed foreground is a maximized
-    // window, handled in step 2 — never fullscreen).
-    if prefs.pause_on_fullscreen && !foreground_zoomed {
-        if let Some(fg) = foreground {
-            if fg.covers(&monitor_rect) {
-                return MonitorPlaybackPolicy::PausedFullscreen;
-            }
+    // 1. Fullscreen app/game: an unzoomed foreground covering the whole
+    // monitor, OR any non-zoomed window covering it (a borderless fullscreen
+    // window on another monitor is rarely foreground). The two checks are
+    // independent: a zoomed foreground must not suppress detection of a
+    // separate non-zoomed whole-monitor window. A zoomed foreground itself
+    // is maximized (step 2), never fullscreen.
+    if prefs.pause_on_fullscreen {
+        let foreground_fullscreen =
+            !foreground_zoomed && foreground.is_some_and(|fg| fg.covers(&monitor_rect));
+        let window_fullscreen = normal_windows
+            .iter()
+            .any(|w| !w.zoomed && w.rect.covers(&monitor_rect));
+        if foreground_fullscreen || window_fullscreen {
+            return MonitorPlaybackPolicy::PausedFullscreen;
         }
     }
 
@@ -192,8 +199,15 @@ pub fn decide_occlusion_win32_with_foreground_zoomed(
     // maximized windows whose rect reaches the monitor edges.
     if prefs.pause_on_maximized {
         let work_area = work_area_rect.area();
-        let foreground_maximized =
-            foreground_zoomed && foreground.is_some_and(|fg| fg.covers(&monitor_rect));
+        // Zoomed-foreground shortcut uses the same >=92% work-area rule as
+        // normal windows (not whole-monitor coverage): a maximized window
+        // whose rect misses a monitor edge by a hair (taskbar partially
+        // showing) is still maximized.
+        let foreground_maximized = foreground_zoomed
+            && foreground.is_some_and(|fg| {
+                fg.intersection_area(&work_area_rect) * 100.0
+                    >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
+            });
         if work_area > 0.0
             && (foreground_maximized
                 || normal_windows.iter().any(|w| {
@@ -436,18 +450,20 @@ pub fn decide_occlusion_snapshot(
     snapshot: &WindowSnapshot,
     prefs: OcclusionPrefs,
 ) -> MonitorPlaybackPolicy {
-    if prefs.pause_on_fullscreen && !snapshot.foreground_zoomed {
-        if snapshot
-            .foreground
-            .is_some_and(|fg| fg.covers(&monitor_rect))
-        {
-            return MonitorPlaybackPolicy::PausedFullscreen;
-        }
-        if snapshot
+    // Independent checks: a zoomed foreground suppresses only *itself* as a
+    // fullscreen candidate, never a separate non-zoomed whole-monitor window
+    // (e.g. a fullscreen game on this monitor behind a maximized app that
+    // currently has focus on another monitor).
+    if prefs.pause_on_fullscreen {
+        let foreground_fullscreen = !snapshot.foreground_zoomed
+            && snapshot
+                .foreground
+                .is_some_and(|fg| fg.covers(&monitor_rect));
+        let window_fullscreen = snapshot
             .windows
             .iter()
-            .any(|w| !w.zoomed && w.rect.covers(&monitor_rect))
-        {
+            .any(|w| !w.zoomed && w.rect.covers(&monitor_rect));
+        if foreground_fullscreen || window_fullscreen {
             return MonitorPlaybackPolicy::PausedFullscreen;
         }
     }
@@ -458,10 +474,13 @@ pub fn decide_occlusion_snapshot(
         // exception: with an auto-hidden taskbar a maximized window covers the whole
         // monitor, and the fullscreen branch excludes it, so it must count here or
         // it is classified as neither.
+        // Same >=92% work-area rule as normal windows, not whole-monitor
+        // coverage (see `decide_occlusion_win32_with_foreground_zoomed`).
         let foreground_maximized = snapshot.foreground_zoomed
-            && snapshot
-                .foreground
-                .is_some_and(|fg| fg.covers(&monitor_rect));
+            && snapshot.foreground.is_some_and(|fg| {
+                fg.intersection_area(&work_area_rect) * 100.0
+                    >= work_area * WIN32_MAXIMIZED_COVERAGE_PERCENT
+            });
         if work_area > 0.0
             && (foreground_maximized
                 || snapshot.windows.iter().any(|w| {
@@ -864,6 +883,93 @@ mod tests {
                 BOTH
             ),
             MonitorPlaybackPolicy::PausedFullscreen
+        );
+    }
+
+    #[test]
+    fn zoomed_foreground_does_not_suppress_separate_fullscreen_window() {
+        let m = primary();
+        let full = primary();
+        // Snapshot: zoomed foreground (maximized, focus elsewhere) + a separate
+        // non-zoomed whole-monitor window on this monitor -> fullscreen wins.
+        let snapshot = WindowSnapshot {
+            foreground: Some(full),
+            foreground_zoomed: true,
+            windows: vec![SnapshotWindow {
+                rect: full,
+                zoomed: false,
+            }],
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, primary_work(), &snapshot, BOTH),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        // Zoom-aware pure decision: same independence for the window scan.
+        assert_eq!(
+            decide_occlusion_win32_with_foreground_zoomed(
+                m,
+                primary_work(),
+                Some(full),
+                true,
+                &snapshot.windows,
+                BOTH
+            ),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+        // And a non-zoomed whole-monitor window alone (no foreground) counts
+        // in the pure zoom-aware decision too, not only in the snapshot one.
+        assert_eq!(
+            decide_occlusion_win32_with_foreground_zoomed(
+                m,
+                primary_work(),
+                None,
+                false,
+                &snapshot.windows,
+                BOTH
+            ),
+            MonitorPlaybackPolicy::PausedFullscreen
+        );
+    }
+
+    #[test]
+    fn zoomed_foreground_maximized_uses_work_area_coverage_not_monitor_cover() {
+        let m = primary();
+        let work = primary_work();
+        // Maximized rect stopping 32px short of the monitor's bottom edge
+        // (taskbar partially showing): covers >=92% of the work area but does
+        // NOT cover the whole monitor.
+        let maximized = ScreenRect::from_ltrb(-8.0, -8.0, 1928.0, 1048.0);
+        assert!(!maximized.covers(&m));
+        let snapshot = WindowSnapshot {
+            foreground: Some(maximized),
+            foreground_zoomed: true,
+            windows: Vec::new(),
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, work, &snapshot, BOTH),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        assert_eq!(
+            decide_occlusion_win32_with_foreground_zoomed(
+                m,
+                work,
+                Some(maximized),
+                true,
+                &[],
+                BOTH
+            ),
+            MonitorPlaybackPolicy::PausedMaximized
+        );
+        // Below the 92% work-area threshold a zoomed foreground is neither.
+        let small_zoomed = ScreenRect::new(0.0, 0.0, 960.0, 1040.0);
+        let snapshot = WindowSnapshot {
+            foreground: Some(small_zoomed),
+            foreground_zoomed: true,
+            windows: Vec::new(),
+        };
+        assert_eq!(
+            decide_occlusion_snapshot(m, work, &snapshot, BOTH),
+            MonitorPlaybackPolicy::Playing
         );
     }
 

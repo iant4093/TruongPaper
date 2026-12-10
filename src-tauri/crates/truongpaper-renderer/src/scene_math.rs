@@ -17,12 +17,48 @@ pub const SCENE_Z_FAR: f32 = 1000.0;
 
 /// Orthographic projection for a WE scene of `width x height` units.
 pub fn scene_orthographic_projection(width: f32, height: f32) -> Mat4 {
-    let (w, h) = if width > 0.0 && height > 0.0 {
-        (width, height)
-    } else {
-        (DEFAULT_SCENE_SIZE.x, DEFAULT_SCENE_SIZE.y)
+    // Same sanitation as `sane_ortho_size` in scene_graph: a subnormal positive
+    // size passed the old `> 0.0` check and made `2.0 / w` overflow to infinity
+    // in the projection; floor tiny positives, default non-finite/non-positive.
+    let sane = |v: f32, default: f32| {
+        if v.is_finite() && v > 0.0 {
+            v.max(1e-3)
+        } else {
+            default
+        }
     };
+    let (w, h) = (
+        sane(width, DEFAULT_SCENE_SIZE.x),
+        sane(height, DEFAULT_SCENE_SIZE.y),
+    );
     Mat4::orthographic_rh(0.0, w, 0.0, h, SCENE_Z_NEAR, SCENE_Z_FAR)
+}
+
+/// `a * b` with the product accumulated in f64 and clamped to the finite f32
+/// range when the plain f32 product overflows: huge-but-finite layer transforms
+/// (origins/scales near f32::MAX) otherwise multiplied to inf/NaN world matrices
+/// that uploaded poisoned uniforms. Sane products keep the exact f32 result.
+pub fn mat4_mul_sane(a: Mat4, b: Mat4) -> Mat4 {
+    let p = a * b;
+    if p.is_finite() {
+        return p;
+    }
+    let (a, b) = (a.to_cols_array(), b.to_cols_array());
+    let mut out = [0f32; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            let mut v = 0.0f64;
+            for k in 0..4 {
+                v += a[k * 4 + r] as f64 * b[c * 4 + k] as f64;
+            }
+            out[c * 4 + r] = if v.is_nan() {
+                0.0
+            } else {
+                v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+            };
+        }
+    }
+    Mat4::from_cols_array(&out)
 }
 
 /// Anchor offset (local units) applied for a layer `"alignment"` value. Unknown values -> center.
@@ -69,7 +105,10 @@ impl Default for LayerTransform {
 /// `T(origin) * R(angles) * S(scale) * T(alignment_offset)`.
 pub fn layer_model_matrix(t: &LayerTransform) -> Mat4 {
     let anchor = alignment_offset(&t.alignment, t.size);
-    layer_pivot_matrix(t) * Mat4::from_translation(anchor.extend(0.0))
+    mat4_mul_sane(
+        layer_pivot_matrix(t),
+        Mat4::from_translation(anchor.extend(0.0)),
+    )
 }
 
 /// `T(origin) * R(angles) * S(scale)` without the alignment anchor: the space children live in.
@@ -112,9 +151,9 @@ pub fn build_pass_matrices(
     eye_offset: Vec2,
 ) -> PassMatrices {
     let projection = scene_orthographic_projection(scene_size.x, scene_size.y);
-    let view_projection = projection * scene_view_matrix(eye_offset);
+    let view_projection = mat4_mul_sane(projection, scene_view_matrix(eye_offset));
     let model = layer_model_matrix(layer);
-    let mvp = view_projection * model;
+    let mvp = mat4_mul_sane(view_projection, model);
     PassMatrices {
         model_view_projection: mvp,
         model_view_projection_inverse: mvp.inverse(),

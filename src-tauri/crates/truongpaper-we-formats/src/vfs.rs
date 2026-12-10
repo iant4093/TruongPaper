@@ -98,23 +98,30 @@ impl MappedPkg {
 
 /// Unicode case-fold for reserved-name matching: full lowercase mapping plus the
 /// folds `to_lowercase` alone misses for ASCII text — `ſ` (U+017F, folds to `s`
-/// only via uppercase) and the Kelvin sign `K` (U+212A → `k`). ASCII-only
-/// `eq_ignore_ascii_case` rejects neither `ſ`-spellings nor compatibility folds,
-/// so a wallpaper file named with them could shadow the reserved builtin.
+/// only via uppercase), the Kelvin sign `K` (U+212A → `k`), dotless `ı`
+/// (U+0131 → `i`; lowercase leaves it unchanged, so `__vıdeo…` spellings must be
+/// mapped explicitly), and dotted `İ` (U+0130, whose lowercase is `i` + combining
+/// dot and would never equal plain `i`). ASCII-only `eq_ignore_ascii_case`
+/// rejects none of these spellings, so a wallpaper file named with one could
+/// shadow the reserved builtin.
 fn fold_case(s: &str) -> String {
     s.chars()
         .flat_map(|c| match c {
             'ſ' => 's'.to_lowercase().collect::<Vec<_>>(),
+            '\u{0131}' => 'i'.to_lowercase().collect::<Vec<_>>(),
+            '\u{0130}' => 'i'.to_lowercase().collect::<Vec<_>>(),
             '\u{212a}' => 'k'.to_lowercase().collect::<Vec<_>>(),
             _ => c.to_lowercase().collect::<Vec<_>>(),
         })
         .collect()
 }
 
-/// Superscript digits (⁰¹²³ and ⁴-⁹) folded to ASCII, for DOS device-name checks:
-/// Windows does not fold them, but other layers/consumers might, so `COM²` must
-/// not slip past the reserved-stem rejection only to be treated as COM2 elsewhere.
-fn fold_superscript_digit(c: char) -> char {
+/// Compatibility folds for DOS device-name checks: superscript digits (⁰¹²³
+/// and ⁴-⁹), subscript digits (₀-₉), and fullwidth ASCII (`ＣＯＭ１`, U+FF01–FF5E
+/// mapped back to ASCII) folded to ASCII. Windows does not fold them, but other
+/// layers/consumers might, so `COM²`, `COM₁`, or `ＣＯＭ１` must not slip past
+/// the reserved-stem rejection only to be treated as COM1/COM2 elsewhere.
+fn fold_dos_char(c: char) -> char {
     match c {
         '\u{2070}' => '0',
         '\u{00b9}' => '1',
@@ -126,18 +133,46 @@ fn fold_superscript_digit(c: char) -> char {
         '\u{2077}' => '7',
         '\u{2078}' => '8',
         '\u{2079}' => '9',
+        '\u{2080}'..='\u{2089}' => char::from_digit(c as u32 - 0x2080, 10).unwrap_or(c),
+        '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+        '\u{3000}' => ' ',
         other => other,
     }
 }
 
-/// Whether the OPENED handle still denotes the file at `path` (checked via
-/// `symlink_metadata`, so a symlink swapped in between the link check and the
-/// open — whose own inode differs from its target's — is caught). Unix compares
-/// (dev, ino); other platforms fall back to regular-file + length, which cannot
-/// fully close the swap race (documented residual: no `GetFinalPathNameByHandle`
-/// without a windows-sys dependency).
+/// Any 8.3 alias of the reserved video host page: `__VIDE~<digits>.HT…`
+/// (the stem is truncated to six chars plus `~n`; `~1` is only the first such
+/// alias, and Windows generates `~2`, `~3`, … when lookalike names coexist).
+/// `folded` must already be case-folded. Extension must start with `HT`
+/// (`HTM`/`HTML` forms), matching how the 8.3 view truncates `.html`.
+fn is_video_host_alias(folded: &str) -> bool {
+    let Some(rest) = folded.strip_prefix("__vide~") else {
+        return false;
+    };
+    let Some(dot) = rest.find('.') else {
+        return false;
+    };
+    let (digits, ext) = rest.split_at(dot);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && ext[1..].starts_with("ht")
+}
+
+/// Whether the OPENED handle still denotes the file at `path`. Both sides use
+/// `metadata` (the following stat family): `File::metadata` stats the handle
+/// itself, and callers pass the CANONICAL target path, whose `metadata` is the
+/// same file, so comparing the two is an apples-to-apples identity check.
+/// (`symlink_metadata` on the path side mixed stat families: its inode is the
+/// final component's own, which differs from the opened target's whenever the
+/// final component is a link — and links in intermediate components are
+/// followed by both variants, so only the post-open canonical containment
+/// recheck in `verified_opened` catches an intermediate swap.) Unix compares
+/// (dev, ino) and rejects hardlinked files (`nlink > 1`: another name outside
+/// the root could alias this inode). Other platforms fall back to
+/// regular-file + length + reparse check, which cannot fully close the swap
+/// race (documented residual: no `GetFinalPathNameByHandle`/link-count via
+/// `ByHandleFileInformation` without a windows-sys dependency — we-formats
+/// deliberately carries no windows-sys dependency; see Cargo.toml).
 fn fd_matches_path(file: &File, path: &Path) -> bool {
-    let (Ok(fd_meta), Ok(path_meta)) = (file.metadata(), std::fs::symlink_metadata(path)) else {
+    let (Ok(fd_meta), Ok(path_meta)) = (file.metadata(), std::fs::metadata(path)) else {
         return false;
     };
     if !fd_meta.is_file() || !path_meta.is_file() {
@@ -146,25 +181,103 @@ fn fd_matches_path(file: &File, path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino())
+        fd_meta.nlink() <= 1
+            && path_meta.nlink() <= 1
+            && (fd_meta.dev(), fd_meta.ino()) == (path_meta.dev(), path_meta.ino())
     }
     #[cfg(not(unix))]
     {
+        // Reparse points (junctions/symlinks) are rejected on the Windows side
+        // via the handle's attributes; hardlink count is unavailable in std
+        // (see the residual note above).
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+            if fd_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || path_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return false;
+            }
+        }
         fd_meta.len() == path_meta.len()
     }
 }
 
-/// Opens a regular file without ever blocking on a FIFO/device: the type is checked before
-/// opening (stat never blocks) and re-verified on the opened handle.
+/// Post-open verification shared by both `open_contained` branches: re-canonicalize
+/// the ROOT at open time (never trust the mount-time cache for this check) and the
+/// opened path NOW, require the canonical path to stay inside the canonical root,
+/// and require the handle to still denote that canonical file. A swap of any
+/// intermediate component (or the root itself) between the pre-open link check and
+/// the open is caught here, because the canonical forms are recomputed after it.
+fn verified_opened(file: &File, path: &Path, root: &Path) -> bool {
+    let (Ok(real), Ok(real_root)) = (path.canonicalize(), root.canonicalize()) else {
+        return false;
+    };
+    real.starts_with(&real_root) && fd_matches_path(file, &real)
+}
+
+/// Opens a regular file without ever blocking on a FIFO/device. On Unix the file is
+/// opened with `O_NONBLOCK` FIRST (so a FIFO/device swapped in after any stat
+/// cannot block the open) and the type is then verified on the opened handle
+/// (fstat); the raw `O_NONBLOCK` flag values are used because we-formats has no
+/// `libc` dependency. Other platforms keep the stat-then-open shape (Windows has
+/// no FIFO blocking hazard) with the same fstat re-verification.
 fn open_regular_file(path: &Path) -> IoResult<File> {
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("not a regular file: {}", path.display()),
-        ));
-    }
-    let file = File::open(path)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux `O_NONBLOCK` is 0o4000; macOS/BSD use 0x4. Other Unix targets
+        // fall back to stat-then-open (no custom flag).
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).custom_flags(if cfg!(target_os = "linux") {
+                0o4000
+            } else {
+                0x4
+            });
+            opts.open(path)?
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        {
+            let meta = std::fs::metadata(path)?;
+            if !meta.is_file() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!("not a regular file: {}", path.display()),
+                ));
+            }
+            File::open(path)?
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("not a regular file: {}", path.display()),
+            ));
+        }
+        File::open(path)?
+    };
     if !file.metadata()?.is_file() {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -273,16 +386,17 @@ fn open_contained(
     let candidate = root.join(rel);
     match path_has_link(root, rel) {
         Ok(false) => {
-            // fd-first: open, THEN verify the handle still denotes `candidate`
-            // itself (inode identity), so a symlink/file swapped in between the
-            // link check and the open cannot redirect the read outside `root`.
+            // fd-first: open, THEN verify (root re-canonicalized at open time, the
+            // candidate re-canonicalized now, handle identity vs that canonical
+            // file), so a symlink/file swapped in between the link check and the
+            // open cannot redirect the read outside `root`.
             return match open_file_asset(&candidate) {
                 Ok(asset) => {
                     let file = match &asset {
                         VfsAsset::File(file, _) => file,
                         VfsAsset::Bytes(_) => return Ok(None),
                     };
-                    if !fd_matches_path(file, &candidate) {
+                    if !verified_opened(file, &candidate, root) {
                         return Err(Error::new(
                             ErrorKind::PermissionDenied,
                             format!("Rejected path swapped during open: {rel}"),
@@ -315,16 +429,16 @@ fn open_contained(
             format!("Rejected link escaping the wallpaper folder: {rel}"),
         ));
     }
-    // Open the canonical target, then verify the handle is still that file:
-    // a re-swap racing the canonicalize is caught by inode identity instead
-    // of being served unchecked.
+    // Open the canonical target, then verify the handle is still that file with
+    // the root re-canonicalized at open time: a re-swap racing the canonicalize
+    // (intermediate or final component) is caught instead of being served unchecked.
     match open_file_asset(&real) {
         Ok(asset) => {
             let file = match &asset {
                 VfsAsset::File(file, _) => file,
                 VfsAsset::Bytes(_) => return Ok(None),
             };
-            if !fd_matches_path(file, &real) {
+            if !verified_opened(file, &real, root) {
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     format!("Rejected link swapped during open: {rel}"),
@@ -449,14 +563,14 @@ impl WeVirtualFileSystem {
             // are rejected in every segment.
             // DOS normalization trims trailing spaces/dots (and, in the forms other
             // layers accept, commas) from the stem and folds case, so `COM1 .txt`
-            // or `CON,` must be judged as COM1/CON. Superscript digits fold to
-            // ASCII (`COM²` → COM2) and the console devices CONIN$/CONOUT$ are
-            // reserved too.
+            // or `CON,` must be judged as COM1/CON. Superscript/subscript digits
+            // and fullwidth ASCII fold to ASCII (`COM²`, `COM₁`, `ＣＯＭ１` → COM1)
+            // and the console devices CONIN$/CONOUT$ are reserved too.
             let stem = seg.split('.').next().unwrap_or(seg);
             let stem_folded: String = stem
                 .trim_end_matches([' ', '.', ','])
                 .chars()
-                .map(fold_superscript_digit)
+                .map(fold_dos_char)
                 .collect();
             let stem_upper = stem_folded.to_ascii_uppercase();
             let reserved_device = matches!(
@@ -533,12 +647,13 @@ impl WeVirtualFileSystem {
         // runs on the sanitized (collapsed) path, so `./__video_host__.html`,
         // `//__video_host__.html`, and case variants are the reserved name too
         // (percent-decoding happens upstream in the protocol layer, before the VFS).
-        // The fold is Unicode (a `ſ`-spelling is the same name), and the 8.3 alias
-        // `__VIDE~1.HTM` — which Windows resolves to the same directory entry —
-        // is reserved as well; an ASCII-only equality missed both.
+        // The fold is Unicode (a `ſ`-spelling is the same name), and every 8.3
+        // alias `__VIDE~<digits>.HT…` — which Windows resolves to the same
+        // directory entry — is reserved as well; an ASCII-only equality (or a
+        // `~1`-only check) missed both.
         let folded_rel = fold_case(&rel);
         let is_reserved_video_host = !rel.contains('/')
-            && (folded_rel == RESERVED_VIDEO_HOST_PAGE || folded_rel.starts_with("__vide~1."));
+            && (folded_rel == RESERVED_VIDEO_HOST_PAGE || is_video_host_alias(&folded_rel));
         if is_reserved_video_host {
             // Look up by the canonical reserved name (an 8.3 alias or folded
             // spelling would not find the builtin under its own spelling).
@@ -746,10 +861,20 @@ mod tests {
         let builtin = vfs.read_bytes("__video_host__.html").unwrap();
         assert_ne!(builtin, b"evil");
         assert_eq!(vfs.read_bytes("__VIDE~1.HTM").unwrap(), builtin);
+        assert_eq!(vfs.read_bytes("__VIDE~2.HTM").unwrap(), builtin);
         assert_eq!(vfs.read_bytes("__video_hoſt__.html").unwrap(), builtin);
+        assert_eq!(vfs.read_bytes("__vıdeo_host__.html").unwrap(), builtin);
         // DOS stem forms: trailing space before the dot, console devices, and
-        // superscript-folded device numbers are all reserved.
-        for p in ["COM1 .txt", "CONIN$", "CONOUT$", "COM².txt", "con,"] {
+        // superscript/subscript/fullwidth-folded device numbers are all reserved.
+        for p in [
+            "COM1 .txt",
+            "CONIN$",
+            "CONOUT$",
+            "COM².txt",
+            "COM₁.txt",
+            "ＣＯＭ１.txt",
+            "con,",
+        ] {
             assert!(
                 WeVirtualFileSystem::sanitize_virtual_path(p).is_err(),
                 "{p} must be rejected"
@@ -796,6 +921,22 @@ mod tests {
         std::os::unix::fs::symlink(&wall, &alias).unwrap();
         let vfs = WeVirtualFileSystem::mount(alias, tmp.0.join("core"));
         assert_eq!(vfs.read_bytes("real.txt").unwrap(), b"ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_file_is_denied() {
+        let tmp = TempDir::new("hardlink");
+        let wall = tmp.0.join("wall");
+        let outside = tmp.0.join("outside.txt");
+        fs::create_dir_all(&wall).unwrap();
+        fs::write(&outside, b"secret").unwrap();
+        fs::hard_link(&outside, wall.join("alias.txt")).unwrap();
+        let vfs = WeVirtualFileSystem::mount(wall, tmp.0.join("core"));
+        assert_eq!(
+            vfs.read_bytes("alias.txt").unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

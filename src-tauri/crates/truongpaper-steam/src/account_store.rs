@@ -180,6 +180,7 @@ fn isolated_storage_roots() -> Vec<PathBuf> {
 /// skipped. Stale `truongpaper-tmp-*` crash leftovers from [`forget_in_file`] are
 /// swept on the scan (only ones older than an hour, so a concurrent update's temp
 /// file is never removed from under it).
+#[allow(dead_code)] // completeness-discarding view retained for tests/callers
 fn store_files(root: &Path) -> Vec<PathBuf> {
     store_files_scan(root).0
 }
@@ -212,14 +213,33 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
                 continue;
             }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            // Iteration errors (a dir entry that cannot be read) mark the scan
+            // incomplete instead of being silently flattened away.
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) => {
+                    complete = false;
+                    tracing::warn!(
+                        "skipping unreadable isolated storage entry in {}: {err}",
+                        dir.display()
+                    );
+                    continue;
+                }
+            };
             let Ok(kind) = entry.file_type() else {
                 complete = false;
                 continue;
             };
             let path = entry.path();
             let file_name = entry.file_name();
-            if file_name.to_string_lossy().contains("truongpaper-tmp") {
+            // Only regular `truongpaper-tmp-*` FILES are our crash leftovers:
+            // a directory or symlink merely carrying the substring is scanned
+            // normally, so it cannot conceal an `account.config` beneath it.
+            if kind.is_file()
+                && !kind.is_symlink()
+                && file_name.to_string_lossy().contains("truongpaper-tmp")
+            {
                 let stale = entry
                     .metadata()
                     .and_then(|m| m.modified())
@@ -236,6 +256,13 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
             let is_link = kind.is_symlink();
             let is_dir = kind.is_dir() || (is_link && path.is_dir());
             let is_file = kind.is_file() || (is_link && path.is_file());
+            if is_link && !is_dir && !is_file {
+                // Dangling symlink (target missing) or a link to something that
+                // is neither file nor dir — including a `symlink_metadata`
+                // failure: the scan cannot prove nothing hides behind it.
+                complete = false;
+                continue;
+            }
             if is_dir && depth >= 6 {
                 // Depth cap: a store below here would be missed — incomplete scan.
                 complete = false;
@@ -256,7 +283,11 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
                 } else {
                     stack.push((path, depth + 1));
                 }
-            } else if is_file && file_name == "account.config" {
+            } else if is_file
+                && file_name
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("account.config")
+            {
                 if is_link {
                     match (path.canonicalize(), &canonical_root) {
                         (Ok(canon_file), Some(canon_root))
@@ -434,7 +465,19 @@ fn forget(account: &str, remove: &[u64]) -> ForgetOutcome {
     }
     let mut outcome = ForgetOutcome::default();
     for root in isolated_storage_roots() {
-        for file in store_files(&root) {
+        // An incomplete scan of a root is a forget FAILURE for that root (its
+        // unscanned remainder may hold the token): record the root itself in
+        // `failed_stores` so fail-closed callers notice, instead of discarding
+        // the completeness flag and reporting a clean pass.
+        let (files, complete) = store_files_scan(&root);
+        if !complete {
+            tracing::warn!(
+                "incomplete isolated storage scan under {}: a store may remain",
+                root.display()
+            );
+            outcome.failed_stores.push(root.clone());
+        }
+        for file in files {
             match forget_in_file(&file, account, remove) {
                 Ok(true) => outcome.changed += 1,
                 Ok(false) => {}
@@ -470,13 +513,32 @@ pub fn forget_login_token_checked(account: &str) -> ForgetOutcome {
     forget(account, &[LOGIN_TOKENS])
 }
 
-/// Whether any DepotDownloader store still holds a login token for `account`. An unreadable or
-/// oversized store counts as present: [`forget_login_token`] cannot rewrite it either, and the
-/// caller must not proceed as if the token were gone. A Steam Guard data entry (field 5) for
-/// the account WITHOUT a field-4 token also counts as present: sign-out removes both, so a
-/// field-5-only leftover means the forget pass did not fully land (and the app's logout
-/// verification must not report clean). An incomplete directory scan likewise counts.
-pub fn has_login_token(account: &str) -> bool {
+/// Whether one parsed store holds a login-token entry (field [`LOGIN_TOKENS`])
+/// for `account`; with `include_guard`, a readable guard-data entry (field
+/// [`GUARD_DATA`]) also counts. A token/guard entry whose key cannot be read
+/// counts as present in BOTH modes (it may be this account's; that cannot be
+/// proven otherwise — scan incompleteness, fail-closed). A READABLE field-5
+/// guard entry alone never counts as a login token: [`forget_login_token`]
+/// deliberately leaves guard data behind, so the password-sign-in verification
+/// (token-only mode) must not refuse on it.
+fn store_has_login_entry(raw: &[u8], account: &str, include_guard: bool) -> bool {
+    let Some(parsed) = fields(raw) else {
+        return true;
+    };
+    parsed.iter().any(|f| {
+        let key = f.body.clone().and_then(|body| entry_key(&raw[body]));
+        match f.number {
+            LOGIN_TOKENS => key.is_none_or(|k| k.eq_ignore_ascii_case(account)),
+            GUARD_DATA => match key {
+                None => true,
+                Some(k) => include_guard && k.eq_ignore_ascii_case(account),
+            },
+            _ => false,
+        }
+    })
+}
+
+fn scan_has_login_entry(account: &str, include_guard: bool) -> bool {
     let account = account.trim();
     if account.is_empty() {
         return false;
@@ -487,9 +549,9 @@ pub fn has_login_token(account: &str) -> bool {
             return true;
         }
         for file in files {
-            // Fail closed per the contract above: ANY store we cannot read, inflate, or
-            // parse (including oversized) counts as still holding a token, because
-            // `forget_login_token` cannot rewrite it either.
+            // Fail closed: ANY store we cannot read, inflate, or parse
+            // (including oversized) counts as still holding an entry, because
+            // the forget passes cannot rewrite it either.
             let compressed = match read_store_bounded(&file) {
                 Ok(Some(bytes)) => bytes,
                 Ok(None) | Err(_) => return true,
@@ -497,25 +559,33 @@ pub fn has_login_token(account: &str) -> bool {
             let Some(raw) = inflate(&compressed) else {
                 return true;
             };
-            let Some(parsed) = fields(&raw) else {
-                return true;
-            };
-            if parsed.iter().any(|f| {
-                // A field-4/5 entry whose key cannot be read counts as present: it may
-                // well be this account's token/guard data, and whether it is cannot be
-                // proven. Field 5 (guard data) counts as present too — see fn docs.
-                (f.number == LOGIN_TOKENS || f.number == GUARD_DATA)
-                    && (f
-                        .body
-                        .clone()
-                        .and_then(|body| entry_key(&raw[body]))
-                        .is_none_or(|key| key.eq_ignore_ascii_case(account)))
-            }) {
+            if store_has_login_entry(&raw, account, include_guard) {
                 return true;
             }
         }
     }
     false
+}
+
+/// Whether any DepotDownloader store still holds a LOGIN TOKEN (field
+/// [`LOGIN_TOKENS`]) for `account` — the password-sign-in verification:
+/// after [`forget_login_token`] drops the token (guard data intentionally
+/// stays), a readable field-5 guard entry alone must NOT count, or every
+/// password sign-in for an account with guard data would be refused.
+/// Fail-closed cases still count: an unreadable/oversized/unparseable store,
+/// an incomplete directory scan, and any token (or guard) entry whose key
+/// cannot be read. Logout verification needs the guard-inclusive check
+/// ([`has_login_token_or_guard_data`]) because sign-out removes both fields.
+pub fn has_login_token(account: &str) -> bool {
+    scan_has_login_entry(account, false)
+}
+
+/// [`has_login_token`] plus guard data: whether any store still holds a login
+/// token OR a Steam Guard data entry for `account`. This is the sign-out
+/// verification (sign-out removes both fields, so a field-5 leftover means
+/// the forget pass did not fully land).
+pub fn has_login_token_or_guard_data(account: &str) -> bool {
+    scan_has_login_entry(account, true)
 }
 
 #[cfg(test)]
@@ -619,5 +689,45 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("truongpaper-tmp"))
             .collect();
         assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+    }
+
+    #[test]
+    fn guard_data_alone_is_not_a_login_token() {
+        // Token present: both modes report it.
+        assert!(store_has_login_entry(&store(), "ian_t", false));
+        assert!(store_has_login_entry(&store(), "ian_t", true));
+        // After forget_login_token (field 4 dropped, field 5 stays): the
+        // password-path token check is clean, the logout check is not.
+        let after = without_account(&store(), "ian_t", &[LOGIN_TOKENS]).unwrap();
+        assert!(!store_has_login_entry(&after, "ian_t", false));
+        assert!(store_has_login_entry(&after, "ian_t", true));
+        // Per-account: "other" keeps its own token, "nobody" has neither.
+        assert!(store_has_login_entry(&after, "other", false));
+        assert!(!store_has_login_entry(&after, "nobody", true));
+    }
+
+    #[test]
+    fn scan_tmp_gating_case_and_dangling_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // A DIRECTORY carrying the tmp substring is scanned, and the store
+        // name match is case-insensitive (Windows/macOS filesystems).
+        let tmp_dir = root.join("truongpaper-tmp-x");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let upper = tmp_dir.join("ACCOUNT.CONFIG");
+        std::fs::write(&upper, deflate(&store()).unwrap()).unwrap();
+        // A regular tmp FILE is skipped as a crash leftover.
+        std::fs::write(root.join("account.config.truongpaper-tmp1-2-3"), b"junk").unwrap();
+        let (found, complete) = store_files_scan(root);
+        assert!(complete);
+        assert_eq!(found, vec![upper]);
+
+        // A dangling symlink marks the scan incomplete.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+            let (_found, complete) = store_files_scan(root);
+            assert!(!complete);
+        }
     }
 }

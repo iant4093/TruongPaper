@@ -316,27 +316,86 @@ async fn lock_wallpaper_write_targets(
 /// held one may be held by another apply that is itself waiting for the held monitor
 /// (out-of-order acquisition). So when the target set grew, the known guards are dropped
 /// and the *full* union is re-acquired in sorted order (`lock_monitor_applies`); the
-/// caller adopts the returned guards (they cover `known` plus any newcomers). An apply
-/// that completed during the brief release is harmless: it installed before this
-/// re-acquisition finished, i.e. before the caller forwards its update, so the forward
-/// still lands on its runtime.
+/// caller adopts the returned guards (they cover `known` plus any newcomers). The returned
+/// flag is `true` when such a release-and-reacquire happened: during the brief release a
+/// concurrent writer for the same wallpaper can write a *newer* DB value and forward it
+/// before this caller forwards its own (older) one. Callers must therefore re-validate
+/// after a `true` return that the DB still holds *their* value before forwarding, and
+/// skip the forward when it does not (the newer writer owns it).
 async fn lock_new_wallpaper_write_targets(
     state: &AppState,
     wallpaper_id: &str,
     known: std::collections::BTreeSet<String>,
     known_guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
-) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+) -> (Vec<tokio::sync::OwnedMutexGuard<()>>, bool) {
     let mut targets = known;
     let mut guards = known_guards;
+    let mut reacquired = false;
     loop {
         let refreshed = wallpaper_write_targets(state, wallpaper_id);
         if refreshed.iter().all(|id| targets.contains(id)) {
-            return guards;
+            return (guards, reacquired);
         }
         targets.extend(refreshed);
         // Release everything and re-acquire the full union in sorted order (see above).
         drop(guards);
+        reacquired = true;
         guards = lock_monitor_applies(targets.iter().map(|s| s.as_str())).await;
+    }
+}
+
+/// The persisted `(user_paused, volume)` for one monitor: the per-monitor pause override
+/// or the global flag, and the stored volume when present and valid.
+fn persisted_pause_volume(state: &AppState, monitor_id: &str) -> (bool, Option<f32>) {
+    let conn = state.db.lock();
+    let pause = crate::controls::load_pause(&conn);
+    let paused = pause
+        .monitors
+        .get(monitor_id)
+        .copied()
+        .unwrap_or(pause.global);
+    let volume = crate::controls::load_monitor_volumes(&conn)
+        .get(monitor_id)
+        .copied()
+        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+    (paused, volume)
+}
+
+/// Seeds a not-yet-created (or generation-0) host entry for `monitor_id` — and, in span
+/// mode, for the routed span-source entry the install will land on — from the persisted
+/// pause/volume, so a runtime installed *before* any `monitors_list` call (e.g. a
+/// reconnected display restored runtime-first) inherits them instead of host defaults.
+/// The host creates entries with defaults (`user_paused` = global, volume 1.0) at first
+/// touch, so seeding must happen at install/creation time, not only in `monitors_list`.
+/// Entries that already carry an installed runtime (generation > 0) are left alone: their
+/// in-memory values are newer than any persisted snapshot.
+fn seed_persisted_pause_volume(state: &AppState, monitor_id: &str) {
+    let mut targets = vec![monitor_id.to_string()];
+    let routed = state.host.route_apply(monitor_id, true);
+    if routed != monitor_id {
+        targets.push(routed);
+    }
+    for id in targets {
+        if state.host.monitor(&id).is_some_and(|rt| rt.generation != 0) {
+            continue;
+        }
+        let (paused, _) = persisted_pause_volume(state, &id);
+        // Re-check right before the write: a runtime installed since the check above
+        // must not have its (newer) pause clobbered by these persisted values.
+        if state.host.monitor(&id).is_some_and(|rt| rt.generation != 0) {
+            continue;
+        }
+        state.host.set_user_paused(Some(&id), paused);
+        // At the second setter's time, re-read the persisted volume and re-check the
+        // generation: a concurrent pause/volume writer (persist-first, then host) may
+        // have landed between the two setters, and its fresh persisted value wins.
+        let (_, volume) = persisted_pause_volume(state, &id);
+        if let Some(volume) = volume {
+            if state.host.monitor(&id).is_some_and(|rt| rt.generation != 0) {
+                continue;
+            }
+            state.host.set_monitor_volume(&id, volume);
+        }
     }
 }
 
@@ -943,7 +1002,13 @@ fn directory_files_js(
         {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(install_dir.join(rel_path)) else {
+        let dir = install_dir.join(rel_path);
+        // A symlinked/junctioned folder inside the install dir must not be followed out
+        // of it: canonical containment is what authorizes enumerating the folder.
+        if !crate::commands::library::is_strictly_within(&dir, install_dir) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         let base = rel.trim_end_matches('/');
@@ -993,6 +1058,12 @@ async fn start_wallpaper_runtime(
     let props = effective_user_properties(&item.project_json, &item.user_properties);
     let host = &state.host;
     let activate = || -> Result<(), String> {
+        // Spawn-point gate: an apply that started before the updater shutdown began
+        // must not install a runtime (scene/webview/application) once it has. For
+        // Web/Video this runs inside wallpaper_webview::show's activation callback,
+        // whose failure path destroys the just-built window instead of showing it.
+        crate::commands::updater::ensure_not_updater_shutdown()?;
+        seed_persisted_pause_volume(state, monitor_id);
         db::set_monitor_source(&state.db.lock(), monitor_id, source)?;
         let (transition, secs) = transition_for(state, source);
         host.set_source(
@@ -1121,6 +1192,7 @@ async fn start_wallpaper_runtime(
             // since the trust check in `show_library_wallpaper`.
             let trusted = stored_application_fingerprint(state, wallpaper_id)
                 .ok_or_else(|| format!("Application wallpaper '{}' is not trusted", item.title))?;
+            crate::commands::updater::ensure_not_updater_shutdown()?;
             // Spawn first: a launch failure must not leave the monitor marked Application
             // with no process.
             let spawn_exe = exe.clone();
@@ -1141,6 +1213,15 @@ async fn start_wallpaper_runtime(
                 if file_identity_for_path(&spawn_exe)? != identity {
                     return Err(
                         "Application wallpaper executable changed since it was trusted".to_string(),
+                    );
+                }
+                // Last-moment spawn gate: the hash above runs for as long as the
+                // executable takes to read, plenty of time for the updater shutdown
+                // to begin after the arm-level check.
+                if crate::commands::updater::updater_shutdown_requested() {
+                    return Err(
+                        "TruongPaper is shutting down to install an update; please try again after it restarts"
+                            .to_string(),
                     );
                 }
                 truongpaper_platform::application::ApplicationWallpaperProcess::spawn(
@@ -1330,6 +1411,9 @@ pub(crate) fn set_photo_host_source(
     state: &AppState,
     monitor_id: &str,
 ) -> Result<WallpaperSource, String> {
+    // Creation-time seeding: the `set_source` below may be the first touch of this
+    // entry (runtime-first reconnect), and the host would create it with defaults.
+    seed_persisted_pause_volume(state, monitor_id);
     let (default_fit, _) = settings_modes(state);
     let source = {
         let conn = state.db.lock();
@@ -1539,6 +1623,7 @@ pub(crate) fn show_no_wallpaper(
     monitor_id: &str,
 ) -> Result<(), String> {
     let source = WallpaperSource::None;
+    seed_persisted_pause_volume(state, monitor_id);
     {
         let conn = state.db.lock();
         db::set_monitor_source(&conn, monitor_id, &source)?;
@@ -1576,6 +1661,9 @@ pub(crate) async fn apply_source(
     monitor_id: &str,
     source: &WallpaperSource,
 ) -> Result<(), String> {
+    // Seed a fresh host entry from the persisted pause/volume before any install
+    // path below creates it with host defaults (runtime-first reconnect).
+    seed_persisted_pause_volume(state, monitor_id);
     match source {
         WallpaperSource::PhotoApi => {
             {
@@ -1684,7 +1772,10 @@ pub async fn monitors_list(
             .get(&m.id)
             .copied()
             .unwrap_or(persisted_pause.global);
-        if recreated {
+        // Absent entries are seeded too: creating the generation-0 entry now (with the
+        // persisted values) keeps a later runtime-first install from shadowing them
+        // with host defaults.
+        if host_entry.is_none() || recreated {
             seeded.push((m.id.clone(), persisted_paused, persisted_volume));
         }
         let volume = if recreated {
@@ -1725,22 +1816,32 @@ pub async fn monitors_list(
             volume: Some(volume),
         });
     }
-    // Seed the recreated generation-0 entries collected above from their persisted values.
-    // Re-check right before each write that the entry is *still* generation 0: a runtime
-    // installed after the snapshot above must not have its (newer) pause/volume clobbered
-    // by these snapshot values. (No atomic check-and-set exists on the host, so the window
-    // is the gap between this check and the set — vastly smaller than the refresh-rate
-    // await that used to separate the persisted read from the seed.)
-    for (monitor_id, paused, volume) in seeded {
+    // Seed the recreated generation-0 (or absent) entries collected above from their
+    // persisted values. The host has no atomic check-and-set combining pause+volume,
+    // and a generation check alone does not stop a concurrent pause/volume writer:
+    // so before *each* setter, re-read the persisted values fresh (writers persist
+    // first, then host, so the fresh DB value is the newest intent) and re-check that
+    // the entry is still generation 0 / absent. A runtime installed after the snapshot
+    // (generation > 0) is never clobbered.
+    for (monitor_id, _paused_snapshot, _volume_snapshot) in seeded {
+        let (paused, _) = persisted_pause_volume(&state, &monitor_id);
         if state
             .host
             .monitor(&monitor_id)
-            .is_none_or(|rt| rt.generation != 0)
+            .is_some_and(|rt| rt.generation != 0)
         {
             continue;
         }
         state.host.set_user_paused(Some(&monitor_id), paused);
+        let (_, volume) = persisted_pause_volume(&state, &monitor_id);
         if let Some(volume) = volume {
+            if state
+                .host
+                .monitor(&monitor_id)
+                .is_some_and(|rt| rt.generation != 0)
+            {
+                continue;
+            }
             state.host.set_monitor_volume(&monitor_id, volume);
         }
     }
@@ -1800,8 +1901,23 @@ pub async fn monitor_update_property(
     // Re-snapshot after the DB write: an apply that registered between the first snapshot
     // and the write is locked now, before the update is forwarded below, so its install
     // cannot land after the forward with stale values.
-    _locks = lock_new_wallpaper_write_targets(&state, &wallpaper_id, known_targets, _locks).await;
+    let (locks, reacquired) =
+        lock_new_wallpaper_write_targets(&state, &wallpaper_id, known_targets, _locks).await;
+    _locks = locks;
     let key = prop_key.trim().to_string();
+    if reacquired {
+        // The lock set grew after our DB write, so the locks were released and
+        // re-acquired: a concurrent writer may have written (and forwarded) a newer
+        // value during that window. Forward ours only if the DB still holds it.
+        let still_ours = {
+            let conn = state.db.lock();
+            db::get_wallpaper(&conn, &wallpaper_id)?
+                .is_some_and(|row| row.user_properties().get(&key) == Some(&prop_value))
+        };
+        if !still_ours {
+            return Ok(());
+        }
+    }
     let scheme = key == crate::accent::SCHEME_COLOR_KEY;
     let mut changed = Map::new();
     changed.insert(key, prop_value);
@@ -1828,7 +1944,22 @@ pub async fn monitor_update_adjustments(
     }
     // As in `monitor_update_property`: wait out applies that registered during the write
     // before forwarding, so a stale install cannot overwrite this update afterwards.
-    _locks = lock_new_wallpaper_write_targets(&state, &wallpaper_id, known_targets, _locks).await;
+    let (locks, reacquired) =
+        lock_new_wallpaper_write_targets(&state, &wallpaper_id, known_targets, _locks).await;
+    _locks = locks;
+    if reacquired {
+        // Released and re-acquired after growth: forward only if the DB still holds
+        // our adjustments (a concurrent writer's newer value owns the forward).
+        let (default_fit, _) = settings_modes(&state);
+        let still_ours = {
+            let conn = state.db.lock();
+            db::get_wallpaper(&conn, &wallpaper_id)?
+                .is_some_and(|row| row.adjustments(default_fit) == adjustments)
+        };
+        if !still_ours {
+            return Ok(());
+        }
+    }
     let (_, transition) = settings_modes(&state);
     forward_adjustments(&state, &wallpaper_id, &adjustments, transition);
     Ok(())
@@ -1857,12 +1988,12 @@ pub(crate) fn apply_user_pause(
         validate_monitor_id(id)?;
         ensure_live_monitor(app, id)?;
     }
+    // Persist first (mirroring `monitor_set_volume`): if the write fails, the host
+    // keeps the old pause instead of diverging from the database until restart, and
+    // no host rollback is needed because the host was never touched.
+    crate::controls::persist_pause(&state.db.lock(), monitor_id.as_deref(), paused)
+        .map_err(|err| err.to_string())?;
     state.host.set_user_paused(monitor_id.as_deref(), paused);
-    if let Err(err) =
-        crate::controls::persist_pause(&state.db.lock(), monitor_id.as_deref(), paused)
-    {
-        tracing::warn!("cannot persist the pause state: {err}");
-    }
     let _ = app.emit(
         EVENT_PLAYBACK_PAUSE_CHANGED,
         PlaybackPauseChanged { monitor_id, paused },

@@ -153,7 +153,8 @@ fn linux_status_notifier_likely_present() -> bool {
 /// instead. The frontend transport is the `tray_is_reopenable` command
 /// (`commands/runtime.rs`, registered in `generate_handler!`/`build.rs`/capabilities);
 /// `WindowControls` hides on `true` and closes for real on an explicit `false`
-/// (a failed command falls back to hide, preserving dev/mock behaviour).
+/// (a failed command falls back to close — hide is only sound when reopenability
+/// is confirmed; the mock answers `true`, preserving dev/preview behaviour).
 static TRAY_REOPENABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// See [`TRAY_REOPENABLE`]: `true` only when closing/hiding Studio can be undone from

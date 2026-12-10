@@ -252,11 +252,15 @@ export function createMockBackend(
   schedule: (fn: () => void, ms: number) => void = (fn, ms) => void setTimeout(fn, ms)
 ): MockBackend {
   let photoSeq = 0;
+  /** Every photo id ever created here (the backend cache row survives eviction, so a
+   *  favorited-evicted id is "known but not downloaded", unlike a never-seen id). */
+  const knownPhotoIds = new Set<string>();
   const makePhoto = (overrides: Partial<PhotoItem> = {}): PhotoItem => {
     const [a, b, slug] = PHOTO_PALETTE[photoSeq % PHOTO_PALETTE.length];
     const portrait = photoSeq % 4 === 3;
     photoSeq += 1;
     const id = `demo-photo-${photoSeq.toString().padStart(4, '0')}`;
+    knownPhotoIds.add(id);
     return {
       id,
       albumSlug: slug,
@@ -375,12 +379,29 @@ export function createMockBackend(
   /** In-flight Workshop downloads by workshop id; cancelling stops their scheduled steps. */
   const activeDownloads = new Map<string, { cancelled: boolean }>();
   let steamAccount: string | null = null;
-  let cancelSteamLogin: (() => void) | null = null;
+  /** Rejecter for an in-flight QR sign-in (the backend rejects a cancelled/closed
+   *  sign-in with "Steam sign-in was cancelled.", it does not resolve it). */
+  let rejectQrLogin: ((error: Error) => void) | null = null;
   let finishSteamLogin: (() => void) | null = null;
   /** Rejecter for an in-flight credentials sign-in, so `steam_cancel_login` settles it
    *  instead of leaving its promise pending forever (the backend rejects with
    *  "Steam sign-in was cancelled."). */
   let cancelCredentialsLogin: ((error: Error) => void) | null = null;
+  /** Bumped on every login start and every settle (cancel/logout), so scheduled
+   *  QR/2FA/finish callbacks from a dead attempt never fire into a later one. */
+  let steamLoginGeneration = 0;
+  /** Settle every pending sign-in (QR and credentials) as cancelled, like the backend
+   *  task abort behind both `steam_cancel_login` and `steam_logout`. */
+  const settlePendingSteamLogins = () => {
+    steamLoginGeneration += 1;
+    const rejectQr = rejectQrLogin;
+    rejectQrLogin = null;
+    finishSteamLogin = null;
+    const rejectCredentials = cancelCredentialsLogin;
+    cancelCredentialsLogin = null;
+    rejectQr?.(new Error('Steam sign-in was cancelled.'));
+    rejectCredentials?.(new Error('Steam sign-in was cancelled.'));
+  };
   let monitors: MonitorInfo[] = [
     {
       monitorId: 'DISPLAY-1',
@@ -466,9 +487,13 @@ export function createMockBackend(
     return Math.max(perDay - downloadsToday, 3 - cached.size, 0);
   };
 
-  const refillQueue = () => {
+  const refillQueue = (overridesFor?: () => Partial<PhotoItem> | null) => {
     while (queue.length < 5 && downloadBudget() > 0) {
-      const p = makePhoto();
+      // A null override means the active filter matches nothing (e.g. Albums with no
+      // album enabled): the backend refill downloads nothing in that case either.
+      const overrides = overridesFor ? overridesFor() : {};
+      if (!overrides) break;
+      const p = makePhoto(overrides);
       queue = [...queue, p];
       cachedBytes += p.bytes;
       downloadsToday += 1;
@@ -515,8 +540,30 @@ export function createMockBackend(
     const displayedIds = new Set(
       Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
     );
-    if (queue.length === 0) refillQueue();
-    const queueIndex = queue.findIndex((p) => matchesPhotoFilter(p) && !displayedIds.has(p.id));
+    // Refill filtered, like the backend's refill-for-rotation: when no queued photo
+    // matches this monitor's filter (featured/albums/orientation), download matching
+    // ones instead of giving up — and generate them matching, not at random.
+    const filteredRefillOverrides = (): Partial<PhotoItem> | null => {
+      const overrides: Partial<PhotoItem> = {};
+      const featuredOnlyEffective = filterMode === 'featured' || (filterMode === 'albums' && featuredOnly);
+      if (featuredOnlyEffective) overrides.featured = true;
+      if (filterMode === 'albums') {
+        const enabledSlugs = savedAlbums.filter((a) => a.isEnabled).map((a) => a.albumSlug);
+        if (enabledSlugs.length === 0) return null;
+        overrides.albumSlug = enabledSlugs[0];
+        overrides.albumUrl = `https://iantruongphotography.com/album/${enabledSlugs[0]}`;
+      }
+      if (settings.skipMismatchedOrientation) {
+        overrides.width = monitor.isPortrait ? 4000 : 6000;
+        overrides.height = monitor.isPortrait ? 6000 : 4000;
+      }
+      return overrides;
+    };
+    let queueIndex = queue.findIndex((p) => matchesPhotoFilter(p) && !displayedIds.has(p.id));
+    if (queueIndex < 0) {
+      refillQueue(filteredRefillOverrides);
+      queueIndex = queue.findIndex((p) => matchesPhotoFilter(p) && !displayedIds.has(p.id));
+    }
     let next: PhotoItem | undefined;
     if (queueIndex >= 0) {
       next = queue[queueIndex];
@@ -605,6 +652,15 @@ export function createMockBackend(
     return w;
   };
 
+  /** The Rust `application_exe_for_db` gate: fingerprint/trust commands only work for
+   *  a library wallpaper whose type is `application`. */
+  const applicationWallpaperFor = (id: string): WallpaperItem => {
+    const w = wallpapers.find((x) => x.wallpaperId === id);
+    if (!w) throw new Error(`Wallpaper '${id}' is not in the library`);
+    if (w.type !== 'application') throw new Error(`Wallpaper '${id}' is not an Application wallpaper`);
+    return w;
+  };
+
   const playlistItemAllowed = (playlist: Playlist, item: Playlist['items'][number]): boolean =>
     playlist.mode === 'photos_only' ? item.kind !== 'workshop'
       : playlist.mode === 'workshop_only' ? item.kind === 'workshop'
@@ -628,6 +684,8 @@ export function createMockBackend(
     const source: WallpaperSource = { kind: 'playlist', playlistId: playlist.playlistId };
     if (item.kind === 'workshop') {
       const wallpaper = findWallpaper(item.wallpaperId);
+      // A Workshop item replaces the photo runtime: no photo is on screen any more.
+      currentByMonitor = { ...currentByMonitor, [monitorId]: null };
       monitors = monitors.map((m) => (m.monitorId === monitorId
         ? { ...m, activeSource: source, activeWallpaperId: item.wallpaperId } : m));
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: wallpaper, transitionUsed: settings.transitionType });
@@ -794,7 +852,18 @@ export function createMockBackend(
     // --- Photo API & Cache ---
     photo_get_status: () => photoStatus(),
     photo_fetch_public_catalog: () => catalog,
-    photo_rotate_next: (args) => rotate(String(args.monitorId ?? monitors[0].monitorId)),
+    photo_rotate_next: (args) => {
+      // No monitorId: rotate every live Photos-API monitor (backend
+      // `select_rotation_targets`); with none live it is an error, not monitors[0].
+      if (args.monitorId === undefined || args.monitorId === null) {
+        const targets = monitors.filter((m) => m.activeSource.kind === 'photo_api');
+        if (targets.length === 0) throw new Error('No monitor is showing the Photos API source');
+        let shown: PhotoItem | undefined;
+        for (const target of targets) shown = rotate(target.monitorId);
+        return shown;
+      }
+      return rotate(String(args.monitorId));
+    },
     photo_trigger_refill: () => {
       isRefilling = true;
       emitEvent('photo-queue://updated', photoStatus());
@@ -857,6 +926,14 @@ export function createMockBackend(
       const favorite = Boolean(args.favorite);
       const photo = favorites.get(id) ?? queue.find((p) => p.id === id) ??
         Object.values(currentByMonitor).find((p) => p?.id === id);
+      // Backend-style errors: a never-cached id fails loudly instead of silently
+      // updating zero rows, and favoriting requires the file present — an evicted
+      // (cache-cleared) or blacklisted photo is no longer downloaded, while
+      // UNfavoriting one stays allowed.
+      if (!photo && !knownPhotoIds.has(id)) throw new Error(`Photo '${id}' is not in the cache`);
+      if (favorite && (!photo || blacklistedIds.has(id))) {
+        throw new Error(`Photo '${id}' is not downloaded; cannot favorite it`);
+      }
       if (photo && favorite) favorites.set(id, { ...photo, isFavorite: true });
       else favorites.delete(id);
       updatePhoto(id, { isFavorite: favorite });
@@ -929,11 +1006,15 @@ export function createMockBackend(
       return null;
     },
     photo_set_cache_limit: (args) => {
-      // Backend clamps to the 100 MB–10 GB contract range (`clamp_max_cache_bytes`).
-      const bytes = Number(args.maxBytes);
-      const clamped = Number.isFinite(bytes)
-        ? Math.min(10 * 1024 * MB, Math.max(100 * MB, bytes))
-        : 100 * MB;
+      // Rust takes `max_bytes: u64`: a missing/non-finite/fractional/negative argument
+      // fails deserialization BEFORE any clamping (NaN/Infinity serialize to null), so
+      // reject it instead of silently mapping it to the 100 MB floor. Valid values
+      // clamp to the 100 MB–10 GB contract range (`clamp_max_cache_bytes`).
+      const bytes = args.maxBytes;
+      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || !Number.isInteger(bytes) || bytes < 0) {
+        throw new Error('photo_set_cache_limit: maxBytes must be a non-negative integer');
+      }
+      const clamped = Math.min(10 * 1024 * MB, Math.max(100 * MB, bytes));
       settings = { ...settings, maxPhotoCacheBytes: clamped };
       return null;
     },
@@ -984,6 +1065,9 @@ export function createMockBackend(
     steam_inspect_url: (args) => previewFor(parseWorkshopId(args.urlOrId)),
     steam_download_workshop_item: (args) => {
       const workshopId = parseWorkshopId(args.urlOrId);
+      // Backend `track_download`: a second download of the same id is rejected and the
+      // first download's record/steps stay exactly as they were.
+      if (activeDownloads.has(workshopId)) throw new Error('This wallpaper is already downloading.');
       const preview = previewFor(workshopId);
       const wallpaperId = `workshop:${workshopId}`;
       const record = { cancelled: false };
@@ -1024,17 +1108,23 @@ export function createMockBackend(
       return wallpaperId;
     },
     steam_login_qr: () => {
-      schedule(() => emitEvent('steam-auth://qr-matrix', { matrix: buildDemoQrMatrix() }), 400);
-      // Like DepotDownloader, wait until the phone approves (never in the preview) or a cancel.
-      return new Promise((resolve) => { cancelSteamLogin = () => resolve(null); });
+      const generation = ++steamLoginGeneration;
+      // Promise first (its executor runs synchronously and registers the rejecter), so
+      // an immediate scheduler still sees the pending sign-in when the QR step fires.
+      // Like DepotDownloader, wait until the phone approves (never in the preview) or a
+      // cancel/logout rejects the sign-in as cancelled.
+      const promise = new Promise<string>((_resolve, reject) => { rejectQrLogin = reject; });
+      schedule(() => {
+        if (generation === steamLoginGeneration && rejectQrLogin) {
+          emitEvent('steam-auth://qr-matrix', { matrix: buildDemoQrMatrix() });
+        }
+      }, 400);
+      return promise;
     },
     steam_login_credentials: (args) => {
       if (!args.username || !args.password) throw new Error('Steam username and password are required');
-      schedule(
-        () => emitEvent('steam-auth://need-2fa', { kind: 'totp', prompt: 'Enter the code from your Steam Mobile Authenticator' }),
-        300
-      );
-      return new Promise((resolve, reject) => {
+      const generation = ++steamLoginGeneration;
+      const promise = new Promise<string>((resolve, reject) => {
         finishSteamLogin = () => {
           cancelCredentialsLogin = null;
           steamAccount = String(args.username);
@@ -1042,6 +1132,15 @@ export function createMockBackend(
         };
         cancelCredentialsLogin = reject;
       });
+      schedule(
+        () => {
+          if (generation === steamLoginGeneration && cancelCredentialsLogin) {
+            emitEvent('steam-auth://need-2fa', { kind: 'totp', prompt: 'Enter the code from your Steam Mobile Authenticator' });
+          }
+        },
+        300
+      );
+      return promise;
     },
     steam_submit_2fa_code: (args) => {
       if (!/^[A-Za-z0-9]{4,10}$/.test(String(args.code ?? '').trim())) throw new Error('Invalid Steam Guard code');
@@ -1050,11 +1149,20 @@ export function createMockBackend(
       if (!finishSteamLogin) throw new Error('No Steam sign-in is waiting for a code');
       const finish = finishSteamLogin;
       finishSteamLogin = null;
-      cancelCredentialsLogin = null;
-      schedule(() => finish(), 200);
+      // `cancelCredentialsLogin` intentionally stays set until `finish` runs: a
+      // cancel/logout landing in the scheduled window must still reject the promise
+      // (the generation guard below then stops the account being resurrected).
+      const generation = steamLoginGeneration;
+      schedule(() => { if (generation === steamLoginGeneration) finish(); }, 200);
       return null;
     },
-    steam_logout: () => { steamAccount = null; return null; },
+    steam_logout: () => {
+      steamAccount = null;
+      // Sign-out aborts in-flight sign-ins too (backend `cancel_logins_inner` under the
+      // login gate): pending QR and credentials logins both reject as cancelled.
+      settlePendingSteamLogins();
+      return null;
+    },
     steam_cancel_download: (args) => {
       const workshopId = parseWorkshopId(args.urlOrId);
       const record = activeDownloads.get(workshopId);
@@ -1092,14 +1200,9 @@ export function createMockBackend(
       return null;
     },
     steam_cancel_login: () => {
-      cancelSteamLogin?.();
-      cancelSteamLogin = null;
-      finishSteamLogin = null;
-      // Settle a credentials sign-in too (backend rejects it as cancelled), or its
-      // promise would pend forever after the login window closed.
-      const cancelCredentials = cancelCredentialsLogin;
-      cancelCredentialsLogin = null;
-      cancelCredentials?.(new Error('Steam sign-in was cancelled.'));
+      // Settle QR and credentials sign-ins alike (the backend rejects both as
+      // cancelled), or their promises would pend forever after the window closed.
+      settlePendingSteamLogins();
       return null;
     },
     steam_account: () => steamAccount,
@@ -1205,6 +1308,8 @@ export function createMockBackend(
         if (target.type === 'application' && !trustedApplications.has(target.wallpaperId)) {
           throw new Error(`Application wallpaper '${target.title}' has not been trusted to run its program yet`);
         }
+        // A direct Workshop apply replaces the photo runtime on this display.
+        currentByMonitor = { ...currentByMonitor, [monitorId]: null };
         monitors = monitors.map((m) => m.monitorId === monitorId
           ? { ...m, activeSource: source, activeWallpaperId: source.wallpaperId } : m);
         playlistIndexByMonitor.delete(monitorId);
@@ -1227,11 +1332,23 @@ export function createMockBackend(
         return null;
       }
       // photo_api shows the current photo; none shows no wallpaper (currentItem null,
-      // never a stale photo misresolved as the item for a playlist/none apply).
-      const item = source.kind === 'photo_api' ? currentByMonitor[monitorId] ?? null : null;
+      // never a stale photo misresolved as the item for a playlist/none apply) — and a
+      // none apply clears the on-screen photo for this display outright.
+      if (source.kind === 'none') currentByMonitor = { ...currentByMonitor, [monitorId]: null };
       monitors = monitors.map((m) => m.monitorId === monitorId
         ? { ...m, activeSource: source, activeWallpaperId: null } : m);
       playlistIndexByMonitor.delete(monitorId);
+      // Backend `show_photo`: with no photo currently assigned (e.g. restored after a
+      // Workshop/none apply cleared it), a photo_api apply draws one instead of
+      // leaving the display empty.
+      if (source.kind === 'photo_api' && !currentByMonitor[monitorId]) {
+        try {
+          rotate(monitorId, true);
+          emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+          return null;
+        } catch { /* no photo available yet: fall through to the empty change */ }
+      }
+      const item = source.kind === 'photo_api' ? currentByMonitor[monitorId] ?? null : null;
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: item, transitionUsed: settings.transitionType });
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       return null;
@@ -1453,12 +1570,14 @@ export function createMockBackend(
       return trustedApplications.has(id);
     },
     application_fingerprint: (args) => {
-      // An explicitly blank id is invalid; a missing one (generic preview sample
-      // calls) still returns the deterministic preview fingerprint.
+      // An explicitly blank id is invalid; otherwise the Rust library/type gate
+      // applies (scene and unknown wallpapers error instead of fingerprinting).
       if (args.wallpaperId !== undefined && !String(args.wallpaperId).trim()) {
         throw new Error('Invalid wallpaper id');
       }
-      return mockFingerprint(String(args.wallpaperId ?? ''));
+      const id = String(args.wallpaperId ?? '');
+      applicationWallpaperFor(id);
+      return mockFingerprint(id);
     },
     application_set_trusted: (args) => {
       const id = String(args.wallpaperId ?? '');
@@ -1468,7 +1587,14 @@ export function createMockBackend(
       // closed exactly like a mismatched one, never silently trusted.
       const expected = typeof args.expectedFingerprint === 'string' ? args.expectedFingerprint.trim() : '';
       if (!expected) throw new Error('Missing expected executable fingerprint');
-      if (expected !== mockFingerprint(id)) {
+      // Same exe lookup as the fingerprint command, after the blank checks.
+      const wallpaper = applicationWallpaperFor(id);
+      const hex = mockFingerprint(id);
+      const exePath = wallpaper.projectJson.file
+        ? `${wallpaper.installDir}/${wallpaper.projectJson.file}`
+        : wallpaper.installDir;
+      const fullForm = `${exePath}|sha256:${hex}`;
+      if (expected !== hex && expected !== fullForm) {
         throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
       }
       trustedApplications.add(id);

@@ -162,21 +162,26 @@ pub fn choose_and_migrate(
         if new_has_db {
             // Database already in place, rewrite still pending: move any leftover entries
             // and report the old folder again so the caller re-runs the idempotent rewrite.
-            // If the leftover move failed, stay on the old folder *without* the rewrite
-            // (like the branch above): flipping stored paths to the new folder while
-            // entries are still stranded in the old one would point the library at files
-            // that never moved. The marker stays, so the next launch retries the move.
+            // If the leftover move failed, stay on the *new* folder without the rewrite:
+            // the database commit point has already passed (the real DB is in the new
+            // folder), so returning the old folder would open it DB-less — the app would
+            // create a fresh empty database there and strand the real one in the new
+            // folder, and every launch would repeat the failure. On the new folder the
+            // stored paths stay untouched (pointing at the old folder, where the failed
+            // move rolled its leftovers back to), and the marker stays so the next launch
+            // retries the move and then the rewrite.
             return match move_contents(&marker_old, new_dir, db_name) {
                 Ok(()) => (new_dir.to_path_buf(), Some(marker_old)),
                 Err(err) => {
                     tracing::warn!(
                         "moving leftover app data from {} to {} failed: {err}; using the \
-                         old folder for this launch, the migration marker is kept so the \
-                         move is retried on the next launch",
+                         new folder (which holds the database) for this launch without \
+                         the path rewrite, the migration marker is kept so the move is \
+                         retried on the next launch",
                         marker_old.display(),
                         new_dir.display()
                     );
-                    (marker_old, None)
+                    (new_dir.to_path_buf(), None)
                 }
             };
         }
@@ -584,6 +589,41 @@ mod tests {
         let (dir, moved) = choose_and_migrate(&old, &new, "truongpaper.db");
         assert_eq!(dir, new);
         assert_eq!(moved.as_deref(), Some(old.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_leftover_move_with_the_database_in_new_stays_on_new() {
+        let root = temp("leftover-fails");
+        let (old, new) = (root.join("Roaming"), root.join("Local"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        // Database commit already happened (DB in new, marker still pending), a
+        // leftover sidecar remains in old, and its move fails: the new folder already
+        // has a same-named sidecar, which the move must never overwrite.
+        wal_db(&new.join("truongpaper.db"));
+        std::fs::write(new.join("truongpaper.db.bak"), "new bak").unwrap();
+        std::fs::write(old.join("truongpaper.db.bak"), "old bak").unwrap();
+        std::fs::write(old.join("a.txt"), "a").unwrap();
+        write_marker(&new, &old).unwrap();
+
+        let (dir, moved) = choose_and_migrate(&old, &new, "truongpaper.db");
+        // The launch must use the new folder (which holds the real database) without
+        // the path rewrite — returning old would create a fresh empty DB there.
+        assert_eq!(dir, new);
+        assert_eq!(moved, None);
+        assert!(
+            new.join("truongpaper.db").is_file(),
+            "real database stays in new"
+        );
+        assert!(
+            read_marker_old(&new).is_some(),
+            "marker kept so the next launch retries"
+        );
+        assert!(
+            old.join("a.txt").is_file(),
+            "failed move rolled its entries back"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

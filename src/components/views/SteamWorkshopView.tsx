@@ -12,6 +12,7 @@ import { WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
 import type { WallpaperItem } from '../../types/ipc';
 import { SectionTitle, SegmentedControl, ViewHeader } from '../ui';
+import { isWindowsPlatform } from '../WindowControls';
 import { ensureApplicationTrusted } from '../applicationTrust';
 
 export type WorkshopFilter =
@@ -92,19 +93,49 @@ export const SteamStatusLine: React.FC = () => {
   );
 };
 
-const DownloadsList: React.FC = () => {
+/** Retries in flight, module-level (like Settings' busy registry): this list
+ *  unmounts when the user leaves the Workshop tab, and a view-local set would
+ *  forget a still-running retry — re-enabling its button mid-flight on return. */
+const retryingDownloadsRegistry = new Set<string>();
+
+const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFocus }) => {
   const downloadsById = useAppStore((s) => s.downloadsById);
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
   const dismissDownload = useAppStore((s) => s.dismissDownload);
   const cancelWorkshopDownload = useAppStore((s) => s.cancelWorkshopDownload);
   const [cancelling, setCancelling] = useState<Set<string>>(new Set());
-  const [retrying, setRetrying] = useState<Set<string>>(new Set());
+  const [retrying, setRetrying] = useState<Set<string>>(() => new Set(retryingDownloadsRegistry));
+  // Recovery callback via ref so download-state effects don't churn on identity.
+  const recoverRef = useRef(onRecoverFocus);
+  recoverRef.current = onRecoverFocus;
+  // Dismiss/Cancel/Retry unmount or disable their focused button: when focus is
+  // lost to <body> on settle, mirror the Library and land on the search box.
+  const recoverFocus = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) {
+        if (recoverRef.current) recoverRef.current();
+        else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
+      }
+    });
+  }, []);
   // A finished or cancelled card forgets its "Cancelling…" mark, so a new download starts clean.
   useEffect(() => {
     setCancelling((set) => {
       const kept = [...set].filter((id) => downloadsById[id]?.state === 'downloading');
       return kept.length === set.size ? set : new Set(kept);
     });
+  }, [downloadsById]);
+  // A download state flip swaps Cancel for Retry/Dismiss (or removes the card):
+  // recover focus lost to <body> the same way the Library does.
+  const prevDownloadsRef = useRef<Record<string, (typeof downloadsById)[string]>>({});
+  useEffect(() => {
+    const prev = prevDownloadsRef.current;
+    const changed = Object.keys(prev).some((id) => !downloadsById[id] || downloadsById[id].state !== prev[id].state);
+    prevDownloadsRef.current = downloadsById;
+    if (changed && document.activeElement === document.body) {
+      if (recoverRef.current) recoverRef.current();
+      else document.querySelector<HTMLInputElement>('[aria-label="Search Workshop library"]')?.focus();
+    }
   }, [downloadsById]);
   const active = Object.values(downloadsById).filter((d) => d.state !== 'completed');
   const cancel = (workshopId: string) => {
@@ -115,8 +146,13 @@ const DownloadsList: React.FC = () => {
         if (found) return;
         clear();
         toast.info('That download is not running yet. Try again in a moment.');
+        recoverFocus();
       })
-      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); });
+      .catch((e) => { clear(); toast.error(e, 'Could not cancel the download'); recoverFocus(); });
+  };
+  const dismiss = (workshopId: string) => {
+    dismissDownload(workshopId);
+    recoverFocus();
   };
   if (active.length === 0) return null;
   return (
@@ -133,15 +169,20 @@ const DownloadsList: React.FC = () => {
               <div className="download-error">{d.error}</div>
               <div className="download-actions">
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-busy={retrying.has(d.workshopId)} onClick={() => {
-                  if (retrying.has(d.workshopId)) return;
+                  if (retryingDownloadsRegistry.has(d.workshopId)) return;
+                  retryingDownloadsRegistry.add(d.workshopId);
                   setRetrying((set) => new Set(set).add(d.workshopId));
                   // Keep the failed card until the retry makes progress (or fails again):
                   // the store replaces it with the downloading state on the first progress event.
                   downloadWorkshopItem(d.workshopId)
                     .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
-                    .finally(() => setRetrying((set) => { const next = new Set(set); next.delete(d.workshopId); return next; }));
+                    .finally(() => {
+                      retryingDownloadsRegistry.delete(d.workshopId);
+                      setRetrying((set) => { const next = new Set(set); next.delete(d.workshopId); return next; });
+                      recoverFocus();
+                    });
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
-                <button type="button" className="button" disabled={retrying.has(d.workshopId)} onClick={() => dismissDownload(d.workshopId)}>Dismiss</button>
+                <button type="button" className="button" disabled={retrying.has(d.workshopId)} onClick={() => dismiss(d.workshopId)}>Dismiss</button>
               </div>
             </>
           ) : (
@@ -160,6 +201,8 @@ const DownloadsList: React.FC = () => {
 
 const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () => void; active?: boolean }> = ({ onBrowse, onOpenDetails, active = true }) => {
   const wallpapers = useAppStore((s) => s.wallpapers);
+  const loaded = useAppStore((s) => s.loaded);
+  const loadFailed = useAppStore((s) => s.loadFailed);
   const selectedMonitorId = useAppStore((s) => s.selectedMonitorId);
   const monitors = useAppStore((s) => s.monitors);
   const selectWallpaper = useAppStore((s) => s.selectWallpaper);
@@ -216,7 +259,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   return (
     <div>
       <div className="workshop-installed-summary">{workshopCount} {workshopCount === 1 ? 'wallpaper' : 'wallpapers'}</div>
-      <DownloadsList />
+      <DownloadsList onRecoverFocus={() => searchRef.current?.focus()} />
       <div className="library-filters">
         <SegmentedControl label="Workshop filter" value={filter} options={FILTERS} onChange={setFilter} />
       </div>
@@ -234,16 +277,21 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
         renderItem={(w, cell) => (
           <WallpaperCard id={w.wallpaperId} title={w.title} preview={wallpaperPreviewSrc(w)}
-            kind={WALLPAPER_TYPE_LABEL[w.type]} badge={isLocalSteamItem(w) ? 'Steam app' : w.windowsOnly ? 'Windows only' : undefined}
+            kind={WALLPAPER_TYPE_LABEL[w.type]} badge={w.windowsOnly && !isWindowsPlatform() ? 'Windows only' : isLocalSteamItem(w) ? 'Steam app' : w.windowsOnly ? 'Windows only' : undefined}
             audioReactive={w.audioReactive}
             active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === w.wallpaperId}
             applying={applyingId === w.wallpaperId}
             favorite={!!w.isFavorite} canApply={!!activeMonitorId && (applyingId === null || applyingId === w.wallpaperId)} tabIndex={cell.tabIndex}
             onApply={apply} onDetails={details} onFavorite={favorite} />
         )} />
-      {items.length === 0 && (
-        <div className="empty-state" role="status">
-          {workshopCount === 0 ? 'No Workshop wallpapers installed yet.' : 'No installed wallpapers match.'}
+      {items.length === 0 && !loaded && !loadFailed && (
+        <div className="view-loading" role="status">Loading…</div>
+      )}
+      {items.length === 0 && (loaded || loadFailed) && (
+        <div className="empty-state" role="alert">
+          {loadFailed
+            ? 'Could not load your installed wallpapers.'
+            : workshopCount === 0 ? 'No Workshop wallpapers installed yet.' : 'No installed wallpapers match.'}
           <div className="empty-actions">
             <button type="button" className="button button-primary" onClick={onBrowse}>Browse Discover</button>
           </div>

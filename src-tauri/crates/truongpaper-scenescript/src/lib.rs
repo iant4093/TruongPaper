@@ -335,6 +335,51 @@ globalThis.__WEColor = {
         value: (tk) => { if (tk === __tk) { curSlot = undefined; lastSlot = undefined; } },
         writable: false, configurable: false, enumerable: false,
     });
+    // Creator stamp for promise continuations: QuickJS jobs carry no owner, so a
+    // continuation queued by script A could otherwise hang a later drain blamed on
+    // whoever ran last. `then`/`queueMicrotask` wrappers capture the slot running at
+    // QUEUE time and restore it around the callback; the stamp is also recorded in
+    // `drainStamp` so the host drain can strike the creator even though the interrupted
+    // callback's `finally` restores the outer slot on the way out. (Async/await uses
+    // internal promise machinery and stays unstamped: those hangs keep the neutral
+    // restored-attribution handling in the host drain.) Timer wrappers stamp `curSlot`
+    // the same way at `setTimeout` time.
+    let drainStamp = undefined;
+    Object.defineProperty(globalThis, '__drainStamp', {
+        get() { return drainStamp; },
+        set() {},
+        configurable: false,
+        enumerable: false,
+    });
+    Object.defineProperty(globalThis, '__clearDrainStamp', {
+        value: (tk) => { if (tk === __tk) drainStamp = undefined; },
+        writable: false, configurable: false, enumerable: false,
+    });
+    const stampContinuation = (cb) => {
+        if (typeof cb !== 'function') return cb;
+        const stamped = curSlot;
+        if (stamped === undefined) return cb;
+        return function (...args) {
+            const outer = curSlot;
+            drainStamp = stamped;
+            setCurSlot(stamped);
+            try { return cb.apply(this, args); }
+            finally { curSlot = outer; }
+        };
+    };
+    if (typeof Promise !== 'undefined' && Promise.prototype) {
+        const origThen = Promise.prototype.then;
+        Object.defineProperty(Promise.prototype, 'then', {
+            value: function (onFulfilled, onRejected) {
+                return origThen.call(this, stampContinuation(onFulfilled), stampContinuation(onRejected));
+            },
+            writable: false, configurable: false,
+        });
+    }
+    if (typeof globalThis.queueMicrotask === 'function') {
+        const origQueueMicrotask = globalThis.queueMicrotask;
+        globalThis.queueMicrotask = (cb) => origQueueMicrotask.call(globalThis, stampContinuation(cb));
+    }
     // Descriptor-safe slot property read (no getters/Proxy traps): used wherever the
     // host touches script-visible slot objects before attribution is established.
     const ownSlot = (o, k) => {
@@ -593,6 +638,16 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // Tombstones that do not depend on mutating script-visible slot objects (a script
     // can freeze its slot): membership here is authoritative for skipping handlers.
     const disabledSet = new Set();
+    // Slot values live in this closure-private map, the authoritative store for
+    // `currentValue`: the slot objects' `currentValue` descriptor is locked
+    // non-writable/non-configurable at registration, so a script reaching the slot
+    // through `__scripts` cannot spoof another slot's value. Host writes go through
+    // the token-guarded setter below (registration/`set_slot_value`/`__step`).
+    const slotValues = new Map();
+    Object.defineProperty(g, '__setSlotValueInternal', {
+        value: (tk, k, v) => { if (tk === __tk && typeof k === 'string') slotValues.set(k, v); },
+        writable: false, configurable: false, enumerable: false,
+    });
     // Token-guarded tombstone predicate for the timers IIFE's `__callAll` (which is
     // defined in an earlier closure and cannot see `disabledSet` directly).
     Object.defineProperty(g, '__isDisabled', {
@@ -722,11 +777,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // script installed on its layer object is bypassed instead of invoked by the host sync.
     const setField = (l, key, value) =>
         Object.defineProperty(l, key, { value, writable: true, configurable: true, enumerable: true });
-    // Slot `currentValue` is locked non-configurable at registration (scripts cannot
-    // replace it); the host's own writes therefore define it without touching the
-    // configurable attribute.
-    const setSlotValueField = (s, value) =>
-        Object.defineProperty(s, 'currentValue', { value, writable: true, configurable: false, enumerable: true });
+    // Slot `currentValue` is locked non-writable/non-configurable at registration
+    // (scripts cannot replace or assign it at all); the authoritative value lives in
+    // the closure-private `slotValues` map. This write updates the map and mirrors
+    // into the slot object best-effort (the mirror defineProperty fails on the locked
+    // descriptor and is ignored); readers use the map when an entry exists.
+    const setSlotValueField = (k, s, value) => {
+        slotValues.set(k, value);
+        try {
+            Object.defineProperty(s, 'currentValue', { value, writable: false, configurable: false, enumerable: true });
+        } catch {}
+    };
+    const slotCurrentValue = (k, s) => slotValues.has(k) ? slotValues.get(k) : own(s, 'currentValue');
     // Cursor vector repair: mutate the existing field object in place when possible, but
     // if a script froze it or made a component non-configurable, REPLACE the whole field
     // object on the host input object instead of wedging the frame forever. `coords` is a
@@ -743,14 +805,16 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             Object.defineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
         }
     };
-    g.__sync = function (tk, nums, strs) {
+    g.__sync = function (tk, nums, strs, keys) {
         if (tk !== __tk) return;
-        // Resolve owners via the slot registry BEFORE touching any layer entry
-        // (descriptor-safe reads only): a script-replaced layer object (getter/Proxy)
-        // must be attributed to its owner, and accessor/ghost entries are skipped
-        // untouched instead of being invoked through a plain property fetch.
+        // Resolve owners via Rust's registered-slot snapshot (`keys`) BEFORE touching
+        // any layer entry (descriptor-safe reads only): a script-replaced layer object
+        // (getter/Proxy) must be attributed to its owner, and accessor/ghost entries
+        // are skipped untouched instead of being invoked through a plain property
+        // fetch. Never enumerate live `__scripts` here: ghost slots a script added
+        // there must not absorb blame or redirect attribution.
         const owners = new Map();
-        const slotKeys = Object.keys(g.__scripts || {});
+        const slotKeys = keys || [];
         for (const sk of slotKeys) {
             const slot = own(g.__scripts, sk);
             const tl = slot ? own(slot, 'thisLayer') : undefined;
@@ -907,24 +971,24 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 const exports = own(slot, 'exports');
                 const updateFn = exports ? own(exports, 'update') : undefined;
                 if (typeof updateFn === 'function') {
-                    const next = updateFn.call(exports, own(slot, 'currentValue'));
-                    if (next !== undefined) setSlotValueField(slot, next);
+                    const next = updateFn.call(exports, slotCurrentValue(k, slot));
+                    if (next !== undefined) setSlotValueField(k, slot, next);
                     // A text script may write `thisLayer.text` and return nothing (common clock
                     // scripts). The layer's text is then the property's value; keeping the old
                     // value would put the placeholder ("clock") back over the time.
                     else if (k.endsWith('/text')) {
                         const tl = own(slot, 'thisLayer');
                         const tx = tl ? own(tl, 'text') : undefined;
-                        if (typeof tx === 'string') setSlotValueField(slot, tx);
+                        if (typeof tx === 'string') setSlotValueField(k, slot, tx);
                     }
                     ERR.delete(k);
                 }
-                str = String(own(slot, 'currentValue'));
+                str = String(slotCurrentValue(k, slot));
             } catch (err) {
                 noteErr(k, err);
                 // Keep the slot's last committed value visible (a throwing update does not
                 // retract it); if even that cannot be stringified, keep the last sent text.
-                try { str = String(own(slot, 'currentValue')); }
+                try { str = String(slotCurrentValue(k, slot)); }
                 catch { str = LAST.get(k) || ''; }
             }
             // Committed at the end of the frame: see __resetDiff.
@@ -1019,11 +1083,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__resetDiff', '__callAll', '__fireTimers', '__step', '__collectLayers',
         '__disable', '__reenable', '__timersOffAdd', '__setCurSlot', '__setLimits',
         '__hasHandler', '__cursor', '__sync', '__register', '__isDisabled',
-        '__noteHostLayer', '__clearLastSlot']);
+        '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp']);
     for (const n of [
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
         '__disable', '__reenable', '__timersOffAdd', '__setCurSlot', '__setLimits', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
-        '__isDisabled', '__noteHostLayer', '__clearLastSlot',
+        '__isDisabled', '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
         const d = Object.getOwnPropertyDescriptor(g, n);
         if (d) Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
@@ -1825,15 +1889,40 @@ impl SceneScriptEngine {
                         restored_for_drain = true;
                     }
                 }
+                // Clear any stamp from an earlier drain: a stamp recorded during THIS
+                // drain (by a `then`/`queueMicrotask`-wrapped continuation, stamped
+                // with its creator slot at queue time) is what attributes a hang.
+                let _ = eval_js::<()>(
+                    &ctx,
+                    format!("globalThis.__clearDrainStamp({});", js_str(token)),
+                );
                 if Self::drain_jobs(&ctx, until) {
                     // Backoff: a hanging continuation stays queued and would burn the
                     // whole remaining budget again on the very next host call. Skip
                     // draining entirely until the retry instant (jobs are picked up
-                    // then); this overrun itself stays neutral when attribution was
-                    // restored (see below), so no slot is struck for an untrackable job.
+                    // then). Keep the backoff either way; attribution differs: a
+                    // stamped continuation (creator slot recorded at queue time)
+                    // strikes its creator below, while an unstamped hang (async/
+                    // await internals) stays neutral when attribution was restored
+                    // above, so no slot is struck for an untrackable job.
                     self.drain_skip_until
                         .set(Instant::now() + DRAIN_RETRY_BACKOFF);
-                    if restored_for_drain {
+                    let stamped = eval_js::<Option<String>>(&ctx, "globalThis.__drainStamp")
+                        .ok()
+                        .flatten();
+                    if let Some(stamped) = stamped {
+                        // Leave the creator current so `blamed_slot` strikes it (the
+                        // interrupted wrapper's `finally` restored the outer slot,
+                        // but `__drainStamp` still names the creator).
+                        let _ = eval_js::<()>(
+                            &ctx,
+                            format!(
+                                "globalThis.__setCurSlot({}, {});",
+                                js_str(token),
+                                js_str(&stamped)
+                            ),
+                        );
+                    } else if restored_for_drain {
                         // The queued job's owning slot is not trackable (QuickJS jobs
                         // carry no creator stamp), so blaming the last-running slot for
                         // a drained hang would strike an arbitrary script. Clear both
@@ -2089,9 +2178,13 @@ impl SceneScriptEngine {
         }
         let (nums, strs) = pack_layers(states);
         let token = self.host_token.clone();
+        // Owner resolution inside `__sync` uses Rust's registered-slot snapshot,
+        // never a live enumeration of `__scripts` (ghost entries must not absorb
+        // blame for a script-replaced layer object).
+        let keys = self.registered_slot_keys();
         self.guarded(self.frame_budget.get(), |ctx| {
             let f: Function = ctx.globals().get("__sync").map_err(|e| js_err(ctx, e))?;
-            f.call::<_, ()>((token, nums, strs))
+            f.call::<_, ()>((token, nums, strs, keys))
                 .map_err(|e| js_err(ctx, e))
         })
     }
@@ -2197,17 +2290,21 @@ impl SceneScriptEngine {
                             if (r !== undefined) val = r;
                         }}
                         // Slot fields are locked non-configurable/non-writable after
-                        // registration (only `currentValue` stays host-writable, via
-                        // defineProperty on its value): a script reaching the slot through
-                        // `__scripts` cannot swap `exports`/`thisLayer`/`scriptProperties`
-                        // to redirect host dispatch or blame. The `__scripts` registry
-                        // entry itself stays host-managed (configurable) so re-registration
-                        // can replace the whole locked slot object atomically.
+                        // registration — including `currentValue`: a script reaching the
+                        // slot through `__scripts` cannot swap `exports`/`thisLayer`/
+                        // `scriptProperties` to redirect host dispatch or blame, nor
+                        // assign another slot's `currentValue`. The authoritative value
+                        // lives in the runtime's closure-private map (seeded below via
+                        // the token-guarded internal setter); host writes (`__step`
+                        // returns, `set_slot_value`) update that map, not this locked
+                        // descriptor. The `__scripts` registry entry itself stays
+                        // host-managed (configurable) so re-registration can replace
+                        // the whole locked slot object atomically.
                         const __slotObj = {{}};
                         Object.defineProperties(__slotObj, {{
                             exports: {{ value: exports, writable: false, configurable: false, enumerable: true }},
                             thisLayer: {{ value: cur.thisLayer, writable: false, configurable: false, enumerable: true }},
-                            currentValue: {{ value: val, writable: true, configurable: false, enumerable: true }},
+                            currentValue: {{ value: val, writable: false, configurable: false, enumerable: true }},
                             scriptProperties: {{ value: cur.store, writable: false, configurable: false, enumerable: true }},
                         }});
                         // Stringify BEFORE inserting/mutating the slot: a throwing
@@ -2215,6 +2312,7 @@ impl SceneScriptEngine {
                         // slot behind with no Rust registration behind it.
                         const __strVal = String(val);
                         Object.defineProperty(globalThis.__scripts, {slot_key}, {{ value: __slotObj, writable: true, configurable: true, enumerable: true }});
+                        globalThis.__setSlotValueInternal({token}, {slot_key}, val);
                         globalThis.__reenable({token}, {slot_key});
                         globalThis.__setCurSlot({token}, undefined);
                         return __strVal;
@@ -2329,9 +2427,10 @@ impl SceneScriptEngine {
         self.write_slot_value(slot_key, if value { "true" } else { "false" })
     }
 
-    /// Shared slot-value write: descriptor-safe `defineProperty` (never plain assignment,
-    /// which a script-installed setter could intercept) under this slot's attribution, so
-    /// a hang/throw while touching the slot strikes it via the usual breaker paths.
+    /// Shared slot-value write: descriptor-safe fetch of the slot (never plain
+    /// assignment, which a script-installed setter could intercept) plus the
+    /// token-guarded internal-map setter, under this slot's attribution, so a
+    /// hang/throw while touching the slot strikes it via the usual breaker paths.
     fn write_slot_value(&self, slot_key: &str, expr: &str) -> anyhow::Result<()> {
         let token = self.token_js();
         let started = Instant::now();
@@ -2346,7 +2445,9 @@ impl SceneScriptEngine {
                             const d = Object.getOwnPropertyDescriptor(globalThis.__scripts, slotKey);
                             const s = d !== undefined && 'value' in d ? d.value : undefined;
                             if (!s) return;
-                            Object.defineProperty(s, 'currentValue', {{ value: {expr}, writable: true, configurable: false, enumerable: true }});
+                            // `currentValue` is locked non-writable on the slot object;
+                            // the authoritative store is the runtime's internal map.
+                            globalThis.__setSlotValueInternal({token}, slotKey, {expr});
                         }} finally {{
                             __setCurSlot({token}, undefined);
                         }}
@@ -3513,6 +3614,56 @@ mod tests {
         assert_eq!(step(&e)["s"], "string:123");
         e.set_slot_bool("s", true).unwrap();
         assert_eq!(step(&e)["s"], "boolean:true");
+    }
+
+    #[test]
+    fn slot_current_value_cannot_be_spoofed_through_scripts_registry() {
+        let e = engine();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { \
+                 try { __scripts['s'].currentValue = 999; } catch {} \
+                 try { Object.defineProperty(__scripts['s'], 'currentValue', { value: 888, configurable: true }); } catch {} \
+                 try { Object.defineProperty(__scripts['s'], 'thisLayer', { value: {}, configurable: true }); } catch {} \
+                 return String(v); }",
+            "0",
+        )
+        .unwrap();
+        assert_eq!(step(&e)["s"], "0");
+        e.set_slot_value("s", serde_json::json!(7)).unwrap();
+        // The script's assignment attempts during its own update must not have
+        // replaced the host-written value.
+        assert_eq!(step(&e)["s"], "7");
+    }
+
+    #[test]
+    fn hung_drained_continuation_strikes_its_creator_slot() {
+        let e = engine();
+        e.set_frame_budget(Duration::from_millis(50));
+        // `async` queues the hanging continuation; `ok` runs after it and would be
+        // the last-running slot a restored drain attribution would wrongly blame.
+        e.register_property_script(
+            "async",
+            "L",
+            "let queued = false; export function update(v) { if (!queued) { queued = true; Promise.resolve().then(() => { while (true) {} }); } return v; }",
+            "0",
+        )
+        .unwrap();
+        e.register_property_script(
+            "ok",
+            "L",
+            "export function update(v) { return v + 1; }",
+            "0",
+        )
+        .unwrap();
+        // The hang surfaces either as the frame call's Err (host drain) or as an Ok
+        // frame that still burned the whole budget (QuickJS's own job checkpoint
+        // interrupting the continuation): both paths must strike the creator.
+        let _ = e.step_frame_diff(&frame(&Z64, &Z64, 0.0));
+        let strikes = e.breaker.borrow().strikes.clone();
+        assert_eq!(strikes.get("async"), Some(&1), "{strikes:?}");
+        assert!(!strikes.contains_key("ok"), "{strikes:?}");
     }
 
     #[test]

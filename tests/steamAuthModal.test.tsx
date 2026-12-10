@@ -249,6 +249,98 @@ describe('<SteamAuthModal />', () => {
     expect(useAppStore.getState().steamSigningIn).toBe(false);
   });
 
+  it('shows the QR error alert and offers New QR code retry when the QR session is rejected', async () => {
+    invokeMock.mockImplementationOnce(async () => { throw new Error('QR session expired'); });
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    // Driven through the modal: the rejection lands in the store and renders
+    // as the alert, with the retry offered as "New QR code".
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('QR session expired');
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: false, qrMatrix: null });
+    // The retry starts a fresh session (the default pending invoke now).
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'New QR code' })); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(2);
+    expect(useAppStore.getState().steamSigningIn).toBe(true);
+    expect(screen.getByText('Generating Steam QR session...')).toBeTruthy();
+  });
+
+  it('shows the credentials error alert when the sign-in is rejected', async () => {
+    invokeMock.mockImplementationOnce(async () => { throw new Error('bad password'); });
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'wrong' } });
+    await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+    expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('bad password');
+    expect(useAppStore.getState().steamSigningIn).toBe(false);
+    // The form is usable again (password cleared, Sign In enabled).
+    expect((screen.getByPlaceholderText('Steam Password') as HTMLInputElement).value).toBe('');
+    expect((screen.getByRole('button', { name: 'Sign In' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('shows the 2FA error alert when the submitted code is rejected', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the code' } } as never);
+      });
+      expect(screen.getByText('Enter the code')).toBeTruthy();
+      fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'WRONG1' } });
+      invokeMock.mockImplementationOnce(async () => { throw new Error('Incorrect code'); });
+      await act(async () => { fireEvent.click(screen.getByText('Verify code')); });
+      expect(await screen.findByRole('alert', {}, { timeout: 5000 })).toBeTruthy();
+      expect(screen.getByRole('alert').textContent).toContain('Incorrect code');
+      // The prompt stays up for another try and the spinner is released.
+      expect(screen.getByText('Enter the code')).toBeTruthy();
+      expect((screen.getByRole('button', { name: 'Verify code' }) as HTMLButtonElement).disabled).toBe(false);
+    } finally {
+      unlisten();
+    }
+  });
+
+  it('clears typed password and 2FA code on close, verified on reopen', async () => {
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'secret' } });
+    expect((screen.getByPlaceholderText('Steam Password') as HTMLInputElement).value).toBe('secret');
+    fireEvent.click(screen.getByText('Close'));
+    expect(useAppStore.getState().authModalOpen).toBe(false);
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+    fireEvent.click(screen.getByText('Username and code'));
+    expect((screen.getByPlaceholderText('Steam Username') as HTMLInputElement).value).toBe('');
+    expect((screen.getByPlaceholderText('Steam Password') as HTMLInputElement).value).toBe('');
+    // Same for a typed 2FA code: show a prompt, type, close, reopen with a
+    // fresh prompt — the code field must start empty.
+    await act(async () => { useAppStore.setState({ need2Fa: { kind: 'totp', prompt: 'Enter the code' } }); });
+    fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'AB12C' } });
+    expect((screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLInputElement).value).toBe('AB12C');
+    fireEvent.click(screen.getByText('Close'));
+    await act(async () => { useAppStore.setState({ authModalOpen: true, need2Fa: { kind: 'totp', prompt: 'Enter the code again' } }); });
+    fireEvent.click(screen.getByText('Username and code'));
+    expect((screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLInputElement).value).toBe('');
+  });
+
   it('closes and shows the account after the phone approves', async () => {
     let approve: (account: string) => void = () => {};
     invokeMock.mockImplementationOnce(() => new Promise((resolve) => { approve = resolve; }));

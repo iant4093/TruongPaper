@@ -433,6 +433,10 @@ pub struct ParticleSystemInstance {
     pub(crate) groups: Vec<crate::particle_tree::ChildGroup>,
     /// Free child-instance slots shared by the whole particle tree.
     pub(crate) budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Remaining prewarm particle-steps shared by the whole tree: each instance
+    /// used to budget its own 50k independently, so a deep tree prewarmed
+    /// 50k-steps *per child* (and re-entered through every parent's step).
+    pub(crate) prewarm_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ParticleSystemInstance {
@@ -455,6 +459,28 @@ impl ParticleSystemInstance {
             let by_budget = (MAX_PARTICLE_STEPS / maxcount).max(1);
             let by_time = (prewarm / 0.05).ceil() as usize;
             let steps = by_budget.min(by_time.max(1));
+            // Claim this prewarm's particle-steps from the tree-shared budget:
+            // instances deeper in the tree (and later siblings) share the same
+            // 50k total instead of re-spending it per instance.
+            let charge = steps.saturating_mul(maxcount);
+            let granted = match self.prewarm_budget.fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| {
+                    if cur >= charge {
+                        Some(cur - charge)
+                    } else {
+                        Some(0)
+                    }
+                },
+            ) {
+                Ok(prev) => prev.min(charge),
+                Err(prev) => prev,
+            };
+            let steps = (granted / maxcount).min(steps);
+            if steps == 0 {
+                return;
+            }
             let dt = (prewarm / steps as f32).max(0.05);
             for _ in 0..steps {
                 self.step(dt, Vec3::ZERO);
@@ -482,6 +508,7 @@ impl ParticleSystemInstance {
             death_events: Vec::new(),
             groups: Vec::new(),
             budget: crate::particle_tree::new_budget(),
+            prewarm_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(50_000)),
             emit_accumulators: vec![0.0; spec.emitter.len()],
             particles: Vec::with_capacity(max_count),
             control_points,
@@ -1151,7 +1178,11 @@ impl Operator {
                 start_value,
                 end_value,
             } => {
-                let t = ((life_frac - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
+                // t in f64 too: `(end - start)` in f32 overflowed to infinity for
+                // opposite-huge times, pinning t at 0 for the whole life.
+                let t = ((life_frac as f64 - start as f64)
+                    / (end as f64 - start as f64).max(0.0001))
+                .clamp(0.0, 1.0) as f32;
                 // f64 interpolation clamped to the endpoint range: in f32 the
                 // difference of opposite-huge endpoints overflows.
                 let factor = lerp(start_value, end_value, t);
@@ -1163,7 +1194,9 @@ impl Operator {
                 start_value,
                 end_value,
             } => {
-                let t = ((life_frac - start) / (end - start).max(0.0001)).clamp(0.0, 1.0);
+                let t = ((life_frac as f64 - start as f64)
+                    / (end as f64 - start as f64).max(0.0001))
+                .clamp(0.0, 1.0) as f32;
                 let factor = Vec3::new(
                     lerp(start_value.x, end_value.x, t),
                     lerp(start_value.y, end_value.y, t),
@@ -1200,11 +1233,30 @@ impl Operator {
                 mask,
             } => {
                 let t = phase + wrap_turbulence_time(time_scale, time);
-                let q = p.position * scale * 2.0;
-                let nx = ((q.y + t + p.noise_seed).sin() + (q.x * 0.7 - t).cos()) * 0.5;
-                let ny = ((q.x + t * 1.3 + p.noise_seed).cos() - (q.y * 0.7 + t).sin()) * 0.5;
+                // q in f64, clamped: `position * scale` in f32 overflowed to
+                // infinity for huge scales/positions, and sin(inf) = NaN poisoned
+                // the velocity permanently.
+                let qx = clamp_f64_to_f32(p.position.x as f64 * scale as f64 * 2.0);
+                let qy = clamp_f64_to_f32(p.position.y as f64 * scale as f64 * 2.0);
+                let nx = ((qy + t + p.noise_seed).sin() + (qx * 0.7 - t).cos()) * 0.5;
+                let ny = ((qx + t * 1.3 + p.noise_seed).cos() - (qy * 0.7 + t).sin()) * 0.5;
                 let dir = Vec3::new(nx, ny, 0.0).normalize_or_zero();
-                p.velocity += dir * mask * speed * dt;
+                // Accumulate in f64 clamped: dir*speed*dt in f32 overflowed the
+                // velocity to infinity for huge finite speeds.
+                p.velocity = Vec3::new(
+                    clamp_f64_to_f32(
+                        p.velocity.x as f64
+                            + dir.x as f64 * mask.x as f64 * speed as f64 * dt as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.velocity.y as f64
+                            + dir.y as f64 * mask.y as f64 * speed as f64 * dt as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.velocity.z as f64
+                            + dir.z as f64 * mask.z as f64 * speed as f64 * dt as f64,
+                    ),
+                );
             }
             Self::Vortex {
                 control_point,
@@ -1217,11 +1269,35 @@ impl Operator {
             } => {
                 let center = cps.get(control_point).copied().unwrap_or(Vec3::ZERO) + offset;
                 let r_vec = p.position - center;
-                let dist = r_vec.length().max(0.001);
-                let t = ((dist - inner) / (outer - inner).max(0.001)).clamp(0.0, 1.0);
+                // Distance and falloff in f64: `length()` overflowed to infinity
+                // for huge offsets (pinning t at the outer speed and zeroing the
+                // tangent via r_vec/inf), and `(outer - inner)` overflowed for
+                // opposite-huge radii.
+                let dist = ((r_vec.x as f64).powi(2)
+                    + (r_vec.y as f64).powi(2)
+                    + (r_vec.z as f64).powi(2))
+                .sqrt()
+                .max(0.001);
+                let t = ((dist - inner as f64) / (outer as f64 - inner as f64).max(0.001))
+                    .clamp(0.0, 1.0) as f32;
                 let speed = lerp(speed_inner, speed_outer, t);
-                let tangent = axis.cross(r_vec / dist).normalize_or_zero();
-                p.velocity += tangent * speed * dt;
+                let unit = Vec3::new(
+                    (r_vec.x as f64 / dist) as f32,
+                    (r_vec.y as f64 / dist) as f32,
+                    (r_vec.z as f64 / dist) as f32,
+                );
+                let tangent = axis.cross(unit).normalize_or_zero();
+                p.velocity = Vec3::new(
+                    clamp_f64_to_f32(
+                        p.velocity.x as f64 + tangent.x as f64 * speed as f64 * dt as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.velocity.y as f64 + tangent.y as f64 * speed as f64 * dt as f64,
+                    ),
+                    clamp_f64_to_f32(
+                        p.velocity.z as f64 + tangent.z as f64 * speed as f64 * dt as f64,
+                    ),
+                );
             }
             Self::ControlPointAttract {
                 control_point,

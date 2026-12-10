@@ -69,6 +69,10 @@ it('sleep and unlock keep manual pause and overlapping system pause reasons', as
 
 describe('store → invoke() contract', () => {
   it('refreshAll loads status, monitors, library, settings, playlists and the Steam account', async () => {
+    // Seed a stale selection first: with the library below not containing it,
+    // refresh must repair it to null (asserting null after refresh from the
+    // initial null would pass even if the repair were deleted).
+    useAppStore.setState({ selectedWallpaperId: 'workshop:does-not-exist' });
     await useAppStore.getState().refreshAll();
     expect(calls().map((c) => c[0]).sort()).toEqual(
       ['library_list_wallpapers', 'monitors_list', 'photo_get_status', 'photo_list_albums', 'playlist_list', 'settings_get', 'steam_account', 'wallpaper_list_presets'].sort()
@@ -86,6 +90,7 @@ describe('store → invoke() contract', () => {
     ['removeAlbum', ['cape-horn-11-7'], 'photo_remove_album', { albumSlug: 'cape-horn-11-7' }],
     ['setPhotoFilter', ['albums', true], 'photo_set_filter', { mode: 'albums', featuredOnly: true }],
     ['setPhotoFavorite', ['p1', true], 'photo_set_favorite', { photoId: 'p1', favorite: true }],
+    ['applyFavoritePhoto', ['M1', 'p1'], 'photo_apply_favorite', { monitorId: 'M1', photoId: 'p1' }],
     ['blacklistAndSkipPhoto', ['p1'], 'photo_blacklist_and_skip', { photoId: 'p1' }],
     ['setCacheLimit', [500], 'photo_set_cache_limit', { maxBytes: 500 }],
     ['clearPhotoCache', [], 'photo_clear_cache', undefined],
@@ -117,6 +122,7 @@ describe('store → invoke() contract', () => {
     ['rotateNextPhoto', ['M1'], 'photo_rotate_next', { monitorId: 'M1' }],
     ['setPhotoFilter', ['albums', true], 'photo_set_filter', { mode: 'albums', featuredOnly: true }],
     ['setPhotoFavorite', ['p1', true], 'photo_set_favorite', { photoId: 'p1', favorite: true }],
+    ['applyFavoritePhoto', ['M1', 'p1'], 'photo_apply_favorite', { monitorId: 'M1', photoId: 'p1' }],
     ['blacklistAndSkipPhoto', ['p1'], 'photo_blacklist_and_skip', { photoId: 'p1' }],
     ['setCacheLimit', [500], 'photo_set_cache_limit', { maxBytes: 500 }],
     ['clearPhotoCache', [], 'photo_clear_cache', undefined],
@@ -199,9 +205,44 @@ describe('store → invoke() contract', () => {
     expect(useAppStore.getState().presetsByWallpaper['workshop:1'][0].presetId).toBe('p1');
   });
 
-  it('applyPreset re-lists wallpapers when the preset is not in the local list', async () => {
-    await useAppStore.getState().applyPreset('workshop:1', 'unknown');
-    expect(calls().map(([cmd]) => cmd)).toEqual(['wallpaper_apply_preset', 'library_list_wallpapers']);
+  it('applyPreset lands the local preset values on the wallpaper without a re-list', async () => {
+    const presetAdjustments = { volume: 0.25, muted: true, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 2, offsetX: 0, offsetY: 0, brightness: 0.1, contrast: 1, saturation: 1, hueShift: 0 };
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:1', userProperties: { rain_speed: 0.1, stale: 'x' }, adjustments: { volume: 1 } } as never],
+      presetsByWallpaper: {
+        'workshop:1': [{ presetId: 'p1', wallpaperId: 'workshop:1', name: 'Night', properties: { rain_speed: 1.7 }, adjustments: presetAdjustments } as never],
+      },
+    });
+    await useAppStore.getState().applyPreset('workshop:1', 'p1');
+    // Local landing: the wallpaper's state now carries the preset's exact
+    // properties/adjustments (not just that the invoke happened), and no
+    // re-list was needed for a locally known preset.
+    expect(calls().map(([cmd]) => cmd)).toEqual(['wallpaper_apply_preset']);
+    const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'workshop:1')!;
+    expect(wallpaper.userProperties).toEqual({ rain_speed: 1.7 });
+    expect(wallpaper.adjustments).toEqual(presetAdjustments);
+  });
+
+  it('applyPreset re-lists wallpapers when the preset is not in the local list, and the re-listed values land', async () => {
+    const listedAdjustments = { volume: 0.5, muted: false, audioSensitivity: 1, playbackSpeed: 1, fitMode: 'fill', zoom: 3, offsetX: 0, offsetY: 0, brightness: 0, contrast: 1, saturation: 1, hueShift: 0 };
+    const listed = [{ wallpaperId: 'workshop:1', userProperties: { rain_speed: 2.5 }, adjustments: listedAdjustments }];
+    const originalListed = responses.library_list_wallpapers;
+    responses.library_list_wallpapers = listed;
+    try {
+      useAppStore.setState({
+        wallpapers: [{ wallpaperId: 'workshop:1', userProperties: { rain_speed: 0.1 }, adjustments: { volume: 1 } } as never],
+        presetsByWallpaper: { 'workshop:1': [] },
+      });
+      await useAppStore.getState().applyPreset('workshop:1', 'unknown');
+      expect(calls().map(([cmd]) => cmd)).toEqual(['wallpaper_apply_preset', 'library_list_wallpapers']);
+      // Relist landing: state reflects the backend-listed (applied) values,
+      // not merely that the two commands were issued in order.
+      const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === 'workshop:1')!;
+      expect(wallpaper.userProperties).toEqual({ rain_speed: 2.5 });
+      expect(wallpaper.adjustments).toEqual(listedAdjustments);
+    } finally {
+      responses.library_list_wallpapers = originalListed;
+    }
   });
 
   it('only the newest settings write publishes its result', async () => {
@@ -400,6 +441,42 @@ describe('store → listen() event wiring', () => {
 
     unlisten();
     expect(unlistenSpies.every((s) => s.mock.calls.length === 1)).toBe(true);
+  });
+
+  it('gates QR events by the attempt token from a real login start, and ignores stale events from a cancelled attempt', async () => {
+    await useAppStore.getState().initAppListeners();
+    // Start a REAL sign-in (through the action, not by seeding signing-in
+    // flags): the attempt token is now the run's token, not 0.
+    let releaseLogin!: (account: string) => void;
+    const loginGate = new Promise<string>((resolve) => { releaseLogin = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'steam_login_qr') return loginGate;
+      return responses[cmd] ?? null;
+    });
+    const pendingLogin = useAppStore.getState().startSteamQrLogin();
+    // The action set the attempt synchronously before awaiting the invoke.
+    expect(useAppStore.getState().steamSigningIn).toBe(true);
+    expect(useAppStore.getState().steamLoginAttempt).not.toBe(0);
+    const qr = listeners.get('steam-auth://qr-matrix')!;
+    // A QR from the live attempt applies…
+    qr({ payload: { matrix: [[true]] } });
+    expect(useAppStore.getState().qrMatrix).toEqual([[true]]);
+    // …then the attempt is cancelled: the modal close bumps the token and
+    // clears the live-attempt pointer.
+    useAppStore.getState().closeSteamAuthModal();
+    expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, qrMatrix: null, steamSigningIn: false });
+    // A stale event from the cancelled attempt arriving after the flags are
+    // re-seeded signing-in/open (without a new real start) must be ignored:
+    // the cancelled attempt token no longer matches any live attempt.
+    useAppStore.setState({ steamSigningIn: true, authModalOpen: true });
+    qr({ payload: { matrix: [[false, true]] } });
+    expect(useAppStore.getState().qrMatrix).toBeNull();
+    listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'email', prompt: 'stale prompt' } });
+    expect(useAppStore.getState().need2Fa).toBeNull();
+    // The cancelled login resolving late must not reopen or sign in either.
+    releaseLogin('ian');
+    await pendingLogin;
+    expect(useAppStore.getState()).toMatchObject({ steamAccount: null, qrMatrix: null, need2Fa: null });
   });
 
   it('does not listen for tray menu events (the Rust side acts on them directly)', async () => {

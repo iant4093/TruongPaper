@@ -35,6 +35,9 @@ pub async fn playlist_delete(
     photo: State<'_, PhotoServiceState>,
     playlist_id: String,
 ) -> Result<(), String> {
+    // Entry gate: the delete rewrites persisted sources and then applies the Photo API
+    // fallback to affected displays — neither may happen in the updater install window.
+    crate::commands::updater::ensure_not_updater_shutdown()?;
     let affected = {
         let conn = state.db.lock();
         db::delete_playlist(&conn, &playlist_id)?

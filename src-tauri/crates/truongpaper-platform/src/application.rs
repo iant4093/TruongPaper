@@ -62,7 +62,7 @@ mod imp {
     use std::sync::{Arc, OnceLock};
     use std::time::{Duration, Instant};
     use windows::core::{s, w, BOOL, PCSTR, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, NTSTATUS, RECT};
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, NTSTATUS, RECT};
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
@@ -71,7 +71,8 @@ mod imp {
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::{
-        GetProcessId, OpenProcess, WaitForSingleObject, CREATE_SUSPENDED, PROCESS_SUSPEND_RESUME,
+        GetProcessId, GetProcessTimes, OpenProcess, WaitForSingleObject, CREATE_SUSPENDED,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -165,6 +166,41 @@ mod imp {
             self.process_ids_result().unwrap_or_default()
         }
 
+        /// `(pid, creation time)` for every job process (creation time in
+        /// 100ns units since 1601, 0 when unreadable). Pids are recycled, so
+        /// suspend confirmation is keyed by this pair, not the pid alone.
+        /// The creation time is read from a handle verified to be this pid
+        /// and a job member, so a recycled pid belonging to an unrelated
+        /// process (not in the job) yields 0 rather than a foreign identity.
+        fn process_ids_with_creation(&self) -> Result<Vec<(u32, u64)>, String> {
+            let ids = self.process_ids_result()?;
+            Ok(ids
+                .into_iter()
+                .map(|pid| {
+                    // SAFETY: the opened handle is closed before returning.
+                    let created = unsafe {
+                        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                            Ok(h) => {
+                                let mut in_job = BOOL::default();
+                                let verified = GetProcessId(h) == pid
+                                    && IsProcessInJob(h, Some(self.0), &mut in_job).is_ok()
+                                    && in_job.as_bool();
+                                let created = if verified {
+                                    process_creation_100ns(h).unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                let _ = CloseHandle(h);
+                                created
+                            }
+                            Err(_) => 0,
+                        }
+                    };
+                    (pid, created)
+                })
+                .collect())
+        }
+
         fn terminate(&self) -> bool {
             // SAFETY: valid job handle.
             unsafe { TerminateJobObject(self.0, 1).is_ok() }
@@ -215,19 +251,64 @@ mod imp {
         f.is_some_and(|f| unsafe { f(process) }.is_ok())
     }
 
-    fn suspend_pid(job: &Job, pid: u32, suspend: bool) -> bool {
+    /// Creation time of the process behind `process` (100ns since 1601).
+    fn process_creation_100ns(process: HANDLE) -> Option<u64> {
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: all out-pointers valid for the call; `process` is a live handle.
+        let ok =
+            unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+        ok.ok()?;
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    /// Whether `confirmed` (keyed by `(pid, creation time)`) covers `pid`:
+    /// exact identity match, with a 0 creation time on either side falling
+    /// back to a pid-only match (creation unreadable for that entry).
+    fn confirmed_contains(
+        confirmed: &std::collections::HashSet<(u32, u64)>,
+        pid: u32,
+        created: u64,
+    ) -> bool {
+        confirmed
+            .iter()
+            .any(|&(p, c)| p == pid && (c == 0 || created == 0 || c == created))
+    }
+
+    fn confirmed_remove(
+        confirmed: &mut std::collections::HashSet<(u32, u64)>,
+        pid: u32,
+        created: u64,
+    ) {
+        confirmed.retain(|&(p, c)| !(p == pid && (c == 0 || created == 0 || c == created)));
+    }
+
+    /// Suspends/resumes `pid`, returning the creation time read from the
+    /// *verified* opened handle on success (`Some(0)` when unreadable),
+    /// `None` on any failure.
+    fn suspend_pid(job: &Job, pid: u32, suspend: bool) -> Option<u64> {
         // Identity check immediately before opening by pid: the pid must still
         // be a member of this job. Without it, a pid that exited and was
         // recycled by an unrelated process between snapshot and open would be
         // suspended/resumed by mistake (and then marked confirmed here).
         match job.process_ids_result() {
             Ok(ids) if ids.contains(&pid) => {}
-            _ => return false,
+            _ => return None,
         }
         // SAFETY: the opened handle is closed before returning.
+        // `PROCESS_QUERY_LIMITED_INFORMATION` is required in addition to
+        // `PROCESS_SUSPEND_RESUME`: `GetProcessId` and `IsProcessInJob` below
+        // both need query access, and with suspend/resume alone they fail
+        // (access denied), so verification would reject every pid.
         unsafe {
-            let Ok(process) = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) else {
-                return false;
+            let Ok(process) = OpenProcess(
+                PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            ) else {
+                return None;
             };
             // Verify-then-open still races: the member process can exit and
             // its pid be recycled between the membership query above and this
@@ -236,14 +317,20 @@ mod imp {
             // pid and still be a member of this job (`IsProcessInJob` is
             // handle-based, so a recycled pid that was never in the job fails
             // here). Only a verified handle is suspended/resumed — and only
-            // then does the caller mark the pid confirmed.
+            // then does the caller mark the pid confirmed (keyed by the
+            // creation time read from this same verified handle).
             let mut in_job = BOOL::default();
             let verified = GetProcessId(process) == pid
                 && IsProcessInJob(process, Some(job.0), &mut in_job).is_ok()
                 && in_job.as_bool();
+            let created = if verified {
+                process_creation_100ns(process).unwrap_or(0)
+            } else {
+                0
+            };
             let ok = verified && suspend_handle(process, suspend);
             let _ = CloseHandle(process);
-            ok
+            ok.then_some(created)
         }
     }
 
@@ -332,9 +419,13 @@ mod imp {
         /// (the host only re-syncs on its own state changes, so a dropped
         /// request would otherwise never be retried).
         requested_suspended: AtomicBool,
-        /// Pids confirmed suspended (NtSuspendProcess counts stackings: a pid already in
-        /// here is never suspended again, and a failed pid is retried on the next sync).
-        suspended_pids: Mutex<std::collections::HashSet<u32>>,
+        /// Processes confirmed suspended, keyed by `(pid, creation time)` —
+        /// not the pid alone, so a recycled pid never inherits a dead
+        /// process's confirmed mark (NtSuspendProcess counts stackings: an
+        /// entry already here is never suspended again, and a failed pid is
+        /// retried on the next sync). Creation time 0 = unreadable, matched
+        /// by pid alone (see `confirmed_contains`).
+        suspended_pids: Mutex<std::collections::HashSet<(u32, u64)>>,
         /// A re-attach was requested while suspended (or Explorer was not ready); done on resume.
         reattach_pending: AtomicBool,
         /// Serializes attach passes.
@@ -349,11 +440,39 @@ mod imp {
             self.job.process_ids()
         }
 
-        /// Job membership with failure propagated (see
-        /// [`Job::process_ids_result`]); authoritative callers (suspend sync)
-        /// must use this so a failed query cannot forget confirmed pids.
-        fn pids_result(&self) -> Result<Vec<u32>, String> {
-            self.job.process_ids_result()
+        /// Job membership with creation times and failure propagated (see
+        /// [`Job::process_ids_with_creation`]); authoritative callers
+        /// (suspend sync) must use this so a failed query cannot forget
+        /// confirmed pids, and so confirmation can key by (pid, creation).
+        fn entries_result(&self) -> Result<Vec<(u32, u64)>, String> {
+            self.job.process_ids_with_creation()
+        }
+
+        /// Whether the confirmed set already matches the desired state for
+        /// the *current* job snapshot: every current process confirmed
+        /// suspended (for suspend), or none of them confirmed (for resume).
+        /// A failed membership query is never complete. This — not the
+        /// mirrored `suspended` flag, which is also true after a partial
+        /// suspend — is the deferred-apply completion test.
+        fn suspended_state_complete(&self, requested: bool) -> bool {
+            match self.entries_result() {
+                Ok(entries) => {
+                    let confirmed = self.suspended_pids.lock();
+                    entries.iter().all(|&(pid, created)| {
+                        confirmed_contains(&confirmed, pid, created) == requested
+                    })
+                }
+                Err(_) => false,
+            }
+        }
+
+        /// A deferred suspend/resume is outstanding: the requested state
+        /// differs from the applied flag, or the confirmed set does not yet
+        /// match the requested state for the current snapshot.
+        fn deferred_suspend_pending(&self) -> bool {
+            let requested = self.requested_suspended.load(Ordering::Acquire);
+            requested != self.suspended.load(Ordering::Acquire)
+                || !self.suspended_state_complete(requested)
         }
 
         /// Applies `suspend` to every job process. The caller must hold
@@ -374,8 +493,8 @@ mod imp {
                 // escape unsuspended. Once its parents are suspended it can spawn
                 // no more, so a few passes converge.
                 for _pass in 0..8 {
-                    match self.pids_result() {
-                        Ok(ids) => pids = ids,
+                    let entries = match self.entries_result() {
+                        Ok(entries) => entries,
                         Err(err) => {
                             tracing::warn!(
                                 "application wallpaper: job membership query failed ({err}); \
@@ -384,36 +503,49 @@ mod imp {
                             failed += 1;
                             break;
                         }
-                    }
-                    // Forget pids that left the job (or exited): id reuse must never inherit a
-                    // confirmed-suspended mark (or skip a needed resume).
-                    confirmed.retain(|pid| pids.contains(pid));
+                    };
+                    pids = entries.iter().map(|&(pid, _)| pid).collect();
+                    // Forget processes that left the job (or exited): keyed by
+                    // (pid, creation time), so a recycled pid never inherits a
+                    // confirmed-suspended mark (or skips a needed resume). A 0
+                    // creation time on either side matches by pid alone.
+                    confirmed.retain(|&(pid, created)| {
+                        entries.iter().any(|&(ep, ec)| {
+                            ep == pid && (created == 0 || ec == 0 || created == ec)
+                        })
+                    });
                     failed = 0;
                     if suspend {
-                        for pid in &pids {
-                            if confirmed.contains(pid) {
+                        for &(pid, created) in &entries {
+                            if confirmed_contains(&confirmed, pid, created) {
                                 continue;
                             }
-                            if suspend_pid(&self.job, *pid, true) {
-                                confirmed.insert(*pid);
-                            } else {
-                                failed += 1;
+                            match suspend_pid(&self.job, pid, true) {
+                                Some(captured) => {
+                                    confirmed.insert((
+                                        pid,
+                                        if captured != 0 { captured } else { created },
+                                    ));
+                                }
+                                None => failed += 1,
                             }
                         }
                     } else {
-                        for pid in &pids {
-                            if !confirmed.contains(pid) {
+                        for &(pid, created) in &entries {
+                            if !confirmed_contains(&confirmed, pid, created) {
                                 continue;
                             }
-                            if suspend_pid(&self.job, *pid, false) {
-                                confirmed.remove(pid);
+                            if suspend_pid(&self.job, pid, false).is_some() {
+                                confirmed_remove(&mut confirmed, pid, created);
                             } else {
                                 failed += 1;
                             }
                         }
                     }
-                    match self.pids_result() {
-                        Ok(now) if now == pids => {
+                    match self.entries_result() {
+                        Ok(now)
+                            if now.iter().map(|&(pid, _)| pid).collect::<Vec<u32>>() == pids =>
+                        {
                             stable = true;
                             break;
                         }
@@ -451,20 +583,28 @@ mod imp {
         /// Applies a deferred `requested_suspended` change (recorded by
         /// `set_suspended` when it could not take the attach lock). The caller
         /// must hold `attach_lock`. Re-reads the request after each apply
-        /// until it matches the confirmed state — a request can flip again
-        /// *while* an apply is running (the requester only stores the atomic,
-        /// then times out on the lock this pass holds), so the old
-        /// single-shot check could leave the newer request unapplied. Bounded
-        /// so a request flip-flopping under us cannot spin here forever; the
-        /// next sync picks up whatever is still outstanding.
-        fn apply_deferred_suspended_locked(&self) {
+        /// until it is *complete* for the current snapshot (see
+        /// `suspended_state_complete`) — a request can flip again *while* an
+        /// apply is running (the requester only stores the atomic, then times
+        /// out on the lock this pass holds), and the mirrored `suspended`
+        /// flag alone is not completion: it is also true after a partial or
+        /// membership-unstable suspend, which the old equality check treated
+        /// as done and dropped the remaining pids. Bounded so a request
+        /// flip-flopping under us cannot spin here forever; `requested_suspended`
+        /// is only ever overwritten by a newer request (never cleared here),
+        /// so anything still outstanding is retried by the next sync.
+        /// Returns whether the (last-read) requested state is complete.
+        fn apply_deferred_suspended_locked(&self) -> bool {
             for _ in 0..4 {
                 let requested = self.requested_suspended.load(Ordering::Acquire);
-                if requested == self.suspended.load(Ordering::Acquire) {
-                    return;
+                if self.suspended_state_complete(requested) {
+                    // Flag mirrors confirmed reality once complete.
+                    self.suspended.store(requested, Ordering::Release);
+                    return true;
                 }
                 let _ = self.apply_suspended_locked(requested);
             }
+            self.suspended_state_complete(self.requested_suspended.load(Ordering::Acquire))
         }
 
         /// Owning pid of `hwnd` (0 when the window is gone/invalid).
@@ -731,13 +871,35 @@ mod imp {
             self.shared.suspended.load(Ordering::Acquire)
         }
 
+        /// Spawns a helper that applies any deferred suspend/resume under
+        /// the attach lock (used by `keep_in_place` fast-path exits, which
+        /// otherwise return without ever consuming the deferred request).
+        fn consume_deferred_suspended_async(&self) {
+            on_helper_thread(&self.shared, |s| {
+                if let Some(_guard) = s.attach_lock.try_lock() {
+                    if !s.stopped.load(Ordering::Acquire) {
+                        s.apply_deferred_suspended_locked();
+                    }
+                }
+            });
+        }
+
         /// Checks that the window is still behind the desktop icons on its monitor (Explorer
         /// can move or drop its desktop window after sign-in or a restart) and fixes it on a
         /// helper thread when not. The check itself only reads window state, so it never
         /// blocks on the wallpaper's process.
         pub fn keep_in_place(&self) {
             let s = &self.shared;
-            if s.stopped.load(Ordering::Acquire) || s.suspended.load(Ordering::Acquire) {
+            if s.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            if s.suspended.load(Ordering::Acquire) {
+                // Suspended: no window work, but a deferred resume (or an
+                // incomplete suspend) must still be consumed here — this
+                // fast-path exit must not shortcut past the deferred apply.
+                if s.deferred_suspend_pending() {
+                    self.consume_deferred_suspended_async();
+                }
                 return;
             }
             // No window yet (slow starter whose one-shot search timed out) or a stale HWND
@@ -770,6 +932,12 @@ mod imp {
                 None => false,
             };
             if in_place {
+                // Fast-path short-circuit: still consume any deferred
+                // suspend/resume instead of returning past it (the window
+                // being in place does not apply a pending request).
+                if s.deferred_suspend_pending() {
+                    self.consume_deferred_suspended_async();
+                }
                 return;
             }
             // Capture nothing stale: the helper re-reads the current HWND/rect under
@@ -780,7 +948,13 @@ mod imp {
                 let Some(guard) = s.attach_lock.try_lock() else {
                     return;
                 };
-                if s.stopped.load(Ordering::Acquire) || s.suspended.load(Ordering::Acquire) {
+                if s.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                if s.suspended.load(Ordering::Acquire) {
+                    // Held lock + suspended flag: a deferred resume/incomplete
+                    // suspend is exactly what this pass can consume now.
+                    s.apply_deferred_suspended_locked();
                     return;
                 }
                 let current_stored = *s.hwnd.lock();
@@ -818,6 +992,9 @@ mod imp {
                     )
                 };
                 if attached_now && placed_now {
+                    // Consume a deferred request recorded while this pass
+                    // held the lock before leaving (still under the lock).
+                    s.apply_deferred_suspended_locked();
                     return;
                 }
                 if attached_now {
@@ -830,8 +1007,12 @@ mod imp {
                     // falling back to the rect-only `keep_over_monitor(None)`
                     // move, which acts on the window's *current* parent with
                     // no ownership re-verification (blind repair). The next
-                    // `keep_in_place` sync retries once Explorer is back.
+                    // `keep_in_place` sync retries the repair once Explorer is
+                    // back — but a suspend/resume deferred during the slow
+                    // lookup is consumed now, still under the lock, instead
+                    // of returning past it.
                     let Some(desktop) = desktop else {
+                        s.apply_deferred_suspended_locked();
                         return;
                     };
                     // The lookup above is slow: re-verify ownership after it,
@@ -888,9 +1069,18 @@ mod imp {
                 );
                 return;
             };
-            let (failed, pids, stable) = s.apply_suspended_locked(suspend);
+            let (failed, pids, _stable) = s.apply_suspended_locked(suspend);
+            // Still under the lock: re-read the requested state — an opposite
+            // request may have been recorded (and timed out returning) while
+            // this apply ran. Consume it now (bounded, completeness-checked
+            // by `apply_deferred_suspended_locked`) instead of dropping it
+            // past this call's captured argument. `requested_suspended` is
+            // never cleared on partial failure, so anything still incomplete
+            // stays recorded for the next sync.
+            let _ = s.apply_deferred_suspended_locked();
             drop(guard);
-            if failed > 0 {
+            let requested_now = s.requested_suspended.load(Ordering::Acquire);
+            if failed > 0 && !s.suspended_state_complete(requested_now) {
                 tracing::warn!(
                     "application wallpaper: {} {} process(es) failed to {} (will retry on next sync)",
                     failed,
@@ -898,7 +1088,10 @@ mod imp {
                     if suspend { "suspend" } else { "resume" }
                 );
             }
-            if !suspend && failed == 0 && stable && s.reattach_pending.load(Ordering::Acquire) {
+            if !requested_now
+                && s.suspended_state_complete(false)
+                && s.reattach_pending.load(Ordering::Acquire)
+            {
                 on_helper_thread(s, |s| {
                     s.attach();
                 });

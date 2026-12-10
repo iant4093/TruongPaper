@@ -62,6 +62,31 @@ it('opens a directory picker for folders and does nothing when cancelled', async
   expect(invokeMock).not.toHaveBeenCalled();
 });
 
+it('does nothing (no error) when the dialog is cancelled, with onError handlers and through WorkshopImport', async () => {
+  const onError = vi.fn();
+  const status = vi.fn();
+  openMock.mockResolvedValue(null);
+  render(<LocalImport onStatus={status} onError={onError} />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  // A cancelled dialog is not an error: onError/onStatus error reporting,
+  // and no backend import, at all.
+  expect(onError).not.toHaveBeenCalled();
+  expect(status.mock.calls.map((c) => String(c[0]))).not.toContain('null');
+  expect(invokeMock).not.toHaveBeenCalled();
+  cleanup();
+
+  // Through the production WorkshopImport caller (which wires onError to an
+  // error toast): cancelling the folder dialog surfaces no toast either.
+  useFeedback.setState({ toasts: [] });
+  render(<WorkshopImport />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
+  expect(invokeMock).not.toHaveBeenCalled();
+  expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error')).toEqual([]);
+  expect(useFeedback.getState().toasts).toEqual([]);
+});
+
 it('reports import errors', async () => {
   const status = vi.fn();
   openMock.mockResolvedValue('/bad');

@@ -140,18 +140,12 @@ fn shader_combos(
                     combos.entry(name.to_string()).or_insert(def as i32);
                 }
             }
-        } else if let Some(rest) = trimmed.strip_prefix("uniform sampler2D ") {
-            if let Some((decl, comment)) = rest.split_once("//") {
+        } else if let Some(declared) = sampler2d_declarator_names(trimmed) {
+            if let Some((_, comment)) = trimmed.split_once("//") {
                 // Exact-name match per declarator: a substring test made `g_Texture1`
                 // match a grouped `g_Texture10` declaration (and vice versa).
-                for segment in split_top_level_commas(decl) {
-                    let name = segment
-                        .trim()
-                        .trim_end_matches(';')
-                        .split(['[', '='])
-                        .next()
-                        .unwrap_or("")
-                        .trim();
+                for name in &declared {
+                    let name = name.as_str();
                     if let Some(digits) = name.strip_prefix("g_Texture") {
                         if let Ok(slot) = digits.parse::<usize>() {
                             if bound_texture_slots.get(slot).copied().unwrap_or(false) {
@@ -501,6 +495,75 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
             }
         }
     }
+    // Function parameters and `for`-init locals are declarations the statement scan
+    // above misses: `float f(vec3 v_X)` splits at the `{` into ty `float` with a
+    // declarator of `f(vec3 v_X)`, and `for (vec3 v; ...)` starts with the `for`
+    // keyword. Scan every parenthesised list (parameter lists and for-headers
+    // alike) for `<type> <name>` segments and record their widths the same way.
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'(' {
+                i += 1;
+                continue;
+            }
+            // Matching `)` for this `(`, if any.
+            let mut depth = 0i32;
+            let mut close = None;
+            for (j, &b) in bytes.iter().enumerate().skip(i) {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else { break };
+            for segment in split_top_level_commas(&code[i + 1..close]) {
+                // A for-header's `;`-separated clauses are separate first segments;
+                // the init clause is the one that can declare (`int i = 0`).
+                for clause in segment.split(';') {
+                    let mut rest = clause.trim();
+                    loop {
+                        let stripped = [
+                            "const ", "in ", "out ", "inout ", "highp ", "mediump ", "lowp ",
+                        ]
+                        .iter()
+                        .find_map(|p| rest.strip_prefix(p).map(str::trim_start));
+                        match stripped {
+                            Some(r) => rest = r,
+                            None => break,
+                        }
+                    }
+                    let mut parts = rest.split_whitespace();
+                    let (Some(ty), Some(name)) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    let Some(width) = type_width(ty) else {
+                        continue;
+                    };
+                    // The name of `vec3 v_X` / `int i = 0` / `float a[4]`.
+                    let name = name
+                        .trim_end_matches(',')
+                        .split(['[', '='])
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if is_ident(name) {
+                        widths.entry(name.to_string()).or_insert(width);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
     widths
 }
 
@@ -508,6 +571,95 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
 /// of the target itself, a lone swizzled identifier, or a lone identifier with a known
 /// declared width. Unknown expressions default to the legacy vec2 widening.
 fn widening_rhs_width(rhs: &str, var_name: &str, widths: &HashMap<String, usize>) -> Option<usize> {
+    // Normalise the spellings a constructor can hide behind: outer parens
+    // (`(vec4(...))`), a unary sign (`-vec4(...)`), and whitespace before the
+    // constructor's `(` (`vec4 (...)`). A ternary whose branches are wide
+    // constructors (`c ? vec4(...) : vec3(...)`) widens like its widest branch.
+    fn whole_paren<'x>(s: &'x str) -> Option<&'x str> {
+        let s = s.trim();
+        if !s.starts_with('(') {
+            return None;
+        }
+        let mut depth = 0i32;
+        for (i, c) in s.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (i + 1 == s.len()).then_some(s[1..i].trim());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    let mut core = rhs.trim();
+    loop {
+        if let Some(inner) = whole_paren(core) {
+            core = inner;
+            continue;
+        }
+        let t = core.trim_start();
+        if let Some(stripped) = t
+            .strip_prefix('-')
+            .or_else(|| t.strip_prefix('+'))
+            .map(str::trim_start)
+            .filter(|r| !r.is_empty())
+        {
+            core = stripped;
+            continue;
+        }
+        core = t;
+        break;
+    }
+    // Top-level ternary: the result width follows the branches.
+    {
+        let bytes = core.as_bytes();
+        let mut depth = 0i32;
+        let mut question = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b'?' if depth <= 0 => {
+                    question = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(q) = question {
+            // The branch colon matches this `?`, skipping nested ternaries.
+            let mut nested = 0i32;
+            let mut d = 0i32;
+            let mut colon = None;
+            for (i, &b) in bytes.iter().enumerate().skip(q + 1) {
+                match b {
+                    b'(' | b'[' | b'{' => d += 1,
+                    b')' | b']' | b'}' => d -= 1,
+                    b'?' if d <= 0 => nested += 1,
+                    b':' if d <= 0 => {
+                        if nested == 0 {
+                            colon = Some(i);
+                            break;
+                        }
+                        nested -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(c) = colon {
+                let then_w =
+                    widening_rhs_width(core[q + 1..c].trim(), var_name, widths).unwrap_or(2);
+                let else_w =
+                    widening_rhs_width(core[c + 1..].trim(), var_name, widths).unwrap_or(2);
+                return Some(then_w.max(else_w));
+            }
+        }
+    }
+    let rhs = core;
     for (prefix, width) in [
         ("vec4(", 4),
         ("float4(", 4),
@@ -537,8 +689,12 @@ fn widening_rhs_width(rhs: &str, var_name: &str, widths: &HashMap<String, usize>
         ("bvec2(", 2),
         ("bool2(", 2),
     ] {
-        if rhs.starts_with(prefix) {
-            return Some(width);
+        // Whitespace-flexible: `vec4 (` is the same constructor as `vec4(`.
+        let ctor_name = prefix.trim_end_matches('(');
+        if let Some(rest) = rhs.strip_prefix(ctor_name) {
+            if rest.trim_start().starts_with('(') {
+                return Some(width);
+            }
         }
     }
     // Self swizzle of width >= 3 (`v_X.xyz * s`): wrapping with two filler components
@@ -658,7 +814,25 @@ fn rewrite_linked_assignments(
             // `v_X[<index>]` is the LHS (a swizzle after the index stays excluded above
             // only when it directly follows the name; `v_X[0].xy =` is not widened).
             let target_len = if after_name.starts_with('[') {
-                match after_name.find(']') {
+                // The LHS ends at the `]` *matching* the `[`: a nested index
+                // (`v_X[a[0]] = rhs`) made the first `]` truncate the target
+                // mid-expression, so the assignment was never recognised.
+                let mut depth = 0i32;
+                let mut matching = None;
+                for (i, c) in after_name.char_indices() {
+                    match c {
+                        '[' => depth += 1,
+                        ']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                matching = Some(i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match matching {
                     Some(close) if !after_name[close + 1..].trim_start().starts_with('.') => {
                         var_name.len() + close + 1
                     }
@@ -870,7 +1044,10 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             let word_end = !after.chars().next().is_some_and(is_ident);
             // The following token may sit on a later line (`v_TexCoord\n * scale`):
             // look ahead across blank/comment lines for the first significant char.
-            let next = after.trim_start().chars().next().or_else(|| {
+            // A trailing `// comment` on this line is not a token either: without
+            // stripping it, the next significant char read as the comment's `/`.
+            let after_code = after.split("//").next().unwrap_or(after);
+            let next = after_code.trim_start().chars().next().or_else(|| {
                 all_lines[line_idx + 1..].iter().find_map(|l| {
                     let t = l.trim_start();
                     if t.is_empty() || t.starts_with("//") {
@@ -1700,23 +1877,54 @@ pub const WE_EXTRA_BINDING_STRIDE: u32 = 16;
 /// Deterministic set-1 slots for every sampler name in `sources` that is not
 /// `g_Texture0`..`g_Texture7`, assigned from [`WE_EXTRA_TEXTURE_BINDING_BASE`] in sorted
 /// name order (so both stages agree regardless of declaration order).
+/// Declarator names of a `uniform sampler2D ...;` line, whitespace-flexible
+/// (`uniform\tsampler2D    g_Foo , g_Bar[2];` parses). This is the one parser shared
+/// by the binding emitter, the extra-slot allocation and the scene reflect pass:
+/// requiring the exact `"uniform sampler2D "` prefix in one place while the emitter
+/// trimmed first made a tab-aligned declaration emit at an extra slot that the
+/// reflect pass never reported (and vice versa).
+pub fn sampler2d_declarator_names(line: &str) -> Option<Vec<String>> {
+    let rest = line.trim().strip_prefix("uniform")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start().strip_prefix("sampler2D")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let decl = rest.split("//").next().unwrap_or(rest).trim();
+    let decl = decl.trim_end_matches(';').trim();
+    if decl.is_empty() {
+        return None;
+    }
+    Some(
+        split_top_level_commas(decl)
+            .iter()
+            .filter_map(|segment| {
+                let name = segment
+                    .trim()
+                    .split(['[', '='])
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_end_matches(',');
+                is_ident(name).then(|| name.to_string())
+            })
+            .collect(),
+    )
+}
+
 pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
     let mut names: Vec<String> = Vec::new();
     for src in sources {
         for line in src.lines() {
-            let Some(rest) = line.trim().strip_prefix("uniform sampler2D ") else {
+            let Some(declared) = sampler2d_declarator_names(line) else {
                 continue;
             };
-            let decl = rest.split("//").next().unwrap_or(rest).trim();
-            for segment in split_top_level_commas(decl.trim_end_matches(';')) {
-                let name = segment.trim().split('[').next().unwrap_or("").trim();
+            for name in declared {
                 let standard = (0..8).any(|s| name == format!("g_Texture{s}"));
-                if !name.is_empty()
-                    && is_ident(name)
-                    && !standard
-                    && !names.iter().any(|n| n == name)
-                {
-                    names.push(name.to_string());
+                if !standard && !names.iter().any(|n| n == &name) {
+                    names.push(name);
                 }
             }
         }
@@ -1747,12 +1955,16 @@ fn collect_int_defines(sources: &[&str]) -> HashMap<String, usize> {
             let Some(rest) = line.trim().strip_prefix("#define") else {
                 continue;
             };
-            let mut parts = rest.split_whitespace();
+            let trimmed = rest.trim_start();
+            let mut parts = trimmed.split_whitespace();
             let Some(name) = parts.next() else { continue };
             if !is_valid_define_name(name) {
                 continue;
             }
-            let expr = rest[name.len()..]
+            // Slice after the name in the *trimmed* remainder: `rest` still carries the
+            // whitespace after `#define`, so `rest[name.len()..]` lands mid-name whenever
+            // that leading whitespace is longer than the name is short.
+            let expr = trimmed[name.len()..]
                 .split("//")
                 .next()
                 .unwrap_or("")
@@ -2005,9 +2217,23 @@ fn upgrade_to_naga_glsl450(
         if let Some((_, rest)) = f.name.split_once('[') {
             let len = rest.trim_end_matches(']').trim();
             if len.parse::<usize>().is_err() {
-                if let Some(v) = int_defines.get(len) {
-                    if !needed_defines.iter().any(|(n, _)| n.as_str() == len) {
-                        needed_defines.push((int_defines.get_key_value(len).unwrap().0, v));
+                // The bracket text is an expression (`COUNT + 2`, `(COUNT)`): fold it
+                // through the collected defines, and re-emit every define it names so
+                // the folded length (and the original expression text) resolves in the
+                // block emitted ahead of the defining `#define` in the body.
+                if eval_int_expr(len, &int_defines)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .is_some()
+                {
+                    for token in len.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                        if token.is_empty() {
+                            continue;
+                        }
+                        if let Some((name, v)) = int_defines.get_key_value(token) {
+                            if !needed_defines.iter().any(|(n, _)| *n == name) {
+                                needed_defines.push((name, v));
+                            }
+                        }
                     }
                 }
             }
@@ -2113,9 +2339,10 @@ fn upgrade_to_naga_glsl450(
                             .split_once('[')
                             .and_then(|(_, n)| {
                                 let n = n.trim_end_matches(']').trim();
-                                n.parse::<u32>()
-                                    .ok()
-                                    .or_else(|| int_defines.get(n).map(|v| *v as u32))
+                                n.parse::<u32>().ok().or_else(|| {
+                                    eval_int_expr(n, &int_defines)
+                                        .and_then(|v| u32::try_from(v).ok())
+                                })
                             })
                             .unwrap_or(1)
                             .max(1);
@@ -2131,32 +2358,27 @@ fn upgrade_to_naga_glsl450(
                 }
                 continue;
             }
-            if let Some(rest) = t.strip_prefix("uniform ") {
-                let decl = rest.split("//").next().unwrap_or(rest).trim();
-                if let Some(sampler_decl) = decl.strip_prefix("sampler2D ") {
+            if t.strip_prefix("uniform")
+                .is_some_and(|r| r.starts_with(char::is_whitespace))
+            {
+                if let Some(declared) = sampler2d_declarator_names(t) {
                     // `naga::front::glsl` has no combined `sampler2D` uniform type, so each WE
                     // sampler is split into a `texture2D` at (set 1, binding N) and a `sampler`
                     // at (set 1, binding N + 8); a macro re-combines them at every use site.
                     // Grouped declarators emit one pair per name, and the slot is matched on
                     // the exact name (`g_Texture10` must not alias slot 1 via substring).
+                    // The declarator list comes from the shared whitespace-flexible parser
+                    // (`sampler2d_declarator_names`), so a tab-aligned declaration emits at
+                    // exactly the slot the extra-slot allocation and reflect pass compute.
+                    // An array declaration (`sampler2D g_Texture0[2]`) is emitted under its
+                    // base name only: the base slot carries element 0's binding
+                    // (per-element bindings for indexed uses are not modelled), so a bare
+                    // `g_Texture0` samples element 0 and `g_Texture0[0]` still expands
+                    // through the macro. Reflection strips `[..]` the same way.
                     let mut emitted_samplers: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
-                    for segment in split_top_level_commas(sampler_decl) {
-                        // An array declaration (`sampler2D g_Texture0[2]`) is emitted under
-                        // its base name only: the base slot carries element 0's binding
-                        // (per-element bindings for indexed uses are not modelled), so a
-                        // bare `g_Texture0` samples element 0 and `g_Texture0[0]` still
-                        // expands through the macro. Reflection strips `[..]` the same way.
-                        let name = segment
-                            .trim()
-                            .trim_end_matches(';')
-                            .trim()
-                            .split('[')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if name.is_empty() || !emitted_samplers.insert(name.clone()) {
+                    for name in declared {
+                        if !emitted_samplers.insert(name.clone()) {
                             continue;
                         }
                         let name = name.as_str();
@@ -2197,20 +2419,42 @@ fn upgrade_to_naga_glsl450(
     (v450, f450, uniform_fields, total_ubo_size)
 }
 
+/// Array length in `raw_name`'s brackets, folded through the collected `#define`s:
+/// the bracket text is an expression (`COUNT`, `COUNT + 2`, `(COUNT)`), not just a
+/// plain number or a bare define name.
+fn bracket_array_count(raw_name: &str, int_defines: &HashMap<String, usize>) -> usize {
+    let Some(bracket_idx) = raw_name.find('[') else {
+        return 1;
+    };
+    // Up to the matching `]` (a nested index in the length is not expected, but a
+    // trailing `]` trim would cut a `]`-less expression short anyway).
+    let inner = &raw_name[bracket_idx + 1..];
+    let len_str = inner.trim_end_matches(']').trim();
+    len_str
+        .parse::<usize>()
+        .ok()
+        .or_else(|| eval_int_expr(len_str, int_defines).and_then(|v| usize::try_from(v).ok()))
+        .unwrap_or(1)
+}
+
 fn std140_align_and_size(
     glsl_type: &str,
     raw_name: &str,
     int_defines: &HashMap<String, usize>,
 ) -> (usize, usize) {
-    if let Some(bracket_idx) = raw_name.find('[') {
-        let len_str = raw_name[bracket_idx + 1..].trim_end_matches(']');
-        let count = len_str
-            .parse::<usize>()
-            .ok()
-            .or_else(|| int_defines.get(len_str).copied())
-            .unwrap_or(1);
-        return (16, 16 * count);
+    if raw_name.contains('[') {
+        let count = bracket_array_count(raw_name, int_defines);
+        // std140 array stride: the element size rounded up to a 16-byte multiple
+        // (scalar/vec2/vec3 elements stride 16, mat3 strides its 48-byte size,
+        // mat4 64) — not a flat 16*count for every element type.
+        let (_, elem_size) = std140_scalar_align_and_size(glsl_type);
+        let stride = elem_size.div_ceil(16) * 16;
+        return (16, stride * count);
     }
+    std140_scalar_align_and_size(glsl_type)
+}
+
+fn std140_scalar_align_and_size(glsl_type: &str) -> (usize, usize) {
     match glsl_type {
         "float" | "int" | "uint" | "bool" => (4, 4),
         "vec2" | "ivec2" | "uvec2" | "bvec2" | "float2" | "int2" | "uint2" | "bool2" => (8, 8),

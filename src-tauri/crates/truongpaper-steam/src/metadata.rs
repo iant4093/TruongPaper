@@ -57,7 +57,17 @@ fn recognized_banned_flag(value: &serde_json::Value) -> Option<bool> {
             match t.as_str() {
                 "true" | "1" => Some(true),
                 "false" | "0" => Some(false),
-                _ => t.parse::<i64>().ok().map(|n| n != 0),
+                _ => t
+                    .parse::<i64>()
+                    .ok()
+                    .map(|n| n != 0)
+                    // Float spellings ("0.0"/"1.0"/"-1.0") are numeric too.
+                    .or_else(|| {
+                        t.parse::<f64>()
+                            .ok()
+                            .filter(|f| f.is_finite())
+                            .map(|f| f != 0.0)
+                    }),
             }
         }
         _ => None,
@@ -97,10 +107,23 @@ pub fn parse_published_file_details(
         bail!("Workshop item #{workshop_id} is banned on Steam");
     }
 
-    // The response must describe the item that was asked for.
+    // The response must describe the item that was asked for. A float-spelled
+    // string id ("2841928371.0") is canonicalized through the float-int parse
+    // first, so it compares equal to the requested digit id below.
     let returned_id = details.get("publishedfileid").and_then(|v| {
         v.as_str()
-            .map(|s| s.trim().to_string())
+            .map(|s| {
+                let t = s.trim();
+                if crate::workshop_id::normalize_workshop_id(t).is_some() {
+                    t.to_string()
+                } else {
+                    t.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 0.0)
+                        .map(|f| (f as u64).to_string())
+                        .unwrap_or_else(|| t.to_string())
+                }
+            })
             .or_else(|| v.as_u64().map(|n| n.to_string()))
             .or_else(|| {
                 v.as_f64()
@@ -234,6 +257,14 @@ mod tests {
     }
 
     #[test]
+    fn float_spelled_publishedfileid_matches_the_requested_item() {
+        let mut body = sample(431960);
+        body["response"]["publishedfiledetails"][0]["publishedfileid"] = json!("2841928371.0");
+        let p = parse_published_file_details("2841928371", &body).unwrap();
+        assert_eq!(p.workshop_id, "2841928371");
+    }
+
+    #[test]
     fn rejects_mismatched_id_and_untrusted_preview_host() {
         assert!(parse_published_file_details("999", &sample(431960)).is_err());
         let mut body = sample(431960);
@@ -274,6 +305,7 @@ mod tests {
             json!(-1),
             json!("true"),
             json!(" 1 "),
+            json!("1.0"),
             json!("yes"),
         ] {
             let mut b = sample(431960);
@@ -288,6 +320,7 @@ mod tests {
             json!(0.0),
             json!(false),
             json!("0"),
+            json!("0.0"),
             json!(" false "),
         ] {
             let mut b = sample(431960);

@@ -268,6 +268,13 @@ pub struct SceneRuntime {
     disabled_slots: Vec<String>,
     /// Slots dropped for throwing on every frame (subset reported separately in diagnostics).
     failed_slots: Vec<String>,
+    /// Slots disabled by the engine during `applyUserProperties` whose timers keep
+    /// running in the engine (handler-throw disables never stop timers): stepping must
+    /// continue for their timers even when no slot remains registered. The engine
+    /// exposes no slow/throw split for handler disables, so slots disabled in the
+    /// apply context are tracked here conservatively (a slow-apply disable is tracked
+    /// too; stepping an idle engine is harmless next to not stepping live timers).
+    timer_active_slots: Vec<String>,
     /// Something other than a slot result may have written graph properties since the slots
     /// were last applied (user properties, script layer writes, animations, load).
     reapply_all: bool,
@@ -369,6 +376,7 @@ impl SceneRuntime {
             synced: HashMap::new(),
             slot_values: HashMap::new(),
             failed_slots: Vec::new(),
+            timer_active_slots: Vec::new(),
             reapply_all: true,
             script_owned_fields: HashSet::new(),
             effect_visibility: HashMap::new(),
@@ -435,9 +443,15 @@ impl SceneRuntime {
                 .to_string();
             let prop = ScriptProperty::parse(&slot.property);
             let raw = if slot.initial_value.trim().is_empty() {
-                rt.graph
-                    .find_layer(&layer_key)
-                    .zip(prop)
+                // A `text` slot's initial value comes from its text layer, like the
+                // pre-pull above: plain `find_layer` would read a same-named picture
+                // layer's empty text instead of the clock's.
+                let li = if prop == Some(ScriptProperty::Text) {
+                    rt.graph.find_text_layer(&layer_key)
+                } else {
+                    rt.graph.find_layer(&layer_key)
+                };
+                li.zip(prop)
                     .and_then(|(li, p)| rt.graph.property_value_string(li, p))
                     .unwrap_or_default()
             } else {
@@ -525,13 +539,18 @@ impl SceneRuntime {
     }
 
     /// Whether the engine should step at all: while any slot is registered, and also while
-    /// only throwing-disabled (`failed_slots`) slots remain — such a slot keeps its timers
-    /// running in the engine, and gating on `registered_slots` alone would stop them (and
-    /// the engine) for good when it was the sole slot. Slow-disabled slots are permanently
-    /// off in the engine (timers stopped, never re-enabled), so they must not hold this
-    /// open: stepping the engine for them alone would spin forever doing nothing.
+    /// only throwing-disabled slots remain — such a slot keeps its timers running in
+    /// the engine, and gating on `registered_slots` alone would stop them (and the
+    /// engine) for good when it was the sole slot. That covers update-throwers
+    /// (`failed_slots`) and `applyUserProperties`-throwers (`timer_active_slots`, whose
+    /// handler disables land in the engine's disabled list, not its failed list).
+    /// Slow-disabled slots are permanently off in the engine (timers stopped, never
+    /// re-enabled), so they must not hold this open: stepping the engine for them
+    /// alone would spin forever doing nothing.
     fn wants_script_frames(&self) -> bool {
-        !self.registered_slots.is_empty() || !self.failed_slots.is_empty()
+        !self.registered_slots.is_empty()
+            || !self.failed_slots.is_empty()
+            || !self.timer_active_slots.is_empty()
     }
 
     /// Runs one zero-length script frame so `update` outputs (text, origin, visibility) are in
@@ -612,6 +631,10 @@ impl SceneRuntime {
             if self.failed_slots.contains(slot) {
                 log.push(format!(
                     "SceneScript {slot} disabled: its update threw on every frame"
+                ));
+            } else if self.timer_active_slots.contains(slot) {
+                log.push(format!(
+                    "SceneScript {slot} disabled: its applyUserProperties handler threw on every change"
                 ));
             } else {
                 log.push(format!(
@@ -710,7 +733,7 @@ impl SceneRuntime {
             left_64,
             right_64,
         });
-        self.drop_disabled_slots();
+        self.drop_disabled_slots(false);
         let out = stepped?;
         let mut changed: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(out.slots.len());
@@ -744,8 +767,12 @@ impl SceneRuntime {
     }
 
     /// Forgets slots the engine disabled (frame-budget circuit breaker).
-    fn drop_disabled_slots(&mut self) {
-        self.failed_slots.extend(self.engine.take_failed_slots());
+    /// `from_apply_user_properties` marks slots disabled by an `applyUserProperties`
+    /// call (handler throws keep their timers running in the engine) as timer-active,
+    /// so `wants_script_frames` keeps stepping for them.
+    fn drop_disabled_slots(&mut self, from_apply_user_properties: bool) {
+        let failed = self.engine.take_failed_slots();
+        self.failed_slots.extend(failed.iter().cloned());
         for slot in self.engine.take_disabled_slots() {
             tracing::warn!(
                 "scene {}: SceneScript '{slot}' disabled after repeated frame-budget overruns",
@@ -753,6 +780,12 @@ impl SceneRuntime {
             );
             self.registered_slots.retain(|s| *s != slot);
             self.slot_values.remove(&slot);
+            if from_apply_user_properties
+                && !failed.contains(&slot)
+                && !self.timer_active_slots.contains(&slot)
+            {
+                self.timer_active_slots.push(slot.clone());
+            }
             self.disabled_slots.push(slot);
         }
     }
@@ -763,6 +796,7 @@ impl SceneRuntime {
         for (slot, value) in self.engine.reenable_disabled_slots() {
             self.disabled_slots.retain(|s| *s != slot);
             self.failed_slots.retain(|s| *s != slot);
+            self.timer_active_slots.retain(|s| *s != slot);
             if !self.registered_slots.contains(&slot) {
                 self.registered_slots.push(slot.clone());
             }
@@ -833,14 +867,14 @@ impl SceneRuntime {
         if !self.engine.has_cursor_handler(kind) {
             // No script listens: only the cursor input changes, no layer traffic.
             let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
-            self.drop_disabled_slots();
+            self.drop_disabled_slots(false);
             return result;
         }
         self.push_layers()?;
         let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
         // A handler that overran its budget is disabled by the engine during dispatch:
         // drop it here too, not only in the frame step.
-        self.drop_disabled_slots();
+        self.drop_disabled_slots(false);
         result?;
         self.pull_layers()?;
         Ok(())
@@ -941,10 +975,10 @@ impl SceneRuntime {
         self.push_layers()?;
         let applied = self.engine.apply_user_properties(&changed_json);
         // Slots the engine disabled while applying (slow/throwing `applyUserProperties`)
-        // keep their timers running in the engine: register them host-side here (failed /
-        // disabled slots) or `wants_script_frames` would drop a sole such slot and stop
-        // stepping — timers included — for good.
-        self.drop_disabled_slots();
+        // are recorded host-side here: throwing ones keep their timers running in the
+        // engine (tracked timer-active), or `wants_script_frames` would drop a sole
+        // such slot and stop stepping — timers included — for good.
+        self.drop_disabled_slots(true);
         applied?;
         self.pull_layers()?;
         self.settle_scripts();
@@ -1216,7 +1250,17 @@ impl SceneRuntime {
             ) {
                 applied += 1;
             }
-            self.graph.apply_layer_text(&s.name, &s.text);
+            // Only write text back when this pull actually changed the text, or the
+            // layer this state belongs to is itself a text layer. Applying it for
+            // every pulled layer handed a picture layer's empty `text` to a
+            // same-named text layer (`find_text_layer` resolves by name), clearing
+            // e.g. a clock that shares its name with a picture.
+            let layer_is_text = self.graph.find_layer(&s.name).is_some_and(|li| {
+                matches!(self.graph.layers[li].kind, SceneLayerKind::Text { .. })
+            });
+            if layer_is_text || changed_props.contains(&ScriptProperty::Text) {
+                self.graph.apply_layer_text(&s.name, &s.text);
+            }
             match self.synced.get_mut(&s.name) {
                 Some(cur) => *cur = s.clone(),
                 None => {

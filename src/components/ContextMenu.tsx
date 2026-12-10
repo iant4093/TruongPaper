@@ -148,6 +148,9 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        // One Escape closes only the top layer: same-node capture listeners
+        // (e.g. an open dropdown's) must not also fire for this keypress.
+        event.stopImmediatePropagation();
         closeAndRestore();
       } else if (event.key === 'Tab') {
         event.preventDefault();

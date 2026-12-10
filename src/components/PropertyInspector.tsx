@@ -83,6 +83,13 @@ export function propertyBoolValue(value: string | number | boolean | undefined):
  */
 type ConditionValue = string | number | boolean | undefined;
 
+/** Parse-failure sentinel for the condition evaluator. Distinct from every
+ *  real value — in particular from `null` (a null-valued prop at runtime) and
+ *  from `undefined` (a missing prop): conflating failure with null made a
+ *  null-valued property fail the whole condition open instead of evaluating
+ *  with that property as a plain (falsy) value. */
+const PARSE_FAILURE: unique symbol = Symbol('property-condition-parse-failure');
+
 /** Bool encodings Wallpaper Engine mixes freely: true, 1, '1', 'true' (and their falses),
  *  with strings compared trimmed and case-folded (' True ', 'FALSE'). */
 function asBool(value: ConditionValue): boolean | null {
@@ -90,6 +97,13 @@ function asBool(value: ConditionValue): boolean | null {
     const normalized = value.trim().toLowerCase();
     if (normalized === 'true' || normalized === '1') return true;
     if (normalized === 'false' || normalized === '0') return false;
+    // Numeric spellings of 0/1 ('0.0', '1.00', …) and the empty string take the
+    // numeric path (Number('') === 0): '0.0' is a false, not a non-empty truthy
+    // string. Other numbers ('2') are NOT bool encodings and stay null here.
+    if (normalized === '') return false;
+    const numeric = Number(normalized);
+    if (numeric === 0) return false;
+    if (numeric === 1) return true;
     return null;
   }
   if (value === true || value === 1) return true;
@@ -100,13 +114,20 @@ function asBool(value: ConditionValue): boolean | null {
 function conditionTruthy(value: ConditionValue): boolean {
   const bool = asBool(value);
   if (bool !== null) return bool;
-  if (typeof value === 'number') return Number.isFinite(value) && value !== 0;
+  // JS truthiness for numbers: ±Infinity is nonzero (truthy); only 0/-0 and NaN
+  // are falsy. (Number.isFinite would wrongly make Infinity falsy.)
+  if (typeof value === 'number') return value !== 0 && !Number.isNaN(value);
   if (typeof value === 'string') return value.trim() !== '';
   return false;
 }
 
 /** Equality with bool-encoding normalization: 1, '1' and true are the same value here. */
 function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
+  // Missing (undefined) only equals missing, and null only equals null: the
+  // String() fallbacks below would otherwise make missing == 'undefined' (and
+  // a null prop == the literal 'null').
+  if (a === undefined || b === undefined) return a === undefined && b === undefined;
+  if ((a as unknown) === null || (b as unknown) === null) return (a as unknown) === null && (b as unknown) === null;
   const ab = asBool(a);
   const bb = asBool(b);
   if (ab !== null && bb !== null) return ab === bb;
@@ -126,6 +147,22 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
  *  (not numerically, which would make '10' > '2' false-by-accident via NaN);
  *  everything else compares numerically with bool encodings normalized. */
 function conditionRelational(op: string, lhs: ConditionValue, rhs: ConditionValue): boolean | null {
+  // Bool encodings normalize on BOTH sides first (so 'True' > 'false', '1' >=
+  // 'true', ' 0.0 ' < '1' compare as bools), instead of falling into the raw
+  // lexicographic string path below.
+  const lhsBool = asBool(lhs);
+  const rhsBool = asBool(rhs);
+  if (lhsBool !== null && rhsBool !== null) {
+    const a = lhsBool ? 1 : 0;
+    const b = rhsBool ? 1 : 0;
+    switch (op) {
+      case '>=': return a >= b;
+      case '<=': return a <= b;
+      case '>': return a > b;
+      case '<': return a < b;
+      default: return null;
+    }
+  }
   if (typeof lhs === 'string' && typeof rhs === 'string') {
     switch (op) {
       case '>=': return lhs >= rhs;
@@ -241,7 +278,7 @@ export function evaluatePropertyCondition(
   // Bounds against pathological conditions: the paren backtracking in
   // parseOperand re-parses subtrees, which is exponential in nesting depth
   // without a cap (tokenization is memoized above; this caps the parse too).
-  // Past either bound the parse fails open (null → true at the top).
+  // Past either bound the parse fails open (PARSE_FAILURE → true at the top).
   const MAX_DEPTH = 32;
   const MAX_STEPS = 4096;
   let steps = 0;
@@ -250,34 +287,36 @@ export function evaluatePropertyCondition(
   // operand, not to a following comparison: `!a.value > 0` is `(!a.value) > 0`), a
   // parenthesized operand `(a.value)`, or a parenthesized boolean expression used as
   // an operand (e.g. the right side of a chained comparison: `a == (b > 0)`).
-  const parseOperand = (depth = 0): ConditionValue | null => {
-    if (depth > MAX_DEPTH || ++steps > MAX_STEPS) return null;
+  const parseOperand = (depth = 0): ConditionValue | typeof PARSE_FAILURE => {
+    if (depth > MAX_DEPTH || ++steps > MAX_STEPS) return PARSE_FAILURE;
     const tok = peek();
-    if (!tok) return null;
+    if (!tok) return PARSE_FAILURE;
     if (tok.kind === 'not') {
       pos += 1;
       const inner = parseOperand(depth + 1);
-      return inner === null ? null : !conditionTruthy(inner);
+      return inner === PARSE_FAILURE ? PARSE_FAILURE : !conditionTruthy(inner);
     }
     if (tok.kind === 'lparen') {
       const saved = pos;
       pos += 1;
       const grouped = parseOperand(depth + 1);
-      if (grouped !== null && peek()?.kind === 'rparen') { pos += 1; return grouped; }
+      if (grouped !== PARSE_FAILURE && peek()?.kind === 'rparen') { pos += 1; return grouped; }
       pos = saved + 1;
       const inner = parseOr(depth + 1);
-      if (inner === null || peek()?.kind !== 'rparen') return null;
+      if (inner === PARSE_FAILURE || peek()?.kind !== 'rparen') return PARSE_FAILURE;
       pos += 1;
       return inner;
     }
+    // A prop value passes through as-is: undefined stays missing, and a
+    // runtime null stays null — neither is a parse failure.
     if (tok.kind === 'prop') { pos += 1; return currentValues[tok.name]; }
-    if (tok.kind !== 'value') return null;
+    if (tok.kind !== 'value') return PARSE_FAILURE;
     pos += 1;
     return tok.value;
   };
-  const parsePrimary = (depth = 0): boolean | null => {
+  const parsePrimary = (depth = 0): boolean | typeof PARSE_FAILURE => {
     const first = parseOperand(depth);
-    if (first === null) return null;
+    if (first === PARSE_FAILURE) return PARSE_FAILURE;
     // Chained comparisons associate left: a < b < c is ((a < b) < c), with the
     // boolean result feeding the next comparison — instead of leaving the
     // second operator as trailing tokens.
@@ -287,44 +326,44 @@ export function evaluatePropertyCondition(
       const op = (peek() as { op: string }).op;
       pos += 1;
       const rhs = parseOperand(depth);
-      if (rhs === null) return null;
+      if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       if (op === '==') lhs = conditionEquals(lhs, rhs);
       else if (op === '!=') lhs = !conditionEquals(lhs, rhs);
       else {
         const rel = conditionRelational(op, lhs, rhs);
-        if (rel === null) return null;
+        if (rel === null) return PARSE_FAILURE;
         lhs = rel;
       }
       compared = true;
     }
     return compared ? (lhs as boolean) : conditionTruthy(lhs);
   };
-  const parseUnary = (depth = 0): boolean | null => parsePrimary(depth);
-  const parseAnd = (depth = 0): boolean | null => {
+  const parseUnary = (depth = 0): boolean | typeof PARSE_FAILURE => parsePrimary(depth);
+  const parseAnd = (depth = 0): boolean | typeof PARSE_FAILURE => {
     let result = parseUnary(depth);
-    if (result === null) return null;
+    if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'and') {
       pos += 1;
       const rhs = parseUnary(depth);
-      if (rhs === null) return null;
+      if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = result && rhs;
     }
     return result;
   };
-  const parseOr = (depth = 0): boolean | null => {
+  const parseOr = (depth = 0): boolean | typeof PARSE_FAILURE => {
     let result = parseAnd(depth);
-    if (result === null) return null;
+    if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'or') {
       pos += 1;
       const rhs = parseAnd(depth);
-      if (rhs === null) return null;
+      if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = result || rhs;
     }
     return result;
   };
   try {
     const result = parseOr();
-    if (result === null || pos !== tokens.length) return true;
+    if (result === PARSE_FAILURE || pos !== tokens.length) return true;
     return result;
   } catch {
     return true;

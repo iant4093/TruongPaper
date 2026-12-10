@@ -49,12 +49,18 @@ export class ModalErrorBoundary extends React.Component<{ children: React.ReactN
     return { error };
   }
 
+  private reported = false;
+
   componentDidCatch(error: Error): void {
     console.error('A modal failed to load', error);
     // The parent clears the modal-open store flag (so a stale open modal cannot
     // re-render into this boundary forever) and surfaces the failure; the boundary
     // itself is keyed by that open state at the call site, so reopening remounts
-    // it with a fresh (null) error instead of latching the first failure.
+    // it with a fresh (null) error instead of latching the first failure. Report
+    // only once per mount: the parent's cleanup flips the open flag, which can
+    // remount this boundary and re-fire the same cached lazy rejection.
+    if (this.reported) return;
+    this.reported = true;
     this.props.onError?.(error);
   }
 
@@ -200,23 +206,52 @@ export const App: React.FC = () => {
   const steamModalOpen = useAppStore((s) => s.authModalOpen);
   const previewWorkshopId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
   const closeSteamAuthModal = useAppStore((s) => s.closeSteamAuthModal);
+  const closeWorkshopPreview = useAppStore((s) => s.closeWorkshopPreview);
+  // One error toast per modal failure episode: a failed lazy chunk also throws
+  // again when the cleanup above flips the open flag and remounts the boundary
+  // (the rejection is cached), so the same failure must not toast twice. The
+  // episode ends when the modal is (re)opened for a different preview / again.
+  const reportedModalErrorsRef = useRef<ReadonlySet<string>>(new Set());
+  const prevPreviewKeyRef = useRef<string | null>(previewWorkshopId);
+  useEffect(() => {
+    if (prevPreviewKeyRef.current === previewWorkshopId) return;
+    prevPreviewKeyRef.current = previewWorkshopId;
+    reportedModalErrorsRef.current = new Set([...reportedModalErrorsRef.current].filter((k) => !k.startsWith('preview:')));
+  }, [previewWorkshopId]);
+  const prevSteamOpenRef = useRef(steamModalOpen);
+  useEffect(() => {
+    const was = prevSteamOpenRef.current;
+    prevSteamOpenRef.current = steamModalOpen;
+    if (!was && steamModalOpen) {
+      reportedModalErrorsRef.current = new Set([...reportedModalErrorsRef.current].filter((k) => !k.startsWith('steam:')));
+    }
+  }, [steamModalOpen]);
+  const reportModalError = useCallback((kind: 'steam' | 'preview', err: Error, cleanup: () => void) => {
+    cleanup();
+    const key = `${kind}:${err.message}`;
+    if (reportedModalErrorsRef.current.has(key)) return;
+    reportedModalErrorsRef.current = new Set(reportedModalErrorsRef.current).add(key);
+    toast.error(err, kind === 'steam' ? 'Steam sign-in could not be loaded' : 'Workshop preview could not be loaded');
+  }, []);
   const openCurrentDetails = useCallback(() => {
     const s = useAppStore.getState();
     const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
     const source = m?.activeSource;
-    if (source?.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
-    else if (source?.kind === 'playlist') s.selectPlaylist(source.playlistId);
-    else if (source?.kind === 'photo_api') s.selectPhotoSource();
-    // 'none' has no selection of its own, and no monitor means nothing to show:
-    // don't latch the drawer open onto whatever stale selection happens to exist.
-    if (!source || source.kind === 'none') return;
-    // Only latch open when the target is actually inspectable (loaded): an unloaded
-    // workshop/playlist id selects nothing showable, and latching detailsOpen would
-    // pop the drawer open later, unprompted, if that id ever appears.
+    // No monitor at all: clear any latched drawer instead of leaving it open.
+    if (!source) { setDetailsOpen(false); return; }
+    // 'none' has no selection of its own: don't latch the drawer open onto
+    // whatever stale selection happens to exist.
+    if (source.kind === 'none') return;
+    // Only select (and latch open) when the target is actually inspectable
+    // (loaded): selecting first would destroy the prior selection for an
+    // unloaded id that selects nothing showable. Checking first keeps it.
     const inspectable = source.kind === 'photo_api'
       || (source.kind === 'workshop' && s.wallpapers.some((w) => w.wallpaperId === source.wallpaperId))
       || (source.kind === 'playlist' && s.playlists.some((p) => p.playlistId === source.playlistId));
     if (!inspectable) { setDetailsOpen(false); return; }
+    if (source.kind === 'workshop') s.selectWallpaper(source.wallpaperId);
+    else if (source.kind === 'playlist') s.selectPlaylist(source.playlistId);
+    else if (source.kind === 'photo_api') s.selectPhotoSource();
     setDetailsOpen(true);
   }, []);
 
@@ -264,12 +299,13 @@ export const App: React.FC = () => {
       {/* Keyed by the modal-open state: closing/reopening (or a different preview)
           remounts the boundary, resetting a latched error. */}
       <ModalErrorBoundary key={`steam:${steamModalOpen ? 'open' : 'closed'}`}
-        onError={(err) => { closeSteamAuthModal(); toast.error(err, 'Steam sign-in could not be loaded'); }}>
+        onError={(err) => reportModalError('steam', err, closeSteamAuthModal)}>
         <Suspense fallback={null}>
           {authOpen && <SteamAuthModal />}
         </Suspense>
       </ModalErrorBoundary>
-      <ModalErrorBoundary key={`preview:${previewWorkshopId ?? 'closed'}`}>
+      <ModalErrorBoundary key={`preview:${previewWorkshopId ?? 'closed'}`}
+        onError={(err) => reportModalError('preview', err, closeWorkshopPreview)}>
         <Suspense fallback={null}>
           {previewOpen && <WorkshopPreviewModal />}
         </Suspense>

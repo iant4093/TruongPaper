@@ -84,13 +84,26 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
     document.getElementById(`${id}-trigger`)?.focus();
   };
 
+  // Escape via a native document capture listener (not React synthetic, which
+  // is delegated at the app root and loses to a modal's own document-capture
+  // handler on the way down): this preempts the modal capture handler so the
+  // picker — the top layer — closes first. Works with focus on the trigger too.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      close();
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, id]);
+
   return (
-    // Escape is handled at the wrapper in the capture phase (a bubble-only handler
-    // can be swallowed by a modal's capture-phase Escape handler before it reaches
-    // here), and it works with focus on the trigger too, not only inside the panel.
-    <div className="property-field" onKeyDownCapture={(event) => {
-      if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); close(); }
-    }}>
+    <div className="property-field">
       <span id={`${id}-label`}>{label}</span>
       <button
         type="button"

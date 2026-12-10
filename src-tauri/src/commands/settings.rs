@@ -49,9 +49,11 @@ pub async fn settings_update(
         // the hotkeys/autostart could not be put back, or the caller believes the previous
         // state was fully restored when it was not.
         let restore_hotkeys = |app: &AppHandle| -> Result<(), String> {
-            // Same gate as the forward registration above: a rollback during the
-            // updater window must not re-arm the shortcuts either.
-            if hotkeys_changed && !updater_shutdown {
+            // Same gate as the forward registration above, but *re-read* now: the
+            // updater window may have opened after the sample taken at entry (while
+            // this update was registering/persisting), and a rollback then must not
+            // re-arm the shortcuts either.
+            if hotkeys_changed && !crate::commands::updater::updater_shutdown_requested() {
                 crate::controls::apply_hotkeys(app, &before.next_hotkey, &before.pause_hotkey)
                     .map_err(|err| format!("could not restore the previous hotkeys: {err}"))
             } else {

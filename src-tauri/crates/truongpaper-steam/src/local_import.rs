@@ -180,7 +180,17 @@ fn copy_file_counted(from: &Path, to: &Path, total: &mut u64) -> Result<()> {
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path, total: &mut u64, entries: &mut usize) -> Result<()> {
+fn copy_tree(
+    from: &Path,
+    to: &Path,
+    total: &mut u64,
+    entries: &mut usize,
+    depth: usize,
+) -> Result<()> {
+    // Mirror `measure`'s depth bound: the copy must not wander deeper than the
+    // measured tree was allowed to be (a source swapped between measure and
+    // copy could otherwise recurse unboundedly).
+    ensure!(depth <= MAX_DEPTH, "That folder is nested too deeply.");
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -191,7 +201,7 @@ fn copy_tree(from: &Path, to: &Path, total: &mut u64, entries: &mut usize) -> Re
         if kind.is_symlink() {
             bail!("The folder contains a symbolic link, which cannot be imported.");
         } else if kind.is_dir() {
-            copy_tree(&entry.path(), &target, total, entries)?;
+            copy_tree(&entry.path(), &target, total, entries, depth + 1)?;
         } else if kind.is_file() {
             // Bytes are counted during the copy (not the earlier measure): a file
             // swapped or grown between measure and copy aborts mid-copy over the cap.
@@ -212,8 +222,15 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
     // install whose cleanup failed — and a destination the user later deleted on
     // purpose — is discarded, not resurrected.
     let marker = local_root.join(format!(".{folder}.installing"));
+    // The marker write is CHECKED and aborts before the destination is moved
+    // aside: without it, a crash mid-swap could not be told apart from a
+    // user deletion, and the aside copy must never be stranded unmarked.
+    let mut marker_written = false;
     let previous = if dest.exists() {
-        let _ = fs::write(&marker, b"installing");
+        fs::write(&marker, b"installing").context(
+            "Could not mark the import in progress; the previous copy was left untouched",
+        )?;
+        marker_written = true;
         let aside = local_root.join(format!(".{folder}.previous"));
         let _ = fs::remove_dir_all(&aside);
         fs::rename(&dest, &aside).context(
@@ -241,13 +258,18 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
             },
             None => true,
         };
-        if restored {
+        // Only OUR marker (written and checked above) may be cleared, and only
+        // after a successful restore: a pre-existing marker from an earlier
+        // interrupted install is crash evidence and stays for the next scan.
+        if restored && marker_written {
             let _ = fs::remove_file(&marker);
         }
         return Err(err).context("Could not finish the import");
     }
     // New copy in place: the install is no longer "in progress".
-    let _ = fs::remove_file(&marker);
+    if marker_written {
+        let _ = fs::remove_file(&marker);
+    }
     if let Some(aside) = previous {
         // The new copy is in place; a failed cleanup leaves a hidden `.previous` folder
         // that the next scan retries (and restores from if the destination ever vanishes).
@@ -259,6 +281,62 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
         }
     }
     Ok(dest)
+}
+
+/// Spot-checks the STAGED payload named by the project's `file` field before
+/// the install swap: it must exist as a regular non-empty file, and a video
+/// payload must carry its container header (ISO-BMFF `ftyp`/`moov`/… box for
+/// mp4/mov, EBML magic for webm/mkv). A truncated or swapped-mid-copy payload
+/// aborts here, with the previous good import untouched.
+fn validate_staged_payload(staged: &Path, project: &serde_json::Value) -> Result<()> {
+    use std::io::Read as _;
+    let Some(file) = project
+        .get("file")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let payload = staged.join(file);
+    let meta =
+        fs::symlink_metadata(&payload).context("The staged copy is missing its main file.")?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "The staged copy is missing its main file."
+    );
+    ensure!(meta.len() > 0, "The staged copy's main file is empty.");
+    let kind = project
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if kind == "video" {
+        let mut head = [0u8; 12];
+        let mut f = fs::File::open(&payload)?;
+        let n = f.read(&mut head)?;
+        let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "mp4" | "mov" => ensure!(
+                n >= 8
+                    && [
+                        b"ftyp".as_slice(),
+                        b"moov".as_slice(),
+                        b"free".as_slice(),
+                        b"skip".as_slice(),
+                        b"mdat".as_slice(),
+                        b"wide".as_slice(),
+                    ]
+                    .contains(&&head[4..8]),
+                "The staged copy's video file does not look like an MP4 or MOV video."
+            ),
+            "webm" | "mkv" => ensure!(
+                n >= 4 && head[..4] == [0x1a, 0x45, 0xdf, 0xa3],
+                "The staged copy's video file does not look like a WebM or MKV video."
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn finish(dest: &Path, folder: &str) -> Result<DiscoveredWorkshopWallpaper> {
@@ -311,7 +389,7 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
         // document would otherwise replace the previous copy and only then be rejected.
         ensure!(parsed.is_object(), "project.json must be a JSON object.");
         measure(&canonical, 0, &mut 0)?;
-        copy_tree(&canonical, &staged, &mut 0, &mut 0)?;
+        copy_tree(&canonical, &staged, &mut 0, &mut 0, 0)?;
     } else if meta.is_file() {
         ensure!(
             is_video(&canonical),
@@ -362,6 +440,7 @@ pub fn import_local(source: &Path, local_root: &Path) -> Result<DiscoveredWorksh
             parsed.is_object(),
             "The staged copy has no usable project.json."
         );
+        validate_staged_payload(&staged, &parsed)?;
     }
     let dest = install(&staged, &root, &folder)?;
     finish(&dest, &folder)
@@ -405,15 +484,24 @@ fn newest_mtime_within(
                 return false;
             }
         }
+        // Any read_dir failure makes the measurement INCOMPLETE ("not provably
+        // stale" → the caller keeps the staging folder): a folder we cannot
+        // fully walk must never be deleted on a partial measurement.
         let Ok(entries) = fs::read_dir(dir) else {
-            return true;
+            return false;
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            // Count EVERY entry (files and dirs alike): the visit budget bounds
+            // the whole walk, not just the directories visited.
+            *seen += 1;
             if *seen > MAX_SWEEP_VISITS {
                 return false;
             }
+            let Ok(entry) = entry else {
+                return false;
+            };
             let Ok(kind) = entry.file_type() else {
-                continue;
+                return false;
             };
             if kind.is_symlink() {
                 continue;
@@ -634,7 +722,7 @@ mod tests {
     fn imports_a_video_with_generated_project() {
         let base = tmp("video");
         let video = base.join("Clip One.MP4");
-        fs::write(&video, [0u8; 16]).unwrap();
+        fs::write(&video, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00").unwrap();
         let root = base.join("local");
         let item = import_local(&video, &root).unwrap();
         assert_eq!(item.r#type, "video");
@@ -687,6 +775,27 @@ mod tests {
         let text = base.join("notes.txt");
         fs::write(&text, "x").unwrap();
         assert_eq!(planned_local_import_id(&text), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rejects_garbage_video_and_folder_missing_its_main_file() {
+        let base = tmp("payload");
+        let root = base.join("local");
+        // Not a video container at all: the staged header sniff rejects it.
+        let garbage = base.join("garbage.mp4");
+        fs::write(&garbage, [0u8; 16]).unwrap();
+        assert!(import_local(&garbage, &root).is_err());
+        // Folder whose project names a main file that is not in the folder.
+        let src = base.join("Broken");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("project.json"),
+            r#"{"title":"Broken","type":"scene","file":"scene.pkg"}"#,
+        )
+        .unwrap();
+        assert!(import_local(&src, &root).is_err());
+        assert!(scan_local_root(&root).is_empty());
         let _ = fs::remove_dir_all(&base);
     }
 

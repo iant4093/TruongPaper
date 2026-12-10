@@ -323,7 +323,9 @@ pub fn apply_backup(
         }
     }
     let mut touched = BTreeSet::new();
-    for (id, props) in &backup.wallpaper_properties {
+    for (raw_id, props) in &backup.wallpaper_properties {
+        // Trimmed at lookup/storage: an untrimmed map key would never match a library row.
+        let id = raw_id.trim();
         if existing.contains(id) {
             // Same scalar validation as the live property command: non-scalar values and
             // oversized keys from a crafted backup are dropped per entry.
@@ -348,17 +350,19 @@ pub fn apply_backup(
                 params![serde_json::to_string(&clean).map_err(s)?, now_ms(), id],
             )
             .map_err(s)?;
-            touched.insert(id.clone());
+            touched.insert(id.to_string());
         }
     }
-    for (id, adj) in &backup.wallpaper_adjustments {
+    for (raw_id, adj) in &backup.wallpaper_adjustments {
+        let id = raw_id.trim();
         if existing.contains(id) {
             db::set_adjustments(conn, id, &adj.sanitized())?;
-            touched.insert(id.clone());
+            touched.insert(id.to_string());
         }
     }
     let mut presets_total = 0usize;
-    for (id, presets) in &backup.wallpaper_presets {
+    for (raw_id, presets) in &backup.wallpaper_presets {
+        let id = raw_id.trim();
         if !existing.contains(id) {
             continue;
         }
@@ -368,7 +372,8 @@ pub fn apply_backup(
                 break;
             }
             let name = p.name.trim();
-            if name.is_empty() || name.chars().count() > 128 || p.preset_id.is_empty() {
+            let preset_id = p.preset_id.trim();
+            if name.is_empty() || name.chars().count() > 128 || preset_id.is_empty() {
                 continue;
             }
             let clean_props: Map<String, Value> = p
@@ -385,7 +390,7 @@ pub fn apply_backup(
                          adjustments_json, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
-                        p.preset_id,
+                        preset_id,
                         id,
                         name,
                         serde_json::to_string(&clean_props).map_err(s)?,
@@ -398,7 +403,7 @@ pub fn apply_backup(
             // `INSERT OR IGNORE` over an existing preset_id changes nothing.
             if inserted > 0 {
                 presets_total += 1;
-                touched.insert(id.clone());
+                touched.insert(id.to_string());
             }
         }
     }
@@ -417,10 +422,24 @@ pub fn apply_backup(
     }
     let mut seen_monitors: BTreeSet<String> = BTreeSet::new();
     for (monitor, source) in backup.monitor_sources.iter().take(MAX_IMPORT_SOURCES) {
-        let ok = match source {
+        // Trim everywhere (mirroring the monitor-key trim below): an untrimmed inner
+        // workshop/playlist id would never match a library row/playlist, and storing
+        // it verbatim would leave a source no live lookup can resolve.
+        let clean_source = match source {
+            WallpaperSource::Workshop { wallpaper_id } => WallpaperSource::Workshop {
+                wallpaper_id: wallpaper_id.trim().to_string(),
+            },
+            WallpaperSource::Playlist { playlist_id } => WallpaperSource::Playlist {
+                playlist_id: playlist_id.trim().to_string(),
+            },
+            WallpaperSource::PhotoApi | WallpaperSource::None => source.clone(),
+        };
+        let ok = match &clean_source {
             WallpaperSource::PhotoApi | WallpaperSource::None => true,
-            WallpaperSource::Workshop { wallpaper_id } => existing.contains(wallpaper_id),
-            WallpaperSource::Playlist { playlist_id } => known_playlists.contains(playlist_id),
+            WallpaperSource::Workshop { wallpaper_id } => existing.contains(wallpaper_id.as_str()),
+            WallpaperSource::Playlist { playlist_id } => {
+                known_playlists.contains(playlist_id.as_str())
+            }
         };
         // Store the trimmed id: an untrimmed key would never match a live monitor.
         // Whitespace-colliding keys (" M1" / "M1 ") dedupe to the first one applied.
@@ -430,8 +449,8 @@ pub fn apply_backup(
             && monitor_id.len() <= 256
             && seen_monitors.insert(monitor_id.to_string())
         {
-            db::set_monitor_source(conn, monitor_id, source)?;
-            applied_sources.push((monitor_id.to_string(), source.clone()));
+            db::set_monitor_source(conn, monitor_id, &clean_source)?;
+            applied_sources.push((monitor_id.to_string(), clean_source));
         }
     }
     if backup.saved_albums.len() > MAX_IMPORT_ALBUMS {
@@ -479,13 +498,22 @@ pub fn apply_backup(
     // One transaction for the whole restore (the per-id form rewrites the pending
     // favorites JSON on every call — O(n²) on a large backup).
     // Trimmed at lookup: an untrimmed id would never match a cache row (or a pending id).
-    let favorite_ids: Vec<String> = backup
-        .photo_favorites
-        .iter()
-        .take(10_000)
-        .map(|id| id.trim().to_string())
-        .filter(|id| !id.is_empty() && id.len() <= 256)
-        .collect();
+    // The 10k cap applies to *distinct valid* ids: iterate all (bounded by the import
+    // file-size cap), trim/filter/dedupe first, then take — capping first would lose
+    // favorites past 10k entries whenever the head of the list is duplicates,
+    // whitespace or overlong ids.
+    let mut seen_favorites: BTreeSet<String> = BTreeSet::new();
+    let mut favorite_ids: Vec<String> = Vec::new();
+    for raw_id in &backup.photo_favorites {
+        let id = raw_id.trim();
+        if id.is_empty() || id.len() > 256 || !seen_favorites.insert(id.to_string()) {
+            continue;
+        }
+        favorite_ids.push(id.to_string());
+        if favorite_ids.len() >= 10_000 {
+            break;
+        }
+    }
     restore_photo_favorites(conn, &favorite_ids)?;
     if let Some(filter) = &backup.photo_filter {
         save_photo_filter_in(conn, filter)?;
@@ -494,9 +522,10 @@ pub fn apply_backup(
     let missing: BTreeSet<String> = backup
         .library_index
         .iter()
-        .filter(|entry| !existing.contains(&entry.wallpaper_id))
-        .filter_map(|entry| entry.workshop_id.clone())
-        .filter(|id| !id.trim().is_empty())
+        .filter(|entry| !existing.contains(entry.wallpaper_id.trim()))
+        .filter_map(|entry| entry.workshop_id.as_ref().map(|id| id.trim()))
+        .filter(|id| !id.is_empty())
+        .map(|id| id.to_string())
         .collect();
     summary.missing_workshop_ids = missing.into_iter().collect();
     Ok((summary, applied_sources))
@@ -713,6 +742,14 @@ pub async fn backup_export(
         build_backup(&conn, settings)?
     };
     let text = serde_json::to_string_pretty(&backup).map_err(s)?;
+    // Same 10 MB cap the import enforces: refuse up front with a clear error instead
+    // of writing a backup file no import here would ever accept.
+    if text.len() as u64 > MAX_BACKUP_BYTES {
+        return Err(format!(
+            "Backup is larger than 10 MB ({} bytes); it would exceed the import limit, so it was not written",
+            text.len()
+        ));
+    }
     let target = PathBuf::from(path);
     let summary = BackupSummary {
         settings: true,

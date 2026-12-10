@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 const invokeMock = vi.fn();
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args), convertFileSrc: (p: string) => p }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
@@ -26,15 +26,23 @@ it('browses, filters, and pages without a login or download', async () => {
   render(<WorkshopBrowser />);
   await screen.findByRole('button', {name:'Preview Test mountain'});
   expect(invokeMock.mock.calls.every(([cmd]) => cmd === 'steam_browse_workshop' || cmd === 'steam_guest_availability')).toBe(true);
+  // Seed a search term first: every later query must preserve it (full-object
+  // equality below, not just the field each interaction changes).
+  const searchInput = screen.getByLabelText('Search Steam Workshop');
+  fireEvent.change(searchInput, { target: { value: 'mountain' } });
+  await act(async () => { fireEvent.submit(searchInput.closest('form')!); });
+  expectLastBrowse({query:{search:'mountain',sort:'trending',page:1,days:7,tags:[]}});
   fireEvent.click(screen.getByRole('button', { name: /^Filters/ }));
   fireEvent.click(screen.getByRole('combobox', { name: 'Workshop type' }));
   await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Scene' })); });
-  expectLastBrowse({query:expect.objectContaining({page:1,tags:['Scene']})});
+  expectLastBrowse({query:{search:'mountain',sort:'trending',page:1,days:7,tags:['Scene']}});
   await act(async () => { fireEvent.click(screen.getByLabelText('Next Workshop page')); });
-  expectLastBrowse({query:expect.objectContaining({page:2})});
+  // Full equality: Next changes ONLY the page — search, sort, days and tags survive.
+  expectLastBrowse({query:{search:'mountain',sort:'trending',page:2,days:7,tags:['Scene']}});
   fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' }));
   await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Newest' })); });
-  expectLastBrowse({query:expect.objectContaining({page:1,sort:'newest'})});
+  // Sort resets the page to 1 but preserves search/tags/days exactly.
+  expectLastBrowse({query:{search:'mountain',sort:'newest',page:1,days:7,tags:['Scene']}});
   // Still no login or download after the filter/page/sort interactions.
   expect(invokeMock.mock.calls.every(([cmd]) => cmd === 'steam_browse_workshop' || cmd === 'steam_guest_availability')).toBe(true);
   expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_login_credentials' || cmd === 'steam_login_qr' || cmd === 'steam_download_workshop_item')).toBe(false);
@@ -166,6 +174,44 @@ it('does not reopen a preview closed while metadata is still loading', async () 
   resolve(item); await pending;
   expect(useAppStore.getState().inspectedWorkshop).toBeNull();
 });
+it('does not reopen a preview whose inspect resolves after WorkshopBrowser unmounts (through the component)', async () => {
+  let resolveInspect!: (value: typeof item) => void;
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') return page;
+    if (cmd === 'steam_guest_availability') return {};
+    if (cmd === 'steam_inspect_url') return new Promise<typeof item>((resolve) => { resolveInspect = resolve; });
+    return {};
+  });
+  const view = render(<WorkshopBrowser />);
+  const result = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { fireEvent.click(result); });
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toEqual([['steam_inspect_url', { urlOrId: item.workshopId }]]);
+  // Unmount through the component (its cleanup closes the preview in the
+  // store), THEN let the inspect resolve late.
+  view.unmount();
+  await act(async () => { resolveInspect(item); });
+  expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+});
+
+it('does not reopen a preview whose inspect resolves after WorkshopBrowser becomes inactive (active=false)', async () => {
+  let resolveInspect!: (value: typeof item) => void;
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') return page;
+    if (cmd === 'steam_guest_availability') return {};
+    if (cmd === 'steam_inspect_url') return new Promise<typeof item>((resolve) => { resolveInspect = resolve; });
+    return {};
+  });
+  const view = render(<WorkshopBrowser active />);
+  const result = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { fireEvent.click(result); });
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_inspect_url')).toHaveLength(1);
+  // The view stays mounted but hidden (tab switch): active=false cancels the
+  // in-flight preview, like unmounting.
+  await act(async () => { view.rerender(<WorkshopBrowser active={false} />); });
+  await act(async () => { resolveInspect(item); });
+  expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+});
+
 it('reports offline errors and retries without showing fake catalog entries', async () => {
   invokeMock.mockRejectedValueOnce(new Error('Cannot reach Steam Workshop'));
   render(<WorkshopBrowser />);
@@ -178,9 +224,17 @@ it('shows actual process RAM separately from disk cache and stops sampling after
   vi.useFakeTimers();
   const view = render(<ResourceUsage cachedBytes={1024 * 1024} />);
   await act(async () => {});
-  expect(screen.getByText('32.0 MB')).toBeTruthy();
-  expect(screen.getByText('1.0 MB')).toBeTruthy();
-  expect(screen.getByText('RAM').closest('[title]')?.getAttribute('title')).toContain('main app process');
+  // Asserted WITHIN their labelled rows: a swapped label/value pairing (RAM
+  // showing the cache size or vice versa) must fail, which bare getByText
+  // anywhere in the document cannot catch.
+  const ramRow = screen.getByText('RAM').closest('.resource-row')! as HTMLElement;
+  expect(within(ramRow).getByText('32.0 MB')).toBeTruthy();
+  expect(ramRow.getAttribute('title')).toContain('main app process');
+  const cacheRow = screen.getByText('Photo storage').closest('.resource-row')! as HTMLElement;
+  expect(within(cacheRow).getByText('1.0 MB')).toBeTruthy();
+  expect(cacheRow.getAttribute('title')).toContain('cached photos on disk');
+  expect(within(cacheRow).queryByText('32.0 MB')).toBeNull();
+  expect(within(ramRow).queryByText('1.0 MB')).toBeNull();
   await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
   expect(invokeMock).toHaveBeenCalledTimes(2);
   // Every sample this component took came through the memory command.
@@ -234,6 +288,28 @@ it('keeps the stale GGNetwork status and disables its button while a recheck pro
   await act(async () => { probeResolvers[1]({ '1234567890': 'available' }); });
   await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Download via GGNetwork' })).toBeTruthy());
   expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it('disables the GGNetwork button as Checking… during the first probe when there is NO stale entry', async () => {
+  // No guestAvailability entry at all: with the probe pending the answer is
+  // unknown, so the GG button must read "Checking GGNetwork…" and be disabled
+  // (not flash the enabled "Download via GGNetwork" offer).
+  useAppStore.setState({ inspectedWorkshop: item, guestAvailability: {} });
+  let resolveProbe!: (v: Record<string, string>) => void;
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return new Promise<Record<string, string>>((resolve) => { resolveProbe = resolve; });
+    return {};
+  });
+  render(<WorkshopPreviewModal />);
+  const checking = await screen.findByRole('button', { name: 'Checking GGNetwork…' });
+  expect((checking as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Not on GGNetwork' })).toBeNull();
+  expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_guest_availability'))
+    .toEqual([['steam_guest_availability', { workshopIds: ['1234567890'] }]]);
+  await act(async () => { resolveProbe({ '1234567890': 'available' }); });
+  const enabled = await screen.findByRole('button', { name: 'Download via GGNetwork' });
+  expect((enabled as HTMLButtonElement).disabled).toBe(false);
 });
 
 it('shows a GGNetwork badge on available results', async () => {

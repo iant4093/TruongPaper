@@ -191,9 +191,10 @@ export const PlaylistsView: React.FC<{
     if (draftState === prevDraftStateRef.current) return;
     prevDraftStateRef.current = draftState;
     if (!draftState?.draft) {
-      if (draftRef.current) {
-        setDraft(null); setDraftOriginal(null); setDraftStash(null); setDraftExisted(false);
-      }
+      // Cleared externally (e.g. a prior instance's save/cancel completion called
+      // onDraftStateChange(null)): clear unconditionally so no lingering
+      // original/stash/existed from the dead draft can resurrect it.
+      setDraft(null); setDraftOriginal(null); setDraftStash(null); setDraftExisted(false);
       return;
     }
     if (draftState.draft !== draftRef.current) {

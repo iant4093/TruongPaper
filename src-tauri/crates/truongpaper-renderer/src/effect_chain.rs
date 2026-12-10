@@ -318,6 +318,10 @@ impl Resolver<'_> {
     }
 
     fn texture(&self, name: &str, current: &RenderTargetId, slot: u32) -> TextureBinding {
+        // `target()` trims internally, but the `_rt_` checks below read the raw
+        // name: a spaced `" _rt_Foo "` fell through to the asset path instead of
+        // the unknown-target rollback. Trim once up front.
+        let name = name.trim();
         // Another layer's composite: WE ping-pongs `_a`/`_b`; both mean its finished image.
         if let Some(id) = name
             .strip_prefix("_rt_imageLayerComposite_")
@@ -657,6 +661,10 @@ impl EffectChainPlan {
                 // Every pass was skipped (unreadable materials, self-copies): the effect
                 // produced nothing, so it must not burn a runnable slot either.
                 runnable_effects = runnable_effects.saturating_sub(1);
+                // Its FBO declarations were pushed before the passes ran: truncate
+                // them back to the pre-effect length like the rollback above, or
+                // unused named targets stay allocated for every later layer.
+                plan.fbos.truncate(rollback.3);
             }
         }
 
@@ -796,17 +804,22 @@ impl BloomPlan {
             .as_ref()
             .map(|b| resolve_bound_bool(b, user_props))
             .unwrap_or(false);
+        // Finite-only was not enough: a huge finite strength multiplied the
+        // bloom colour to infinity in the HDR half-float scene. Clamp to sane
+        // ranges around the defaults (strength 2.0, threshold 0.65).
         let strength = general
             .bloomstrength
             .as_ref()
             .map(|b| resolve_bound_value(b, user_props))
             .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 16.0))
             .unwrap_or(DEFAULT_BLOOM_STRENGTH);
         let threshold = general
             .bloomthreshold
             .as_ref()
             .map(|b| resolve_bound_value(b, user_props))
             .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 65504.0))
             .unwrap_or(DEFAULT_BLOOM_THRESHOLD);
         let (w, h) = (size_px(scene_size.x), size_px(scene_size.y));
         let (w4, h4) = fbo_size(w, h, 4);

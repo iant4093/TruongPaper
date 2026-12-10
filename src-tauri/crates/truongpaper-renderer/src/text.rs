@@ -417,8 +417,22 @@ pub fn rasterize(
     height: u32,
     style: &TextStyle,
 ) -> TextBitmap {
-    let (width, height) = cap_bitmap_dims(width.max(1), height.max(1));
+    let (native_w, native_h) = (width.max(1), height.max(1));
+    let (width, height) = cap_bitmap_dims(native_w, native_h);
     let mut bitmap = TextBitmap::blank(width, height);
+    // The bitmap cap shrinks the box proportionally, but glyphs were laid out and
+    // rasterised at the *native* pointsize and simply clipped into the smaller
+    // bitmap (overflowing text lost its right/bottom). When the cap shrank the
+    // bitmap, scale the pointsize (and padding) by the same factor so layout and
+    // glyphs shrink together into the capped box.
+    let cap_scale = ((width as f64 / native_w as f64).min(height as f64 / native_h as f64))
+        .clamp(0.0, 1.0) as f32;
+    let mut scaled_style = style.clone();
+    if cap_scale < 1.0 && style.pointsize.is_finite() && style.pointsize > 0.0 {
+        scaled_style.pointsize = style.pointsize * cap_scale;
+        scaled_style.padding = style.padding * cap_scale;
+    }
+    let style = &scaled_style;
     let metrics = FontMetrics::new(font, style.pointsize);
     let scaled = font.as_scaled(metrics.scale);
     for line in layout_text(&metrics, text, (width as f32, height as f32), style) {
@@ -458,6 +472,29 @@ pub fn rasterize(
 fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph) {
     let (width, height) = (bitmap.width, bitmap.height);
     let bounds = outlined.px_bounds();
+    // Intersect the glyph bounds with the bitmap rect *before* `draw` rasterises:
+    // `draw` iterates every pixel of the glyph bounds even when the glyph sits
+    // fully outside (or astronomically far out via a huge pen position), and the
+    // per-pixel callback skip does not bound that work. Fully-outside glyphs are
+    // dropped here, and absurd bounds areas are capped outright.
+    {
+        let (min_x, min_y) = (bounds.min.x as f64, bounds.min.y as f64);
+        let (max_x, max_y) = (bounds.max.x as f64, bounds.max.y as f64);
+        if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+            return;
+        }
+        let ix0 = min_x.max(0.0);
+        let iy0 = min_y.max(0.0);
+        let ix1 = max_x.min(width as f64);
+        let iy1 = max_y.min(height as f64);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return;
+        }
+        const MAX_GLYPH_PIXELS: f64 = 16_000_000.0;
+        if (max_x - min_x) * (max_y - min_y) > MAX_GLYPH_PIXELS {
+            return;
+        }
+    }
     outlined.draw(|gx, gy, coverage| {
         let px = bounds.min.x as i64 + gx as i64;
         let py = bounds.min.y as i64 + gy as i64;

@@ -163,7 +163,6 @@ pub fn set_demand(demand: Option<f32>) {
                 }
                 return;
             };
-            bridge.gain.store(gain, Ordering::Relaxed);
             // Publish decision, taken under `BRIDGE` with the demand state read in the
             // same section: while `start` ran outside the lock a concurrent `None`
             // (withdrawn) or newer `Some` may have superseded this call. Withdrawn demand

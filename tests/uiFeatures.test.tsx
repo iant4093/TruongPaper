@@ -94,10 +94,13 @@ describe('Library cards', () => {
   it('applies from the full-width button and confirms with a toast', async () => {
     await openApp();
     const before = useAppStore.getState().monitors[0].activeSource;
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Set as wallpaper: Lo-fi Train Window' })); });
-    await waitFor(() => expect(useAppStore.getState().monitors[0].activeWallpaperId).toBe(LOFI));
-    expect(await screen.findByText('Now showing Lo-fi Train Window')).toBeTruthy();
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Set as wallpaper: Lo-fi Train Window' })); });
+      await waitFor(() => expect(useAppStore.getState().monitors[0].activeWallpaperId).toBe(LOFI));
+      expect(await screen.findByText('Now showing Lo-fi Train Window')).toBeTruthy();
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
   });
 
   it('no longer has a delete icon on tiles; removal is in the drawer behind a confirm', async () => {
@@ -193,10 +196,13 @@ describe('keyboard navigation in the grid', () => {
     const before = useAppStore.getState().monitors[0].activeSource;
     const target = tiles()[1];
     target.focus();
-    await act(async () => { fireEvent.keyDown(target, { key: 'Enter' }); });
-    // The tile after Photography is a playlist, set straight from the Library.
-    await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('playlist'));
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    try {
+      await act(async () => { fireEvent.keyDown(target, { key: 'Enter' }); });
+      // The tile after Photography is a playlist, set straight from the Library.
+      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('playlist'));
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
 
     (document.activeElement as HTMLElement).blur();
     fireEvent.keyDown(document.body, { key: '/' });
@@ -325,6 +331,9 @@ describe('Playlists', () => {
   it('creates several playlists, shows which displays use them and deletes with undo', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
+    // Capture the ORIGINAL rotation before anything in this test can change
+    // it, so cleanup restores what was there — not a hardcoded assumption.
+    const rotationBefore = useAppStore.getState().settings!.rotationIntervalSeconds;
     try {
     const evening = useAppStore.getState().playlists.find((p) => p.playlistId === 'demo-playlist-1')!;
     await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'playlist', playlistId: 'demo-playlist-1' }); });
@@ -362,10 +371,10 @@ describe('Playlists', () => {
     });
     } finally {
       // Shared-backend cleanup, whatever failed above: re-delete the
-      // Undo-restored playlist and restore the photo rotation to 300s.
+      // Undo-restored playlist and restore the captured original rotation.
       const calmer = useAppStore.getState().playlists.find((p) => p.name === 'Calmer');
       if (calmer) await act(async () => { await useAppStore.getState().deletePlaylist(calmer.playlistId); });
-      await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: 300 }); });
+      await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
     }
   }, 15000);
 
@@ -409,21 +418,32 @@ describe('Settings: backup & restore', () => {
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Restore' })); });
     const summary = await screen.findByText(/Restored settings, \d+ playlists?/);
     expect(summary.textContent).toMatch(/\d+ wallpapers?/);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' })); });
-    expect(downloads).toEqual(['3800000001', '3800000002']);
-    // The downloads started above run on mock timers: await their cancels so
-    // no progress events land after this test has ended.
-    await act(async () => {
-      await Promise.all(downloads.map((id) => useAppStore.getState().cancelWorkshopDownload(id)));
-    });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' })); });
+      expect(downloads).toEqual(['3800000001', '3800000002']);
+    } finally {
+      // The downloads started above run on mock timers: await their cancels
+      // in finally so no progress events land after this test has ended,
+      // even when an assertion above failed — cancelling whatever starts.
+      await act(async () => {
+        await Promise.all(downloads.map((id) => useAppStore.getState().cancelWorkshopDownload(id)));
+      });
+    }
   });
 
   it('does not restore when the confirmation is cancelled', async () => {
     await openApp();
     await goto('Settings', /^Settings$/);
+    // The restore summary lives in a module registry and survives tab
+    // switches (and, in this file, an earlier test's restore), so pin the
+    // cancel behaviour relatively: whatever summary was showing before the
+    // cancelled confirmation must be unchanged after it — a cancel that
+    // restored anyway would replace it, and on a fresh registry (this test
+    // alone) the summary must still be absent.
+    const summaryBefore = screen.queryByText(/Restored/)?.textContent ?? null;
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
     await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
-    expect(screen.queryByText(/Restored/)).toBeNull();
+    expect(screen.queryByText(/Restored/)?.textContent ?? null).toBe(summaryBefore);
   });
 
   it('confirms before signing out of Steam and says when a setting was saved', async () => {
@@ -467,10 +487,13 @@ describe('Photography page', () => {
     expect(titles[0]).toBe('Current wallpaper');
     expect(screen.queryByRole('button', { name: 'Use photos here' })).toBeNull();
     const before = useAppStore.getState().monitors[0].activeSource;
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos here' })); });
-    await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('photo_api'));
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    try {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Use photos here' })); });
+      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('photo_api'));
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
   });
 
   it('confirms before clearing the cache and renames the history reset', async () => {
@@ -545,6 +568,9 @@ describe('Workshop page', () => {
     await openApp();
     await goto('Workshop', /^Workshop$/);
     await screen.findAllByRole('button', { name: /^Preview / });
+    const previewTitles = () => screen.getAllByRole('button', { name: /^Preview / }).map((b) => b.getAttribute('aria-label'));
+    const page1Titles = previewTitles();
+    expect(page1Titles.length).toBeGreaterThan(0);
     expect(screen.getByText(/wallpapers · Page 1/)).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Next Workshop page' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'First' })).toBeNull();
@@ -553,8 +579,15 @@ describe('Workshop page', () => {
     expect(screen.queryByText('Public catalog')).toBeNull();
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Next Workshop page' })); });
     expect(await screen.findByText(/wallpapers · Page 2/)).toBeTruthy();
+    // Page 2 must actually show different results, not merely relabel page 1:
+    // its distinct title sequence differs from page 1's (first title differs).
+    await vi.waitFor(() => expect(previewTitles()).not.toEqual(page1Titles));
+    const page2Titles = previewTitles();
+    expect(page2Titles).not.toEqual(page1Titles);
+    expect(page2Titles[0]).not.toBe(page1Titles[0]);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Previous Workshop page' })); });
     expect(await screen.findByText(/wallpapers · Page 1/)).toBeTruthy();
+    await vi.waitFor(() => expect(previewTitles()).toEqual(page1Titles));
   });
 
   it('shows an empty Installed tab with a way to browse', async () => {
@@ -609,12 +642,16 @@ describe('shell', () => {
 
   it('explains why Next photo is unavailable', async () => {
     await openApp();
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
-    useAppStore.setState((s) => ({ photoStatus: { ...s.photoStatus!, currentPhotoByMonitor: { ...s.photoStatus!.currentPhotoByMonitor, 'DISPLAY-1': null } } }));
-    const next = await screen.findByRole('button', { name: 'Next photo' });
-    expect((next as HTMLButtonElement).disabled).toBe(true);
-    expect(screen.getByText('Next is for photos and playlists.')).toBeTruthy();
-    await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'photo_api' }); });
+    const before = useAppStore.getState().monitors[0].activeSource;
+    try {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', { kind: 'workshop', wallpaperId: LOFI }); });
+      useAppStore.setState((s) => ({ photoStatus: { ...s.photoStatus!, currentPhotoByMonitor: { ...s.photoStatus!.currentPhotoByMonitor, 'DISPLAY-1': null } } }));
+      const next = await screen.findByRole('button', { name: 'Next photo' });
+      expect((next as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByText('Next is for photos and playlists.')).toBeTruthy();
+    } finally {
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
   });
 
   it('reports a failed debounced write as a toast', async () => {
@@ -695,21 +732,28 @@ describe('status banner and photo timer', () => {
   it('offers the short rotation intervals in the playlist editor', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 10000 })); });
-    const interval = await screen.findByRole('combobox', { name: 'Change every' }, { timeout: 10000 });
-    fireEvent.click(interval);
-    const options = screen.getAllByRole('option').map((o) => o.textContent);
-    // Literal labels the editor must offer (including 1 min), unlike the
-    // Photography picker tested above — not the imported constant itself.
-    expect(options).toEqual(['1 min', '5 min', '15 min', '30 min', '1 hour', '4 hours', '12 hours', '24 hours', 'Never (manual only)']);
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '1 min' })); });
-    expect(interval.textContent).toBe('1 min');
-    // Saving the playlist persists the chosen interval as seconds.
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
-    await waitFor(() => expect(useAppStore.getState().playlists.some((p) => p.name === 'New playlist')).toBe(true));
-    const created = useAppStore.getState().playlists.find((p) => p.name === 'New playlist')!;
-    expect(created.intervalSeconds).toBe(60);
-    await act(async () => { await useAppStore.getState().deletePlaylist(created.playlistId); });
+    let createdId: string | undefined;
+    try {
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 10000 })); });
+      const interval = await screen.findByRole('combobox', { name: 'Change every' }, { timeout: 10000 });
+      fireEvent.click(interval);
+      const options = screen.getAllByRole('option').map((o) => o.textContent);
+      // Literal labels the editor must offer (including 1 min), unlike the
+      // Photography picker tested above — not the imported constant itself.
+      expect(options).toEqual(['1 min', '5 min', '15 min', '30 min', '1 hour', '4 hours', '12 hours', '24 hours', 'Never (manual only)']);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: '1 min' })); });
+      expect(interval.textContent).toBe('1 min');
+      // Saving the playlist persists the chosen interval as seconds.
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
+      await waitFor(() => expect(useAppStore.getState().playlists.some((p) => p.name === 'New playlist')).toBe(true));
+      const created = useAppStore.getState().playlists.find((p) => p.name === 'New playlist')!;
+      createdId = created.playlistId;
+      expect(created.intervalSeconds).toBe(60);
+    } finally {
+      // The created playlist is removed from the shared backend even when an
+      // assertion above failed.
+      if (createdId) await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); });
+    }
   }, 15000);
 
   it('downloads 48 new photos a day by default and keeps Unlimited as a choice', async () => {
@@ -732,23 +776,28 @@ describe('playlist form', () => {
   it('picks wallpapers from picture tiles and saves an own transition', async () => {
     await openApp();
     await goto('Playlists', /^Playlists$/);
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 10000 })); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Wallpapers' })); });
-    const picks = within(screen.getByRole('group', { name: 'Wallpapers in this playlist' }));
-    const first = picks.getAllByRole('button')[0];
-    await act(async () => { fireEvent.click(first); });
-    expect(first.getAttribute('aria-pressed')).toBe('true');
-    fireEvent.click(screen.getByRole('combobox', { name: 'Playlist transition' }));
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Crossfade' })); });
-    expect(screen.getByRole('combobox', { name: 'Playlist effect length' })).toBeTruthy();
-    const before = useAppStore.getState().playlists.length;
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
-    const saved = useAppStore.getState().playlists;
-    expect(saved.length).toBe(before + 1);
-    const created = saved.find((p) => p.name === 'New playlist')!;
-    expect(created.transition?.type).toBe('crossfade');
-    expect(created.items.some((i) => i.kind === 'workshop')).toBe(true);
-    await act(async () => { await useAppStore.getState().deletePlaylist(created.playlistId); });
+    let createdId: string | undefined;
+    try {
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: /New playlist|Create your first playlist/ }, { timeout: 10000 })); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Wallpapers' })); });
+      const picks = within(screen.getByRole('group', { name: 'Wallpapers in this playlist' }));
+      const first = picks.getAllByRole('button')[0];
+      await act(async () => { fireEvent.click(first); });
+      expect(first.getAttribute('aria-pressed')).toBe('true');
+      fireEvent.click(screen.getByRole('combobox', { name: 'Playlist transition' }));
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Crossfade' })); });
+      expect(screen.getByRole('combobox', { name: 'Playlist effect length' })).toBeTruthy();
+      const before = useAppStore.getState().playlists.length;
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save playlist' })); });
+      const saved = useAppStore.getState().playlists;
+      expect(saved.length).toBe(before + 1);
+      const created = saved.find((p) => p.name === 'New playlist')!;
+      createdId = created.playlistId;
+      expect(created.transition?.type).toBe('crossfade');
+      expect(created.items.some((i) => i.kind === 'workshop')).toBe(true);
+    } finally {
+      if (createdId) await act(async () => { await useAppStore.getState().deletePlaylist(createdId!); });
+    }
   }, 15000);
 
   it('sets the photo transition from Photography', async () => {

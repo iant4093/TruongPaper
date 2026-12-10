@@ -6483,6 +6483,7 @@ dependencies = [
  "chrono",
  "glam",
  "image",
+ "lz4_flex",
  "naga",
  "parking_lot",
  "pollster",

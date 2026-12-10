@@ -8,9 +8,10 @@
 //! replace it with one taken from its own (hidden) wallpaper.
 
 use crate::accent::{abgr, accent_palette, accent_palette_bytes, argb};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, LPARAM, WPARAM,
+    GetLastError, SetLastError, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HWND, LPARAM,
+    WPARAM,
 };
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_BINARY, REG_DWORD,
@@ -22,7 +23,7 @@ use windows::Win32::System::Registry::{
 /// caller's fresh writes).
 static SET_ACCENT_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+    EnumWindows, SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 
 const ACCENT_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent");
@@ -182,21 +183,17 @@ const BROADCAST_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 /// Per-broadcast timeout ceiling (a single recipient never waits longer).
 const BROADCAST_PER_CALL_CAP_MS: u32 = 500;
 
-/// Broadcasts `WM_SETTINGCHANGE("ImmersiveColorSet")` within `deadline`. A zero
-/// return from `SendMessageTimeoutW` is a failure/timeout and is propagated,
-/// not discarded.
-fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> {
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    if remaining.is_zero() {
-        return Err("WM_SETTINGCHANGE broadcast budget exhausted".to_string());
-    }
-    let timeout_ms = (remaining.as_millis() as u32).clamp(1, BROADCAST_PER_CALL_CAP_MS);
+/// Sends `WM_SETTINGCHANGE("ImmersiveColorSet")` to one window with its own
+/// timeout. `SetLastError(ERROR_SUCCESS)` precedes the call so a zero return
+/// is reported with *this* call's error, not a stale thread error.
+fn send_setting_change(hwnd: HWND, timeout_ms: u32) -> Result<(), String> {
     let topic = w!("ImmersiveColorSet");
     let mut result: usize = 0;
-    // SAFETY: broadcast with a static, NUL-terminated string; hung windows are skipped.
+    // SAFETY: static NUL-terminated string; hung windows are skipped.
     let ret = unsafe {
+        SetLastError(ERROR_SUCCESS);
         SendMessageTimeoutW(
-            HWND_BROADCAST,
+            hwnd,
             WM_SETTINGCHANGE,
             WPARAM(0),
             LPARAM(topic.as_ptr() as isize),
@@ -208,11 +205,74 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
     if ret.0 == 0 {
         // SAFETY: reads the error set by the failed call above.
         let error = unsafe { GetLastError() }.0;
-        return Err(format!(
-            "WM_SETTINGCHANGE broadcast failed (result {result}, GetLastError {error})"
-        ));
+        Err(format!(
+            "WM_SETTINGCHANGE to {hwnd:?} failed (result {result}, GetLastError {error})"
+        ))
+    } else {
+        Ok(())
     }
-    Ok(())
+}
+
+/// Broadcasts `WM_SETTINGCHANGE("ImmersiveColorSet")` within `deadline`.
+///
+/// `SendMessageTimeoutW`'s timeout applies per receiving window, so a single
+/// `HWND_BROADCAST` call can stack `timeout × windows` — and again on
+/// rollback. Instead, enumerate the top-level windows and send per window,
+/// recomputing the remaining budget before *each* window: the total is
+/// capped by the shared deadline (≈1s, rollback re-broadcast included),
+/// never by a fixed per-window timeout times the window count.
+fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> {
+    fn remaining_ms(deadline: std::time::Instant) -> Result<u32, String> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("WM_SETTINGCHANGE broadcast budget exhausted".to_string());
+        }
+        Ok((remaining.as_millis() as u32).clamp(1, BROADCAST_PER_CALL_CAP_MS))
+    }
+
+    struct EnumCtx {
+        windows: Vec<HWND>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
+        ctx.windows.push(hwnd);
+        BOOL(1)
+    }
+    let mut ctx = EnumCtx {
+        windows: Vec::new(),
+    };
+    // SAFETY: `ctx` outlives the synchronous enumeration.
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize)) };
+
+    if ctx.windows.is_empty() {
+        // No top-level windows enumerated (or enumeration failed): fall back
+        // to one broadcast call with whatever budget remains.
+        return send_setting_change(HWND_BROADCAST, remaining_ms(deadline)?);
+    }
+
+    let mut first_error: Option<String> = None;
+    let mut delivered = false;
+    for hwnd in ctx.windows {
+        // Recompute the remaining shared budget per window.
+        let timeout_ms = match remaining_ms(deadline) {
+            Ok(ms) => ms,
+            Err(err) => return Err(err),
+        };
+        match send_setting_change(hwnd, timeout_ms) {
+            Ok(()) => delivered = true,
+            Err(err) => {
+                tracing::debug!("accent broadcast: {err}");
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+    }
+    if delivered {
+        Ok(())
+    } else {
+        Err(first_error.unwrap_or_else(|| "no window accepted WM_SETTINGCHANGE".to_string()))
+    }
 }
 
 /// Makes `rgb` the Windows accent color. Blocks for up to about a second while windows

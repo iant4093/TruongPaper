@@ -117,14 +117,16 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const savingRef = useRef(false);
   const playlistRef = useRef(playlist);
   playlistRef.current = playlist;
-  const pendingResetRef = useRef(false);
+  // The playlist id the deferred reset belongs to: a bare boolean would pair
+  // a reset captured for one playlist with settling for another.
+  const pendingResetRef = useRef<string | null>(null);
   // A different playlist, or a save from elsewhere, resets the form — but never while a
   // save is in flight: the store publishing the saved copy mid-flight would discard
   // edits made after the save started. Suppressing the reset outright would lose that
   // publish entirely, so it is deferred and applied once the save settles.
   useEffect(() => {
-    if (savingRef.current) { pendingResetRef.current = true; return; }
-    pendingResetRef.current = false;
+    if (savingRef.current) { pendingResetRef.current = playlist.playlistId; return; }
+    pendingResetRef.current = null;
     setDraft(playlist);
   }, [playlist]);
   const dirty = JSON.stringify(draft) !== JSON.stringify(playlist);
@@ -141,9 +143,15 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       setSaving(false);
       // Apply the deferred reset only on success: on failure the user's draft is
       // kept (recreated playlist objects from a mid-flight publish must not
-      // silently discard the edits they were trying to save).
-      if (succeeded && pendingResetRef.current) { pendingResetRef.current = false; setDraft(playlistRef.current); }
-      else if (!succeeded) pendingResetRef.current = false;
+      // silently discard the edits they were trying to save). Either way, only
+      // clear the pending reset when the playlist it was captured for is still
+      // the current one — clearing on a failure that settles against a
+      // different playlist would pair (and lose) the wrong identity's reset.
+      const pendingFor = pendingResetRef.current;
+      if (pendingFor !== null && pendingFor === playlistRef.current.playlistId) {
+        pendingResetRef.current = null;
+        if (succeeded) setDraft(playlistRef.current);
+      }
     }
   };
   const remove = async () => {

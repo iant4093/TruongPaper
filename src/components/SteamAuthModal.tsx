@@ -20,6 +20,9 @@ export const SteamAuthModal: React.FC = () => {
   const [verifying, setVerifying] = useState(false);
   const [twoFaCode, setTwoFaCode] = useState('');
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  // 2FA submit attempts: a settling attempt may only clear verifying/refocus
+  // when it is still the latest attempt (a newer submit supersedes it).
+  const twoFaAttemptRef = useRef(0);
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const twoFaInputRef = useRef<HTMLInputElement | null>(null);
@@ -191,8 +194,13 @@ export const SteamAuthModal: React.FC = () => {
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (verifying) return;
+                  const attempt = ++twoFaAttemptRef.current;
                   setVerifying(true);
-                  void Promise.resolve(submitSteam2FaCode(twoFaCode)).finally(() => { setVerifying(false); window.setTimeout(() => twoFaInputRef.current?.focus(), 0); });
+                  void Promise.resolve(submitSteam2FaCode(twoFaCode)).finally(() => {
+                    // A newer attempt owns verifying/focus now: don't touch either.
+                    if (attempt !== twoFaAttemptRef.current) return;
+                    setVerifying(false); window.setTimeout(() => twoFaInputRef.current?.focus(), 0);
+                  });
                 }}
                 style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
               >

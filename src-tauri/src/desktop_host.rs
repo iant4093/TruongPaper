@@ -1085,8 +1085,23 @@ mod platform {
             instance: &Arc<wgpu::Instance>,
             geoms: &[MonitorGeometry],
         ) -> Vec<SurfaceTarget> {
+            self.create_except(app, instance, geoms, &[])
+        }
+
+        /// Creates windows/surfaces for every display except those in `keep`, whose
+        /// existing windows stay untouched (their surfaces stay valid in the caller's
+        /// kept renderers, exactly like the Windows layer). Returns surfaces for the
+        /// new windows only.
+        fn create_except(
+            &mut self,
+            app: &AppHandle,
+            instance: &Arc<wgpu::Instance>,
+            geoms: &[MonitorGeometry],
+            keep: &[String],
+        ) -> Vec<SurfaceTarget> {
             let (tx, rx) = mpsc::channel();
             let instance = Arc::clone(instance);
+            let keep_ids: Vec<String> = keep.to_vec();
             let monitors: Vec<(String, ScreenRect)> =
                 geoms.iter().map(|g| (g.id.clone(), g.logical)).collect();
             let dispatched = app.run_on_main_thread(move || {
@@ -1104,7 +1119,21 @@ mod platform {
                         }
                     });
                 }
-                close_all_windows();
+                // Windows of kept displays stay open (their surfaces live on in the
+                // caller's kept renderers); every other existing window closes, as
+                // `create` has always done. A kept id with no matching screen below
+                // is closed here too instead of leaking in `WINDOWS`.
+                let existing: Vec<(String, Retained<NSWindow>)> =
+                    WINDOWS.with(|w| std::mem::take(&mut *w.borrow_mut()));
+                let mut retained: Vec<(String, Retained<NSWindow>)> = Vec::new();
+                for (id, window) in existing {
+                    if keep_ids.contains(&id) && monitors.iter().any(|(mid, _)| mid == &id) {
+                        retained.push((id, window));
+                    } else {
+                        window.orderOut(None);
+                        window.close();
+                    }
+                }
                 let primary_h = NSScreen::screens(mtm)
                     .iter()
                     .next()
@@ -1122,7 +1151,7 @@ mod platform {
                     .collect();
                 let ids = match_screens_to_monitors(&quartz, &monitors);
                 let mut out = Vec::new();
-                let mut keep = Vec::new();
+                let mut created: Vec<(String, Retained<NSWindow>)> = Vec::new();
                 for ((display_id, window), id) in windows.into_iter().zip(ids) {
                     let Some(monitor_id) = id else {
                         tracing::warn!("display {display_id} has no matching monitor id; skipped");
@@ -1130,6 +1159,16 @@ mod platform {
                         window.close();
                         continue;
                     };
+                    // Kept display: the existing window (in `retained`) keeps drawing
+                    // through its existing surface; discard the duplicate window
+                    // created for this screen and return no surface for it.
+                    if keep_ids.contains(&monitor_id)
+                        && retained.iter().any(|(rid, _)| rid == &monitor_id)
+                    {
+                        window.orderOut(None);
+                        window.close();
+                        continue;
+                    }
                     let scale = window.backingScaleFactor().max(1.0);
                     let f = window.frame();
                     let width = (f.size.width * scale).round().max(1.0) as u32;
@@ -1144,7 +1183,7 @@ mod platform {
                                 height,
                                 scale_factor: scale as f32,
                             });
-                            keep.push((keep_id, window));
+                            created.push((keep_id, window));
                         }
                         Err(err) => {
                             // No surface, no renderer: close the window instead of keeping an
@@ -1155,7 +1194,11 @@ mod platform {
                         }
                     }
                 }
-                WINDOWS.with(|w| w.borrow_mut().extend(keep));
+                WINDOWS.with(|w| {
+                    let mut slot = w.borrow_mut();
+                    slot.extend(retained);
+                    slot.extend(created);
+                });
                 let _ = tx.send(out);
             });
             if let Err(err) = dispatched {
@@ -1170,8 +1213,11 @@ mod platform {
             SCREENS_CHANGED.swap(false, Ordering::SeqCst)
         }
 
-        /// macOS recreates every window on a geometry change.
-        pub const KEEPS_UNCHANGED_WINDOWS: bool = false;
+        /// macOS keeps the window of a display whose geometry did not change (like
+        /// Windows): `create_except` leaves kept windows (and their surfaces) alone
+        /// and only recreates the rest, so a partial retry never tears down the
+        /// displays that did come up.
+        pub const KEEPS_UNCHANGED_WINDOWS: bool = true;
 
         /// Notifications alone never require new windows on macOS.
         pub fn take_rebuild_required(&mut self) -> bool {
@@ -1183,10 +1229,9 @@ mod platform {
             app: &AppHandle,
             instance: &Arc<wgpu::Instance>,
             geoms: &[MonitorGeometry],
-            _keep: &[String],
+            keep: &[String],
         ) -> Vec<SurfaceTarget> {
-            self.teardown(app);
-            self.create(app, instance, geoms)
+            self.create_except(app, instance, geoms, keep)
         }
 
         pub fn pump(&mut self) {}
@@ -1288,7 +1333,7 @@ mod platform {
 mod platform {
     use super::{MonitorGeometry, SurfaceTarget};
     use std::num::NonZeroIsize;
-    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::mpsc::{channel, Receiver, TryRecvError};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tauri::AppHandle;
@@ -1296,17 +1341,41 @@ mod platform {
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     /// How often the surface windows are checked against their display's rectangle.
     const POSITION_CHECK_EVERY: Duration = Duration::from_secs(1);
+
+    /// Whether `hwnd` is a live window owned by this process. `IsWindow` alone is not
+    /// enough before destroying or reparenting a handle: a destroyed surface window's
+    /// handle can be recycled by an unrelated window (another app's, or a later window
+    /// of ours), and acting on the recycled handle would destroy/reparent a foreign
+    /// window. The owning pid separates our surfaces from recycled handles.
+    fn window_is_ours(hwnd: HWND) -> bool {
+        // SAFETY: read-only handle query; any handle value is accepted.
+        unsafe {
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid != 0 && pid == GetCurrentProcessId()
+        }
+    }
 
     pub struct DesktopSurfaces {
         /// Monitor id, window, the display rectangle (virtual screen) it must cover, and
         /// whether it is intentionally hidden (the drift repair in `pump` re-attaches with
         /// `WS_VISIBLE`, so hidden windows must be re-hidden after a repair).
         hwnds: Vec<(String, HWND, RECT, bool)>,
-        events: Receiver<DesktopLifecycleEvent>,
+        /// Lifecycle-event receiver; `None` while the watcher thread is dead (spawn
+        /// failed or it exited) and a supervised respawn is pending (see
+        /// `watcher_retry_at`).
+        events: Option<Receiver<DesktopLifecycleEvent>>,
+        /// Owner token for the running watcher: dropping it (with this struct)
+        /// stops the watcher promptly even at a stable topology.
+        watcher_owner: Option<win_desktop::DesktopLifecycleWatcher>,
+        /// When the next watcher respawn is due; the backoff doubles up to 30 s.
+        watcher_retry_at: Option<Instant>,
+        watcher_backoff: Duration,
         /// `TaskbarCreated` arrived: every window must be attached to the new desktop.
         explorer_restarted: bool,
         last_position_check: Instant,
@@ -1333,12 +1402,25 @@ mod platform {
     impl DesktopSurfaces {
         pub fn new() -> Self {
             let (tx, rx) = channel();
-            if let Err(error) = win_desktop::spawn_desktop_lifecycle_watcher(tx) {
-                tracing::warn!("desktop lifecycle watcher not started: {error}");
-            }
+            // A failed spawn must not strand the (now sender-less) receiver: supervision
+            // in `take_changed` respawns the watcher with backoff instead of leaving
+            // Explorer/display-change detection dead for the whole session.
+            let (events, watcher_owner, watcher_retry_at) =
+                match win_desktop::spawn_desktop_lifecycle_watcher_owned(tx) {
+                    Ok(owner) => (Some(rx), Some(owner), None),
+                    Err(error) => {
+                        tracing::warn!(
+                            "desktop lifecycle watcher not started ({error}); will retry"
+                        );
+                        (None, None, Some(Instant::now() + Duration::from_secs(1)))
+                    }
+                };
             Self {
                 hwnds: Vec::new(),
-                events: rx,
+                events,
+                watcher_owner,
+                watcher_retry_at,
+                watcher_backoff: Duration::from_secs(1),
                 explorer_restarted: false,
                 last_position_check: Instant::now(),
                 lost_found: false,
@@ -1375,9 +1457,14 @@ mod platform {
                 if keep.contains(id) {
                     return true;
                 }
-                // SAFETY: windows created by this thread in `create`.
-                unsafe {
-                    let _ = DestroyWindow(*hwnd);
+                // SAFETY: windows created by this thread in `create` — but a handle
+                // whose window died behind our back may have been recycled by a
+                // foreign window; only ever destroy handles still owned by this
+                // process (the entry is dropped either way).
+                if window_is_ours(*hwnd) {
+                    unsafe {
+                        let _ = DestroyWindow(*hwnd);
+                    }
                 }
                 false
             });
@@ -1461,6 +1548,14 @@ mod platform {
                         {
                             let hwnd = self.hwnds[index].1;
                             let hidden = self.hwnds[index].3;
+                            if !window_is_ours(hwnd) {
+                                // Dead (or recycled) handle: never reparent it. Force
+                                // a full rebuild, whose recreation drops the entry
+                                // without touching the foreign window.
+                                self.lost_found = true;
+                                self.explorer_restarted = true;
+                                continue;
+                            }
                             if win_desktop::attach_hwnd_to_desktop(hwnd, &desktop, r) {
                                 // Only a verified attach may record the new rect / re-hide:
                                 // recording a failed one left the window elsewhere while the
@@ -1559,12 +1654,62 @@ mod platform {
         }
 
         /// `true` after explorer.exe restarted (TaskbarCreated) or the display topology changed.
+        ///
+        /// Also supervises the lifecycle watcher thread: if it exited (or its spawn
+        /// failed in `new`), the disconnected receiver is dropped here and a respawn
+        /// is attempted with exponential backoff (1 s doubling to 30 s), so a watcher
+        /// death at login does not disable display/Explorer detection for the session.
+        /// `run_renderer` calls this every loop iteration, which is the supervision
+        /// cadence.
         pub fn take_changed(&mut self) -> bool {
             let mut changed = std::mem::take(&mut self.lost_found);
-            while let Ok(event) = self.events.try_recv() {
-                changed = true;
-                if matches!(event, DesktopLifecycleEvent::ExplorerRestarted) {
-                    self.explorer_restarted = true;
+            let mut watcher_dead = false;
+            loop {
+                let received = match self.events.as_ref() {
+                    Some(rx) => rx.try_recv(),
+                    None => break,
+                };
+                match received {
+                    Ok(event) => {
+                        changed = true;
+                        if matches!(event, DesktopLifecycleEvent::ExplorerRestarted) {
+                            self.explorer_restarted = true;
+                        }
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        // Watcher thread gone (its sender was dropped with it).
+                        watcher_dead = true;
+                        break;
+                    }
+                }
+            }
+            if watcher_dead {
+                self.events = None;
+                self.watcher_owner = None;
+                self.watcher_retry_at = Some(Instant::now() + self.watcher_backoff);
+            }
+            if self.events.is_none() && self.watcher_retry_at.is_some_and(|at| Instant::now() >= at)
+            {
+                let (tx, rx) = channel();
+                match win_desktop::spawn_desktop_lifecycle_watcher_owned(tx) {
+                    Ok(owner) => {
+                        tracing::info!("desktop lifecycle watcher respawned");
+                        self.watcher_owner = Some(owner);
+                        self.events = Some(rx);
+                        self.watcher_retry_at = None;
+                        self.watcher_backoff = Duration::from_secs(1);
+                    }
+                    Err(error) => {
+                        self.watcher_backoff =
+                            (self.watcher_backoff * 2).min(Duration::from_secs(30));
+                        self.watcher_retry_at = Some(Instant::now() + self.watcher_backoff);
+                        tracing::warn!(
+                            "desktop lifecycle watcher respawn failed ({error}); \
+                             retrying in {:?}",
+                            self.watcher_backoff
+                        );
+                    }
                 }
             }
             changed
@@ -1588,10 +1733,14 @@ mod platform {
             self.last_position_check = Instant::now();
             // Something else (a Windows wallpaper or slideshow change on 24H2) can destroy the
             // desktop layer under the windows without any display or Explorer event.
-            // SAFETY: read-only checks of window handles.
-            let lost = self.hwnds.iter().any(|(_, hwnd, _, _)| unsafe {
-                !IsWindow(Some(*hwnd)).as_bool()
-                    || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
+            // SAFETY: read-only checks of window handles. Ownership by this process is
+            // part of "lost": a recycled handle passes `IsWindow` but is foreign now.
+            let lost = self.hwnds.iter().any(|(_, hwnd, _, _)| {
+                !window_is_ours(*hwnd)
+                    || unsafe {
+                        !IsWindow(Some(*hwnd)).as_bool()
+                            || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
+                    }
             });
             if lost {
                 // While Explorer is down (crash or restart) there is nothing to rebuild into:
@@ -1614,6 +1763,11 @@ mod platform {
             }
             let mut repair_failed = false;
             for (id, hwnd, rect, hidden) in &self.hwnds {
+                // Never reparent/move a handle that is no longer ours (dead, or
+                // recycled by a foreign window): the lost check above rebuilds.
+                if !window_is_ours(*hwnd) {
+                    continue;
+                }
                 // SAFETY: windows created by this thread in `create`.
                 if unsafe { win_desktop::keep_over_monitor(*hwnd, self.desktop.as_ref(), *rect) } {
                     tracing::info!(
@@ -1655,6 +1809,9 @@ mod platform {
                     continue;
                 }
                 *hidden = !visible;
+                if !window_is_ours(*hwnd) {
+                    continue;
+                }
                 // SAFETY: a window created by this thread in `create`.
                 unsafe {
                     let _ = ShowWindow(*hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -1677,9 +1834,13 @@ mod platform {
 
         pub fn teardown(&mut self, _app: &AppHandle) {
             for (_, hwnd, _, _) in self.hwnds.drain(..) {
-                // SAFETY: windows created by this thread in `create`.
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
+                // SAFETY: windows created by this thread in `create` — unless the
+                // handle died and was recycled by a foreign window, which must never
+                // be destroyed (the entry is dropped either way).
+                if window_is_ours(hwnd) {
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
                 }
             }
         }
@@ -1691,9 +1852,11 @@ mod platform {
                 if id != monitor_id {
                     return true;
                 }
-                // SAFETY: windows created by this thread in `create`.
-                unsafe {
-                    let _ = DestroyWindow(*hwnd);
+                // SAFETY: windows created by this thread in `create`, still ours.
+                if window_is_ours(*hwnd) {
+                    unsafe {
+                        let _ = DestroyWindow(*hwnd);
+                    }
                 }
                 false
             });
@@ -3845,6 +4008,13 @@ fn run_renderer(
         .filter(|g| monitors.iter().any(|m| m.monitor_id == g.id))
         .cloned()
         .collect();
+    // Partial initial setup: `geoms_at` still marks `run_renderer` entry (before the
+    // potentially slow first creation); reset it at the subset record so the periodic
+    // refresh does not fire every iteration until the partial-retry schedule (below)
+    // brings the missing displays up.
+    if surface_geoms.len() < geoms.len() {
+        geoms_at = Instant::now();
+    }
     host.set_live_renderer_attached(true);
     // A restarted renderer (GPU change, lost device, recovery) attaches its surfaces on top:
     // put Web / Video / Application wallpapers that are still running back above them.
@@ -3934,7 +4104,11 @@ fn run_renderer(
                     || (next.is_empty() && !geoms.is_empty());
                 let partial_retry =
                     !rebuild_all && !geometry_differs && surface_geoms.len() < next.len();
-                let keep = if partial_retry {
+                // A partial retry keeps the displays that came up only on platforms
+                // whose windows can actually survive (`KEEPS_UNCHANGED_WINDOWS`):
+                // elsewhere keeping their renderers would point their surfaces at
+                // windows the recreation just tore down.
+                let keep = if partial_retry && platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS {
                     diff.unchanged.clone()
                 } else {
                     windows_to_keep(
@@ -4036,6 +4210,11 @@ fn run_renderer(
                     partial_retry_at = None;
                     partial_retry_delay = PARTIAL_RETRY_INITIAL;
                 } else {
+                    // Reset the refresh clock at the subset record above: otherwise
+                    // the periodic-refresh condition stays true forever after the
+                    // first 15 s and every loop iteration retries immediately,
+                    // ignoring the partial-retry backoff that owns the cadence here.
+                    geoms_at = Instant::now();
                     tracing::warn!(
                         "desktop surfaces cover only {}/{} displays after recreation; \
                          retrying the missing displays in {partial_retry_delay:?}",
@@ -4074,8 +4253,30 @@ fn run_renderer(
                 }
             } else {
                 tracing::debug!("ignored display notification with unchanged geometry");
+                // The live surfaces already match `next`, but the *target* set may
+                // still have changed (a display that never came up was removed, or a
+                // geometry-only change the surface subset already reflected): the
+                // frontend, the scheduler and the host must still learn of it, or a
+                // vanished display is never announced and never restored on replug.
+                let target_restore_ids = hotplug_restore_ids(
+                    &geoms.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
+                    &next.iter().map(|g| g.id.clone()).collect::<Vec<_>>(),
+                );
+                let target_changed =
+                    !target_restore_ids.is_empty() || surface_geometry_changed(&geoms, &next);
                 geoms = next;
                 geoms_at = Instant::now();
+                if target_changed {
+                    for id in &target_restore_ids {
+                        crate::scheduler::note_monitor_disconnected(id);
+                    }
+                    if !geoms.is_empty() {
+                        let ids: Vec<String> = geoms.iter().map(|g| g.id.clone()).collect();
+                        host.retain_monitors(&ids);
+                        scene_worker.retain_monitors(&ids);
+                    }
+                    let _ = app.emit(EVENT_MONITORS_CHANGED, ());
+                }
                 if !geoms.is_empty() {
                     // Surfaces cover the target set: no partial retry pending.
                     partial_retry_at = None;

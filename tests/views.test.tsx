@@ -269,22 +269,31 @@ describe('Main studio window', () => {
     await act(async () => { render(<App />); });
     const before = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!;
     await act(async () => {
+      // Clear any pre-existing sample favorites first: the shared preview
+      // backend persists across tests in this file, and leftover favorites
+      // from the same album would make the singular alt lookup below
+      // ambiguous. This test favorites exactly one photo (the current one).
+      for (const fav of useAppStore.getState().photoStatus!.favoritePhotos ?? []) {
+        if (fav.id !== before.id) await invoke('photo_set_favorite', { photoId: fav.id, favorite: false });
+      }
       await invoke('photo_set_favorite', { photoId: before.id, favorite: true });
       await invoke('photo_rotate_next', { monitorId: 'DISPLAY-1' });
       fireEvent.click(screen.getByRole('button', { name: 'Photography' }));
     });
     const favorites = await screen.findByRole('region', { name: /^Favorites/ });
     // Independent literals (not derived from the store's albumTitles map).
-    // The shared preview backend rotates across tests in this file, so the
-    // current photo is mt-rainier-astro in a full-file run ('Mt. Rainier
-    // Milky Way', the backend-sent album title) and bald-mountain-11-1 when
-    // this test runs alone ('Bald Mountain 11/1'); both verified against
-    // the rendered alt text.
+    // The shared preview backend rotates across tests in this file, so which
+    // album the current photo belongs to depends on how many rotations ran
+    // before this test; the map therefore literally covers every sample
+    // album (backend-sent titles, verified against the rendered alt text).
     // Per-slug literal map: an unexpected slug fails here outright instead
     // of silently borrowing another album's name through a binary fallback.
     const expectedAltBySlug: Record<string, string> = {
       'mt-rainier-astro': 'Mt. Rainier Milky Way',
       'bald-mountain-11-1': 'Bald Mountain 11/1',
+      'cape-horn-11-7': 'Cape Horn 11/7',
+      'seattle-street-night': 'Seattle Street Night',
+      'husky-stadium-sports': 'Husky Stadium',
     };
     expect(expectedAltBySlug).toHaveProperty(before.albumSlug);
     const expectedAlt = expectedAltBySlug[before.albumSlug];

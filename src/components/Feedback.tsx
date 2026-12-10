@@ -2,7 +2,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { useModalFocus } from '../lib/useModalFocus';
-import { TOAST_ERROR_MS, TOAST_MS, toast, useFeedback, type ConfirmRequest, type Toast } from '../store/feedback';
+import { CancelledError, TOAST_ERROR_MS, TOAST_MS, toast, useFeedback, type ConfirmRequest, type Toast } from '../store/feedback';
 import { toast as feedbackToast } from '../store/feedback';
 import { useAppStore, type PendingUntrustedApplication } from '../store/useAppStore';
 
@@ -11,6 +11,7 @@ const MAX_VISIBLE_TOASTS = 3;
 
 const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = ({ toast, onDismiss: dismiss }) => {
   const hovered = useRef(false);
+  const focused = useRef(false);
   const [undoing, setUndoing] = useState(false);
   useEffect(() => {
     // Pause auto-dismiss while an Undo is in flight: the timer must not take the
@@ -19,8 +20,9 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
     let timer: number;
     const arm = () => {
       timer = window.setTimeout(() => {
-        // Keep it while the pointer is over it, then give a short grace period.
-        if (hovered.current) arm(); else dismiss(toast.id);
+        // Keep it while the pointer is over it (or keyboard focus is inside it —
+        // focus sits on Undo while operating it), then give a short grace period.
+        if (hovered.current || focused.current) arm(); else dismiss(toast.id);
       }, toast.tone === 'error' ? TOAST_ERROR_MS : TOAST_MS);
     };
     arm();
@@ -28,7 +30,11 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
   }, [toast.id, toast.tone, dismiss, undoing]);
   return (
     <div className={`toast toast-${toast.tone}`} role={toast.tone === 'error' ? 'alert' : 'status'}
-      onMouseEnter={() => { hovered.current = true; }} onMouseLeave={() => { hovered.current = false; }}>
+      onMouseEnter={() => { hovered.current = true; }} onMouseLeave={() => { hovered.current = false; }}
+      onFocusCapture={() => { focused.current = true; }}
+      onBlurCapture={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node)) focused.current = false;
+      }}>
       <span className="toast-text">{toast.message}</span>
       {toast.undo && (
         <button type="button" className="button toast-undo" disabled={undoing} aria-busy={undoing}
@@ -84,6 +90,10 @@ const ConfirmDialog: React.FC = () => {
  */
 const trustIdentity = (p: PendingUntrustedApplication): string =>
   `${p.wallpaperId}|${p.monitorId}|${p.source.kind}|${'wallpaperId' in p.source ? p.source.wallpaperId : 'playlistId' in p.source ? p.source.playlistId : ''}|${p.fingerprint ?? p.expectedFingerprint ?? ''}`;
+
+/** Identity without the fingerprint: same item re-parked / fingerprint-refreshed. */
+const trustCoreIdentity = (p: PendingUntrustedApplication): string =>
+  trustIdentity(p).replace(/\|[^|]*$/, '');
 
 const UntrustedApplicationPromptContent: React.FC<{
   pending: PendingUntrustedApplication;
@@ -154,6 +164,26 @@ const UntrustedApplicationPromptContent: React.FC<{
     void attempt
       .then(() => { toast.success(`Now showing ${name}`); onConfirmingChange(null); })
       .catch((err) => {
+        // A direct replay that re-parks (the store refused and parked again, e.g.
+        // the fingerprint is no longer trusted) throws CancelledError: never show
+        // that verbatim inline. Drop the held copy so the store slot's fresh
+        // prompt surfaces instead of dead-ending on this held one.
+        if (err instanceof CancelledError) {
+          onHeldClear();
+          return;
+        }
+        // Fingerprint changed under this prompt: the store refreshes the parked
+        // fingerprint on a mismatch and re-parks the SAME item with the new one.
+        // The wrapper-held copy (old fingerprint) would win over that slot and
+        // dead-end every retry against the stale fingerprint, so clear the held
+        // copy and let the refreshed slot prompt (new identity, see
+        // trustIdentity) take over with a fresh review of the new bytes.
+        const slotNow = useAppStore.getState().pendingUntrustedApplication;
+        if (slotNow && trustIdentity(slotNow) !== trustIdentity(pending)
+          && trustCoreIdentity(slotNow) === trustCoreIdentity(pending)) {
+          onHeldClear();
+          return;
+        }
         // Keep the prompt with its inline error + retry (the wrapper keeps holding this
         // item): clearing the held copy here would strand the user with no way to retry
         // an apply-phase failure, which the store does not restore. Inline error too:
@@ -272,7 +302,10 @@ export const StatusBanner: React.FC = () => {
   const toasts = useFeedback((s) => s.toasts);
   const latest = toasts[toasts.length - 1];
   const dismiss = useFeedback((s) => s.dismiss);
-  const [undoing, setUndoing] = useState(false);
+  // Undoing is keyed by toast id: a single boolean reset on shownId change (or a
+  // stale catch from the previous toast) must not clear the new toast's state.
+  const [undoingId, setUndoingId] = useState<number | null>(null);
+  const pausedRef = useRef(false);
   // Each plain toast is shown here at most once: only an id newer than every id already
   // shown may become the banner, and a superseded plain predecessor must not resurrect
   // with a fresh timer when its successor is dismissed. A retained Undo toast is the
@@ -291,29 +324,48 @@ export const StatusBanner: React.FC = () => {
       setShownId(undo ? undo.id : null);
     }
   }, [toasts, latest, shownId]);
-  useEffect(() => { setUndoing(false); }, [shownId]);
   const shown = shownId !== null ? (toasts.find((t) => t.id === shownId) ?? null) : null;
+  const undoing = shown !== null && undoingId === shown.id;
   useEffect(() => {
-    // Pause dismissal while an Undo is in flight (see ToastItem).
+    // Pause dismissal while an Undo is in flight (see ToastItem), while hovered,
+    // or while keyboard focus is inside the banner (focus sits on Undo/Dismiss).
     if (!shown || undoing) return;
-    const timer = window.setTimeout(() => dismiss(shown.id),
-      shown.tone === 'error' ? TOAST_ERROR_MS : shown.undo ? TOAST_MS : STATUS_MS);
+    const shownIdNow = shown.id;
+    const duration = shown.tone === 'error' ? TOAST_ERROR_MS : shown.undo ? TOAST_MS : STATUS_MS;
+    let timer: number;
+    const arm = () => {
+      timer = window.setTimeout(() => {
+        if (pausedRef.current) arm(); else dismiss(shownIdNow);
+      }, duration);
+    };
+    arm();
     return () => window.clearTimeout(timer);
   }, [shown, dismiss, undoing]);
   return (
     <div className="status-banner-slot" aria-live="polite">
       {shown && (
         <div key={shown.id} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
-          title={shown.message}>
+          title={shown.message}
+          onMouseEnter={() => { pausedRef.current = true; }} onMouseLeave={() => { pausedRef.current = false; }}
+          onFocusCapture={() => { pausedRef.current = true; }}
+          onBlurCapture={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node)) pausedRef.current = false;
+          }}>
           <span className="status-banner-text">{shown.message}</span>
           {shown.undo && (
             <button type="button" className="status-banner-undo" disabled={undoing} aria-busy={undoing}
               onClick={async () => {
                 // Await first; dismiss only on success so a failed undo stays retryable.
+                // Keyed by this toast's id: a stale catch (shown changed meanwhile)
+                // must not clear the new toast's undoing state.
                 if (!shown.undo || undoing) return;
-                setUndoing(true);
-                try { await shown.undo(); dismiss(shown.id); }
-                catch (err) { setUndoing(false); feedbackToast.error(err, 'Undo failed'); }
+                const myId = shown.id;
+                setUndoingId(myId);
+                try { await shown.undo(); dismiss(myId); }
+                catch (err) {
+                  setUndoingId((cur) => (cur === myId ? null : cur));
+                  feedbackToast.error(err, 'Undo failed');
+                }
               }}>
               {undoing ? 'Undoing…' : 'Undo'}
             </button>

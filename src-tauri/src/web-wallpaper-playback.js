@@ -236,11 +236,20 @@
     };
   }
 
-  document.addEventListener('play', (event) => {
-    if (!(event.target instanceof HTMLMediaElement)) return;
-    trackMedia(event.target);
-    if (paused) pauseMedia(event.target);
-  }, true);
+  // The media element a `play` event belongs to: inside a shadow tree `event.target`
+  // is retargeted to the host, so resolve through the composed path when available.
+  function mediaFromEvent(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+    return path.find((el) => el instanceof HTMLMediaElement) || null;
+  }
+  function onPlay(event) {
+    const element = mediaFromEvent(event);
+    if (!element) return;
+    trackMedia(element);
+    syncRate(element);
+    if (paused) pauseMedia(element);
+  }
+  document.addEventListener('play', onPlay, true);
   document.addEventListener('animationstart', () => { if (paused) pauseAnimations(); }, true);
   document.addEventListener('transitionrun', () => { if (paused) pauseAnimations(); }, true);
 
@@ -253,9 +262,39 @@
       else element.playbackRate = rate;
     } catch {}
   }
-  document.addEventListener('play', (event) => {
-    if (event.target instanceof HTMLMediaElement) syncRate(event.target);
-  }, true);
+  // Media inside shadow trees escapes the document listeners above: `play` does not
+  // reliably compose out of a shadow root, and retargeting hides the element anyway.
+  // Wire the same handler into shadow roots directly — via an `attachShadow` wrap for
+  // roots created after this preload ran, and a MutationObserver scan for roots that
+  // already exist (open roots only; a closed root no script can reach is unreachable
+  // here too, except in the one case the page itself hands the root to `attachShadow`
+  // through the wrap).
+  const wiredShadowRoots = new WeakSet();
+  function wireShadowRoot(root) {
+    if (!root || typeof root.addEventListener !== 'function' || wiredShadowRoots.has(root)) return;
+    wiredShadowRoots.add(root);
+    root.addEventListener('play', onPlay, true);
+  }
+  if (typeof Element !== 'undefined' && typeof Element.prototype.attachShadow === 'function') {
+    const attachShadow = Element.prototype.attachShadow;
+    Element.prototype.attachShadow = function (init) {
+      const root = attachShadow.call(this, init);
+      wireShadowRoot(root);
+      return root;
+    };
+  }
+  if (typeof MutationObserver === 'function' && document.documentElement) {
+    const scanForShadowRoots = (node) => {
+      const visit = (el) => {
+        try { if (el && el.shadowRoot) wireShadowRoot(el.shadowRoot); } catch {}
+      };
+      visit(node);
+      if (node && typeof node.querySelectorAll === 'function') node.querySelectorAll('*').forEach(visit);
+    };
+    new MutationObserver((records) => {
+      for (const record of records) for (const node of record.addedNodes) scanForShadowRoots(node);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
   document.addEventListener('animationstart', () => {
     if (rate !== 1) for (const a of document.getAnimations()) { if (a.id !== 'truongpaper-reveal') a.playbackRate = rate; }
   }, true);
@@ -293,7 +332,11 @@
     const FrozenDate = function (...args) {
       // Called without `new`, native `Date()` returns a *string* — mirror that.
       if (!new.target) return new RealDate(pageDateNow()).toString();
-      return args.length === 0 ? new RealDate(pageDateNow()) : Reflect.construct(RealDate, args);
+      // `new.target` is forwarded so `class X extends Date` keeps working: the
+      // instance gets the subclass's prototype (not just `RealDate.prototype`), and
+      // `instanceof X` / subclass methods/fields behave as with the native wrapper.
+      const values = args.length === 0 ? [pageDateNow()] : args;
+      return Reflect.construct(RealDate, values, new.target);
     };
     FrozenDate.prototype = RealDate.prototype;
     Object.setPrototypeOf(FrozenDate, RealDate);
@@ -307,6 +350,10 @@
   // per event, but a live remap would mutate already-dispatched events as pause/rate
   // changes move the page clock — so the remapped value is cached per event object
   // (WeakMap) at first read: stored events keep the timestamp they were read with.
+  // Known residual: an event first read only *after* a pause/rate change maps its real
+  // timestamp through the page clock at read time, not at dispatch — event
+  // construction cannot be intercepted universally, so dispatch-time stamping for
+  // every event type (capture listeners per type) is deliberately not attempted.
   try {
     if (typeof Event !== 'undefined') {
       const ts = Object.getOwnPropertyDescriptor(Event.prototype, 'timeStamp');

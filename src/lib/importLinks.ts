@@ -75,15 +75,18 @@ function parseSteamWorkshopIdDepth(raw: string, depth: number): string | null {
       const prefix = 'steam://openurl/';
       if (!lowered.startsWith(prefix)) return null;
       // Mirror the backend (`workshop_id.rs`) preprocessing exactly before the
-      // nested-steam guard/recursion: remove ALL tab/LF/CR anywhere, then strip
-      // leading/trailing C0 controls and space (`c <= ' '`). This is deliberately
-      // NOT JS `trim()`: Unicode whitespace such as NBSP or U+200E is not stripped
-      // backend-side, and mirroring that divergence keeps frontend and backend
-      // accepting/rejecting the same wrapped links.
+      // nested-steam guard/recursion: remove ALL tab/LF/CR anywhere, then trim the
+      // ECMAScript trim set backend-side avoids any divergence on padded wrappers:
+      // TAB/VT/FF/SP/NBSP/FEFF/LS/PS plus every Unicode `Zs` separator — and NOT other
+      // C0 controls, and NOT U+0085 (NEL), which JS `trim()` also leaves alone. The
+      // class below spells that set out explicitly (U+200E and friends stay untrimmed
+      // on both sides), so a padded nested `steam://` is caught by the guard exactly
+      // like the backend catches it.
+      const jsTrimClass = '[\\t\\n\\v\\f\\r \\u00a0\\ufeff\\u2028\\u2029\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]';
       const rest = candidate.slice(prefix.length)
         .replace(/[\t\n\r]/g, '')
-        .replace(/^[\u0000-\u0020]+/, '')
-        .replace(/[\u0000-\u0020]+$/, '');
+        .replace(new RegExp(`^${jsTrimClass}+`), '')
+        .replace(new RegExp(`${jsTrimClass}+$`), '');
       if (rest.toLowerCase().startsWith('steam://')) return null;
       return parseSteamWorkshopIdDepth(rest, depth + 1);
     }

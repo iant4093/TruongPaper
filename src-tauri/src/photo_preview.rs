@@ -17,12 +17,12 @@ static GENERATE_PREVIEW: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(
 const MAX_CACHED_PREVIEW_BYTES: u64 = 4 * 1024 * 1024;
 /// Fingerprint sidecars are tiny (`len|nanos|hash`); anything larger is not one of ours.
 const MAX_SIDECAR_BYTES: u64 = 4096;
-/// Content hashes by `(path, size, mtime, inode)`: a stat that matches a cached entry
-/// reuses its hash, so repeat requests do not re-read the whole photo just to fingerprint
-/// it. The inode keeps a same-size/same-mtime *replacement* file from inheriting the
-/// previous file's hash.
+/// Content hashes by `(path, size, mtime, ctime, inode)`: a stat that matches a cached
+/// entry reuses its hash, so repeat requests do not re-read the whole photo just to
+/// fingerprint it. The inode (and ctime, where the OS exposes it) keeps a
+/// same-size/same-mtime *replacement* file from inheriting the previous file's hash.
 static HASH_CACHE: std::sync::LazyLock<
-    parking_lot::Mutex<HashMap<PathBuf, (u64, u128, u64, u64)>>,
+    parking_lot::Mutex<HashMap<PathBuf, (u64, u128, i128, u64, u64)>>,
 > = std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
 
 pub async fn serve(
@@ -118,57 +118,166 @@ fn fnv1a_bytes(hash: u64, bytes: &[u8]) -> u64 {
     })
 }
 
-/// Opens a file without following a final-component symlink where the OS offers it, so a
-/// swapped-in symlink is refused rather than read through, and non-blocking so opening a
-/// swapped-in FIFO/device cannot wedge the caller before it fstats the fd and rejects
-/// non-regular files. Other platforms fall back to a plain open (the opened fd is still
-/// fstat-checked by callers).
+/// Opens a file without following any symlink component: callers pass a canonical
+/// (absolute, symlink-resolved) path, and each component is opened relative to the
+/// previous directory fd with `O_NOFOLLOW`, so a swapped-in intermediate symlink after
+/// canonicalization is refused rather than followed into a directory the confinement
+/// check never saw. `O_NONBLOCK` keeps a swapped-in FIFO/device from wedging the open
+/// before the caller fstats the fd and rejects non-regular files. The sync walk is a
+/// handful of syscalls; converting the std file keeps the call sites async.
 async fn open_no_follow(path: &Path) -> io::Result<tokio::fs::File> {
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(target_os = "macos")]
-    const O_NONBLOCK: i32 = 0x0004;
-    #[cfg(target_os = "linux")]
-    const O_NOFOLLOW: i32 = 0x2_0000;
-    #[cfg(target_os = "linux")]
-    const O_NONBLOCK: i32 = 0x0800;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        tokio::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-            .open(path)
-            .await
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        tokio::fs::File::open(path).await
-    }
+    let file = open_no_follow_sync(path)?;
+    Ok(tokio::fs::File::from_std(file))
 }
 
 /// Blocking twin of [`open_no_follow`] for the generation thread, with the same
-/// `O_NOFOLLOW | O_NONBLOCK` hardening.
-fn open_no_follow_sync(path: &Path) -> io::Result<std::fs::File> {
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(target_os = "macos")]
-    const O_NONBLOCK: i32 = 0x0004;
-    #[cfg(target_os = "linux")]
-    const O_NOFOLLOW: i32 = 0x2_0000;
-    #[cfg(target_os = "linux")]
-    const O_NONBLOCK: i32 = 0x0800;
+/// fd-relative walk (see [`open_walk_no_follow`]).
+pub(crate) fn open_no_follow_sync(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-            .open(path)
+        open_walk_no_follow(path)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        std::fs::File::open(path)
+        let file = std::fs::File::open(path)?;
+        #[cfg(windows)]
+        verify_final_path(&file, path)?;
+        Ok(file)
     }
+}
+
+/// Opens the canonical `path` component-by-component with `openat` (declared directly:
+/// the app crate has no direct `libc` dependency to take it from). Intermediate
+/// components must be directories and no component may be a symlink.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_walk_no_follow(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+    use std::path::Component;
+
+    extern "C" {
+        fn openat(
+            dirfd: std::ffi::c_int,
+            pathname: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    const AT_FDCWD: std::ffi::c_int = -100;
+    const O_RDONLY: std::ffi::c_int = 0;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: std::ffi::c_int = 0x0100;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: std::ffi::c_int = 0x0004;
+    #[cfg(target_os = "macos")]
+    const O_DIRECTORY: std::ffi::c_int = 0x0010_0000;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: std::ffi::c_int = 0x0100_0000;
+    #[cfg(target_os = "linux")]
+    const O_NOFOLLOW: std::ffi::c_int = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: std::ffi::c_int = 0x0800;
+    #[cfg(target_os = "linux")]
+    const O_DIRECTORY: std::ffi::c_int = 0x1_0000;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: std::ffi::c_int = 0x8_0000;
+
+    let components: Vec<std::ffi::OsString> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "open_walk_no_follow needs a non-root path",
+        ));
+    }
+    let root = std::ffi::CString::new("/").expect("static");
+    // SAFETY: plain openat calls on NUL-terminated component strings; every fd is
+    // wrapped in a File (and closed on drop) as soon as it exists.
+    unsafe {
+        let mut fd = openat(
+            AT_FDCWD,
+            root.as_ptr(),
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+        );
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let last = components.len() - 1;
+        for (index, component) in components.iter().enumerate() {
+            let name = std::ffi::CString::new(component.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "path component contains NUL")
+            })?;
+            let mut flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+            if index != last {
+                flags |= O_DIRECTORY;
+            }
+            let next = openat(fd, name.as_ptr(), flags);
+            // The previous directory fd has done its job either way.
+            drop(std::fs::File::from_raw_fd(fd));
+            fd = next;
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(std::fs::File::from_raw_fd(fd))
+    }
+}
+
+/// Windows: verifies the opened handle's final path (via `GetFinalPathNameByHandleW`,
+/// declared directly — the `windows` crate feature for it is not enabled here) names
+/// exactly the canonical `path`, so a symlink swapped in after canonicalization (which
+/// a plain `File::open` would follow) is refused instead of read through.
+#[cfg(windows)]
+fn verify_final_path(file: &std::fs::File, path: &Path) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+    fn normalize(p: &str) -> String {
+        let stripped = p
+            .strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .unwrap_or_else(|| p.strip_prefix(r"\\?\").unwrap_or(p).to_string());
+        stripped.replace('/', "\\").to_lowercase()
+    }
+    let mut buf = vec![0u16; 1024];
+    let len = loop {
+        // SAFETY: `buf` is a valid writable UTF-16 buffer of `buf.len()` units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as *mut std::ffi::c_void,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0x0000_0002, // VOLUME_NAME_DOS
+            )
+        };
+        if n == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (n as usize) < buf.len() {
+            break n as usize;
+        }
+        buf.resize(n as usize + 1, 0);
+    };
+    let final_path = String::from_utf16_lossy(&buf[..len]);
+    let expected = std::fs::canonicalize(path)?.to_string_lossy().into_owned();
+    if normalize(&final_path) != normalize(&expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "opened file is not at the expected path",
+        ));
+    }
+    Ok(())
 }
 
 /// Stable per-file identity for the hash cache key: `(dev, ino)` on Unix, the NTFS file
@@ -197,27 +306,52 @@ pub(crate) fn file_inode(metadata: &std::fs::Metadata) -> u64 {
     }
 }
 
+/// Change-time stamp of a file in nanoseconds where the OS exposes one (Unix
+/// `ctime`), `0` elsewhere (the size/mtime/inode parts of the cache key still apply,
+/// and the post-read revalidation below still catches mid-read changes there).
+fn file_ctime_nanos(metadata: &std::fs::Metadata) -> i128 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        0
+    }
+}
+
+/// Modification time in nanoseconds since the epoch (`0` before the epoch / unknown).
+fn modified_nanos(modified: SystemTime) -> u128 {
+    modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
 /// Content hash of an already-open source file, bounded by the ingest cap and cached by
-/// `(path, size, mtime, inode)` so an unchanged stat does not re-read a large photo per
-/// request (the inode comes from this fd's fstat, so it describes the hashed file).
+/// `(path, size, mtime, ctime, inode)` so an unchanged stat does not re-read a large
+/// photo per request (the inode/ctime come from this fd's fstat, so they describe the
+/// hashed file). The fd is re-statted after the read and the entry is discarded (not
+/// cached, and an error returned) when size/mtime/ctime/inode moved under the read.
 async fn content_hash(
     path: &Path,
     len: u64,
     modified: SystemTime,
     file: &mut tokio::fs::File,
 ) -> anyhow::Result<u64> {
-    let nanos = modified
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let inode = file_ino(file).await;
-    if let Some(&(_, _, _, hash)) =
-        HASH_CACHE
-            .lock()
-            .get(path)
-            .filter(|&&(cached_len, cached_nanos, cached_inode, _)| {
-                cached_len == len && cached_nanos == nanos && cached_inode == inode
-            })
-    {
+    let nanos = modified_nanos(modified);
+    let pre = file.metadata().await?;
+    let inode = file_inode(&pre);
+    let ctime = file_ctime_nanos(&pre);
+    if let Some(&(_, _, _, _, hash)) = HASH_CACHE.lock().get(path).filter(
+        |&&(cached_len, cached_nanos, cached_ctime, cached_inode, _)| {
+            cached_len == len
+                && cached_nanos == nanos
+                && cached_ctime == ctime
+                && cached_inode == inode
+        },
+    ) {
         return Ok(hash);
     }
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -239,22 +373,34 @@ async fn content_hash(
         total == len,
         "photo changed while it was being fingerprinted"
     );
+    // Post-read revalidation: a replacement landing during the read (same size, new
+    // mtime/ctime/inode) must not be cached under the pre-read stat.
+    let post = file.metadata().await?;
+    anyhow::ensure!(
+        post.is_file()
+            && post.len() == len
+            && post.modified().map_or(0, modified_nanos) == nanos
+            && file_ctime_nanos(&post) == ctime
+            && file_inode(&post) == inode,
+        "photo changed while it was being fingerprinted"
+    );
     let mut cache = HASH_CACHE.lock();
     if cache.len() >= 512 {
         cache.clear();
     }
-    cache.insert(path.to_path_buf(), (len, nanos, inode, hash));
+    cache.insert(path.to_path_buf(), (len, nanos, ctime, inode, hash));
     Ok(hash)
 }
 
-/// Inode identity of an already-open tokio file, from its fd fstat (`0` on error).
-async fn file_ino(file: &tokio::fs::File) -> u64 {
-    file.metadata().await.map_or(0, |m| file_inode(&m))
-}
-
 /// Blocking twin of [`content_hash`] for the generation thread (no stat cache: a miss is
-/// rare, and the fingerprint comparison must cover the bytes the decoder is about to see).
-fn content_hash_sync(file: &mut std::fs::File) -> anyhow::Result<u64> {
+/// rare, and the fingerprint comparison must cover the bytes the decoder is about to
+/// see). `expected` is the fd stat taken just before the read: the byte count must
+/// match its length exactly, and the fd is re-statted afterwards, so a file that grows,
+/// shrinks or is replaced under the read is refused instead of hashed halfway.
+fn content_hash_sync(
+    file: &mut std::fs::File,
+    expected: &std::fs::Metadata,
+) -> anyhow::Result<u64> {
     use std::io::Read;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut total: u64 = 0;
@@ -271,6 +417,20 @@ fn content_hash_sync(file: &mut std::fs::File) -> anyhow::Result<u64> {
         );
         hash = fnv1a_bytes(hash, &buf[..n]);
     }
+    anyhow::ensure!(
+        total == expected.len(),
+        "photo changed while it was being fingerprinted"
+    );
+    let post = file.metadata()?;
+    anyhow::ensure!(
+        post.is_file()
+            && post.len() == expected.len()
+            && post.modified().map_or(0, modified_nanos)
+                == expected.modified().map_or(0, modified_nanos)
+            && file_ctime_nanos(&post) == file_ctime_nanos(expected)
+            && file_inode(&post) == file_inode(expected),
+        "photo changed while it was being fingerprinted"
+    );
     Ok(hash)
 }
 
@@ -297,6 +457,36 @@ async fn fingerprint_open(path: &Path) -> anyhow::Result<(String, tokio::fs::Fil
         source_fingerprint(metadata.len(), metadata.modified()?, hash),
         file,
     ))
+}
+
+/// Memory twin of `encode_photo_preview` for platforms without `/dev/fd`: mirrors its
+/// decode limits, 800 px thumbnail and JPEG encode exactly, over bytes already read
+/// from the verified fd. (The photo-api crate has no bytes-based preview entry.)
+#[cfg(not(unix))]
+fn encode_preview_from_memory(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use image::{ImageDecoder, ImageReader};
+    use truongpaper_photo_api::decoder::{MAX_DECODE_BYTES, MAX_DECODE_DIMENSION};
+    let reader = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    anyhow::ensure!(
+        width <= MAX_DECODE_DIMENSION
+            && height <= MAX_DECODE_DIMENSION
+            && decoder.total_bytes() <= MAX_DECODE_BYTES,
+        "image exceeds the preview decode limits"
+    );
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    if image.width().max(image.height()) > 800 {
+        image = image.thumbnail(800, 800);
+    }
+    image.apply_orientation(orientation);
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+        .encode_image(&image.into_rgb8())?;
+    Ok(out)
 }
 
 async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPreview> {
@@ -344,16 +534,18 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
             checked.len() <= truongpaper_photo_api::queue::MAX_IMAGE_BYTES as u64,
             "photo file exceeds the preview size limit"
         );
-        let opened_hash = content_hash_sync(&mut opened)?;
+        let opened_hash = content_hash_sync(&mut opened, &checked)?;
         anyhow::ensure!(
             source_fingerprint(checked.len(), checked.modified()?, opened_hash)
                 == fingerprint_for_encode,
             "original changed while generating its preview"
         );
-        // Decode from the verified fd, not a reopened path: on Unix via /dev/fd (a dup
-        // of this exact file, rewound first); elsewhere re-verify the path still names
-        // the hashed file (inode) immediately before the decoder opens it. The
-        // after-encode hash below catches any swap that landed during decoding.
+        // Decode from the verified fd, never a reopened path: on Unix via /dev/fd (a
+        // dup of this exact file, rewound first); elsewhere read the verified fd's
+        // bytes (bounded by the fstat length just checked) and decode from memory.
+        // The path inode is still re-verified immediately before decoding so a swap
+        // landing between the hash and the decode is refused, and the after-encode
+        // re-hash of the *same fd* below catches any in-place change during decoding.
         {
             use std::io::Seek;
             opened.seek(std::io::SeekFrom::Start(0))?;
@@ -367,16 +559,33 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
             );
         }
         #[cfg(unix)]
-        let decode_path = {
+        let bytes = {
             use std::os::unix::io::AsRawFd;
-            PathBuf::from(format!("/dev/fd/{}", opened.as_raw_fd()))
+            let decode_path = PathBuf::from(format!("/dev/fd/{}", opened.as_raw_fd()));
+            encode_photo_preview(&decode_path)?
         };
         #[cfg(not(unix))]
-        let decode_path = canon.clone();
-        let bytes = encode_photo_preview(&decode_path)?;
-        let mut after_file = open_no_follow_sync(&canon)?;
-        let after = after_file.metadata()?;
-        let after_hash = content_hash_sync(&mut after_file)?;
+        let bytes = {
+            use std::io::Read;
+            let mut source_bytes = Vec::new();
+            opened
+                .take(checked.len() + 1)
+                .read_to_end(&mut source_bytes)?;
+            anyhow::ensure!(
+                source_bytes.len() as u64 == checked.len(),
+                "original changed while generating its preview"
+            );
+            encode_preview_from_memory(&source_bytes)?
+        };
+        // After-encode check on the same fd that was decoded (no path reopen): the
+        // fd must still be the regular file that was hashed, with the same bytes.
+        {
+            use std::io::Seek;
+            opened.seek(std::io::SeekFrom::Start(0))?;
+        }
+        let after = opened.metadata()?;
+        anyhow::ensure!(after.is_file(), "photo is not a regular file");
+        let after_hash = content_hash_sync(&mut opened, &after)?;
         anyhow::ensure!(
             source_fingerprint(after.len(), after.modified()?, after_hash)
                 == fingerprint_for_encode,
@@ -384,11 +593,6 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
         );
         if let Err(error) = save_preview(&preview_for_encode, &bytes, &fingerprint_for_encode) {
             tracing::debug!("could not cache photo preview: {error}");
-        }
-        if !canon.is_file() {
-            let _ = std::fs::remove_file(&preview_for_encode);
-            let _ = std::fs::remove_file(fingerprint_path(&preview_for_encode));
-            anyhow::bail!("original was removed");
         }
         Ok(bytes)
     })
@@ -399,10 +603,20 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
     })
 }
 
-/// Serves the cached preview only when its stored source fingerprint still matches and it
-/// is within the size bound. Both files are opened first and fstat-checked on the fd
-/// (no check-then-open TOCTOU on paths), the sidecar read is bounded, and the preview
-/// read is capped at `cap + 1` so a cache file that grows mid-read is refused.
+/// Content hash of a cached preview's bytes, recorded in its sidecar so a preview
+/// file swapped after the sidecar landed (or a sidecar left over from an older preview
+/// of the same source) cannot pair with a fingerprint it was never generated for.
+fn preview_hash(bytes: &[u8]) -> u64 {
+    fnv1a_bytes(0xcbf2_9ce4_8422_2325, bytes)
+}
+
+/// Serves the cached preview only when its stored source fingerprint still matches, the
+/// preview bytes still hash to the value the sidecar recorded alongside that
+/// fingerprint, and it is within the size bound. Both files are opened first and
+/// fstat-checked on the fd (no check-then-open TOCTOU on paths), the sidecar read is
+/// bounded, and the preview read is capped at `cap + 1` so a cache file that grows
+/// mid-read is refused. Sidecars written before the preview hash existed simply miss
+/// and the preview is regenerated.
 async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
     let sidecar = open_no_follow(&fingerprint_path(path)).await.ok()?;
     let sidecar_meta = sidecar.metadata().await.ok()?;
@@ -415,7 +629,10 @@ async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
         .read_to_string(&mut stored)
         .await
         .ok()?;
-    if stored.trim() != fingerprint {
+    // `<source fingerprint>|<preview hash>`: the fingerprint itself contains `|`, so
+    // split the preview hash off the end.
+    let (stored_fingerprint, stored_preview_hash) = stored.trim().rsplit_once('|')?;
+    if stored_fingerprint != fingerprint {
         return None;
     }
     let file = open_no_follow(path).await.ok()?;
@@ -428,7 +645,9 @@ async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .await
         .ok()?;
-    (bytes.len() as u64 <= MAX_CACHED_PREVIEW_BYTES).then_some(bytes)
+    (bytes.len() as u64 <= MAX_CACHED_PREVIEW_BYTES
+        && format!("{:016x}", preview_hash(&bytes)) == stored_preview_hash)
+        .then_some(bytes)
 }
 
 /// Writes `contents` to `target` via a unique `create_new` (O_EXCL) temp sibling +
@@ -474,8 +693,12 @@ fn write_atomic_excl(target: &Path, contents: &[u8]) -> io::Result<()> {
 
 fn save_preview(path: &Path, bytes: &[u8], fingerprint: &str) -> io::Result<()> {
     write_atomic_excl(path, bytes)?;
-    // The fingerprint sidecar lands last: a crash between the two leaves a preview whose
-    // fingerprint does not match, so it is regenerated instead of trusted.
+    // The fingerprint sidecar lands last (with the preview's own hash appended): a
+    // crash between the two leaves a preview whose fingerprint/preview-hash pairing
+    // does not verify, so it is regenerated instead of trusted.
     let sidecar = fingerprint_path(path);
-    write_atomic_excl(&sidecar, format!("{fingerprint}\n").as_bytes())
+    write_atomic_excl(
+        &sidecar,
+        format!("{fingerprint}|{:016x}\n", preview_hash(bytes)).as_bytes(),
+    )
 }

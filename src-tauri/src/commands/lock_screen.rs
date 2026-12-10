@@ -78,16 +78,25 @@ mod sync {
                     continue;
                 }
                 let signature = route_signature(&state, &app);
-                if last_signature.is_some() && last_signature == Some(signature) {
+                if last_signature.is_some() && last_signature == Some(signature.clone()) {
                     continue;
                 }
-                if let Err(error) = update(&app, &state, &mut last).await {
-                    tracing::warn!("could not sync lock screen: {error}");
+                // Record only the signature captured *before* the pass, and only when
+                // the pass actually applied a still. Recording a signature recomputed
+                // after the pass would mark a wallpaper that changed (and aborted the
+                // encode) mid-pass as handled, so its still would never be applied;
+                // recording on Err / no-still / aborted passes would likewise skip
+                // retries. Failures and no-still passes simply retry next poll (the
+                // loop's existing timeout cadence bounds them).
+                match update(&app, &state, &mut last).await {
+                    Ok(true) => {
+                        last_signature = Some(signature);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!("could not sync lock screen: {error}");
+                    }
                 }
-                // Recompute after the pass: an unchanged wallpaper (including the
-                // no-usable-still case `update` leaves `last` untouched for) must not
-                // re-encode every poll.
-                last_signature = Some(route_signature(&state, &app));
             }
         });
     }
@@ -98,24 +107,28 @@ mod sync {
         }
     }
 
+    /// `Ok(true)` = a still was applied (or was already applied for this identity);
+    /// `Ok(false)` = nothing applied this pass (no usable still, or the wallpaper
+    /// changed mid-encode/mid-apply and the result was dropped) — the caller must not
+    /// record the pass's signature as handled then.
     async fn update(
         app: &AppHandle,
         state: &AppState,
         last: &mut Option<SyncIdentity>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let _setting = SET_LOCK_SCREEN.lock().await;
         if !state.settings.lock().sync_lock_screen {
-            return Ok(());
+            return Ok(false);
         }
         let Some(monitor) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some((effective_id, generation, wallpaper_id, wallpaper_source, source)) =
             capture_source(state, &monitor.id).await?
         else {
             // Some wallpapers have no local still. Leave the last usable image in place.
             // (Unexpected failures — e.g. the DB read — propagate and are logged by the caller.)
-            return Ok(());
+            return Ok(false);
         };
         // Keyed by the routed (span-source) monitor: in span mode the primary's own
         // runtime may be empty while the shown wallpaper lives on the source monitor.
@@ -123,7 +136,7 @@ mod sync {
         // change on every source/wallpaper switch under the same runtime.
         let key = (effective_id, generation, wallpaper_id, wallpaper_source);
         if last.as_ref() == Some(&key) {
-            return Ok(());
+            return Ok(true);
         }
         let folder = state.app_data_dir.join("lock-screen").join("sync");
         let output = prepare_output(source, folder.clone()).await?;
@@ -133,7 +146,7 @@ mod sync {
             || !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3)
         {
             let _ = tokio::fs::remove_file(&output).await;
-            return Ok(());
+            return Ok(false);
         }
         if let Err(error) = apply_still(app.clone(), output.clone()).await {
             let _ = tokio::fs::remove_file(&output).await;
@@ -143,7 +156,7 @@ mod sync {
         // pass that applies the correct still, so do not record this stale generation as
         // done (and leave its file for that pass to replace/prune).
         if !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3) {
-            return Ok(());
+            return Ok(false);
         }
         *last = Some(key);
         // Keep the image Windows currently references; replace it with a new filename each time.
@@ -155,7 +168,7 @@ mod sync {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

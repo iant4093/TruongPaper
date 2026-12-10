@@ -54,9 +54,10 @@ describe('parseImportLink classification', () => {
  *  inputs' onChange listens to. Returns after the value lands. */
 async function pasteInto(input: HTMLInputElement, text: string) {
   const notPrevented = fireEvent.paste(input, { clipboardData: { getData: () => text } });
-  // A paste handler that prevented the default (or a disabled field, which
-  // a real user paste could not reach) means no insertion happens.
-  if (!notPrevented || input.disabled) return;
+  // A paste handler that prevented the default (or a disabled/readOnly
+  // field, which a real user paste could not insert into) means no
+  // insertion happens.
+  if (!notPrevented || input.disabled || input.readOnly) return;
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
   setter.call(input, text);
   fireEvent.input(input);
@@ -92,6 +93,15 @@ describe('<WorkshopImport />', () => {
   it('pasteInto does not insert into a disabled input', async () => {
     const input = document.createElement('input');
     input.disabled = true;
+    document.body.appendChild(input);
+    await pasteInto(input, 'hello');
+    expect(input.value).toBe('');
+    input.remove();
+  });
+
+  it('pasteInto does not insert into a readOnly input', async () => {
+    const input = document.createElement('input');
+    input.readOnly = true;
     document.body.appendChild(input);
     await pasteInto(input, 'hello');
     expect(input.value).toBe('');

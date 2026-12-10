@@ -268,6 +268,17 @@ impl AtlasPacker {
                 0.0
             }
         };
+        // Component sums in f64: `x + w + hx` in f32 overflowed to infinity for
+        // huge-but-finite frame components, and floor_div(inf) collapsed the far
+        // corner to 0 relative — dragging the residual adjustment with it.
+        let floor_div_sum = |a: f32, b: f32, c: f32| -> f32 {
+            let v = a as f64 + b as f64 + c as f64;
+            if v.is_finite() {
+                ((v / step as f64).floor()).clamp(f32::MIN as f64, f32::MAX as f64) as f32
+            } else {
+                0.0
+            }
+        };
         for f in frames.iter_mut() {
             let id = f.image_id.clamp(0, self.n as i32 - 1) as u32;
             // Sanitize components first: a non-finite component used to floor to 0
@@ -283,12 +294,12 @@ impl AtlasPacker {
             // on its own floored position, or the implied far corner drifts by a
             // scaled pixel into the slot padding. The axis endpoints keep their
             // floored edges; any far-corner residual is absorbed by the V axis.
-            let width = floor_div(x + w_comp) - nx;
-            let width_y = floor_div(y + wy_comp) - ny;
-            let height_x = floor_div(x + hx_comp) - nx;
-            let height = floor_div(y + h_comp) - ny;
-            let far_x = floor_div(x + w_comp + hx_comp) - nx;
-            let far_y = floor_div(y + wy_comp + h_comp) - ny;
+            let width = floor_div_sum(x, w_comp, 0.0) - nx;
+            let width_y = floor_div_sum(y, wy_comp, 0.0) - ny;
+            let height_x = floor_div_sum(x, hx_comp, 0.0) - nx;
+            let height = floor_div_sum(y, h_comp, 0.0) - ny;
+            let far_x = floor_div_sum(x, w_comp, hx_comp) - nx;
+            let far_y = floor_div_sum(y, wy_comp, h_comp) - ny;
             let mut height_x = height_x + (far_x - (width + height_x));
             let mut width_y = width_y + (far_y - (height + width_y));
             // The residual must not push the far corner outside the slot rect

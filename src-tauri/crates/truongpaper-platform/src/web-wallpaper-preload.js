@@ -54,26 +54,47 @@
   let cachedProps = null;
   let cachedGeneral = null;
   let propertyListener = undefined;
+  // Last successful delivery per listener+method ({fn, payload} by identity),
+  // so the late-appearance watcher below can replay a buffered payload to a
+  // newly-appearing method exactly once — never duplicating a delivery the
+  // setter/dispatch path already made with that same payload object.
+  const lastDelivered = new WeakMap();
+  const recordDelivery = (listener, name, fn, payload) => {
+    try {
+      let rec = lastDelivered.get(listener);
+      if (!rec) {
+        rec = {};
+        lastDelivered.set(listener, rec);
+      }
+      rec[name] = { fn, payload };
+    } catch (err) { /* non-object listener: delivery tracking is best-effort */ }
+  };
+  const deliveredMatches = (listener, name, fn, payload) => {
+    try {
+      const rec = lastDelivered.get(listener);
+      const entry = rec && rec[name];
+      return !!entry && entry.fn === fn && entry.payload === payload;
+    } catch (err) {
+      return false;
+    }
+  };
   const deliverProperties = (propsPayload, generalSettings) => {
     if (!propertyListener) return;
-    if (
-      propsPayload &&
-      typeof propertyListener.applyUserProperties === 'function'
-    ) {
+    for (const [name, payload] of [
+      ['applyUserProperties', propsPayload],
+      ['applyGeneralProperties', generalSettings],
+    ]) {
+      if (!payload) continue;
+      // Resolve the method at call time through the listener's getter on
+      // every dispatch — never a function snapshot captured earlier, so a
+      // method replaced on the instance/prototype since is the one called.
+      const fn = propertyListener[name];
+      if (typeof fn !== 'function') continue;
       try {
-        propertyListener.applyUserProperties(propsPayload);
+        fn.call(propertyListener, payload);
+        recordDelivery(propertyListener, name, fn, payload);
       } catch (err) {
-        console.error('[TruongPaper WebBridge] applyUserProperties error:', err);
-      }
-    }
-    if (
-      generalSettings &&
-      typeof propertyListener.applyGeneralProperties === 'function'
-    ) {
-      try {
-        propertyListener.applyGeneralProperties(generalSettings);
-      } catch (err) {
-        console.error('[TruongPaper WebBridge] applyGeneralProperties error:', err);
+        console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
     }
   };
@@ -88,7 +109,25 @@
   // prototype after instrumentation is seen, not the snapshot captured when
   // the accessor was installed.
   const resolveListenerMethod = (listener, name, own) => {
-    if (own.hasOwn) return own.value;
+    // Live own-descriptor check on every resolve (no stale snapshot): a data
+    // property installed/replaced after instrumentation wins as-is; a foreign
+    // getter is called live; only *our* accessor defers to the own-value box
+    // / prototype walk below. If our accessor was deleted, the stale box is
+    // ignored and the prototype chain decides.
+    let ownDesc;
+    try {
+      ownDesc = Object.getOwnPropertyDescriptor(listener, name);
+    } catch (err) {
+      ownDesc = undefined;
+    }
+    if (ownDesc) {
+      if ('value' in ownDesc) return ownDesc.value;
+      if (ownDesc.get && ownDesc.get !== own.getter) {
+        try { return ownDesc.get.call(listener); } catch (err) { return undefined; }
+      }
+      if (ownDesc.get === own.getter && own.hasOwn) return own.value;
+      if (!ownDesc.get) return undefined;
+    }
     let proto = Object.getPrototypeOf(listener);
     while (proto) {
       const desc = Object.getOwnPropertyDescriptor(proto, name);
@@ -102,6 +141,45 @@
       proto = Object.getPrototypeOf(proto);
     }
     return undefined;
+  };
+  // Polls the *resolved* identity of one listener method. This covers the
+  // two late-appearance paths no assignment-time hook can see: a method
+  // appearing on the prototype after the listener was assigned (instance
+  // accessors shadow the prototype, so nothing fires), and a page assignment
+  // overwriting the fallback wrapper (no setter exists on that path). When
+  // the resolved method changes to a function that has not yet received the
+  // current buffered payload, replay that payload to it (once per
+  // fn+payload, via `lastDelivered`). Stops when the listener is replaced.
+  const watchListenerMethod = (listener, name, own) => {
+    let lastSeen;
+    try {
+      lastSeen = resolveListenerMethod(listener, name, own);
+    } catch (err) {
+      lastSeen = undefined;
+    }
+    try {
+      const timer = setInterval(() => {
+        try {
+          if (propertyListener !== listener) {
+            clearInterval(timer);
+            return;
+          }
+          const current = resolveListenerMethod(listener, name, own);
+          if (current === lastSeen) return;
+          lastSeen = current;
+          if (typeof current !== 'function') return;
+          const payload = name === 'applyUserProperties' ? cachedProps : cachedGeneral;
+          if (!payload) return;
+          if (deliveredMatches(listener, name, current, payload)) return;
+          try {
+            current.call(listener, payload);
+            recordDelivery(listener, name, current, payload);
+          } catch (err) {
+            console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
+          }
+        } catch (err) { /* the watcher must never break the page */ }
+      }, 50);
+    } catch (err) { /* no timers in this environment: dispatch-time delivery still works */ }
   };
   const instrumentPropertyListener = (listener) => {
     if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
@@ -121,7 +199,7 @@
     for (const name of ['applyUserProperties', 'applyGeneralProperties']) {
       // Own value assigned through the accessor, if any. Kept in a box so the
       // assignment fallback's wrapper can share the same call-time resolution.
-      const own = { hasOwn: false, value: undefined };
+      const own = { hasOwn: false, value: undefined, getter: undefined };
       // Capture a pre-existing *own* method before the accessor replaces its
       // descriptor (an own data property shadows the prototype, so it is the
       // current method; resolveListenerMethod's proto-walk alone would miss
@@ -143,28 +221,36 @@
           // rely on `this` when a method is attached after the payload arrived.
           if (name === 'applyUserProperties' && cachedProps) {
             fn.call(listener, cachedProps);
+            recordDelivery(listener, name, fn, cachedProps);
           } else if (name === 'applyGeneralProperties' && cachedGeneral) {
             fn.call(listener, cachedGeneral);
+            recordDelivery(listener, name, fn, cachedGeneral);
           }
         } catch (err) {
           console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
         }
       };
       try {
+        // Named getter/setter: `own.getter` lets resolveListenerMethod tell
+        // our accessor apart from a foreign/data descriptor installed later.
+        const listenerGetter = function () { return resolveListenerMethod(listener, name, own); };
+        const listenerSetter = function (fn) {
+          own.hasOwn = true;
+          own.value = fn;
+          if (typeof fn !== 'function') return;
+          replay(fn);
+        };
+        own.getter = listenerGetter;
         Object.defineProperty(listener, name, {
           configurable: true,
           enumerable: true,
           // Forward to the listener's *current* method at access time (own
           // assignment or whatever the prototype chain now provides), never a
           // value captured at instrumentation time.
-          get() { return resolveListenerMethod(listener, name, own); },
-          set(fn) {
-            own.hasOwn = true;
-            own.value = fn;
-            if (typeof fn !== 'function') return;
-            replay(fn);
-          },
+          get: listenerGetter,
+          set: listenerSetter,
         });
+        watchListenerMethod(listener, name, own);
         continue;
       } catch (err) {
         // Accessor rejected (non-configurable method, sealed/frozen object):
@@ -188,13 +274,15 @@
         };
         // Plain assignment: works for an existing writable property even when
         // defineProperty was refused. A later page assignment overwrites the
-        // wrapper (no late-attach replay on that path — assignment-time and
-        // dispatch-time delivery still reach whatever is installed then).
+        // wrapper with no setter to intercept: the identity watcher below
+        // (started unconditionally after this fallback) detects the resolved
+        // method change within ~50ms and replays the buffered payload.
         listener[name] = wrapper;
       } catch (err) {
         // Frozen/non-extensible and unwritable: leave it alone; the dispatch
         // path checks whatever is currently installed on the object.
       }
+      watchListenerMethod(listener, name, own);
     }
   };
 

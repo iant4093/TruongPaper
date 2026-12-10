@@ -301,7 +301,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (a < 0.004) {
         discard;
     }
-    return vec4<f32>(rgb, a);
+    // Clamp in-shader: even with saturated uniforms, rgb*(ambient+lambert) can
+    // still exceed the f16 range and store infinity into the HDR target.
+    return vec4<f32>(clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0)), a);
 }
 "#;
 
@@ -817,7 +819,16 @@ impl ModelResources {
             mvp: frame.mvp.to_cols_array_2d(),
             model: frame.model.to_cols_array_2d(),
             tint: tint.to_array(),
-            emissive: [m.emissive.x, m.emissive.y, m.emissive.z, f32::from(m.lit)],
+            // Every HDR-bound vector saturated at upload (the emissive/light
+            // fields were only saturated where their producers happened to
+            // saturate; a hand-built material/frame could still push f32::MAX
+            // products into the half-float target).
+            emissive: [
+                saturated_finite(m.emissive.x),
+                saturated_finite(m.emissive.y),
+                saturated_finite(m.emissive.z),
+                f32::from(m.lit),
+            ],
             // Saturated: an ambient sum that overflowed f32 at the caller (or was
             // handed in inf/NaN directly) must not upload a non-finite uniform.
             ambient: [
@@ -827,7 +838,12 @@ impl ModelResources {
                 0.0,
             ],
             light_dir: frame.light_dir.extend(0.0).to_array(),
-            light_color: frame.light_color.extend(0.0).to_array(),
+            light_color: [
+                saturated_finite(frame.light_color.x),
+                saturated_finite(frame.light_color.y),
+                saturated_finite(frame.light_color.z),
+                0.0,
+            ],
         };
         queue.write_buffer(&model.uniform, 0, bytemuck::bytes_of(&uniforms));
         let Some(pipeline) = self.pipelines.get(&Self::key(m)) else {

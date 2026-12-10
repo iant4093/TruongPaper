@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use truongpaper_we_formats::{
     parse_scene_json, parse_tex, parse_user_properties, parse_vec2_or, parse_vec3_or,
     resolve_bound_bool, resolve_bound_value, resolve_json_binding, FlexibleVecString,
@@ -37,8 +37,9 @@ use crate::particles::{ParticleFile, ParticleOverrides, ParticleSystemInstance};
 use crate::scene_assets::{material_texture_path, MaterialFile, ModelJsonFile};
 use crate::scene_camera::{active_camera, collect_camera_objects, CameraObjectRef};
 use crate::scene_math::{
-    build_pass_matrices, layer_model_matrix, layer_pivot_matrix, parallax_eye_offset,
-    scene_orthographic_projection, LayerTransform, PassMatrices, DEFAULT_SCENE_SIZE,
+    build_pass_matrices, layer_model_matrix, layer_pivot_matrix, mat4_mul_sane,
+    parallax_eye_offset, scene_orthographic_projection, LayerTransform, PassMatrices,
+    DEFAULT_SCENE_SIZE,
 };
 use crate::text::{HAlign, TextStyle, VAlign, DEFAULT_POINT_SIZE};
 use crate::timeline::Timeline;
@@ -251,21 +252,39 @@ fn point_along(origin: Vec3, dir: Vec3, mut dist: f64) -> Vec3 {
     // towards zero, or a unit step along ±X/±Y/±Z — instead of returning the origin
     // itself (callers need a point that differs from it).
     let step = surviving_distance(origin) as f32;
-    for axis in [
-        Vec3::X,
-        Vec3::Y,
-        Vec3::Z,
-        Vec3::NEG_X,
-        Vec3::NEG_Y,
-        Vec3::NEG_Z,
-    ] {
-        let p = origin + axis * step;
-        if p.is_finite() && p != origin {
-            return p;
-        }
-        let p = origin - axis * step;
-        if p.is_finite() && p != origin {
-            return p;
+    // Bias the axis steps by `dir`: try the dominant components first, in the
+    // direction `dir` points along each axis (then the opposite). The old fixed
+    // ±X/±Y/±Z order ignored `dir` entirely, so a -Z view could return a +X
+    // fallback point and silently rotate the camera 90 degrees.
+    let dir = Vec3::new(
+        if dir.x.is_finite() { dir.x } else { 0.0 },
+        if dir.y.is_finite() { dir.y } else { 0.0 },
+        if dir.z.is_finite() { dir.z } else { 0.0 },
+    );
+    let mut order = [Vec3::X, Vec3::Y, Vec3::Z];
+    // Descending |component| along each axis (X, Y, Z in `to_array` order).
+    order.sort_by(|a, b| {
+        let comp = |v: Vec3| {
+            let idx = if v == Vec3::X {
+                0
+            } else if v == Vec3::Y {
+                1
+            } else {
+                2
+            };
+            dir.to_array()[idx].abs()
+        };
+        comp(*b)
+            .partial_cmp(&comp(*a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for axis in order {
+        let biased = if dir.dot(axis) < 0.0 { -axis } else { axis };
+        for step_vec in [biased * step, -biased * step] {
+            let p = origin + step_vec;
+            if p.is_finite() && p != origin {
+                return p;
+            }
         }
     }
     // Last resort: halve the dominant component (towards zero stays finite and, for a
@@ -366,6 +385,67 @@ fn sane_perspective_params(
     (fov_degrees, aspect, nearz, farz, eye, center, up)
 }
 
+/// `a + b` per component in f64, clamped to the finite f32 range: an eye at
+/// 3e38 plus a same-sign parallax offset overflowed f32 to infinity *before*
+/// sanitisation could see the (perfectly finite) f64 sum.
+fn add_vec3_clamped(a: Vec3, b: Vec3) -> Vec3 {
+    let comp = |x: f32, y: f32| -> f32 {
+        let v = x as f64 + y as f64;
+        if v.is_nan() {
+            if x.is_finite() {
+                x
+            } else if y.is_finite() {
+                y
+            } else {
+                0.0
+            }
+        } else {
+            v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        }
+    };
+    Vec3::new(comp(a.x, b.x), comp(a.y, b.y), comp(a.z, b.z))
+}
+
+/// `Mat4::look_at_rh` built manually from an f64-normalised basis: glam's
+/// `look_at_rh` normalises `center - eye` in f32, whose squared length
+/// overflows to infinity for the (already re-anchored, huge) eye/center pairs
+/// `sane_perspective_params` produces, collapsing the basis to zero/NaN. Here
+/// the basis vectors are unit by construction (f64 normalisation, cast to f32)
+/// and the translation dot products are f64 eye dots clamped to finite f32.
+fn look_at_rh_sane(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    let forward = normalized_diff_f64(center, eye).unwrap_or(Vec3::NEG_Z);
+    let cross = |a: Vec3, b: Vec3| {
+        Vec3::new(
+            a.y * b.z - a.z * b.y,
+            a.z * b.x - a.x * b.z,
+            a.x * b.y - a.y * b.x,
+        )
+    };
+    let right = normalized_f64(cross(forward, up)).unwrap_or_else(|| {
+        let alt = if forward.y.abs() > 0.999 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        normalized_f64(cross(forward, alt)).unwrap_or(Vec3::X)
+    });
+    let true_up = cross(right, forward);
+    let dot_eye = |v: Vec3| -> f32 {
+        let d = v.x as f64 * eye.x as f64 + v.y as f64 * eye.y as f64 + v.z as f64 * eye.z as f64;
+        if d.is_nan() {
+            0.0
+        } else {
+            d.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        }
+    };
+    Mat4::from_cols(
+        Vec4::new(right.x, right.y, right.z, 0.0),
+        Vec4::new(true_up.x, true_up.y, true_up.z, 0.0),
+        Vec4::new(-forward.x, -forward.y, -forward.z, 0.0),
+        Vec4::new(-dot_eye(right), -dot_eye(true_up), dot_eye(forward), 1.0),
+    )
+}
+
 impl SceneProjection {
     pub fn is_perspective(&self) -> bool {
         matches!(self, SceneProjection::Perspective { .. })
@@ -389,8 +469,10 @@ impl SceneProjection {
             } => {
                 let (fov_degrees, aspect, nearz, farz, eye, center, up) =
                     sane_perspective_params(fov_degrees, aspect, nearz, farz, eye, center, up);
-                Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz)
-                    * Mat4::look_at_rh(eye, center, up)
+                mat4_mul_sane(
+                    Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz),
+                    look_at_rh_sane(eye, center, up),
+                )
             }
         }
     }
@@ -1914,7 +1996,7 @@ impl SceneGraph {
             if nodes[idx].attachment == Vec3::ZERO {
                 own
             } else {
-                Mat4::from_translation(nodes[idx].attachment) * own
+                mat4_mul_sane(Mat4::from_translation(nodes[idx].attachment), own)
             }
         };
         for i in 0..n {
@@ -1941,7 +2023,7 @@ impl SceneGraph {
                 }
             }
             while let Some(node) = stack.pop() {
-                acc *= contrib(&self.nodes, node, pivots[node]);
+                acc = mat4_mul_sane(acc, contrib(&self.nodes, node, pivots[node]));
                 prefix[node] = acc;
                 done[node] = true;
                 state[node] = 2;
@@ -1956,7 +2038,7 @@ impl SceneGraph {
                     Some(p) if p < n && done[p] => prefix[p],
                     _ => Mat4::IDENTITY,
                 };
-                parent_prefix * contrib(&self.nodes, i, locals[i])
+                mat4_mul_sane(parent_prefix, contrib(&self.nodes, i, locals[i]))
             })
             .collect();
         for (node, world) in self.nodes.iter_mut().zip(worlds) {
@@ -2054,11 +2136,21 @@ impl SceneGraph {
                 let (width, height) = sane_ortho_size(width, height);
                 let center = Vec3::new(width * 0.5, height * 0.5, 0.0);
                 let zoom = sane_zoom(self.camera.zoom);
-                scene_orthographic_projection(width, height)
-                    * Mat4::from_translation(center)
-                    * Mat4::from_scale(Vec3::new(zoom, zoom, 1.0))
-                    * Mat4::from_translation(-center)
-                    * Mat4::from_translation(Vec3::new(-eye_offset.x, -eye_offset.y, 0.0))
+                // Sanitised products: a huge scene size times the clamped zoom
+                // overflowed this chain in f32 before.
+                mat4_mul_sane(
+                    mat4_mul_sane(
+                        mat4_mul_sane(
+                            mat4_mul_sane(
+                                scene_orthographic_projection(width, height),
+                                Mat4::from_translation(center),
+                            ),
+                            Mat4::from_scale(Vec3::new(zoom, zoom, 1.0)),
+                        ),
+                        Mat4::from_translation(-center),
+                    ),
+                    Mat4::from_translation(Vec3::new(-eye_offset.x, -eye_offset.y, 0.0)),
+                )
             }
             SceneProjection::Perspective {
                 fov_degrees,
@@ -2070,17 +2162,22 @@ impl SceneGraph {
                 up,
             } => {
                 let off = Vec3::new(eye_offset.x, eye_offset.y, 0.0);
+                // Eye/center + offset in f64 (clamped), *then* sanitised: adding
+                // in f32 first overflowed a huge eye to infinity before the
+                // sanitiser ever saw it.
                 let (fov_degrees, aspect, nearz, farz, eye, center, up) = sane_perspective_params(
                     fov_degrees,
                     aspect,
                     nearz,
                     farz,
-                    eye + off,
-                    center + off,
+                    add_vec3_clamped(eye, off),
+                    add_vec3_clamped(center, off),
                     up,
                 );
-                Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz)
-                    * Mat4::look_at_rh(eye, center, up)
+                mat4_mul_sane(
+                    Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz),
+                    look_at_rh_sane(eye, center, up),
+                )
             }
         }
     }
@@ -2088,11 +2185,16 @@ impl SceneGraph {
     /// Per-pass matrices for layer `index` (`g_ModelViewProjectionMatrix` etc.), including the
     /// parent chain, parallax (scaled by the layer's `parallaxDepth`) and camera shake.
     pub fn layer_pass_matrices(&self, index: usize, camera: &CameraState) -> PassMatrices {
+        // Sanitise the scene size up front: the invalid-index and simple-ortho
+        // paths below bypassed `sane_ortho_size`, so a subnormal scene size made
+        // the base projection overflow (`2.0 / w` -> inf).
+        let (sw, sh) = sane_ortho_size(self.scene_size.x, self.scene_size.y);
+        let scene_size = Vec2::new(sw, sh);
         let Some(layer) = self.layers.get(index) else {
-            return build_pass_matrices(self.scene_size, &LayerTransform::default(), Vec2::ZERO);
+            return build_pass_matrices(scene_size, &LayerTransform::default(), Vec2::ZERO);
         };
-        let eye = camera.eye_offset(layer.parallax_depth, self.scene_size);
-        let mut base = build_pass_matrices(self.scene_size, &layer.transform, eye);
+        let eye = camera.eye_offset(layer.parallax_depth, scene_size);
+        let mut base = build_pass_matrices(scene_size, &layer.transform, eye);
         if !base.model_inverse.is_finite() {
             base.model_inverse = finite_inverse(&base.model);
         }
@@ -2100,7 +2202,7 @@ impl SceneGraph {
             base.model_view_projection_inverse = finite_inverse(&base.model_view_projection);
         }
         let simple_ortho = matches!(self.camera.projection, SceneProjection::Orthographic { width, height }
-            if Vec2::new(width, height) == self.scene_size)
+            if Vec2::new(width, height) == scene_size)
             && self.camera.zoom == 1.0;
         let view_projection = if simple_ortho {
             base.view_projection
@@ -2111,7 +2213,7 @@ impl SceneGraph {
         if view_projection == base.view_projection && model == base.model {
             return base;
         }
-        let mvp = view_projection * model;
+        let mvp = mat4_mul_sane(view_projection, model);
         PassMatrices {
             model_view_projection: mvp,
             model_view_projection_inverse: finite_inverse(&mvp),

@@ -173,19 +173,43 @@ fn logical_point_to_physical(lx: f64, ly: f64, monitors: &[PhysicalMonitor]) -> 
     })
 }
 
-/// The collected monitor whose rect contains a physical point. Verified against the
-/// vendored tao 0.37.2 macOS monitor impl: `size()` is `PhysicalSize::from_logical(
-/// pixels_wide/pixels_high, scale)` and `position()` is `PhysicalPosition::from_logical(
-/// CGDisplayBounds.origin, scale)` — both rects are genuinely *physical* pixels, so the
-/// physical center compares directly (dividing only the center by each candidate's scale
-/// compared logical center against physical rects and picked wrong displays).
+/// The collected monitor whose rect contains a physical point, on macOS. Verified
+/// against the vendored tao 0.37.2 macOS monitor impl: `size()` is
+/// `PhysicalSize::from_logical(pixels_wide/pixels_high, scale)` and `position()` is
+/// `PhysicalPosition::from_logical(CGDisplayBounds.origin, scale)` — the origin is
+/// scaled by *that* display's scale and the size is the pixel size scaled again, so
+/// the resulting physical rects are per-monitor-scaled and can overlap (a 1× display
+/// beside a 2× display sits inside the 2× display's scaled rect). First-match in
+/// physical space therefore picks the wrong scale whenever rects overlap.
+///
+/// Pick by logical containment instead: divide the center and each candidate's bounds
+/// by that candidate's own scale (scale-consistent division — dividing only the
+/// center, as an earlier version did, compared a logical point against physical
+/// rects), and among the matches take the smallest logical area (the most specific
+/// display); ties keep list order, which is primary-first on macOS.
 #[cfg(target_os = "macos")]
 fn macos_monitor_for_physical_center<'a>(
     monitors: &'a [PhysicalMonitor],
     cx: f64,
     cy: f64,
 ) -> Option<&'a PhysicalMonitor> {
-    monitors.iter().find(|m| m.contains(cx, cy))
+    monitors
+        .iter()
+        .filter(|m| {
+            let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+            let (lx, ly) = (cx / scale, cy / scale);
+            let (bx, by, bw, bh) = (m.x / scale, m.y / scale, m.w / scale, m.h / scale);
+            lx >= bx && lx < bx + bw && ly >= by && ly < by + bh
+        })
+        .min_by(|a, b| {
+            let area = |m: &PhysicalMonitor| {
+                let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+                (m.w / scale) * (m.h / scale)
+            };
+            area(a)
+                .partial_cmp(&area(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
 }
 
 /// Whether a focus loss right now should take the focus back instead of hiding the popover.
@@ -850,5 +874,37 @@ mod tests {
         assert_eq!(logical_point_to_physical(9000.0, 9000.0, &monitors), None);
         assert!(monitors[1].contains(5000.0, 200.0));
         assert!(!monitors[0].contains(5000.0, 200.0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_center_pick_prefers_the_smallest_logical_display() {
+        // tao's per-monitor-scaled rects overlap: the 1x display's physical rect
+        // (x=1920, 960x540) sits inside the 2x display's (3840x2160 at the origin),
+        // so physical first-match would report the 2x display for a point on the 1x.
+        let monitors = [
+            PhysicalMonitor {
+                x: 0.0,
+                y: 0.0,
+                w: 3840.0,
+                h: 2160.0,
+                scale: 2.0,
+            },
+            PhysicalMonitor {
+                x: 1920.0,
+                y: 0.0,
+                w: 960.0,
+                h: 540.0,
+                scale: 1.0,
+            },
+        ];
+        let picked = macos_monitor_for_physical_center(&monitors, 2000.0, 100.0).unwrap();
+        assert_eq!(
+            picked.scale, 1.0,
+            "the smaller logical display owns the point"
+        );
+        // A point only the 2x display logically owns still picks it.
+        let picked = macos_monitor_for_physical_center(&monitors, 100.0, 100.0).unwrap();
+        assert_eq!(picked.scale, 2.0);
     }
 }

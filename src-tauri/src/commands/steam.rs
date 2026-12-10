@@ -57,9 +57,28 @@ pub struct SteamSession {
     /// Tracked bootstrap tasks, so shutdown can abort/await them like sidecar tasks: an
     /// untracked bootstrap could spawn a sidecar after `abort_all_and_wait` returned.
     bootstrap_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Task slots reserved by `run_sidecar` before the inner sidecar task is spawned:
+    /// `abort_all_and_wait` waits for reservations to resolve (registered, or refused
+    /// with the aborted task's teardown awaited) instead of returning while a
+    /// reserver is between the shutdown check and the spawn.
+    reserved_tasks: Mutex<HashSet<u64>>,
+    /// Single-flight guard for `abort_all_and_wait`: a concurrent second caller queues
+    /// here and only runs its (idempotent) drain after the first drain completed, so
+    /// it cannot return early while the first drain's teardowns are still running.
+    drain_lock: tokio::sync::Mutex<()>,
+    /// Set once an exit/updater drain (`abort_all` / `abort_all_and_wait`) begins and
+    /// never cleared: a sign-in completing during the drain must not clear the session
+    /// shutdown flag and reopen registrations (`reset_shutdown` checks this).
+    exit_drain: std::sync::atomic::AtomicBool,
+    /// Serializes the legacy account migration's write with sign-in/sign-out account
+    /// writes (which hold `login_gate`): the migration's generation recheck and file
+    /// write happen under this lock, so a fresher login's write can never land between
+    /// the migration's check and its write and then be undone by it.
+    account_write_lock: Mutex<()>,
     /// Set by `abort_all`/`abort_all_and_wait` (real session end): no new bootstrap task
     /// may start afterwards. A successful sign-in clears *only this* flag (see
-    /// `reset_shutdown`).
+    /// `reset_shutdown`), and only when neither the updater flag nor an exit drain is
+    /// in progress.
     session_shutdown: std::sync::atomic::AtomicBool,
     /// Set by the updater shutdown (`begin_updater_shutdown`, called from
     /// `runtime_shutdown_for_update` / `restart_app_after_update`): same refusal as the
@@ -188,7 +207,9 @@ impl SteamSession {
     /// session is shutting down. The check happens under the `tasks` lock, and
     /// `abort_all_and_wait` stores the shutdown flag *before* draining under the same
     /// lock, so a task registered here either lands in the drain snapshot or is refused —
-    /// never spawned after shutdown began draining.
+    /// never spawned after shutdown began draining. Production spawn goes through
+    /// `reserve_task_slot` + `register_reserved` instead; this remains for tests.
+    #[cfg(test)]
     fn register(
         &self,
         handle: tokio::task::JoinHandle<Result<(), String>>,
@@ -212,6 +233,145 @@ impl SteamSession {
         Some(id)
     }
 
+    /// Reserves a task slot *before* spawning the sidecar task, checked under the
+    /// `tasks` lock (the same lock the drain snapshots under, with the shutdown flag
+    /// stored first). `abort_all_and_wait` waits for every reservation to resolve, so
+    /// a reserver between the shutdown check and the spawn can neither slip a sidecar
+    /// past a drain that already returned nor be missed by it.
+    fn reserve_task_slot(&self) -> Option<u64> {
+        let tasks = self.tasks.lock();
+        if self.is_shutting_down() {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.reserved_tasks.lock().insert(id);
+        drop(tasks);
+        Some(id)
+    }
+
+    fn release_task_reservation(&self, id: u64) {
+        self.reserved_tasks.lock().remove(&id);
+    }
+
+    /// Registers a previously reserved, already-spawned task. Refused (the task is
+    /// aborted and its teardown awaited, and only then is the reservation released, so
+    /// a concurrent drain waiting on reservations cannot return before the sidecar
+    /// child is actually dead) when shutdown began after the reservation.
+    async fn register_reserved(
+        &self,
+        id: u64,
+        handle: tokio::task::JoinHandle<Result<(), String>>,
+        two_fa: Option<mpsc::Sender<String>>,
+    ) -> Option<()> {
+        let mut handle = Some(handle);
+        let admitted = {
+            let mut tasks = self.tasks.lock();
+            if self.is_shutting_down() {
+                false
+            } else {
+                self.reserved_tasks.lock().remove(&id);
+                tasks.insert(id, handle.take().expect("handle present before insert"));
+                true
+            }
+        };
+        if !admitted {
+            if let Some(handle) = handle {
+                handle.abort();
+                let _ = handle.await;
+            }
+            self.release_task_reservation(id);
+            return None;
+        }
+        if let Some(two_fa) = two_fa {
+            *self.two_fa_tx.lock() = Some((id, two_fa));
+            self.logins.lock().insert(id);
+        }
+        Some(())
+    }
+
+    /// Aborts a registered task and waits (polling its `JoinHandle`) until it has
+    /// finished — *without* unregistering it first. Taking the handle out before the
+    /// abort+await let a concurrent drain (`abort_all_and_wait`, `cancel_logins`)
+    /// miss the still-dying task entirely and return while its sidecar child was
+    /// being torn down (or let a late login start while the old one was still dying).
+    /// The caller unregisters once teardown completes; a drain that took the handle
+    /// itself owns the wait and this returns as soon as the entry is gone.
+    async fn abort_task_and_wait(&self, id: u64) {
+        {
+            let tasks = self.tasks.lock();
+            if let Some(handle) = tasks.get(&id) {
+                handle.abort();
+            }
+        }
+        loop {
+            let finished = {
+                let tasks = self.tasks.lock();
+                match tasks.get(&id) {
+                    None => true,
+                    Some(handle) => handle.is_finished(),
+                }
+            };
+            if finished {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Waits until a registered task finishes on its own. `false` when the task is no
+    /// longer registered (a concurrent drain took it — the caller treats that as
+    /// cancelled, as before).
+    async fn wait_task_finished(&self, id: u64) -> bool {
+        loop {
+            let state = {
+                let tasks = self.tasks.lock();
+                tasks.get(&id).map(|handle| handle.is_finished())
+            };
+            match state {
+                None => return false,
+                Some(true) => return true,
+                Some(false) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
+            }
+        }
+    }
+
+    /// Cancels every running download and waits (bounded) for the download registry
+    /// to empty: registered downloads are notified (sidecar owners abort their inner
+    /// task; guest downloads drain their blocking unpack at its next poll), and the
+    /// non-login sidecar tasks are aborted and awaited directly. Used by sign-out
+    /// before the saved login token is wiped and verified, so no still-running
+    /// download sidecar can rewrite the account store after the verify.
+    async fn quiesce_downloads(&self) {
+        {
+            let downloads = self.downloads.lock();
+            for cancel in downloads.values() {
+                cancel.notify_one();
+            }
+        }
+        let login_ids: HashSet<u64> = self.logins.lock().clone();
+        let handles: Vec<_> = {
+            let mut tasks = self.tasks.lock();
+            let ids: Vec<u64> = tasks
+                .keys()
+                .filter(|id| !login_ids.contains(*id))
+                .copied()
+                .collect();
+            ids.into_iter().filter_map(|id| tasks.remove(&id)).collect()
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        }
+        // Guest downloads (no registered sidecar task) stop at their next poll; the
+        // guest branch drains for up to 35s, so bound the registry wait the same way.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
+        while !self.downloads.lock().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Whether new sidecar/bootstrap work is refused: the session ended
     /// (`abort_all`/`abort_all_and_wait`) or the updater is draining for an install
     /// (`begin_updater_shutdown`). Either flag alone is enough to refuse.
@@ -227,13 +387,19 @@ impl SteamSession {
         self.updater_shutdown.store(true, Ordering::SeqCst);
     }
 
-    /// Clears the *session* bootstrap-shutdown flag. Called on a successful sign-in save:
-    /// a completed login is a live session again, so core-assets bootstraps must not stay
-    /// refused just because an earlier sign-out abort set the flag. Deliberately does NOT
-    /// clear the updater flag: a login racing the updater drain must not re-open sidecar
-    /// spawns while the binary is being replaced. (Real app shutdown never signs in
-    /// again afterwards.)
+    /// Clears the *session* bootstrap-shutdown flag — but only when neither the
+    /// updater flag nor an exit drain is in progress. Called on a successful sign-in
+    /// save: a completed login is a live session again, so core-assets bootstraps must
+    /// not stay refused just because an earlier sign-out abort set the flag. A login
+    /// completing during the updater install window (updater flag) or during a plain
+    /// exit drain (`abort_all`/`abort_all_and_wait`) must not reopen registrations:
+    /// the spawn paths re-check `is_shutting_down` at reserve/register time, and
+    /// clearing the session flag here would make that check pass mid-drain. (Real app
+    /// shutdown never signs in again afterwards.)
     fn reset_shutdown(&self) {
+        if self.updater_shutdown.load(Ordering::SeqCst) || self.exit_drain.load(Ordering::SeqCst) {
+            return;
+        }
         self.session_shutdown.store(false, Ordering::SeqCst);
     }
 
@@ -299,6 +465,7 @@ impl SteamSession {
 
     /// Kills every sidecar (`kill_on_drop`) by aborting its task.
     pub fn abort_all(&self) {
+        self.exit_drain.store(true, Ordering::SeqCst);
         self.session_shutdown.store(true, Ordering::SeqCst);
         for (_, handle) in self.tasks.lock().drain() {
             handle.abort();
@@ -314,33 +481,62 @@ impl SteamSession {
     /// DepotDownloader child (kill_on_drop runs on task teardown) outlives the caller — the
     /// updater relies on this before the binary is overwritten / the process exits.
     pub async fn abort_all_and_wait(&self) {
+        // Single-flight: a concurrent second caller waits here until the first drain
+        // has fully completed (including its reservation wait below), instead of
+        // draining an empty map and returning while the first drain's sidecar
+        // teardowns are still running. The second caller's own drain afterwards is
+        // idempotent and catches anything that registered in between.
+        let _drain_guard = self.drain_lock.lock().await;
+        let reservation_deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        self.exit_drain.store(true, Ordering::SeqCst);
         // Flag first: a bootstrap registering after this point is refused, and one that
         // registered before is drained below (both serialize on `bootstrap_tasks`).
         self.session_shutdown.store(true, Ordering::SeqCst);
-        let handles: Vec<_> = self.tasks.lock().drain().map(|(_, h)| h).collect();
-        for handle in &handles {
-            handle.abort();
+        loop {
+            let handles: Vec<_> = self.tasks.lock().drain().map(|(_, h)| h).collect();
+            for handle in &handles {
+                handle.abort();
+            }
+            let bootstraps: Vec<_> = self.bootstrap_tasks.lock().drain(..).collect();
+            for handle in &bootstraps {
+                handle.abort();
+            }
+            self.logins.lock().clear();
+            *self.two_fa_tx.lock() = None;
+            // Await all drained tasks concurrently: sequential per-handle 5s timeouts could
+            // stall Exit/shutdown by 5s per stuck sidecar.
+            let mut set = tokio::task::JoinSet::new();
+            for handle in handles {
+                set.spawn(async move {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+                });
+            }
+            for handle in bootstraps {
+                set.spawn(async move {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+                });
+            }
+            while set.join_next().await.is_some() {}
+            // Tasks reserved before the flag but spawned/registered after the snapshot
+            // above (or refused ones still awaiting teardown) must resolve before this
+            // drain returns: loop until no reservation is outstanding and a pass
+            // drained nothing new. Bounded regardless: a reserver that vanished
+            // between reserving and registering (panic) must not hang shutdown.
+            let reservations_pending = !self.reserved_tasks.lock().is_empty();
+            let late_tasks = !self.tasks.lock().is_empty();
+            if !reservations_pending && !late_tasks {
+                break;
+            }
+            if std::time::Instant::now() >= reservation_deadline {
+                tracing::warn!(
+                    "steam drain: task reservations still outstanding after the bound; proceeding anyway"
+                );
+                break;
+            }
+            if reservations_pending {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
         }
-        let bootstraps: Vec<_> = self.bootstrap_tasks.lock().drain(..).collect();
-        for handle in &bootstraps {
-            handle.abort();
-        }
-        self.logins.lock().clear();
-        *self.two_fa_tx.lock() = None;
-        // Await all drained tasks concurrently: sequential per-handle 5s timeouts could
-        // stall Exit/shutdown by 5s per stuck sidecar.
-        let mut set = tokio::task::JoinSet::new();
-        for handle in handles {
-            set.spawn(async move {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
-            });
-        }
-        for handle in bootstraps {
-            set.spawn(async move {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
-            });
-        }
-        while set.join_next().await.is_some() {}
     }
 }
 
@@ -437,12 +633,19 @@ async fn run_sidecar(
     } else {
         None
     };
-    // Re-check shutdown immediately before spawning/registering: callers checked before
-    // their own awaits (e.g. the bootstrap's assets-needed probe), and shutdown may have
-    // begun — and already drained — while this call was waiting on the gate above.
-    // `register` refuses again under the tasks lock; this early-out avoids spawning a
-    // sidecar at all when the flag is already set.
+    // Reserve a task slot *before* spawning: the check under the tasks lock is the
+    // admission decision, and `abort_all_and_wait` waits for outstanding reservations
+    // to resolve. Spawning first and registering after let the inner task start its
+    // sidecar child while a drain that had already snapshotted (and returned) could
+    // not see it. Re-check right before the spawn too: callers checked before their
+    // own awaits, and shutdown may have begun while waiting on the gate above.
+    let Some(id) = session.reserve_task_slot() else {
+        drop(_login_gate);
+        return Err("Steam session is shutting down".into());
+    };
     if session.is_shutting_down() {
+        session.release_task_reservation(id);
+        drop(_login_gate);
         return Err("Steam session is shutting down".into());
     }
     let task = tokio::spawn(async move {
@@ -458,20 +661,23 @@ async fn run_sidecar(
         .await
         .map_err(|e| e.to_string())
     });
-    let Some(id) = session.register(task, signing_in.then_some(two_fa_tx)) else {
+    if session
+        .register_reserved(id, task, signing_in.then_some(two_fa_tx))
+        .await
+        .is_none()
+    {
         drop(_login_gate);
         return Err("Steam session is shutting down".into());
-    };
+    }
     drop(_login_gate);
     let mut activity = watch_activity(limits.watch_dir.as_deref()).await;
     loop {
         let next = tokio::select! {
             next = recv_within(&mut event_rx, limits.inactivity) => next,
             () = wait_cancel(limits.cancel.as_deref()) => {
-                if let Some(handle) = session.take_task(id) {
-                    handle.abort();
-                    let _ = handle.await;
-                }
+                // Keep the task registered until its teardown completed (see
+                // `abort_task_and_wait`), so concurrent drains/late logins cannot miss it.
+                session.abort_task_and_wait(id).await;
                 session.unregister(id);
                 return Err(DOWNLOAD_CANCELLED.into());
             }
@@ -486,10 +692,7 @@ async fn run_sidecar(
                     activity = now;
                     continue;
                 }
-                if let Some(handle) = session.take_task(id) {
-                    handle.abort();
-                    let _ = handle.await;
-                }
+                session.abort_task_and_wait(id).await;
                 session.unregister(id);
                 return Err("The download stopped responding. Try again.".into());
             }
@@ -497,19 +700,27 @@ async fn run_sidecar(
         if signing_in && ev == SidecarEvent::Authenticated {
             // The token is saved before Steam confirms the session. End the
             // manifest probe here so sign-in does not depend on a depot license.
-            if let Some(handle) = session.take_task(id) {
-                handle.abort();
-                let _ = handle.await;
-            }
+            session.abort_task_and_wait(id).await;
             session.unregister(id);
             return Ok(());
         }
         on_event(ev);
     }
+    // Wait for the task to finish *while it stays registered* (so a concurrent drain
+    // still finds and owns it), then take the handle only to collect its result.
+    if !session.wait_task_finished(id).await {
+        // Taken by abort_all/cancel_logins concurrently: the task was cancelled.
+        session.unregister(id);
+        return Err(if signing_in {
+            SIGN_IN_CANCELLED
+        } else {
+            "Steam task was cancelled"
+        }
+        .into());
+    }
     let res = match session.take_task(id) {
         Some(handle) => handle.await,
         None => {
-            // Taken by abort_all/cancel_logins concurrently: the task was cancelled.
             session.unregister(id);
             return Err(if signing_in {
                 SIGN_IN_CANCELLED
@@ -584,23 +795,34 @@ impl SteamSession {
         if !self.legacy_checked.swap(true, Ordering::Relaxed) {
             // Generation check around the keychain read: a logout (or a newer sign-in)
             // landing meanwhile must not be undone by this migration writing the old
-            // username back to the account file.
+            // username back to the account file. The read itself runs unlocked (it can
+            // prompt, and `account()` is synchronous and cannot hold `login_gate`), but
+            // the recheck + write run under `account_write_lock` — the same lock the
+            // sign-in save holds across its own generation recheck + write — so a
+            // fresher login's write can never land between this check and write and
+            // then be wrongly undone (a bare recheck-after-write undo could not tell
+            // "my write just landed over a completed login" from "my write landed
+            // first", and would delete the new login's account name).
             let generation = self.account_generation.load(Ordering::SeqCst);
             if let Ok(Some(name)) = VAULT.get(SECRET_STEAM_USERNAME) {
                 if self.account_generation.load(Ordering::SeqCst) != generation {
                     return None;
                 }
-                let _ = self.set_account(Some(&name));
+                let _write_guard = self.account_write_lock.lock();
                 if self.account_generation.load(Ordering::SeqCst) != generation {
-                    // A sign-out/sign-in landed between the check and the write (`account()`
-                    // is synchronous and cannot hold `login_gate`): undo the migration —
-                    // but only if the file still holds *this* migrated name, so a newer
-                    // login's account name is never removed from under it.
+                    return None;
+                }
+                let _ = self.set_account_inner(Some(&name));
+                if self.account_generation.load(Ordering::SeqCst) != generation {
+                    // Belt and braces: a generation *bump* landed during the write
+                    // itself (its saver write is blocked on this lock, behind ours):
+                    // undo the migrated name if the file still holds it. The pending
+                    // saver then writes its own name over the cleared file.
                     let still_migrated = std::fs::read_to_string(self.account_path())
                         .map(|current| current.trim() == name)
                         .unwrap_or(false);
                     if still_migrated {
-                        let _ = self.set_account(None);
+                        let _ = self.set_account_inner(None);
                     }
                     return None;
                 }
@@ -610,7 +832,13 @@ impl SteamSession {
         None
     }
 
+    /// Writes the account file under `account_write_lock` (see `account()`).
     pub fn set_account(&self, name: Option<&str>) -> Result<(), String> {
+        let _write_guard = self.account_write_lock.lock();
+        self.set_account_inner(name)
+    }
+
+    fn set_account_inner(&self, name: Option<&str>) -> Result<(), String> {
         let path = self.account_path();
         match name.map(str::trim).filter(|n| !n.is_empty()) {
             Some(name) => {
@@ -671,7 +899,11 @@ fn sibling_dir(workshop_root: &Path, name: &str) -> PathBuf {
 /// Cleans up after an install that did not finish: a `workshop-backup/<id>` whose item is gone
 /// is moved back (the app stopped mid-swap), any other backup is deleted, and staging folders
 /// no running download owns are deleted. Errors are ignored; the next download tries again.
-fn recover_install_leftovers<F: Fn(&str) -> bool>(workshop_root: &Path, is_active: F) {
+fn recover_install_leftovers<F: Fn(&str) -> bool>(
+    workshop_root: &Path,
+    is_active: F,
+    active_downloads: Option<&Mutex<HashMap<String, Arc<Notify>>>>,
+) {
     let entries = |dir: PathBuf| {
         std::fs::read_dir(dir)
             .into_iter()
@@ -682,25 +914,53 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(workshop_root: &Path, is_activ
     };
     for entry in entries(sibling_dir(workshop_root, "workshop-backup")) {
         let name = entry.file_name().to_string_lossy().into_owned();
+        let target = workshop_root.join(entry.file_name());
+        let recover = |path: &Path| {
+            if target.exists() {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::create_dir_all(workshop_root);
+                let _ = std::fs::rename(path, &target);
+            }
+        };
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
         // `is_active` is re-asked per entry at deletion time (not a snapshot taken when
         // recovery was queued), so a download started after that snapshot is still safe.
-        if is_active(&name) {
-            continue;
-        }
-        let target = workshop_root.join(entry.file_name());
-        if target.exists() {
-            let _ = std::fs::remove_dir_all(entry.path());
-        } else {
-            let _ = std::fs::create_dir_all(workshop_root);
-            let _ = std::fs::rename(entry.path(), &target);
+        // When the live downloads registry is passed, the check *and* the deletion run
+        // under its lock, so a download registering between check and delete cannot have
+        // its staging/backup removed from under it.
+        match active_downloads {
+            Some(downloads) => {
+                let active = downloads.lock();
+                if !active.contains_key(&name) {
+                    recover(&entry.path());
+                }
+            }
+            None => {
+                if !is_active(&name) {
+                    recover(&entry.path());
+                }
+            }
         }
     }
     for entry in entries(sibling_dir(workshop_root, "workshop-staging")) {
         let name = entry.file_name().to_string_lossy().into_owned();
         // `.guest-*` temp folders belong to GGNetwork downloads that may still be running.
-        if !name.starts_with('.') && !is_active(&name) {
-            let _ = std::fs::remove_dir_all(entry.path());
+        if name.starts_with('.') {
+            continue;
+        }
+        match active_downloads {
+            Some(downloads) => {
+                let active = downloads.lock();
+                if !active.contains_key(&name) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+            None => {
+                if !is_active(&name) {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
         }
     }
 }
@@ -872,7 +1132,11 @@ pub async fn steam_download_workshop_item(
     let root = state.workshop_dir();
     let session = Arc::clone(&state.steam);
     let _ = tokio::task::spawn_blocking(move || {
-        recover_install_leftovers(&root, |name| session.downloads.lock().contains_key(name))
+        recover_install_leftovers(
+            &root,
+            |name| session.downloads.lock().contains_key(name),
+            Some(&session.downloads),
+        )
     })
     .await;
     let existed = out_dir.exists();
@@ -1272,7 +1536,8 @@ async fn save_signed_in_account(
         let previous_forget = previous.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let removed = truongpaper_steam::account_store::forget_account(&previous_forget);
-            let still_present = truongpaper_steam::account_store::has_login_token(&previous_forget);
+            let still_present =
+                truongpaper_steam::account_store::has_login_token_or_guard_data(&previous_forget);
             (removed, still_present)
         })
         .await;
@@ -1296,7 +1561,15 @@ async fn save_signed_in_account(
     if state.steam.account_generation.load(Ordering::SeqCst) != login_generation {
         return Err(superseded());
     }
-    state.steam.set_account(Some(account))?;
+    // Hold the account write lock across the final recheck + write (see `account()`):
+    // a legacy migration racing this save rechecks under the same lock, so its write
+    // either lands strictly before this one (and is overwritten) or sees the bumped
+    // generation and never writes at all.
+    let _write_guard = state.steam.account_write_lock.lock();
+    if state.steam.account_generation.load(Ordering::SeqCst) != login_generation {
+        return Err(superseded());
+    }
+    state.steam.set_account_inner(Some(account))?;
     // A successful login is a live session again: clear any bootstrap-shutdown flag an
     // earlier sign-out abort left set (see `reset_shutdown`).
     state.steam.reset_shutdown();
@@ -1320,8 +1593,13 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     // the ones that could rewrite the shared account store while the token is wiped.
     // Unlike `abort_all_and_wait` this does not set `shutting_down` — that flag is for
     // real session shutdown, and setting it here permanently refused core-assets
-    // bootstraps until restart. Downloads keep running across a sign-out.
+    // bootstraps until restart.
     state.steam.cancel_logins_inner().await;
+    // Download sidecars use the same remembered login and can rewrite the account
+    // store (token refresh) after a verify: quiesce them (cancel + abort + bounded
+    // registry drain) *before* wiping/verifying the token below, and once more between
+    // verify attempts if a download managed to rewrite it.
+    state.steam.quiesce_downloads().await;
     // Remove a copy left by older builds without reading it first (a read can prompt).
     // Propagated: if the keychain copy survives, the next launch's legacy migration would
     // silently sign the user back in — report failure instead and leave state untouched.
@@ -1332,20 +1610,33 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     // Verify, mirroring the credentials path: if a store still holds the token, fail and
     // leave the account name in place instead of claiming a sign-out that did not happen.
     if let Some(account) = state.steam.account() {
-        let forget_account = account.clone();
-        let (removed, still_present) = tokio::task::spawn_blocking(move || {
-            let removed = truongpaper_steam::account_store::forget_account(&forget_account);
-            let still_present = truongpaper_steam::account_store::has_login_token(&forget_account);
-            (removed, still_present)
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-        if still_present {
+        for attempt in 0..2 {
+            let forget_account = account.clone();
+            let (removed, still_present) = tokio::task::spawn_blocking(move || {
+                let removed = truongpaper_steam::account_store::forget_account(&forget_account);
+                let still_present = truongpaper_steam::account_store::has_login_token_or_guard_data(
+                    &forget_account,
+                );
+                (removed, still_present)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            if !still_present {
+                tracing::info!(
+                    "signed out of Steam; removed the saved login from {removed} store(s)"
+                );
+                break;
+            }
+            if attempt == 0 {
+                // A still-running download sidecar may have rewritten the token after
+                // the first forget: quiesce downloads and verify once more.
+                state.steam.quiesce_downloads().await;
+                continue;
+            }
             return Err(format!(
                 "Could not remove the saved Steam login for '{account}'; you are still signed in"
             ));
         }
-        tracing::info!("signed out of Steam; removed the saved login from {removed} store(s)");
     }
     state.steam.set_account(None)?;
     Ok(())
@@ -1443,7 +1734,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
-        recover_install_leftovers(&root, |name| name == "live");
+        recover_install_leftovers(&root, |name| name == "live", None);
         assert!(
             root.join("lost").is_dir(),
             "a backup whose item vanished comes back"

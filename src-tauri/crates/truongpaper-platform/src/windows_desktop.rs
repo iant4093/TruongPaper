@@ -57,6 +57,18 @@ pub enum DesktopLifecycleEvent {
 /// # Safety
 /// Calls raw Win32 APIs.
 pub unsafe fn enumerate_monitors_win32() -> Vec<Win32MonitorDesc> {
+    enumerate_monitors_win32_snapshot().0
+}
+
+/// Like [`enumerate_monitors_win32`], plus whether the enumeration was
+/// *complete*: `EnumDisplayMonitors` itself succeeded and every per-monitor
+/// `GetMonitorInfoW` succeeded (success count == reported/callback total).
+/// A partial list must never be treated as an authoritative topology (the
+/// lifecycle watcher gates topology-change payloads on this flag).
+///
+/// # Safety
+/// Calls raw Win32 APIs.
+pub(crate) unsafe fn enumerate_monitors_win32_snapshot() -> (Vec<Win32MonitorDesc>, bool) {
     struct EnumCtx {
         list: Vec<Win32MonitorDesc>,
         failures: usize,
@@ -127,6 +139,10 @@ pub unsafe fn enumerate_monitors_win32() -> Vec<Win32MonitorDesc> {
             ctx.list.len()
         );
     }
+    // Complete iff the enumeration call succeeded and every monitor the
+    // callback was invoked for produced info (successes == reported total,
+    // i.e. list.len() + failures attempts, with zero failures).
+    let enumeration_complete = !enum_failed && ctx.failures == 0;
     let mut list = ctx.list;
     let identities = crate::display_identity::display_identities();
     for m in &mut list {
@@ -136,7 +152,7 @@ pub unsafe fn enumerate_monitors_win32() -> Vec<Win32MonitorDesc> {
             .map(|d| d.stable_id.clone())
             .unwrap_or_else(|| m.device_name.clone());
     }
-    list
+    (list, enumeration_complete)
 }
 
 /// Finds `Progman` / `SHELLDLL_DefView` / `WorkerW` and detects the 24H2 raised layered desktop.
@@ -323,29 +339,53 @@ pub(crate) unsafe fn raised_order_ok(defview: HWND, hwnd: HWND, worker_w: HWND) 
     false
 }
 
-/// Whether Progman carries `WS_EX_NOREDIRECTIONBITMAP` (Windows 11 24H2+ raised
-/// layered desktop). An OS-level property for the process lifetime, so a
-/// *successful* detection (Progman found, style read) is cached. A failure —
-/// Progman not found yet (early startup / Explorer restart) — is NOT cached:
-/// the old `OnceLock<bool>` latched `false` forever from one early miss and
-/// misclassified every later WorkerW-parent check on a 24H2 system.
-fn progman_is_raised_layered() -> bool {
-    static RAISED: parking_lot::Mutex<Option<bool>> = parking_lot::const_mutex(None);
-    let mut cache = RAISED.lock();
-    if let Some(raised) = *cache {
-        return raised;
-    }
-    // SAFETY: read-only window lookup/style query accepting any handle value.
-    let detected = unsafe {
+fn find_progman_hwnd() -> Option<HWND> {
+    // SAFETY: read-only window lookup accepting any handle value.
+    unsafe {
         FindWindowW(w!("Progman"), PCWSTR::null())
             .ok()
             .filter(|p| !p.0.is_null())
-            .map(|p| GetWindowLongPtrW(p, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0)
-    };
+    }
+}
+
+/// Whether Progman carries `WS_EX_NOREDIRECTIONBITMAP` (Windows 11 24H2+ raised
+/// layered desktop). An OS-level property, so a *successful* detection
+/// (Progman found, style read) is cached together with the HWND it was read
+/// from. The cached handle is revalidated on every call by re-finding
+/// Progman and comparing HWNDs (plus the class check): an Explorer restart
+/// can recycle HWND values, and a Progman that died between the lookup and
+/// the style read yields style 0 — caching that `false` (the old behaviour,
+/// and a plain `OnceLock<bool>`'s early-miss latch) misclassified every
+/// later WorkerW-parent check on a 24H2 system. A stale/absent handle is
+/// never cached.
+fn progman_is_raised_layered() -> bool {
+    static RAISED: parking_lot::Mutex<Option<(HWND, bool)>> = parking_lot::const_mutex(None);
+    let mut cache = RAISED.lock();
+    if let Some((hwnd, raised)) = *cache {
+        // SAFETY: read-only queries accepting any handle value.
+        if find_progman_hwnd() == Some(hwnd) && window_class_is(hwnd, "Progman") {
+            return raised;
+        }
+        // Stale handle (Explorer restarted/recycled it): drop and redetect.
+        *cache = None;
+    }
+    // SAFETY: read-only window lookup/style query accepting any handle value.
+    let detected = find_progman_hwnd().map(|p| {
+        let raised =
+            unsafe { GetWindowLongPtrW(p, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 };
+        (p, raised)
+    });
     match detected {
-        Some(raised) => {
-            *cache = Some(raised);
-            raised
+        Some((p, raised)) => {
+            // Death-between-find-and-read guard: only cache (and only trust)
+            // the result when the handle still is Progman's HWND afterwards.
+            let still_progman = find_progman_hwnd() == Some(p) && window_class_is(p, "Progman");
+            if still_progman {
+                *cache = Some((p, raised));
+                raised
+            } else {
+                false
+            }
         }
         // Absent/failed lookup: report false for this call only and retry on
         // the next one instead of caching the failure.
@@ -686,6 +726,21 @@ fn clear_lifecycle_slot_if_ours(token: &std::sync::Arc<()>) {
     }
 }
 
+/// RAII slot guard held by the watcher thread for its whole installed
+/// lifetime: a panic anywhere in the watcher loop (poll, wndproc dispatch,
+/// enumeration) unwinds through this guard and clears the slot, instead of
+/// leaving a dead sender installed forever (which would make every later
+/// spawn fail with `AlreadyExists`).
+struct LifecycleSlotGuard {
+    token: std::sync::Arc<()>,
+}
+
+impl Drop for LifecycleSlotGuard {
+    fn drop(&mut self) {
+        clear_lifecycle_slot_if_ours(&self.token);
+    }
+}
+
 /// Last complete topology fingerprint reported (by the poll loop or the
 /// wndproc), shared so a wndproc-reported change moves the poll baseline
 /// instead of being re-reported as a change by the next poll.
@@ -693,12 +748,15 @@ type TopologyFingerprint = Vec<(String, i32, i32, i32, i32, u32)>;
 static TOPOLOGY_BASELINE: parking_lot::Mutex<Option<TopologyFingerprint>> =
     parking_lot::const_mutex(None);
 
-/// A fingerprint is only trustworthy when the enumeration was complete: at
-/// least one monitor and a non-zero effective DPI for every entry (a failed
-/// enumeration/DPI query yields an empty list or a 0 DPI and must not be
-/// treated as a topology change).
-fn fingerprint_complete(fingerprint: &TopologyFingerprint) -> bool {
-    !fingerprint.is_empty() && fingerprint.iter().all(|e| e.5 != 0)
+/// A fingerprint is only trustworthy when the enumeration was complete:
+/// `EnumDisplayMonitors` succeeded and every per-monitor info query
+/// succeeded (`enumeration_complete`, from
+/// [`enumerate_monitors_win32_snapshot`]) — a non-empty list with non-zero
+/// DPIs can still be missing a monitor whose info query failed — plus at
+/// least one monitor and a non-zero effective DPI for every entry. An
+/// incomplete fingerprint must not be treated as a topology change.
+fn fingerprint_complete(fingerprint: &TopologyFingerprint, enumeration_complete: bool) -> bool {
+    enumeration_complete && !fingerprint.is_empty() && fingerprint.iter().all(|e| e.5 != 0)
 }
 
 /// Sends one lifecycle event. On failure (receiver gone) the slot is cleared,
@@ -756,12 +814,14 @@ unsafe extern "system" fn lifecycle_wndproc(
         // sent as a topology change: a partial enumeration (transient query
         // failure) sending its truncated list would make consumers tear down
         // monitors that are still connected.
-        let fingerprint = monitor_topology_fingerprint();
-        if fingerprint_complete(&fingerprint) {
+        // Snapshot once: the event payload is the SAME monitor list the
+        // fingerprint was computed from (re-enumerating after moving the
+        // baseline could send a different generation than the one whose
+        // completeness was just verified).
+        let (monitors, fingerprint, enumeration_complete) = monitor_topology_snapshot();
+        if fingerprint_complete(&fingerprint, enumeration_complete) {
             *TOPOLOGY_BASELINE.lock() = Some(fingerprint);
-            if !lifecycle_send(DesktopLifecycleEvent::DisplayTopologyChanged(
-                enumerate_monitors_win32(),
-            )) {
+            if !lifecycle_send(DesktopLifecycleEvent::DisplayTopologyChanged(monitors)) {
                 PostQuitMessage(0);
             }
         }
@@ -769,15 +829,19 @@ unsafe extern "system" fn lifecycle_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// Per-monitor topology fingerprint (device, rect, effective DPI) for periodic
-/// re-querying. The watcher window is 0x0 on the primary, so `WM_DPICHANGED` never
-/// fires for DPI changes on other monitors; polling this fingerprint catches them.
-fn monitor_topology_fingerprint() -> Vec<(String, i32, i32, i32, i32, u32)> {
+/// One topology snapshot: the monitor list, its fingerprint (device, rect,
+/// effective DPI) and whether the underlying enumeration was complete.
+/// The watcher window is 0x0 on the primary, so `WM_DPICHANGED` never
+/// fires for DPI changes on other monitors; polling this fingerprint catches
+/// them. Callers send `monitors` (not a re-enumeration) as the change
+/// payload, so payload and fingerprint are the same generation.
+fn monitor_topology_snapshot() -> (Vec<Win32MonitorDesc>, TopologyFingerprint, bool) {
     use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     // SAFETY: read-only enumeration/query calls on current monitor rects.
     unsafe {
-        enumerate_monitors_win32()
+        let (monitors, enumeration_complete) = enumerate_monitors_win32_snapshot();
+        let fingerprint = monitors
             .iter()
             .map(|m| {
                 let r = m.monitor_rect;
@@ -792,8 +856,22 @@ fn monitor_topology_fingerprint() -> Vec<(String, i32, i32, i32, i32, u32)> {
                 };
                 (m.device_name.clone(), r.left, r.top, r.right, r.bottom, dpi)
             })
-            .collect()
+            .collect();
+        (monitors, fingerprint, enumeration_complete)
     }
+}
+
+/// Owner handle for a lifecycle watcher started with
+/// [`spawn_desktop_lifecycle_watcher_owned`]: the watcher thread holds only
+/// a `Weak` to this token and checks it on every poll wake, so dropping the
+/// owner (e.g. the desktop surface that owns the receiver) stops the watcher
+/// promptly even when the display topology is perfectly stable — previously
+/// a dropped receiver was only discovered on the next event send, leaking
+/// the watcher thread/window (and its slot) indefinitely.
+pub struct DesktopLifecycleWatcher {
+    /// Held (never read) purely for its `Weak` liveness check in the watcher.
+    #[allow(dead_code)]
+    owner_token: std::sync::Arc<()>,
 }
 
 /// Spawns a dedicated Win32 message listener that catches `TaskbarCreated` (explorer.exe crash/restart)
@@ -808,7 +886,43 @@ fn monitor_topology_fingerprint() -> Vec<(String, i32, i32, i32, i32, u32)> {
 /// abandoned, so a later call can retry cleanly. The thread also periodically
 /// re-queries per-monitor geometry/DPI (the 0x0 watcher window never receives
 /// `WM_DPICHANGED` for other monitors).
+
+/// Spawns the lifecycle watcher and returns an owner token (see
+/// [`DesktopLifecycleWatcher`]): dropping the returned handle stops the
+/// watcher on its next poll wake.
+pub fn spawn_desktop_lifecycle_watcher_owned(
+    tx: Sender<DesktopLifecycleEvent>,
+) -> std::io::Result<DesktopLifecycleWatcher> {
+    let owner_token = std::sync::Arc::new(());
+    let weak = std::sync::Arc::downgrade(&owner_token);
+    spawn_desktop_lifecycle_watcher_impl(tx, Some(weak))?;
+    Ok(DesktopLifecycleWatcher { owner_token })
+}
+
+/// Legacy spawn without an owner handle (kept for existing callers): the
+/// owner token is retained for the process lifetime, preserving the previous
+/// semantics (watcher lives until a send fails / process exit). New callers
+/// should prefer [`spawn_desktop_lifecycle_watcher_owned`] and store the
+/// returned [`DesktopLifecycleWatcher`] next to the receiver.
 pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std::io::Result<()> {
+    static LEGACY_OWNER: parking_lot::Mutex<Option<std::sync::Arc<()>>> =
+        parking_lot::const_mutex(None);
+    let owner_token = std::sync::Arc::new(());
+    let weak = std::sync::Arc::downgrade(&owner_token);
+    let result = spawn_desktop_lifecycle_watcher_impl(tx, Some(weak));
+    // Retain the token only on success: replacing a live watcher's token on
+    // a failed (already-running) spawn would drop the old strength and stop
+    // the healthy watcher via its Weak check.
+    if result.is_ok() {
+        *LEGACY_OWNER.lock() = Some(owner_token);
+    }
+    result
+}
+
+fn spawn_desktop_lifecycle_watcher_impl(
+    tx: Sender<DesktopLifecycleEvent>,
+    owner_token: Option<std::sync::Weak<()>>,
+) -> std::io::Result<()> {
     if LIFECYCLE_TX.lock().is_some() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -914,6 +1028,11 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                         )));
                         return;
                     }
+                    // RAII: any panic from here on unwinds through this guard
+                    // and clears our slot instead of leaking it forever.
+                    let _slot_guard = LifecycleSlotGuard {
+                        token: std::sync::Arc::clone(&token),
+                    };
                     if thread_abandoned.load(Ordering::Acquire) {
                         // Abandoned while installing: uninstall our sender, tear
                         // the window down and exit rather than looping as a
@@ -940,13 +1059,15 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                     // Pump with a timeout: periodically re-query per-monitor
                     // geometry/DPI, since WM_DPICHANGED on this 0x0 primary window
                     // never fires for other monitors' DPI changes.
-                    let initial_fingerprint = monitor_topology_fingerprint();
-                    let mut last_fingerprint = if fingerprint_complete(&initial_fingerprint) {
-                        *TOPOLOGY_BASELINE.lock() = Some(initial_fingerprint.clone());
-                        initial_fingerprint
-                    } else {
-                        Vec::new()
-                    };
+                    let (_initial_monitors, initial_fingerprint, initial_complete) =
+                        monitor_topology_snapshot();
+                    let mut last_fingerprint =
+                        if fingerprint_complete(&initial_fingerprint, initial_complete) {
+                            *TOPOLOGY_BASELINE.lock() = Some(initial_fingerprint.clone());
+                            initial_fingerprint
+                        } else {
+                            Vec::new()
+                        };
                     let mut last_check = std::time::Instant::now();
                     loop {
                         // Recheck abandonment every iteration (the pump wakes
@@ -956,6 +1077,15 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                         // stop this watcher instead of leaving a duplicate
                         // looping behind its back.
                         if thread_abandoned.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // Owner dropped (owned spawn): stop even when the
+                        // topology is stable and no event send would ever
+                        // discover the dead receiver.
+                        if owner_token
+                            .as_ref()
+                            .is_some_and(|weak| weak.upgrade().is_none())
+                        {
                             break;
                         }
                         let mut msg = MSG::default();
@@ -973,24 +1103,31 @@ pub fn spawn_desktop_lifecycle_watcher(tx: Sender<DesktopLifecycleEvent>) -> std
                         }
                         if last_check.elapsed() >= std::time::Duration::from_millis(500) {
                             last_check = std::time::Instant::now();
-                            let fingerprint = monitor_topology_fingerprint();
+                            // Snapshot once: payload and fingerprint are the
+                            // same enumeration generation (see wndproc).
+                            let (monitors, fingerprint, enumeration_complete) =
+                                monitor_topology_snapshot();
                             // Incomplete enumerations (transient query failures)
                             // keep the last good baseline instead of reporting a
                             // spurious topology change; wndproc-reported changes
                             // move the shared baseline, which this loop mirrors.
+                            // (A baseline only ever holds complete fingerprints;
+                            // the shared entry carries no flag of its own.)
                             let shared_baseline = TOPOLOGY_BASELINE.lock().clone();
                             if let Some(shared) = &shared_baseline {
-                                if *shared != last_fingerprint && fingerprint_complete(shared) {
+                                if *shared != last_fingerprint && fingerprint_complete(shared, true)
+                                {
                                     last_fingerprint = shared.clone();
                                 }
                             }
-                            if fingerprint_complete(&fingerprint) && fingerprint != last_fingerprint
+                            if fingerprint_complete(&fingerprint, enumeration_complete)
+                                && fingerprint != last_fingerprint
                             {
                                 last_fingerprint = fingerprint.clone();
                                 *TOPOLOGY_BASELINE.lock() = Some(fingerprint);
                                 crate::display_identity::invalidate_display_identities();
                                 if !lifecycle_send(DesktopLifecycleEvent::DisplayTopologyChanged(
-                                    enumerate_monitors_win32(),
+                                    monitors,
                                 )) {
                                     break; // receiver gone/slot cleared: exit watcher
                                 }

@@ -414,7 +414,14 @@ impl RotationScheduler {
 
     /// The user asked for the next item of `monitor_id` now; applied by the next [`Self::plan`].
     pub fn note_force_next(&mut self, monitor_id: &str) {
-        self.forced.push((monitor_id.to_string(), Instant::now()));
+        self.note_force_next_at(monitor_id, Instant::now());
+    }
+
+    /// Like [`Self::note_force_next`], keeping the press time from
+    /// [`request_next`]: the absent-monitor staleness bound ages the press, not
+    /// the tick that happened to drain it.
+    pub(crate) fn note_force_next_at(&mut self, monitor_id: &str, pressed_at: Instant) {
+        self.forced.push((monitor_id.to_string(), pressed_at));
     }
 
     /// Records a manual rotation; applied by the next [`Self::plan`].
@@ -889,7 +896,19 @@ impl RotationScheduler {
             if m.interval_secs == 0 || matches!(m.source, WallpaperSource::Workshop { .. }) {
                 continue;
             }
-            let due = if !m.renderable || s.wake_pending {
+            // A pending retry owns this monitor's wake: with an interval shorter
+            // than RETRY_DELAY the interval due (`last_rotation + interval`) is
+            // already past, which would spin full ticks every second until the
+            // retry fires. Wake at the retry due instead (also the `next` seed
+            // above; the explicit branch keeps a renderable recheck from
+            // shortening it).
+            let due = if let Some((_, retry_due)) = self
+                .retries
+                .iter()
+                .find(|(p, _)| p.monitor_id == m.monitor_id)
+            {
+                *retry_due
+            } else if !m.renderable || s.wake_pending {
                 now + NOT_RENDERABLE_RECHECK
             } else {
                 // A huge interval must never panic here (the supervisor would restart into the
@@ -1064,6 +1083,8 @@ fn next_plan_seq() -> u64 {
 /// (after the manual action completes). Plans stamp the current pair at emission;
 /// `execute_plan` drops a plan whose pair changed meanwhile — including a manual
 /// re-apply of the *same* persisted source, which the source recheck cannot see.
+/// The global half is checked only for PhotoApi-source plans (see
+/// [`manual_generation_current`]).
 static MANUAL_GENERATIONS: Mutex<std::collections::BTreeMap<String, u64>> =
     parking_lot::const_mutex(std::collections::BTreeMap::new());
 static MANUAL_GLOBAL_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -1080,8 +1101,14 @@ fn manual_generations_for(monitor_id: &str) -> (u64, u64) {
 }
 
 fn manual_generation_current(plan: &PlannedRotation) -> bool {
-    manual_generations_for(&plan.monitor_id)
-        == (plan.manual_generation, plan.manual_global_generation)
+    let (generation, global_generation) = manual_generations_for(&plan.monitor_id);
+    if generation != plan.manual_generation {
+        return false;
+    }
+    // The global generation is bumped only by `photo_rotate_next(None)`, which
+    // targets PhotoApi-source monitors: it supersedes photo plans only, never
+    // playlist or single-Workshop plans on other monitors.
+    plan.source != WallpaperSource::PhotoApi || global_generation == plan.manual_global_generation
 }
 
 /// `(path, size, mtime)` fingerprint-input identity of an Application executable.
@@ -1161,6 +1188,11 @@ async fn playable_workshop_ids(
     let mut playable = std::collections::HashSet::new();
     let now = Instant::now();
     for id in &ids {
+        // Hashing every Application executable can take a while; an updater
+        // shutdown landing mid-loop must not keep this tick going.
+        if stopped() {
+            return playable;
+        }
         let application_identity = rows
             .get(id)
             .cloned()
@@ -1189,7 +1221,10 @@ async fn playable_workshop_ids(
                             ApplicationPlayableEntry {
                                 playable: verdict,
                                 identity: identity.clone(),
-                                checked_at: now,
+                                // Stamp at insert: the hashing check above may
+                                // have taken seconds since the loop-start `now`,
+                                // and backdating would shorten this entry's TTL.
+                                checked_at: Instant::now(),
                             },
                         );
                         verdict
@@ -1277,7 +1312,10 @@ pub fn note_manual_rotation(monitor_id: Option<&str>, restart_playlist: bool) {
     request_replan();
 }
 
-static FORCED_NEXT: parking_lot::Mutex<Vec<String>> = parking_lot::const_mutex(Vec::new());
+/// Queued forced-Next presses with the instant each was requested, so the
+/// absent-monitor age bound measures from the press, not the draining tick.
+static FORCED_NEXT: parking_lot::Mutex<Vec<(String, Instant)>> =
+    parking_lot::const_mutex(Vec::new());
 
 /// Advances the playlist of `monitor_id` on the next scheduler tick (global hotkey / tray Next).
 pub fn request_next(monitor_id: &str) {
@@ -1285,11 +1323,11 @@ pub fn request_next(monitor_id: &str) {
     if ids.len() >= MAX_PENDING_MANUAL_NOTES {
         ids.remove(0);
     }
-    ids.push(monitor_id.to_string());
+    ids.push((monitor_id.to_string(), Instant::now()));
     request_replan();
 }
 
-fn take_forced_next() -> Vec<String> {
+fn take_forced_next() -> Vec<(String, Instant)> {
     std::mem::take(&mut *FORCED_NEXT.lock())
 }
 
@@ -1474,6 +1512,9 @@ async fn run_tick(
     // `playable_workshop_ids`): checking one hashes the whole executable, and a
     // full tick used to re-hash every Application item in every playlist.
     let playable = playable_workshop_ids(&state, &playlists).await;
+    if stopped() {
+        return;
+    }
     scheduler.set_playable_workshop_ids(playable);
     let monitors = build_monitor_ticks(live, &assigned, &playlists, settings_interval, |id| {
         !suspended && state.host.monitor_should_render(id)
@@ -1484,8 +1525,8 @@ async fn run_tick(
     for id in take_disconnected() {
         scheduler.mark_disconnected(&id);
     }
-    for id in take_forced_next() {
-        scheduler.note_force_next(&id);
+    for (id, pressed_at) in take_forced_next() {
+        scheduler.note_force_next_at(&id, pressed_at);
     }
     for (plan, outcome) in take_detached_outcomes() {
         note_outcome(scheduler, plan, outcome, Instant::now());
@@ -1626,6 +1667,26 @@ async fn execute(
         return results;
     }
     if cloned_photo_draw {
+        // A manual rotation landing after the clone plans were emitted (but
+        // while their per-monitor tasks ran) supersedes them: recheck before
+        // the shared draw, which would otherwise overwrite the user's action
+        // on every PhotoApi monitor. Dropped like `execute_plan`'s generation
+        // drop (default outcome: neither failure nor still-running).
+        if results
+            .iter()
+            .filter(|(_, outcome)| outcome.cloned_draw)
+            .any(|(plan, _)| !manual_generation_current(plan))
+        {
+            tracing::debug!(
+                "rotation scheduler: manual rotation superseded the planned cloned photo draw; draw skipped"
+            );
+            for (_, outcome) in &mut results {
+                if outcome.cloned_draw {
+                    *outcome = PlanOutcome::default();
+                }
+            }
+            return results;
+        }
         // The shared draw runs as a detached task (never cancelled mid-draw, like every
         // per-monitor plan); its failure is fed back to the clone plans so they retry
         // instead of being recorded as successes with their timers already reset.
@@ -2714,6 +2775,13 @@ mod tests {
                 "no rotation while retry pending at +{at}s"
             );
             assert_eq!(sch.playlist_index("A"), Some(1));
+            // The 10 s interval due is already past at +10 s; the wake must be
+            // the retry due, not a past-due interval that spins full ticks.
+            assert_eq!(
+                sch.next_wake(),
+                Some(t0 + RETRY_DELAY),
+                "next wake is the retry due at +{at}s"
+            );
         }
         let retried = sch.plan(secs(t0, 45), &ticks, 0, false);
         assert_eq!(retried.len(), 1);
@@ -3017,7 +3085,9 @@ mod tests {
         let t0 = Instant::now();
         let mut s = RotationScheduler::new(0);
         s.plan(t0, &[photo_tick("A", 60)], 0, false);
-        s.forced.push(("GONE".into(), t0));
+        // Press stamped at request time (as `request_next` queues it), not at
+        // the draining tick: aged out by the bound below.
+        s.note_force_next_at("GONE", t0);
         s.plan(
             t0 + MAX_FORCED_NEXT_AGE + Duration::from_secs(1),
             &[photo_tick("A", 60)],
@@ -3082,6 +3152,25 @@ mod tests {
         assert!(
             !manual_generation_current(&other),
             "a global manual note (None) supersedes every Photo API plan"
+        );
+        // The global note is a photo rotation (`photo_rotate_next(None)`): it
+        // does not supersede non-photo plans, but a per-monitor note still does.
+        let mut workshop_plan = photo_plan("GEN-WS");
+        workshop_plan.source = WallpaperSource::Workshop {
+            wallpaper_id: "w".into(),
+        };
+        let (gen, global) = manual_generations_for("GEN-WS");
+        workshop_plan.manual_generation = gen;
+        workshop_plan.manual_global_generation = global;
+        note_manual_rotation(None, false);
+        assert!(
+            manual_generation_current(&workshop_plan),
+            "a global photo note does not supersede a Workshop plan"
+        );
+        note_manual_rotation(Some("GEN-WS"), true);
+        assert!(
+            !manual_generation_current(&workshop_plan),
+            "a per-monitor manual note supersedes any plan for that monitor"
         );
         let _ = take_manual_notes();
     }

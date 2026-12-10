@@ -616,6 +616,25 @@ mod tests {
     }
 
     #[test]
+    fn exponent_big_integers_stay_exact_or_none() {
+        // 1e30 and negative big integers: round-trip verbatim, exact where they
+        // fit i64/u64, `None` (never a saturated f64 cast) where they do not.
+        let v = Value::parse("[1e30,-1e30,-9007199254740993e0,9007199254740993]").unwrap();
+        let out = v.to_json_string();
+        assert_eq!(out, "[1e30,-1e30,-9007199254740993e0,9007199254740993]");
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr[0].as_i64(), None); // 1e30 > i64::MAX
+        assert_eq!(arr[0].as_u64(), None); // 1e30 > u64::MAX
+        assert_eq!(arr[1].as_i64(), None);
+        assert_eq!(arr[1].as_u64(), None);
+        assert_eq!(arr[2].as_i64(), Some(-9_007_199_254_740_993));
+        assert_eq!(arr[2].as_u64(), None);
+        assert_eq!(arr[3].as_i64(), Some(9_007_199_254_740_993));
+        assert_eq!(arr[3].as_u64(), Some(9_007_199_254_740_993));
+        assert_eq!(Value::parse(&out).unwrap(), v);
+    }
+
+    #[test]
     fn rejects_malformed_input() {
         assert!(Value::parse("{\"a\":}").is_err());
         assert!(Value::parse("[1,2").is_err());

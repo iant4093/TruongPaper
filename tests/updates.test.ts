@@ -118,12 +118,35 @@ describe('services/updates', () => {
   it('rethrows the original error when the feed is healthy', async () => {
     vi.useFakeTimers();
     const m = await freshModule();
-    checkMock.mockRejectedValue(new Error('signature mismatch'));
+    // Distinct instances per attempt: the thrown error must be the RETRY's
+    // ('signature mismatch'), not the first attempt's — a diagnosis that
+    // rethrew `first` instead of the retry error `e` would fail here.
+    checkMock
+      .mockRejectedValueOnce(new Error('first attempt transient failure'))
+      .mockRejectedValueOnce(new Error('signature mismatch'));
     invokeMock.mockResolvedValue('ok');
     const p = m.checkForUpdate();
     const assertion = expect(p).rejects.toThrow('signature mismatch');
     await vi.advanceTimersByTimeAsync(1500);
     await assertion;
+    expect(checkMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to the original (retry) error text when the feed-status diagnosis itself rejects', async () => {
+    vi.useFakeTimers();
+    const m = await freshModule();
+    checkMock
+      .mockRejectedValueOnce(new Error('first attempt boom'))
+      .mockRejectedValueOnce(new Error('retry boom: signature mismatch'));
+    invokeMock.mockRejectedValue(new Error('feed status endpoint down'));
+    const p = m.checkForUpdate();
+    // The diagnosis failing must not mask the check error: with no usable
+    // status the caller gets the retry's original error text, exactly.
+    const assertion = expect(p).rejects.toThrow('retry boom: signature mismatch');
+    await vi.advanceTimersByTimeAsync(1500);
+    await assertion;
+    expect(invokeMock).toHaveBeenCalledWith('update_feed_status');
+    expect(checkMock).toHaveBeenCalledTimes(2);
   });
 
   it('installUpdate() refuses when nothing is pending', async () => {
@@ -304,6 +327,61 @@ describe('services/updates', () => {
     expect(downloaded.close).toHaveBeenCalledTimes(1);
     expect(downloaded.install).toHaveBeenCalledTimes(1);
     expect(newer.install).not.toHaveBeenCalled();
+  });
+
+  it('closes a replaced update after its download fails, and never while the download is in flight', async () => {
+    const m = await freshModule();
+    const downloaded = fakeUpdate();
+    checkMock.mockResolvedValueOnce(downloaded);
+    await m.checkForUpdate();
+    let rejectDownload!: (err: Error) => void;
+    const gate = new Promise<void>((_resolve, reject) => { rejectDownload = reject; });
+    downloaded.download.mockImplementation(() => gate);
+    const installing = m.installUpdate(() => {});
+    const newer = fakeUpdate();
+    newer.version = '1.2.0';
+    checkMock.mockResolvedValueOnce(newer);
+    await m.checkForUpdate();
+    expect(m.availableUpdate()?.version).toBe('1.2.0');
+    // Still downloading: the replaced update must not be closed under the
+    // in-flight download.
+    expect(downloaded.close).not.toHaveBeenCalled();
+    rejectDownload(new Error('network down mid-download'));
+    await expect(installing).rejects.toThrow('network down mid-download');
+    // Settling by download FAILURE releases the deferred close too (finally,
+    // not success), exactly like an install failure does.
+    expect(downloaded.close).toHaveBeenCalledTimes(1);
+    expect(downloaded.install).not.toHaveBeenCalled();
+    expect(newer.install).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'runtime_shutdown_for_update')).toBe(false);
+  });
+
+  it('does not close a replaced update while its install is still pending', async () => {
+    const m = await freshModule();
+    const downloaded = fakeUpdate();
+    checkMock.mockResolvedValueOnce(downloaded);
+    await m.checkForUpdate();
+    // Download completes immediately; the INSTALL stays gated. Replacing the
+    // pending update mid-install must defer the close until install settles
+    // (not merely until the download settles).
+    let releaseInstall!: () => void;
+    const installGate = new Promise<void>((resolve) => { releaseInstall = resolve; });
+    downloaded.install.mockImplementation(() => installGate);
+    const installing = m.installUpdate(() => {});
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'runtime_shutdown_for_update')).toBe(true));
+    expect(downloaded.install).toHaveBeenCalledTimes(1);
+    const newer = fakeUpdate();
+    newer.version = '1.2.0';
+    checkMock.mockResolvedValueOnce(newer);
+    await m.checkForUpdate();
+    expect(m.availableUpdate()?.version).toBe('1.2.0');
+    // Install has not settled: no close yet.
+    expect(downloaded.close).not.toHaveBeenCalled();
+    releaseInstall();
+    await installing;
+    expect(downloaded.close).toHaveBeenCalledTimes(1);
+    expect(newer.install).not.toHaveBeenCalled();
+    expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
   });
 
   it('closes a replaced update immediately when no install is using it', async () => {

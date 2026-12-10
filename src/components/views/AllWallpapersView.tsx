@@ -193,6 +193,15 @@ export const AllWallpapersView: React.FC<{
       return kept.length === set.size ? set : new Set(kept);
     });
   }, [downloadsById]);
+  // Disabling a focused Cancel/Retry button (cancelling/retrying marks) drops
+  // focus to <body>; when the settle re-enables it (not-found / rejected /
+  // pre-progress failures never touch downloadsById, so the effect above does
+  // not fire) recovery must land on search instead of staying lost.
+  const recoverDownloadFocus = useCallback(() => {
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) searchRef.current?.focus();
+    });
+  }, []);
   const cancelDownload = useCallback((workshopId: string) => {
     setCancelling((set) => new Set(set).add(workshopId));
     cancelWorkshopDownload(workshopId)
@@ -200,20 +209,25 @@ export const AllWallpapersView: React.FC<{
         if (found) return;
         setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
         toast.info('That download is not running yet. Try again in a moment.');
+        recoverDownloadFocus();
       })
       .catch((e) => {
         setCancelling((set) => { const next = new Set(set); next.delete(workshopId); return next; });
         toast.error(e, 'Could not cancel the download');
+        recoverDownloadFocus();
       });
-  }, [cancelWorkshopDownload]);
+  }, [cancelWorkshopDownload, recoverDownloadFocus]);
   const [retryingDownloads, setRetryingDownloads] = useState<ReadonlySet<string>>(new Set());
   const retryDownload = useCallback((workshopId: string) => {
     if (retryingDownloads.has(workshopId)) return;
     setRetryingDownloads((set) => new Set(set).add(workshopId));
     downloadWorkshopItem(workshopId)
       .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
-      .finally(() => setRetryingDownloads((set) => { const next = new Set(set); next.delete(workshopId); return next; }));
-  }, [downloadWorkshopItem, retryingDownloads]);
+      .finally(() => {
+        setRetryingDownloads((set) => { const next = new Set(set); next.delete(workshopId); return next; });
+        recoverDownloadFocus();
+      });
+  }, [downloadWorkshopItem, retryingDownloads, recoverDownloadFocus]);
 
   const applySeq = useRef(0);
   const apply = useCallback(async (id: string) => {
@@ -277,16 +291,25 @@ export const AllWallpapersView: React.FC<{
   // <body>; move it to the search box instead.
   const wasEmptyLibrary = useRef(false);
   useEffect(() => {
-    if (wasEmptyLibrary.current && !emptyLibrary) searchRef.current?.focus();
+    // Only reclaim focus actually lost to <body> (the unmounted empty state
+    // held it) — never steal it from wherever the user has moved since.
+    if (wasEmptyLibrary.current && !emptyLibrary && document.activeElement === document.body) searchRef.current?.focus();
     wasEmptyLibrary.current = emptyLibrary;
   }, [emptyLibrary]);
   // The load-error block's Retry button unmounts when the retry succeeds:
   // move focus to the search box instead of dropping it on <body>.
   const wasLoadFailed = useRef(false);
   useEffect(() => {
-    if (wasLoadFailed.current && !loadFailed) searchRef.current?.focus();
+    if (wasLoadFailed.current && !loadFailed && document.activeElement === document.body) searchRef.current?.focus();
     wasLoadFailed.current = loadFailed;
   }, [loadFailed]);
+  // A stored type/playlist filter whose entries no longer exist displays as
+  // "all" (see `filter` above) without updating state: normalize the stored
+  // selection (persisting 'all') once the library has actually loaded, so a
+  // later install cannot silently resurrect a filter the user no longer sees.
+  useEffect(() => {
+    if (loaded && !loadFailed && filter !== selectedFilter) setFilter(filter);
+  }, [loaded, loadFailed, filter, selectedFilter]);
 
   // Stable across renders that don't change what a tile shows, so memoized cards can skip.
   const renderEntry = useCallback((entry: Entry, cell: { index: number; tabIndex: 0 | -1 }) => entry.kind === 'download' ? (
@@ -321,7 +344,18 @@ export const AllWallpapersView: React.FC<{
       {photoStatus?.offline && (
         <div role="status" className="offline-notice">
           <span>{OFFLINE_NOTICE}</span>
-          <button type="button" className="button" onClick={() => void retryPhotoNow().catch((e) => toast.error(e, 'Could not reconnect'))}>Retry now</button>
+          <button type="button" className="button" onClick={(event) => {
+              const hadFocus = document.activeElement === event.currentTarget;
+              void retryPhotoNow()
+                .catch((e) => toast.error(e, 'Could not reconnect'))
+                .finally(() => {
+                  // Success takes the offline notice (and this focused button) down:
+                  // don't leave focus stranded on <body>.
+                  if (hadFocus) requestAnimationFrame(() => {
+                    if (document.activeElement === document.body) searchRef.current?.focus();
+                  });
+                });
+            }}>Retry now</button>
         </div>
       )}
       <div className="library-toolbar">

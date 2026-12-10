@@ -21,6 +21,8 @@ function usePlaybackInfo() {
       autoPaused,
       kind: monitor?.activeSource.kind,
       activeWallpaperId: monitor?.activeWallpaperId ?? null,
+      // Item identity (not title/preview metadata): what "next" actually changes.
+      itemId: wallpaper?.wallpaperId ?? photo?.id ?? null,
       canRotate: monitor?.activeSource.kind === 'photo_api' || monitor?.activeSource.kind === 'playlist',
       playlistName: monitor?.activeSource.kind === 'playlist'
         ? s.playlists.find((p) => monitor.activeSource.kind === 'playlist' && p.playlistId === monitor.activeSource.playlistId)?.name
@@ -87,31 +89,34 @@ export const PlaybackBar: React.FC = () => {
       .catch((err) => toast.error(err, 'Could not set wallpaper'))
       .finally(() => setRetryingIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
+  const nextPendingRef = useRef(false);
   const runOnce = (action: () => Promise<unknown>) => {
-    if (pending || retryingIds.size > 0) return;
+    if (pending || nextPendingRef.current || retryingIds.size > 0) return;
     setPending(true);
     void Promise.resolve(action()).finally(() => setPending(false));
   };
   // "Next" stays pending until the display's item actually changes (the store's
-  // wallpaper://changed handling updates activeWallpaperId/title/preview), not merely
-  // until the enqueue call resolves — a fast ack would re-enable it before the next
-  // item is on screen and invites double-advances.
+  // wallpaper://changed handling updates the item identity), not merely until
+  // the enqueue call resolves — a fast ack would re-enable it before the next
+  // item is on screen and invites double-advances. Title/preview are metadata:
+  // a refresh that only touches them must not clear the pending state.
   const [nextPending, setNextPending] = useState(false);
-  const nextSnapshotRef = useRef<{ monitorId?: string; activeWallpaperId: string | null; title: string; preview?: string } | null>(null);
+  nextPendingRef.current = nextPending;
+  const nextSnapshotRef = useRef<{ monitorId?: string; itemId: string | null } | null>(null);
   useEffect(() => {
     const snap = nextSnapshotRef.current;
     if (!nextPending || !snap) return;
-    // Clear only when the SAME monitor's item changed: a snapshot diff caused by
-    // switching displays must not clear the pending state for the original one.
-    if (info.monitorId === snap.monitorId && (info.activeWallpaperId !== snap.activeWallpaperId
-      || info.title !== snap.title || info.preview !== snap.preview)) {
+    // Clear only when the SAME monitor's item identity changed: a snapshot diff
+    // caused by switching displays must not clear the pending state for the
+    // original one.
+    if (info.monitorId === snap.monitorId && info.itemId !== snap.itemId) {
       nextSnapshotRef.current = null;
       setNextPending(false);
     }
   }, [info, nextPending]);
   const runNext = () => {
     if (!info.monitorId || pending || nextPending || retryingIds.size > 0) return;
-    const snap = { monitorId: info.monitorId, activeWallpaperId: info.activeWallpaperId, title: info.title, preview: info.preview };
+    const snap = { monitorId: info.monitorId, itemId: info.itemId };
     nextSnapshotRef.current = snap;
     setNextPending(true);
     playbackNext(info.monitorId)
@@ -155,8 +160,8 @@ export const PlaybackBar: React.FC = () => {
           onClick={removeWallpaper}>
           <MonitorOff size={14} />No wallpaper
         </button>
-        <button type="button" className="button playback-control" disabled={!info.monitorId || none || pending || retryingIds.size > 0}
-          aria-busy={pending}
+        <button type="button" className="button playback-control" disabled={!info.monitorId || none || pending || nextPending || retryingIds.size > 0}
+          aria-busy={pending || nextPending}
           title={info.paused ? 'Resume playback on this display' : 'Pause playback on this display'}
           onClick={() => { if (info.monitorId) runOnce(() => setPlaybackPaused(!info.paused, info.monitorId).catch((err) => toast.error(err, 'Could not change playback'))); }}>
           {info.paused ? <Play size={14} /> : <Pause size={14} />}{info.paused ? 'Resume' : 'Pause'}

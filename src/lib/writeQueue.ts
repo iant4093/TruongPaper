@@ -35,6 +35,13 @@ export class WriteQueue {
    *  collection iterations is still reported instead of resolving success. */
   private failureSeq = 0;
   private failuresByKey = new Map<string, { error: unknown; seq: number }>();
+  /** Global schedule generation: bumped on every schedule() across all keys, so a
+   *  snapshot taken at fetch start can later tell which keys were (re)written during
+   *  the flight — including writes that started AND settled before the snapshot lands
+   *  (and are therefore no longer pending at landing, but whose optimistic local value
+   *  the pre-write snapshot must still not overwrite). */
+  private scheduleGenerationCounter = 0;
+  private lastScheduleSeqByKey = new Map<string, number>();
 
   constructor(private readonly delayMs = 150) {}
 
@@ -60,6 +67,7 @@ export class WriteQueue {
         queued.settleDone();
       }
       this.sequence.set(key, (this.sequence.get(key) ?? 0) + 1);
+      this.lastScheduleSeqByKey.set(key, ++this.scheduleGenerationCounter);
       let settleDone!: () => void;
       let failDone!: (error: unknown) => void;
       const done = new Promise<void>((resolvePromise, rejectPromise) => {
@@ -142,6 +150,44 @@ export class WriteQueue {
       if (key.startsWith(prefix)) keys.add(key);
     }
     return [...keys];
+  }
+
+  /** Current global schedule generation (see `keysScheduledSince`). */
+  scheduleGeneration(): number {
+    return this.scheduleGenerationCounter;
+  }
+
+  /** Keys under `prefix` whose latest write was scheduled after `sinceSeq` — including
+   *  writes that have already settled again (successfully or not). This is the write-start
+   *  counterpart to `pendingKeys`: a snapshot read before such a write started cannot
+   *  contain its value, however long ago it settled. */
+  keysScheduledSince(prefix: string, sinceSeq: number): string[] {
+    const keys: string[] = [];
+    for (const [key, seq] of this.lastScheduleSeqByKey) {
+      if (seq > sinceSeq && key.startsWith(prefix)) keys.push(key);
+    }
+    return keys;
+  }
+
+  /** True when `key`'s latest write was scheduled after `sinceSeq` (see above). */
+  scheduledSince(key: string, sinceSeq: number): boolean {
+    return (this.lastScheduleSeqByKey.get(key) ?? 0) > sinceSeq;
+  }
+
+  /** Current failure generation: bumped on every latest-write failure. */
+  failureGeneration(): number {
+    return this.failureSeq;
+  }
+
+  /** Earliest recorded latest-write failure for `prefix` with seq after `sinceSeq`. */
+  firstFailureSince(prefix: string, sinceSeq: number): { error: unknown; seq: number } | undefined {
+    let first: { error: unknown; seq: number } | undefined;
+    for (const [key, failure] of this.failuresByKey) {
+      if (key.startsWith(prefix) && failure.seq > sinceSeq && (!first || failure.seq < first.seq)) {
+        first = failure;
+      }
+    }
+    return first;
   }
 
   /** True while a write for `prefix` is debouncing, queued, or actually in flight. */

@@ -484,6 +484,33 @@ const MAX_TOTAL_FRAMES: usize = 2_000_000;
 /// Farthest `find_next_header` looks ahead, in bytes.
 const MAX_HEADER_SCAN: usize = 4 * 1024 * 1024;
 
+/// Whether a clip header at `pos` parses *verbatim* with an anchored mode
+/// string (`loop`/`single`/`mirror`, case-insensitive) at the exact offset the
+/// field-by-field parse reaches it. A shifted-suffix parse (the `+1` walks in
+/// `find_next_header`) can be "plausible" by consuming shifted name/mode bytes —
+/// for ids >= 256 the id bytes themselves contain a plausible shifted id — so
+/// plausibility alone must not accept (or shift into) a candidate.
+fn header_mode_is_anchor(bytes: &[u8], pos: usize) -> bool {
+    fn check(bytes: &[u8], pos: usize) -> Option<()> {
+        let mut r = Reader { bytes, pos };
+        if r.i32("id").ok()? <= 0 {
+            return None;
+        }
+        r.i32("unk").ok()?;
+        let name = r.cstr("name").ok()?;
+        if name.is_empty() {
+            r.cstr("name").ok()?;
+        }
+        let mode = r.cstr("mode").ok()?;
+        const ANCHORS: &[&str] = &["loop", "single", "mirror"];
+        ANCHORS
+            .iter()
+            .any(|a| mode.eq_ignore_ascii_case(a))
+            .then_some(())
+    }
+    check(bytes, pos).is_some()
+}
+
 /// First byte offset at or after `from` where a clip header starts.
 fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     let end = bytes
@@ -508,7 +535,17 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
                 // (id + unk) before it — plus the empty-name second read (9) and any
                 // zero-id padding the parser skips (multiples of 4).
                 let name_end = i;
-                let name_start = bytes[..name_end]
+                // Walk back past the name's *own* terminating NUL (at `name_end - 1`)
+                // to the NUL before the name: searching the whole prefix found the
+                // terminator itself, so `name_start` landed on the mode string and
+                // names of 17+ bytes produced no candidate at the true header (the
+                // fixed back-offsets only reach 8 + 16-byte names).
+                let search_end = if name_end > 0 && bytes[name_end - 1] == 0 {
+                    name_end - 1
+                } else {
+                    name_end
+                };
+                let name_start = bytes[..search_end]
                     .iter()
                     .rposition(|&b| b == 0)
                     .map(|z| z + 1)
@@ -531,14 +568,18 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     candidates.sort_unstable();
     candidates.dedup();
     let finish = |mut p: usize| {
-        // Zero padding before the id can also parse as a shifted header; take the last of the run.
-        while plausible_header(bytes, p + 1) {
+        // Zero padding before the id can also parse as a shifted header; take the
+        // last of the run — but only while the shifted position is a *verbatim*
+        // header (anchor mode at the exact parsed offset). The old +1 walk accepted
+        // shifted-suffix plausibility, which for ids >= 256 (nonzero second id
+        // byte) walked past the real header into a shifted parse.
+        while plausible_header(bytes, p + 1) && header_mode_is_anchor(bytes, p + 1) {
             p += 1;
         }
         p
     };
     for p in candidates {
-        if plausible_header(bytes, p) {
+        if plausible_header(bytes, p) && header_mode_is_anchor(bytes, p) {
             return Some(finish(p));
         }
     }
@@ -611,12 +652,57 @@ fn safe_inverse(m: &Mat4) -> Mat4 {
     if !det.is_finite() || !bound.is_finite() || bound <= 0.0 || det.abs() < bound * 1e-6 {
         return Mat4::IDENTITY;
     }
-    let inv = m.inverse();
-    if inv.to_cols_array().iter().all(|v| v.is_finite()) {
-        inv
-    } else {
-        Mat4::IDENTITY
+    // Inverse computed in f64 (adjugate), then cast: glam's f32 `inverse()`
+    // averted through overflowed cofactor products for matrices this f64 gate
+    // legitimately passes (huge/tiny bone scales), discarding valid inverses —
+    // or producing inf entries that only the finite check below caught.
+    let cross = |a: (f64, f64, f64), b: (f64, f64, f64)| {
+        (
+            a.1 * b.2 - a.2 * b.1,
+            a.2 * b.0 - a.0 * b.2,
+            a.0 * b.1 - a.1 * b.0,
+        )
+    };
+    // Rows of the inverse linear part are the cross products of column pairs.
+    let r0 = cross(ay, az);
+    let r1 = cross(az, ax);
+    let r2 = cross(ax, ay);
+    let inv_det = 1.0 / det;
+    let rows = [
+        (r0.0 * inv_det, r0.1 * inv_det, r0.2 * inv_det),
+        (r1.0 * inv_det, r1.1 * inv_det, r1.2 * inv_det),
+        (r2.0 * inv_det, r2.1 * inv_det, r2.2 * inv_det),
+    ];
+    // Translation: -A^-1 * t (w-axis components in f64).
+    let t = (m.w_axis.x as f64, m.w_axis.y as f64, m.w_axis.z as f64);
+    let ti = [
+        -(rows[0].0 * t.0 + rows[0].1 * t.1 + rows[0].2 * t.2),
+        -(rows[1].0 * t.0 + rows[1].1 * t.1 + rows[1].2 * t.2),
+        -(rows[2].0 * t.0 + rows[2].1 * t.1 + rows[2].2 * t.2),
+    ];
+    // Columns of the inverse: component i of column c is rows[i][c].
+    let cols: [[f64; 4]; 4] = [
+        [rows[0].0, rows[1].0, rows[2].0, 0.0],
+        [rows[0].1, rows[1].1, rows[2].1, 0.0],
+        [rows[0].2, rows[1].2, rows[2].2, 0.0],
+        [ti[0], ti[1], ti[2], 1.0],
+    ];
+    let cast = |v: f64| -> Option<f32> {
+        let f = v as f32;
+        f.is_finite().then_some(f)
+    };
+    let mut out = [0f32; 16];
+    for (c, col) in cols.iter().enumerate() {
+        for (r, &v) in col.iter().enumerate() {
+            out[c * 4 + r] = match cast(v) {
+                Some(f) => f,
+                // An entry beyond the finite f32 range: reject to identity
+                // rather than upload an overflowed inverse.
+                None => return Mat4::IDENTITY,
+            };
+        }
     }
+    Mat4::from_cols_array(&out)
 }
 
 /// `combined[i] = combined[parent] * transform`; returns `inverse(combined[i])`.

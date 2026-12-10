@@ -475,7 +475,10 @@ impl<B: Backend> SceneSoundPlayer<B> {
             // Update the stored plan too: `tick` advances finished Loop/Random
             // layers using the plan's master volume, so a live change that only
             // touched the playing handle would silently revert at the next advance.
+            // The plan's derived `volume` snapshot is refreshed with it, so the
+            // stored plan never keeps reporting the pre-change effective volume.
             layer.plan.master_volume = master_volume;
+            layer.plan.volume = effective_volume(layer.plan.layer_volume, master_volume);
             if !self.paused {
                 let volume = effective_volume(layer.plan.layer_volume, master_volume);
                 layer.handle.set_volume(volume, Tween::default());
@@ -747,6 +750,12 @@ mod tests {
         // Live volume changes apply without restarting the sounds.
         player.set_master_volume(0.5);
         assert_eq!(player.active_sound_count(), 2);
+        // …and update the stored plans (derived volume included), so neither
+        // readback nor the next Loop/Random advance reverts to the old level.
+        assert!(player.layers.iter().all(|l| {
+            l.plan.master_volume == 0.5
+                && (l.plan.volume - effective_volume(l.plan.layer_volume, 0.5)).abs() < 1e-9
+        }));
 
         player.set_paused(true);
         player.set_paused(false);

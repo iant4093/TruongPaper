@@ -89,6 +89,63 @@ describe('GpuPicker', () => {
     expect(onChange).toHaveBeenCalledTimes(1);
   });
 
+  it('chooses with Space, and clamps ArrowDown at the last / ArrowUp at the first option (no wrap)', async () => {
+    invokeMock.mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    await act(async () => { render(<GpuPicker value="adapter:AMD Radeon(TM) Graphics" onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    combo.focus();
+    const activeIndex = () => combo.getAttribute('aria-activedescendant') === screen.getAllByRole('option')[0].id ? 0
+      : combo.getAttribute('aria-activedescendant') === screen.getAllByRole('option')[1].id ? 1 : -1;
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(activeIndex()).toBe(0);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(activeIndex()).toBe(1);
+    // At the last option, ArrowDown clamps (stays), it must not wrap to first.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(activeIndex()).toBe(1);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
+    expect(activeIndex()).toBe(0);
+    // At the first option, ArrowUp clamps (stays), it must not wrap to last.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowUp' }); });
+    expect(activeIndex()).toBe(0);
+    // Space chooses the highlighted option exactly like Enter: move to
+    // NVIDIA (a different value — choosing the current one is a no-op) and
+    // press Space; NVIDIA is recommended, so it stores "auto".
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(activeIndex()).toBe(1);
+    await act(async () => { fireEvent.keyDown(combo, { key: ' ' }); });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('auto');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(document.activeElement).toBe(combo);
+  });
+
+  it('repeat-letter type-ahead cycles through same-initial options', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
+    await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    // First 'a' jumps to the first A option and opens…
+    await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(highlighted()).toBe(0);
+    // …repeating 'a' cycles to the NEXT A option instead of searching for
+    // the unmatchable prefix "aa", then wraps back to the first.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+    expect(highlighted()).toBe(1);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+    expect(highlighted()).toBe(0);
+    // One more repeat cycles forward again; Enter on Alpine (not the
+    // current Alpha value, which would be a no-op choice) emits it.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+    expect(highlighted()).toBe(1);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+    expect(onChange).toHaveBeenCalledWith('alpine');
+  });
+
   it('passes disabled through while saving: trigger inert and no change emitted', async () => {
     invokeMock.mockResolvedValue(twoGpus);
     const onChange = vi.fn();
@@ -129,6 +186,7 @@ describe('GpuPicker', () => {
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     await act(async () => { rerender(<Dropdown label="Test" value="a" options={three} onChange={onChange} disabled />); });
     expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
     expect(combo.disabled).toBe(true);
     expect(onChange).not.toHaveBeenCalled();
   });

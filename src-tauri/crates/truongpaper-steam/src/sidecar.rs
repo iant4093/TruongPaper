@@ -492,25 +492,67 @@ where
     failure
 }
 
-/// BFS descendants of `root` in a parent→children map (shared by the platform listings).
+/// One snapshotted descendant: pid plus its creation stamp (Linux
+/// `/proc/<pid>/stat` starttime, macOS `ps` lstart, Windows CIM CreationDate)
+/// captured in the SAME snapshot. The stamp is the pid-reuse guard: kill paths
+/// re-verify it at kill time and skip mismatches instead of signalling a
+/// recycled pid that now belongs to an unrelated process.
+type DescendantPid = (u32, String);
+
+/// Inserts/replaces one descendant in a union list (keyed by pid; a changed
+/// stamp for the same pid means the pid was recycled — the newer identity wins).
+#[cfg(any(unix, windows))]
+fn upsert_descendant(list: &mut Vec<DescendantPid>, pid: u32, stamp: String) {
+    if let Some(entry) = list.iter_mut().find(|e| e.0 == pid) {
+        entry.1 = stamp;
+    } else {
+        list.push((pid, stamp));
+    }
+}
+
+/// BFS descendants of `root` in a parent→children map (shared by the platform
+/// listings), returned LEAVES-UP (deepest level first) with their creation
+/// stamps from the same snapshot map. Killing in this order, from the captured
+/// parent map, reaches grandchildren even after an intermediate parent dies
+/// mid-kill-sequence (no reliance on a post-kill re-walk finding them).
 #[cfg(any(unix, windows))]
 fn descendants_from_map(
     root: u32,
     children: &std::collections::HashMap<u32, Vec<u32>>,
-) -> Vec<u32> {
-    let mut descendants = Vec::new();
+    stamps: &std::collections::HashMap<u32, String>,
+) -> Vec<DescendantPid> {
     let mut seen = std::collections::HashSet::new();
-    let mut stack = children.get(&root).cloned().unwrap_or_default();
-    while let Some(pid) = stack.pop() {
-        if !seen.insert(pid) || pid == root {
-            continue;
+    seen.insert(root);
+    let mut levels: Vec<Vec<u32>> = Vec::new();
+    let mut frontier = children.get(&root).cloned().unwrap_or_default();
+    while !frontier.is_empty() {
+        let mut level = Vec::new();
+        for pid in frontier {
+            if seen.insert(pid) {
+                level.push(pid);
+            }
         }
-        descendants.push(pid);
-        if let Some(kids) = children.get(&pid) {
-            stack.extend(kids.iter().copied());
+        if level.is_empty() {
+            break;
         }
+        let mut next = Vec::new();
+        for pid in &level {
+            if let Some(kids) = children.get(pid) {
+                next.extend(kids.iter().copied());
+            }
+        }
+        levels.push(level);
+        frontier = next;
     }
-    descendants
+    levels
+        .iter()
+        .rev()
+        .flat_map(|level| {
+            level
+                .iter()
+                .map(|p| (*p, stamps.get(p).cloned().unwrap_or_default()))
+        })
+        .collect()
 }
 
 /// Descendant pids of `root` on Windows (CIM process list), snapshot while the leader
@@ -521,40 +563,50 @@ fn descendants_from_map(
 /// `children` only under its *current* parent would otherwise be killed on a stale
 /// parent link after pid reuse.
 #[cfg(windows)]
-fn sidecar_descendant_pids(root: u32) -> Vec<u32> {
+fn sidecar_descendant_pids(root: u32) -> Vec<DescendantPid> {
     windows_descendant_snapshot(root, false)
 }
 
 /// Bounded CIM listing: spawns PowerShell with a hard timeout (a hung CIM/WMI call
-/// must not block the kill path forever) and kills the child on expiry. A stdout
-/// reader thread runs concurrently so a full pipe cannot deadlock the poll loop.
+/// must not block the kill path forever) and kills the child on expiry. The
+/// stdout reader runs concurrently (full pipe cannot deadlock the poll loop),
+/// reads at most 1 MiB, and its completion is awaited with a BOUNDED
+/// `recv_timeout` — on expiry the reader handle is dropped (thread detached;
+/// the killed child's pipe dominates its exit) instead of an unbounded `join`
+/// that a grandchild holding the write end could wedge forever.
+/// `CreationDate` is formatted with the round-trip (`'o'`) specifier so the
+/// strings are ISO-8601 and compare SORTABLY as text — the default CIM date
+/// rendering is culture-dependent (`9/12/2026 …` vs `12/9/2026 …`) and lexical
+/// comparison across entries was meaningless.
 #[cfg(windows)]
 fn windows_cim_csv() -> Option<String> {
     use std::io::Read as _;
     const TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_CIM_BYTES: u64 = 1024 * 1024;
     let mut child = std::process::Command::new("powershell")
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate | ConvertTo-Csv -NoTypeInformation",
+            "Get-CimInstance Win32_Process | ForEach-Object { [PSCustomObject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; CreationDate = $_.CreationDate.ToString('o') } } | ConvertTo-Csv -NoTypeInformation",
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
         let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
+        let _ = stdout.take(MAX_CIM_BYTES).read_to_string(&mut text);
+        let _ = tx.send(text);
     });
     let deadline = Instant::now() + TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let text = reader.join().ok()?;
+                let text = rx.recv_timeout(Duration::from_secs(2)).ok()?;
                 return status.success().then_some(text).filter(|t| !t.is_empty());
             }
             Ok(None) if Instant::now() < deadline => {
@@ -563,19 +615,42 @@ fn windows_cim_csv() -> Option<String> {
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
+                // Bounded wait for the reader, then detach by dropping `rx`.
+                let _ = rx.recv_timeout(Duration::from_millis(500));
                 return None;
             }
         }
     }
 }
 
+/// One fresh CIM process listing as `(pid, parent, creation 'o'-format)` rows.
+#[cfg(windows)]
+fn windows_process_rows() -> Vec<(u32, u32, String)> {
+    let Some(text) = windows_cim_csv() else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(u32, u32, String)> = Vec::new();
+    for line in text.lines().skip(1) {
+        let mut parts = line.split(',');
+        let unquote = |s: Option<&str>| s.map(|v| v.trim().trim_matches('"').trim().to_string());
+        let parse_num = |s: Option<&str>| -> Option<u32> {
+            s.and_then(|v| v.trim().trim_matches('"').trim().parse::<u32>().ok())
+        };
+        let (Some(child), Some(parent)) = (parse_num(parts.next()), parse_num(parts.next())) else {
+            continue;
+        };
+        rows.push((child, parent, unquote(parts.next()).unwrap_or_default()));
+    }
+    rows
+}
+
 /// Windows descendant snapshot, cached per root for a couple of seconds (a CIM spawn
 /// is hundreds of ms; the kill paths call this repeatedly). `force` bypasses the cache
 /// for the post-kill re-snapshot that catches descendants spawned after the first one.
 #[cfg(windows)]
-fn windows_descendant_snapshot(root: u32, force: bool) -> Vec<u32> {
-    static CACHE: std::sync::Mutex<Option<(u32, Instant, Vec<u32>)>> = std::sync::Mutex::new(None);
+fn windows_descendant_snapshot(root: u32, force: bool) -> Vec<DescendantPid> {
+    static CACHE: std::sync::Mutex<Option<(u32, Instant, Vec<DescendantPid>)>> =
+        std::sync::Mutex::new(None);
     const TTL: Duration = Duration::from_secs(2);
     if !force {
         if let Ok(guard) = CACHE.lock() {
@@ -586,42 +661,53 @@ fn windows_descendant_snapshot(root: u32, force: bool) -> Vec<u32> {
             }
         }
     }
-    let compute = || -> Vec<u32> {
-        let Some(text) = windows_cim_csv() else {
-            return Vec::new();
-        };
-        // (pid, parent, creation) rows; CIM CreationDate strings compare lexically.
-        let mut rows: Vec<(u32, u32, String)> = Vec::new();
-        for line in text.lines().skip(1) {
-            let mut parts = line.split(',');
-            let unquote =
-                |s: Option<&str>| s.map(|v| v.trim().trim_matches('"').trim().to_string());
-            let parse_num = |s: Option<&str>| -> Option<u32> {
-                s.and_then(|v| v.trim().trim_matches('"').trim().parse::<u32>().ok())
-            };
-            let (Some(child), Some(parent)) = (parse_num(parts.next()), parse_num(parts.next()))
-            else {
-                continue;
-            };
-            rows.push((child, parent, unquote(parts.next()).unwrap_or_default()));
-        }
+    let compute = || -> Vec<DescendantPid> {
+        let rows = windows_process_rows();
+        let stamps: std::collections::HashMap<u32, String> = rows
+            .iter()
+            .map(|(pid, _, created)| (*pid, created.clone()))
+            .collect();
         let leader_created = rows
             .iter()
             .find(|(pid, _, _)| *pid == root)
             .map(|r| r.2.clone());
         let mut children: std::collections::HashMap<u32, Vec<u32>> =
             std::collections::HashMap::new();
+        // Creation check: only processes created at/after the leader can be its
+        // descendants (guards against pid reuse between spawn and snapshot).
+        // `CreationDate` strings are round-trip formatted, so lexical order is
+        // chronological order.
+        let lower_bound: Option<String> = match &leader_created {
+            Some(created) => Some(created.clone()),
+            None => {
+                // Leader absent from this snapshot (already exited): the
+                // snapshot-time lower bound is the earliest creation among the
+                // descendants reachable through the unfiltered parent map —
+                // anything claiming descent but created before ALL of them is
+                // not part of this tree. (Kill-time stamp re-verification in
+                // `kill_process_group` is the hard pid-reuse guard; this bound
+                // only prunes the candidate set shape.)
+                let mut unfiltered: std::collections::HashMap<u32, Vec<u32>> =
+                    std::collections::HashMap::new();
+                for (pid, parent, _) in &rows {
+                    unfiltered.entry(*parent).or_default().push(*pid);
+                }
+                descendants_from_map(root, &unfiltered, &stamps)
+                    .into_iter()
+                    .map(|(_, created)| created)
+                    .filter(|c| !c.is_empty())
+                    .min()
+            }
+        };
         for (pid, parent, created) in &rows {
-            // Creation check: only processes created at/after the leader can be its
-            // descendants (guards against pid reuse between spawn and snapshot).
-            if let Some(leader_created) = &leader_created {
-                if created.as_str() < leader_created.as_str() {
+            if let Some(bound) = &lower_bound {
+                if created.as_str() < bound.as_str() {
                     continue;
                 }
             }
             children.entry(*parent).or_default().push(*pid);
         }
-        descendants_from_map(root, &children)
+        descendants_from_map(root, &children, &stamps)
     };
     let descendants = compute();
     if let Ok(mut guard) = CACHE.lock() {
@@ -634,9 +720,20 @@ fn windows_descendant_snapshot(root: u32, force: bool) -> Vec<u32> {
 /// descendant that called `setsid` escapes the leader's process *group* but keeps
 /// its parent link while the leader is alive, so this snapshot (taken pre-reap)
 /// is the only way to still address it individually afterwards.
+/// Field 22 (`starttime`, clock ticks since boot) of a `/proc/<pid>/stat`
+/// line: fields resume after the LAST ')' (comm may contain spaces/parens),
+/// so token 19 after the close paren (token 0 = state, field 3).
 #[cfg(target_os = "linux")]
-fn unix_descendant_pids(root: u32) -> Vec<u32> {
+fn linux_stat_starttime(stat: &str) -> Option<String> {
+    let close = stat.rfind(')')?;
+    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    fields.get(19).map(|s| s.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn unix_descendant_pids(root: u32) -> Vec<DescendantPid> {
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let mut stamps: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -648,7 +745,7 @@ fn unix_descendant_pids(root: u32) -> Vec<u32> {
             continue;
         };
         // comm is parenthesized and may contain spaces/parens: fields resume after
-        // the LAST ')'. Layout: state, ppid, pgrp, ...
+        // the LAST ')'. Layout: state, ppid, pgrp, ..., starttime (field 22).
         let Some(close) = stat.rfind(')') else {
             continue;
         };
@@ -658,45 +755,90 @@ fn unix_descendant_pids(root: u32) -> Vec<u32> {
             continue;
         };
         children.entry(ppid).or_default().push(pid);
+        if let Some(starttime) = linux_stat_starttime(&stat) {
+            stamps.insert(pid, starttime);
+        }
     }
-    descendants_from_map(root, &children)
+    descendants_from_map(root, &children, &stamps)
 }
 
 /// Descendant pids of `root` on macOS from `ps` parent links (no /proc; `ps` is a
 /// fast bounded local snapshot, unlike the seconds-long Windows CIM query).
+/// Each pid's creation stamp is its `lstart` in the same snapshot.
 #[cfg(target_os = "macos")]
-fn unix_descendant_pids(root: u32) -> Vec<u32> {
+fn unix_descendant_pids(root: u32) -> Vec<DescendantPid> {
     let Ok(output) = std::process::Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid="])
+        .args(["-axo", "pid=,ppid=,lstart="])
         .output()
     else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&output.stdout);
     let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let mut stamps: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
     for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(pid), Some(ppid)) = (
-            parts.next().and_then(|s| s.parse::<u32>().ok()),
-            parts.next().and_then(|s| s.parse::<u32>().ok()),
-        ) else {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 3 {
+            continue;
+        }
+        let (Ok(pid), Ok(ppid)) = (toks[0].parse::<u32>(), toks[1].parse::<u32>()) else {
             continue;
         };
         children.entry(ppid).or_default().push(pid);
+        stamps.insert(pid, toks[2..].join(" "));
     }
-    descendants_from_map(root, &children)
+    descendants_from_map(root, &children, &stamps)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn unix_descendant_pids(_root: u32) -> Vec<u32> {
+fn unix_descendant_pids(_root: u32) -> Vec<DescendantPid> {
     Vec::new()
+}
+
+/// Kill-time pid-reuse check: re-query the process's creation stamp and
+/// compare with the snapshot stamp. A mismatch (or a vanished process whose
+/// pid cannot be confirmed as the snapshotted one) skips the kill. An empty
+/// snapshot stamp (platforms without a stamp source) cannot be verified and
+/// passes, matching the pre-stamp behaviour for those targets only.
+#[cfg(target_os = "linux")]
+fn pid_stamp_matches(pid: u32, stamp: &str) -> bool {
+    if stamp.is_empty() {
+        return true;
+    }
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| linux_stat_starttime(&stat))
+        .is_some_and(|current| current == stamp)
+}
+
+#[cfg(target_os = "macos")]
+fn pid_stamp_matches(pid: u32, stamp: &str) -> bool {
+    if stamp.is_empty() {
+        return true;
+    }
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.split_whitespace().collect::<Vec<_>>().join(" ") == stamp
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn pid_stamp_matches(_pid: u32, _stamp: &str) -> bool {
+    true
 }
 
 /// Best-effort descendant snapshot for the platform (used pre-reap on Unix, where
 /// orphans reparent to init the moment the leader is reaped and their parent link
 /// to it is lost).
 #[cfg(any(unix, windows))]
-fn descendant_snapshot(root: u32) -> Vec<u32> {
+fn descendant_snapshot(root: u32) -> Vec<DescendantPid> {
     #[cfg(windows)]
     {
         sidecar_descendant_pids(root)
@@ -717,18 +859,19 @@ fn descendant_snapshot(root: u32) -> Vec<u32> {
 /// or the not-yet-reaped abort guard): after `wait()` reaps it the pid could have been
 /// reused by an unrelated process, so the post-reap drain path passes `None` and relies
 /// on the group kill (Unix) / descendant snapshot (Windows) instead.
-fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[u32]) {
+fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[DescendantPid]) {
     #[cfg(unix)]
     {
         // Snapshot descendants BEFORE killing anything (best effort; callers that
-        // reaped the leader pass a pre-reap snapshot as `extra_descendants`): a
-        // descendant that escaped the group via setsid is only reachable by pid.
-        let mut descendants: Vec<u32> = extra_descendants.to_vec();
+        // reaped the leader pass accumulated pre-reap snapshots as
+        // `extra_descendants`): a descendant that escaped the group via setsid is
+        // only reachable by pid. Every pid carries its snapshot creation stamp;
+        // each is re-verified at kill time below and skipped on mismatch, so a
+        // recycled pid is never signalled on a stale list.
+        let mut descendants: Vec<DescendantPid> = extra_descendants.to_vec();
         if let Some(root) = pid.or(pgid) {
-            for d in unix_descendant_pids(root) {
-                if !descendants.contains(&d) {
-                    descendants.push(d);
-                }
+            for (d, stamp) in unix_descendant_pids(root) {
+                upsert_descendant(&mut descendants, d, stamp);
             }
         }
         let mut group_killed = false;
@@ -747,9 +890,16 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[
             }
         }
         // Kill snapshotted descendants individually (covers setsid escapees the
-        // group kill cannot reach). Already-dead pids fail with ESRCH: expected,
-        // only spawn failures are logged.
-        for descendant in &descendants {
+        // group kill cannot reach), each re-verified against its snapshot
+        // creation stamp at kill time. Already-dead pids fail with ESRCH:
+        // expected, only spawn failures are logged.
+        for (descendant, stamp) in &descendants {
+            if !pid_stamp_matches(*descendant, stamp) {
+                tracing::warn!(
+                    "skipping sidecar descendant {descendant}: creation stamp changed (pid recycled or process gone)"
+                );
+                continue;
+            }
             if let Err(err) = std::process::Command::new("kill")
                 .arg("-KILL")
                 .arg(descendant.to_string())
@@ -780,17 +930,49 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[
     }
     #[cfg(windows)]
     if let Some(target) = pid.or(pgid) {
-        // Snapshot descendants while they are still reachable through the leader pid,
-        // then kill each individually before the tree kill: a dead leader's
-        // `taskkill /T` alone cannot reach orphaned descendants. `extra_descendants`
-        // (a pre-reap snapshot from the caller) is unioned in, never trusted alone.
-        let mut known: Vec<u32> = extra_descendants.to_vec();
-        for d in sidecar_descendant_pids(target) {
-            if !known.contains(&d) {
-                known.push(d);
+        // Overall budget for the serial Windows kills (each CIM snapshot can
+        // take seconds): past it, remaining steps are logged and skipped
+        // rather than blocking the caller unboundedly (async callers also wrap
+        // this whole fn in a spawn_blocking timeout — see
+        // `kill_process_group_async`).
+        let kill_started = Instant::now();
+        let over_budget = |started: Instant| started.elapsed() > Duration::from_secs(20);
+        // Snapshot the FULL tree first (parent→children map captured in one
+        // CIM listing, leaves-up order), then kill from that captured list:
+        // killing an intermediate first must not strand its grandchildren,
+        // which a re-walk after the kill would miss once reparented.
+        // `extra_descendants` (accumulated pre-reap snapshots) is unioned in
+        // only after re-verification against a FRESH CIM listing: a pid whose
+        // creation stamp changed (recycled) or which is gone is skipped.
+        let fresh_stamps: std::collections::HashMap<u32, String> = windows_process_rows()
+            .into_iter()
+            .map(|(pid, _, created)| (pid, created))
+            .collect();
+        let mut known: Vec<DescendantPid> = Vec::new();
+        for (d, stamp) in sidecar_descendant_pids(target) {
+            let stale = !fresh_stamps.is_empty()
+                && fresh_stamps
+                    .get(&d)
+                    .is_some_and(|current| !stamp.is_empty() && current.as_str() != stamp.as_str());
+            if !stale {
+                upsert_descendant(&mut known, d, stamp);
             }
         }
-        for descendant in &known {
+        for (d, stamp) in extra_descendants {
+            let verified = fresh_stamps
+                .get(d)
+                .is_some_and(|current| *current == *stamp);
+            if verified && !known.iter().any(|(k, _)| k == d) {
+                known.push((*d, stamp.clone()));
+            }
+        }
+        for (descendant, _) in &known {
+            if over_budget(kill_started) {
+                tracing::warn!(
+                    "sidecar tree kill exceeded its budget; skipping remaining descendants"
+                );
+                break;
+            }
             if let Err(err) = std::process::Command::new("taskkill")
                 .args(["/PID", &descendant.to_string(), "/F"])
                 .status()
@@ -814,9 +996,15 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[
         // after the first snapshot — including ones just orphaned by it, which
         // still carry the leader pid as parent in CIM — must not survive on the
         // strength of the stale first snapshot.
-        for descendant in windows_descendant_snapshot(target, true) {
-            if known.contains(&descendant) {
+        for (descendant, _) in windows_descendant_snapshot(target, true) {
+            if known.iter().any(|(k, _)| *k == descendant) {
                 continue;
+            }
+            if over_budget(kill_started) {
+                tracing::warn!(
+                    "sidecar tree kill exceeded its budget; skipping post-kill descendants"
+                );
+                break;
             }
             if let Err(err) = std::process::Command::new("taskkill")
                 .args(["/PID", &descendant.to_string(), "/F"])
@@ -830,26 +1018,67 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[
     let _ = (pgid, pid, extra_descendants);
 }
 
+/// Async kill path: the synchronous tree kill (CIM/`taskkill` on Windows can
+/// take seconds; serial `kill` spawns on Unix) must never run on the async
+/// executor, so it is offloaded to `spawn_blocking` under a timeout budget.
+/// On timeout the blocking task is detached (it cannot be aborted) and keeps
+/// running bounded by the kill path's own internal budgets — logged, not
+/// silently dropped.
+async fn kill_process_group_async(
+    pgid: Option<u32>,
+    pid: Option<u32>,
+    extra_descendants: Vec<DescendantPid>,
+) {
+    let task =
+        tokio::task::spawn_blocking(move || kill_process_group(pgid, pid, &extra_descendants));
+    match tokio::time::timeout(Duration::from_secs(15), task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!("sidecar tree kill task failed: {err}"),
+        Err(_) => tracing::warn!(
+            "sidecar tree kill exceeded its time budget; detached kill continues in background"
+        ),
+    }
+}
+
 /// Kills the child (and its whole spawned tree/group) so descendants holding inherited
 /// pipe FDs cannot outlive the run.
-async fn kill_tree(child: &mut tokio::process::Child, pgid: Option<u32>) {
-    kill_process_group(pgid, child.id(), &[]);
+async fn kill_tree(
+    child: &mut tokio::process::Child,
+    pgid: Option<u32>,
+    extra_descendants: &[DescendantPid],
+) {
+    kill_process_group_async(pgid, child.id(), extra_descendants.to_vec()).await;
     let _ = child.kill().await;
 }
 
-/// Synchronous kill-on-abort guard: `kill_on_drop(false)` on the child means a dropped/
+/// Kill-on-abort guard: `kill_on_drop(false)` on the child means a dropped/
 /// cancelled run future would otherwise leak the sidecar. Dropping this guard (abort,
-/// panic, or early return) kills the captured process group; normal paths disarm it
-/// after the child has been reaped.
+/// panic, or early return) kills the captured process group plus every descendant
+/// accumulated in `descendants`; normal paths disarm it after the child has been
+/// reaped. The Drop itself is BOUNDED: inside a runtime it hands the kill to a
+/// detached `spawn_blocking` task instead of blocking the dropping thread on
+/// CIM/`taskkill` time; with no runtime available it falls back to the direct
+/// synchronous kill.
 struct KillOnAbort {
     pgid: Option<u32>,
     armed: bool,
+    /// Union of every descendant snapshot taken while the leader was alive
+    /// (entry, periodic, and streams-first refreshes), stamp-verified again
+    /// at kill time.
+    descendants: Vec<DescendantPid>,
 }
 
 impl Drop for KillOnAbort {
     fn drop(&mut self) {
         if self.armed {
-            kill_process_group(self.pgid, self.pgid, &[]);
+            let pgid = self.pgid;
+            let descendants = std::mem::take(&mut self.descendants);
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn_blocking(move || kill_process_group(pgid, pgid, &descendants));
+                }
+                Err(_) => kill_process_group(pgid, pgid, &descendants),
+            }
         }
     }
 }
@@ -882,30 +1111,89 @@ where
     F: std::future::Future<Output = anyhow::Result<Option<&'static str>>>,
 {
     tokio::pin!(streams);
-    // Snapshot descendants while the leader is ALIVE: on Unix, orphans reparent to
-    // init the instant `wait()` reaps the leader, so a post-reap parent-link scan
-    // (and the pgid-only group kill, which a setsid escapee also evades) would miss
-    // them. The snapshot is passed to the kill below and each pid killed individually.
+    let root_pid = abort_guard.pgid;
+    // Snapshot descendants while the leader is ALIVE — at entry, PERIODICALLY
+    // during the run, and again at exit detection — unioning every snapshot
+    // into the guard. A single entry snapshot misses descendants spawned (or
+    // setsid-escaped) later in a long run; on Unix orphans reparent to init
+    // the instant `wait()` reaps the leader, so post-reap parent-link scans
+    // (and the pgid-only group kill, which a setsid escapee also evades) would
+    // miss them. Snapshots run on `spawn_blocking` (CIM on Windows is slow);
+    // the pin keeps the streams/wait futures valid across ticks.
     #[cfg(any(unix, windows))]
-    let pre_reap_descendants: Vec<u32> = abort_guard
-        .pgid
-        .map(descendant_snapshot)
-        .unwrap_or_default();
-    #[cfg(not(any(unix, windows)))]
-    let pre_reap_descendants: Vec<u32> = Vec::new();
-    tokio::select! {
-        res = &mut streams => (res, None),
-        waited = child.wait() => {
-            // The leader is reaped now: do not SIGKILL its pid directly (it may have
-            // been reused). The group kill (Unix, plus the pre-reap descendant pids
-            // killed individually) / descendant snapshot (Windows, keyed by the same
-            // captured pid) reach any surviving descendants.
-            kill_process_group(abort_guard.pgid, None, &pre_reap_descendants);
-            // Reaped and descendants addressed: disarm + forget the pgid NOW, before
-            // the drain await, so an abort during the drain cannot kill a reused pgid.
-            abort_guard.disarm();
-            let drained = (&mut streams).await;
-            (drained, Some(waited))
+    if let Some(root) = root_pid {
+        if let Ok(snapshot) = tokio::task::spawn_blocking(move || descendant_snapshot(root)).await {
+            for (pid, stamp) in snapshot {
+                upsert_descendant(&mut abort_guard.descendants, pid, stamp);
+            }
+        }
+    }
+    let wait_fut = child.wait();
+    tokio::pin!(wait_fut);
+    loop {
+        let tick = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(tick);
+        tokio::select! {
+            biased;
+            res = &mut streams => {
+                // Streams finished first: the leader is unreaped (exiting). Refresh
+                // the descendant union NOW — parent links are still intact — for
+                // the caller's tree kill before it reaps (see the `None` exit-status
+                // branch in `run_depot_downloader_sidecar`). The leader itself is
+                // left to exit naturally here.
+                #[cfg(any(unix, windows))]
+                if let Some(root) = root_pid {
+                    if let Ok(snapshot) =
+                        tokio::task::spawn_blocking(move || descendant_snapshot(root)).await
+                    {
+                        for (pid, stamp) in snapshot {
+                            upsert_descendant(&mut abort_guard.descendants, pid, stamp);
+                        }
+                    }
+                }
+                return (res, None);
+            }
+            waited = &mut wait_fut => {
+                // Exit detected. One last snapshot attempt (Windows CIM still
+                // sees orphans by parent pid; on Unix the accumulated union and
+                // the group kill carry the load), then kill with the FULL union.
+                // The leader is reaped now: do not SIGKILL its pid directly (it
+                // may have been reused) — group kill + stamp-verified individual
+                // descendant kills reach the survivors.
+                #[cfg(any(unix, windows))]
+                if let Some(root) = root_pid {
+                    if let Ok(snapshot) =
+                        tokio::task::spawn_blocking(move || descendant_snapshot(root)).await
+                    {
+                        for (pid, stamp) in snapshot {
+                            upsert_descendant(&mut abort_guard.descendants, pid, stamp);
+                        }
+                    }
+                }
+                kill_process_group_async(
+                    abort_guard.pgid,
+                    None,
+                    abort_guard.descendants.clone(),
+                )
+                .await;
+                // Reaped and descendants addressed: disarm + forget the pgid NOW, before
+                // the drain await, so an abort during the drain cannot kill a reused pgid.
+                abort_guard.disarm();
+                let drained = (&mut streams).await;
+                return (drained, Some(waited));
+            }
+            _ = &mut tick => {
+                #[cfg(any(unix, windows))]
+                if let Some(root) = root_pid {
+                    if let Ok(snapshot) =
+                        tokio::task::spawn_blocking(move || descendant_snapshot(root)).await
+                    {
+                        for (pid, stamp) in snapshot {
+                            upsert_descendant(&mut abort_guard.descendants, pid, stamp);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -992,7 +1280,11 @@ pub async fn run_depot_downloader_sidecar(
     // Capture the pgid NOW: after `wait()` reaps the leader, `Child::id()` is None and
     // the group kill would be skipped.
     let pgid = child.id();
-    let mut abort_guard = KillOnAbort { pgid, armed: true };
+    let mut abort_guard = KillOnAbort {
+        pgid,
+        armed: true,
+        descendants: Vec::new(),
+    };
     let stdin = child.stdin.take();
     let stdout = child
         .stdout
@@ -1055,7 +1347,7 @@ pub async fn run_depot_downloader_sidecar(
     let failure = match outcome {
         Ok(failure) => failure,
         Err(err) => {
-            kill_tree(&mut child, pgid).await;
+            kill_tree(&mut child, pgid, &abort_guard.descendants).await;
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             // Still armed on purpose if the wait timed out: dropping the guard kills the
             // group. Disarm (and forget the pgid) only when the leader is confirmed reaped.
@@ -1068,16 +1360,36 @@ pub async fn run_depot_downloader_sidecar(
     // Pipes are closed; give the process a moment to exit, then make sure it is gone.
     let status = match exit_status {
         Some(waited) => waited?,
-        None => match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-            Ok(status) => status?,
-            Err(_) => {
-                kill_tree(&mut child, pgid).await;
-                match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
-                    Ok(status) => status?,
-                    Err(_) => anyhow::bail!("sidecar did not exit after being killed"),
+        None => {
+            // Streams finished first: the leader is still unreaped. Kill the
+            // group/tree NOW — with the guard's accumulated descendant union
+            // plus one fresh snapshot while parent links are intact — instead
+            // of waiting: after reap, Unix orphans reparent and setsid
+            // escapees would be unreachable, and a leader that already exited
+            // keeps its natural status (a zombie ignores the group kill).
+            let mut union = abort_guard.descendants.clone();
+            #[cfg(any(unix, windows))]
+            if let Some(root) = pgid {
+                if let Ok(snapshot) =
+                    tokio::task::spawn_blocking(move || descendant_snapshot(root)).await
+                {
+                    for (pid, stamp) in snapshot {
+                        upsert_descendant(&mut union, pid, stamp);
+                    }
                 }
             }
-        },
+            kill_process_group_async(pgid, child.id(), union).await;
+            match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                Ok(status) => status?,
+                Err(_) => {
+                    kill_tree(&mut child, pgid, &abort_guard.descendants).await;
+                    match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                        Ok(status) => status?,
+                        Err(_) => anyhow::bail!("sidecar did not exit after being killed"),
+                    }
+                }
+            }
+        }
     };
     let _ = child.kill().await;
     // Leader reaped (status obtained above): disarm the abort guard and forget its pgid.
@@ -1104,6 +1416,36 @@ mod tests {
         "STEAM GUARD! Please enter your 2 factor auth code from your authenticator app: ";
     const EMAIL: &str =
         "STEAM GUARD! Please enter the authentication code sent to your email address: ";
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn descendant_map_is_leaves_up_with_stamps() {
+        let mut children: std::collections::HashMap<u32, Vec<u32>> =
+            std::collections::HashMap::new();
+        children.insert(1, vec![2, 3]);
+        children.insert(2, vec![4]);
+        children.insert(4, vec![5]);
+        children.insert(3, vec![6]);
+        let stamps: std::collections::HashMap<u32, String> = [
+            (2, "s2".to_string()),
+            (3, "s3".to_string()),
+            (4, "s4".to_string()),
+            (5, "s5".to_string()),
+            (6, "s6".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let out = descendants_from_map(1, &children, &stamps);
+        let pids: Vec<u32> = out.iter().map(|(p, _)| *p).collect();
+        // Deepest level first (5), then level-order (4, 6), then (2, 3).
+        assert_eq!(pids, vec![5, 4, 6, 2, 3]);
+        assert_eq!(out[0].1, "s5");
+        // Union upsert replaces the stamp for a recycled pid.
+        let mut list = out;
+        upsert_descendant(&mut list, 5, "s5-new".to_string());
+        assert_eq!(list.iter().find(|(p, _)| *p == 5).unwrap().1, "s5-new");
+        assert_eq!(list.len(), 5);
+    }
 
     #[test]
     fn detects_totp_prompt_without_newline() {

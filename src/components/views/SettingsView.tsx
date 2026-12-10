@@ -1,6 +1,6 @@
 // src/components/views/SettingsView.tsx
 // Settings: performance, power policy, startup, Steam account & signed auto-updates.
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Download, LogIn, LogOut, RefreshCw, Upload } from 'lucide-react';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { errorMessage, isCancelMessage, useAppStore } from '../../store/useAppStore';
@@ -47,17 +47,42 @@ const parseFps = (v: string): AppSettings['fpsCap'] =>
 /** Windows defaults add Shift: AltGr is Ctrl+Alt there. */
 const HOTKEY_SHIFT = /Win/.test(navigator.platform) ? 'Shift+' : '';
 
-/** Busy flags that survive this view unmounting on a tab switch (module state):
- *  an export/import/download/install started here keeps its busy mark when the
- *  user leaves and comes back, instead of the controls re-enabling mid-flight. */
-const settingsBusyRegistry: { backupAction: 'export' | 'import' | null; downloadingMissing: boolean; installing: boolean } = {
+/** Busy flags (and the last backup summary) that survive this view unmounting on a
+ *  tab switch (module state): an export/import/download/install started here keeps
+ *  its busy mark when the user leaves and comes back, instead of the controls
+ *  re-enabling mid-flight. Held as an external store (immutable snapshots swapped
+ *  on every write, subscribers notified) so a remounted view reflects changes
+ *  that landed while it was gone — e.g. a busy flag cleared by the still-running
+ *  async work — instead of only ever reading the registry once on mount. */
+interface SettingsBusyState {
+  backupAction: 'export' | 'import' | null;
+  downloadingMissing: boolean;
+  installing: boolean;
+  backupSummary: BackupImportSummary | null;
+}
+let settingsBusyState: SettingsBusyState = {
   backupAction: null,
   downloadingMissing: false,
   installing: false,
+  backupSummary: null,
 };
+const settingsBusyListeners = new Set<() => void>();
+const subscribeSettingsBusy = (listener: () => void): (() => void) => {
+  settingsBusyListeners.add(listener);
+  return () => { settingsBusyListeners.delete(listener); };
+};
+const getSettingsBusySnapshot = (): SettingsBusyState => settingsBusyState;
+const setSettingsBusy = (patch: Partial<SettingsBusyState>): void => {
+  settingsBusyState = { ...settingsBusyState, ...patch };
+  settingsBusyListeners.forEach((listener) => listener());
+};
+const updateBackupSummary = (updater: (summary: BackupImportSummary | null) => BackupImportSummary | null): void =>
+  setSettingsBusy({ backupSummary: updater(settingsBusyState.backupSummary) });
+const useSettingsBusy = (): SettingsBusyState =>
+  useSyncExternalStore(subscribeSettingsBusy, getSettingsBusySnapshot, getSettingsBusySnapshot);
 
 /** Two accelerator fields saved together. */
-const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disabled?: boolean }> = ({ nextHotkey, pauseHotkey, disabled = false }) => {
+const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disabled?: boolean; onSavingChange?: (delta: number) => void }> = ({ nextHotkey, pauseHotkey, disabled = false, onSavingChange }) => {
   const updateSettings = useAppStore((s) => s.updateSettings);
   const [next, setNext] = useState(nextHotkey);
   const [pause, setPause] = useState(pauseHotkey);
@@ -102,6 +127,12 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
       return;
     }
     // A genuine external replacement (e.g. a backup restore) wins over a draft.
+    // Neither tracked write matches: consume both one-shot refs so a stale
+    // self-written/failed-revert pair cannot linger and later swallow (or
+    // preserve a draft against) an unrelated future change that happens to
+    // carry the same values.
+    selfWrittenRef.current = null;
+    failedRevertRef.current = null;
     editedRef.current = false; setNext(nextHotkey); setPause(pauseHotkey);
   }, [nextHotkey, pauseHotkey]);
   const save = async (event: React.FormEvent) => {
@@ -109,6 +140,10 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     if (saving) return;
     setStatus(null);
     setSaving(true);
+    // Route through the parent's ordinary-save counter too: while a hotkey save
+    // is in flight every other settings control (backup included) stays gated,
+    // instead of this save bypassing savingCount entirely.
+    onSavingChange?.(1);
     const attempted = { nextHotkey: next.trim(), pauseHotkey: pause.trim() };
     const preEdit = { nextHotkey, pauseHotkey };
     selfWrittenRef.current = attempted;
@@ -124,6 +159,7 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
       selfWrittenRef.current = null;
       setStatus({ error: true, text: errorMessage(err) });
     } finally {
+      onSavingChange?.(-1);
       setSaving(false);
     }
   };
@@ -160,11 +196,12 @@ const GPU_KIND_LABEL: Record<GpuAdapterInfo['kind'], string> = { integrated: 'in
  */
 export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => void; disabled?: boolean }> = ({ value, onChange, disabled = false }) => {
   const [adapters, setAdapters] = useState<GpuAdapterInfo[] | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   useEffect(() => {
     let alive = true;
     const load = () => invoke<GpuAdapterInfo[]>('gpu_list_adapters')
-      .then((list) => { if (alive) setAdapters(list); })
-      .catch(() => { if (alive) setAdapters([]); });
+      .then((list) => { if (alive) { setAdapters(list); setLoadFailed(false); } })
+      .catch(() => { if (alive) { setAdapters([]); setLoadFailed(true); } });
     void load();
     // The renderer restarts on the new GPU a moment after a change; show which one it took.
     const timer = window.setTimeout(() => void load(), 2500);
@@ -187,7 +224,13 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   const selected = landed ? keyOf(landed)
     : value === 'auto' || value === 'integrated' || value === 'dedicated' ? 'auto'
       : value;
-  if (!options.some(([key]) => key === selected)) options.push([selected, selected.replace(/^adapter:/, '') + ' (not found)']);
+  // A saved adapter missing from the list is only "(not found)" once a load has
+  // actually succeeded: while loading show a placeholder, and on failure retain
+  // the saved name with an error note instead of claiming it does not exist.
+  if (!options.some(([key]) => key === selected)) {
+    const suffix = adapters === null ? ' (loading…)' : loadFailed ? " (couldn't load list)" : ' (not found)';
+    options.push([selected, selected.replace(/^adapter:/, '') + suffix]);
+  }
   const inUse = list.find((a) => a.inUse);
   return (
     <>
@@ -205,21 +248,23 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
 const BACKUP_FILTER = [{ name: 'TruongPaper backup', extensions: ['json'] }];
 
 /** Save everything to one file, or restore it on this or another computer. */
-const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void; disabled?: boolean }> = ({ onBusyChange, disabled = false }) => {
+const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) => {
   const exportBackup = useAppStore((s) => s.exportBackup);
   const importBackup = useAppStore((s) => s.importBackup);
   const downloadWorkshopItem = useAppStore((s) => s.downloadWorkshopItem);
-  const [busyActionState, setBusyActionState] = useState<'export' | 'import' | null>(() => settingsBusyRegistry.backupAction);
-  const setBusyAction = (value: 'export' | 'import' | null) => { settingsBusyRegistry.backupAction = value; setBusyActionState(value); };
-  const [downloadingMissingState, setDownloadingMissingState] = useState(() => settingsBusyRegistry.downloadingMissing);
-  const setDownloadingMissing = (value: boolean) => { settingsBusyRegistry.downloadingMissing = value; setDownloadingMissingState(value); };
-  const downloadingMissing = downloadingMissingState;
-  const busyAction = busyActionState;
-  // Busy reported to the parent includes downloading missing wallpapers, not
-  // just export/import, so no other settings writes race a bulk download.
-  const busy = busyActionState !== null || downloadingMissingState;
-  const [summary, setSummary] = useState<BackupImportSummary | null>(null);
-  useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
+  // Busy flags and the restore summary live in the module registry (subscribed
+  // via useSyncExternalStore): leaving the tab mid-export/import/download (or
+  // after a restore) and coming back reflects the current state instead of
+  // dead local state resetting to defaults. Busy includes downloading missing
+  // wallpapers, not just export/import, so no other settings writes race it.
+  const busyState = useSettingsBusy();
+  const busyAction = busyState.backupAction;
+  const downloadingMissing = busyState.downloadingMissing;
+  const setBusyAction = (value: 'export' | 'import' | null) => setSettingsBusy({ backupAction: value });
+  const setDownloadingMissing = (value: boolean) => setSettingsBusy({ downloadingMissing: value });
+  const busy = busyAction !== null || downloadingMissing;
+  const summary = busyState.backupSummary;
+  const setSummary = (next: BackupImportSummary | null) => setSettingsBusy({ backupSummary: next });
 
   const doExport = async () => {
     if (downloadingMissing || disabled) return;
@@ -268,7 +313,7 @@ const BackupSection: React.FC<{ onBusyChange?: (busy: boolean) => void; disabled
     } finally {
       setDownloadingMissing(false);
       if (downloaded.size > 0) {
-        setSummary((prev) => (prev ? { ...prev, missingWorkshopIds: prev.missingWorkshopIds.filter((id) => !downloaded.has(id)) } : prev));
+        updateBackupSummary((prev) => (prev ? { ...prev, missingWorkshopIds: prev.missingWorkshopIds.filter((id) => !downloaded.has(id)) } : prev));
       }
     }
     if (done) toast.success(`Downloaded ${plural(done, 'wallpaper')}`);
@@ -312,14 +357,14 @@ export const SettingsView: React.FC = () => {
   const [savingCount, setSavingCount] = useState(0);
   const saving = savingCount > 0;
   // A backup restore replaces settings wholesale, so nothing else may write settings meanwhile.
-  // Initialized from (and synced to) the module registry so a tab switch away and
-  // back does not forget a backup/download/install still in flight.
-  const [backupBusyState, setBackupBusyState] = useState(() => settingsBusyRegistry.backupAction !== null || settingsBusyRegistry.downloadingMissing);
-  const setBackupBusy = (value: boolean) => setBackupBusyState(value);
-  const backupBusy = backupBusyState;
-  const [installingState, setInstallingState] = useState(() => settingsBusyRegistry.installing);
-  const setInstalling = (value: boolean) => { settingsBusyRegistry.installing = value; setInstallingState(value); };
-  const installing = installingState;
+  // Subscribed to the module registry (not just read on mount) so a tab switch
+  // away and back — including busy flags cleared while this view was gone —
+  // is reflected immediately.
+  const busyState = useSettingsBusy();
+  const backupBusy = busyState.backupAction !== null || busyState.downloadingMissing;
+  const installing = busyState.installing;
+  const setInstalling = (value: boolean) => setSettingsBusy({ installing: value });
+  const bumpSaving = (delta: number) => setSavingCount((n) => Math.max(0, n + delta));
   const controlsDisabled = saving || backupBusy || installing;
   /** Every change says it was saved, or why it was not. Controls stay disabled while it saves. */
   const updateSettings = (partial: Partial<AppSettings>) => {
@@ -451,9 +496,9 @@ export const SettingsView: React.FC = () => {
         />
       </div>
 
-      <GlobalShortcuts nextHotkey={settings.nextHotkey} pauseHotkey={settings.pauseHotkey} disabled={backupBusy || installing} />
+      <GlobalShortcuts nextHotkey={settings.nextHotkey} pauseHotkey={settings.pauseHotkey} disabled={controlsDisabled} onSavingChange={bumpSaving} />
 
-      <BackupSection onBusyChange={setBackupBusy} disabled={installing} />
+      <BackupSection disabled={installing || saving} />
 
       <SectionTitle>Steam account</SectionTitle>
       <div className="card" style={{ padding: 16, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>

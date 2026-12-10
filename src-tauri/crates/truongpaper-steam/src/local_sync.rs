@@ -103,7 +103,10 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 escaped = true;
             } else if c == '"' {
                 in_string = false;
-                at_token_boundary = false;
+                // A closing quote ENDS the token: a `//` immediately after it
+                // (`"key"//comment`) is at a token start for the parser, so the
+                // next token boundary is live again right away.
+                at_token_boundary = true;
             }
             continue;
         }
@@ -128,19 +131,42 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 && chars.get(i..i + 4) == Some(&['b', 'a', 's', 'e'])
                 && chars
                     .get(i + 4)
-                    .is_some_and(|n| is_ascii_ws(*n) || *n == '\n') =>
+                    .is_some_and(|n| is_ascii_ws(*n) || *n == '"') =>
             {
-                // `#base` directive: its value is raw until end of line — no quote
-                // or brace tracking inside it (an unbalanced quote or brace in the
-                // base path must not flip the scan's string/depth state).
-                while i < chars.len() {
-                    let c2 = chars[i];
+                // `#base` directive: the parser consumes exactly ONE following
+                // token (quoted or bare) as its value. Mirror that here: consume
+                // only that token (quote/brace tracking inside it stays inert,
+                // so an unbalanced quote in the base path cannot flip state),
+                // then resume normal scanning — the rest of the line is ordinary
+                // VDF tokens again, braces and comments included.
+                i += 4;
+                while i < chars.len() && is_ascii_ws(chars[i]) {
                     i += 1;
-                    if c2 == '\n' {
-                        break;
-                    }
                 }
-                at_token_boundary = true;
+                if chars.get(i) == Some(&'"') {
+                    i += 1;
+                    let mut escaped = false;
+                    while i < chars.len() {
+                        let c2 = chars[i];
+                        i += 1;
+                        if escaped {
+                            escaped = false;
+                        } else if c2 == '\\' {
+                            escaped = true;
+                        } else if c2 == '"' {
+                            break;
+                        }
+                    }
+                    at_token_boundary = true;
+                } else {
+                    while i < chars.len()
+                        && !is_ascii_ws(chars[i])
+                        && !matches!(chars[i], '"' | '{' | '}')
+                    {
+                        i += 1;
+                    }
+                    at_token_boundary = false;
+                }
             }
             '{' => {
                 depth += 1;
@@ -233,6 +259,68 @@ pub fn library_key(path: &Path) -> String {
 pub(crate) fn read_text_file_capped(path: &Path, cap_bytes: u64) -> Option<String> {
     use std::io::Read as _;
     let file = std::fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    file.take(cap_bytes.saturating_add(1))
+        .read_to_string(&mut buf)
+        .ok()?;
+    (buf.len() as u64 <= cap_bytes).then_some(buf)
+}
+
+/// Like [`read_text_file_capped`], but the path must be a regular file and not a
+/// symlink — proved on the OPEN side, not just by a pre-open stat a swap could
+/// race past: on Unix the file is opened with `O_NOFOLLOW` (raw flag values;
+/// this crate has no `libc` dependency), then fstat-verified regular before any
+/// byte is read. Generic fallback: `symlink_metadata` regular-and-not-a-link,
+/// then open, then the same fstat check.
+pub(crate) fn read_regular_file_capped(path: &Path, cap_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let file = {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Linux O_NOFOLLOW = 0o400000; macOS/BSD use 0x0100.
+            let flags = if cfg!(target_os = "linux") {
+                0o400_000
+            } else {
+                0x0100
+            };
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(path)
+                .ok()?
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        {
+            std::fs::File::open(path).ok()?
+        }
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = String::new();
     file.take(cap_bytes.saturating_add(1))
         .read_to_string(&mut buf)
@@ -339,8 +427,10 @@ pub fn scan_workshop_roots(roots: &[PathBuf]) -> Vec<DiscoveredWorkshopWallpaper
 /// Reads `<dir>/project.json` into a discovered wallpaper whose id is `workshop:<folder_name>`.
 pub fn read_item_dir(dir_path: &Path, folder_name: &str) -> Option<DiscoveredWorkshopWallpaper> {
     let project_path = dir_path.join("project.json");
-    // Bounded by bytes actually read (cap+1), not a prior stat a growing file races past.
-    let raw_json = read_text_file_capped(&project_path, 1024 * 1024)?;
+    // Regular non-symlink proof on the open side (O_NOFOLLOW + fstat on Unix),
+    // bounded by bytes actually read (cap+1), not a prior stat a growing or
+    // swapped file races past.
+    let raw_json = read_regular_file_capped(&project_path, 1024 * 1024)?;
     // Workshop files may start with a UTF-8 BOM.
     let Ok(project_json) =
         serde_json::from_str::<serde_json::Value>(raw_json.trim_start_matches('\u{feff}'))
@@ -534,6 +624,14 @@ impl Drop for WorkshopWatcherToken {
     }
 }
 
+/// Unix identity of a directory (device, inode) for stale-watch detection.
+#[cfg(unix)]
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
 /// Re-scans roots on every retry tick: newly appeared content dirs (not just roots
 /// missing at spawn) get watched too.
 fn spawn_workshop_watcher_with_provider<P>(
@@ -549,10 +647,16 @@ where
     // shared back out. The returned token owns the thread's stop flag + join handle.
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<Event, notify::Error>| {
-            if let Ok(event) = res {
-                for path in workshop_event_paths(&event) {
-                    let _ = raw_tx.send(path);
+            match res {
+                Ok(event) => {
+                    for path in workshop_event_paths(&event) {
+                        let _ = raw_tx.send(path);
+                    }
                 }
+                // Notify backend errors (watch limit, backend failure) must not
+                // vanish silently: the retry tick below re-adds roots, but the
+                // operators need a trace that events may have been missed.
+                Err(err) => tracing::warn!("workshop watcher notify error: {err}"),
             }
         },
         Config::default(),
@@ -562,6 +666,12 @@ where
     let handle = std::thread::spawn(move || {
         let mut debouncer = PathDebouncer::default();
         let mut watched: HashSet<PathBuf> = HashSet::new();
+        // (dev, ino) per watched root on Unix: a root deleted and recreated at
+        // the same path keeps its watch entry but not its identity — the OS
+        // watch died with the old directory, so the retry tick must prune and
+        // re-add it instead of trusting the stale entry forever.
+        #[cfg(unix)]
+        let mut watched_ids: HashMap<PathBuf, (u64, u64)> = HashMap::new();
         let mut unwatched: Vec<PathBuf> = Vec::new();
         let mut next_retry = Instant::now();
         loop {
@@ -572,6 +682,34 @@ where
             // the provider so new libraries/content dirs are discovered too.
             if Instant::now() >= next_retry {
                 next_retry = Instant::now() + WATCH_RETRY_INTERVAL;
+                // Prune stale watches (root gone, or replaced at the same path):
+                // unwatch them and queue for re-add below, so a recreated root
+                // gets a live watch on this very tick.
+                let stale: Vec<PathBuf> = watched
+                    .iter()
+                    .filter(|dir| {
+                        #[cfg(unix)]
+                        {
+                            !dir.is_dir() || dir_identity(dir) != watched_ids.get(*dir).copied()
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            !dir.is_dir()
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                for dir in stale {
+                    watched.remove(&dir);
+                    #[cfg(unix)]
+                    watched_ids.remove(&dir);
+                    if let Err(err) = watcher.unwatch(&dir) {
+                        tracing::warn!("failed to unwatch stale {}: {err}", dir.display());
+                    }
+                    if !unwatched.contains(&dir) {
+                        unwatched.push(dir);
+                    }
+                }
                 for dir in roots_provider() {
                     if !watched.contains(&dir) && !unwatched.contains(&dir) {
                         unwatched.push(dir);
@@ -582,6 +720,10 @@ where
                     if dir.is_dir() {
                         match watcher.watch(&dir, RecursiveMode::Recursive) {
                             Ok(()) => {
+                                #[cfg(unix)]
+                                if let Some(id) = dir_identity(&dir) {
+                                    watched_ids.insert(dir.clone(), id);
+                                }
                                 watched.insert(dir);
                             }
                             Err(err) => {
@@ -605,7 +747,29 @@ where
                     .max(Duration::from_millis(1)),
             );
             match received {
-                Ok(path) => debouncer.push(path, Instant::now()),
+                Ok(path) => {
+                    // Remove-event pruning: an event under a watched root that no
+                    // longer exists means that root is gone — unwatch it now
+                    // (the retry tick re-adds it if it is recreated) instead of
+                    // leaving a dead entry in `watched` forever.
+                    let gone: Vec<PathBuf> = watched
+                        .iter()
+                        .filter(|d| path.starts_with(d) && !d.is_dir())
+                        .cloned()
+                        .collect();
+                    for dir in gone {
+                        watched.remove(&dir);
+                        #[cfg(unix)]
+                        watched_ids.remove(&dir);
+                        if let Err(err) = watcher.unwatch(&dir) {
+                            tracing::warn!("failed to unwatch removed {}: {err}", dir.display());
+                        }
+                        if !unwatched.contains(&dir) {
+                            unwatched.push(dir);
+                        }
+                    }
+                    debouncer.push(path, Instant::now())
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -716,6 +880,27 @@ mod tests {
     fn invalid_vdf_yields_empty() {
         assert!(parse_library_folders_vdf("").is_empty());
         assert!(parse_library_folders_vdf("not { vdf").is_empty());
+    }
+
+    #[test]
+    fn vdf_prescan_base_consumes_one_token_and_comment_after_quote() {
+        // `#base` consumes only its quoted value token: braces later on the SAME
+        // line are ordinary tokens again and count toward depth.
+        let deep_after_base = format!("\"a\" {{ #base \"x.vdf\" {} }}", "{".repeat(40));
+        assert!(!vdf_within_depth_limit(&deep_after_base));
+        // …and an unbalanced brace INSIDE the consumed quoted token stays inert.
+        let mut inert_inside_base = String::from("\"a\" { #base \"x");
+        inert_inside_base.push_str(&"{".repeat(40));
+        inert_inside_base.push_str("\" } }");
+        assert!(vdf_within_depth_limit(&inert_inside_base));
+        // `//` immediately after a closing quote is a comment (token boundary):
+        // the braces in it must not count.
+        let comment_after_quote = format!("\"a\"//{}\n\"b\" {{ }}", "{".repeat(40));
+        assert!(vdf_within_depth_limit(&comment_after_quote));
+        // A `//` inside a bare (unquoted) token is NOT a comment: braces after
+        // it on the token still count.
+        let bare_slashes = format!("\"a\" x//y{}\n", "{".repeat(40));
+        assert!(!vdf_within_depth_limit(&bare_slashes));
     }
 
     #[test]

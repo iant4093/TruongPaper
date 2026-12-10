@@ -5,11 +5,19 @@ import { useEffect, useRef, type RefObject } from 'react';
 import { hasNewerEscapeLayer, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './escapeStack';
 
 const FOCUSABLE =
-  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"])';
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"]), summary, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls]';
 
 /** Actually tabbable right now: positive/zero tabIndex, not hidden, not inert. */
 function isTabbable(el: HTMLElement): boolean {
-  if (el.tabIndex < 0) return false;
+  // `summary`, `contenteditable` (unless "false") and media with `controls` are
+  // tabbable by nature even though some engines report a default tabIndex of -1 for
+  // them (jsdom does): admit those unless an explicit `tabindex` says otherwise.
+  const contentEditableAttr = el.getAttribute('contenteditable');
+  const naturallyTabbable =
+    el.tagName === 'SUMMARY'
+    || ((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))
+    || (contentEditableAttr !== null && contentEditableAttr.toLowerCase() !== 'false');
+  if (el.tabIndex < 0 && !(naturallyTabbable && !el.hasAttribute('tabindex'))) return false;
   // The `[tabindex]` selector branch would otherwise admit disabled controls
   // (e.g. a disabled button carrying a tabindex).
   if ((el as HTMLButtonElement).disabled || el.hasAttribute('disabled')) return false;
@@ -30,9 +38,19 @@ function isTabbable(el: HTMLElement): boolean {
     // (or hidden visibility) ancestor hiding it.
     try {
       let node: HTMLElement | null = el;
+      // `display: none` on any ancestor hides the whole subtree, but `visibility` is
+      // overridable: the nearest ancestor-or-self that *specifies* a visibility wins,
+      // so a descendant explicitly `visibility: visible` inside a hidden ancestor is
+      // shown — only the first specified visibility (walking up from the element)
+      // decides, and a hidden/collapse there hides the element.
+      let visibilityDecided = false;
       while (node) {
         const style = window.getComputedStyle(node);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+        if (style.display === 'none') return false;
+        if (!visibilityDecided && style.visibility) {
+          if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+          visibilityDecided = true;
+        }
         node = node.parentElement;
       }
     } catch { /* keep the element */ }
@@ -84,7 +102,7 @@ export function useModalFocus(
         (event.shiftKey ? items[items.length - 1] : items[0])?.focus();
         return;
       }
-      if (items.length === 0) return;
+      if (items.length === 0) { event.preventDefault(); return; }
       // Focus inside the dialog but not on a tabbable item (the dialog container
       // itself, a `tabindex="-1"` element, a control that just stopped being
       // tabbable): contain it based on the element's position — the next tabbable

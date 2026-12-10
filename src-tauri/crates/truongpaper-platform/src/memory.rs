@@ -203,22 +203,40 @@ fn enumerate_process_parents() -> anyhow::Result<Vec<(u32, u32)>> {
     Ok(out)
 }
 
+/// Current system time as a FILETIME-style 100ns count (same clock/epoch as
+/// process creation times, so the two are directly comparable).
+#[cfg(target_os = "windows")]
+fn system_filetime_100ns() -> u64 {
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    // SAFETY: wrapper returns the time by value; no pointers involved.
+    let ft = unsafe { GetSystemTimeAsFileTime() };
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
 /// Snapshot entries for the descendants of `root` only, with each entry's
-/// creation identity captured *during* a ToolHelp enumeration pass.
+/// creation identity captured during a ToolHelp enumeration pass.
 ///
 /// Identity capture is deliberately two-pass and descendant-scoped:
 /// 1. a first pass collects the `(pid, parent)` tree (no opens) and the
 ///    descendant set is computed from it — filtering first means the capture
 ///    pass opens only descendants (a handful of pids), not every process on
 ///    the system on every polling tick;
-/// 2. a second pass re-enumerates and, for descendant entries only, opens the
-///    pid *while its snapshot entry is current* to read its creation time
-///    (0 when unavailable, e.g. a protected process). Capturing there —
-///    rather than reopening pids later from a stored snapshot — keeps the
-///    capture as close to the snapshot entry as possible, so a pid recycled
-///    between snapshot and verification is caught by the caller comparing
-///    creation times instead of verifying a reopened handle against an
-///    identity captured from that same (recycled) process.
+/// 2. a second pass re-enumerates, capturing creation times in-loop for
+///    pass-1 descendants. The descendant sets of BOTH passes are then
+///    unioned: freezing pass 1's set alone missed descendants created
+///    between the passes. Pass-2-only descendants get their creation time
+///    after the loop, verified against the snapshot timestamp (below).
+///
+/// Recycle guard: the ToolHelp snapshot is a frozen point-in-time list, so
+/// every pid in it was created no later than the snapshot moment. The
+/// snapshot timestamp is taken immediately after creating that snapshot;
+/// a captured creation time *after* it means the pid exited and was
+/// recycled between the snapshot entry and our open (the opened process is
+/// a different process than the snapshotted one) — such entries are
+/// skipped entirely instead of self-verifying against the recycled
+/// process's own creation time. (Opening every pid during enumeration to
+/// close the window further would tax every polling tick; the timestamp
+/// check was accepted instead.)
 #[cfg(target_os = "windows")]
 fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
     use windows::Win32::Foundation::CloseHandle;
@@ -228,18 +246,20 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
     };
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    let parents = enumerate_process_parents()?;
-    let descendants: std::collections::HashSet<u32> =
-        descendant_pids(&parents, root).into_iter().collect();
-    if descendants.is_empty() {
-        return Ok(Vec::new());
-    }
+    let parents1 = enumerate_process_parents()?;
+    let descendants1: std::collections::HashSet<u32> =
+        descendant_pids(&parents1, root).into_iter().collect();
 
-    let mut out = Vec::new();
+    let mut parents2: Vec<(u32, u32)> = Vec::new();
+    // Creation times captured in-loop for pass-1 descendants (0 = unreadable).
+    let mut captured: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut snapshot_100ns: u64 = 0;
     // SAFETY: snapshot handle closed below; the entry carries its own size.
     unsafe {
         use windows::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES};
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+        // Frozen-list moment: every pid in this snapshot was created by now.
+        snapshot_100ns = system_filetime_100ns();
         let mut e = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
@@ -248,10 +268,12 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
         let mut failure: Option<windows::core::Error> = None;
         if first.is_ok() {
             loop {
-                if descendants.contains(&e.th32ProcessID) {
+                parents2.push((e.th32ProcessID, e.th32ParentProcessID));
+                if descendants1.contains(&e.th32ProcessID) {
                     // Capture the creation time now, while this snapshot entry
                     // is current (0 = unreadable; the caller then skips the
-                    // identity check explicitly for this entry).
+                    // identity check explicitly for this entry). The timestamp
+                    // guard below rejects a pid recycled in this very window.
                     let created_100ns = match OpenProcess(
                         PROCESS_QUERY_LIMITED_INFORMATION,
                         false,
@@ -264,11 +286,7 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
                         }
                         Err(_) => 0,
                     };
-                    out.push(ProcessSnapshotEntry {
-                        pid: e.th32ProcessID,
-                        parent_pid: e.th32ParentProcessID,
-                        created_100ns,
-                    });
+                    captured.insert(e.th32ProcessID, created_100ns);
                 }
                 match Process32NextW(snap, &mut e) {
                     Ok(()) => {}
@@ -287,6 +305,44 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
             return Err(err.into());
         }
         first?;
+    }
+
+    // Union of both passes' descendant sets (pass-2 entries are the ones
+    // emitted; a pass-1 descendant gone by pass 2 has exited).
+    let mut descendants: std::collections::HashSet<u32> =
+        descendant_pids(&parents2, root).into_iter().collect();
+    descendants.extend(descendants1.iter().copied());
+
+    let mut out = Vec::new();
+    for &(pid, parent_pid) in &parents2 {
+        if !descendants.contains(&pid) {
+            continue;
+        }
+        let created_100ns = match captured.get(&pid) {
+            Some(&created) => created,
+            None => {
+                // Pass-2-only descendant: capture now, verified against the
+                // snapshot timestamp below (creation after the snapshot =
+                // a recycled pid, not the snapshotted process).
+                match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    Ok(h) => {
+                        // SAFETY: `h` is a live handle closed below.
+                        let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
+                        let _ = CloseHandle(h);
+                        created
+                    }
+                    Err(_) => 0,
+                }
+            }
+        };
+        if snapshot_100ns != 0 && created_100ns != 0 && created_100ns > snapshot_100ns {
+            continue;
+        }
+        out.push(ProcessSnapshotEntry {
+            pid,
+            parent_pid,
+            created_100ns,
+        });
     }
     Ok(out)
 }

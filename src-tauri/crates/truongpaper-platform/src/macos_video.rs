@@ -726,19 +726,28 @@ impl MacVideoDecoder {
 
     /// Sets the playback rate (clamped to `0.1..=2.0`). Applied immediately while playing.
     ///
-    /// Rust-side state is only updated when the main-queue message actually ran
-    /// (or, while paused, when no message is needed): a dropped `on_main` dispatch
-    /// must not leave `rate()`/the loop-observer rate claiming a value the player
-    /// never received — the next sync retries against the true state.
-    pub fn set_rate(&mut self, rate: f32) {
+    /// The desired rate is stored in Rust-side state (and the loop-observer
+    /// shared cell) *before* dispatching, so a loop-seek completion already
+    /// queued on the main queue re-asserts the new rate rather than the old
+    /// one. If the main-queue dispatch times out (work dropped unrun) the
+    /// previous state is restored, so `rate()`/the shared cell never claim a
+    /// value the player never received — the next sync retries against the
+    /// true state. Returns whether the rate is in effect (always `true`
+    /// while paused, where no message is needed).
+    pub fn set_rate(&mut self, rate: f32) -> bool {
         let rate = clamp_video_rate(rate);
         if self.paused {
             // Only a playing decoder advertises a rate to the loop observer; while
             // paused the shared rate stays zeroed so a loop seek cannot resume it
             // (`play` re-stores the remembered rate).
             self.rate = rate;
-            return;
+            return true;
         }
+        let prev_rate = self.rate;
+        let prev_shared = self.shared_rate.load(std::sync::atomic::Ordering::Relaxed);
+        self.rate = rate;
+        self.shared_rate
+            .store(rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let player = SendRetained(self.player.clone());
         let applied = on_main(move || {
             let player = player.into_inner();
@@ -749,13 +758,19 @@ impl MacVideoDecoder {
         })
         .is_some();
         if applied {
-            self.rate = rate;
+            true
+        } else {
+            self.rate = prev_rate;
             self.shared_rate
-                .store(rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                .store(prev_shared, std::sync::atomic::Ordering::Relaxed);
+            false
         }
     }
 
-    pub fn set_volume(&mut self, volume: f32) {
+    /// Sets the volume (clamped to `0..=1`); returns whether the main-queue
+    /// message actually ran (on a timeout the previous volume is kept, so
+    /// the next sync retries).
+    pub fn set_volume(&mut self, volume: f32) -> bool {
         let volume = clamp_video_volume(volume);
         let player = SendRetained(self.player.clone());
         let applied = on_main(move || {
@@ -769,9 +784,11 @@ impl MacVideoDecoder {
         if applied {
             self.volume = volume;
         }
+        applied
     }
 
-    pub fn set_muted(&mut self, muted: bool) {
+    /// Sets mute state; returns whether the main-queue message actually ran.
+    pub fn set_muted(&mut self, muted: bool) -> bool {
         let player = SendRetained(self.player.clone());
         let applied = on_main(move || {
             let player = player.into_inner();
@@ -784,9 +801,13 @@ impl MacVideoDecoder {
         if applied {
             self.muted = muted;
         }
+        applied
     }
 
-    pub fn play(&mut self) {
+    /// Starts playback at the remembered rate; returns whether the
+    /// main-queue message actually ran (on timeout the decoder stays paused
+    /// and the shared rate stays zeroed, for the next sync to retry).
+    pub fn play(&mut self) -> bool {
         let player = SendRetained(self.player.clone());
         let rate = self.rate;
         let applied = on_main(move || {
@@ -802,14 +823,21 @@ impl MacVideoDecoder {
             self.shared_rate
                 .store(rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
         }
+        applied
     }
 
-    pub fn pause(&mut self) {
+    /// Pauses playback; returns whether the main-queue message actually ran.
+    pub fn pause(&mut self) -> bool {
         // Zero the shared rate BEFORE dispatching the pause: a loop-seek
         // completion already queued on the main queue reads this cell when it
         // runs, and must see 0 (not re-assert the old rate after the pause
         // lands). Zeroing only after `on_main` returns left that window open.
         // (`play`/`set_rate` while playing store the rate again.)
+        // On timeout the dispatch was dropped unrun, so the player is still
+        // playing: restore the previous shared rate — leaving it zeroed
+        // would make the loop observer stop re-asserting the rate at the
+        // loop seam while `is_paused()` still (correctly) reports playing.
+        let prev_shared = self.shared_rate.load(std::sync::atomic::Ordering::Relaxed);
         self.shared_rate
             .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
         let player = SendRetained(self.player.clone());
@@ -823,7 +851,11 @@ impl MacVideoDecoder {
         .is_some();
         if applied {
             self.paused = true;
+        } else {
+            self.shared_rate
+                .store(prev_shared, std::sync::atomic::Ordering::Relaxed);
         }
+        applied
     }
 
     pub fn is_paused(&self) -> bool {
@@ -944,17 +976,56 @@ impl Drop for MacVideoDecoder {
             "macOS video decoder cleanup timed out on the main queue; \
              detaching a thread to finish observer removal"
         );
-        let player = SendRetained(self.player.clone());
-        let item = SendRetained(self.item.clone());
-        let output = SendRetained(self.output.clone());
-        let token = token_clone();
-        let spawned = std::thread::Builder::new()
-            .name("truongpaper-mac-video-cleanup".into())
-            .spawn(move || {
-                let _ = run_cleanup_on_main(player, item, output, token, None);
-            });
-        if let Err(err) = spawned {
-            tracing::warn!("could not spawn detached video cleanup thread: {err}");
+        // Bounded spawn retries (fresh clones per attempt: a failed spawn
+        // drops its closure). Giving up here would leak the observer — its
+        // block keeps the player alive and could still fire a loop seek.
+        let mut spawned_ok = false;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let player = SendRetained(self.player.clone());
+            let item = SendRetained(self.item.clone());
+            let output = SendRetained(self.output.clone());
+            let token = token_clone();
+            match std::thread::Builder::new()
+                .name("truongpaper-mac-video-cleanup".into())
+                .spawn(move || {
+                    let _ = run_cleanup_on_main(player, item, output, token, None);
+                }) {
+                Ok(_handle) => {
+                    spawned_ok = true;
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "could not spawn detached video cleanup thread \
+                         (attempt {}): {err}",
+                        attempt + 1
+                    );
+                }
+            }
+        }
+        if !spawned_ok {
+            // Last resort: block inline on a longer budget rather than leak
+            // the observer. The main queue may still service it (the usual
+            // reason the 2s attempt failed is a temporarily busy queue).
+            tracing::warn!(
+                "detached video cleanup thread unavailable; \
+                 blocking inline for observer removal"
+            );
+            if !run_cleanup_on_main(
+                SendRetained(self.player.clone()),
+                SendRetained(self.item.clone()),
+                SendRetained(self.output.clone()),
+                token_clone(),
+                Some(Duration::from_secs(10)),
+            ) {
+                tracing::warn!(
+                    "macOS video decoder cleanup still timed out; \
+                     loop observer may leak"
+                );
+            }
         }
     }
 }

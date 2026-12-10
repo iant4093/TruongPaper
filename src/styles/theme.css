@@ -429,6 +429,9 @@ input.button { cursor: text; }
    being clipped below the fixed-height shell. */
 #tray-root { display: flex; flex-direction: column; }
 #tray-root .status-banner-slot { position: static; width: auto; flex-shrink: 0; margin: 0 10px 8px; }
+/* The shell is height:480px inline; as a flex item it must be able to give the
+   banner's slice back instead of pushing it below the popover's clipped edge. */
+#tray-root .tray-shell { flex: 1 1 auto; min-height: 0; }
 
 
 /* Shared text and number fields. */

@@ -32,6 +32,12 @@ export const ToggleRow: React.FC<{ label: string; description?: string; checked:
   const inputRef = useRef<HTMLInputElement>(null);
   const hadFocusRef = useRef(false);
   const wasDisabledRef = useRef(disabled);
+  // Set during render when disabled, i.e. BEFORE the commit applies the
+  // attribute: Blink/WebKit fire a synchronous blur (relatedTarget null) at
+  // that moment, and the handler below must not treat losing focus to our own
+  // disable as the user leaving — hadFocus survives until re-enable.
+  const disablingRef = useRef(false);
+  disablingRef.current = disabled;
   // Native `disabled` drops focus to <body> while a save is in flight; when the control
   // is re-enabled, give focus back to the toggle the user was on.
   useEffect(() => {
@@ -46,7 +52,10 @@ export const ToggleRow: React.FC<{ label: string; description?: string; checked:
       <span>{label}{description && <div className="toggle-description">{description}</div>}</span>
       <input ref={inputRef} className="toggle-switch" type="checkbox" checked={checked} disabled={disabled}
         onFocus={() => { hadFocusRef.current = true; }}
-        onBlur={(e) => { if (!e.currentTarget.parentElement?.contains(e.relatedTarget as Node)) hadFocusRef.current = false; }}
+        onBlur={(e) => {
+          if (disablingRef.current) return;
+          if (!e.currentTarget.parentElement?.contains(e.relatedTarget as Node)) hadFocusRef.current = false;
+        }}
         onChange={(e) => onChange(e.target.checked)} />
     </label>
   );
@@ -55,6 +64,11 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
   const containerRef = useRef<HTMLDivElement>(null);
   const pendingRefocusRef = useRef<string | null>(null);
   const wasDisabledRef = useRef(disabled);
+  // As in ToggleRow: set during render (before the disabling commit), so the
+  // synchronous relatedTarget-null blur our own disable causes does not clear
+  // the pending refocus before re-enable.
+  const disablingRef = useRef(false);
+  disablingRef.current = disabled;
   useEffect(() => {
     const wasDisabled = wasDisabledRef.current;
     wasDisabledRef.current = disabled;
@@ -74,6 +88,7 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
         pendingRefocusRef.current = target.dataset?.segmentValue ?? null;
       }}
       onBlurCapture={(e) => {
+        if (disablingRef.current) return;
         if (!containerRef.current?.contains(e.relatedTarget as Node)) pendingRefocusRef.current = null;
       }}>
       {options.map(([key, optionLabel]) => (

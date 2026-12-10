@@ -135,6 +135,7 @@ impl ParticleSystemInstance {
         inst.draw_scale = sane_draw_scale(parent_scale * spec.scale.x, parent_scale);
         inst.overrides = self.overrides;
         inst.budget = self.budget.clone();
+        inst.prewarm_budget = self.prewarm_budget.clone();
         if burst {
             inst.emit_until = Some(BURST_SECS);
         } else {
@@ -178,6 +179,17 @@ impl ParticleSystemInstance {
                         let prev = first.inst.anchor;
                         first.inst.anchor =
                             finite_or_per_component(self.anchor + spec.origin, prev);
+                    }
+                    // Orphan/expired parent chain: when this system was orphaned
+                    // (its followed particle died) or its emission window ended,
+                    // a static child kept emitting (and respawning its own static
+                    // grandchildren) forever, because nothing ever cleared it.
+                    // Propagate the stop down the chain.
+                    if !self.emitting {
+                        for ci in &mut g.instances {
+                            ci.orphan = true;
+                            ci.inst.emitting = false;
+                        }
                     }
                 }
                 ParticleChildKind::EventFollow => {
@@ -312,6 +324,11 @@ impl ParticleSystemInstance {
             let half_size = half_size.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
             let base = geo.vertices.len() as u16;
             let pos = self.abs_position(p).to_array();
+            // Anchor+position overflowed to inf/NaN (huge anchors): drop the
+            // particle instead of emitting poisoned vertices.
+            if !pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
             // Sprite sheets play through their frames `sequencemultiplier` times per lifetime.
             let frame = sheet.map(|s| {

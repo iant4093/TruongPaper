@@ -136,12 +136,28 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     return ref.current?.querySelector<HTMLElement>(`[data-grid-key="${escaped}"] [data-grid-select]`) ?? null;
   };
 
+  // A pending jump: the only assignments that must not also clear a no-scroller
+  // jump target are the no-scroller branches, which set jumpTopRef right after.
+  const setPendingFocus = (key: string) => { pendingFocus.current = key; jumpTopRef.current = null; };
+  const focusIsSelectTile = () => {
+    const active = document.activeElement;
+    return active instanceof HTMLElement && !!active.closest?.('[data-grid-select]') && !!ref.current?.contains(active);
+  };
+
   // After a keyboard jump into an unrendered row, focus the tile once it exists.
   useEffect(() => {
     const wanted = pendingFocus.current;
     if (wanted === null) return;
     const target = tileForKey(wanted);
-    if (target) { clearPendingFocus(); target.focus(); return; }
+    if (target) {
+      // Recheck current focus before applying: if the user has since moved
+      // focus to a real control outside the select tiles (search, a star/Apply
+      // button, anywhere not lost to <body>), the pending jump has expired —
+      // expire it instead of stealing focus back.
+      const active = document.activeElement;
+      if (active !== document.body && !focusIsSelectTile()) { clearPendingFocus(); return; }
+      clearPendingFocus(); target.focus(); return;
+    }
     // The wanted tile was filtered out of the list: forget it instead of pending forever.
     if (!items.some((item) => getKey(item) === wanted)) clearPendingFocus();
     // tileForKey reads the live DOM; re-check whenever the rendered window changes.
@@ -162,9 +178,12 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     prevRowHeightRef.current = rowHeight;
     if (!rewindowed || !focusKey || !hadFocusInGridRef.current) return;
     const activeEl = document.activeElement;
-    const inGrid = activeEl instanceof Node && !!ref.current?.contains(activeEl);
+    // focusKey ownership counts only while focus is on a select tile (or lost
+    // to <body>): a non-select control inside the grid (star, Apply) owns
+    // focus and must not be overridden by the stale roving key.
+    const inGrid = focusIsSelectTile();
     if (activeEl !== document.body && !inGrid) return;
-    pendingFocus.current = focusKey;
+    setPendingFocus(focusKey);
     // If the tile is not currently rendered, move the window/scroller to its row
     // so the pending-focus effect can find it (mirrors move()'s jump path).
     if (!tileForKey(focusKey) && windowed) {
@@ -193,7 +212,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     setFocusKey(key);
     const target = tileForKey(key);
     if (target) { clearPendingFocus(); target.focus(); target.scrollIntoView?.({ block: 'nearest' }); return; }
-    pendingFocus.current = key;
+    setPendingFocus(key);
     const node = ref.current;
     const scroller = scrollParent(node);
     if (node && scroller && windowed) {
@@ -245,10 +264,18 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
         }
       }}
       onBlurCapture={(event) => {
-        // Focus moving to a specific control outside the grid ends recovery rights;
-        // focus lost to <body> (tile unmounted) keeps them so recovery can reclaim it.
+        // Focus moving to a specific control outside the grid ends recovery rights.
+        // Focus lost to <body> with no related target (clicking a non-focusable
+        // area outside, or the window losing focus) also ends them: a later
+        // rewindow must not reclaim focus the user deliberately abandoned. (A
+        // tile unmounting mid-rewindow drops focus without a blur capture on
+        // this subtree, so recovery there is unaffected.)
         const next = event.relatedTarget as Node | null;
-        if (next && ref.current && !ref.current.contains(next)) hadFocusInGridRef.current = false;
+        if (next) {
+          if (ref.current && !ref.current.contains(next)) hadFocusInGridRef.current = false;
+        } else if (document.activeElement === document.body) {
+          hadFocusInGridRef.current = false;
+        }
       }}>
       {visible.map((item, i) => (
         <div key={getKey(item)} data-grid-index={start + i} data-grid-key={getKey(item)} style={{ display: 'contents' }}>

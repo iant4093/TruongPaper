@@ -4,10 +4,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Set once an updater shutdown begins (`runtime_shutdown_for_update` /
 /// `restart_app_after_update`) and never cleared: from that moment the install window is
-/// open and nothing may respawn wallpaper hosts or re-register hotkeys. Checked by
-/// `settings_update` (hotkey registration) and `monitor_apply_wallpaper` here in
-/// `commands/**`; the scheduler/controls internal paths must check it too (they have
-/// their own stopped-state handling — see `crate::scheduler::stop`).
+/// open and nothing may respawn wallpaper hosts or re-register hotkeys. Checked at
+/// command entries (`monitor_apply_wallpaper`, the photo commands, `playlist_delete`,
+/// `settings_update` hotkey registration) and, for applies already in flight, at the
+/// spawn points in `commands::monitor` (`activate` — including the WebView show
+/// callback — and the Application process spawn). The scheduler/controls internal
+/// paths must check it too (they have their own stopped-state handling — see
+/// `crate::scheduler::stop`).
 pub(crate) static UPDATER_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Whether an updater shutdown has been requested (see [`UPDATER_SHUTDOWN_REQUESTED`]).
@@ -37,34 +40,36 @@ fn begin_updater_shutdown(state: &crate::AppState) {
     state.steam.begin_updater_shutdown();
 }
 
-/// Waits (bounded) until the host goes quiet: no epoch change for several consecutive
-/// polls, meaning no in-flight apply/scheduler plan installed a runtime in the last
-/// polls. The scheduler exposes no in-flight/drain count (`stop()` only prevents *new*
-/// plans and makes a running tick re-check between stages), so this bounded
-/// quiesce-on-epoch poll is the drain: an apply already executing may still finish
-/// during the wait, and the host shutdown that follows is the hard stop. The bound
-/// keeps a busy host (presentations bumping the epoch) from delaying the update
-/// forever — after it, shutdown proceeds and logs.
+/// Waits (bounded) until the host goes quiet: no epoch change for a full quiet
+/// window, meaning no in-flight apply/scheduler plan installed a runtime recently.
+/// The host exposes no in-flight apply count (`epoch()` is all there is), so this
+/// epoch-quiet poll is the drain — extended past a bare few polls: the quiet window
+/// must elapse *after the last observed epoch advance*, and every advance pushes
+/// the window out (bounded by a hard overall cap, after which shutdown proceeds
+/// and logs). An apply still in flight past this wait (e.g. hashing an Application
+/// executable, which bumps no epoch) is stopped at the spawn-point gates in
+/// `commands::monitor` (`activate`, the Application spawn) instead of installing
+/// a runtime into the install window; the host shutdown that follows is the hard
+/// stop for anything already installed.
 async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost) {
     const POLL: std::time::Duration = std::time::Duration::from_millis(100);
-    const QUIET_POLLS: u32 = 3;
-    const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-    let deadline = std::time::Instant::now() + MAX_WAIT;
+    const QUIET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+    const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    let started = std::time::Instant::now();
     let mut seen = host.epoch();
-    let mut quiet = 0u32;
+    let mut last_advance = started;
     loop {
         tokio::time::sleep(POLL).await;
         let now = host.epoch();
-        if now == seen {
-            quiet += 1;
-            if quiet >= QUIET_POLLS {
-                break;
-            }
-        } else {
+        let t = std::time::Instant::now();
+        if now != seen {
             seen = now;
-            quiet = 0;
+            last_advance = t;
         }
-        if std::time::Instant::now() >= deadline {
+        if t.duration_since(last_advance) >= QUIET_WINDOW {
+            break;
+        }
+        if t.duration_since(started) >= MAX_WAIT {
             tracing::warn!(
                 "runtime_shutdown_for_update: host still active after {MAX_WAIT:?}; \
                  proceeding with shutdown anyway"

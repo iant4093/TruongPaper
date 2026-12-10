@@ -15,7 +15,7 @@
 //    code page is identical. So on macOS the packaged copy must instead
 //    (1) match the pinned source byte-for-byte outside its signature —
 //    `machoCodeHash` below hashes the whole image with the signature blob
-//    truncated (its entitlements blobs still contribute, see below) and the
+//    truncated at LC_CODE_SIGNATURE (entitlements excluded — see below) and the
 //    fields codesign must rewrite (the LC_CODE_SIGNATURE load command and
 //    the __LINKEDIT segment sizing) zeroed — but only after those fields
 //    are validated against the image's own segment layout (page congruence,
@@ -101,8 +101,11 @@ if (sourceDigest !== pin.exeSha256) {
 
 /**
  * SHA-256 of a thin 64-bit Mach-O image with everything `codesign` rewrites
- * when re-signing removed: the signature blob is truncated (except its
- * entitlements blobs, which still contribute to the hash), the
+ * when re-signing removed: the signature blob is truncated whole (its
+ * entitlements blobs are NOT hashed — the pinned source is signed without
+ * entitlements while Tauri re-signs sidecars with the app's
+ * Entitlements.plist, so binding them would fail every legitimate release;
+ * the SuperBlob structure is still bounds-validated below), the
  * LC_CODE_SIGNATURE payload and the __LINKEDIT segment_command_64 sizing
  * fields (vmaddr/vmsize/fileoff/filesize) are zeroed, and any
  * LC_DYLIB_CODE_SIGN_DRS blob is zeroed. Two images that differ only by an
@@ -131,7 +134,7 @@ function machoThinHash(bytes) {
   let signature = null;
   /** @type {{ name: string, vmaddr: number, vmsize: number, fileoff: number, filesize: number } | null} */
   let linkedit = null;
-  /** @type {Array<{ name: string, fileoff: number, filesize: number }>} */
+  /** @type {Array<{ name: string, vmaddr: number, vmsize: number, fileoff: number, filesize: number }>} */
   const segments = [];
   // File ranges that must live inside __LINKEDIT (symtab, dyld info, ...):
   // codesign preserves them when it re-signs, so a tampered offset that the
@@ -246,6 +249,23 @@ function machoThinHash(bytes) {
       fail(`segments ${prev.name} and ${seg.name} overlap in the file (${seg.name} starts at ${seg.fileoff}, ${prev.name} ends at ${prev.fileoff + prev.filesize})`);
     }
   }
+  // Nor may their VM ranges overlap: __LINKEDIT's vmaddr/vmsize are among the
+  // fields zeroed below, so a tampered __LINKEDIT vmaddr/vmsize that moved
+  // its VM range on top of another segment (the signature lives in
+  // __LINKEDIT, so this also covers "into the signature's segment") would be
+  // hidden by the zeroing unless the ranges are validated here on each image.
+  // Zero-vmsize segments occupy no VM bytes. (PAGEZERO is a real VM range
+  // ending exactly where __TEXT begins in a well-formed image.)
+  const vmSegments = segments
+    .filter((seg) => seg.vmsize > 0)
+    .sort((a, b) => a.vmaddr - b.vmaddr);
+  for (let i = 1; i < vmSegments.length; i += 1) {
+    const prev = vmSegments[i - 1];
+    const seg = vmSegments[i];
+    if (seg.vmaddr < prev.vmaddr + prev.vmsize) {
+      fail(`segments ${prev.name} and ${seg.name} overlap in VM space (${seg.name} vmaddr ${seg.vmaddr}, ${prev.name} vmaddr+vmsize ${prev.vmaddr + prev.vmsize})`);
+    }
+  }
   // Every symtab/dyld-info/linkedit-data range must lie inside __LINKEDIT.
   for (const range of linkeditRanges) {
     if (!linkedit) {
@@ -258,9 +278,15 @@ function machoThinHash(bytes) {
     if (signature.off + signature.size !== bytes.length) {
       fail(`signature ends at ${signature.off + signature.size}, file is ${bytes.length} bytes (trailing data?)`);
     }
-    // The entitlements stay bound to the pinned source: truncating the
-    // signature must not let a re-signed copy swap them unnoticed.
-    return sha256Bytes(Buffer.concat([copy.subarray(0, signature.off), ...signatureEntitlementBlobs(bytes, signature, fail)]));
+    // Entitlements are deliberately excluded from the hash: the pinned
+    // source carries none, but Tauri signs sidecars with the app's
+    // Entitlements.plist (allow-jit for the .NET JIT), so binding them
+    // would reject every legitimate signed build. The SuperBlob is still
+    // structurally validated (fail closed on malformed offsets/sizes);
+    // code bytes remain bound by the truncated hash, and entitlements are
+    // applied by our own trusted signing pipeline, not attacker input.
+    signatureEntitlementBlobs(bytes, signature, fail);
+    return sha256Bytes(copy.subarray(0, signature.off));
   }
   return sha256Bytes(copy);
 }

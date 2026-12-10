@@ -284,6 +284,14 @@ impl Timeline {
     pub fn pause(&self) {
         let mut s = self.play_state.get();
         s.stateful = true;
+        // Already paused (an earlier `pause()`, a `set_frame()`, or a
+        // start-paused timeline): the shown frame is the recorded frozen one.
+        // Recomputing it from the wall clock (the TimeOfDay branch below) would
+        // jump the held frame to *now* instead of holding what is on screen.
+        if !s.playing {
+            self.play_state.set(s);
+            return;
+        }
         s.playing = false;
         if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0 {
             // TimeOfDay frames derive from the wall clock, not the elapsed offset:

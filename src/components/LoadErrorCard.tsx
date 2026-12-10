@@ -19,7 +19,9 @@ export const LoadErrorCard: React.FC<{
   // Either action can unmount this card (a successful retry, or a dismiss): focus must
   // not fall to <body>. Rescue runs once the action has settled — for a retry that
   // means waiting out the in-flight retry (its button is disabled, so focus is
-  // already on <body>) instead of firing mid-flight. When this card is gone, focus
+  // already on <body>) instead of firing mid-flight. The rescue is skipped
+  // entirely while the retry is in flight; on settle-failure (card still here)
+  // focus lands on this card's heading, and when the card is gone it lands on
   // the NEXT card after it (captured index), not the first card on the page.
   const act = (fn: () => void, isRetry = false) => () => {
     const root = rootRef.current;
@@ -32,10 +34,15 @@ export const LoadErrorCard: React.FC<{
     let frames = 0;
     const check = () => {
       const connected = !!root?.isConnected;
-      if (isRetry && connected) {
+      if (isRetry) {
         if (retryingRef.current) sawRetrying = true;
-        // Still in flight (or the retrying render has not landed yet): defer.
-        if (retryingRef.current || (!sawRetrying && frames < 30)) {
+        // In flight (or the retrying render has not landed yet): skip rescue and
+        // defer. While connected, retryingRef is live and settles to false; once
+        // disconnected it freezes at its last value, so cap that grace period
+        // (frames ≈ 3s) instead of deferring forever after a success unmount.
+        const inFlight = retryingRef.current || (!sawRetrying && frames < 30);
+        const disconnectedGrace = !connected && sawRetrying && frames < 180;
+        if ((connected && inFlight) || disconnectedGrace) {
           frames += 1;
           requestAnimationFrame(check);
           return;
@@ -43,8 +50,8 @@ export const LoadErrorCard: React.FC<{
       }
       if (document.activeElement !== document.body) return;
       if (connected && root) {
-        // Retry settled with the card still here (it failed): back to its own button.
-        root.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
+        // Retry settled with the card still here (it failed): land on its heading.
+        root.querySelector<HTMLElement>('[data-load-error-title]')?.focus();
         return;
       }
       const headings = [...document.querySelectorAll<HTMLElement>(headingSel)];

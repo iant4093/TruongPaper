@@ -14,9 +14,10 @@ const run = (fn: (w: AppWindow) => Promise<unknown>) => () => {
 };
 
 /** Close = hide only when the tray can bring Studio back; otherwise quit for real
-    (a tray-less Linux setup would strand a windowless process after hide()). */
+    (a tray-less Linux setup would strand a windowless process after hide()).
+    A failed query also closes: hide is only sound when reopenability is confirmed. */
 const closeStudio = async (w: AppWindow) => {
-  const reopenable = await invoke<boolean>('tray_is_reopenable').catch(() => true);
+  const reopenable = await invoke<boolean>('tray_is_reopenable').catch(() => false);
   if (reopenable) await w.hide();
   else await w.close();
 };

@@ -23,6 +23,7 @@ export function Dropdown<T extends string | number>({
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [position, setPosition] = useState<CSSProperties>({});
+  const positionRef = useRef<CSSProperties>({});
   const selected = options.findIndex(([key]) => key === value);
 
   const choose = (index: number) => {
@@ -43,12 +44,14 @@ export function Dropdown<T extends string | number>({
       const above = rect.top - inset - gap;
       const upwards = below < Math.min(options.length * 34 + 12, 240) && above > below;
       const width = Math.min(window.innerWidth - 2 * inset, Math.max(148, rect.width));
-      setPosition({
+      const nextPosition: CSSProperties = {
         left: Math.max(inset, Math.min(rect.left, window.innerWidth - width - inset)),
         width,
         maxHeight: Math.max(0, Math.min(256, upwards ? above : below)),
         ...(upwards ? { bottom: window.innerHeight - rect.top + gap } : { top: rect.bottom + gap }),
-      });
+      };
+      positionRef.current = nextPosition;
+      setPosition(nextPosition);
     };
     place();
     // Scroll events can fire many times a frame; place once per frame.
@@ -80,13 +83,12 @@ export function Dropdown<T extends string | number>({
   // Scroll the active option into view when the menu opens or the active index
   // changes. Depend only on open/active (the recreated position object must not
   // retrigger this on every placement pass and fight the scroll): the current
-  // position is read from state inside the effect when it runs.
+  // position is read through the ref, never a stale state closure.
   useLayoutEffect(() => {
     if (open) {
-      void position;
+      void positionRef.current;
       menu.current?.children[active]?.scrollIntoView?.({ block: 'nearest' });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, open]);
 
   // Escape at window capture, like the context menu: a modal's document-capture handler
@@ -98,6 +100,9 @@ export function Dropdown<T extends string | number>({
       if (event.key !== 'Escape') return;
       event.preventDefault();
       event.stopPropagation();
+      // Same-node (window capture) listeners below us must not also close:
+      // stopImmediatePropagation makes one Escape close only the top layer.
+      event.stopImmediatePropagation();
       setOpen(false);
     };
     window.addEventListener('keydown', onKey, true);
@@ -193,6 +198,7 @@ export function Dropdown<T extends string | number>({
               aria-selected={key === value}
               className={index === active ? 'is-highlighted' : undefined}
               onMouseDown={(event) => event.preventDefault()}
+              onMouseEnter={() => { if (!disabled) setActive(index); }}
               onClick={() => choose(index)}
             >
               <span>{text}</span>

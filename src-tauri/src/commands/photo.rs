@@ -513,13 +513,32 @@ fn photo_assigned_elsewhere(
     .map_err(e)
 }
 
+/// The runtime a photo install on `monitor_id` replaced, read from the entry the install
+/// actually lands on (the routed span source in span mode, not necessarily the target's
+/// own entry — restoring the target entry's stale runtime onto the source would clobber
+/// the source's previous photo with the wrong one).
+fn routed_previous_runtime(
+    app: &AppHandle,
+    monitor_id: &str,
+) -> Option<crate::host::MonitorRuntime> {
+    let state = app.try_state::<AppState>()?;
+    let routed = state.host.route_apply(monitor_id, true);
+    state
+        .host
+        .monitor(&routed)
+        .or_else(|| state.host.monitor(monitor_id))
+}
+
 /// Undoes a photo just installed by `show_prepared` when the post-show recheck found it
 /// ineligible: clears the runtime this call installed (restoring the previous photo when
 /// there was one) so an ineligible photo is not left on screen while the caller reports
-/// failure/retry. A previous Web/Video/Application runtime is *not* resurrected — its
-/// window/process was torn down by the install — so that case re-clears to an empty photo
-/// display instead. No-op when the monitor no longer shows the installed photo (a newer
-/// apply replaced it meanwhile).
+/// failure/retry. The previous runtime *kind* is restored where there was one: a previous
+/// photo comes back as that photo, a previous scene as its descriptor, and a previous
+/// Web/Video/Application as its runtime entry (its window/process was torn down by the
+/// install and is not revived, but the monitor is not misclassified as an empty photo
+/// display invisible to recovery either). `Photo { path: None }` is only installed when
+/// the previous runtime was a photo or none. No-op when the monitor no longer shows the
+/// installed photo (a newer apply replaced it meanwhile).
 fn unshow_photo(
     app: &AppHandle,
     monitor_id: &str,
@@ -562,6 +581,20 @@ fn unshow_photo(
             match &prev.active {
                 crate::host::ActiveRuntime::Photo { path: Some(p) } if p != shown_path => {
                     host.set_photo(monitor_id, p.clone(), None);
+                }
+                // Previous Web/Video/Application/Scene: restore that runtime kind (the
+                // scene descriptor renders again; a webview/application entry at least
+                // keeps the monitor classified as its wallpaper's, not as an empty
+                // photo display no recovery path looks for).
+                crate::host::ActiveRuntime::Webview { .. }
+                | crate::host::ActiveRuntime::Scene(_)
+                | crate::host::ActiveRuntime::Application { .. } => {
+                    host.set_runtime(
+                        monitor_id,
+                        prev.active.clone(),
+                        prev.adjustments,
+                        prev.audio_reactive,
+                    );
                 }
                 _ => {
                     host.set_runtime(
@@ -837,6 +870,7 @@ pub async fn photo_rotate_next(
     state: State<'_, PhotoServiceState>,
     monitor_id: Option<String>,
 ) -> Result<PhotoItem, String> {
+    crate::commands::updater::ensure_not_updater_shutdown()?;
     let item = rotate_photo_next(&app, &state, monitor_id.clone()).await?;
     crate::scheduler::note_manual_rotation(monitor_id.as_deref(), false);
     Ok(item)
@@ -1042,12 +1076,10 @@ async fn rotate_photo_targets(
             // Show first; only a successful show is recorded as shown (history rule).
             // Capture the runtime being replaced so a post-show ineligibility verdict
             // can undo this show instead of leaving the photo on screen unrecorded.
-            let previous_runtime = app
-                .try_state::<AppState>()
-                .and_then(|s| s.host.monitor(mid));
+            let previous_runtime = routed_previous_runtime(app, mid);
             let chosen_path = PathBuf::from(&chosen.file_path);
             state.show_prepared(app, mid, &chosen, decoded)?;
-            let still_eligible = {
+            let post_show: Result<bool, String> = (|| {
                 // Record under one lock, re-checking eligibility at commit time (the show
                 // took time): a photo blacklisted/evicted/filtered out — or assigned to
                 // another display — meanwhile is not marked shown or assigned.
@@ -1072,13 +1104,30 @@ async fn rotate_photo_targets(
                             row.file_present && cached_row_matches_filter(&row, &now_filter)
                         });
                 if still_eligible {
-                    if let Err(err) = mark_photo_shown(&mut conn, &chosen.id) {
-                        tracing::warn!("photo {} shown but not recorded: {err}", chosen.id);
-                    } else if let Err(err) = assign_photo_to_monitor(&conn, mid, &chosen.id) {
-                        tracing::warn!("photo {} shown but assignment failed: {err}", chosen.id);
-                    }
+                    mark_photo_shown(&mut conn, &chosen.id).map_err(e)?;
+                    assign_photo_to_monitor(&conn, mid, &chosen.id).map_err(e)?;
                 }
-                still_eligible
+                Ok(still_eligible)
+            })();
+            let still_eligible = match post_show {
+                Ok(still_eligible) => still_eligible,
+                Err(err) => {
+                    // Post-show DB failure: unified with the ineligible path — unshow
+                    // what was just installed and report the failure instead of
+                    // leaving the photo on screen unrecorded (or propagating past it).
+                    tracing::warn!(
+                        "photo {} shown but recording failed on {mid}: {err}; unshowing it",
+                        chosen.id
+                    );
+                    unshow_photo(
+                        app,
+                        mid,
+                        previous_runtime.as_ref(),
+                        &chosen_path,
+                        state.transition_used(),
+                    );
+                    return Err(err);
+                }
             };
             if !still_eligible {
                 // Not recorded — and not left on screen either: undo the show (restoring
@@ -1385,20 +1434,26 @@ fn show_photos_on_empty_displays(app: &AppHandle) {
 /// network is up. One retry task at a time.
 pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
     static RUNNING: AtomicBool = AtomicBool::new(false);
+    static RUN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
+    let token = RUN_TOKEN.fetch_add(1, Ordering::AcqRel) + 1;
     // RAII (mirrors `RefillingGuard`): reset the flag on drop too, so a panic or an aborted
     // retry task cannot leave `RUNNING` stuck true and disable retries for the whole run.
-    struct RetryGuard;
+    // The token keeps this task's guard from clearing a *successor* task's flag (the
+    // post-loop recheck below may already have spawned one), and vice versa.
+    struct RetryGuard(u64);
     impl Drop for RetryGuard {
         fn drop(&mut self) {
-            RUNNING.store(false, Ordering::Release);
+            if RUN_TOKEN.load(Ordering::Acquire) == self.0 {
+                RUNNING.store(false, Ordering::Release);
+            }
         }
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _guard = RetryGuard;
+        let _guard = RetryGuard(token);
         let mut wait = std::time::Duration::from_secs(20);
         for _ in 0..8 {
             tokio::time::sleep(wait).await;
@@ -1410,6 +1465,18 @@ pub(crate) fn retry_empty_displays_later(app: &AppHandle) {
                 if let Err(err) = trigger_refill(&app, &photo, false, false).await {
                     tracing::debug!("photo retry for empty displays: {err}");
                 }
+            }
+        }
+        // Recheck after clearing RUNNING: a display that went empty during the final
+        // window (after the loop's last empty check, while RUNNING was still ours)
+        // would otherwise have its `retry_empty_displays_later` call swallowed by the
+        // still-set flag and never retried. Clear first, then reschedule if any
+        // display is still empty; a racing new caller either wins the flag (its task
+        // handles it and ours no-ops) or sees ours.
+        if RUN_TOKEN.load(Ordering::Acquire) == token {
+            RUNNING.store(false, Ordering::Release);
+            if !empty_photo_displays(&app).is_empty() {
+                retry_empty_displays_later(&app);
             }
         }
     });
@@ -1647,6 +1714,7 @@ pub async fn photo_apply_favorite(
     monitor_id: String,
     photo_id: String,
 ) -> Result<(), String> {
+    crate::commands::updater::ensure_not_updater_shutdown()?;
     validate_monitor_id(&monitor_id)?;
     let _apply = lock_monitor_apply(&monitor_id).await;
     let item = {
@@ -1657,6 +1725,20 @@ pub async fn photo_apply_favorite(
         item.ok_or("This favorite is no longer available on disk")?
     };
     let decoded = prepare_photo(Some(&runtime.host), &item).await?;
+    // The persisted source this apply is about to replace with PhotoApi, captured
+    // before that commit so a failed show (or a post-show unshow) can roll the DB
+    // source back instead of leaving PhotoApi persisted over a different display.
+    let previous_db_source = crate::db::monitor_sources(&state.db.lock())?
+        .remove(&monitor_id)
+        .unwrap_or_default();
+    let rollback_db_source = |state: &PhotoServiceState| {
+        let conn = state.db.lock();
+        if let Err(err) = crate::db::set_monitor_source(&conn, &monitor_id, &previous_db_source) {
+            tracing::warn!(
+                "favorite apply on {monitor_id}: could not roll its source back to {previous_db_source:?}: {err}"
+            );
+        }
+    };
     {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(e)?;
@@ -1692,12 +1774,13 @@ pub async fn photo_apply_favorite(
     // if `show_prepared` fails. Capture the replaced runtime so a failed post-show
     // recheck can undo the show instead of leaving an unavailable/elsewhere-assigned
     // favorite on screen while reporting success.
-    let previous_runtime = app
-        .try_state::<AppState>()
-        .and_then(|s| s.host.monitor(&monitor_id));
+    let previous_runtime = routed_previous_runtime(&app, &monitor_id);
     let shown_path = PathBuf::from(&item.file_path);
-    state.show_prepared(&app, &monitor_id, &item, decoded)?;
-    {
+    if let Err(err) = state.show_prepared(&app, &monitor_id, &item, decoded) {
+        rollback_db_source(&state);
+        return Err(err);
+    }
+    let recorded: Result<bool, String> = (|| {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(e)?;
         let still_available = get_cached_photo(&tx, &photo_id)
@@ -1710,9 +1793,18 @@ pub async fn photo_apply_favorite(
             mark_photo_shown_in_transaction(&tx, &photo_id).map_err(e)?;
             assign_photo_to_monitor(&tx, &monitor_id, &photo_id).map_err(e)?;
             tx.commit().map_err(e)?;
+            Ok(true)
         } else {
-            drop(tx);
-            drop(conn);
+            Ok(false)
+        }
+    })();
+    match recorded {
+        Ok(true) => {}
+        // Every post-show failure path unshows first (mirroring rotation): an
+        // ineligible favorite or a DB error after the show must not leave the photo
+        // on screen unrecorded while reporting failure, and the persisted PhotoApi
+        // source committed before the show is rolled back either way.
+        Ok(false) => {
             tracing::warn!(
                 "favorite {photo_id} showed but became unavailable or assigned elsewhere \
                  before recording; unshowing it"
@@ -1724,7 +1816,22 @@ pub async fn photo_apply_favorite(
                 &shown_path,
                 state.transition_used(),
             );
+            rollback_db_source(&state);
             return Err("This favorite is no longer available on this display".into());
+        }
+        Err(err) => {
+            tracing::warn!(
+                "favorite {photo_id} showed but recording failed on {monitor_id}: {err}; unshowing it"
+            );
+            unshow_photo(
+                &app,
+                &monitor_id,
+                previous_runtime.as_ref(),
+                &shown_path,
+                state.transition_used(),
+            );
+            rollback_db_source(&state);
+            return Err(err);
         }
     }
     crate::scheduler::note_manual_rotation(Some(&monitor_id), true);
@@ -1739,6 +1846,17 @@ pub async fn photo_blacklist_and_skip(
     state: State<'_, PhotoServiceState>,
     photo_id: String,
 ) -> Result<(), String> {
+    crate::commands::updater::ensure_not_updater_shutdown()?;
+    // Generations captured *at entry*, before the blacklist write and every removal /
+    // rotation await below: captured later, a user apply that landed during those
+    // awaits would look like "the state this call left behind" and its runtime could
+    // be cleared as if unchanged.
+    let mut generations_at_entry: HashMap<String, u64> = HashMap::new();
+    if let Some(app_state) = app.try_state::<AppState>() {
+        for (id, rt) in app_state.host.monitors_snapshot() {
+            generations_at_entry.insert(id, rt.generation);
+        }
+    }
     let (file_to_delete, affected_monitors) = {
         let conn = state.db.lock();
         let path = blacklist_photo(&conn, &state.app_data_dir, &photo_id).map_err(e)?;
@@ -1776,11 +1894,9 @@ pub async fn photo_blacklist_and_skip(
     }
 
     for mid in affected_monitors {
-        // Generation of the runtime still showing the blacklisted photo, captured before
-        // the replacement attempt; used to avoid clobbering a newer apply below.
-        let generation_before = app
-            .try_state::<AppState>()
-            .and_then(|s| s.host.monitor(&mid).map(|rt| rt.generation));
+        // Generation of the runtime at entry (captured above, before any await this
+        // call made); used to avoid clobbering a newer apply below.
+        let generation_before = generations_at_entry.get(&mid).copied();
         if photo_rotate_next(app.clone(), state.clone(), Some(mid.clone()))
             .await
             .is_err()
@@ -1832,12 +1948,39 @@ pub async fn photo_set_cache_limit(
 
     let db = Arc::clone(&state.db);
     let dir = state.app_data_dir.clone();
-    tokio::task::spawn_blocking(move || {
+    let evicted = tokio::task::spawn_blocking(move || {
         evict_old_cached_files_preserving_history_unlocked(&db, &dir, 0, max_bytes, &displayed_ids)
     })
     .await
     .map_err(e)?
     .map_err(e)?;
+    // The core eviction claims `file_present = 0` before removing files and ignores
+    // removal failures: restore the flag for any evicted photo whose file is still on
+    // disk (locked/failed removal), mirroring `photo_clear_cache`, instead of leaving
+    // orphaned bytes the row claims are gone.
+    if !evicted.is_empty() {
+        let conn = state.db.lock();
+        for id in &evicted {
+            let still_there: Option<String> = conn
+                .query_row(
+                    "SELECT file_path FROM photos_cache WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok();
+            if let Some(rel) = still_there {
+                if state.app_data_dir.join(&rel).exists() {
+                    let _ = conn.execute(
+                        "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
+                        rusqlite::params![id],
+                    );
+                    tracing::warn!(
+                        "photo_set_cache_limit: could not remove evicted photo file {rel}; restored its cache row"
+                    );
+                }
+            }
+        }
+    }
 
     state.emit_status(&app);
     Ok(())

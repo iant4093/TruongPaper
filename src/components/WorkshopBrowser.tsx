@@ -42,6 +42,11 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     if (!active) { previewRequest.current++; closePreview(); setPreviewing(null); }
   }, [active, closePreview]);
 
+  // A preview error belongs to the search/filter context it failed in: changing
+  // the search, a filter/sort, or the tab must clear it, not only the next
+  // preview attempt (which is where it was previously cleared).
+  useEffect(() => { setPreviewError(null); }, [active, query.search, query.sort, query.days, query.tags]);
+
   useEffect(() => {
     const timer = setTimeout(() => {
       if (parseImportLink(input)?.kind === 'steam_workshop') return;
@@ -65,6 +70,20 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     if (data?.items.length) void loadGuestAvailability(data.items.map((item) => item.workshopId));
   }, [data, loadGuestAvailability]);
 
+  // Loading unmounts the result tiles and disables pagination: focus held
+  // there drops to <body>. When the load settles, return it to the search box
+  // — only if focus was in the grid/pagination and was actually lost.
+  const hadGridFocusRef = useRef(false);
+  const prevLoadingRef = useRef(loading);
+  useEffect(() => {
+    const was = prevLoadingRef.current;
+    prevLoadingRef.current = loading;
+    if (was && !loading && hadGridFocusRef.current && document.activeElement === document.body) {
+      hadGridFocusRef.current = false;
+      searchInputRef.current?.focus();
+    }
+  }, [loading]);
+
   // Unmounting cancels any preview this view started, in the store too, so a late
   // inspect response cannot open the modal after the user has left.
   useEffect(() => () => { previewRequest.current++; closePreview(); }, [closePreview]);
@@ -75,7 +94,13 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     catch (err) { if (request === previewRequest.current) setPreviewError(err instanceof Error ? err.message : String(err)); }
     finally { if (request === previewRequest.current) setPreviewing(null); }
   };
-  const update = (partial: Partial<WorkshopBrowseQuery>) => setQuery((q) => ({ ...q, ...partial, page: 1 }));
+  const update = (partial: Partial<WorkshopBrowseQuery>) => {
+    // Resubmitting the unchanged search at page 1 is a no-op: don't mint a new
+    // query object (which would refetch) when nothing actually changed.
+    const next = { ...query, ...partial, page: 1 };
+    if (JSON.stringify(next) === JSON.stringify(query)) return;
+    setQuery(next);
+  };
   const chooseTag = (name: string, value: string) => {
     const group = data?.tagGroups.find((g) => g.name === name);
     update({ tags: [...query.tags.filter((tag) => !group?.tags.some((t) => t.tag === tag)), ...(value ? [value] : [])] });
@@ -109,7 +134,14 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     </div>;
   };
 
-  return <div ref={top} className="workshop-discover">
+  return <div ref={top} className="workshop-discover"
+    onFocusCapture={(event) => {
+      if ((event.target as HTMLElement).closest?.('.workshop-browse-grid, .workshop-pagination')) hadGridFocusRef.current = true;
+    }}
+    onBlurCapture={(event) => {
+      const next = event.relatedTarget as Node | null;
+      if (next && !(next instanceof Element && next.closest?.('.workshop-browse-grid, .workshop-pagination'))) hadGridFocusRef.current = false;
+    }}>
     <div className="workshop-search-row">
       <form className="workshop-search" onSubmit={(e) => {
         e.preventDefault();
@@ -163,10 +195,12 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     {!loading && !error && data?.items.length === 0 && <div className="workshop-empty">No wallpapers match these filters. Try a different search or clear the filters.</div>}
     {data && data.totalPages > 1 && <div className="workshop-pagination">
       {/* On error the pagination reflects the failed query page (e.g. page 1 after
-          a filter change), not the stale last-good data.page — and Previous stays
-          enabled back to that last-good page (jumping to it refetches it). Only
-          forward navigation stays disabled while errored. */}
-      <button className="button" aria-label="Previous Workshop page" disabled={loading || (error ? query.page === data.page : data.page <= 1)} onClick={() => changePage(error ? data.page : data.page - 1)}><ChevronLeft size={15} />Previous</button>
+          a filter change), not the stale last-good data.page. Previous steps back
+          from the FAILED page under the current filters (clamped at 1), so it can
+          never jump to a stale last-good page number from the old filters; the
+          error banner's Retry refetches the failed page itself. Forward
+          navigation stays disabled while errored. */}
+      <button className="button" aria-label="Previous Workshop page" disabled={loading || (error ? query.page <= 1 : data.page <= 1)} onClick={() => changePage(error ? Math.max(1, query.page - 1) : data.page - 1)}><ChevronLeft size={15} />Previous</button>
       <PageJump page={error ? query.page : data.page} totalPages={data.totalPages} disabled={loading} onGo={changePage} />
       <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || data.page >= data.totalPages} onClick={() => changePage(data.page + 1)}>Next<ChevronRight size={15} /></button>
     </div>}

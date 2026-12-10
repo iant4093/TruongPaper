@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { AudioLines, Check, Info, Star } from 'lucide-react';
 import { Thumb } from './ui';
 
@@ -32,16 +32,31 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     {active && <span className="wallpaper-active"><Check size={11} />Current</span>}
     {badge && <span className="wallpaper-badge">{badge}</span>}
   </>;
+  const tileRef = useRef<HTMLDivElement>(null);
+  const applyHadFocusRef = useRef(false);
+  const wasApplyDisabledRef = useRef(false);
+  // Disabling Apply (applying, or becoming the current wallpaper) drops focus
+  // to <body>: when the action settles, give focus back to the tile instead of
+  // stranding it — but only if focus was actually lost, never stealing it.
+  useEffect(() => {
+    const applyDisabled = !canApply || !!active || !!applying;
+    const wasDisabled = wasApplyDisabledRef.current;
+    wasApplyDisabledRef.current = applyDisabled;
+    if (wasDisabled && !applying && applyHadFocusRef.current && document.activeElement === document.body) {
+      applyHadFocusRef.current = false;
+      tileRef.current?.focus();
+    }
+  }, [canApply, active, applying]);
   return (
     <article className={`wallpaper-card${active ? ' is-current' : ''}`}>
       <div className="wallpaper-media">
         {/* Clicking a tile does nothing: the highlight always marks what is on screen. It stays
-            focusable for arrow-key moves, and Enter sets it as the wallpaper. */}
-        <div className="wallpaper-select" data-grid-select="" tabIndex={tabIndex} role="button"
-          aria-disabled={!canApply || active || !!applying} aria-keyshortcuts="Enter"
-          aria-label={active ? `${title}, current wallpaper` : title}
+            focusable for arrow-key moves, and Enter/Space set it as the wallpaper. */}
+        <div ref={tileRef} className="wallpaper-select" data-grid-select="" tabIndex={tabIndex} role="button"
+          aria-disabled={!canApply || active || !!applying} aria-keyshortcuts="Enter Space"
+          aria-label={`${title}${badge ? `, ${badge}` : ''}${active ? ', current wallpaper' : ''}`}
           onKeyDown={(event) => {
-            if (event.key === 'Enter' && canApply && !active && !applying) { event.preventDefault(); onApply(id); }
+            if ((event.key === 'Enter' || event.key === ' ') && canApply && !active && !applying) { event.preventDefault(); onApply(id); }
           }}>
           {thumb}{chips}
         </div>
@@ -59,6 +74,13 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         <div className="wallpaper-actions">
           <button type="button" className="button wallpaper-apply" disabled={!canApply || active || applying}
             aria-label={`${active ? 'Currently using' : applying ? 'Applying' : 'Set as wallpaper:'} ${title}`}
+            onFocus={() => { applyHadFocusRef.current = true; }}
+            onBlur={(event) => {
+              // Moving focus to a real control outside this card ends recovery
+              // rights; losing it to <body> (our own disable) keeps them.
+              const next = event.relatedTarget as Node | null;
+              if (next && !event.currentTarget.closest('.wallpaper-card')?.contains(next)) applyHadFocusRef.current = false;
+            }}
             onClick={() => onApply(id)}>
             {active ? <><Check size={13} />Current</> : applying ? 'Applying…' : 'Set as wallpaper'}
           </button>

@@ -405,6 +405,11 @@ fn draw_line(
             pen += fs.h_advance(id);
             if let Some(outlined) = fb.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
+                // Fully left/right of the strip: skip the rasterisation (the pen
+                // already advanced above, so following glyphs keep their places).
+                if bounds.max.x <= 0.0 || bounds.min.x >= w as f32 {
+                    continue;
+                }
                 outlined.draw(|gx, gy, cov| {
                     let px = bounds.min.x as i64 + gx as i64;
                     let py = bounds.min.y as i64 + gy as i64;
@@ -427,6 +432,9 @@ fn draw_line(
             continue;
         };
         let bounds = outlined.px_bounds();
+        if bounds.max.x <= 0.0 || bounds.min.x >= w as f32 {
+            continue;
+        }
         outlined.draw(|gx, gy, c| {
             let px = bounds.min.x as i64 + gx as i64;
             let py = bounds.min.y as i64 + gy as i64;

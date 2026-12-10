@@ -48,10 +48,17 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
         // `name.html:stream`): the base file is what would be served.
         .map(|s| s.split(':').next().unwrap_or(s).to_string())
         .collect();
-    // Unicode case-fold, not ASCII-only: `ſ` (long s) must fold to `s` the way
-    // case-insensitive filesystems/protocol handlers compare it, so it cannot slip
-    // a differently-spelled reserved name past the predicate.
-    let fold = |s: &str| s.to_lowercase().replace('ſ', "s");
+    // Unicode case-fold, not ASCII-only: characters whose Unicode lowercase is
+    // not their case-insensitive match must be folded explicitly — `ſ` (long s)
+    // to `s`, dotless `ı` (U+0131, its own lowercase) to `i`, and the Kelvin
+    // sign (U+212A) to `k` — the way case-insensitive filesystems/protocol
+    // handlers compare, so a differently-spelled reserved name cannot slip past.
+    let fold = |s: &str| {
+        s.to_lowercase()
+            .replace('ſ', "s")
+            .replace('ı', "i")
+            .replace('\u{212A}', "k")
+    };
     segments.len() == 1 && fold(&segments[0]) == fold(VIDEO_HOST_PAGE)
 }
 

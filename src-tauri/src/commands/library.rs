@@ -263,6 +263,9 @@ pub(crate) fn clear_pending_delete_dir(
     for entry in &pending {
         if same_install_dir(entry, dir) {
             db::remove_pending_delete_dir(conn, entry)?;
+            // The tombstone is gone, so its delete-owner token (see
+            // `pending_delete_owner_token`) must not survive it.
+            let _ = clear_pending_delete_owner_token(conn, entry);
             matched = true;
         }
     }
@@ -301,11 +304,66 @@ fn live_row_override_key(dir: &str) -> String {
     format!("{LIVE_ROW_OVERRIDE_PREFIX}{dir}")
 }
 
+/// All live-row-override setting *keys* whose dir suffix denotes `dir` (canonically):
+/// the app-data move rewrites rows and tombstones but not marker keys, so an exact-key
+/// lookup misses a marker stored under the pre-move spelling. The sweep additionally
+/// checks live-row existence directly (defense in depth); this scan keeps listings and
+/// the marker check itself spelling-insensitive.
+fn live_row_override_keys_covering(conn: &rusqlite::Connection, dir: &str) -> Vec<String> {
+    let mut stmt = match conn
+        .prepare("SELECT key, value_json FROM settings WHERE substr(key, 1, length(?1)) = ?1")
+    {
+        Ok(stmt) => stmt,
+        Err(_) => return Vec::new(),
+    };
+    let rows = stmt
+        .query_map([LIVE_ROW_OVERRIDE_PREFIX], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .ok();
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter(|(key, value_json)| {
+            serde_json::from_str::<Value>(value_json)
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                && key
+                    .strip_prefix(LIVE_ROW_OVERRIDE_PREFIX)
+                    .is_some_and(|suffix| same_install_dir(suffix, dir))
+        })
+        .map(|(key, _)| key)
+        .collect()
+}
+
 fn has_live_row_override(conn: &rusqlite::Connection, dir: &str) -> bool {
     truongpaper_core::get_setting::<bool>(conn, &live_row_override_key(dir))
         .ok()
         .flatten()
         .unwrap_or(false)
+        || !live_row_override_keys_covering(conn, dir).is_empty()
+}
+
+/// Clears every live-row-override marker denoting `dir`, under any spelling.
+fn clear_live_row_overrides_canonical(conn: &rusqlite::Connection, dir: &str) {
+    for key in live_row_override_keys_covering(conn, dir) {
+        let _ = truongpaper_core::set_setting(conn, &key, &false);
+    }
+    let _ = clear_live_row_override(conn, dir);
+}
+
+/// Live `wallpaper_configs` rows whose `install_dir` denotes `dir` (canonically).
+/// The sweep uses this as defense in depth: a still-live row must never have its
+/// folder deleted, whatever happened to its marker key.
+fn live_row_dirs_covering(conn: &rusqlite::Connection, dir: &str) -> Vec<String> {
+    db::list_wallpapers(conn)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| row.install_dir)
+        .filter(|row_dir| same_install_dir(row_dir, dir))
+        .collect()
 }
 
 fn set_live_row_override(conn: &rusqlite::Connection, dir: &str) -> Result<(), String> {
@@ -318,10 +376,55 @@ fn clear_live_row_override(conn: &rusqlite::Connection, dir: &str) -> Result<(),
         .map_err(|e| e.to_string())
 }
 
+/// Owner token of a pending delete, stored per-dir like the live-row marker: the unique
+/// token of the delete call that owns clearing the tombstone. Concurrent duplicate
+/// deletes generate distinct tokens; only the call whose token is stored may clear the
+/// tombstone, so the loser of the row-delete race cannot clear the winner's tombstone
+/// (which would let a sync resurrect the folder, or skip the startup sweep if the
+/// winner then crashes before removing the files). An empty/absent value means no
+/// recorded owner (legacy tombstone).
+const PENDING_DELETE_OWNER_PREFIX: &str = "pending_delete_owner:";
+
+fn pending_delete_owner_key(dir: &str) -> String {
+    format!("{PENDING_DELETE_OWNER_PREFIX}{dir}")
+}
+
+fn pending_delete_owner_token(conn: &rusqlite::Connection, dir: &str) -> Option<String> {
+    truongpaper_core::get_setting::<String>(conn, &pending_delete_owner_key(dir))
+        .ok()
+        .flatten()
+        .filter(|token| !token.is_empty())
+}
+
+fn set_pending_delete_owner_token(
+    conn: &rusqlite::Connection,
+    dir: &str,
+    token: &str,
+) -> Result<(), String> {
+    truongpaper_core::set_setting(conn, &pending_delete_owner_key(dir), &token)
+        .map_err(|e| e.to_string())
+}
+
+fn clear_pending_delete_owner_token(conn: &rusqlite::Connection, dir: &str) -> Result<(), String> {
+    truongpaper_core::set_setting(conn, &pending_delete_owner_key(dir), &"")
+        .map_err(|e| e.to_string())
+}
+
 /// Rolls back the tombstone recorded before a delete whose row removal then failed, so the
-/// still-live row is not left hidden by it. On clear failure (after bounded retries) the
+/// still-live row is not left hidden by it — but only when this call still owns the
+/// tombstone (`delete_token` is the stored owner). A concurrent duplicate delete that
+/// won the row race claims ownership at its row deletion, so the loser's rollback (and
+/// the winner's own success path) is the only clear that matches; a non-owner leaves the
+/// tombstone and the marker untouched. On clear failure (after bounded retries) the
 /// live-row override marker is recorded instead and a loud combined error is returned.
-fn rollback_pending_delete(conn: &rusqlite::Connection, pending_dir: &str) -> Result<(), String> {
+fn rollback_pending_delete(
+    conn: &rusqlite::Connection,
+    pending_dir: &str,
+    delete_token: &str,
+) -> Result<(), String> {
+    if pending_delete_owner_token(conn, pending_dir).as_deref() != Some(delete_token) {
+        return Ok(());
+    }
     clear_pending_delete_dir_with_retry(conn, pending_dir).map_err(|clear_err| {
         let marker_note = match set_live_row_override(conn, pending_dir) {
             Ok(()) => {
@@ -467,10 +570,14 @@ pub async fn library_import_local(
         let conn = state.db.lock();
         (|| {
             upsert_local(&conn, &found)?;
-            // A successful (re)import into this folder is a legit recreate: clear any
-            // pending-delete tombstone for it (canonically: the tombstone may be stored
-            // under a different spelling than the recreated folder), or the new item
-            // stays hidden by `list_items`. Any stale live-row override goes too.
+            // The upserted row is live now, so mark it *before* attempting the tombstone
+            // clear: if the clear fails, the marker keeps the row visible in listings and
+            // its folder out of the startup sweep instead of leaving a live row
+            // tombstoned. A successful (re)import into this folder is a legit recreate:
+            // clear any pending-delete tombstone for it (canonically: the tombstone may
+            // be stored under a different spelling than the recreated folder), or the
+            // new item stays hidden by `list_items`, and the marker goes with it.
+            set_live_row_override(&conn, &found.install_dir)?;
             clear_pending_delete_dir(&conn, &found.install_dir)?;
             clear_live_row_override(&conn, &found.install_dir)?;
             db::get_wallpaper(&conn, &found.wallpaper_id)
@@ -506,6 +613,10 @@ pub async fn library_delete_wallpaper(
     // a record a sync would rediscover the folder and resurrect the library row the user
     // just deleted. The sweep keeps non-owned tombstones (it only deletes files for
     // app-owned folders) and sync/listings honor them.
+    // Unique owner token for this delete call: only the call whose token ends up stored
+    // (at tombstone creation below, or claimed by the row-deletion winner) may clear the
+    // tombstone, so a concurrent duplicate delete cannot clear the winner's tombstone.
+    let delete_token = db::new_id("pending-delete");
     let pending_dir = {
         let conn = state.db.lock();
         let row = db::get_wallpaper(&conn, &wallpaper_id)?
@@ -517,6 +628,16 @@ pub async fn library_delete_wallpaper(
                 "could not clear stale live-row override for {}: {err}",
                 row.install_dir
             );
+        }
+        // Claim ownership only when this call creates the tombstone: the token is stored
+        // *before* the tombstone is added, so a token-write failure aborts with
+        // everything intact, and a concurrent duplicate that finds the tombstone
+        // already present never overwrites the creator's token.
+        let already_pending = db::pending_delete_dirs(&conn)?
+            .iter()
+            .any(|d| same_install_dir(d, &row.install_dir));
+        if !already_pending {
+            set_pending_delete_owner_token(&conn, &row.install_dir, &delete_token)?;
         }
         db::add_pending_delete_dir(&conn, &row.install_dir).map_err(|err| {
             tracing::error!(
@@ -540,22 +661,49 @@ pub async fn library_delete_wallpaper(
     let row = {
         let conn = state.db.lock();
         match db::delete_wallpaper(&conn, &wallpaper_id) {
-            Ok(Some(row)) => row,
+            Ok(Some(row)) => {
+                // This call won the row deletion, so it owns the tombstone from here:
+                // claim the token (overwriting a concurrent creator's) and re-assert the
+                // tombstone in case a loser's rollback cleared it. Best effort with a
+                // loud log: the row is already deleted, and a failed claim only leaves
+                // the tombstone for the startup sweep (its owner check then simply
+                // never matches a later success-path clear, which is the safe side).
+                if let Err(err) = set_pending_delete_owner_token(&conn, &pending_dir, &delete_token)
+                    .and_then(|()| db::add_pending_delete_dir(&conn, &pending_dir))
+                {
+                    tracing::error!(
+                        "deleted {pending_dir} but could not claim its pending-delete ownership: {err}"
+                    );
+                }
+                row
+            }
             Err(err) => {
-                return Err(match rollback_pending_delete(&conn, &pending_dir) {
-                    Ok(()) => err,
-                    Err(rollback_err) => format!("{err}; {rollback_err}"),
-                });
+                return Err(
+                    match rollback_pending_delete(&conn, &pending_dir, &delete_token) {
+                        Ok(()) => err,
+                        Err(rollback_err) => format!("{err}; {rollback_err}"),
+                    },
+                );
             }
             Ok(None) => {
-                return Err(match rollback_pending_delete(&conn, &pending_dir) {
-                    Ok(()) => {
-                        format!("Wallpaper '{wallpaper_id}' is not in the library")
-                    }
-                    Err(rollback_err) => {
-                        format!("Wallpaper '{wallpaper_id}' is not in the library; {rollback_err}")
-                    }
-                });
+                // The row was already gone when this call's delete ran: a concurrent
+                // duplicate delete won (this call's preamble found the row moments
+                // earlier) and owns the tombstone. Never clear it here — that would
+                // cancel the winner's pending folder deletion. Its stored owner token
+                // is not ours, so the owner-checked rollback is a no-op in practice;
+                // it runs for symmetry and stays a no-op.
+                return Err(
+                    match rollback_pending_delete(&conn, &pending_dir, &delete_token) {
+                        Ok(()) => {
+                            format!("Wallpaper '{wallpaper_id}' is not in the library")
+                        }
+                        Err(rollback_err) => {
+                            format!(
+                                "Wallpaper '{wallpaper_id}' is not in the library; {rollback_err}"
+                            )
+                        }
+                    },
+                );
             }
         }
     };
@@ -606,10 +754,16 @@ pub async fn library_delete_wallpaper(
     // Steam-managed folder the files stay, so the tombstone must stay too, or the next
     // sync resurrects the row.
     if removed.is_ok() && owned {
-        if let Err(err) = clear_pending_delete_dir_with_retry(&state.db.lock(), &pending_dir) {
-            tracing::warn!(
-                "deleted {pending_dir} but could not clear its pending-delete record: {err}"
-            );
+        // Owner-checked clear: only the call that claimed the tombstone at its row
+        // deletion may clear it (a concurrent duplicate's success/rollback must not).
+        let conn = state.db.lock();
+        if pending_delete_owner_token(&conn, &pending_dir).as_deref() == Some(delete_token.as_str())
+        {
+            if let Err(err) = clear_pending_delete_dir_with_retry(&conn, &pending_dir) {
+                tracing::warn!(
+                    "deleted {pending_dir} but could not clear its pending-delete record: {err}"
+                );
+            }
         }
     }
     removed
@@ -629,11 +783,19 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
     for dir in dirs {
         // A live-row override marks a tombstone whose row deletion rolled back: the row
         // is still live, so never delete its folder — retry clearing the tombstone (and
-        // the marker, on success) and move on.
-        if has_live_row_override(conn, &dir) {
+        // the marker, on success) and move on. Defense in depth: also check for a live
+        // `wallpaper_configs` row denoting this folder (canonically) directly, because
+        // the marker key is an exact-string setting the app-data move does not rewrite —
+        // a marker stored under the pre-move spelling must never be the only thing
+        // standing between a live folder and deletion.
+        let live_rows = live_row_dirs_covering(conn, &dir);
+        if has_live_row_override(conn, &dir) || !live_rows.is_empty() {
             match clear_pending_delete_dir(conn, &dir) {
                 Ok(()) => {
-                    let _ = clear_live_row_override(conn, &dir);
+                    clear_live_row_overrides_canonical(conn, &dir);
+                    for live_dir in &live_rows {
+                        let _ = clear_live_row_override(conn, live_dir);
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -664,6 +826,11 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
             // Steam-managed folder (or an owned-looking path that resolves outside the
             // owned roots): never delete its files here, and keep the tombstone so
             // syncs/listings continue to hide the deleted row (see `library_delete_wallpaper`).
+            continue;
+        }
+        // Re-check immediately before deleting: a live row denoting this folder (by
+        // canonical path) always wins over a tombstone.
+        if !live_row_dirs_covering(conn, &dir).is_empty() {
             continue;
         }
         match remove_dir_all_with_retry(&path, DELETE_RETRY_DELAYS, |p| std::fs::remove_dir_all(p))

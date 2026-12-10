@@ -207,6 +207,12 @@ struct SpanSourceSnapshot {
     transition_secs: Option<f32>,
     generation: u64,
     active: ActiveRuntime,
+    /// Adjustments the entry carried: a routed write clobbers the source's uniforms but
+    /// not its adjustments, so restoring only uniforms left a restored source playing
+    /// the routed wallpaper's volume/speed/sensitivity. Carried like the other fields:
+    /// live mutators refresh `written` (see `refresh_clobbered_written`), so a deliberate
+    /// adjustment change on the source itself still recognises its written snapshot.
+    adjustments: UniversalAdjustments,
 }
 
 impl SpanSourceSnapshot {
@@ -218,6 +224,7 @@ impl SpanSourceSnapshot {
             transition_secs: rt.transition_secs,
             generation: rt.generation,
             active: rt.active.clone(),
+            adjustments: rt.adjustments,
         }
     }
 
@@ -228,7 +235,27 @@ impl SpanSourceSnapshot {
             && self.transition_secs == rt.transition_secs
             && self.generation == rt.generation
             && self.active == rt.active
+            && adjustments_equal(&self.adjustments, &rt.adjustments)
     }
+}
+
+/// Field-wise equality for `UniversalAdjustments` (floats by bits, like
+/// [`uniforms_equal`], so a NaN payload cannot make equal-looking adjustments
+/// compare unequal and strand a stash entry).
+fn adjustments_equal(a: &UniversalAdjustments, b: &UniversalAdjustments) -> bool {
+    let f = |x: f32, y: f32| x.to_bits() == y.to_bits();
+    f(a.volume, b.volume)
+        && a.muted == b.muted
+        && f(a.audio_sensitivity, b.audio_sensitivity)
+        && f(a.playback_speed, b.playback_speed)
+        && a.fit_mode == b.fit_mode
+        && f(a.zoom, b.zoom)
+        && f(a.offset_x, b.offset_x)
+        && f(a.offset_y, b.offset_y)
+        && f(a.brightness, b.brightness)
+        && f(a.contrast, b.contrast)
+        && f(a.saturation, b.saturation)
+        && f(a.hue_shift, b.hue_shift)
 }
 
 /// Field-wise equality for `CompositorUniforms` (it has no `PartialEq`); floats compare by
@@ -268,7 +295,7 @@ struct ClobberedSpanSource {
 /// exactly what the routed writes installed. When it no longer matches (a direct apply to
 /// the span source landed meanwhile) the entry is left alone — in particular an entry with
 /// no `previous` is never deleted over a runtime that has since taken its place. Returns
-/// whether anything was restored or removed.
+/// whether anything was restored.
 fn restore_clobbered_entry(
     monitors: &mut HashMap<String, MonitorRuntime>,
     source_id: &str,
@@ -280,18 +307,31 @@ fn restore_clobbered_entry(
     if !still_written {
         return false;
     }
+    let Some(rt) = monitors.get_mut(source_id) else {
+        return false;
+    };
     match entry.previous {
         Some(previous) => {
-            let Some(rt) = monitors.get_mut(source_id) else {
-                return false;
-            };
             rt.source = previous.source;
             rt.wallpaper_id = previous.wallpaper_id;
             rt.uniforms = previous.uniforms;
             rt.transition_secs = previous.transition_secs;
+            rt.adjustments = previous.adjustments;
             true
         }
-        None => monitors.remove(source_id).is_some(),
+        // No previous entry: the routed write created this entry, so falling back to
+        // the default source fields restores it — but deleting the whole entry would
+        // also wipe policy / pause / volume / adjustments set on it since (live
+        // mutators create or update the entry independently of the routed write).
+        // Only the fields a routed write installs revert; everything else stays.
+        None => {
+            let defaults = MonitorRuntime::default();
+            rt.source = defaults.source;
+            rt.wallpaper_id = defaults.wallpaper_id;
+            rt.uniforms = defaults.uniforms;
+            rt.transition_secs = defaults.transition_secs;
+            true
+        }
     }
 }
 
@@ -302,6 +342,10 @@ pub struct WallpaperHost {
     /// streams from its own wallpaper folder on mixed multi-monitor setups.
     webview_vfs: RwLock<HashMap<String, (String, Arc<WeVirtualFileSystem>)>>,
     monitors: Mutex<HashMap<String, MonitorRuntime>>,
+    /// Ids of the displays connected at the last [`Self::retain_monitors`]: displays with
+    /// no runtime entry yet still draw the span source, so aggregate queries
+    /// ([`Self::audio_demand`]) need the connected set, not only the entries.
+    connected_monitors: Mutex<Vec<String>>,
     /// Pause requested for all monitors (`playback_set_paused` without `monitorId`).
     global_paused: Mutex<bool>,
     /// Set by `desktop_host` once at least one desktop surface renders.
@@ -538,23 +582,32 @@ impl WallpaperHost {
         // and never skipped just because span mode has turned off in the meantime. Entries
         // for other targets stay for their own landing (or the span-toggle drain): draining
         // them here restored a span source a concurrent apply was still writing to.
-        let drained: Vec<(String, ClobberedSpanSource)> = {
-            let mut stash = self.clobbered_span_source.lock();
-            let keys: Vec<(String, String)> = stash
-                .keys()
-                .filter(|(_, target)| target == monitor_id)
-                .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|key| stash.remove(&key).map(|entry| (key.0, entry)))
-                .collect()
-        };
-        if drained.is_empty() {
-            return;
-        }
+        //
+        // Only entries whose restore guard still matches are drained: a later target's
+        // routed write may stand on the source right now (this entry's `written` no
+        // longer matches), in which case removing it anyway lost the link to the
+        // original fields — the later target's restore then installed this entry's
+        // `written` fields as the final state. Failed-guard entries stay stashed until
+        // their own restore (their target lands again, the span toggle drains, or a
+        // direct apply supersedes them), when the guard can match again.
+        // Lock order stash -> monitors, like the routed writes in `set_source`.
+        let mut stash = self.clobbered_span_source.lock();
         let mut monitors = self.monitors.lock();
-        for (source_id, entry) in drained {
-            restore_clobbered_entry(&mut monitors, &source_id, entry);
+        loop {
+            let key = stash
+                .iter()
+                .filter(|((_, target), _)| target == monitor_id)
+                .find(|((source_id, _), entry)| {
+                    monitors
+                        .get(source_id)
+                        .is_some_and(|rt| entry.written.matches(rt))
+                })
+                .map(|(key, _)| key.clone());
+            let Some(key) = key else { break };
+            let Some(entry) = stash.remove(&key) else {
+                break;
+            };
+            restore_clobbered_entry(&mut monitors, &key.0, entry);
         }
     }
 
@@ -602,6 +655,10 @@ impl WallpaperHost {
                     previous.uniforms.from_fit_mode = entry.written.uniforms.from_fit_mode;
                     previous.uniforms.to_fit_mode = entry.written.uniforms.to_fit_mode;
                     previous.uniforms.transition_mode = entry.written.uniforms.transition_mode;
+                    // The fit mode also lives in `adjustments`, which a restore now
+                    // carries back: keep the global fit there too, or the restored
+                    // entry would undo the photo-defaults change it just refreshed.
+                    previous.adjustments.fit_mode = entry.written.adjustments.fit_mode;
                 }
             }
         }
@@ -843,6 +900,50 @@ impl WallpaperHost {
     /// Drops runtime state (and pending photos) of monitors not in `connected`, so an unplugged
     /// display no longer counts towards `audio_demand` or other aggregate queries.
     pub fn retain_monitors(&self, connected: &[String]) {
+        *self.connected_monitors.lock() = connected.to_vec();
+        // A target that disconnects never lands its paired per-display runtime, so its
+        // routed clobber of a (still connected) span source would never be restored by
+        // `restore_clobbered_span_source`. Drain those entries here and restore the
+        // source where the guard matches (in chain order, like the span-toggle drain);
+        // entries whose guard does not match yet (a later target's write still stands)
+        // stay stashed for their own restore instead of pairing wrongly with it.
+        {
+            let disconnected: Vec<(String, String)> = self
+                .clobbered_span_source
+                .lock()
+                .keys()
+                .filter(|(_, target)| !connected.contains(target))
+                .cloned()
+                .collect();
+            if !disconnected.is_empty() {
+                let mut stash = self.clobbered_span_source.lock();
+                let mut drained: Vec<((String, String), ClobberedSpanSource)> = disconnected
+                    .into_iter()
+                    .filter_map(|key| stash.remove(&key).map(|entry| (key, entry)))
+                    .collect();
+                drop(stash);
+                let mut monitors = self.monitors.lock();
+                let mut progress = true;
+                while progress {
+                    progress = false;
+                    if let Some(pos) = drained.iter().position(|((source_id, _), entry)| {
+                        monitors
+                            .get(source_id)
+                            .is_some_and(|rt| entry.written.matches(rt))
+                    }) {
+                        let ((source_id, _), entry) = drained.remove(pos);
+                        progress = restore_clobbered_entry(&mut monitors, &source_id, entry);
+                    }
+                }
+                drop(monitors);
+                if !drained.is_empty() {
+                    // Guard never matched (a standing later write): keep the entries so
+                    // that write's own landing / the span-toggle drain can still unwind
+                    // the chain to the original fields.
+                    self.clobbered_span_source.lock().extend(drained);
+                }
+            }
+        }
         self.monitors.lock().retain(|id, _| connected.contains(id));
         #[cfg(target_os = "windows")]
         {
@@ -932,16 +1033,49 @@ impl WallpaperHost {
         // entries; Web/Video/Application entries are pinned to their own window and draw
         // the source nowhere). Every other entry draws only on its own display — except a
         // shadowed span-eligible entry, which is drawn nowhere.
+        // Displays with no runtime entry yet still draw the span source (the renderer
+        // falls back to the global pause for them — see `monitor_should_render`), so the
+        // source counts as drawn-unpaused when any *connected* display drawing it is
+        // unpaused, entry-less ones included. Without the connected set (never reported)
+        // only the entries themselves are known displays.
+        let connected = self.connected_monitors.lock().clone();
         let drawn_unpaused = |id: &str, rt: &MonitorRuntime| -> bool {
             match source_id {
-                Some(source) if id == source => snapshot.iter().any(|(drawn_id, drawn_rt)| {
-                    drawn_rt.should_render()
-                        && (drawn_id == source
-                            || !matches!(
-                                drawn_rt.active,
-                                ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
-                            ))
-                }),
+                Some(source) if id == source => {
+                    let drawn_ids: Vec<&str> = if connected.is_empty() {
+                        snapshot
+                            .iter()
+                            .map(|(drawn_id, _)| drawn_id.as_str())
+                            .collect()
+                    } else {
+                        connected.iter().map(String::as_str).collect()
+                    };
+                    drawn_ids.iter().any(|drawn_id| {
+                        if *drawn_id == source {
+                            // The source draws on its own display even when that entry
+                            // is paused per-display values are per-display: use the
+                            // entry's own should_render via the snapshot below.
+                            snapshot
+                                .iter()
+                                .find(|(entry_id, _)| entry_id == source)
+                                .is_some_and(|(_, drawn_rt)| drawn_rt.should_render())
+                        } else {
+                            match snapshot.iter().find(|(entry_id, _)| entry_id == drawn_id) {
+                                Some((_, drawn_rt)) => {
+                                    drawn_rt.should_render()
+                                        && !matches!(
+                                            drawn_rt.active,
+                                            ActiveRuntime::Webview { .. }
+                                                | ActiveRuntime::Application { .. }
+                                        )
+                                }
+                                // Entry-less secondary: drawn spanned, follows the
+                                // global pause flag.
+                                None => self.monitor_should_render(drawn_id),
+                            }
+                        }
+                    })
+                }
                 Some(_) if rt.active.span_eligible() => false,
                 _ => rt.should_render(),
             }
@@ -2067,6 +2201,137 @@ mod tests {
             None,
             "unplugged B no longer demands audio"
         );
+    }
+
+    #[test]
+    fn audio_demand_counts_an_entryless_span_secondary() {
+        let host = WallpaperHost::new();
+        let mut adj = UniversalAdjustments::default();
+        adj.audio_sensitivity = 2.0;
+        host.set_runtime("B", scene(), adj, true);
+        host.set_span_source(Some("B".into()));
+        // A is connected but has no runtime entry: it still draws B's span runtime and
+        // follows the global pause (no entry of its own).
+        host.retain_monitors(&["A".to_string(), "B".to_string()]);
+        host.set_user_paused(Some("B"), true);
+        assert_eq!(
+            host.audio_demand(),
+            Some(2.0),
+            "entry-less A draws the span source unpaused"
+        );
+        host.set_user_paused(None, true);
+        assert_eq!(
+            host.audio_demand(),
+            None,
+            "global pause pauses the entry-less draw too"
+        );
+    }
+
+    #[test]
+    fn restore_of_a_created_span_entry_keeps_its_fresh_policy_and_volume() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        // No entry for A yet: the routed write for B creates it.
+        host.set_source(
+            "B",
+            WallpaperSource::Workshop {
+                wallpaper_id: "web".into(),
+            },
+            Some("web".into()),
+            CompositorUniforms {
+                zoom: 2.0,
+                ..Default::default()
+            },
+        );
+        host.set_policy("A", MonitorPlaybackPolicy::PausedFullscreen);
+        host.set_monitor_volume("A", 0.25);
+        // B's runtime lands per-display: A's clobbered fields revert to the defaults a
+        // fresh entry had, but the entry (and its fresh policy/volume) stays.
+        host.set_runtime(
+            "B",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-B".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        let a = host.monitor("A").expect("entry is kept, not deleted");
+        assert_eq!(a.wallpaper_id, None);
+        assert_eq!(a.policy, MonitorPlaybackPolicy::PausedFullscreen);
+        assert_eq!(a.monitor_volume, 0.25);
+    }
+
+    #[test]
+    fn per_target_drain_keeps_entries_behind_a_later_routed_write() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        let scene_source = WallpaperSource::Workshop {
+            wallpaper_id: "scene".into(),
+        };
+        host.set_source(
+            "A",
+            scene_source.clone(),
+            Some("scene".into()),
+            CompositorUniforms {
+                zoom: 1.25,
+                ..Default::default()
+            },
+        );
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        // B then C route writes onto A (C's previous is B's written fields).
+        for (target, id) in [("B", "web1"), ("C", "web2")] {
+            host.set_source(
+                target,
+                WallpaperSource::Workshop {
+                    wallpaper_id: id.into(),
+                },
+                Some(id.into()),
+                CompositorUniforms::default(),
+            );
+        }
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web2")
+        );
+        // B lands per-display first: its guard fails behind C's write, so its stash
+        // entry must survive instead of being drained over C's fields.
+        host.set_runtime(
+            "B",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-B".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web2"),
+            "B's failed drain leaves the standing write alone"
+        );
+        // C lands per-display: it restores its own previous (B's fields)…
+        host.set_runtime(
+            "C",
+            ActiveRuntime::Webview {
+                kind: WebviewKind::Web,
+                label: "wallpaper-C".into(),
+                preview_path: None,
+            },
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(
+            host.monitor("A").unwrap().wallpaper_id.as_deref(),
+            Some("web1")
+        );
+        // …and B's retained entry still unwinds to the original scene at the span toggle.
+        host.set_span_source(None);
+        let a = host.monitor("A").unwrap();
+        assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));
+        assert_eq!(a.uniforms.zoom, 1.25);
     }
 
     fn webview(kind: WebviewKind, monitor: &str) -> ActiveRuntime {

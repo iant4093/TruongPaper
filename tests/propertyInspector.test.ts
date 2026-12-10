@@ -44,7 +44,7 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
   });
 
   it('fails open (true, no throw) for non-string conditions from malformed project.json', () => {
-    for (const condition of [42, 0, true, null, {}, [], ['enable_rain.value']]) {
+    for (const condition of [42, 0, true, false, null, undefined, {}, [], ['enable_rain.value']]) {
       expect(() => evaluatePropertyCondition(condition as unknown as string, values)).not.toThrow();
       expect(evaluatePropertyCondition(condition as unknown as string, values)).toBe(true);
     }

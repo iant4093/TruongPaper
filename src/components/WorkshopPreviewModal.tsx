@@ -54,7 +54,16 @@ export const WorkshopPreviewModal: React.FC = () => {
   const [starting, setStarting] = useState<WorkshopDownloadSource | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
-  React.useEffect(() => { setDownloadError(null); setStarting(null); setCancelling(false); setApplying(false); }, [preview?.workshopId]);
+  // Downloads started from this modal, keyed by workshop id: close/reopen (even
+  // of the same item) must not reset `starting` while the original download is
+  // still pre-progress — the store has no downloadsById entry for it yet, so a
+  // blind reset would re-enable the buttons and allow a duplicate download.
+  const startingByIdRef = useRef<Map<string, WorkshopDownloadSource>>(new Map());
+  React.useEffect(() => {
+    setDownloadError(null);
+    setStarting(preview ? startingByIdRef.current.get(preview.workshopId) ?? null : null);
+    setCancelling(false); setApplying(false);
+  }, [preview?.workshopId]);
   // Keep the stale guest status on screen (and the GG download disabled) while a
   // recheck is in flight: deleting the cached entry alone re-enabled the button
   // before the probe answered. The entry is still dropped in the store so the loader
@@ -63,8 +72,13 @@ export const WorkshopPreviewModal: React.FC = () => {
   // show on a different preview, and is reset when the id changes.
   const [staleGuest, setStaleGuest] = useState<{ workshopId: string; status: NonNullable<typeof guestStatus> } | null>(null);
   const [guestRefreshing, setGuestRefreshing] = useState(false);
+  // Per-probe token: a workshop-id guard alone cannot tell two probes of the
+  // SAME item (close/reopen) apart — the first probe settling must not clear
+  // the second probe's refreshing state. Only the current token may apply.
+  const probeTokenRef = useRef(0);
   React.useEffect(() => {
     if (!preview) return;
+    const probeToken = ++probeTokenRef.current;
     const workshopId = preview.workshopId;
     const captured = useAppStore.getState().guestAvailability[workshopId];
     // Don't overwrite a retained stale status with undefined (close/reopen
@@ -82,7 +96,11 @@ export const WorkshopPreviewModal: React.FC = () => {
     });
     void loadGuestAvailability([workshopId])
       // The loader swallows failures, so its promise settling is the probe's end signal.
-      .finally(() => { if (useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) setGuestRefreshing(false); });
+      .finally(() => {
+        if (probeToken === probeTokenRef.current
+          && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) setGuestRefreshing(false);
+      });
+    return () => { if (probeToken === probeTokenRef.current) probeTokenRef.current += 1; };
   }, [preview?.workshopId, loadGuestAvailability]);
   const displayedGuestStatus = guestStatus
     ?? (staleGuest && preview && staleGuest.workshopId === preview.workshopId ? staleGuest.status : undefined);
@@ -90,6 +108,13 @@ export const WorkshopPreviewModal: React.FC = () => {
   // unknown until the first probe settles, so GG must not be offered yet.
   const guestUnavailable = displayedGuestStatus === 'unavailable' || guestRefreshing;
   const progressState = preview ? downloadsById[preview.workshopId]?.state : undefined;
+  // Effective starting state: this modal's in-flight start for the previewed id
+  // (survives close/reopen), or any active store download for it. Rendering
+  // derives it fresh on every downloadsById change instead of trusting the
+  // local reset on preview (re)open.
+  const startingForPreview: WorkshopDownloadSource | null = preview
+    ? startingByIdRef.current.get(preview.workshopId) ?? starting ?? (progressState === 'downloading' ? 'steam' : null)
+    : null;
   // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
   React.useEffect(() => { if (progressState !== 'downloading') setCancelling(false); }, [progressState]);
   const requestCancel = () => {
@@ -100,9 +125,10 @@ export const WorkshopPreviewModal: React.FC = () => {
       .catch((e) => { setCancelling(false); toast.error(e, 'Could not cancel the download'); });
   };
   const startDownload = async (source: WorkshopDownloadSource) => {
-    if (!preview || starting) return;
+    if (!preview || startingByIdRef.current.has(preview.workshopId)) return;
     const startedFor = preview.workshopId;
     const stillCurrent = () => useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
+    startingByIdRef.current.set(startedFor, source);
     setStarting(source); setDownloadError(null);
     try { await download(preview.workshopId, source); }
     catch (err) {
@@ -112,6 +138,7 @@ export const WorkshopPreviewModal: React.FC = () => {
       setDownloadError(message);
       if (source === 'steam' && /^(sign in to steam|steam login required)/i.test(message)) openAuth();
     } finally {
+      startingByIdRef.current.delete(startedFor);
       if (stillCurrent()) { setStarting(null); setCancelling(false); }
     }
   };
@@ -120,7 +147,7 @@ export const WorkshopPreviewModal: React.FC = () => {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocus(open, dialogRef, closeWorkshopPreview);
   const progress = preview ? downloadsById[preview.workshopId] : undefined;
-  const error = downloadError ?? (!starting && progress?.state === 'error' ? progress.error : null);
+  const error = downloadError ?? (!startingForPreview && progress?.state === 'error' ? progress.error : null);
   const installed = preview ? wallpapers.find((w) => w.workshopId === preview.workshopId) : undefined;
   const monitorId = selectedMonitorId ?? monitors[0]?.monitorId;
 
@@ -181,14 +208,14 @@ export const WorkshopPreviewModal: React.FC = () => {
               {!installed && progress?.state !== 'downloading' && (
                 <div className="workshop-download-actions">
                   {workshopTypeFromTags(preview.tags) !== 'Application' && (
-                    <button className="button button-primary" disabled={!!starting || guestUnavailable} onClick={() => void startDownload('ggnetwork')}>
-                      {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : starting === 'ggnetwork' || guestRefreshing ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
+                    <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable} onClick={() => void startDownload('ggnetwork')}>
+                      {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : startingForPreview === 'ggnetwork' || guestRefreshing ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
                     </button>
                   )}
-                  <button className="button" disabled={!!starting} onClick={() => void startDownload('steam')}>
-                    {starting === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
+                  <button className="button" disabled={!!startingForPreview} onClick={() => void startDownload('steam')}>
+                    {startingForPreview === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
                   </button>
-                  {starting && (
+                  {startingForPreview && (
                     <button type="button" className="button" disabled={cancelling} onClick={requestCancel}>
                       {cancelling ? 'Cancelling…' : 'Cancel'}
                     </button>

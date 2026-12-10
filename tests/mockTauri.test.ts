@@ -47,7 +47,8 @@ const SAMPLE_ARGS: Record<string, Record<string, unknown>> = {
   playlist_save: { playlist: { playlistId: 'x', name: 'X', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] } },
   settings_update: { settings: { fpsCap: 120 } },
   application_is_trusted: { wallpaperId: 'workshop:2841928371' },
-  application_set_trusted: { wallpaperId: 'workshop:2841928371' },
+  application_fingerprint: { wallpaperId: 'workshop:1100550912' },
+  application_set_trusted: { wallpaperId: 'workshop:1100550912' },
 };
 
 describe('createMockBackend (browser preview)', () => {
@@ -172,13 +173,31 @@ describe('createMockBackend (browser preview)', () => {
   });
 
   it('cancels a running download addressed by its zero-padded id (canonical match)', () => {
-    const backend = createMockBackend(() => {}, () => {});
+    // Queue the download's progress steps instead of running them inline, so
+    // the cancel really races pending steps: flushing them afterwards must
+    // not complete the download or add it to the library.
+    const queued: Array<() => void> = [];
+    const progress: Array<{ progressPercent: number; state: string }> = [];
+    const backend = createMockBackend(
+      (e, p) => { if (e === 'steam-download://progress') progress.push(p as never); },
+      (fn) => { queued.push(fn); }
+    );
     backend.handle('steam_download_workshop_item', { urlOrId: '3000000003' });
+    expect(queued.length).toBeGreaterThan(0);
+    expect(backend.state().wallpapers.some((w) => w.workshopId === '3000000003')).toBe(false);
     // Padded forms normalize to the canonical id the download is registered
     // under, so the running download is found — not a false "not running".
     expect(backend.handle('steam_cancel_download', { urlOrId: '0003000000003' })).toBe(true);
+    const afterCancel = progress.length;
+    expect(progress.at(-1)).toMatchObject({ state: 'cancelled' });
     // And it is gone afterwards, however the canonical id is addressed.
     expect(backend.handle('steam_cancel_download', { urlOrId: 'https://steamcommunity.com/sharedfiles/filedetails/?id=0003000000003' })).toBe(false);
+    // Flush every pending step: a cancelled download emits nothing further —
+    // above all no 100/completed step and no library entry.
+    for (const step of queued.splice(0)) step();
+    expect(progress.length).toBe(afterCancel);
+    expect(progress.some((p) => p.state === 'completed' || p.progressPercent === 100)).toBe(false);
+    expect(backend.state().wallpapers.some((w) => w.workshopId === '3000000003')).toBe(false);
   });
 
   it('scopes photo_reset_history like the Rust filter (preserving on-screen photos)', () => {
@@ -231,10 +250,34 @@ describe('createMockBackend (browser preview)', () => {
       'SEATTLE-STREET-NIGHT',
       'seattle-street-night/',
       'https://iantruongphotography.com/album/seattle-street-night?featured=true',
+      // Hash-cut: everything from '#' is dropped before the slug check.
+      'https://iantruongphotography.com/album/seattle-street-night#featured',
+      'seattle-street-night#top',
+      // Padded: surrounding whitespace is trimmed (bare and URL forms).
+      '  seattle-street-night  ',
+      '  https://iantruongphotography.com/album/seattle-street-night  ',
+      // Multi-slash: ALL trailing slashes are trimmed off.
+      'seattle-street-night///',
+      'https://iantruongphotography.com/album/seattle-street-night//',
+      // Bare segment: the final path segment / bare slug with no host at all.
+      'seattle-street-night',
+      'album/seattle-street-night',
+      '/album/seattle-street-night',
     ]) {
       const backend = createMockBackend(() => {}, () => {});
       backend.handle('photo_reset_history', { albumSlug });
       expect(history(backend), albumSlug).toBe(11);
+    }
+    // Multi-slash INSIDE the path is not collapsed: after '/album/' the tail
+    // is '/seattle-street-night', which contains '/' and is not a valid slug,
+    // so (like Rust parse_album_slug) it matches nothing and resets nothing.
+    for (const albumSlug of [
+      'https://iantruongphotography.com/album//seattle-street-night',
+      'seattle-street-night/extra',
+    ]) {
+      const backend = createMockBackend(() => {}, () => {});
+      backend.handle('photo_reset_history', { albumSlug });
+      expect(history(backend), albumSlug).toBe(14);
     }
   });
 
@@ -248,6 +291,21 @@ describe('createMockBackend (browser preview)', () => {
     // In-range writes pass through unchanged.
     backend.handle('photo_set_cache_limit', { maxBytes: 500 * 1024 * 1024 });
     expect(maxCacheBytes()).toBe(500 * 1024 * 1024);
+  });
+
+  it('rejects non-finite or missing photo_set_cache_limit values instead of clamping them (Rust u64 argument)', () => {
+    // Rust `photo_set_cache_limit(max_bytes: u64)`: NaN/Infinity serialize to
+    // null and a missing argument fails deserialization, so the command
+    // rejects before any clamping — it must not silently become the 100 MB
+    // floor. SRC-BUG (mock): the preview mock currently maps every
+    // non-finite/missing value to 100 MB; these pins stay red until it rejects.
+    const backend = createMockBackend(() => {}, () => {});
+    const maxCacheBytes = () => (backend.handle('photo_get_status') as { maxCacheBytes: number }).maxCacheBytes;
+    const before = maxCacheBytes();
+    for (const args of [{ maxBytes: Number.NaN }, { maxBytes: Number.POSITIVE_INFINITY }, { maxBytes: Number.NEGATIVE_INFINITY }, {}, { maxBytes: undefined }]) {
+      expect(() => backend.handle('photo_set_cache_limit', args), JSON.stringify(args)).toThrow();
+      expect(maxCacheBytes()).toBe(before);
+    }
   });
 
   it('rejects commands outside the contract', () => {
@@ -324,7 +382,10 @@ describe('createMockBackend (browser preview)', () => {
 
   it('tracks application trust per wallpaper id', () => {
     const backend = createMockBackend();
-    const id = 'workshop:2841928371';
+    // The Application wallpaper (Desktop Aquarium EXE): Rust only fingerprints
+    // and trusts application wallpapers, so the happy path must use this id,
+    // not a scene wallpaper.
+    const id = 'workshop:1100550912';
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
     // Fingerprint round-trip: trust binds to the fingerprint just read.
     const fingerprint = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
@@ -338,7 +399,7 @@ describe('createMockBackend (browser preview)', () => {
 
   it('refuses application trust for a wrong or blank fingerprint, and records nothing', () => {
     const backend = createMockBackend();
-    const id = 'workshop:2841928371';
+    const id = 'workshop:1100550912';
     expect(() => backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: '0'.repeat(64) }))
       .toThrow(/changed since it was reviewed/);
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
@@ -351,6 +412,42 @@ describe('createMockBackend (browser preview)', () => {
     expect(() => backend.handle('application_set_trusted', { wallpaperId: id }))
       .toThrow(/Missing expected executable fingerprint/);
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+  });
+
+  it('errors application_fingerprint for scene and unknown wallpapers, like Rust', () => {
+    // Rust application_fingerprint -> application_exe_for_db: a wallpaper that
+    // is not in the library, or whose type is not "application", is an error
+    // (never a fingerprint). SRC-BUG (mock): the preview mock currently
+    // returns a deterministic hex fingerprint for ANY id; these pins stay red
+    // until it mirrors the Rust type/library checks.
+    const backend = createMockBackend();
+    expect(() => backend.handle('application_fingerprint', { wallpaperId: 'workshop:2841928371' }))
+      .toThrow(/not an Application wallpaper/);
+    expect(() => backend.handle('application_fingerprint', { wallpaperId: 'workshop:9999999999' }))
+      .toThrow(/is not in the library/);
+    // set_trusted reaches the same exe lookup (after the blank check): a
+    // scene wallpaper cannot be trusted with any non-blank fingerprint.
+    expect(() => backend.handle('application_set_trusted', { wallpaperId: 'workshop:2841928371', expectedFingerprint: '0'.repeat(64) }))
+      .toThrow(/not an Application wallpaper/);
+    expect(() => backend.handle('application_set_trusted', { wallpaperId: 'workshop:9999999999', expectedFingerprint: '0'.repeat(64) }))
+      .toThrow(/is not in the library/);
+  });
+
+  it('accepts the full "<exe>|sha256:<hex>" fingerprint form as well as the bare hex (Rust)', () => {
+    // Rust application_set_trusted accepts expected == current full stored
+    // fingerprint (`<exe path>|sha256:<hex>`) OR expected == the bare hex.
+    // SRC-BUG (mock): the preview mock currently accepts only its bare hex;
+    // the full-form pin stays red until it mirrors the Rust equality.
+    const backend = createMockBackend();
+    const id = 'workshop:1100550912';
+    const hex = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+    expect(hex).toMatch(/^[0-9a-f]{64}$/);
+    expect(backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: hex })).toBeNull();
+    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
+    const fullForm = `/mock/TruongPaper/workshop/1100550912/aquarium.exe|sha256:${hex}`;
+    const fresh = createMockBackend();
+    expect(fresh.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: fullForm })).toBeNull();
+    expect(fresh.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
   });
 
   it('validates album slugs like the backend', () => {

@@ -18,6 +18,10 @@ const MAX_LZ4_DECOMPRESSED_BYTES: usize = 256 << 20;
 /// Most images, and most mipmaps per image, one TEX may declare.
 const MAX_TEX_IMAGES: usize = 64;
 const MAX_TEX_MIPMAPS: usize = 32;
+/// Most TEXS sprite frames one TEX may declare (and the per-frame charge
+/// against the total payload budget: eight 4-byte fields per frame record).
+const MAX_TEX_FRAMES: usize = 65_536;
+const TEX_FRAME_BYTES: usize = 32;
 /// Most decoded payload bytes (all images and mipmaps together) one TEX may hold (512 MiB).
 const MAX_TEX_TOTAL_BYTES: usize = 512 << 20;
 /// Largest accepted TEX dimension in pixels.
@@ -495,7 +499,13 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
                 }
                 // Raw pixel formats never exceed 4 bytes/pixel (block formats are padded to
                 // 4x4). Embedded images (FreeImage) and video are exempt from this check.
-                if free_image_format < 0 && width > 0 && height > 0 {
+                // Legacy TEXB0003 exports carry `fif = -1` (raw) even for MP4 video: the
+                // container header's IS_VIDEO_TEXTURE flag is the video signal available
+                // pre-decompression (the payload `ftyp` sniff in `ParsedTex::is_mp4`
+                // runs after), so flagged payloads are exempt here too instead of being
+                // rejected for exceeding the pixel-data bound.
+                let video_flagged = header.flags & tex_flags::IS_VIDEO_TEXTURE != 0;
+                if free_image_format < 0 && !video_flagged && width > 0 && height > 0 {
                     let padded = |d: i32| (d as usize).div_ceil(4) * 4;
                     let max_raw = padded(width) * padded(height) * 4;
                     if decompressed_len as usize > max_raw {
@@ -542,6 +552,21 @@ fn parse_tex_with_budget(bytes: &[u8], total_budget: usize) -> IoResult<ParsedTe
             return Err(invalid(format!("Unknown TEXS magic: {texs_magic}")));
         }
         let frame_count = read_count(&mut r, "frame")?;
+        if frame_count > MAX_TEX_FRAMES {
+            return Err(invalid(format!(
+                "TEXS declares {frame_count} frames (limit {MAX_TEX_FRAMES})"
+            )));
+        }
+        // Charge the frame records against the same total budget as the payloads:
+        // previously the count was neither capped (beyond the input bytes that
+        // would fail the read) nor charged, so a crafted header could declare
+        // unbounded frame records for free.
+        let frame_charge = frame_count
+            .checked_mul(TEX_FRAME_BYTES)
+            .ok_or_else(|| invalid("TEXS frame count overflow"))?;
+        budget_left
+            .checked_sub(frame_charge)
+            .ok_or_else(|| invalid("TEX payloads exceed the total size limit"))?;
         let (mut gif_w, mut gif_h) = if texs_magic == "TEXS0003" {
             (r.read_i32_le()?, r.read_i32_le()?)
         } else {
@@ -635,7 +660,10 @@ pub fn decode_tex_mipmap_to_rgba8(
     // 1. Embedded standard image container (PNG / JPEG / BMP / GIF / WEBP).
     if free_image_format != FIF_UNKNOWN {
         // Downloaded files can declare huge sizes, so cap them before decoding.
-        const MAX_RGBA_BYTES: u64 = 256 * 1024 * 1024;
+        // 512 MiB, aligned with the container parser's total payload budget
+        // (`MAX_TEX_TOTAL_BYTES`) and the renderer's decode estimator, which
+        // accounts native + RGBA peaks against the same ceiling.
+        const MAX_RGBA_BYTES: u64 = 512 * 1024 * 1024;
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(16_384);
         limits.max_image_height = Some(16_384);
@@ -647,9 +675,11 @@ pub fn decode_tex_mipmap_to_rgba8(
         let img = reader
             .decode()
             .map_err(|e| invalid(format!("FreeImage decode failed: {e}")))?;
-        // `to_rgba8()` materializes a fresh RGBA buffer: a decoded L8/RGB image at the
-        // dimension caps could expand to ~1 GiB past the decode allocation cap. Bound
-        // the conversion by the decoded dimensions before allocating it.
+        // The conversion materializes a fresh RGBA buffer (a decoded L8/RGB image at
+        // the dimension caps could expand well past the decode allocation cap), so
+        // bound it by the decoded dimensions before allocating. `into_rgba8()`
+        // consumes the decoded image (no clone when it is already RGBA8), keeping
+        // the peak at decoded-buffer + output rather than two full copies.
         let rgba_bytes = u64::from(img.width())
             .checked_mul(u64::from(img.height()))
             .and_then(|pixels| pixels.checked_mul(4));
@@ -658,7 +688,7 @@ pub fn decode_tex_mipmap_to_rgba8(
                 "Decoded image too large to convert to RGBA8 within the size cap",
             ));
         }
-        return Ok(img.to_rgba8().into_raw());
+        return Ok(img.into_rgba8().into_raw());
     }
 
     // 2. Native Wallpaper Engine pixel & block-compressed formats.

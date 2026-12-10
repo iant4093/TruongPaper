@@ -327,50 +327,33 @@ pub fn read_exif_line(path: &Path) -> Option<String> {
     parse_jpeg_exif(&head).and_then(|s| s.line())
 }
 
-/// The canonical form of `path` when it lies inside a `wallpapers/photos/` cache root
-/// (the layout every caller passes: `app_data_dir.join(file_path)` with
-/// `file_path = wallpapers/photos/<id>.jpg`), else `None`. This function has no
-/// app-data parameter, so the cache root is derived from the layout itself — the same
-/// confinement `photo_preview` applies against its known root, expressed over the
-/// canonical path. Residual: a file planted anywhere under *a* `wallpapers/photos`
-/// directory is in bounds; the no-follow open still refuses a final-component symlink.
+/// The canonical form of `path` when it is a direct child of a `wallpapers/photos/`
+/// cache directory (the layout every caller passes: `app_data_dir.join(file_path)`
+/// with `file_path = wallpapers/photos/<id>.jpg`), else `None`. This function has no
+/// app-data parameter (its callers in `commands/photo.rs` are outside this module's
+/// edit scope for the root-param form), so the cache root is derived from the layout
+/// itself — the same confinement `photo_preview` applies against its known root,
+/// expressed over the canonical path, tightened to the exact one-level layout.
+/// Residual: a file planted directly under *a* `wallpapers/photos` directory is in
+/// bounds; the fd-relative no-follow open still refuses symlink components.
 fn confined_cache_path(path: &Path) -> Option<std::path::PathBuf> {
     let canon = std::fs::canonicalize(path).ok()?;
-    let components: Vec<std::ffi::OsString> = canon
-        .components()
-        .map(|c| c.as_os_str().to_os_string())
-        .collect();
-    let confined = components
-        .windows(2)
-        .any(|pair| pair[0] == "wallpapers" && pair[1] == "photos");
+    let parent = canon.parent()?;
+    let confined = parent.file_name().is_some_and(|n| n == "photos")
+        && parent
+            .parent()
+            .and_then(|grandparent| grandparent.file_name())
+            .is_some_and(|n| n == "wallpapers");
     confined.then_some(canon)
 }
 
-/// Opens `path` for reading; on Unix with `O_NOFOLLOW | O_NONBLOCK` so a swapped-in
-/// symlink is refused rather than followed and opening a FIFO/device cannot block
-/// before the caller can fstat the descriptor (regular files ignore `O_NONBLOCK`).
+/// Opens `path` for reading without following any symlink component (fd-relative
+/// `openat` walk on Unix, final-path verification on Windows — see
+/// `photo_preview::open_no_follow_sync`), so a swapped-in symlink is refused rather
+/// than followed and opening a FIFO/device cannot block before the caller can fstat
+/// the descriptor (regular files ignore `O_NONBLOCK`).
 fn open_nonblocking(path: &Path) -> Option<std::fs::File> {
-    #[cfg(target_os = "macos")]
-    const O_NONBLOCK: i32 = 0x0004;
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x0100;
-    #[cfg(target_os = "linux")]
-    const O_NONBLOCK: i32 = 0x0800;
-    #[cfg(target_os = "linux")]
-    const O_NOFOLLOW: i32 = 0x2_0000;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK | O_NOFOLLOW)
-            .open(path)
-            .ok()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        std::fs::File::open(path).ok()
-    }
+    crate::photo_preview::open_no_follow_sync(path).ok()
 }
 
 /// Finds the EXIF APP1 segment of a JPEG and reads the camera settings.

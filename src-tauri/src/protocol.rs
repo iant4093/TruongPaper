@@ -112,8 +112,24 @@ pub fn serve(
     // predicate decodes itself, but a doubly-encoded reserved name must never reach the
     // VFS layer that decodes again).
     let decoded_path = percent_decode(uri.path());
-    if truongpaper_renderer::is_reserved_video_host_path(&decoded_path) {
+    // A decoded NUL truncates the path at the C/NTFS layers downstream
+    // (`__video_host__.html%00.png` would open the loose wallpaper file of that name
+    // on Windows), and the renderer predicate deliberately returns false for
+    // NUL-bearing paths. Judge the pre-NUL prefix here instead: a reserved name in
+    // front of the NUL still gets the built-in page; any other NUL-bearing path is
+    // refused outright rather than handed to a truncating layer.
+    let decoded_twice = percent_decode(&decoded_path);
+    let up_to_nul = decoded_twice.split('\0').next().unwrap_or("");
+    // Mirror the renderer's Unicode folding locally as well: a dotless `ı` folds to
+    // `i` the way case-insensitive filesystems compare it, so it must not slip a
+    // differently-spelled reserved name past this check even if the predicate's own
+    // folding lags behind.
+    let folded = up_to_nul.replace('\u{0131}', "i");
+    if truongpaper_renderer::is_reserved_video_host_path(&folded) {
         return serve_video_host_builtin(&request);
+    }
+    if decoded_twice.contains('\0') {
+        return plain_response(StatusCode::BAD_REQUEST, b"Bad Request");
     }
     // No `Access-Control-Allow-Origin: *` here (the platform handler only echoes our own
     // origins): an error page must not tell arbitrary origins this scheme answered.
@@ -227,10 +243,15 @@ mod tests {
         );
         assert!(!body.contains("evil wallpaper player"));
         // Percent-encoded spellings of the reserved name cannot shadow it either.
+        // A NUL suffix truncates at C/NTFS layers downstream (it must still hit the
+        // built-in), and a dotless `ı` folds to `i` on case-insensitive filesystems.
         for encoded in [
             "%5f%5fvideo_host%5f%5f.html",
             "%5F%5FVIDEO_HOST%5F%5F.HTML",
             "__video_host__%2ehtml",
+            "__video_host__.html%00.png",
+            "__video_host__.html%2500.png",
+            "__v\u{0131}deo_host__.html",
         ] {
             let res = serve(Some(&host), "main", req(encoded, None));
             let body = String::from_utf8_lossy(res.body());
@@ -239,6 +260,9 @@ mod tests {
                 "builtin must win for {encoded}: {body:.80}"
             );
         }
+        // A NUL inside any other path is refused, never truncated into a loose file.
+        let res = serve(Some(&host), "main", req("clip.mp4%00.png", None));
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

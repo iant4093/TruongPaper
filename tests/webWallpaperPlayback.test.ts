@@ -718,6 +718,28 @@ it('honours WAAPI ids: an animation created with the reveal id stays exempt whil
   expect(revealAnim.playState).toBe('running');
 });
 
+it('exempts a reveal-id animation created while paused at a nonzero rate, while other new animations freeze at that rate', () => {
+  const { win, FakeElement } = page();
+  // Nonzero (2x) rate first, then pause, THEN create: the reveal exemption
+  // and the new rate must both apply at creation time, not just to
+  // animations that already existed when the rate changed.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  const element = new FakeElement();
+  const revealAnim = element.animate(undefined, { id: 'truongpaper-reveal' });
+  const other = element.animate(undefined, { id: 'my-anim' });
+  expect(revealAnim.id).toBe('truongpaper-reveal');
+  expect(revealAnim.playState).toBe('running'); // exempt even at rate 2
+  expect(revealAnim.playbackRate).toBe(1); // reveal keeps its own rate
+  expect(other.playState).toBe('paused');
+  expect(other.playbackRate).toBe(2); // frozen at the current scaled rate
+  win.__truongpaper_set_paused(false);
+  expect(other.playState).toBe('running');
+  expect(other.playbackRate).toBe(2);
+  expect(revealAnim.playState).toBe('running');
+  expect(revealAnim.playbackRate).toBe(1);
+});
+
 it('calls interval handlers with window as this and re-arms even when the handler throws', () => {
   const p = page();
   const { win } = p;

@@ -60,6 +60,20 @@ it('previews a result and downloads only after the explicit button', async () =>
   await act(async () => { fireEvent.click(screen.getByRole('button', {name:'Download with Steam'})); });
   expect(invokeMock).toHaveBeenCalledWith('steam_download_workshop_item', { urlOrId: item.workshopId, source: 'steam' });
   expect(useAppStore.getState().authModalOpen).toBe(true);
+  // The login failure must KEEP the preview: the inspected item is still
+  // the store's preview, and once the auth sheet closes the preview
+  // dialog is back (not discarded by the failed download's auth detour).
+  expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: item.workshopId });
+  await act(async () => { useAppStore.setState({ authModalOpen: false }); });
+  expect(screen.getByRole('dialog', {name:'Workshop Preview'})).toBeTruthy();
+  // A NON-login Steam download failure keeps the preview open in place
+  // (no auth sheet) and surfaces its own error inside the preview.
+  invokeMock.mockImplementation(async (cmd) => { if (cmd === 'steam_download_workshop_item') throw new Error('Disk full while writing the download'); return item; });
+  await act(async () => { fireEvent.click(screen.getByRole('button', {name:'Download with Steam'})); });
+  expect(useAppStore.getState().authModalOpen).toBe(false);
+  expect(screen.getByRole('dialog', {name:'Workshop Preview'})).toBeTruthy();
+  expect(useAppStore.getState().inspectedWorkshop).toMatchObject({ workshopId: item.workshopId });
+  expect(screen.getByRole('alert').textContent).toContain('Disk full while writing the download');
 });
 it('offers Sign in (without opening it) when previewing needs a Steam login', async () => {
   invokeMock.mockImplementation(async (cmd: string) => {
@@ -68,13 +82,44 @@ it('offers Sign in (without opening it) when previewing needs a Steam login', as
     if (cmd === 'steam_inspect_url') throw new Error('Steam login required');
     return {};
   });
-  render(<WorkshopBrowser />);
+  render(<><WorkshopBrowser /><WorkshopPreviewModal /></>);
   const result = await screen.findByRole('button', { name: 'Preview Test mountain' });
   await act(async () => { fireEvent.click(result); });
   expect(await screen.findByText('Steam login required')).toBeTruthy();
   expect(useAppStore.getState().authModalOpen).toBe(false);
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Sign in' })); });
   expect(useAppStore.getState().authModalOpen).toBe(true);
+  // Successful preview clears the failed-inspect error AND its Sign-in
+  // offer: close the auth sheet, let the inspect succeed, preview again —
+  // the preview dialog opens and neither the old error text nor a Sign in
+  // button remains.
+  await act(async () => { useAppStore.setState({ authModalOpen: false }); });
+  invokeMock.mockImplementation(async (cmd: string, args?: { urlOrId?: string }) => {
+    if (cmd === 'steam_browse_workshop') return page;
+    if (cmd === 'steam_guest_availability') return {};
+    if (cmd === 'steam_inspect_url') return { ...item, workshopId: args?.urlOrId ?? item.workshopId };
+    return {};
+  });
+  await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Preview Test mountain' })); });
+  expect(await screen.findByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+  expect(screen.queryByText('Steam login required')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+});
+it('hides Sign in when the failed inspect error is NOT a login error', async () => {
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_browse_workshop') return page;
+    if (cmd === 'steam_guest_availability') return {};
+    if (cmd === 'steam_inspect_url') throw new Error('Workshop item not found');
+    return {};
+  });
+  render(<WorkshopBrowser />);
+  const result = await screen.findByRole('button', { name: 'Preview Test mountain' });
+  await act(async () => { fireEvent.click(result); });
+  expect(await screen.findByText('Workshop item not found')).toBeTruthy();
+  // The error shows, but no Sign in offer (signing in cannot fix a missing
+  // item) and no auth sheet.
+  expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+  expect(useAppStore.getState().authModalOpen).toBe(false);
 });
 it('keeps the newest preview when an older inspect resolves late', async () => {
   const resolvers: Array<(value: typeof item) => void> = [];

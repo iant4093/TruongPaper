@@ -174,6 +174,9 @@ it('disables every instance while an import is pending, then re-enables them', a
   invokeMock.mockImplementation(() => new Promise((resolve) => { releaseImport = resolve; }));
   render(<><LocalImport /><LocalImport label="Import a video or folder" /></>);
   const triggers = () => screen.getAllByRole('button', { name: /Import/ }) as HTMLButtonElement[];
+  // The busy trigger had focus when this instance started the import…
+  triggers()[0].focus();
+  expect(document.activeElement).toBe(triggers()[0]);
   fireEvent.click(triggers()[0]);
   await act(async () => { fireEvent.click(screen.getAllByRole('menuitem', { name: 'Video file' })[0]); });
   // Busy is shared: both instances are inert and say so while the import hangs.
@@ -183,6 +186,10 @@ it('disables every instance while an import is pending, then re-enables them', a
   await act(async () => { releaseImport(item); });
   await vi.waitFor(() => expect(triggers().every((b) => !b.disabled)).toBe(true));
   expect(useAppStore.getState().selectedWallpaperId).toBe('local:clip-1234abcd');
+  // …so focus is RESTORED to that (now re-enabled) trigger when the
+  // import settles, instead of being stranded on <body> after the
+  // disabled-while-busy render dropped it.
+  await vi.waitFor(() => expect(document.activeElement).toBe(triggers()[0]));
 });
 
 it('reports failures through onError when the caller provides one', async () => {
@@ -281,6 +288,11 @@ it('shows the two choices in a menu that closes on Escape', () => {
   expect(screen.queryByRole('menu')).toBeNull();
   fireEvent.click(trigger);
   expect(screen.getAllByRole('menuitem').map((i) => i.textContent)).toEqual(['Folder with project.json', 'Video file']);
+  // Focus inside the menu, Escape: the menu closes AND focus is restored
+  // to the trigger (stranded on <body> would fail keyboard users).
+  screen.getAllByRole('menuitem')[0].focus();
+  expect(document.activeElement).toBe(screen.getAllByRole('menuitem')[0]);
   fireEvent.keyDown(document, { key: 'Escape' });
   expect(screen.queryByRole('menu')).toBeNull();
+  expect(document.activeElement).toBe(trigger);
 });

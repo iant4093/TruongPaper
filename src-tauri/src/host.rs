@@ -637,16 +637,25 @@ impl WallpaperHost {
     }
 
     /// The monitor whose *installed* runtime `monitor_id` draws, at call
-    /// time: the span source when an apply actually landed there (its
-    /// installed runtime is span-eligible), even if this display's own
-    /// entry still pins it per-display; otherwise the entry
-    /// `route_apply_locked` would choose for this display's installed
-    /// runtime kind. Unlike [`Self::route_apply`] (an apply-time decision based
-    /// on the incoming runtime kind), this reads the runtimes actually
-    /// installed, so post-install callers (accent color) attribute the
-    /// apply to the entry that landed rather than re-deriving a routing
-    /// that may have moved since. One stash -> monitors hold covers the
-    /// span-source read and both entries.
+    /// time. Unlike [`Self::route_apply`] (an apply-time decision based on
+    /// the incoming runtime kind), this reads the runtimes actually
+    /// installed, so post-install callers (accent color, the scheduler's
+    /// per-display restore decisions) attribute an apply to the entry it
+    /// draws from rather than re-deriving a routing that may have moved
+    /// since. One stash -> monitors hold covers the span-source read and
+    /// both entries.
+    ///
+    /// Decision table (mirrors the renderer's `display_is_spanned` in
+    /// `desktop_host`: a display draws the span source only when span mode
+    /// is on, the source entry is span-eligible, and the display's own
+    /// runtime does not pin it per-display):
+    ///
+    /// | span source | `monitor_id`'s own entry | result |
+    /// |---|---|---|
+    /// | none, or `monitor_id` itself | anything | `monitor_id` |
+    /// | any | pinned own Web/Video/Application runtime | `monitor_id` (drawn per-display in its own window, never via span) |
+    /// | entry exists and is span-eligible (Photo/Scene) | absent, `None`-active, Photo or Scene | the span source (the display actually draws via span) |
+    /// | missing entry, or `None`/Web/Video/Application active | anything not pinned above | `monitor_id` (the renderer draws the display's own runtime: a missing/`None` source has nothing span-eligible to draw, so it must not fall through to `route_apply_locked`'s apply-time eligibility, which treats a missing/`None` source as eligible for an *incoming* runtime that would create the entry) |
     pub fn routed_entry_id(&self, monitor_id: &str) -> String {
         let _stash = self.clobbered_span_source.lock();
         let monitors = self.monitors.lock();
@@ -657,25 +666,29 @@ impl WallpaperHost {
         if source == monitor_id {
             return monitor_id.to_string();
         }
-        // An apply that actually landed on the span source (its installed
-        // runtime there is span-eligible) is attributed to the source even
-        // when this display's own entry is pinned per-display: the pinned
-        // entry is the stale pre-apply runtime, not the landed one, and
-        // post-install callers (accent) must credit the landed entry.
-        // Otherwise re-derive the entry `route_apply_locked` would choose
-        // for the installed runtime kind on this display (span-eligible
-        // installed ⇒ source when the source can be drawn spanned, else
-        // this display itself).
+        // Pinned own runtime: this display draws its own Web/Video/
+        // Application window per-display regardless of the span source.
+        let target_pinned = monitors.get(monitor_id).is_some_and(|rt| {
+            matches!(
+                rt.active,
+                ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
+            )
+        });
+        if target_pinned {
+            return monitor_id.to_string();
+        }
+        // Span-drawn only when the source entry exists and is span-eligible
+        // (the renderer's `display_is_spanned` gate). A missing or
+        // `None`-active source serves nothing to span, so the display draws
+        // its own runtime.
         let source_draws = monitors
             .get(&source)
             .is_some_and(|rt| rt.active.span_eligible());
         if source_draws {
-            return source;
+            source
+        } else {
+            monitor_id.to_string()
         }
-        let installed_is_gpu = monitors
-            .get(monitor_id)
-            .is_some_and(|rt| rt.active.span_eligible());
-        self.route_apply_locked(monitor_id, installed_is_gpu, &monitors)
     }
 
     /// [`Self::route_apply`] against an already-locked monitors map. Callers
@@ -1141,17 +1154,22 @@ impl WallpaperHost {
             // inlined here under the already-held locks).
             let mut restored_sources: Vec<String> = Vec::new();
             loop {
+                // Chain head = maximal insertion sequence among the entries
+                // whose written snapshot currently matches (the standing
+                // landed predecessor / this target's latest write), never
+                // HashMap iteration order: identical adjacent writes can
+                // leave several matching entries, and picking an arbitrary
+                // one restores out of chain order and strands the unwind.
                 let key = stash
                     .iter()
                     .filter(|((source_id, target), entry)| {
-                        target == monitor_id
-                            || (entry.landed && restored_sources.contains(source_id))
+                        (target == monitor_id
+                            || (entry.landed && restored_sources.contains(source_id)))
+                            && monitors
+                                .get(source_id)
+                                .is_some_and(|rt| entry.written.matches(rt))
                     })
-                    .find(|((source_id, _), entry)| {
-                        monitors
-                            .get(source_id)
-                            .is_some_and(|rt| entry.written.matches(rt))
-                    })
+                    .max_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(b.0)))
                     .map(|(key, _)| key.clone());
                 let Some(key) = key else {
                     if restored_sources.is_empty() {
@@ -1436,16 +1454,20 @@ impl WallpaperHost {
                         }
                         continue;
                     }
+                    // Seq-max landed chain head (see the `replace_runtime`
+                    // cascade): never HashMap iteration order over matching
+                    // identical writes.
                     let predecessor = stash
                         .iter()
                         .filter(|((source_id, _), entry)| {
                             entry.landed && restored_sources.contains(source_id)
                         })
-                        .find(|((source_id, _), entry)| {
+                        .filter(|((source_id, _), entry)| {
                             monitors
                                 .get(source_id)
                                 .is_some_and(|rt| entry.written.matches(rt))
                         })
+                        .max_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(b.0)))
                         .map(|(key, _)| key.clone());
                     let Some(key) = predecessor else {
                         break;
@@ -1498,8 +1520,15 @@ impl WallpaperHost {
             }
             monitors.retain(|id, _| connected.contains(id));
             stash.retain(|(source_id, _), _| connected.contains(source_id));
+            // Publish the connected set while still holding the monitors
+            // lock: `audio_demand` reads the monitors map and the connected
+            // set in one monitors-held snapshot, so releasing the lock
+            // first let an install landing in between pair the old
+            // connected set with a just-pruned (or just-created) entry.
+            // Lock order stash -> monitors -> connected matches the
+            // monitors-held read in `audio_demand`.
+            *self.connected_monitors.lock() = connected.to_vec();
         }
-        *self.connected_monitors.lock() = connected.to_vec();
         #[cfg(target_os = "windows")]
         {
             // An unplugged display's Application wallpaper would keep running unseen (or sit
@@ -1717,11 +1746,45 @@ impl WallpaperHost {
         monitor_id: &str,
         process: truongpaper_platform::application::ApplicationWallpaperProcess,
     ) {
-        let old = self
-            .applications
-            .lock()
-            .insert(monitor_id.to_string(), process);
-        if let Some(mut old) = old {
+        // The stash lock is held across the Application check and the
+        // registration (the same lock every runtime install holds through
+        // its `applications` removal in `replace_runtime_locked`): a
+        // different runtime landing between the caller's `set_runtime(
+        // Application)` and this registration must not leave a live
+        // process registered for a monitor that no longer shows an
+        // Application wallpaper. The replaced/stale process is stopped
+        // after the locks drop (`stop` waits, bounded — the install path
+        // above stops under the stash lock for the same reason).
+        let mut process = Some(process);
+        let mut replaced: Option<truongpaper_platform::application::ApplicationWallpaperProcess> =
+            None;
+        let registered = {
+            let _stash = self.clobbered_span_source.lock();
+            let monitors = self.monitors.lock();
+            let still_application = monitors
+                .get(monitor_id)
+                .is_some_and(|rt| matches!(rt.active, ActiveRuntime::Application { .. }));
+            if still_application {
+                replaced = self.applications.lock().insert(
+                    monitor_id.to_string(),
+                    process.take().expect("process is registered exactly once"),
+                );
+                true
+            } else {
+                false
+            }
+        };
+        if !registered {
+            tracing::warn!(
+                "monitor {monitor_id} is no longer showing an Application wallpaper; \
+                 stopping the process instead of registering it"
+            );
+            if let Some(mut stale) = process.take() {
+                stale.stop();
+            }
+            return;
+        }
+        if let Some(mut old) = replaced {
             old.stop();
         }
         // The webview bridge applies the current pause state to the new process.
@@ -1934,6 +1997,26 @@ impl WallpaperHost {
             // them between let a routed write land in between and capture a
             // `previous` the direct write was about to overwrite (or lose its
             // entry to the drop).
+            // Materialize each dropped entry's written fields onto its
+            // target first (in seq order, like the span-toggle drain and
+            // `retain_monitors`): the target still carries its pre-apply
+            // fields, and once this direct write supersedes the routed
+            // ones there is no stash left to restore/materialize from when
+            // the target draws its own runtime again.
+            let mut superseded: Vec<((String, String), SpanSourceSnapshot)> = stash
+                .iter()
+                .filter(|((source_id, _), _)| source_id == monitor_id)
+                .map(|(key, entry)| (key.clone(), entry.written.clone()))
+                .collect();
+            superseded.sort_by(|(a_key, _), (b_key, _)| {
+                stash[a_key]
+                    .seq
+                    .cmp(&stash[b_key].seq)
+                    .then_with(|| a_key.cmp(b_key))
+            });
+            for (key, written) in &superseded {
+                Self::materialize_written(&mut monitors, global, key, written);
+            }
             stash.retain(|(source_id, _), _| source_id != monitor_id);
             let rt = monitors
                 .entry(monitor_id.to_string())
@@ -2148,16 +2231,20 @@ impl WallpaperHost {
         } else {
             // The held stash -> monitors pair spans mutation + refresh (see
             // `refresh_clobbered_written_locked`).
-            let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> =
-                match monitors.get_mut(monitor_id) {
-                    Some(rt) => {
-                        let pre = SpanSourceSnapshot::of(rt);
-                        rt.transition_secs = secs;
-                        let post = SpanSourceSnapshot::of(rt);
-                        vec![(monitor_id.to_string(), pre, post)]
-                    }
-                    None => Vec::new(),
-                };
+            // Mirror the routed branch: an absent entry is created (with the
+            // global pause snapshot) so the transition is stored instead of
+            // dropped until the monitor's next apply.
+            let global = *self.global_paused.lock();
+            let rt = monitors
+                .entry(monitor_id.to_string())
+                .or_insert_with(|| MonitorRuntime {
+                    user_paused: global,
+                    ..MonitorRuntime::default()
+                });
+            let pre = SpanSourceSnapshot::of(rt);
+            rt.transition_secs = secs;
+            let post = SpanSourceSnapshot::of(rt);
+            let affected = vec![(monitor_id.to_string(), pre, post)];
             // A stash entry recorded against this monitor as a span source (from another
             // target's routed write) must recognise the new transition as its `written`
             // snapshot, like the other live mutators — otherwise the restore guard
@@ -2651,6 +2738,52 @@ mod tests {
             host.monitor("A").unwrap().transition_secs,
             Some(1.75),
             "entry-less span source gets an entry carrying the transition"
+        );
+    }
+
+    #[test]
+    fn routed_entry_id_follows_what_the_display_actually_draws() {
+        let host = WallpaperHost::new();
+        // No span source: the display's own entry.
+        assert_eq!(host.routed_entry_id("B"), "B");
+        // Span source with no entry yet (nothing span-eligible to draw):
+        // the display draws its own runtime, not the missing source.
+        host.set_span_source(Some("A".into()));
+        assert_eq!(host.routed_entry_id("B"), "B");
+        assert_eq!(host.routed_entry_id("A"), "A");
+        // An entry-less secondary spans once the source is eligible.
+        host.set_runtime("A", scene(), UniversalAdjustments::default(), false);
+        assert_eq!(host.routed_entry_id("B"), "A");
+        // A pinned own Web runtime draws per-display even though the span
+        // source is eligible: its own entry wins.
+        host.set_runtime(
+            "B",
+            webview(WebviewKind::Web, "B"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(host.routed_entry_id("B"), "B");
+        // Span source switched to a pinned runtime: secondaries draw their
+        // own runtime (the source has nothing span-eligible to serve) —
+        // the missing/`None`-source fallthrough must not resurrect it.
+        host.set_span_source(Some("C".into()));
+        host.set_runtime(
+            "C",
+            webview(WebviewKind::Web, "C"),
+            UniversalAdjustments::default(),
+            false,
+        );
+        assert_eq!(host.routed_entry_id("B"), "B");
+    }
+
+    #[test]
+    fn direct_transition_secs_creates_a_missing_entry() {
+        let host = WallpaperHost::new();
+        host.set_transition_secs("B", Some(3.25));
+        assert_eq!(
+            host.monitor("B").unwrap().transition_secs,
+            Some(3.25),
+            "absent direct entry is created so the transition is not lost"
         );
     }
 

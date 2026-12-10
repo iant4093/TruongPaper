@@ -115,6 +115,17 @@ describe('photo album helpers', () => {
       const url = safeAlbumUrl({ albumSlug, albumUrl: `https://iantruongphotography.com/album/${albumSlug}` });
       expect(shellOpen.test(url), `as-is ${albumSlug} -> ${url}`).toBe(true);
     }
+    // '%'-slug in the as-is loop: '100%' does NOT survive encodeURIComponent
+    // unchanged (100% → 100%25), so the as-is guard must reject the raw
+    // stored href and take the encoded fallback — whose %-escape the conf
+    // charset covers. (A raw `100%` segment would also match the conf `%`,
+    // so the exact emitted URL is pinned, not just the regex.)
+    const pctUrl = safeAlbumUrl({ albumSlug: '100%', albumUrl: 'https://iantruongphotography.com/album/100%' });
+    expect(pctUrl).toBe('https://iantruongphotography.com/album/100%25');
+    expect(shellOpen.test(pctUrl), `as-is 100% -> ${pctUrl}`).toBe(true);
+    const lonePctUrl = safeAlbumUrl({ albumSlug: '%', albumUrl: 'https://iantruongphotography.com/album/%' });
+    expect(lonePctUrl).toBe('https://iantruongphotography.com/album/%25');
+    expect(shellOpen.test(lonePctUrl), `as-is % -> ${lonePctUrl}`).toBe(true);
     // Empty slug: safeAlbumUrl('') emits the bare /album/ fallback (and the
     // stored /album/ as-is form likewise) — both must match the shell regex.
     const emptyFallback = safeAlbumUrl({ albumSlug: '', albumUrl: 'not a url' });

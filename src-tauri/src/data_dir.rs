@@ -330,10 +330,12 @@ fn has_leftover_entries(old_dir: &Path, new_dir: &Path) -> bool {
             if std::fs::symlink_metadata(new_dir.join(relative)).is_err() {
                 return true;
             }
-            if entry
-                .file_type()
-                .is_ok_and(|t| t.is_dir() && !t.is_symlink())
-            {
+            // Recurse only into real-dir <-> real-dir pairs: a symlinked
+            // (or plain-file) counterpart is a deliberate skip in
+            // `move_contents` (it never merges through a symlink), so
+            // counting the old subtree's nested entries as leftovers
+            // would retain the marker (and re-run the rewrite) forever.
+            if is_real_dir(&path) && is_real_dir(&new_dir.join(&relative)) {
                 pending.push(path);
             }
         }
@@ -450,18 +452,19 @@ pub fn choose_and_migrate(
                     (new_dir.to_path_buf(), Some(marker_old))
                 }
                 Err(err) => {
-                    // Still report the old folder: the caller must run the
-                    // path rewrite against the (already moved) database on
-                    // this launch — skipping it stranded stored paths at the
-                    // old prefix until a later launch happened to retry the
-                    // move. The rewrite's leftover/coverage checks keep the
-                    // marker while the rolled-back leftovers remain, so the
-                    // move is still retried next launch.
+                    // Still report the old folder so the caller runs the
+                    // path rewrite against the (already moved) database —
+                    // but that rewrite now defers itself while leftovers
+                    // remain (see `rewrite_moved_paths`' pre-commit check),
+                    // instead of committing new-root paths for folders
+                    // that rolled back to the old folder. The marker is
+                    // kept, so the move is retried next launch and the
+                    // rewrite runs once it completes.
                     tracing::warn!(
                         "moving leftover app data from {} to {} failed: {err}; using the \
-                         new folder (which holds the database) for this launch and \
-                         still running the path rewrite; the migration marker is kept \
-                         while leftovers remain so the move is retried on the next launch",
+                         new folder (which holds the database) for this launch; \
+                         the path rewrite is deferred until the leftover move \
+                         completes, and the migration marker is kept for the retry",
                         marker_old.display(),
                         new_dir.display()
                     );
@@ -750,6 +753,24 @@ pub fn rewrite_moved_paths(
     // the coverage check below proves no old-prefix rows remain).
     let old = strip_verbatim_prefix(old_dir.to_string_lossy().trim_end_matches(['\\', '/']));
     let new = strip_verbatim_prefix(new_dir.to_string_lossy().trim_end_matches(['\\', '/']));
+    // Leftover check BEFORE committing any path: when the leftover move
+    // rolled back (entries back in the old folder), rewriting the pending
+    // deletes / stored paths to the new root now would point them at
+    // folders that are not there — the startup sweep would miss the
+    // pending folders in the old folder and they would resurface once
+    // the move later succeeds. Defer the whole rewrite until the
+    // leftovers resolve (next launch retries the move first); the
+    // marker stays because this early return never clears it. The
+    // post-commit check below remains as a belt for a move racing us
+    // between this check and the commit.
+    if has_leftover_entries(old_dir, new_dir) {
+        tracing::warn!(
+            "app data move leftovers remain in {}; deferring the path rewrite \
+             (and keeping the migration marker) until the move completes",
+            old_dir.display()
+        );
+        return Ok(0);
+    }
     let tx = conn.unchecked_transaction()?;
     let mut changed = 0;
     // Pending wallpaper deletes are absolute folder paths too (in the
@@ -790,13 +811,21 @@ pub fn rewrite_moved_paths(
         }
         // Per-dir pending-delete marker keys embed the folder path in the
         // key itself (`pending_delete_live_row:<dir>` /
-        // `pending_delete_owner:<dir>`): rename each key whose dir suffix
-        // moves to the new root (same prefix rules), or exact-key lookups
-        // under the new root miss a live-row override / owner token and the
-        // sweep can delete a live folder (or resurrect a tombstone). When
-        // the new-root key already exists the values merge by truthiness
-        // (see below) and the stale old-root key is dropped.
-        for prefix in ["pending_delete_live_row:", "pending_delete_owner:"] {
+        // `pending_delete_owner:<dir>`, and the persisted
+        // `completed_delete_gen:<dir>` counters): rename each key whose dir
+        // suffix moves to the new root (same prefix rules), or exact-key
+        // lookups under the new root miss a live-row override / owner token
+        // (the sweep can delete a live folder or resurrect a tombstone)
+        // and miss a completed-delete generation (a delete completing
+        // after the move would read as generation 0 and could resurrect
+        // the deleted backup). When the new-root key already exists the
+        // values merge (truthiness for markers, max for generations — see
+        // below) and the stale old-root key is dropped.
+        for prefix in [
+            "pending_delete_live_row:",
+            "pending_delete_owner:",
+            "completed_delete_gen:",
+        ] {
             let keys: Vec<(String, String)> = {
                 let mut stmt = tx.prepare(
                     "SELECT key, value_json FROM settings \
@@ -853,6 +882,15 @@ pub fn rewrite_moved_paths(
                             (old_true || new_true)
                                 .then(|| serde_json::json!(old_true || new_true).to_string())
                                 .filter(|merged| merged != &existing_json)
+                        } else if prefix == "completed_delete_gen:" {
+                            // Generations merge by max (the seeding rule):
+                            // a completed delete recorded under either
+                            // root must survive the rename.
+                            let old_gen = serde_json::from_str::<u64>(&value_json).unwrap_or(0);
+                            let new_gen = serde_json::from_str::<u64>(&existing_json).unwrap_or(0);
+                            let merged_gen = old_gen.max(new_gen);
+                            (merged_gen != new_gen)
+                                .then(|| serde_json::json!(merged_gen).to_string())
                         } else {
                             let old_token = serde_json::from_str::<serde_json::Value>(&value_json)
                                 .ok()
@@ -987,7 +1025,11 @@ pub fn rewrite_moved_paths(
         // Marker keys embed the old root in the key: any key whose dir
         // suffix still rewrites counts as uncovered, so the marker is
         // kept and the (idempotent) rename is retried next launch.
-        for prefix in ["pending_delete_live_row:", "pending_delete_owner:"] {
+        for prefix in [
+            "pending_delete_live_row:",
+            "pending_delete_owner:",
+            "completed_delete_gen:",
+        ] {
             let mut stmt =
                 conn.prepare("SELECT key FROM settings WHERE substr(key, 1, length(?1)) = ?1")?;
             let mapped = stmt.query_map(params![prefix], |r| r.get::<_, String>(0))?;
@@ -1237,6 +1279,26 @@ mod tests {
             choose_and_migrate(&old, &new, "truongpaper.db"),
             (new, None)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leftover_check_stops_at_symlink_counterparts() {
+        let root = temp("leftover-symlink");
+        let (old, new) = (root.join("Roaming"), root.join("Local"));
+        std::fs::create_dir_all(old.join("wallpapers/1")).unwrap();
+        std::fs::write(old.join("wallpapers/1/project.json"), "{}").unwrap();
+        std::fs::create_dir_all(new.join("elsewhere")).unwrap();
+        std::fs::create_dir_all(new.join("wallpapers")).unwrap();
+        // The new counterpart is a symlink: `move_contents` deliberately
+        // skips the whole subtree, so the nested file must not count as a
+        // leftover (which would retain the marker forever).
+        std::os::unix::fs::symlink(new.join("elsewhere"), new.join("wallpapers/1")).unwrap();
+        assert!(!has_leftover_entries(&old, &new));
+        // A missing counterpart still counts.
+        std::fs::remove_file(new.join("wallpapers/1")).unwrap();
+        assert!(has_leftover_entries(&old, &new));
         let _ = std::fs::remove_dir_all(&root);
     }
 

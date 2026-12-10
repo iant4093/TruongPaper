@@ -945,6 +945,14 @@ struct SceneNode {
     parent: Option<usize>,
     world: Mat4,
     layer: Option<usize>,
+    /// Script-driven visibility for a pseudo-layer (transform-only group
+    /// with no `SceneLayer`): `effective_visible` consults this instead of
+    /// falling back to the authored object visibility.
+    script_visible: Option<bool>,
+    /// Whether `apply_layer_state` wrote this pseudo-layer node's
+    /// transform: `apply_user_properties` must preserve that script state
+    /// instead of clobbering it with the authored/user-bound transform.
+    script_driven: bool,
     fallback_size: Vec2,
     /// Parent puppet attachment point this node's origin is measured from (parent-local).
     attachment: Vec3,
@@ -1472,6 +1480,10 @@ impl SceneGraph {
         if let Some(raw) = &raw {
             graph.apply_attachments(vfs, raw);
         }
+        // Re-resolve AFTER build/attach: the first pass ran with no nodes,
+        // so a perspective camera hung off a puppet attachment point (or
+        // ruled by a parent alignment) resolved against zero attachments.
+        graph.resolve_general(perspective);
         if gif_scene && !perspective && graph.scene.general.orthogonalprojection.auto {
             graph.fit_gif_scene();
         }
@@ -1728,14 +1740,22 @@ impl SceneGraph {
                             state[node] = 0;
                         }
                     }
-                    Some(_) => {
+                    Some(k) => {
+                        // Only the cycle MEMBERS (stack[k..]) are rooted/
+                        // detached; the stack below the entry (ancestors
+                        // above the cycle entry in walk order, i.e. nodes
+                        // whose parent chain leads into the cycle) stays
+                        // parented to the rooted entry node.
                         let name = objects[i].name.clone();
                         self.warn(format!(
                             "object {i} ({name}) is part of a parent cycle; treated as root"
                         ));
-                        parents[i] = None;
-                        for &node in &stack {
+                        for &node in &stack[k..] {
+                            parents[node] = None;
                             state[node] = 2;
+                        }
+                        for &node in &stack[..k] {
+                            state[node] = 1;
                         }
                     }
                 }
@@ -1758,6 +1778,8 @@ impl SceneGraph {
                 parent: parents[i],
                 world: Mat4::IDENTITY,
                 layer: None,
+                script_visible: None,
+                script_driven: false,
                 fallback_size,
                 attachment: Vec3::ZERO,
                 has_attachment: false,
@@ -2352,11 +2374,14 @@ impl SceneGraph {
             };
             let visible = match node.layer {
                 Some(pl) => self.layers[pl].visible,
-                None => self
-                    .scene
-                    .objects
-                    .get(obj)
-                    .is_none_or(|o| resolve_bound_bool(&o.visible, &self.user_props)),
+                // Pseudo-layer (no SceneLayer): a script-written visibility
+                // (`apply_layer_state`) propagates to descendants here.
+                None => node.script_visible.unwrap_or_else(|| {
+                    self.scene
+                        .objects
+                        .get(obj)
+                        .is_none_or(|o| resolve_bound_bool(&o.visible, &self.user_props))
+                }),
             };
             if !visible {
                 return false;
@@ -2378,12 +2403,16 @@ impl SceneGraph {
         Some((obj.name.as_str(), &node.transform))
     }
 
-    /// Index of the first layer whose name (or id string) equals `key`.
+    /// Index of the layer `key` addresses: the exact `key()` owner wins
+    /// per slot, then a name match, then an id-string match. Script slots
+    /// are generated from `key()`, so a name-first scan handed a dup-key
+    /// query (or a key that collides with another layer's name, e.g. an
+    /// unnamed layer whose key is its id string) to the wrong layer.
     pub fn find_layer(&self, key: &str) -> Option<usize> {
         self.layers
             .iter()
-            .position(|l| l.name == key)
-            .or_else(|| self.layers.iter().position(|l| l.key() == key))
+            .position(|l| l.key() == key)
+            .or_else(|| self.layers.iter().position(|l| l.name == key))
             .or_else(|| {
                 self.layers
                     .iter()
@@ -2896,25 +2925,38 @@ impl SceneGraph {
         alpha: f32,
         visible: bool,
     ) -> bool {
-        let Some(li) = self.find_layer(name) else {
-            // Pseudo-layer: a transform-only group parent has a node but no
-            // layer, so `find_layer` misses it and scripted `thisLayer`
-            // state for the group was dropped. Resolve it the same way
-            // `find_layer` resolves layers (by name, then id string, then
-            // `#<object index>`) over *all* scene objects and write the
-            // transform onto its node — children follow through the pivot
-            // prefix in `recompute_world`. (Colour/alpha/visible have no
-            // node storage for a transform-only group; the transform is
-            // the state a group script drives.)
-            let pseudo_node = (0..self.scene.objects.len())
-                .find(|&i| self.scene.objects[i].name == name)
-                .or_else(|| {
-                    (0..self.scene.objects.len()).find(|&i| {
-                        self.scene.objects[i].id.map(|id| id.to_string()).as_deref() == Some(name)
+        // Pseudo-layer resolution (only when `find_layer` misses): a
+        // transform-only group parent has a node but no layer, so scripted
+        // `thisLayer` state for the group was dropped. Resolve it the same
+        // way `find_layer` resolves layers (by name, then id string, then
+        // `#<object index>`) over *all* scene objects. The `#<index>` form
+        // can also address a LAYERED object `find_layer` missed (a named
+        // layer's key is its name, not `#index`): those write through the
+        // layer path below — writing the node directly was clobbered by
+        // `recompute_world`'s node<-layer transform sync.
+        let mut pseudo_ni: Option<usize> = None;
+        let li = match self.find_layer(name) {
+            Some(li) => Some(li),
+            None => {
+                pseudo_ni = (0..self.scene.objects.len())
+                    .find(|&i| self.scene.objects[i].name == name)
+                    .or_else(|| {
+                        (0..self.scene.objects.len()).find(|&i| {
+                            self.scene.objects[i].id.map(|id| id.to_string()).as_deref()
+                                == Some(name)
+                        })
                     })
-                })
-                .or_else(|| (0..self.scene.objects.len()).find(|&i| name == format!("#{i}")));
-            let Some(ni) = pseudo_node else {
+                    .or_else(|| (0..self.scene.objects.len()).find(|&i| name == format!("#{i}")));
+                pseudo_ni.and_then(|ni| self.nodes.get(ni).and_then(|n| n.layer))
+            }
+        };
+        let Some(li) = li else {
+            // True pseudo-layer (no SceneLayer): write the transform onto
+            // its node — children follow through the pivot prefix in
+            // `recompute_world` — and record script visibility so
+            // `effective_visible` propagates it to descendants. (Colour/
+            // alpha have no node storage for a transform-only group.)
+            let Some(ni) = pseudo_ni else {
                 return false;
             };
             let Some(node) = self.nodes.get_mut(ni) else {
@@ -2924,6 +2966,8 @@ impl SceneGraph {
             node.transform.scale = finite_or_vec3(scale, node.transform.scale);
             node.transform.angles = finite_or_vec3(angles, node.transform.angles);
             node.transform.size = finite_or_vec2(size, node.transform.size);
+            node.script_visible = Some(visible);
+            node.script_driven = true;
             self.recompute_world();
             return true;
         };
@@ -2970,16 +3014,33 @@ impl SceneGraph {
         }
         self.user_props.extend(changed);
         self.resolve_particle_overrides();
-        let perspective = self.camera.projection.is_perspective();
-        self.resolve_general(perspective);
+        // Refresh node transforms FIRST (including alignments, which the
+        // perspective camera resolution reads for attachment offsets):
+        // resolving `general` against stale alignments misplaced attached
+        // cameras after a property change. Pseudo-layer nodes written by
+        // scripts (`apply_layer_state`, no SceneLayer) keep their script
+        // transform instead of being clobbered by the authored one.
         for i in 0..self.nodes.len() {
             let fallback = self.nodes[i].fallback_size;
             let t = resolve_transform(&self.scene.objects[i], &self.user_props, fallback);
+            let preserve_script = self.nodes[i].script_driven && self.nodes[i].layer.is_none();
+            let script_origin = self.nodes[i].transform.origin;
+            let script_scale = self.nodes[i].transform.scale;
+            let script_angles = self.nodes[i].transform.angles;
+            let script_size = self.nodes[i].transform.size;
             self.nodes[i].transform = t.clone();
+            if preserve_script {
+                self.nodes[i].transform.origin = script_origin;
+                self.nodes[i].transform.scale = script_scale;
+                self.nodes[i].transform.angles = script_angles;
+                self.nodes[i].transform.size = script_size;
+            }
             if let Some(li) = self.nodes[i].layer {
                 self.layers[li].transform = t;
             }
         }
+        let perspective = self.camera.projection.is_perspective();
+        self.resolve_general(perspective);
         for li in 0..self.layers.len() {
             self.resolve_layer_values(li);
         }

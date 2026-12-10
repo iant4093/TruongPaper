@@ -496,10 +496,12 @@ fn open_cached_video_file(path: &Path) -> io::Result<fs::File> {
     ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Linux: O_NOFOLLOW 0o200000, O_NONBLOCK 0o4000. macOS/BSD:
-        // O_NOFOLLOW 0x0100, O_NONBLOCK 0x4.
+        // Linux: O_NOFOLLOW 0o400000, O_NONBLOCK 0o4000. (0o200000 is
+        // O_DIRECTORY — the old value silently dropped the no-follow
+        // guarantee while still opening regular files fine.)
+        // macOS/BSD: O_NOFOLLOW 0x0100, O_NONBLOCK 0x4.
         let flags: i32 = if cfg!(target_os = "linux") {
-            0o200000 | 0o4000
+            0o400000 | 0o4000
         } else {
             0x0100 | 0x4
         };

@@ -435,7 +435,12 @@ async fn fresh(path: &Path) -> Option<Vec<u8>> {
     // cache dir and misses instead of being followed and served.
     let canon = tokio::fs::canonicalize(path).await.ok()?;
     let parent_canon = tokio::fs::canonicalize(path.parent()?).await.ok()?;
-    if canon.parent() != Some(parent_canon.as_path()) {
+    // The canonical path must be the expected cache file *itself*
+    // (canonical parent + this file name), not merely some other file in
+    // the same directory: a symlink planted at the cache name pointing at
+    // a sibling file would otherwise pass a parent-only check and serve
+    // the sibling's bytes as this fingerprint's preview.
+    if canon != parent_canon.join(path.file_name()?) {
         return None;
     }
     let file = tokio::fs::File::from_std(crate::photo_preview::open_no_follow_sync(&canon).ok()?);
@@ -467,8 +472,9 @@ async fn fresh(path: &Path) -> Option<Vec<u8>> {
 
 fn is_jpeg(bytes: &[u8]) -> bool {
     // Structural scan beyond SOI/EOI: walk marker segments (each length
-    // checked against the buffer) up to the SOS segment, then require the
-    // entropy data to terminate in EOI exactly at the end. Our encoder
+    // checked against the buffer), requiring an SOF0/SOF2 frame header
+    // before the SOS segment, then require the entropy data to terminate
+    // in EOI exactly at the end. Our encoder
     // always emits well-formed segment structure terminated by EOI, so a
     // truncated write or stray file carrying only the SOI/EOI bookends
     // (with garbage between them) misses and regenerates instead of being
@@ -478,6 +484,7 @@ fn is_jpeg(bytes: &[u8]) -> bool {
     }
     let mut pos = 2usize; // past SOI
     let mut saw_sos = false;
+    let mut saw_sof = false;
     while pos + 1 < bytes.len() {
         if bytes[pos] != 0xFF {
             return false;
@@ -498,8 +505,10 @@ fn is_jpeg(bytes: &[u8]) -> bool {
             0x01 | 0xD0..=0xD7 => pos = at,
             0xDA => {
                 // SOS: a length-prefixed header, then entropy-coded data
-                // running to the final EOI (already checked above).
-                if at + 1 >= bytes.len() {
+                // running to the final EOI (already checked above). A
+                // frame header (SOF0/SOF2) must have preceded it — entropy
+                // data with no frame is not a decodable JPEG.
+                if !saw_sof || at + 1 >= bytes.len() {
                     return false;
                 }
                 let len = u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize;
@@ -525,6 +534,9 @@ fn is_jpeg(bytes: &[u8]) -> bool {
                 return false;
             }
             _ => {
+                if matches!(marker, 0xC0 | 0xC2) {
+                    saw_sof = true;
+                }
                 if at + 1 >= bytes.len() {
                     return false;
                 }
@@ -848,6 +860,8 @@ mod tests {
         assert!(!is_jpeg(b"\xFF\xD8\xFF\xD9"));
         assert!(!is_jpeg(b"\xFF\xD8\xFF\xE0\x00\x10garbage\xFF\xD9"));
         assert!(!is_jpeg(b"\xFF\xD8\xFF\xDA\x00\x08abc\xFF\xD9"));
+        // SOS + entropy + EOI with no SOF frame header is not decodable.
+        assert!(!is_jpeg(b"\xFF\xD8\xFF\xDA\x00\x02\x00\xFF\xD9"));
         // A real encoder output passes the structural scan.
         let img = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]));
         let mut bytes = Vec::new();

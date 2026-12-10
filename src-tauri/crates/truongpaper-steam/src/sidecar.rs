@@ -1292,7 +1292,10 @@ fn kill_process_group(
         let leader_verified_root = root.is_some_and(|root| {
             leader_stamp.is_some_and(|stamp| leader_stamp_matches(root, stamp))
         });
-        if caller_verified_root || leader_verified_root {
+        // Trusted-snapshot gate with a deadline RECHECK after the stamp
+        // query above (which itself spawns `ps` work): past the shared
+        // budget the fresh snapshot never starts.
+        if (caller_verified_root || leader_verified_root) && Instant::now() < deadline {
             if let Some(root) = root {
                 for (d, stamp) in unix_descendant_pids(root) {
                     upsert_descendant(&mut descendants, d, stamp);
@@ -1880,8 +1883,9 @@ async fn await_pending_kills() {
 /// panic, or early return) kills the captured process group plus every descendant
 /// accumulated in `descendants`; normal paths disarm it only once a kill is
 /// registered (see `race_child_exit`: exit-first registers the tracked kill
-/// pending BEFORE disarming right after the reap, streams-first disarms in
-/// the caller just BEFORE the reap `wait()` — there is never an armed-gap
+/// pending BEFORE disarming right after the reap, streams-first keeps the
+/// guard armed through its reap waits and disarms only once the leader is
+/// confirmed reaped — there is never an armed-gap
 /// with neither a guard nor a registered kill). The Drop itself is BOUNDED: inside a runtime
 /// it hands the kill to a TRACKED `spawn_blocking` task (registered in
 /// `PENDING_KILLS`, awaited by the next run) instead of blocking the dropping
@@ -1916,6 +1920,13 @@ impl Drop for KillOnAbort {
             let leader_stamp = self.leader_stamp.clone();
             let deadline = Instant::now() + KILL_BUDGET;
             let verified_kill = move || {
+                // Deadline recheck FIRST: this task may have sat queued in
+                // the blocking pool past the shared budget, and the stamp
+                // queries below spawn their own `ps`/CIM work — none of it
+                // may run (or start) past the deadline.
+                if Instant::now() >= deadline {
+                    return;
+                }
                 // Re-verify at EXECUTION time (inside this blocking task,
                 // not at Drop/capture time): the task may run queued, after
                 // the leader exited and was reaped and its pid recycled, so
@@ -1957,8 +1968,8 @@ impl Drop for KillOnAbort {
 }
 
 impl KillOnAbort {
-    /// Disarms the guard and forgets the captured pgid: called at the reap moment
-    /// (exit-first) or just before reaping (streams-first), so dropping the guard
+    /// Disarms the guard and forgets the captured pgid: called once the
+    /// leader is confirmed reaped (both paths), so dropping the guard
     /// can never SIGKILL a reused pgid/pid belonging to an unrelated process. The
     /// leader stamp is RETAINED for the explicit post-disarm kills' verification.
     fn disarm(&mut self) {
@@ -2276,6 +2287,10 @@ pub async fn run_depot_downloader_sidecar(
     // (bounded by the same shared budget) before spawning anything new.
     await_pending_kills().await;
     tokio::fs::create_dir_all(working_dir).await?;
+    // Recheck immediately before spawning: a concurrent run aborted
+    // during the `create_dir_all` await may have registered a pending
+    // kill that the entry await above already passed.
+    await_pending_kills().await;
     let mut cmd = Command::new(sidecar_bin);
     cmd.current_dir(working_dir)
         .args(args)
@@ -2422,10 +2437,12 @@ pub async fn run_depot_downloader_sidecar(
             }
             kill_process_group_async(pgid, child.id(), union, abort_guard.leader_stamp.clone())
                 .await;
-            // Streams-first disarm BEFORE the reap below: the explicit kill above
-            // has addressed the tree, and the guard must not stay armed across the
-            // `wait()` reap gap. The stamp is retained for the retry kill.
-            abort_guard.disarm();
+            // Keep the guard ARMED through the reap waits below (disarm
+            // only after the leader is confirmed reaped, mirroring the
+            // exit-first path): an abort during `wait()` must still drop
+            // into the tracked-kill registration instead of leaking the
+            // leader. The tracked kill above was registered before this
+            // point, so there is no armed-gap either way.
             match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
                 Ok(status) => status?,
                 Err(_) => {

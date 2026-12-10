@@ -280,9 +280,13 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     }
     // Maximal munch: adjacent ++/-- are single JS tokens (pre/post-increment),
     // which this evaluator cannot honor — tokenizing them as two unary signs
-    // would silently reinterpret `a-- - 1` as `a - (-1)`. Fail open instead.
-    // Spaced signs (`a + +b`) are unaffected: only truly adjacent pairs match.
-    if ((ch === '+' || ch === '-') && condition[i + 1] === ch) return null;
+    // would silently reinterpret `a-- - 1` as `a - (-1)`. Tokenize them as
+    // one operator token instead of failing the whole condition: an
+    // evaluated ++/-- still fails open in the parser, but one inside a
+    // lazily skipped dead branch (untaken &&/||/?: side) is simply skipped
+    // token by token and cannot null the whole condition. Spaced signs
+    // (`a + +b`) are unaffected: only truly adjacent pairs match.
+    if ((ch === '+' || ch === '-') && condition[i + 1] === ch) { tokens.push({ kind: 'arith', op: condition.slice(i, i + 2) }); i += 2; continue; }
     if ('&|^~+-*/%'.includes(ch)) { tokens.push({ kind: 'arith', op: ch }); i += 1; continue; }
     if (ch === ',') { tokens.push({ kind: 'comma' }); i += 1; continue; }
     if (ch === '[') { tokens.push({ kind: 'lbracket' }); i += 1; continue; }
@@ -346,7 +350,14 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
           }
           else { text += esc; j += 2; }
         }
-        else { text += condition[j]; j += 1; }
+        else {
+          // An unescaped line terminator (LF/CR/LS/PS) inside a string
+          // literal is a syntax error in JS: fail open instead of
+          // silently accepting the literal.
+          const code = condition.charCodeAt(j);
+          if (code === 10 || code === 13 || code === 0x2028 || code === 0x2029) return null;
+          text += condition[j]; j += 1;
+        }
       }
       if (j >= condition.length) return null;
       tokens.push({ kind: 'value', value: text });
@@ -357,7 +368,16 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     // identifier characters is an identifier (3d_mode), not a number prefix: the
     // exponent form must end at a non-identifier character to count as a number.
     const num = /^(?:0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*|0[bB][01](?:_?[01])*|0[oO][0-7](?:_?[0-7])*|(?:\d(?:_?\d)*(?:\.(?:\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?\d(?:_?\d)*)?)(?![A-Za-z0-9_])/.exec(condition.slice(i));
-    if (num) { tokens.push({ kind: 'value', value: Number(num[0].replace(/_/g, '')) }); i += num[0].length; continue; }
+    if (num) {
+      const rawNumber = num[0].replace(/_/g, '');
+      // JS legacy-octal semantics: a plain leading-zero integer of octal
+      // digits is octal (010 === 8); one containing 8/9 (08, 019) or with
+      // a fraction/exponent is decimal.
+      const numberValue = /^0[0-7]+$/.test(rawNumber) ? parseInt(rawNumber, 8) : Number(rawNumber);
+      tokens.push({ kind: 'value', value: numberValue });
+      i += num[0].length;
+      continue;
+    }
     // Documented WE text members: `.value.length`, `.value.startsWith(..)`,
     // `.endsWith(..)`, `.includes(..)` — the `.value` is consumed by the
     // word branch below, the member arrives here on the next iteration.
@@ -375,10 +395,16 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     if (word) {
       const name = word[1];
       const lowered = name.toLowerCase();
+      // Consumed as a `.value` reference (`True.value`, `null.value`): a
+      // property literally named true/null/NaN/… resolves as that property,
+      // never as the JS literal. Literal classification below applies only
+      // to a bare word with no `.value` suffix.
+      const consumedValueRef = /\.value(?![A-Za-z0-9_])/.test(word[0]);
       // JS literal words are values, not property references: without this,
       // `x.value == null` looked up a prop named "null" (missing → undefined)
       // and `x.value == Infinity`/`NaN` never matched a real value.
-      tokens.push(lowered === 'true' || lowered === 'false' ? { kind: 'value', value: lowered === 'true' }
+      tokens.push(consumedValueRef ? { kind: 'prop', name }
+        : lowered === 'true' || lowered === 'false' ? { kind: 'value', value: lowered === 'true' }
         : lowered === 'null' ? { kind: 'value', value: null as unknown as ConditionValue }
         : lowered === 'undefined' ? { kind: 'value', value: undefined }
         : lowered === 'infinity' ? { kind: 'value', value: Infinity }
@@ -487,6 +513,10 @@ export function evaluatePropertyCondition(
           : value.includes(args[0] as unknown as string, numArg(1));
         continue;
       }
+      // Remaining members are string-only: on an array they do not exist
+      // (length/join/indexOf/includes were handled above) — fail open
+      // instead of silently stringifying the array.
+      if (Array.isArray(value)) return PARSE_FAILURE;
       const haystack = value === undefined || value === null ? '' : String(value);
       value = member === 'startsWith' ? haystack.startsWith(jsArg(0), numArg(1))
         : member === 'endsWith' ? haystack.endsWith(jsArg(0), numArg(1))
@@ -659,7 +689,12 @@ export function evaluatePropertyCondition(
   // operand's tokens instead of parsing them: consume up to the first
   // terminator at nesting depth 0 (leaving it for the enclosing parser),
   // tracking parens/brackets so delimiters inside calls/groups don't end it.
-  const skipLogicalOperand = (): void => {
+  // `includeAndChain` for an OR's untaken operand: that operand is a whole
+  // AND expression (`a || b && c` skips `b && c`), so `&&` must not stop
+  // the skip — stopping there stranded the rest of the AND chain and
+  // failed the whole condition open. An AND's untaken operand is a single
+  // unary operand, so the default stops at `&&` (the next operand).
+  const skipLogicalOperand = (includeAndChain = false): void => {
     let depth = 0;
     for (;;) {
       const tok = peek();
@@ -669,7 +704,7 @@ export function evaluatePropertyCondition(
         if (depth === 0) return;
         depth -= 1; pos += 1; continue;
       }
-      if (depth === 0 && (tok.kind === 'and' || tok.kind === 'or' || tok.kind === 'question'
+      if (depth === 0 && ((tok.kind === 'and' && !includeAndChain) || tok.kind === 'or' || tok.kind === 'question'
         || tok.kind === 'colon' || tok.kind === 'comma')) return;
       pos += 1;
     }
@@ -716,7 +751,7 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'or') {
       pos += 1;
-      if (result) { skipLogicalOperand(); continue; }
+      if (result) { skipLogicalOperand(true); continue; }
       const rhs = parseAnd(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = result || rhs;
@@ -742,7 +777,7 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'or') {
       pos += 1;
-      if (conditionTruthy(result)) { skipLogicalOperand(); continue; }
+      if (conditionTruthy(result)) { skipLogicalOperand(true); continue; }
       const rhs = parseAndValue(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = rhs;

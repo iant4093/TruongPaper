@@ -313,10 +313,18 @@ function parseTomlScalarOrComposite(text) {
   // keep the literal text rather than guessing a conversion.
   return value;
 }
+/** @param {string} dottedKey @returns {string[]} */
+function tomlKeySegments(dottedKey) {
+  return splitTopLevel(dottedKey, '.').map((k) => k.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1')).filter((k) => k.length > 0);
+}
 /** @param {Record<string, unknown>} target @param {string} dottedKey @param {unknown} value */
 function assignTomlKeys(target, dottedKey, value) {
-  const keys = splitTopLevel(dottedKey, '.').map((k) => k.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1')).filter((k) => k.length > 0);
+  const keys = tomlKeySegments(dottedKey);
   if (!keys.length) throw new Error('unsupported empty TOML key (minimal TOML subset)');
+  // Prototype-polluting segments are skipped whole, exactly like the JSON
+  // merge above: walking `__proto__`/`constructor.prototype` here would
+  // mutate Object.prototype for the whole process.
+  if (keys.some((k) => PROTO_KEYS.has(k))) return;
   let node = target;
   for (const key of keys.slice(0, -1)) {
     const existing = node[key];
@@ -324,6 +332,27 @@ function assignTomlKeys(target, dottedKey, value) {
     node = /** @type {Record<string, unknown>} */ (node[key]);
   }
   node[keys[keys.length - 1]] = value;
+}
+/** Resolve (creating if needed) the table for a `[a.b]` header WITHOUT
+ *  clobbering an existing table: `[a.b]` already populated `a`, so a later
+ *  `[a]` header must merge into that object, not replace it. A header with
+ *  a prototype-polluting segment is rejected outright — silently skipping
+ *  it would spill its following keys into the previous scope.
+ *  @param {Record<string, unknown>} target @param {string} dottedKey
+ *  @returns {Record<string, unknown>} */
+function ensureTomlTable(target, dottedKey) {
+  const keys = tomlKeySegments(dottedKey);
+  if (!keys.length) throw new Error('unsupported empty TOML table header (minimal TOML subset)');
+  if (keys.some((k) => PROTO_KEYS.has(k))) {
+    throw new Error(`unsupported TOML table header "${dottedKey}": prototype-polluting segments are rejected`);
+  }
+  let node = target;
+  for (const key of keys) {
+    const existing = node[key];
+    if (existing === null || typeof existing !== 'object' || Array.isArray(existing)) node[key] = {};
+    node = /** @type {Record<string, unknown>} */ (node[key]);
+  }
+  return node;
 }
 /** Strip a `#` comment that sits outside any string (per physical line).
  *  @param {string} line @returns {string} */
@@ -359,12 +388,9 @@ function parseTomlMinimal(text, label) {
     if (!trimmed) return;
     if (trimmed.startsWith('[[')) throw new Error(`${label}: TOML array-of-tables is outside the subset release.mjs reads — convert the config to JSON`);
     if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
-      current = root;
-      assignTomlKeys(root, trimmed.slice(1, -1).trim(), {});
-      // Re-resolve the (possibly just-created) table node as the current scope.
-      for (const key of splitTopLevel(trimmed.slice(1, -1), '.').map((k) => k.trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1'))) {
-        current = /** @type {Record<string, unknown>} */ (current[key]);
-      }
+      // Merge into the existing table object when the header re-opens one
+      // already populated by a subtable/dotted keys — never clobber it.
+      current = ensureTomlTable(root, trimmed.slice(1, -1).trim());
       return;
     }
     const eq = trimmed.indexOf('=');
@@ -445,8 +471,10 @@ function parseJson5Minimal(text, label) {
     fail(`${label} is not valid JSON/JSON5: ${err instanceof Error ? err.message : String(err)} (release.mjs reads JSON5 via a minimal subset: comments, trailing commas, single-quoted strings, unquoted keys — convert exotic JSON5 to JSON).`);
   }
 }
-/** Parse a config file's text by extension (`.json` strict, `.json5` /
- *  `.toml` via the minimal subsets above), failing explicitly otherwise.
+/** Parse a config file's text by extension (`.json` JSON5-first like
+ *  `.json5` — the Tauri CLI parses config files as JSON5 in either
+ *  spelling, strict JSON included via the subset's fast path — and
+ *  `.toml` via the minimal subset above), failing explicitly otherwise.
  *  @param {string} text @param {string} ext @param {string} label @returns {unknown} */
 function parseConfigTextByExt(text, ext, label) {
   if (ext === '.toml') {
@@ -456,54 +484,91 @@ function parseConfigTextByExt(text, ext, label) {
       fail(`${label} is not valid TOML: ${err instanceof Error ? err.message : String(err)} (release.mjs reads TOML via a minimal subset: tables, key=value scalars/arrays/inline tables — convert exotic TOML to JSON).`);
     }
   }
-  if (ext === '.json5') return parseJson5Minimal(text, label);
-  try {
-    return JSON.parse(text);
-  } catch (err) {
-    fail(`${label} is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  if (ext === '.json5' || ext === '.json') return parseJson5Minimal(text, label);
+  fail(`${label} has unsupported config extension "${ext}": release.mjs reads .json/.json5/.toml config files.`);
 }
-/** `build.target` from Cargo config files (`.cargo/config.toml` /
- *  `.cargo/config`, src-tauri first — the crate's own dir wins — then the
- *  repo root), read with the minimal TOML subset. Fix/replace semantics
- *  mirror Cargo's own lookup closely enough for this single key.
- *  @returns {string | undefined} */
-function cargoConfigBuildTarget() {
-  const candidates = [
-    join(root, 'src-tauri', '.cargo', 'config.toml'),
-    join(root, 'src-tauri', '.cargo', 'config'),
-    join(root, '.cargo', 'config.toml'),
-    join(root, '.cargo', 'config'),
-  ];
-  for (const path of candidates) {
+/** Cargo config files in Cargo's lookup order: walking up from the crate
+ *  dir (`src-tauri`) through the repo root and EVERY ancestor above it to
+ *  the filesystem root, then `$CARGO_HOME` (default `~/.cargo`). Within
+ *  each directory the extensionless `.cargo/config` wins over
+ *  `.cargo/config.toml` (Cargo's order for the pair). */
+function cargoConfigCandidates() {
+  /** @type {string[]} */
+  const candidates = [];
+  let dir = join(root, 'src-tauri');
+  for (;;) {
+    candidates.push(join(dir, '.cargo', 'config'), join(dir, '.cargo', 'config.toml'));
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  const cargoHome = process.env.CARGO_HOME?.trim() ? resolve(process.env.CARGO_HOME) : join(homedir(), '.cargo');
+  candidates.push(join(cargoHome, 'config'), join(cargoHome, 'config.toml'));
+  return [...new Set(candidates)];
+}
+/** `build.target` / `build.target-dir` from Cargo config files, read with
+ *  the minimal TOML subset. Each key is resolved independently in lookup
+ *  order (a closer file that omits a key does not block a farther file
+ *  that sets it — Cargo merges config files); `build.target` may be an
+ *  ARRAY (Cargo builds every listed triple) — Tauri builds one, so the
+ *  first entry is the one this manifest can name. A relative
+ *  `build.target-dir` resolves against the parent of the `.cargo`
+ *  directory the value came from (Cargo's config-relative paths; for
+ *  `$CARGO_HOME/config` that is CARGO_HOME's parent). */
+function cargoConfigBuildValues() {
+  /** @type {string | undefined} */
+  let target;
+  /** @type {{ value: string, baseDir: string } | undefined} */
+  let targetDir;
+  for (const path of cargoConfigCandidates()) {
+    if (target !== undefined && targetDir !== undefined) break;
     if (!existsSync(path)) continue;
+    /** @type {{ build?: { target?: unknown, 'target-dir'?: unknown } }} */
+    let parsed;
     try {
-      const parsed = parseTomlMinimal(readFileSync(path, 'utf8'), `Cargo config ${path}`);
-      const target = /** @type {{ build?: { target?: unknown } }} */ (parsed).build?.target;
-      if (typeof target === 'string' && target.trim()) return target.trim();
+      parsed = /** @type {{ build?: { target?: unknown, 'target-dir'?: unknown } }} */ (
+        parseTomlMinimal(readFileSync(path, 'utf8'), `Cargo config ${path}`)
+      );
     } catch {
       // A malformed cargo config is Cargo's own problem to report at build
-      // time; for resolution purposes it simply yields no target here.
+      // time; for resolution purposes it simply yields no values here.
+      continue;
+    }
+    const build = parsed.build;
+    if (!build || typeof build !== 'object' || Array.isArray(build)) continue;
+    if (target === undefined) {
+      const raw = Array.isArray(build.target)
+        ? build.target.find((v) => typeof v === 'string' && v.trim())
+        : build.target;
+      if (typeof raw === 'string' && raw.trim()) target = raw.trim();
+    }
+    if (targetDir === undefined && typeof build['target-dir'] === 'string' && build['target-dir'].trim()) {
+      targetDir = { value: build['target-dir'].trim(), baseDir: dirname(dirname(path)) };
     }
   }
-  return undefined;
+  return { target, targetDir };
 }
+const cargoConfigBuild = cargoConfigBuildValues();
+const cargoConfigTargetDir = cargoConfigBuild.targetDir;
 /** The `--target` Cargo would build for, from the environment / Cargo
  *  config, INDEPENDENT of the host fallback: CARGO_BUILD_TARGET wins over
  *  `.cargo` `build.target`. Host/native builds (neither set) produce no
  *  `<triple>/` output segment. */
 const cargoConfigTarget = (() => {
   const fromEnv = process.env.CARGO_BUILD_TARGET?.trim();
-  return fromEnv ? fromEnv : cargoConfigBuildTarget();
+  return fromEnv ? fromEnv : cargoConfigBuild.target;
 })();
 
 /** The triple whose platform config (if any) Tauri would merge for this build.
  *  Resolved once here (validation happens below) because the effective-config
  *  extraction needs the platform even when the triple turns out unsupported.
  *  Precedence mirrors the CLI/Cargo: explicit `--target`, then
- *  TAURI_ENV_TARGET_TRIPLE, then CARGO_BUILD_TARGET / `.cargo`
- *  `build.target`, then the host triple. */
-const requestedTriple = targetArg ?? process.env.TAURI_ENV_TARGET_TRIPLE ?? cargoConfigTarget ?? hostTargetTriple();
+ *  CARGO_BUILD_TARGET / `.cargo` `build.target`, then the host triple.
+ *  `TAURI_ENV_TARGET_TRIPLE` is deliberately NOT an input: the Tauri CLI
+ *  SETS it for hook commands (and the cargo subprocess) as an output, so a
+ *  stale export from an earlier hook run must never masquerade as the
+ *  requested target — see the env scrub at the CLI spawn below. */
+const requestedTriple = targetArg ?? cargoConfigTarget ?? hostTargetTriple();
 /**
  * Effective config = tauri.conf.json, merged with the platform config
  * beside it, then patched by every `--config` value in TWO phases:
@@ -676,6 +741,10 @@ execFileSync(process.execPath, [join(root, 'scripts', 'bundle-depotdownloader.mj
 
 // 2. Signing key for updater artifacts
 const env = { ...process.env };
+// TAURI_ENV_TARGET_TRIPLE is set BY the Tauri CLI for its hook commands and
+// cargo subprocess; scrub any stale inherited value so the CLI computes the
+// triple from the requested target instead of a previous run's export.
+delete env.TAURI_ENV_TARGET_TRIPLE;
 if (!env.TAURI_SIGNING_PRIVATE_KEY) {
   const keyFile = join(homedir(), '.tauri', 'truongpaper.key');
   if (!existsSync(keyFile)) {
@@ -693,13 +762,19 @@ if (build.error) fail(`Failed to run the Tauri build: ${build.error.message}`);
 if (build.status !== 0) process.exit(build.status ?? 1);
 
 // Cargo's output dir is governed by MORE than the typed --target: the
-// target-dir base comes from `--target-dir` (a runner arg after `--`) or
-// CARGO_TARGET_DIR, the `<triple>/` segment appears whenever the triple
-// came from --target / TAURI_ENV_TARGET_TRIPLE / CARGO_BUILD_TARGET /
-// `.cargo` build.target (NOT for a plain native host build), and the
-// profile segment is the Cargo profile (`--profile`, else `debug` for a
-// Tauri `-d/--debug` build, else `release`). Resolve all three the way
-// Cargo does instead of assuming src-tauri/target[/<triple>]/release.
+// target-dir base comes from `--target-dir` (a runner arg after `--`),
+// else CARGO_TARGET_DIR / CARGO_BUILD_TARGET_DIR, else `.cargo`
+// `build.target-dir`, else src-tauri/target; a relative CLI/env value
+// resolves against src-tauri (where Tauri runs Cargo), a relative config
+// value against the config file's parent-of-.cargo directory (Cargo's
+// config-relative rule). The `<triple>/` segment appears whenever the
+// triple came from --target / CARGO_BUILD_TARGET / `.cargo` build.target
+// (NOT for a plain native host build, and never from the CLI-output
+// TAURI_ENV_TARGET_TRIPLE), and the profile segment is the Cargo profile
+// dir (`--profile`, else `debug` for a Tauri `-d/--debug` build, else
+// `release`) — with Cargo's `dev` profile landing in `debug/`. Resolve
+// all three the way Cargo does instead of assuming
+// src-tauri/target[/<triple>]/release.
 /** First `--flag value` / `--flag=value` anywhere in the forwarded args
  *  (runner args after `--` included); undefined when absent/valueless.
  *  @param {string} flag @returns {string | undefined} */
@@ -715,15 +790,20 @@ function findAnywhereFlagValue(flag) {
   return undefined;
 }
 const cargoTargetDirArg = findAnywhereFlagValue('--target-dir');
-const cargoTargetDirEnv = process.env.CARGO_TARGET_DIR?.trim() || undefined;
+const cargoTargetDirEnv = process.env.CARGO_TARGET_DIR?.trim() || process.env.CARGO_BUILD_TARGET_DIR?.trim() || undefined;
+const srcTauriDir = join(root, 'src-tauri');
 const targetDirBase = cargoTargetDirArg
-  ? resolve(root, cargoTargetDirArg)
+  ? resolve(srcTauriDir, cargoTargetDirArg)
   : cargoTargetDirEnv
-    ? resolve(root, cargoTargetDirEnv)
-    : join(root, 'src-tauri', 'target');
+    ? resolve(srcTauriDir, cargoTargetDirEnv)
+    : cargoConfigTargetDir
+      ? resolve(cargoConfigTargetDir.baseDir, cargoConfigTargetDir.value)
+      : join(srcTauriDir, 'target');
 const tauriDebugBuild = args.slice(0, flagEndIndex()).some((a) => a === '--debug' || a === '-d' || (/^-[a-z]*d/.test(a) && !a.startsWith('--')));
-const cargoProfile = findAnywhereFlagValue('--profile') ?? (tauriDebugBuild ? 'debug' : 'release');
-const tripleSourced = targetArg ?? process.env.TAURI_ENV_TARGET_TRIPLE ?? cargoConfigTarget;
+// Cargo's `dev` profile writes to the `debug/` segment, never `dev/`.
+const cargoProfileArg = findAnywhereFlagValue('--profile') ?? (tauriDebugBuild ? 'debug' : 'release');
+const cargoProfile = cargoProfileArg === 'dev' ? 'debug' : cargoProfileArg;
+const tripleSourced = targetArg ?? cargoConfigTarget;
 const targetReleaseDir = tripleSourced
   ? join(targetDirBase, targetTriple, cargoProfile)
   : join(targetDirBase, cargoProfile);

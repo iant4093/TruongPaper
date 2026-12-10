@@ -209,19 +209,27 @@ pub(crate) use sync::{request as request_sync, start as start_sync};
 const STILL_MAX_EDGE: u32 = 3840;
 
 fn prepare_still(source: &Path, output: &Path) -> anyhow::Result<()> {
-    // Shrunk while decoding, so a large photo is never held at full size in several copies.
-    let decoded =
-        truongpaper_photo_api::decode_photo_for_wgpu_fitted(source, STILL_MAX_EDGE, |(w, h)| {
-            let longest = w.max(h).max(1);
-            if longest <= STILL_MAX_EDGE {
-                return (w, h);
-            }
-            let scale = STILL_MAX_EDGE as f64 / longest as f64;
-            (
-                ((w as f64 * scale).round() as u32).max(1),
-                ((h as f64 * scale).round() as u32).max(1),
-            )
-        })?;
+    // Open once, without following symlinks, and decode from that handle's
+    // bytes: the path-based decoder would reopen by name and could be raced
+    // into following a swapped-in symlink after capture confined the path.
+    // The read is bounded by the decoder's own input cap (over-cap inputs are
+    // refused exactly as the streaming decoder would refuse them), and the
+    // in-memory decoder still bounds the decoded size to STILL_MAX_EDGE.
+    use std::io::Read as _;
+    let canon = source.canonicalize()?;
+    let mut file = crate::photo_preview::open_no_follow_sync(&canon)?;
+    if !file.metadata()?.is_file() {
+        return Err(anyhow::anyhow!("still source is not a regular file"));
+    }
+    let cap = truongpaper_photo_api::decoder::MAX_DECODE_BYTES;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(cap + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(anyhow::anyhow!("still source exceeds the decode size cap"));
+    }
+    let decoded = truongpaper_photo_api::decode_photo_bytes_for_wgpu(&bytes, STILL_MAX_EDGE)?;
     let image = image::DynamicImage::ImageRgba8(decoded.rgba).into_rgb8();
     // The caller claimed this filename with create_new, so truncating our own placeholder is safe.
     let mut writer = BufWriter::new(fs::File::create(output)?);
@@ -236,6 +244,12 @@ pub async fn wallpaper_set_lock_screen(
     state: State<'_, AppState>,
     monitor_id: String,
 ) -> Result<(), String> {
+    // Platform first: on unsupported systems refuse before any capture,
+    // decode or encode work (the still would be discarded by apply anyway).
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        return Err("System wallpaper integration is available on macOS and Windows".into());
+    }
     validate_monitor_id(&monitor_id)?;
     // The direct target must be a connected monitor before any still is
     // looked up (mirroring `monitor_apply_wallpaper`): span routing would
@@ -339,6 +353,13 @@ fn capture_route(state: &AppState, monitor_id: &str) -> String {
 /// previous source), and the wallpaper/source identity still matches (a same-generation
 /// source change — e.g. a playlist switching under the same runtime — must not keep a
 /// still captured for the previous wallpaper).
+///
+/// All runtime fields (generation, wallpaper id, source, pinned/eligibility) come
+/// from one `monitors_snapshot()` read, never a sequence of per-monitor reads that
+/// could straddle a runtime change and pair a fresh generation with a stale
+/// identity. The span-source id itself is read inside `route_apply`'s own host
+/// lock; folding it into the same snapshot needs a host-side helper (host.rs is
+/// another agent's territory — see the round report).
 fn still_current_route(
     state: &AppState,
     target: &str,
@@ -347,8 +368,22 @@ fn still_current_route(
     wallpaper_id: &Option<String>,
     source: &WallpaperSource,
 ) -> bool {
-    capture_route(state, target) == effective_id
-        && state.host.monitor(effective_id).is_some_and(|rt| {
+    let routed = state.host.route_apply(target, true);
+    let snapshot = state.host.monitors_snapshot();
+    let find = |id: &str| snapshot.iter().find(|(mid, _)| mid == id).map(|(_, rt)| rt);
+    // Mirror `capture_route` from the single snapshot: span source only when
+    // eligible and the target is not pinned to its own runtime.
+    let effective_now = if routed == target {
+        target.to_string()
+    } else if find(target).is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active)) {
+        target.to_string()
+    } else if find(&routed).is_some_and(|rt| rt.active.span_eligible()) {
+        routed.clone()
+    } else {
+        target.to_string()
+    };
+    effective_now == effective_id
+        && find(effective_id).is_some_and(|rt| {
             rt.generation == generation
                 && rt.wallpaper_id.as_ref() == wallpaper_id.as_ref()
                 && &rt.source == source
@@ -394,7 +429,16 @@ fn capture_source_locked(
     let wallpaper_id = runtime.wallpaper_id.clone();
     let wallpaper_source = runtime.source.clone();
     let path = match runtime.active {
-        ActiveRuntime::Photo { path: Some(path) } => path,
+        ActiveRuntime::Photo { path: Some(path) } => {
+            // Confine photo stills to the photos cache root: a runtime photo
+            // path outside it (stale or tampered) is no still at all, never a
+            // file to open and publish as the lock-screen image.
+            let root = crate::data_dir::photos_root(&state.app_data_dir);
+            if !is_strictly_within(&path, &root) {
+                return Ok(None);
+            }
+            path
+        }
         ActiveRuntime::None | ActiveRuntime::Photo { path: None } => return Ok(None),
         _ => {
             let Some(id) = runtime.wallpaper_id else {

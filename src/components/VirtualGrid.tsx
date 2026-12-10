@@ -50,7 +50,29 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   const clearPendingFocus = () => { pendingFocus.current = null; jumpTopRef.current = null; };
   const [focusTick, setFocusTick] = useState(0);
 
-  const cols = Math.max(1, Math.floor((width + COL_GAP) / (minColumn + COL_GAP)));
+  // The stylesheet drops the grid minimum to 190px at ≤1150px viewport
+  // width; the inline column count must derive from that responsive
+  // minimum (by media query / viewport, or a container narrow enough to
+  // only occur there), not override it with the desktop minimum.
+  const [narrowViewport, setNarrowViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth <= 1150);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    let media: MediaQueryList | null = null;
+    try { media = window.matchMedia?.('(max-width: 1150px)') ?? null; } catch { media = null; }
+    const update = () => setNarrowViewport(!!media?.matches || window.innerWidth <= 1150);
+    update();
+    window.addEventListener('resize', update);
+    media?.addEventListener?.('change', update);
+    return () => {
+      window.removeEventListener('resize', update);
+      media?.removeEventListener?.('change', update);
+    };
+  }, []);
+  const effectiveMinColumn = (narrowViewport || (width > 0 && width <= 922))
+    ? Math.min(minColumn, 190)
+    : minColumn;
+  const cols = Math.max(1, Math.floor((width + COL_GAP) / (effectiveMinColumn + COL_GAP)));
   const colWidth = width > 0 ? (width - COL_GAP * (cols - 1)) / cols : 0;
   const rowHeight = colWidth * 0.625 + INFO_HEIGHT + ROW_GAP;
   const totalRows = Math.ceil(items.length / cols);

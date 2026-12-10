@@ -1,0 +1,82 @@
+// @vitest-environment jsdom
+// tests/appCaptionRouting.test.tsx — App-level window-variant routing per
+// platform. App's routing constants (`nativeMacTitlebar` / `windowsCaption`)
+// are evaluated ONCE at module import from navigator.platform, so this file
+// never statically imports App: each test stubs the platform, resets the
+// module registry, and dynamically imports a fresh App — the only way the
+// per-OS routing can be pinned from the outside.
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, render, screen } from '@testing-library/react';
+import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
+
+const originalPlatform = navigator.platform;
+const stubPlatform = (value: string) => {
+  Object.defineProperty(navigator, 'platform', { value, configurable: true });
+};
+
+beforeAll(() => {
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
+    () =>
+      new Proxy({}, { get: (_t, prop) => (prop === 'createRadialGradient' ? () => ({ addColorStop() {} }) : () => {}) }) as never
+  );
+  installBrowserPreviewMocksIfNeeded();
+});
+
+afterEach(() => {
+  cleanup();
+  stubPlatform(originalPlatform);
+});
+
+/** Stub the OS, then import a FRESH App module evaluated under that stub. */
+async function renderAppForPlatform(platform: string) {
+  stubPlatform(platform);
+  vi.resetModules();
+  const { App } = await import('../src/App');
+  let view: ReturnType<typeof render>;
+  await act(async () => { view = render(<App />); });
+  // Rendered far enough to route: the display picker in the titlebar.
+  expect(await screen.findByRole('combobox', { name: 'Active display' })).toBeTruthy();
+  return view!;
+}
+
+describe('App window-variant routing (per-platform module constants)', () => {
+  it('Windows: windows-caption shell, caption buttons in the titlebar, no sidebar traffic lights', async () => {
+    const view = await renderAppForPlatform('Win32');
+    const shell = view.container.querySelector('.studio-shell')!;
+    expect(shell.classList.contains('windows-caption')).toBe(true);
+    expect(shell.classList.contains('native-titlebar')).toBe(false);
+    // The Windows caption cluster lives in the workspace titlebar…
+    const captionButtons = view.container.querySelector('.workspace-titlebar .caption-buttons');
+    expect(captionButtons).toBeTruthy();
+    expect(captionButtons!.querySelectorAll('button')).toHaveLength(3);
+    // …and the sidebar titlebar (traffic-light home) is not rendered at all.
+    expect(view.container.querySelector('.sidebar-titlebar')).toBeNull();
+  });
+
+  it('macOS: native-titlebar shell, neither custom variant rendered', async () => {
+    const view = await renderAppForPlatform('MacIntel');
+    const shell = view.container.querySelector('.studio-shell')!;
+    expect(shell.classList.contains('native-titlebar')).toBe(true);
+    expect(shell.classList.contains('windows-caption')).toBe(false);
+    // No Windows caption cluster anywhere…
+    expect(view.container.querySelector('.caption-buttons')).toBeNull();
+    // …and the sidebar titlebar renders EMPTY (macOS draws its own native
+    // traffic lights in the overlay titlebar; WindowControls is omitted).
+    const sidebarTitlebar = view.container.querySelector('.sidebar-titlebar')!;
+    expect(sidebarTitlebar).toBeTruthy();
+    expect(sidebarTitlebar.querySelectorAll('button')).toHaveLength(0);
+  });
+
+  it('Linux: no shell variant classes, traffic lights in the sidebar titlebar', async () => {
+    const view = await renderAppForPlatform('Linux x86_64');
+    const shell = view.container.querySelector('.studio-shell')!;
+    expect(shell.classList.contains('windows-caption')).toBe(false);
+    expect(shell.classList.contains('native-titlebar')).toBe(false);
+    expect(view.container.querySelector('.caption-buttons')).toBeNull();
+    const sidebarTitlebar = view.container.querySelector('.sidebar-titlebar')!;
+    expect(sidebarTitlebar).toBeTruthy();
+    // The three traffic lights (close/minimize/maximize dots).
+    expect(sidebarTitlebar.querySelectorAll('button')).toHaveLength(3);
+    expect(sidebarTitlebar.querySelector('[aria-label="Minimize window"]')).toBeTruthy();
+  });
+});

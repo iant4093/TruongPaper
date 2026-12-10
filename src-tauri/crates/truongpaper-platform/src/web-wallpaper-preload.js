@@ -77,10 +77,22 @@
         byFn = new WeakMap();
         lastDelivered.set(listener, byFn);
       }
-      let rec = byFn.get(fn);
+      // Fallback wrappers (defined below) deliver through the resolved
+      // method they forward to: record under that unwrapped fn, not the
+      // wrapper, so watcher/setter replays resolving to the unwrapped fn
+      // match this delivery. Call sites that resolve the wrapper here
+      // before calling pass the resolved fn already (no-op then).
+      let keyFn = fn;
+      if (isFallbackWrapper(fn)) {
+        const unwrapped = unwrapFallbackWrapper(fn);
+        if (unwrapped && (typeof unwrapped === 'function' || typeof unwrapped === 'object')) {
+          keyFn = unwrapped;
+        }
+      }
+      let rec = byFn.get(keyFn);
       if (!rec) {
         rec = {};
-        byFn.set(fn, rec);
+        byFn.set(keyFn, rec);
       }
       let entries = rec[name];
       if (!Array.isArray(entries)) {
@@ -97,7 +109,16 @@
   const deliveredEntries = (listener, name, fn) => {
     try {
       const byFn = lastDelivered.get(listener);
-      const rec = byFn && byFn.get(fn);
+      // Match the key `recordDelivery` stored under (see there): a fallback
+      // wrapper resolves to its unwrapped fn.
+      let keyFn = fn;
+      if (isFallbackWrapper(fn)) {
+        const unwrapped = unwrapFallbackWrapper(fn);
+        if (unwrapped && (typeof unwrapped === 'function' || typeof unwrapped === 'object')) {
+          keyFn = unwrapped;
+        }
+      }
+      const rec = byFn && byFn.get(keyFn);
       const entries = rec && rec[name];
       return Array.isArray(entries) ? entries : undefined;
     } catch (err) {
@@ -129,6 +150,14 @@
       entries.push(entries.splice(at, 1)[0]);
       return true;
     }
+    // General properties are wholesale replacements (`cachedGeneral` is
+    // replaced, never merged), so collective key coverage must not claim
+    // this fn received the current wholesale payload: it may only have
+    // received earlier wholesale payloads whose keys/values happen to
+    // cover it (e.g. `{a}` then `{b}` vs a later `{a,b}` it never got).
+    // Exact payload identity only for general; collective coverage is
+    // sound only for merged property deltas.
+    if (name === 'applyGeneralProperties') return false;
     return payloadCoveredBy(payload, entries.map((e) => e.payload));
   };
   // Whether this fn+payload was recorded *after* `sinceSeq` — i.e. during the
@@ -153,7 +182,31 @@
       const rec = watcherReplayed.get(listener);
       const recorded = rec && rec[name];
       if (!Array.isArray(recorded) || !recorded.length) return false;
-      return recorded.includes(payload) || payloadCoveredBy(payload, recorded);
+      if (recorded.some((e) => e && e.payload === payload)) return true;
+      // Wholesale general payloads: exact identity only (see
+      // `deliveredMatches`); collective coverage only for merged deltas.
+      if (name === 'applyGeneralProperties') return false;
+      return payloadCoveredBy(payload, recorded.map((e) => e && e.payload));
+    } catch (err) {
+      return false;
+    }
+  };
+  // Whether a watcher-replay delivery of `payload` was recorded after
+  // `sinceSeq` (i.e. during the dispatch currently in progress). Records
+  // carry the shared delivery sequence so the in-dispatch guard in
+  // `deliverProperties` can recognise a replay made by a callback earlier
+  // in the same dispatch even when the method resolves to a fresh fn
+  // identity on every access (per-fn records can never match there).
+  const watcherReplayMatchesSince = (listener, name, payload, sinceSeq) => {
+    try {
+      const rec = watcherReplayed.get(listener);
+      const recorded = rec && rec[name];
+      if (!Array.isArray(recorded) || !recorded.length) return false;
+      const since = recorded.filter((e) => e && e.seq > sinceSeq);
+      if (!since.length) return false;
+      if (since.some((e) => e.payload === payload)) return true;
+      if (name === 'applyGeneralProperties') return false;
+      return payloadCoveredBy(payload, since.map((e) => e.payload));
     } catch (err) {
       return false;
     }
@@ -170,9 +223,9 @@
         recorded = [];
         rec[name] = recorded;
       }
-      const at = recorded.indexOf(payload);
+      const at = recorded.findIndex((e) => e && e.payload === payload);
       if (at >= 0) recorded.splice(at, 1);
-      recorded.push(payload);
+      recorded.push({ payload, seq: ++deliverySeq });
       while (recorded.length > DELIVERED_SET_LIMIT) recorded.shift();
     } catch (err) { /* best-effort, as above */ }
   };
@@ -221,6 +274,7 @@
       const deliveredPayload =
         name === 'applyUserProperties' ? (cachedProps || payload) : (cachedGeneral || payload);
       let fn;
+      let effectiveFn;
       try {
         // Resolve the method at call time through the listener's getter on
         // every dispatch — never a function snapshot captured earlier, so a
@@ -229,7 +283,11 @@
         // not break delivery of the other.
         fn = listener[name];
         if (typeof fn !== 'function') continue;
-        if (consultDelivered && deliveredMatches(listener, name, fn, deliveredPayload)) continue;
+        // A fallback wrapper forwards to its resolved method: consult and
+        // record deliveries under that unwrapped fn (watcher/setter
+        // replays resolve to it), not under the wrapper identity.
+        effectiveFn = effectiveListenerFn(listener, name, fn);
+        if (consultDelivered && deliveredMatches(listener, name, effectiveFn, deliveredPayload)) continue;
         if (consultDelivered && watcherReplayMatches(listener, name, deliveredPayload)) {
           // Fn-agnostic suppression is only sound for an unstable method
           // identity (a getter returning a fresh bound fn per access, whose
@@ -250,9 +308,24 @@
         // outer loop reached general properties. An identical payload
         // recorded by an earlier dispatch does not suppress (regular
         // dispatches always deliver), hence the sequence guard.
-        if (!consultDelivered && deliveredMatchesSince(listener, name, fn, payload, dispatchStartSeq)) continue;
+        if (!consultDelivered) {
+          if (deliveredMatchesSince(listener, name, effectiveFn, payload, dispatchStartSeq)) continue;
+          // Fresh-bound getter: the replay above recorded under the fn
+          // resolved *then*; this access resolved a different bound fn, so
+          // the per-fn check misses it. The fn-agnostic watcher record from
+          // this dispatch plus a fresh-per-access re-resolve identifies the
+          // same method slot and suppresses the duplicate general payload.
+          // A fallback wrapper is the same slot under its unwrapped fn.
+          if (watcherReplayMatchesSince(listener, name, payload, dispatchStartSeq)) {
+            const unwrapped = unwrapFallbackWrapper(fn);
+            if (unwrapped && unwrapped !== fn) continue;
+            let freshPerAccess = false;
+            try { freshPerAccess = listener[name] !== fn; } catch (err) { freshPerAccess = false; }
+            if (freshPerAccess) continue;
+          }
+        }
         fn.call(listener, payload);
-        recordDelivery(listener, name, fn, payload);
+        recordDelivery(listener, name, effectiveFn, payload);
         // Also record the watcher-replay marker (shared dedupe): a getter
         // returning a fresh bound function per access defeats fn-identity
         // `deliveredMatches` in the watcher, and without this marker the
@@ -269,8 +342,9 @@
         // that identity, and retrying a throwing method with the buffered
         // payload would duplicate its partial init.
         if (typeof fn === 'function') {
-          recordDelivery(listener, name, fn, payload);
-          if (deliveredPayload !== payload) recordDelivery(listener, name, fn, deliveredPayload);
+          const recordFn = typeof effectiveFn === 'function' ? effectiveFn : fn;
+          recordDelivery(listener, name, recordFn, payload);
+          if (deliveredPayload !== payload) recordDelivery(listener, name, recordFn, deliveredPayload);
         }
         recordWatcherReplay(listener, name, payload);
         if (deliveredPayload !== payload) recordWatcherReplay(listener, name, deliveredPayload);
@@ -316,6 +390,22 @@
     } catch (err) { try { wrapper[FALLBACK_WRAPPER_PREV] = prev; } catch (e) { /* best-effort */ } }
     return wrapper;
   };
+  // The getter a plain read on this listener would invoke from the
+  // prototype chain (first `name` descriptor up the chain wins, mirroring
+  // [[Get]]): only an accessor descriptor there carries a getter. Consulted
+  // live when a prototype setter pair stored a wrapped/bound method that
+  // the corresponding prototype getter returns.
+  const findPrototypeGetter = (listener, name) => {
+    try {
+      let proto = Object.getPrototypeOf(listener);
+      while (proto) {
+        const desc = Object.getOwnPropertyDescriptor(proto, name);
+        if (desc) return typeof desc.get === 'function' ? desc.get : undefined;
+        proto = Object.getPrototypeOf(proto);
+      }
+    } catch (err) { /* exotic prototype chain: no getter to consult */ }
+    return undefined;
+  };
   // Resolve a listener method *now*, at call time: an own value set through
   // the accessor wins; otherwise walk the prototype chain (skipping the
   // listener itself, whose accessor would recurse) so a method replaced on a
@@ -344,16 +434,20 @@
         // over the original getter captured at instrumentation time: the
         // page's later assignment replaces the method the getter used to
         // return. Exception: when that assignment also ran through a
-        // foreign setter (`own.sourceGetter` pair) that stored a wrapped/
-        // bound version readable via the getter, the getter result is the
-        // method a plain read of the property would now return, so dispatch
-        // must use it rather than the raw boxed assignment. A getter that
-        // yields no function (side-effect-only setter) or throws keeps the
-        // boxed value, preserving delivery.
+        // foreign setter (an own `own.sourceGetter` pair, or a prototype
+        // getter/setter pair) that stored a wrapped/bound version readable
+        // via the getter, the getter result is the method a plain read of
+        // the property would now return, so dispatch must use it rather
+        // than the raw boxed assignment. The prototype getter is looked up
+        // live (it may have been gained/replaced since instrumentation).
+        // A getter that yields no function (side-effect-only setter) or
+        // throws keeps the boxed value, preserving delivery.
         if (own.hasOwn) {
-          if (own.sourceGetter) {
+          const effectiveGetter = own.sourceGetter ||
+            (own.sourceSetterFromPrototype ? findPrototypeGetter(listener, name) : undefined);
+          if (effectiveGetter) {
             try {
-              const fromGetter = unwrapFallbackWrapper(own.sourceGetter.call(listener));
+              const fromGetter = unwrapFallbackWrapper(effectiveGetter.call(listener));
               if (typeof fromGetter === 'function' && fromGetter !== unwrapFallbackWrapper(own.value)) {
                 return fromGetter;
               }
@@ -403,6 +497,23 @@
       }
     } catch (err) { /* exotic prototype chain: no setter to preserve */ }
     return undefined;
+  };
+  // The fn a fallback wrapper delivery should be recorded/checked under:
+  // the resolved (unwrapped) method the wrapper forwards to, resolved live
+  // through the listener's method box when available, else the wrapper's
+  // captured previous fn. Non-wrapper fns pass through unchanged.
+  const effectiveListenerFn = (listener, name, fn) => {
+    if (!isFallbackWrapper(fn)) return fn;
+    try {
+      const boxes = listenerMethodOwn.get(listener);
+      const own = boxes && boxes[name];
+      if (own) {
+        const resolved = unwrapFallbackWrapper(resolveListenerMethod(listener, name, own));
+        if (typeof resolved === 'function') return resolved;
+      }
+    } catch (err) { /* fall through to the captured previous fn */ }
+    const unwrapped = unwrapFallbackWrapper(fn);
+    return typeof unwrapped === 'function' ? unwrapped : fn;
   };
   // Polls the *resolved* identity of one listener method. This covers the
   // two late-appearance paths no assignment-time hook can see: a method
@@ -587,6 +698,7 @@
       const replay = (fn) => {
         let payload = null;
         let targetFn = fn;
+        let effectiveFn = fn;
         try {
           // Only the *active* listener replays: an instrumented listener
           // that has been replaced keeps its setter, and a late assignment
@@ -601,20 +713,27 @@
             name === 'applyUserProperties' ? cachedProps :
             name === 'applyGeneralProperties' ? cachedGeneral : null;
           if (!payload) return;
-          // If a foreign setter stored a wrapped/bound fn readable via its
-          // getter, replay to that getter result (see resolveListenerMethod
-          // box precedence), not the raw assigned fn. Skipped while a
-          // foreign setter is on the stack (reentrant inner assignment):
-          // that setter has not run for this fn, so its getter is stale.
-          if (own.sourceGetter && !own.callingSourceSetter) {
+          // If a foreign setter (own pair, or a prototype getter/setter
+          // pair) stored a wrapped/bound fn readable via its getter, replay
+          // to that getter result (see resolveListenerMethod box
+          // precedence), not the raw assigned fn. Skipped while a foreign
+          // setter is on the stack (reentrant inner assignment): that
+          // setter has not run for this fn, so its getter is stale.
+          if ((own.sourceGetter || own.sourceSetterFromPrototype) && !own.callingSourceSetter) {
             try {
               const resolved = resolveListenerMethod(listener, name, own);
               if (typeof resolved === 'function') targetFn = resolved;
             } catch (err) { /* keep the assigned fn */ }
           }
-          if (deliveredMatches(listener, name, targetFn, payload)) return;
+          // Record/check under the unwrapped resolved fn when the target
+          // is a fallback wrapper (e.g. this replay was triggered by the
+          // fallback assignment): the wrapper forwards to that fn, and
+          // outer setter/dispatch replays resolving to it must skip a
+          // payload the wrapper already delivered to it.
+          effectiveFn = effectiveListenerFn(listener, name, targetFn);
+          if (deliveredMatches(listener, name, effectiveFn, payload)) return;
           targetFn.call(listener, payload);
-          recordDelivery(listener, name, targetFn, payload);
+          recordDelivery(listener, name, effectiveFn, payload);
           recordWatcherReplay(listener, name, payload);
         } catch (err) {
           // Record the attempt per-fn as well as fn-agnostically: a stable
@@ -622,7 +741,7 @@
           // invoked a second time with the same payload (its `lastSeen`
           // change would otherwise replay it, duplicating partial init).
           if (payload) {
-            recordDelivery(listener, name, targetFn, payload);
+            recordDelivery(listener, name, effectiveFn, payload);
             recordWatcherReplay(listener, name, payload);
           }
           console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
@@ -726,7 +845,20 @@
               ? current
               : previous;
           if (typeof target === 'function') {
-            return target.apply(this, args);
+            // Record under the resolved (unwrapped) target actually called,
+            // not under this wrapper: dispatch/setter replays that resolve
+            // to `target` must recognise a payload already delivered
+            // through this fallback (e.g. when the assignment installing
+            // this wrapper itself triggered a replay through an outer
+            // setter, the outer replay then skips the same payload).
+            try {
+              const result = target.apply(this, args);
+              if (args.length) recordDelivery(listener, name, target, args[0]);
+              return result;
+            } catch (err) {
+              if (args.length) recordDelivery(listener, name, target, args[0]);
+              throw err;
+            }
           }
           return undefined;
         };

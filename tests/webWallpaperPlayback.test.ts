@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string } = {}) {
+function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean; withPreExistingClosedShadow?: boolean; withWebkitAudioContext?: boolean; audioContextState?: string } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   class Media extends EventTarget {
@@ -19,6 +19,18 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // native-setter branch in syncRate to be exercised.
     get playbackRate() { return this.rateLevel; }
     set playbackRate(value) { this.rateLevel = value; }
+    // Real prototype accessors/methods the preload wraps for reset
+    // handling: a `src` assignment and `load()` both reset the resource
+    // (the preload discards a paused deferred play for the old one, and
+    // the native load empties it). Without them on the prototype the
+    // preload's wrap branches are skipped entirely in this harness.
+    private srcLevel = '';
+    get src() { return this.srcLevel; }
+    set src(value: string) { this.srcLevel = String(value); }
+    load() {
+      this.paused = true;
+      this.dispatchEvent(new Event('emptied'));
+    }
     outputLevel() { return this.level; }
     pause() { this.paused = true; }
     // Set by the rejected-play() pin: the native play rejects (autoplay
@@ -84,6 +96,9 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     constructor(readonly id?: string) {}
     pause() { this.playState = 'paused'; }
     play() { this.playState = 'running'; }
+    // The preload wraps Animation.prototype.play AND .reverse: both are
+    // direct WAAPI starts that must re-pause/rate-sync while paused.
+    reverse() { this.playState = 'running'; }
   }
   // Fake shadow root with capturable listeners, so a test can dispatch a
   // `play` event through the handler the preload wires into the root.
@@ -129,9 +144,11 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     children: FakeElement[] = [];
     querySelectorAll() { return this.children; }
     animate(_keyframes?: unknown, options?: { id?: string }) { return new FakeAnimation(options?.id); }
-    attachShadow(_init?: unknown) {
+    attachShadow(init?: { mode?: string }) {
       const root = new FakeShadowRoot(this);
-      this.shadowRoot = root;
+      // Real semantics: a CLOSED root is returned to the caller but is
+      // NOT exposed as host.shadowRoot (open roots are).
+      this.shadowRoot = init?.mode === 'closed' ? null : root;
       return root;
     }
   }
@@ -178,6 +195,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     clearInterval: clearIntervalNative as (handle: number) => void,
     AudioNode,
     AudioContext: FakeAudioContext,
+    // window.Animation: the preload's play/reverse prototype wrap keys
+    // off the global Animation constructor (also provided in the sandbox
+    // globals below).
+    Animation: FakeAnimation,
   };
   if (opts.withWebkitAudioContext) {
     (win as unknown as Record<string, unknown>).webkitAudioContext = FakeWebkitAudioContext;
@@ -257,10 +278,15 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     preShadow = preHost.attachShadow({ mode: 'open' });
     rootChildren.push(preHost);
   }
+  if (opts.withPreExistingClosedShadow) {
+    preHost = new FakeElement();
+    preShadow = preHost.attachShadow({ mode: 'closed' });
+    rootChildren.push(preHost);
+  }
   if (opts.injectedToken !== undefined) {
     (win as unknown as Record<string, unknown>).__truongpaper_injected_host_token = opts.injectedToken;
   }
-  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
+  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, Animation: FakeAnimation, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
   // Host controls are token-gated (the wallpaper's own scripts must not be able to
   // unpause/unmute themselves): authenticate like the Rust bridge does, then wrap the
   // controls so existing call sites keep their pre-token signatures. The raw
@@ -385,6 +411,52 @@ it("an element's own pause() after a suppressed play removes it from the resume 
   expect(idle.paused).toBe(true);
 });
 
+it('load() while paused discards the deferred play (resource reset)', async () => {
+  const { win, idle, playing } = page();
+  win.__truongpaper_set_paused(true);
+  // Both plays suppressed/deferred while paused (control: playing).
+  await idle.play();
+  await playing.play();
+  expect(idle.paused).toBe(true);
+  // load() resets the resource: the preload's load wrapper (and the
+  // emptied it fires) discards idle's deferred play for the OLD resource.
+  idle.load();
+  expect(idle.paused).toBe(true);
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+});
+
+it('assigning src while paused discards the deferred play and stores the new src', async () => {
+  const { win, idle, playing } = page();
+  win.__truongpaper_set_paused(true);
+  await idle.play();
+  await playing.play();
+  // The src setter wrapper clears the deferred play synchronously with
+  // the assignment, then the native setter stores the new value.
+  idle.src = 'replacement.mp4';
+  expect(idle.src).toBe('replacement.mp4');
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+});
+
+it('a dispatched emptied while paused discards the deferred play for a tracked element', async () => {
+  const { win, idle, playing } = page();
+  // Tracked + running, then host-paused (both deferred for resume).
+  await idle.play();
+  await playing.play();
+  win.__truongpaper_set_paused(true);
+  expect(idle.paused).toBe(true);
+  expect(playing.paused).toBe(true);
+  // The resource empties (what a native load()/src change fires): the
+  // trackMedia emptied listener drops idle from the deferred set.
+  idle.dispatchEvent(new Event('emptied'));
+  win.__truongpaper_set_paused(false);
+  expect(idle.paused).toBe(true); // NOT replayed
+  expect(playing.paused).toBe(false); // control replayed
+});
+
 it('freezes media and animations that start natively while paused, sparing the reveal', () => {
   const { win, fire, idle, animation, reveal } = page();
   win.__truongpaper_set_paused(true);
@@ -479,8 +551,11 @@ it('page-pause isolation for a PROTOTYPE-pause animation (no own pause until the
   expect(fake.pause).not.toBe(p.FakeAnimation.prototype.pause);
   // Page drives its own lifecycle DURING the host pause, through the
   // (wrapped) pause: the thaw must not resurrect this page pause.
+  // (The Animation.prototype play wrapper is now live in this harness:
+  // the direct play() start is immediately host-re-paused — the page
+  // pause() below is what removes it from the resume set for good.)
   fake.play();
-  expect(fake.playState).toBe('running');
+  expect(fake.playState).toBe('paused');
   fake.pause();
   expect(fake.playState).toBe('paused');
   win.__truongpaper_set_paused(false);
@@ -513,8 +588,11 @@ it('WAAPI-created animations while paused are host-tracked at creation, and a pa
   expect(control.playState).toBe('paused');
   expect(Object.hasOwn(control, 'pause')).toBe(true); // wrapped at creation
   // The page pauses ONE of them for its own reasons during the host pause…
+  // (Its direct play() is host-re-paused at once by the now-live
+  // Animation.prototype wrapper; the own pause() below is the page pause
+  // that keeps the thaw from resurrecting it.)
   pagePaused.play();
-  expect(pagePaused.playState).toBe('running');
+  expect(pagePaused.playState).toBe('paused');
   pagePaused.pause();
   expect(pagePaused.playState).toBe('paused');
   win.__truongpaper_set_paused(false);
@@ -525,6 +603,29 @@ it('WAAPI-created animations while paused are host-tracked at creation, and a pa
   expect(Object.hasOwn(pagePaused, 'pause')).toBe(false);
   expect(Object.hasOwn(control, 'pause')).toBe(false);
   expect(control.pause).toBe(p.FakeAnimation.prototype.pause);
+});
+
+it('direct Animation play()/reverse() while paused re-pauses and rate-syncs', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  // A direct WAAPI start escapes every sweep: only the
+  // Animation.prototype play/reverse wrap (live now that the sandbox
+  // provides the Animation global) can catch it.
+  const anim = new p.FakeAnimation('direct-anim');
+  expect(anim.playState).toBe('running');
+  expect(anim.playbackRate).toBe(1);
+  anim.play();
+  expect(anim.playState).toBe('paused'); // immediately host-re-paused
+  expect(anim.playbackRate).toBe(2); // rate-synced to the current speed
+  anim.reverse();
+  expect(anim.playState).toBe('paused');
+  expect(anim.playbackRate).toBe(2);
+  // Host-tracked: the thaw replays it (at the synced rate).
+  win.__truongpaper_set_paused(false);
+  expect(anim.playState).toBe('running');
+  expect(anim.playbackRate).toBe(2);
 });
 
 it('document sweeps reach untracked autoplay media via querySelectorAll only — volume-synced, but never play()-tracked for resume replay', async () => {
@@ -2189,6 +2290,42 @@ it('wires shadow roots that already existed before the preload ran (initial scan
   p.preShadow!.dispatch('play', { target: p.preHost, composedPath: () => [idle, p.preShadow, p.preHost] });
   expect(idle.paused).toBe(true);
   expect(idle.playbackRate).toBe(2);
+  win.__truongpaper_set_paused(false);
+});
+
+it('closed shadow roots: host.shadowRoot stays null, and only wrap-created roots wire', () => {
+  // Fixture semantics first: attachShadow honors mode — a closed root is
+  // returned to its creator but never exposed on the host.
+  const p = page(true, { withPreExistingClosedShadow: true });
+  const { win, idle } = p;
+  expect(p.preHost).toBeTruthy();
+  expect(p.preHost!.shadowRoot).toBeNull();
+  expect(p.preShadow).toBeTruthy();
+  expect(p.preShadow!.host).toBe(p.preHost);
+  win.__truongpaper_set_paused(true);
+  // A PRE-EXISTING closed root is unreachable: the initial scan walks
+  // host.shadowRoot (null), so nothing wired it — a play inside it
+  // escapes (the documented residual for closed roots no script holds).
+  expect(p.preShadow!.handlers.get('play') ?? []).toHaveLength(0);
+  idle.paused = false;
+  p.preShadow!.dispatch('play', { target: p.preHost, composedPath: () => [idle, p.preShadow, p.preHost] });
+  expect(idle.paused).toBe(false);
+  // A closed root created AFTER the preload through the attachShadow
+  // wrap IS wired (the page itself hands the root to the wrap): its play
+  // handler re-pauses like any wired root, even though host.shadowRoot
+  // still reads null.
+  const host = new p.FakeElement();
+  const closed = host.attachShadow({ mode: 'closed' });
+  expect(host.shadowRoot).toBeNull();
+  expect(closed.host).toBe(host);
+  expect(closed.handlers.get('play') ?? []).not.toHaveLength(0);
+  idle.paused = false;
+  closed.dispatch('play', { target: host, composedPath: () => [idle, closed, host] });
+  expect(idle.paused).toBe(true);
+  // Open mode still exposes the root on the host.
+  const openHost = new p.FakeElement();
+  const open = openHost.attachShadow({ mode: 'open' });
+  expect(openHost.shadowRoot).toBe(open);
   win.__truongpaper_set_paused(false);
 });
 

@@ -18,6 +18,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { AppSettings, BackupImportSummary, GpuAdapterInfo } from '../../types/ipc';
 import { Dropdown } from '../Dropdown';
 import { SectionTitle, SegmentedControl, ToggleRow, ViewHeader } from '../ui';
+import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from '../playlistsBusy';
 
 const FPS_OPTIONS = [
   ['30', 'Battery saver (30)'],
@@ -46,6 +47,17 @@ const parseFps = (v: string): AppSettings['fpsCap'] =>
 
 /** Windows defaults add Shift: AltGr is Ctrl+Alt there. */
 const HOTKEY_SHIFT = /Win/.test(navigator.platform) ? 'Shift+' : '';
+
+/** Rust `str::trim` (Unicode Pattern_White_Space) — NOT JS trim: Rust trims
+ *  NEL (U+0085) but not FEFF (U+FEFF), and JS does the opposite. The backend
+ *  sanitizes hotkeys/adapter names with Rust trim, so change detection and
+ *  saved values must use the same set or a padded value reads as changed
+ *  (or unchanged) when the backend sees the opposite. */
+export const rustTrim = (s: string): string =>
+  s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
+    .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
+/** Rust `eq_ignore_ascii_case`: fold A–Z only, never Unicode-lowercase. */
+const asciiFold = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
 /** Busy flags (and the last backup summary) that survive this view unmounting on a
  *  tab switch (module state): an export/import/download/install started here keeps
@@ -124,7 +136,7 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
   const pause = registry.hotkeyDraft?.pause ?? pauseHotkey;
   const status = registry.hotkeyStatus;
   const saving = registry.hotkeySaving;
-  const dirty = next.trim() !== nextHotkey.trim() || pause.trim() !== pauseHotkey.trim();
+  const dirty = rustTrim(next) !== rustTrim(nextHotkey) || rustTrim(pause) !== rustTrim(pauseHotkey);
   const draftNextRef = useRef(next);
   draftNextRef.current = next;
   const draftPauseRef = useRef(pause);
@@ -148,7 +160,7 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     const protection = settingsBusyState.hotkeyProtection;
     if (protection && protection.nextHotkey === nextHotkey && protection.pauseHotkey === pauseHotkey) {
       if (protection.kind === 'self'
-        && draftNextRef.current.trim() === nextHotkey && draftPauseRef.current.trim() === pauseHotkey) {
+        && rustTrim(draftNextRef.current) === rustTrim(nextHotkey) && rustTrim(draftPauseRef.current) === rustTrim(pauseHotkey)) {
         // Echo of our own save, draft still what we saved: settle to props —
         // unless the save is still in flight, in which case keep the draft
         // until success is confirmed (a later failure must still have the
@@ -179,12 +191,12 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     // is in flight every other settings control (backup included) stays gated,
     // instead of this save bypassing savingCount entirely.
     onSavingChange?.(1);
-    const attempted = { nextHotkey: next.trim(), pauseHotkey: pause.trim() };
+    const attempted = { nextHotkey: rustTrim(next), pauseHotkey: rustTrim(pause) };
     const preEdit = { nextHotkey, pauseHotkey };
     setSettingsBusy({ hotkeyProtection: { kind: 'self', ...attempted } });
     try {
       await updateSettings(attempted);
-      if (draftNextRef.current.trim() === attempted.nextHotkey && draftPauseRef.current.trim() === attempted.pauseHotkey) {
+      if (rustTrim(draftNextRef.current) === attempted.nextHotkey && rustTrim(draftPauseRef.current) === attempted.pauseHotkey) {
         setSettingsBusy({ hotkeyDraft: null });
       }
       setSettingsBusy({ hotkeyStatus: { error: false, text: 'Shortcuts saved' } });
@@ -297,12 +309,17 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   const list = adapters ?? [];
   const recommended = list.find((a) => a.recommended) ?? list.find((a) => a.kind === 'integrated') ?? list[0];
   const keyOf = (a: GpuAdapterInfo): string => (a === recommended ? 'auto' : `adapter:${a.name}`);
-  const options: Array<readonly [string, string]> = list.length === 0
+  // Don't offer adapters the backend would reject as a setting: a name over
+  // 200 characters (`is_valid_setting`) or whitespace-only (Rust trim).
+  const offerable = list.filter((a) => rustTrim(a.name) !== '' && [...a.name].length <= 200);
+  const options: Array<readonly [string, string]> = offerable.length === 0
     ? [['auto', 'Automatic (recommended)']]
-    : list.map((a) => [keyOf(a), `${a.name} (${GPU_KIND_LABEL[a.kind]}${a === recommended && list.length > 1 ? ', recommended' : ''})`] as const);
-  // Show a saved name or kind as the GPU it lands on.
-  const named = value.startsWith('adapter:')
-    ? list.find((a) => a.name.toLowerCase() === value.slice('adapter:'.length).trim().toLowerCase())
+    : offerable.map((a) => [keyOf(a), `${a.name} (${GPU_KIND_LABEL[a.kind]}${a === recommended && offerable.length > 1 ? ', recommended' : ''})`] as const);
+  // Show a saved name or kind as the GPU it lands on. Matching mirrors the
+  // backend: Rust-trim both sides, ASCII-fold only (no Unicode lowercase).
+  const trimmedValue = rustTrim(value);
+  const named = trimmedValue.startsWith('adapter:')
+    ? list.find((a) => asciiFold(rustTrim(a.name)) === asciiFold(rustTrim(trimmedValue.slice('adapter:'.length))))
     : undefined;
   const ofKind = value === 'integrated' || value === 'dedicated'
     ? list.find((a) => a.kind === value) ?? list.find((a) => a.kind !== 'other')
@@ -350,6 +367,8 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
   const setBusyAction = (value: 'export' | 'import' | null) => setSettingsBusy({ backupAction: value });
   const setDownloadingMissing = (value: boolean) => setSettingsBusy({ downloadingMissing: value });
   const busy = busyAction !== null || downloadingMissing;
+  const playlistsBusyState = usePlaylistsBusy();
+  const playlistsBusyAny = playlistsBusyState.savingDraft || playlistsBusyState.importingPlaylists || playlistsBusyState.deletingPlaylist;
   const summary = busyState.backupSummary;
   const setSummary = (next: BackupImportSummary | null) => setSettingsBusy({ backupSummary: next });
 
@@ -365,8 +384,13 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
     finally { setBusyAction(null); }
   };
   const doImport = async () => {
-    if (downloadingMissing || disabled) return;
+    // A backup restore replaces playlists wholesale: refuse while a
+    // playlist save/import/delete is in flight, and hold the shared
+    // playlists-busy registry for the whole restore (dialog + confirm +
+    // import) so none can start mid-restore and race it.
+    if (downloadingMissing || disabled || playlistsBusyAny || isAnyPlaylistsBusy()) return;
     setBusyAction('import');
+    setPlaylistsBusy({ importingPlaylists: true });
     try {
       const picked = await openDialog({ multiple: false, directory: false, filters: BACKUP_FILTER, title: 'Restore from backup' });
       const path = Array.isArray(picked) ? picked[0] : picked;
@@ -383,7 +407,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       if (skipped.length > 0) toast.error(new Error(`Backup restored, but ${skipped.join(' and ')}.`), 'Partial restore');
       else toast.success('Backup restored');
     } catch (err) { toast.error(err, 'Could not restore the backup'); }
-    finally { setBusyAction(null); }
+    finally { setPlaylistsBusy({ importingPlaylists: false }); setBusyAction(null); }
   };
   const downloadMissing = async () => {
     if (!summary || downloadingMissing || busy || disabled) return;
@@ -419,7 +443,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <button type="button" className="button" disabled={busy || downloadingMissing || disabled} aria-busy={busyAction === 'export'} onClick={() => void doExport()}><Download size={14} /> {busyAction === 'export' ? 'Saving backup…' : 'Save backup…'}</button>
-          <button type="button" className="button" disabled={busy || downloadingMissing || disabled} aria-busy={busyAction === 'import'} onClick={() => void doImport()}><Upload size={14} /> {busyAction === 'import' ? 'Restoring…' : 'Restore from backup…'}</button>
+          <button type="button" className="button" disabled={busy || downloadingMissing || disabled || playlistsBusyAny} aria-busy={busyAction === 'import'} onClick={() => void doImport()}><Upload size={14} /> {busyAction === 'import' ? 'Restoring…' : 'Restore from backup…'}</button>
         </div>
         {summary && (
           <div className="backup-summary" role="status">

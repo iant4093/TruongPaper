@@ -363,10 +363,26 @@ fn refresh_pause_label(app: &AppHandle) {
         return;
     };
     let monitors = crate::commands::monitor::live_monitors(app);
+    // A monitors-changed refresh can land before per-monitor pause seeding
+    // (the frontend's `monitors_list` / an apply seeding a recreated
+    // generation-0 entry): reading only the host then computes the label
+    // from unseeded defaults until the next pause event. For absent /
+    // generation-0 entries, read the persisted pause the seed would land
+    // (mirroring `monitors_list`'s reporting); installed entries keep
+    // their in-memory value, which is newer than the persisted snapshot.
+    let persisted = crate::controls::load_pause(&state.db.lock());
+    let paused_of = |monitor_id: &str| match state.host.monitor(monitor_id) {
+        Some(rt) if rt.generation != 0 => rt.user_paused,
+        _ => persisted
+            .monitors
+            .get(monitor_id)
+            .copied()
+            .unwrap_or(persisted.global),
+    };
     let all_paused = if monitors.is_empty() {
         state.host.user_paused("")
     } else {
-        monitors.iter().all(|m| state.host.user_paused(&m.id))
+        monitors.iter().all(|m| paused_of(&m.id))
     };
     let _ = item.0.set_text(pause_label(all_paused));
 }

@@ -159,9 +159,17 @@ fn compat_fold(c: char) -> Option<char> {
         0x1D7CE..=0x1D7FF => char::from_digit((cp - 0x1D7CE) % 10, 10)?,
         // Squared latin capitals (🄰-🅉).
         0x1F130..=0x1F149 => char::from_u32(cp - 0x1F130 + 'a' as u32)?,
+        // Parenthesized latin capitals, enclosed supplement (🄐-🄩):
+        // parens dropped exactly like the BMP parenthesized letters.
+        0x1F110..=0x1F129 => char::from_u32(cp - 0x1F110 + 'a' as u32)?,
         // Circled italic latin capitals (only C and R exist).
         0x1F12B => 'c',
         0x1F12C => 'r',
+        // Tortoise-shell bracketed S (🄪) drops its brackets; the dingbat
+        // circled/negative-circled digit zeros (🄋/🄌) fold to `0` like
+        // the other enclosed digit styles.
+        0x1F12A => 's',
+        0x1F10B | 0x1F10C => '0',
         // Outlined capitals + digits (U+1CCD6–U+1CCF9, contiguous).
         0x1CCD6..=0x1CCEF => char::from_u32(cp - 0x1CCD6 + 'a' as u32)?,
         0x1CCF0..=0x1CCF9 => char::from_digit(cp - 0x1CCF0, 10)?,
@@ -281,6 +289,8 @@ fn compat_fold(c: char) -> Option<char> {
             '\u{A7F3}' => 'f',
             '\u{A7F4}' => 'q',
             '\u{2C7D}' => 'v',
+            '\u{2C7C}' => 'j',
+            '\u{107A5}' => 'q',
             '\u{2071}' => 'i',
             _ => return None,
         },
@@ -292,10 +302,13 @@ fn compat_fold(c: char) -> Option<char> {
 /// one-char results, plus the multi-char NFKC expansions a `char` cannot
 /// hold — dot leaders (`‥`→`..`, `…`→`...`), the `st` ligatures
 /// (FB05/FB06), multi-letter roman numerals (2161–216C / 2171–217C;
-/// the one-letter forms stay in `compat_fold`), and circled /
-/// parenthesized / full-stop tens and twenties (2469–2473, 247D–2487,
-/// 2491–249B → `10`..`20`, dots/parens dropped exactly as the
-/// single-digit forms drop theirs in `compat_fold`).
+/// the one-letter forms stay in `compat_fold`), circled /
+/// parenthesized tens and twenties (2469–2473, 247D–2487 → `10`..`20`,
+/// parens dropped), digit full stops (2488–2490 / 2491–249B and the
+/// enclosed-supplement 1F100–1F10A, whose dot/comma is KEPT: `⒈`→`1.`),
+/// circled 21–50 (3251–325F / 32B1–32BF), `ff`–`ffl` ligatures,
+/// IJ/LJ/NJ/DZ digraphs, enclosed CD/WZ/HV/MV/SD/SS/PPV/WC/MC/MD/MR/DJ,
+/// and the square-block units range (3371–33FF ASCII expansions).
 fn compat_fold_str(c: char) -> Option<String> {
     let cp = c as u32;
     if (0x2469..=0x2473).contains(&cp) {
@@ -305,12 +318,153 @@ fn compat_fold_str(c: char) -> Option<String> {
         return Some((cp - 0x247D + 10).to_string());
     }
     if (0x2491..=0x249B).contains(&cp) {
-        return Some((cp - 0x2491 + 10).to_string());
+        return Some(format!("{}.", cp - 0x2491 + 10));
+    }
+    if (0x2488..=0x2490).contains(&cp) {
+        return Some(format!("{}.", cp - 0x2488 + 1));
+    }
+    if cp == 0x1F100 {
+        return Some("0.".to_string());
+    }
+    if (0x1F101..=0x1F10A).contains(&cp) {
+        return Some(format!("{},", cp - 0x1F101));
+    }
+    if (0x3251..=0x325F).contains(&cp) {
+        return Some((cp - 0x3251 + 21).to_string());
+    }
+    if (0x32B1..=0x32BF).contains(&cp) {
+        return Some((cp - 0x32B1 + 36).to_string());
     }
     let multi: &str = match c {
         '\u{2025}' | '\u{FE30}' => "..",
         '\u{2026}' | '\u{FE19}' => "...",
         '\u{FB05}' | '\u{FB06}' => "st",
+        // Alphabetic ligatures (ﬀ-ﬄ) and the IJ/LJ/NJ/DZ digraphs.
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{0132}' => "IJ",
+        '\u{0133}' => "ij",
+        '\u{01C7}' => "LJ",
+        '\u{01C8}' => "Lj",
+        '\u{01C9}' => "lj",
+        '\u{01CA}' => "NJ",
+        '\u{01CB}' => "Nj",
+        '\u{01CC}' => "nj",
+        '\u{01F1}' => "DZ",
+        '\u{01F2}' => "Dz",
+        '\u{01F3}' => "dz",
+        // Letterlike multi-char: numero sign and trade mark.
+        '\u{2116}' => "No",
+        '\u{2122}' => "TM",
+        // Enclosed two/three-letter signs (supplement): circled CD/WZ,
+        // squared HV/MV/SD/SS/PPV/WC, raised MC/MD/MR, square DJ.
+        '\u{1F12D}' => "CD",
+        '\u{1F12E}' => "WZ",
+        '\u{1F14A}' => "HV",
+        '\u{1F14B}' => "MV",
+        '\u{1F14C}' => "SD",
+        '\u{1F14D}' => "SS",
+        '\u{1F14E}' => "PPV",
+        '\u{1F14F}' => "WC",
+        '\u{1F16A}' => "MC",
+        '\u{1F16B}' => "MD",
+        '\u{1F16C}' => "MR",
+        '\u{1F190}' => "DJ",
+        // Square-block units (3371–33FF): every ASCII NFKC expansion in
+        // the range (㏚→PR, ㏌→in, ㍳→AU, ㎡→m2, ㎥→m3, ㎖→ml, …).
+        '\u{3371}' => "hPa",
+        '\u{3372}' => "da",
+        '\u{3373}' => "AU",
+        '\u{3374}' => "bar",
+        '\u{3375}' => "oV",
+        '\u{3376}' => "pc",
+        '\u{3377}' => "dm",
+        '\u{3378}' => "dm2",
+        '\u{3379}' => "dm3",
+        '\u{337A}' => "IU",
+        '\u{3380}' => "pA",
+        '\u{3381}' => "nA",
+        '\u{3383}' => "mA",
+        '\u{3384}' => "kA",
+        '\u{3385}' => "KB",
+        '\u{3386}' => "MB",
+        '\u{3387}' => "GB",
+        '\u{3388}' => "cal",
+        '\u{3389}' => "kcal",
+        '\u{338A}' => "pF",
+        '\u{338B}' => "nF",
+        '\u{338E}' => "mg",
+        '\u{338F}' => "kg",
+        '\u{3390}' => "Hz",
+        '\u{3391}' => "kHz",
+        '\u{3392}' => "MHz",
+        '\u{3393}' => "GHz",
+        '\u{3394}' => "THz",
+        '\u{3396}' => "ml",
+        '\u{3397}' => "dl",
+        '\u{3398}' => "kl",
+        '\u{3399}' => "fm",
+        '\u{339A}' => "nm",
+        '\u{339C}' => "mm",
+        '\u{339D}' => "cm",
+        '\u{339E}' => "km",
+        '\u{339F}' => "mm2",
+        '\u{33A0}' => "cm2",
+        '\u{33A1}' => "m2",
+        '\u{33A2}' => "km2",
+        '\u{33A3}' => "mm3",
+        '\u{33A4}' => "cm3",
+        '\u{33A5}' => "m3",
+        '\u{33A6}' => "km3",
+        '\u{33A9}' => "Pa",
+        '\u{33AA}' => "kPa",
+        '\u{33AB}' => "MPa",
+        '\u{33AC}' => "GPa",
+        '\u{33AD}' => "rad",
+        '\u{33B0}' => "ps",
+        '\u{33B1}' => "ns",
+        '\u{33B3}' => "ms",
+        '\u{33B4}' => "pV",
+        '\u{33B5}' => "nV",
+        '\u{33B7}' => "mV",
+        '\u{33B8}' => "kV",
+        '\u{33B9}' => "MV",
+        '\u{33BA}' => "pW",
+        '\u{33BB}' => "nW",
+        '\u{33BD}' => "mW",
+        '\u{33BE}' => "kW",
+        '\u{33BF}' => "MW",
+        '\u{33C2}' => "a.m.",
+        '\u{33C3}' => "Bq",
+        '\u{33C4}' => "cc",
+        '\u{33C5}' => "cd",
+        '\u{33C7}' => "Co.",
+        '\u{33C8}' => "dB",
+        '\u{33C9}' => "Gy",
+        '\u{33CA}' => "ha",
+        '\u{33CB}' => "HP",
+        '\u{33CC}' => "in",
+        '\u{33CD}' => "KK",
+        '\u{33CE}' => "KM",
+        '\u{33CF}' => "kt",
+        '\u{33D0}' => "lm",
+        '\u{33D1}' => "ln",
+        '\u{33D2}' => "log",
+        '\u{33D3}' => "lx",
+        '\u{33D4}' => "mb",
+        '\u{33D5}' => "mil",
+        '\u{33D6}' => "mol",
+        '\u{33D7}' => "PH",
+        '\u{33D8}' => "p.m.",
+        '\u{33D9}' => "PPM",
+        '\u{33DA}' => "PR",
+        '\u{33DB}' => "sr",
+        '\u{33DC}' => "Sv",
+        '\u{33DD}' => "Wb",
+        '\u{33FF}' => "gal",
         '\u{2161}' => "II",
         '\u{2162}' => "III",
         '\u{2163}' => "IV",
@@ -404,6 +558,8 @@ pub fn fold_str(s: &str) -> String {
             | '\u{202F}'
             | '\u{205F}'
             | '\u{3000}'
+            | '\u{000A}'
+            | '\u{000D}'
             | '\u{000B}'
             | '\u{000C}'
             | '\u{0085}'
@@ -478,6 +634,9 @@ pub fn fold_dos_char(c: char) -> char {
         | '\u{202F}'
         | '\u{205F}'
         | '\u{3000}'
+        | '\u{0009}'
+        | '\u{000A}'
+        | '\u{000D}'
         | '\u{000B}'
         | '\u{000C}'
         | '\u{0085}'
@@ -1001,7 +1160,7 @@ impl WeVirtualFileSystem {
             let stem_src = seg_folded.trim_start_matches(|c: char| {
                 matches!(
                     c,
-                    ' ' | '\t' | '.' | ',' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                    ' ' | '\t' | '\n' | '\r' | '.' | ',' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
                         ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
                 )
             });
@@ -1013,7 +1172,7 @@ impl WeVirtualFileSystem {
                 .trim_matches(|c: char| {
                     matches!(
                         c,
-                        ' ' | '\t' | '.' | ',' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+                        ' ' | '\t' | '\n' | '\r' | '.' | ',' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
                             ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
                     )
                 })
@@ -1066,6 +1225,8 @@ impl WeVirtualFileSystem {
                     && seg_folded.ends_with([
                         ' ',
                         '\t',
+                        '\n',
+                        '\r',
                         ',',
                         '.',
                         '\u{00A0}',
@@ -1132,8 +1293,8 @@ impl WeVirtualFileSystem {
             // plain space by `fold_case`) comes off too: `,__video_host__…`
             // and `.__video_host__…` spellings are judged as the reserved
             // name, mirroring the DOS stem leading-trim in sanitize.
-            .trim_start_matches(['.', ',', ' ', '\t'])
-            .trim_end_matches(['.', ' ', '\t', ',']);
+            .trim_start_matches(['.', ',', ' ', '\t', '\n', '\r'])
+            .trim_end_matches(['.', ' ', '\t', '\n', '\r', ',']);
         let is_reserved_video_host = !rel.contains('/')
             && (reserved_candidate == RESERVED_VIDEO_HOST_PAGE
                 || is_video_host_alias(reserved_candidate));
@@ -1381,6 +1542,36 @@ mod tests {
         assert_eq!(fold_str("\u{FB05}\u{FB06}"), "stst");
         assert_eq!(fold_case("\u{2161}\u{2167}\u{2175}"), "iiviiivi");
         assert_eq!(fold_str("\u{2469}\u{2473}"), "1020"); // circled ten/twenty
+                                                          // Digit full stops keep their dot (single and tens, BMP + supplement);
+                                                          // the per-char DOS shim keeps only the digit.
+        assert_eq!(fold_str("\u{2488}\u{2490}"), "1.9.");
+        assert_eq!(fold_str("\u{2491}\u{249B}"), "10.20.");
+        assert_eq!(fold_str("\u{1F100}\u{1F102}"), "0.1,");
+        assert_eq!(fold_dos_char('\u{2488}'), '1');
+        // Circled 21-50, ff-ligatures, IJ/LJ/NJ/DZ digraphs, enclosed
+        // two/three-letter signs, parenthesized supplement capitals.
+        assert_eq!(fold_str("\u{3251}\u{325F}\u{32B1}\u{32BF}"), "21353650");
+        assert_eq!(fold_str("\u{FB00}\u{FB03}\u{FB04}"), "ffffiffl");
+        assert_eq!(fold_case("\u{0132}\u{01C9}"), "ijlj");
+        assert_eq!(fold_case("\u{01CA}\u{01F3}"), "njdz");
+        assert_eq!(fold_case("\u{1F12D}\u{1F12E}\u{1F14E}"), "cdwzppv");
+        assert_eq!(fold_case("\u{1F16A}\u{1F16C}\u{1F190}"), "mcmrdj");
+        assert_eq!(fold_case("\u{1F110}\u{1F129}"), "az");
+        assert_eq!(fold_case("\u{1F12A}\u{1F10B}"), "s0");
+        assert_eq!(fold_case("\u{2C7C}\u{107A5}"), "jq");
+        // Square-block / letterlike multi-char expansions.
+        assert_eq!(
+            fold_case("\u{33DA}\u{33CC}\u{3373}"),
+            "prina u".replace(' ', "")
+        );
+        assert_eq!(fold_case("\u{33A1}\u{33A5}\u{3396}"), "m2m3ml");
+        assert_eq!(fold_case("\u{2116}\u{2122}"), "notm");
+        assert_eq!(fold_case("\u{33FF}"), "gal");
+        // LF/CR fold to space in both folds (tab too in the DOS shim).
+        assert_eq!(fold_str("a\nb\rc"), "a b c");
+        assert_eq!(fold_dos_char('\n'), ' ');
+        assert_eq!(fold_dos_char('\r'), ' ');
+        assert_eq!(fold_dos_char('\t'), ' ');
         assert_eq!(fold_case("a\u{2028}b\u{000B}c\u{FEFF}d"), "a b c d");
         assert_eq!(fold_dos_char('\u{2028}'), ' ');
         assert_eq!(fold_dos_char('\u{1D400}'), 'a'); // 𝐀 via compat (DOS stem uppercases later)

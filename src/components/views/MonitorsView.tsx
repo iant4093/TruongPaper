@@ -66,17 +66,25 @@ export function routedSpanPhoto(
   // exact source may hold the on-screen photo. Resolved photos are checked
   // across ALL candidates before any direct photoStatus entry: a later
   // candidate's resolved (actually-on-screen) photo takes precedence over
-  // an earlier candidate's direct entry.
+  // an earlier candidate's direct entry. Among candidates, the photo
+  // actually on the span source is the LATEST routed one: the most
+  // recently shown entry (greatest lastShownAt; on a tie the later
+  // candidate in the list), not the first exact candidate — an earlier
+  // secondary's entry is the stale leftover of a superseded routed apply.
   const exacts = candidates.filter((m) => sourceKey(m.activeSource) === sourceKey(source.activeSource));
-  for (const exact of exacts) {
-    const resolved = resolvedPhoto(exact);
-    if (resolved) return resolved;
-  }
-  for (const exact of exacts) {
-    const direct = photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null;
-    if (direct) return direct;
-  }
-  return null;
+  const latestPhoto = (photos: Array<PhotoItem | null>): PhotoItem | null => {
+    let best: PhotoItem | null = null;
+    let bestTime = -Infinity;
+    for (const photo of photos) {
+      if (!photo) continue;
+      const time = photo.lastShownAt ?? -Infinity;
+      if (time >= bestTime) { best = photo; bestTime = time; }
+    }
+    return best;
+  };
+  const resolved = latestPhoto(exacts.map((exact) => resolvedPhoto(exact)));
+  if (resolved) return resolved;
+  return latestPhoto(exacts.map((exact) => photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null));
 }
 
 /** Span eligibility of a source monitor, from routed state: a scene on the
@@ -337,16 +345,26 @@ export const MonitorsView: React.FC = () => {
         if (sourceKey(reread) === sourceKey(activeSource)) break;
         activeSource = reread;
       }
-      const targets = useAppStore.getState().monitors.map((m) => m.monitorId);
+      const monitorsAtStart = useAppStore.getState().monitors;
+      const targets = monitorsAtStart.map((m) => m.monitorId);
       if (!targets.includes(activeId)) return;
+      // Labels captured now, so a display that vanishes mid-clone is still
+      // named by its own label (never by the clone origin's).
+      const labelByMonitor = new Map(monitorsAtStart.map((m) => [m.monitorId, monitorLabel(m)]));
+      const labelFor = (monitorId: string): string => {
+        const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+        return landed ? monitorLabel(landed) : labelByMonitor.get(monitorId) ?? monitorId;
+      };
       // Landed verification: a secondary in span mode renders the routed
       // span (primary) source, so compare that entry — not the secondary's
       // own activeSource, which the backend leaves as its pinned/own state.
+      // The routed comparison must come FIRST: a stale own source that
+      // coincidentally equals the expected source must not short-circuit
+      // past it (the secondary is showing the primary's source, not its own).
       const matchesExpected = (monitorId: string, expected: WallpaperSource): boolean => {
         const state = useAppStore.getState();
         const landed = state.monitors.find((m) => m.monitorId === monitorId);
         if (!landed) return false;
-        if (sourceKey(landed.activeSource) === sourceKey(expected)) return true;
         if (state.settings?.multiMonitorMode === 'span') {
           const primary = state.monitors.find((m) => m.isPrimary) ?? state.monitors[0];
           if (primary && primary.monitorId !== monitorId) {
@@ -359,7 +377,7 @@ export const MonitorsView: React.FC = () => {
             if (!pinnedNative && spanEligible) return sourceKey(primary.activeSource) === sourceKey(expected);
           }
         }
-        return false;
+        return sourceKey(landed.activeSource) === sourceKey(expected);
       };
       // Continue past a single display's failure and report the partial result,
       // instead of aborting the remaining displays on the first error.
@@ -374,6 +392,10 @@ export const MonitorsView: React.FC = () => {
       let parked = 0;
       const parkedIds = new Set<string>();
       let firstError: unknown = null;
+      // The real per-display backend errors, kept for the final tally: a
+      // display still failing at re-verification must report its original
+      // cause, not a synthesized "did not change".
+      const errorByMonitor = new Map<string, unknown>();
       for (const monitorId of targets) {
         if (monitorId === activeId) continue;
         if (seq !== showsSeq.current) return;
@@ -384,13 +406,14 @@ export const MonitorsView: React.FC = () => {
           // display actually ended up showing the cloned source.
           if (!matchesExpected(monitorId, activeSource)) {
             failed += 1;
-            const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
-            firstError ??= new Error(`${monitorLabel(landed ?? (useAppStore.getState().monitors.find((m) => m.monitorId === monitorId) ?? active))} did not change`);
+            const err = new Error(`${labelFor(monitorId)} did not change`);
+            errorByMonitor.set(monitorId, err);
+            firstError ??= err;
           } else cloned += 1;
         }
         catch (err) {
           if (err instanceof CancelledError) { parked += 1; parkedIds.add(monitorId); }
-          else { failed += 1; firstError ??= err; }
+          else { failed += 1; errorByMonitor.set(monitorId, err); firstError ??= err; }
         }
       }
       // Re-verify EVERY display after the loop (not only at apply time and
@@ -398,22 +421,28 @@ export const MonitorsView: React.FC = () => {
       // superseded while later displays are still being applied, and the
       // final tally must reflect where every display ended up. Parked
       // (trust-awaiting) displays stay parked unless they have since landed.
+      // Re-enumerate at verification: a display hot-plugged during the clone
+      // joins the counts/success criteria (union with the original targets,
+      // so a display that vanished mid-clone still counts as failed).
+      let verifyTargets = targets;
       {
         let finalCloned = 0;
         let finalFailed = 0;
+        const freshIds = useAppStore.getState().monitors.map((m) => m.monitorId);
+        verifyTargets = [...new Set([...targets, ...freshIds])];
         // Recompute the reported error from the FINAL states: an early apply
         // failure that has since landed (or a display cloned early and later
-        // superseded) must not keep blaming the wrong display/error.
+        // superseded) must not keep blaming the wrong display/error — but a
+        // display still failing keeps its ORIGINAL per-display backend error.
         firstError = null;
-        for (const monitorId of targets) {
+        for (const monitorId of verifyTargets) {
           if (monitorId === activeId) continue;
           if (matchesExpected(monitorId, activeSource)) {
             finalCloned += 1;
             if (parkedIds.delete(monitorId)) parked -= 1;
           } else if (!parkedIds.has(monitorId)) {
             finalFailed += 1;
-            const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
-            firstError ??= new Error(`${monitorLabel(landed ?? active)} did not change`);
+            firstError ??= errorByMonitor.get(monitorId) ?? new Error(`${labelFor(monitorId)} did not change`);
           }
         }
         cloned = finalCloned;
@@ -426,13 +455,12 @@ export const MonitorsView: React.FC = () => {
       const activeMatches = matchesExpected(activeId, activeSource);
       if (!activeMatches) {
         failed += 1;
-        const landedActive = useAppStore.getState().monitors.find((m) => m.monitorId === activeId);
-        firstError ??= new Error(`${monitorLabel(landedActive ?? active)} did not change`);
+        firstError ??= errorByMonitor.get(activeId) ?? new Error(`${labelFor(activeId)} did not change`);
       }
       const shownCount = cloned + (activeMatches ? 1 : 0);
       const parkedNote = parked > 0 ? ` ${parked} display${parked === 1 ? '' : 's'} ${parked === 1 ? 'is' : 'are'} waiting on the trust confirmation shown — confirm it, then show on all displays again for the rest.` : '';
       if (failed === 0 && parked === 0) toast.success(`Showing ${describeSource(activeSource, lookup)} on all displays`);
-      else if (cloned > 0) toast.error(firstError ?? new Error('some displays could not be changed'), `Showed it on ${shownCount} of ${targets.length} displays — the rest could not be changed.${parkedNote}`);
+      else if (cloned > 0) toast.error(firstError ?? new Error('some displays could not be changed'), `Showed it on ${shownCount} of ${verifyTargets.length} displays — the rest could not be changed.${parkedNote}`);
       else if (firstError !== null) toast.error(firstError, `Could not show it on every display.${parkedNote}`);
       else if (parked > 0) toast.info(`Could not show it on every display yet.${parkedNote}`);
     } catch (err) {

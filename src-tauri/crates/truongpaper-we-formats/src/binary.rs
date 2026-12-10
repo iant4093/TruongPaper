@@ -749,16 +749,39 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
         first_chunk.copy_from_slice(&bytes[12..16]);
     }
     // First ANMF's first two subchunks (fourcc, ALPH-lossless flag,
-    // payload start, declared size).
+    // payload start, declared size), in BOTH registration models the
+    // vendored decoder uses: `frame_subchunks` reads each header at its
+    // real (assumed-offset) position — the animated `read_frame` path
+    // seeks there after ALPH — while `frame_registered` mirrors the
+    // chunk-map registration the static `read_image` path consumes: the
+    // second header is read SEQUENTIALLY at the first subchunk's payload
+    // start, but registered at the assumed offset after the first
+    // subchunk's claimed payload.
     let mut frame_subchunks: Vec<([u8; 4], bool, usize, usize)> = Vec::new();
+    let mut frame_registered: Vec<([u8; 4], bool, usize, usize)> = Vec::new();
     let read_size = |at: usize| -> usize {
         u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
     };
     let alph_is_lossless = |payload: usize, size: usize| -> bool {
         size >= 1 && bytes.get(payload).is_some_and(|b| b & 0b11 == 1)
     };
+    // RIFF bound for the top-level scan: chunks starting at/after the
+    // declared RIFF end are stray bytes the vendored decoder never
+    // registers. Its VP8X branch scans to `riff_size + 8` plus the VP8X
+    // chunk's rounded size (`max_position` in image-webp's VP8X loop,
+    // measured from the VP8X payload), so a first-chunk VP8X extends the
+    // reachable bound by exactly that rounded size — no further.
+    let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    let declared_end = riff_size.saturating_add(8);
+    let mut scan_bound = declared_end;
+    if &first_chunk == b"VP8X" && bytes.len() >= 20 {
+        let vp8x_size = read_size(16);
+        scan_bound = declared_end
+            .saturating_add(vp8x_size)
+            .saturating_add(vp8x_size & 1);
+    }
     let mut offset = 12usize;
-    while offset.saturating_add(8) <= bytes.len() {
+    while offset < scan_bound && offset.saturating_add(8) <= bytes.len() {
         let fourcc = &bytes[offset..offset + 4];
         let size = read_size(offset + 4);
         let payload = offset + 8;
@@ -813,7 +836,8 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                 // ANMF bounds clamped to the buffer.
                 let frame_end = payload.saturating_add(size).min(bytes.len());
                 let mut sub = payload.saturating_add(16);
-                for _ in 0..2 {
+                let mut first_payload_start: Option<usize> = None;
+                for idx in 0..2 {
                     if sub.saturating_add(8) > frame_end {
                         break;
                     }
@@ -828,6 +852,31 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                         sub_payload,
                         sub_size,
                     ));
+                    // Chunk-map registration model (static path): the
+                    // SECOND header is read sequentially at the first
+                    // subchunk's payload start (wherever the stream
+                    // actually is after the first header), while its
+                    // registered range starts at the assumed offset
+                    // after the first subchunk's claimed payload.
+                    let reg_at = if idx == 1 {
+                        first_payload_start
+                    } else {
+                        Some(sub)
+                    };
+                    if let Some(reg_at) = reg_at.filter(|at| at.saturating_add(8) <= bytes.len()) {
+                        let reg_size = read_size(reg_at + 4);
+                        let mut rfc = [0u8; 4];
+                        rfc.copy_from_slice(&bytes[reg_at..reg_at + 4]);
+                        frame_registered.push((
+                            rfc,
+                            alph_is_lossless(sub_payload, reg_size),
+                            sub_payload,
+                            reg_size,
+                        ));
+                    }
+                    if idx == 0 {
+                        first_payload_start = Some(sub_payload);
+                    }
                     sub = sub
                         .saturating_add(8)
                         .saturating_add(sub_size)
@@ -941,7 +990,7 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
         // this path too: an ANMF VP8L/ALPH/VP8 fills any map slot the
         // top level left empty (first top-level occurrence still wins).
         let frame_payload = |want: &[u8; 4]| {
-            frame_subchunks
+            frame_registered
                 .iter()
                 .find(|(fc, _, _, _)| fc == want)
                 .map(|(_, _, payload, size)| (*payload, *size))
@@ -949,7 +998,7 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
         let eff_vp8l_payload = top_vp8l_payload.or_else(|| frame_payload(b"VP8L"));
         let eff_alph: Option<(bool, (usize, usize))> = match (top_alph_lossless, top_alph_payload) {
             (Some(lossless), Some(payload)) => Some((lossless, payload)),
-            _ => frame_subchunks
+            _ => frame_registered
                 .iter()
                 .find(|(fc, _, _, _)| fc == b"ALPH")
                 .map(|(_, lossless, payload, size)| (*lossless, (*payload, *size))),
@@ -1014,13 +1063,14 @@ pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
     // pre-sized with `Vec::with_capacity(2 * tree_size)`; a node enum is
     // ~16 bytes). Across the five alphabets (~3.1k symbols with a maximal
     // color cache) the worst-case node capacity alone approaches six
-    // figures, so the worst-case charge is ~100 KiB/group (the old
-    // 32 KiB/group understated a maximal group roughly threefold). The
-    // group cap keeps the allowance inside the 512 MiB combined decode
-    // budget with room for the image itself: 2048 groups × 100 KiB =
-    // ~200 MiB of group allowance at the cap.
+    // figures, so the worst-case charge is ~118 KiB/group (the old
+    // 32 KiB/group understated a maximal group roughly threefold, and a
+    // 100 KiB estimate still missed the maximal tree-node capacities).
+    // The group cap keeps the allowance inside the 512 MiB combined
+    // decode budget with room for the image itself: 2048 groups ×
+    // 118 KiB ≈ 236 MiB of group allowance at the cap.
     const MAX_VP8L_META_GROUPS: u32 = 2_048;
-    const VP8L_META_GROUP_BYTES: u64 = 100 * 1024;
+    const VP8L_META_GROUP_BYTES: u64 = 118 * 1024;
     let retained = sniff_webp_retained(bytes);
     if retained.meta_groups > MAX_VP8L_META_GROUPS {
         return None;

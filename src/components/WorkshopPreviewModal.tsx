@@ -198,6 +198,12 @@ try {
     for (const id of Object.keys(prev)) {
       if (prev[id]?.state === 'downloading' && cur[id]?.state !== 'downloading') setCancellingEntry(id, false);
     }
+    // A stale download error is invalidated once that workshop is
+    // downloading again (or completed): clear it where the remounted
+    // modal derives it, instead of letting it outrank fresher progress.
+    for (const id of Object.keys(cur)) {
+      if (cur[id]?.state === 'downloading' || cur[id]?.state === 'completed') setDownloadErrorEntry(id, null);
+    }
   });
 } catch { /* store subscribe unavailable: per-instance clearing still applies below */ }
 
@@ -408,8 +414,9 @@ export const WorkshopPreviewModal: React.FC = () => {
   // the module store subscriber above derives that from downloadsById
   // transitions globally, so a remount seeding a finished state still
   // clears a preserved mark when the transition already happened.
-  const requestCancel = () => {
+  const requestCancel = (sourceEl?: HTMLElement) => {
     if (!preview || cancelling) return;
+    const hadFocus = !!sourceEl && document.activeElement === sourceEl;
     const cancellingFor = preview.workshopId;
     const attempt = nextAttemptToken(cancellingFor, 'cancel');
     // A settle from a superseded preview/attempt must not clear the current
@@ -424,11 +431,16 @@ export const WorkshopPreviewModal: React.FC = () => {
     // clears only when nothing was found to cancel; a rejection clears
     // because no cancel is in flight any more.
     cancelDownload(cancellingFor)
-      .then((found) => { if (!stillCurrent()) return; if (!found) { setCancellingEntry(cancellingFor, false); toast.info('That download is not running yet. Try again in a moment.'); } })
-      .catch((e) => { if (!stillCurrent()) return; setCancellingEntry(cancellingFor, false); toast.error(e, 'Could not cancel the download'); });
+      // The keyed Cancelling mark clears by workshop id on a not-found /
+      // rejection settle even when this episode is no longer current
+      // (close + reopen of the same item must not strand it); only the
+      // toast/refocus stay episode-guarded.
+      .then((found) => { if (!found) setCancellingEntry(cancellingFor, false); if (!stillCurrent()) return; if (!found) { toast.info('That download is not running yet. Try again in a moment.'); refocusAfterModalSettle(hadFocus); } })
+      .catch((e) => { setCancellingEntry(cancellingFor, false); if (!stillCurrent()) return; toast.error(e, 'Could not cancel the download'); refocusAfterModalSettle(hadFocus); });
   };
-  const startDownload = async (source: WorkshopDownloadSource) => {
+  const startDownload = async (source: WorkshopDownloadSource, sourceEl?: HTMLElement) => {
     if (!preview || startingSnapshot.has(preview.workshopId)) return;
+    const hadFocus = !!sourceEl && document.activeElement === sourceEl;
     const startedFor = preview.workshopId;
     const stillCurrent = () => useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
     setStartingEntry(startedFor, source);
@@ -451,14 +463,37 @@ export const WorkshopPreviewModal: React.FC = () => {
       // it cannot clear another preview's mark.
       setStartingEntry(startedFor, null);
       setCancellingEntry(startedFor, false);
+      if (stillCurrent()) refocusAfterModalSettle(hadFocus);
     }
   };
 
   const open = !!preview && !authModalOpen;
   const dialogRef = useRef<HTMLDivElement | null>(null);
   useModalFocus(open, dialogRef, closeWorkshopPreview);
+  // Settle refocus for Apply/Download/Cancel: disabling the clicked button
+  // drops its focus to <body>. When the action settles without closing the
+  // modal (decline/failure/not-found), hand focus to the modal's primary
+  // control (or the preview close button) if it was actually lost.
+  function refocusAfterModalSettle(hadFocus: boolean): void {
+    if (!hadFocus) return;
+    const schedule = typeof requestAnimationFrame === 'function'
+      ? (cb: () => void) => requestAnimationFrame(cb)
+      : (cb: () => void) => window.setTimeout(cb, 0);
+    schedule(() => {
+      const dialog = dialogRef.current;
+      if (!dialog?.isConnected || !useAppStore.getState().inspectedWorkshop) return;
+      if (document.activeElement !== document.body) return;
+      const primary = dialog.querySelector<HTMLElement>('.button-primary:not(:disabled)')
+        ?? dialog.querySelector<HTMLElement>('.workshop-download-actions button:not(:disabled)')
+        ?? dialog.querySelector<HTMLElement>('[aria-label="Close preview"]');
+      primary?.focus();
+    });
+  }
   const progress = preview ? downloadsById[preview.workshopId] : undefined;
-  const error = downloadError ?? (!startingForPreview && progress?.state === 'error' ? progress.error : null);
+  // A downloading/completed progress invalidates any stale download error;
+  // a fresh progress error outranks the module downloadError.
+  const error = progress?.state === 'downloading' || progress?.state === 'completed' ? null
+    : (!startingForPreview && progress?.state === 'error' && progress.error ? progress.error : downloadError);
   const installed = preview ? wallpapers.find((w) => w.workshopId === preview.workshopId) : undefined;
   const monitorId = selectedMonitorId ?? monitors[0]?.monitorId;
 
@@ -519,15 +554,15 @@ export const WorkshopPreviewModal: React.FC = () => {
               {!installed && progress?.state !== 'downloading' && (
                 <div className="workshop-download-actions">
                   {workshopTypeFromTags(preview.tags) !== 'Application' && (
-                    <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable} onClick={() => void startDownload('ggnetwork')}>
+                    <button className="button button-primary" disabled={!!startingForPreview || guestUnavailable} onClick={(event) => void startDownload('ggnetwork', event.currentTarget)}>
                       {displayedGuestStatus === 'unavailable' ? 'Not on GGNetwork' : startingForPreview === 'ggnetwork' || guestRefreshing ? 'Checking GGNetwork…' : 'Download via GGNetwork'}
                     </button>
                   )}
-                  <button className="button" disabled={!!startingForPreview} onClick={() => void startDownload('steam')}>
+                  <button className="button" disabled={!!startingForPreview} onClick={(event) => void startDownload('steam', event.currentTarget)}>
                     {startingForPreview === 'steam' ? 'Starting download…' : progress?.state === 'error' ? 'Retry with Steam' : 'Download with Steam'}
                   </button>
                   {startingForPreview && (
-                    <button type="button" className="button" disabled={cancelling} onClick={requestCancel}>
+                    <button type="button" className="button" disabled={cancelling} onClick={(event) => requestCancel(event.currentTarget)}>
                       {cancelling ? 'Cancelling…' : 'Cancel'}
                     </button>
                   )}
@@ -546,7 +581,7 @@ export const WorkshopPreviewModal: React.FC = () => {
                     {formatBytes(preview.fileSizeBytes)})
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 6 }}>
-                    <button type="button" className="button" disabled={cancelling} onClick={requestCancel}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
+                    <button type="button" className="button" disabled={cancelling} onClick={(event) => requestCancel(event.currentTarget)}>{cancelling ? 'Cancelling…' : 'Cancel download'}</button>
                   </div>
                   <div style={{ height: 6, borderRadius: 999, background: 'rgba(255,255,255,0.12)' }}>
                     <div
@@ -570,8 +605,9 @@ export const WorkshopPreviewModal: React.FC = () => {
                       className="button button-primary"
                       disabled={applying}
                       aria-busy={applying}
-                      onClick={() => {
+                      onClick={(event) => {
                         if (applying) return;
+                        const hadFocus = document.activeElement === event.currentTarget;
                         const applyingFor = installed.workshopId ?? preview.workshopId;
                         const attempt = nextAttemptToken(applyingFor, 'apply');
                         setApplyingEntry(applyingFor, true);
@@ -614,7 +650,15 @@ export const WorkshopPreviewModal: React.FC = () => {
                           // Only the attempt that owns the busy state clears it:
                           // a superseded attempt settling late must not unbusy
                           // a newer attempt still in flight.
-                          .finally(() => { if (attemptsFor(applyingFor).apply <= attempt) setApplyingEntry(applyingFor, false); });
+                          .finally(() => {
+                            if (attemptsFor(applyingFor).apply <= attempt) setApplyingEntry(applyingFor, false);
+                            // Decline/failure/not-found settle: focus back to
+                            // the modal primary (this Apply button) when the
+                            // disable dropped it to <body>. A successful apply
+                            // closed the preview, so this is a no-op then.
+                            if (isCurrentAttempt(applyingFor, 'apply', attempt)
+                              && useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) refocusAfterModalSettle(hadFocus);
+                          });
                       }}
                     >
                       <MonitorSmartphone size={14} /> {applying ? 'Applying…' : 'Apply Now'}

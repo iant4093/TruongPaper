@@ -662,6 +662,9 @@ export function createMockBackend(
     isRefilling = true;
     emitEvent('photo-queue://updated', photoStatus());
     schedule(() => {
+      // Execution-time recheck: shutdown requested while this was scheduled makes
+      // the gated refill a silent no-op — no draw, no emit.
+      if (updaterShutdownRequested) { isRefilling = false; return; }
       refillActiveFilterByOrientation();
       isRefilling = false;
       emitEvent('photo-queue://updated', photoStatus());
@@ -674,6 +677,9 @@ export function createMockBackend(
    *  so the refill has landed (and status been emitted) by the time those commands
    *  return — run it inline here rather than scheduling it. */
   const runAwaitedActiveFilterRefill = () => {
+    // Execution-time recheck (see the scheduled path): a refill gated by an
+    // updater shutdown is ignored — no draw, no emit.
+    if (updaterShutdownRequested) return;
     isRefilling = true;
     emitEvent('photo-queue://updated', photoStatus());
     refillActiveFilterByOrientation();
@@ -783,6 +789,9 @@ export function createMockBackend(
     if (queue.filter(matchesActivePhotoFilter).length <= 2) {
       isRefilling = true;
       schedule(() => {
+        // Execution-time recheck: a refill scheduled before an updater shutdown
+        // must not draw or emit once the shutdown lands.
+        if (updaterShutdownRequested) { isRefilling = false; return; }
         refillQueue(activePhotoFilterOverrides, matchesActivePhotoFilter);
         isRefilling = false;
         emitEvent('photo-queue://updated', photoStatus());
@@ -1022,7 +1031,9 @@ export function createMockBackend(
     }
     for (let f = 1; f <= 24; f += 1) keyByUpperName[`F${f}`] = `F${f}`;
     const parseKey = (token: string): string => {
-      const hit = keyByUpperName[token.toUpperCase()];
+      // Own-only lookup: prototype members must never resolve as shortcut keys.
+      const upper = token.toUpperCase();
+      const hit = Object.hasOwn(keyByUpperName, upper) ? keyByUpperName[upper] : undefined;
       if (!hit) throw new Error(`'${raw}' is not a valid shortcut`);
       return hit;
     };
@@ -1168,10 +1179,11 @@ export function createMockBackend(
       if (typeof value !== 'number' || !Number.isFinite(value)) {
         throw new Error(`Invalid adjustments: ${key} must be a number`);
       }
-      // A finite JS number beyond f32::MAX deserializes as a non-finite f32 in
-      // Rust, so `sanitized()` resets it to the per-field default instead of
-      // clamping it to the bound.
-      if (Math.abs(value) > 3.4028234663852886e38) return fallback;
+      // A finite JS number at/beyond the f32 rounding boundary (f32::MAX + 2^103)
+      // deserializes as a non-finite f32 in Rust, so `sanitized()` resets it to the
+      // per-field default instead of clamping it to the bound. Below the boundary
+      // it rounds to a finite f32 and clamps.
+      if (Math.abs(value) >= F32_MAX_ROUNDING_BOUNDARY) return fallback;
       return value;
     };
     const clampOr = (value: number, min: number, max: number): number =>
@@ -1215,13 +1227,15 @@ export function createMockBackend(
         for (const target of targets) shown = rotate(target.monitorId);
         return shown;
       }
-      return rotate(String(args.monitorId));
+      if (typeof args.monitorId !== 'string') throw new Error('photo_rotate_next: monitorId must be a string');
+      return rotate(args.monitorId);
     },
     photo_trigger_refill: () => scheduleActiveFilterRefill(),
     photo_add_album: (args) => {
+      if (typeof args.urlOrSlug !== 'string') throw new Error('photo_add_album: urlOrSlug must be a string');
       // Backend `parse_album_slug` (see helper): Rust trim set, trailing slashes
       // dropped, slug after the last `/album/` (or last `/`), query/hash cut.
-      const slug = parseAlbumSlug(String(args.urlOrSlug ?? ''));
+      const slug = parseAlbumSlug(args.urlOrSlug);
       if (!slug) throw new Error('Invalid album URL or slug');
       const known = catalog.find((c) => c.slug === slug);
       // The backend proves the album exists (a sample photo for the slug) before saving.
@@ -1246,9 +1260,10 @@ export function createMockBackend(
       // Serde parity: `enabled: bool` — a missing/wrong-typed value rejects the
       // whole command before any mutation (no Boolean() coercion).
       if (typeof args.enabled !== 'boolean') throw new Error('photo_toggle_album: enabled must be a boolean');
+      if (typeof args.albumSlug !== 'string') throw new Error('photo_toggle_album: albumSlug must be a string');
       // Backend canonicalizes with `parse_album_slug` and errors on invalid/unsaved
       // slugs instead of silently matching nothing verbatim.
-      const slug = parseAlbumSlug(String(args.albumSlug ?? ''));
+      const slug = parseAlbumSlug(args.albumSlug);
       if (!slug) throw new Error('Invalid album slug');
       if (!savedAlbums.some((a) => a.albumSlug === slug)) throw new Error(`Album '${slug}' is not saved`);
       const enabled = args.enabled;
@@ -1257,7 +1272,8 @@ export function createMockBackend(
       return null;
     },
     photo_remove_album: (args) => {
-      const slug = parseAlbumSlug(String(args.albumSlug ?? ''));
+      if (typeof args.albumSlug !== 'string') throw new Error('photo_remove_album: albumSlug must be a string');
+      const slug = parseAlbumSlug(args.albumSlug);
       if (!slug) throw new Error('Invalid album slug');
       if (!savedAlbums.some((a) => a.albumSlug === slug)) throw new Error(`Album '${slug}' is not saved`);
       savedAlbums = savedAlbums.filter((a) => a.albumSlug !== slug);
@@ -1304,8 +1320,10 @@ export function createMockBackend(
     },
     photo_apply_favorite: (args) => {
       ensureNotUpdaterShutdown();
-      const photo = favorites.get(String(args.photoId));
-      const monitorId = String(args.monitorId);
+      if (typeof args.photoId !== 'string') throw new Error('photo_apply_favorite: photoId must be a string');
+      if (typeof args.monitorId !== 'string') throw new Error('photo_apply_favorite: monitorId must be a string');
+      const photo = favorites.get(args.photoId);
+      const monitorId = args.monitorId;
       if (!monitors.some((m) => m.monitorId === monitorId)) {
         throw new Error(`Monitor '${monitorId}' is not connected`);
       }
@@ -1471,7 +1489,8 @@ export function createMockBackend(
         // photos are unused again and return to the queue (all albums).
         returnShownPoolToQueue(null);
       } else {
-        const slug = parseAlbumSlug(String(args.albumSlug));
+        if (typeof args.albumSlug !== 'string') throw new Error('photo_reset_history: albumSlug must be a string');
+        const slug = parseAlbumSlug(args.albumSlug);
         if (!slug) {
           runAwaitedActiveFilterRefill();
           return null;
@@ -1664,7 +1683,7 @@ export function createMockBackend(
       return promise;
     },
     steam_submit_2fa_code: (args) => {
-      if (!/^[A-Za-z0-9]{4,10}$/.test(rustTrim(String(args.code ?? '')))) throw new Error('Invalid Steam Guard code');
+      if (typeof args.code !== 'string' || !/^[A-Za-z0-9]{4,10}$/.test(rustTrim(args.code))) throw new Error('Invalid Steam Guard code');
       // Format first, then the waiting sign-in (backend order): a valid code with no
       // credentials sign-in in flight is an error, not a silent success.
       if (!finishSteamLogin) throw new Error('No Steam sign-in is waiting for a code');
@@ -1709,9 +1728,11 @@ export function createMockBackend(
       { name: 'NVIDIA GeForce RTX 4080', kind: 'dedicated', recommended: true, inUse: settings.renderGpu !== 'integrated' && settings.renderGpu !== 'adapter:AMD Radeon(TM) Graphics' },
     ],
     playlist_export: (args) => {
+      if (typeof args.path !== 'string') throw new Error('playlist_export: path must be a string');
+      if (typeof args.contents !== 'string') throw new Error('playlist_export: contents must be a string');
       // Mirror check_playlist_export: a chosen file and our export format are required.
-      const path = String(args.path ?? '');
-      const contents = String(args.contents ?? '');
+      const path = args.path;
+      const contents = args.contents;
       if (!rustTrim(path)) throw new Error('Choose a file for the playlists');
       if (new TextEncoder().encode(contents).length > 10 * 1024 * 1024) throw new Error('Playlist export is larger than 10 MB');
       let parsed: unknown;
@@ -1735,7 +1756,8 @@ export function createMockBackend(
     steam_sync_local_folders: () => wallpapers,
     library_list_wallpapers: () => wallpapers,
     library_import_local: (args) => {
-      const path = String(args.path ?? '');
+      if (typeof args.path !== 'string') throw new Error('library_import_local: path must be a string');
+      const path = args.path;
       if (!path) throw new Error('Choose a folder or a video file.');
       const name = path.split(/[\\/]/).pop() ?? 'item';
       const stem = name.replace(/\.[^.]+$/, '');
@@ -1981,7 +2003,8 @@ export function createMockBackend(
       // Serde parity: `paused: bool` — a missing/wrong-typed value rejects the
       // whole command before any validation or mutation (no Boolean() coercion).
       if (typeof args.paused !== 'boolean') throw new Error('playback_set_paused: paused must be a boolean');
-      const monitorId = args.monitorId == null ? null : String(args.monitorId);
+      if (args.monitorId != null && typeof args.monitorId !== 'string') throw new Error('playback_set_paused: monitorId must be a string');
+      const monitorId = args.monitorId ?? null;
       // Backend `apply_user_pause`: validate_monitor_id (non-blank, ≤256 bytes) and
       // the display must be live, before anything is persisted or emitted.
       if (monitorId !== null) {
@@ -1999,8 +2022,9 @@ export function createMockBackend(
     },
     playback_next: (args) => {
       ensureNotUpdaterShutdown();
-      const monitor = monitors.find((m) => m.monitorId === String(args.monitorId));
-      if (!monitor) throw new Error(`Monitor '${String(args.monitorId)}' is not connected`);
+      if (typeof args.monitorId !== 'string') throw new Error('playback_next: monitorId must be a string');
+      const monitor = monitors.find((m) => m.monitorId === args.monitorId);
+      if (!monitor) throw new Error(`Monitor '${args.monitorId}' is not connected`);
       if (monitor.activeSource.kind === 'workshop') throw new Error('This display shows a single wallpaper: nothing to advance');
       if (monitor.activeSource.kind === 'none') throw new Error('This display has no wallpaper: nothing to advance');
       // Backend `playback_next` returns `()` — advance, then return unit, not the item.
@@ -2050,7 +2074,9 @@ export function createMockBackend(
       // Serde parity: `volume: f32` — a string/null/bool/missing value fails
       // deserialization outright; no Number() coercion rescue.
       if (typeof args.volume !== 'number') throw new Error('monitor_set_volume: volume must be a number');
-      const volume = args.volume;
+      // Backend `volume: f32`: bounds-check (and store) the f32-rounded value, so a
+      // double just outside 0..1 that rounds to exactly 1.0/0.0 in f32 is accepted.
+      const volume = Math.fround(args.volume);
       if (!Number.isFinite(volume) || volume < 0 || volume > 1) throw new Error('Volume must be between 0 and 1');
       if (!monitors.some((m) => m.monitorId === monitorId)) throw new Error(`Monitor '${monitorId}' is not connected`);
       monitors = monitors.map((m) => (m.monitorId === monitorId ? { ...m, volume } : m));
@@ -2144,8 +2170,9 @@ export function createMockBackend(
         const duration = rawTransition.durationSeconds;
         transition = {
           type: (types.includes(mappedType) ? mappedType : 'liquid_glass') as TransitionType,
-          // f32 semantics: beyond f32::MAX reads as non-finite -> 1.2, not clamped.
-          durationSeconds: Number.isFinite(duration) && Math.abs(duration) <= 3.4028234663852886e38
+          // f32 semantics: at/beyond the rounding boundary (f32::MAX + 2^103) reads
+          // as non-finite -> 1.2, not clamped; below it clamps.
+          durationSeconds: Number.isFinite(duration) && Math.abs(duration) < F32_MAX_ROUNDING_BOUNDARY
             ? Math.min(3, Math.max(0.3, duration)) : 1.2,
         };
       }
@@ -2192,19 +2219,35 @@ export function createMockBackend(
           // still rejects the whole update, like the serde type error would.
           const normalized: Record<string, { time: boolean; album: boolean; exif: boolean }> = {};
           for (const [monitorId, parts] of Object.entries(value as Record<string, unknown>)) {
-            if (!parts || typeof parts !== 'object' || Array.isArray(parts)) {
-              throw new Error('Invalid settings: photoCaptionByMonitor values must be objects');
-            }
-            const p = parts as Record<string, unknown>;
-            for (const part of ['time', 'album', 'exif'] as const) {
-              if (p[part] !== undefined && typeof p[part] !== 'boolean') {
+            // Pre-filter BEFORE validating parts (backend `merge_settings_patch`
+            // retain, state.rs): Rust-whitespace-only/empty keys are dropped
+            // silently, so bogus parts under them cannot reject the whole update.
+            if (!rustTrim(monitorId)) continue;
+            let normalizedParts: { time: boolean; album: boolean; exif: boolean };
+            if (Array.isArray(parts)) {
+              // Serde seq form: `[time?, album?, exif?]` in field order, missing
+              // trailing parts default false; present non-booleans (or extra
+              // elements) reject like the serde type error would.
+              if (parts.length > 3 || parts.some((part) => part !== undefined && typeof part !== 'boolean')) {
                 throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
               }
+              normalizedParts = { time: parts[0] === true, album: parts[1] === true, exif: parts[2] === true };
+            } else {
+              if (!parts || typeof parts !== 'object') {
+                throw new Error('Invalid settings: photoCaptionByMonitor values must be objects');
+              }
+              const p = parts as Record<string, unknown>;
+              for (const part of ['time', 'album', 'exif'] as const) {
+                if (p[part] !== undefined && typeof p[part] !== 'boolean') {
+                  throw new Error('Invalid settings: photoCaptionByMonitor values need boolean time/album/exif');
+                }
+              }
+              normalizedParts = { time: p.time === true, album: p.album === true, exif: p.exif === true };
             }
             // defineProperty, not assignment: a `__proto__` monitor id must land as an
             // OWN entry, not mutate the normalized object's prototype and vanish.
             Object.defineProperty(normalized, monitorId, {
-              value: { time: p.time === true, album: p.album === true, exif: p.exif === true },
+              value: normalizedParts,
               enumerable: true, writable: true, configurable: true,
             });
           }
@@ -2245,23 +2288,31 @@ export function createMockBackend(
     runtime_get_memory_usage: () => ({ residentBytes: 164 * MB }),
     tray_is_reopenable: () => true,
     application_is_trusted: (args) => {
+      if (typeof args.wallpaperId !== 'string') throw new Error('Invalid wallpaper id');
       // Rust trim (NEL trims, FEFF doesn't), not JS trim — blank-check ONLY.
       // The lookup/trust store use the RAW id: Rust trims solely for the blank
       // check, so a padded id misses the library (false, not an error here).
-      const rawId = String(args.wallpaperId ?? '');
+      const rawId = args.wallpaperId;
       if (!rustTrim(rawId)) throw new Error('Invalid wallpaper id');
       return trustedApplications.has(rawId);
     },
     application_fingerprint: (args) => {
+      if (typeof args.wallpaperId !== 'string') throw new Error('Invalid wallpaper id');
       // An explicitly blank id is invalid; otherwise the Rust library/type gate
       // applies (scene and unknown wallpapers error instead of fingerprinting).
       // Blank-check by Rust trim, lookup by the RAW id (padded ids miss).
-      if (args.wallpaperId !== undefined && !rustTrim(String(args.wallpaperId))) {
+      if (!rustTrim(args.wallpaperId)) {
         throw new Error('Invalid wallpaper id');
       }
-      const rawId = String(args.wallpaperId ?? '');
-      applicationWallpaperFor(rawId);
-      return mockFingerprint(rawId);
+      const rawId = args.wallpaperId;
+      const wallpaper = applicationWallpaperFor(rawId);
+      // FULL fingerprint, mirroring the backend: canonical exe path + companion
+      // segment + exe sha256 segment — never the bare exe hex alone, so consent
+      // binds to the path and companions the user reviewed.
+      const exePath = wallpaper.projectJson.file
+        ? `${wallpaper.installDir}/${wallpaper.projectJson.file}`
+        : wallpaper.installDir;
+      return `${exePath}|lib:|sha256:${mockFingerprint(rawId)}`;
     },
     application_set_trusted: (args) => {
       // Serde parity: `wallpaper_id: String` — a missing/non-string id rejects
@@ -2284,8 +2335,11 @@ export function createMockBackend(
       const exePath = wallpaper.projectJson.file
         ? `${wallpaper.installDir}/${wallpaper.projectJson.file}`
         : wallpaper.installDir;
-      const fullForm = `${exePath}|sha256:${hex}`;
-      if (expected !== hex && expected !== fullForm) {
+      // Backend parity (aligned commands): only the FULL current fingerprint
+      // (path + companions segment + exe sha256) is accepted — a bare exe hex or
+      // a path-less/`lib:`-less form is a changed-since-reviewed rejection.
+      const fullForm = `${exePath}|lib:|sha256:${hex}`;
+      if (expected !== fullForm) {
         throw new Error('The Application executable changed since it was reviewed; refusing to trust it');
       }
       trustedApplications.add(rawId);
@@ -2326,7 +2380,8 @@ export function createMockBackend(
       return null;
     },
     backup_export: (args): BackupImportSummary => {
-      if (!rustTrim(String(args.path ?? ''))) throw new Error('Choose where to save the backup.');
+      if (typeof args.path !== 'string') throw new Error('backup_export: path must be a string');
+      if (!rustTrim(args.path)) throw new Error('Choose where to save the backup.');
       // Backend `backup_export` returns the summary of what was written:
       // settings included, no hotkeys skipped, and the playlist / wallpaper-
       // favorite / library counts from the exported backup.
@@ -2341,7 +2396,8 @@ export function createMockBackend(
       };
     },
     backup_import: (args): BackupImportSummary => {
-      if (!rustTrim(String(args.path ?? ''))) throw new Error('Choose a backup file.');
+      if (typeof args.path !== 'string') throw new Error('backup_import: path must be a string');
+      if (!rustTrim(args.path)) throw new Error('Choose a backup file.');
       return {
         settings: true,
         hotkeysSkipped: false,
@@ -2349,7 +2405,7 @@ export function createMockBackend(
         playlists: playlists.length,
         favorites: wallpapers.filter((w) => w.isFavorite).length + favorites.size,
         wallpapers: wallpapers.length,
-        missingWorkshopIds: String(args.path).includes('complete') ? [] : ['3800000001', '3800000002'],
+        missingWorkshopIds: args.path.includes('complete') ? [] : ['3800000001', '3800000002'],
       };
     },
     photo_retry_now: () => scheduleActiveFilterRefill(),
@@ -2390,7 +2446,12 @@ export function createMockBackend(
   return {
     handle: (cmd, args = {}) => {
       if (cmd.startsWith('plugin:')) return handlePlugin(cmd, args);
-      const handler = (handlers as Record<string, (a: Args) => unknown>)[cmd] ?? (extraHandlers as Record<string, (a: Args) => unknown>)[cmd];
+      // Own-only dispatch: prototype members (`constructor`, `toString`, …) are
+      // not commands and must fall through to the unhandled error.
+      const ownHandler = (table: Record<string, (a: Args) => unknown>) =>
+        (Object.hasOwn(table, cmd) ? table[cmd] : undefined);
+      const handler = ownHandler(handlers as Record<string, (a: Args) => unknown>)
+        ?? ownHandler(extraHandlers as Record<string, (a: Args) => unknown>);
       if (!handler) throw new Error(`[mockTauri] Unhandled command: ${cmd}`);
       return handler(args);
     },

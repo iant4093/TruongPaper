@@ -489,28 +489,30 @@ pub fn try_remove_cached_photo_files(path: &Path) -> bool {
     true
 }
 
-/// Total bytes of derived preview thumbnails (`*.preview-v1.jpg`) in the
-/// photos directory, counted toward the cache budget like kept replacements:
-/// they are real disk bytes the DB rows never account for, and eviction
-/// (`try_remove_cached_photo_files`) deletes them alongside every final file
-/// it frees, so both the budget total and the per-eviction credit must
-/// include them or previews permanently squat outside the budget.
-fn preview_files_bytes(app_data_dir: &Path) -> u64 {
-    let dir = app_data_dir.join("wallpapers").join("photos");
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return 0;
-    };
+/// Total bytes of derived preview thumbnails (`*.preview-v1.jpg`) belonging
+/// to *non-favorite, present* cache rows, counted toward the cache budget
+/// like kept replacements: they are real disk bytes the DB rows never
+/// account for, and eviction (`try_remove_cached_photo_files`) deletes them
+/// alongside every final file it frees, so both the budget total and the
+/// per-eviction credit must include them or previews permanently squat
+/// outside the budget. Favorites' previews and orphan previews (no cache
+/// row) are deliberately excluded: eviction can never free or credit them
+/// (favorites are never chosen, orphans have no candidate row), so counting
+/// them inflated `bytes_to_free` and evicted extra photos for room that
+/// freeing a candidate could never reclaim. The row set matches
+/// [`evictable_cache_bytes`]' basis.
+fn preview_files_bytes(conn: &Connection, app_data_dir: &Path) -> CoreResult<u64> {
+    let mut stmt = conn
+        .prepare("SELECT file_path FROM photos_cache WHERE file_present = 1 AND is_favorite = 0")?;
+    let paths = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     let mut total = 0u64;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if name.ends_with(".preview-v1.jpg") {
-            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
-        }
+    for rel_path in paths {
+        let preview = photo_preview_path(&app_data_dir.join(rel_path));
+        total = total.saturating_add(std::fs::metadata(preview).map(|m| m.len()).unwrap_or(0));
     }
-    total
+    Ok(total)
 }
 
 /// Total bytes of kept replacements (`*.jpg.kept` / `*.jpg.kept-*`) in the photos
@@ -669,7 +671,12 @@ pub fn mark_photo_shown_in_transaction(
 /// Checks API metadata against local state BEFORE the image is downloaded.
 ///
 /// Order: blacklist, orientation (only when both dimensions are known), unused queue (also
-/// counts photos currently on screen), persistent history.
+/// counts photos currently on screen), persistent history. The orientation
+/// check uses the *effective* cached dimensions (`photos_cache` width/height,
+/// which hold the EXIF-rotated display dimensions once the file was
+/// inspected) when a cache row exists, falling back to the API dimensions
+/// otherwise (or when the cached dimensions are zero): raw API dimensions
+/// would misclassify an EXIF-rotated photo's orientation.
 pub fn classify_candidate(
     conn: &Connection,
     photo_id: &str,
@@ -688,9 +695,30 @@ pub fn classify_candidate(
     if exists("SELECT 1 FROM photos_blacklist WHERE photo_id = ?1")? {
         return Ok(CandidateStatus::Blacklisted);
     }
-    if let (Some(required), Some(w), Some(h)) = (required_orientation, width, height) {
-        if Orientation::from_dimensions(w, h).as_str() != required {
-            return Ok(CandidateStatus::OrientationMismatch);
+    if let Some(required) = required_orientation {
+        let cached_dims: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT width, height FROM photos_cache WHERE id = ?1",
+                params![photo_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let dims = cached_dims
+            .and_then(|(w, h)| {
+                if w > 0 && h > 0 {
+                    Some((w as u32, h as u32))
+                } else {
+                    None
+                }
+            })
+            .or(match (width, height) {
+                (Some(w), Some(h)) => Some((w, h)),
+                _ => None,
+            });
+        if let Some((w, h)) = dims {
+            if Orientation::from_dimensions(w, h).as_str() != required {
+                return Ok(CandidateStatus::OrientationMismatch);
+            }
         }
     }
     // A photo on screen is treated like a queued one so its history row cannot trigger an
@@ -727,7 +755,27 @@ pub fn reset_exhausted_filter_history(
     let (cache_clause, cache_values) = filter_clause_for(filter, "photos_cache.");
     let (hist_clause, hist_values) = filter_clause_for(filter, "photos_history.");
 
-    let (hist_excl, hist_excl_values) = exclusion_clause("photo_id", currently_displayed_ids);
+    // Union the caller's on-screen ids with the photos *currently assigned*
+    // in `monitor_assignments`, read inside this transaction: the caller's
+    // snapshot can be stale (or miss an assignment made through another
+    // path), and deleting the history row of a photo that is on screen
+    // would immediately requeue it underneath its own display.
+    let mut displayed_ids: Vec<String> = currently_displayed_ids.to_vec();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT current_photo_id FROM monitor_assignments \
+             WHERE current_photo_id IS NOT NULL",
+        )?;
+        let assigned = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in assigned {
+            if !displayed_ids.contains(&id) {
+                displayed_ids.push(id);
+            }
+        }
+    }
+    let (hist_excl, hist_excl_values) = exclusion_clause("photo_id", &displayed_ids);
     let mut delete_values = hist_excl_values;
     delete_values.extend(cache_values);
     delete_values.extend(hist_values);
@@ -1313,12 +1361,15 @@ pub fn plan_cache_eviction(
     currently_displayed_ids: &[String],
 ) -> CoreResult<Vec<(String, PathBuf)>> {
     // Kept replacements hold real bytes no DB row accounts for: count them toward
-    // the budget so they cannot squat outside it. Preview thumbnails likewise:
+    // the budget so they cannot squat outside it. Preview thumbnails likewise,
+    // but only those of non-favorite existing rows (see `preview_files_bytes`):
     // `try_remove_cached_photo_files` deletes them with every evicted final,
-    // so they count in the total here and in the per-eviction credit below.
+    // so they count in the total here and in the per-eviction credit below —
+    // favorites' and orphan previews could never be credited and inflated
+    // `bytes_to_free`.
     let current_bytes = evictable_cache_bytes(conn)?
         .saturating_add(kept_files_bytes(app_data_dir))
-        .saturating_add(preview_files_bytes(app_data_dir));
+        .saturating_add(preview_files_bytes(conn, app_data_dir)?);
     if current_bytes.saturating_add(incoming_bytes) <= max_cache_bytes {
         return Ok(Vec::new());
     }
@@ -2081,6 +2132,20 @@ mod tests {
             c("new", None, None, Some("portrait"), &[]),
             CandidateStatus::UniqueAndUnseen
         );
+        // A cached row's effective (EXIF-rotated) dimensions win over the
+        // raw API dimensions: cached portrait 3000x4000 vs API landscape
+        // 4000x3000.
+        add(&conn, &dir, &photo("rotated", "s", 3000, 4000, 1, 3));
+        assert_eq!(
+            c("rotated", Some(4000), Some(3000), Some("landscape"), &[]),
+            CandidateStatus::OrientationMismatch,
+            "effective cached dims are portrait, whatever the API dims say"
+        );
+        assert_eq!(
+            c("rotated", Some(4000), Some(3000), Some("portrait"), &[]),
+            CandidateStatus::AlreadyInUnusedQueue,
+            "portrait matches the effective cached dims, then the queue check applies"
+        );
         // An on-screen photo counts as "already queued", even though it is in history.
         assert_eq!(
             c("seen", None, None, None, &["seen".into()]),
@@ -2132,6 +2197,44 @@ mod tests {
         let none =
             evict_old_cached_files_preserving_history(&conn, &dir.0, 0, 10_000, &[]).unwrap();
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn plan_eviction_ignores_favorite_and_orphan_previews() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        for (i, id) in ["cand1", "cand2", "fav"].iter().enumerate() {
+            add(&conn, &dir, &photo(id, "s", 4000, 3000, 100, i as i64));
+        }
+        for id in ["cand1", "cand2", "fav"] {
+            mark_photo_shown(&mut conn, id).unwrap();
+        }
+        set_favorite(&conn, "fav", true).unwrap();
+        // Deterministic candidate order (oldest shown first).
+        for (id, shown_at) in [("cand1", 1), ("cand2", 2), ("fav", 3)] {
+            conn.execute(
+                "UPDATE photos_cache SET last_shown_at = ?1 WHERE id = ?2",
+                params![shown_at, id],
+            )
+            .unwrap();
+        }
+        let photos_dir = dir.0.join("wallpapers/photos");
+        for (id, size) in [("cand1", 10usize), ("cand2", 10), ("fav", 1000)] {
+            std::fs::write(
+                photos_dir.join(format!("{id}.preview-v1.jpg")),
+                vec![0u8; size],
+            )
+            .unwrap();
+        }
+        std::fs::write(photos_dir.join("orphan.preview-v1.jpg"), vec![0u8; 1000]).unwrap();
+
+        // Non-favorite finals (200) + their previews (20) = 220 against a
+        // 150 budget frees 70, which cand1 alone credits (100 + 10). The
+        // favorite's and orphan's 1000-byte previews must not inflate
+        // `bytes_to_free` into evicting cand2 as well.
+        let plan = plan_cache_eviction(&conn, &dir.0, 0, 150, &[]).unwrap();
+        let ids: Vec<&str> = plan.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["cand1"]);
     }
 
     #[test]
@@ -2196,6 +2299,32 @@ mod tests {
             .unwrap()
             .last_shown_at
             .is_some());
+        assert_eq!(count_unused_in_queue(&conn, &f).unwrap(), 1);
+    }
+
+    #[test]
+    fn reset_preserves_photos_assigned_in_monitor_assignments() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            add(&conn, &dir, &photo(id, "album-x", 4000, 3000, 10, i as i64));
+        }
+        for id in ["a", "b"] {
+            mark_photo_shown(&mut conn, id).unwrap();
+        }
+        // "b" is on screen per the persisted assignment, but the caller
+        // passes no displayed ids: the in-transaction union must keep it.
+        assign_photo_to_monitor(&conn, "M1", "b").unwrap();
+
+        let mut f = filter();
+        f.album_slugs = vec!["album-x".into()];
+        let requeued = reset_exhausted_filter_history(&mut conn, &f, &[]).unwrap();
+        assert_eq!(requeued, 1, "only the unassigned shown photo requeues");
+        assert!(get_history_entry(&conn, "a").unwrap().is_none());
+        assert!(
+            get_history_entry(&conn, "b").unwrap().is_some(),
+            "assigned (on-screen) photo history survives the reset"
+        );
         assert_eq!(count_unused_in_queue(&conn, &f).unwrap(), 1);
     }
 

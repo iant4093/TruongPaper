@@ -117,7 +117,12 @@ pub fn rasterize_overlay(
     let layout = OverlayLayout::for_display(width, height);
     // The strip is several full-width float/byte buffers; refuse absurd sizes instead
     // of attempting a multi-gigabyte allocation (displays are far below this).
-    if u64::from(width) * u64::from(layout.band_height) > MAX_OVERLAY_PIXELS {
+    // Width is capped separately from area: a 100000x10 strip fits the
+    // area bound but still allocates full-width rows and lays out at a
+    // pointsize derived from the absurd width.
+    if width > MAX_OVERLAY_WIDTH
+        || u64::from(width) * u64::from(layout.band_height) > MAX_OVERLAY_PIXELS
+    {
         return None;
     }
     let (w, h) = (width as usize, layout.band_height as usize);
@@ -137,6 +142,8 @@ pub fn rasterize_overlay(
                 .as_deref()
                 .map_or(0.0, |d| line_width(&fonts.sans, layout.date_px, d)),
         );
+    // Shared raster budget across every line of the strip (see `draw_line`).
+    let mut draw_budget: u64 = crate::text::MAX_TOTAL_RASTER_PIXELS;
     let mut y = bottom;
     if let Some(date) = &text.date {
         draw_line(
@@ -149,6 +156,7 @@ pub fn rasterize_overlay(
             left,
             y,
             false,
+            &mut draw_budget,
         );
         y -= layout.date_px * 1.7;
     }
@@ -163,6 +171,7 @@ pub fn rasterize_overlay(
             left,
             y,
             false,
+            &mut draw_budget,
         );
     }
     // Right: album name above the camera settings.
@@ -196,6 +205,7 @@ pub fn rasterize_overlay(
                     right,
                     y,
                     true,
+                    &mut draw_budget,
                 );
             }
         }
@@ -226,6 +236,7 @@ pub fn rasterize_overlay(
                 right,
                 y,
                 true,
+                &mut draw_budget,
             );
             y -= layout.album_px * 1.2;
         }
@@ -263,6 +274,10 @@ pub fn rasterize_overlay(
 const ALBUM_MAX_LINES: usize = 3;
 /// Most pixels in the caption strip (an 8K display strip is about 8M).
 const MAX_OVERLAY_PIXELS: u64 = 32_000_000;
+/// Widest strip rasterized: displays are far below this; the cap is
+/// separate from the area bound so a very wide/thin strip is refused
+/// instead of laying out at an absurd width.
+const MAX_OVERLAY_WIDTH: u32 = 8192;
 
 /// How wide an album line may be: about 40% of the display (at least as wide as the camera
 /// settings line under it), never wider than the `room` beside the clock.
@@ -494,9 +509,38 @@ fn draw_line(
     x: f32,
     baseline: f32,
     align_right: bool,
+    budget: &mut u64,
 ) {
     let scale = PxScale::from(px);
     let scaled = font.as_scaled(scale);
+    // Whole-line vertical outside skip BEFORE any outline parse: glyph ink
+    // spans roughly [baseline - ascent, baseline + |descent|]; with a
+    // generous slack (2x the font extents plus 2px) a line entirely
+    // outside the strip vertically parses nothing. (Previously only the
+    // horizontal outside check existed, and only after the parse, so a
+    // line far above/below the strip paid a parse + full-bounds raster
+    // iteration per glyph.)
+    {
+        let above = scaled.ascent().abs() * 2.0 + px * 2.0;
+        let below = scaled.descent().abs() * 2.0 + px * 2.0;
+        if baseline - above > h as f32 || baseline + below < 0.0 {
+            return;
+        }
+    }
+    // Charge each glyph's full pixel bounds against the shared strip
+    // budget before rasterising (as `text::blit` does): `outlined.draw`
+    // iterates every pixel in the bounds, so an unbounded caption string
+    // of huge glyphs paid that work per glyph with no bound at all.
+    let charge_bounds = |bounds: &ab_glyph::Rect, budget: &mut u64| -> bool {
+        let bw = (bounds.max.x as f64 - bounds.min.x as f64).ceil();
+        let bh = (bounds.max.y as f64 - bounds.min.y as f64).ceil();
+        let area = bw * bh;
+        if !area.is_finite() || area < 0.0 || area > *budget as f64 {
+            return false;
+        }
+        *budget = budget.saturating_sub((area as u64).max(1));
+        true
+    };
     let mut pen = if align_right {
         x - line_width(font, px, text)
     } else {
@@ -514,9 +558,15 @@ fn draw_line(
             pen += fs.h_advance(id);
             if let Some(outlined) = fb.outline_glyph(glyph) {
                 let bounds = outlined.px_bounds();
-                // Fully left/right of the strip: skip the rasterisation (the pen
-                // already advanced above, so following glyphs keep their places).
-                if bounds.max.x <= 0.0 || bounds.min.x >= w as f32 {
+                // Fully outside the strip (either axis): skip the
+                // rasterisation (the pen already advanced above, so
+                // following glyphs keep their places).
+                if bounds.max.x <= 0.0
+                    || bounds.min.x >= w as f32
+                    || bounds.max.y <= 0.0
+                    || bounds.min.y >= h as f32
+                    || !charge_bounds(&bounds, budget)
+                {
                     continue;
                 }
                 outlined.draw(|gx, gy, cov| {
@@ -541,7 +591,12 @@ fn draw_line(
             continue;
         };
         let bounds = outlined.px_bounds();
-        if bounds.max.x <= 0.0 || bounds.min.x >= w as f32 {
+        if bounds.max.x <= 0.0
+            || bounds.min.x >= w as f32
+            || bounds.max.y <= 0.0
+            || bounds.min.y >= h as f32
+            || !charge_bounds(&bounds, budget)
+        {
             continue;
         }
         outlined.draw(|gx, gy, c| {

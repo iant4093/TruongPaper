@@ -1079,6 +1079,9 @@ pub async fn photo_rotate_next(
     monitor_id: Option<String>,
 ) -> Result<PhotoItem, String> {
     crate::commands::updater::ensure_not_updater_shutdown()?;
+    if let Some(id) = &monitor_id {
+        validate_monitor_id(id)?;
+    }
     // Manual rotations bump their generation inside `rotate_photo_next` while it
     // still holds the monitors' apply locks (scheduler contract), so a waiting
     // cloned draw rechecks after acquiring the lock and sees the bump.
@@ -1135,8 +1138,21 @@ pub(crate) async fn rotate_photo_next(
             // is already serving photos for, and vice versa).
             let photo_runtime = host.as_ref().is_some_and(|h| {
                 let routed = h.route_apply(id, true);
-                h.monitor(&routed)
+                if h.monitor(&routed)
                     .is_some_and(|rt| matches!(rt.active, crate::host::ActiveRuntime::Photo { .. }))
+                {
+                    return true;
+                }
+                // Entryless span source: the routed entry may have no monitor
+                // entry at all while this secondary display still draws its
+                // own photo runtime (the span source was never created). The
+                // secondary's own Photo runtime then proves photos are showing
+                // here, exactly like a routed Photo entry would.
+                routed != *id
+                    && h.monitor(&routed).is_none()
+                    && h.monitor(id).is_some_and(|rt| {
+                        matches!(rt.active, crate::host::ActiveRuntime::Photo { .. })
+                    })
             });
             unchanged
                 && !target_pinned
@@ -2212,11 +2228,15 @@ pub async fn photo_add_album(
         .filter(|s| !s.is_empty())
         .or_else(|| catalog_entry.as_ref().map(|c| c.title.clone()))
         .unwrap_or_else(|| slug.replace('-', " "));
+    // A disallowed (or empty) catalog cover falls back to the sample image;
+    // a disallowed fallback yields `None` (the UI's own fallback), never
+    // `Some("")` stored/returned as a broken cover URL.
     let cover_thumb = catalog_entry
         .as_ref()
         .map(|c| c.cover_thumbnail_url.clone())
-        .filter(|s| !s.is_empty())
-        .or_else(|| Some(sample.image_url.clone()));
+        .filter(|s| truongpaper_photo_api::is_allowed_image_url(s))
+        .or_else(|| Some(sample.image_url.clone()))
+        .filter(|s| truongpaper_photo_api::is_allowed_image_url(s));
     // The stored album URL is canonicalized to the slug: a server-supplied album_url is never
     // trusted verbatim for a later shell-open.
     let album_url = format!("https://iantruongphotography.com/album/{slug}");
@@ -2410,6 +2430,12 @@ pub async fn photo_apply_favorite(
         &favorite_candidates,
     )
     .await;
+    // The routed entry locked above: the favorite draws on this entry in span
+    // mode, so routing must still land here after the decode window below —
+    // a routing change during the decode would draw on an entry this apply
+    // never locked (and recorded `previous_runtime`/source against the old
+    // one). Rechecked against this capture right after the decode.
+    let routed_at_lock = runtime.host.route_apply(&monitor_id, true);
     let item = {
         let conn = state.db.lock();
         let item = query_photo_item_by_id(&conn, &state.app_data_dir, &photo_id)
@@ -2418,6 +2444,12 @@ pub async fn photo_apply_favorite(
         item.ok_or("This favorite is no longer available on disk")?
     };
     let decoded = prepare_photo(Some(&runtime.host), &item).await?;
+    if runtime.host.route_apply(&monitor_id, true) != routed_at_lock {
+        return Err(format!(
+            "Display {monitor_id} routing changed while the favorite was being prepared; \
+             please try applying it again"
+        ));
+    }
     // The persisted source this apply is about to replace with PhotoApi, captured
     // before that commit so a failed show (or a post-show unshow) can roll the DB
     // source back instead of leaving PhotoApi persisted over a different display.
@@ -2482,9 +2514,17 @@ pub async fn photo_apply_favorite(
     {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(e)?;
+        let blacklisted: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                rusqlite::params![photo_id],
+                |r| r.get(0),
+            )
+            .map_err(e)?;
         let still_available = get_cached_photo(&tx, &photo_id)
             .map_err(e)?
-            .is_some_and(|photo| photo.file_present && photo.is_favorite);
+            .is_some_and(|photo| photo.file_present && photo.is_favorite)
+            && !blacklisted;
         if !still_available {
             return Err("This favorite is no longer available on disk".into());
         }
@@ -2523,9 +2563,17 @@ pub async fn photo_apply_favorite(
     let recorded: Result<bool, String> = (|| {
         let mut conn = state.db.lock();
         let tx = conn.transaction().map_err(e)?;
+        let blacklisted: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM photos_blacklist WHERE photo_id = ?1)",
+                rusqlite::params![photo_id],
+                |r| r.get(0),
+            )
+            .map_err(e)?;
         let still_available = get_cached_photo(&tx, &photo_id)
             .map_err(e)?
-            .is_some_and(|photo| photo.file_present && photo.is_favorite);
+            .is_some_and(|photo| photo.file_present && photo.is_favorite)
+            && !blacklisted;
         // The pre-show transaction checked assignment elsewhere; re-check it now too —
         // another display may have taken this favorite while ours was showing.
         let assigned_elsewhere = photo_assigned_elsewhere(&tx, &photo_id, &monitor_id)?;

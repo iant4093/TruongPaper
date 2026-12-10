@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { AudioLines, Check, Info, Star } from 'lucide-react';
 import { Thumb } from './ui';
 
@@ -33,6 +33,42 @@ export const clearDownloadRetrying = (workshopId: string): void => {
   next.delete(workshopId);
   retryingDownloadsSnapshot = next;
   notifyRetryingDownloads();
+};
+
+/**
+ * Favorite writes in flight, keyed by wallpaper id — a shared registry like
+ * the download retries above, so a card remounting mid-write (virtualized
+ * grid scroll, filter switch) still shows its star disabled instead of
+ * re-enabling it and racing a second toggle, and the details drawer's
+ * favorite toggle can guard on the same write. Held as an external store
+ * (immutable snapshots, subscribers notified) for the same remount reason.
+ */
+let favoritePendingSnapshot: ReadonlySet<string> = new Set();
+const favoritePendingListeners = new Set<() => void>();
+const notifyFavoritePending = () => { favoritePendingListeners.forEach((l) => l()); };
+const subscribeFavoritePending = (listener: () => void): (() => void) => {
+  favoritePendingListeners.add(listener);
+  return () => { favoritePendingListeners.delete(listener); };
+};
+const getFavoritePendingSnapshot = (): ReadonlySet<string> => favoritePendingSnapshot;
+export const useFavoritePendingSet = (): ReadonlySet<string> =>
+  useSyncExternalStore(subscribeFavoritePending, getFavoritePendingSnapshot, getFavoritePendingSnapshot);
+export const useWallpaperFavoritePending = (wallpaperId: string): boolean =>
+  useFavoritePendingSet().has(wallpaperId);
+export const isWallpaperFavoritePending = (wallpaperId: string): boolean => favoritePendingSnapshot.has(wallpaperId);
+/** Claim a favorite write for `wallpaperId`; false when one is already running. */
+export const beginWallpaperFavorite = (wallpaperId: string): boolean => {
+  if (favoritePendingSnapshot.has(wallpaperId)) return false;
+  favoritePendingSnapshot = new Set(favoritePendingSnapshot).add(wallpaperId);
+  notifyFavoritePending();
+  return true;
+};
+export const endWallpaperFavorite = (wallpaperId: string): void => {
+  if (!favoritePendingSnapshot.has(wallpaperId)) return;
+  const next = new Set(favoritePendingSnapshot);
+  next.delete(wallpaperId);
+  favoritePendingSnapshot = next;
+  notifyFavoritePending();
 };
 
 /** Whether any modal is open in the DOM right now (shared, observed once). */
@@ -124,24 +160,45 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // every run while applying would erase a click-away registered during the
   // flight before the settle gets to consume it.
   const prevApplyingRef = useRef(false);
-  // Favorite write in flight: the star is disabled until the parent's write
-  // settles (the store serializes toggles, but a second click mid-write
-  // would race the optimistic flip). Focus recovery mirrors Apply's.
-  const [favoritePending, setFavoritePending] = useState(false);
-  const favoritePendingRef = useRef(false);
+  const applyingRef = useRef(false);
+  applyingRef.current = !!applying;
+  // Favorite write in flight (shared registry above): the star is disabled
+  // until the write settles, across remounts and on the drawer's toggle.
+  const favoritePending = useWallpaperFavoritePending(id);
+  const idRef = useRef(id);
+  idRef.current = id;
   const starRef = useRef<HTMLButtonElement>(null);
   const starHadFocusRef = useRef(false);
+  const starModalSuppressedRef = useRef(false);
   const favoritePendingRenderRef = useRef(false);
   favoritePendingRenderRef.current = favoritePending;
   const prevFavoritePendingRef = useRef(false);
+  const modalOpenPresent = useAnyModalOpen();
+  // Star focus recovery mirrors Apply's guards: disabling the star drops
+  // its focus to <body>; on settle hand it back only when focus was
+  // actually lost — never past a click-away (pointer/wheel/keyboard
+  // scroll below) or a real focus move outside the card, and never while
+  // a modal owns focus (deferred, not forfeited, until the modal closes).
   useEffect(() => {
     const wasPending = prevFavoritePendingRef.current;
     prevFavoritePendingRef.current = favoritePending;
-    if (!wasPending || favoritePending || !starHadFocusRef.current) return;
+    const settled = wasPending && !favoritePending;
+    if (modalOpenPresent || anyModalOpenInDom()) {
+      if (settled) starModalSuppressedRef.current = true;
+      return;
+    }
+    const due = settled || starModalSuppressedRef.current;
+    starModalSuppressedRef.current = false;
+    if (!due || !starHadFocusRef.current) return;
     starHadFocusRef.current = false;
-    if (document.activeElement === document.body) starRef.current?.focus();
-  }, [favoritePending]);
-  const modalOpenPresent = useAnyModalOpen();
+    const activeEl = document.activeElement;
+    if (activeEl !== document.body && activeEl !== starRef.current) {
+      clickAwayRef.current = false;
+      return;
+    }
+    if (clickAwayRef.current) { clickAwayRef.current = false; return; }
+    if (activeEl === document.body) starRef.current?.focus();
+  }, [favoritePending, modalOpenPresent]);
   // Focus inside a modal (the Application trust prompt opened from Apply)
   // is modal-owned, not a user move away: recovery rights survive it and
   // are merely suppressed while the modal is open. DOM presence of any
@@ -162,7 +219,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         return;
       }
       if (target instanceof Node && cardRef.current && !cardRef.current.contains(target)) {
-        if (!inModal(target)) { applyHadFocusRef.current = false; clickAwayRef.current = false; }
+        if (!inModal(target)) { applyHadFocusRef.current = false; starHadFocusRef.current = false; clickAwayRef.current = false; }
       }
     };
     const onPointerDown = (event: Event) => {
@@ -183,6 +240,19 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       const target = event.target;
       if (target instanceof Node && cardRef.current && !cardRef.current.contains(target) && !inModal(target)) clickAwayRef.current = true;
     };
+    // Keyboard scroll on <body> during an apply/favorite flight is a move
+    // away too: PageDown/Up/Home/End/Space with focus lost to the body
+    // sets the same away flag wheel/pointer-away set, so the settle does
+    // not reclaim focus to the tile/star.
+    const onKeyDown = (event: Event) => {
+      const key = (event as KeyboardEvent).key;
+      if (key !== 'PageDown' && key !== 'PageUp' && key !== 'Home' && key !== 'End' && key !== ' ' && key !== 'Spacebar') return;
+      if (!applyingRef.current && !isWallpaperFavoritePending(idRef.current)) return;
+      if (document.activeElement !== document.body && event.target !== document.body) return;
+      if (inModal(event.target as Node)) return;
+      clickAwayRef.current = true;
+    };
+    document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('wheel', onWheel, true);
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('pointerdown', onPointerDown, true);
@@ -197,6 +267,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     window.addEventListener('mouseup', onPointerUp, true);
     window.addEventListener('blur', onPointerUp);
     return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('wheel', onWheel, true);
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('pointerdown', onPointerDown, true);
@@ -319,15 +390,10 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
               if (!(event.relatedTarget instanceof Node && event.currentTarget.closest('.wallpaper-card')?.contains(event.relatedTarget))) starHadFocusRef.current = false;
             }}
             onClick={async () => {
-              if (favoritePendingRef.current) return;
-              favoritePendingRef.current = true;
-              setFavoritePending(true);
+              if (!beginWallpaperFavorite(id)) return;
               try { await onFavorite(id, !favorite); }
               catch { /* the parent surfaces the failure */ }
-              finally {
-                favoritePendingRef.current = false;
-                setFavoritePending(false);
-              }
+              finally { endWallpaperFavorite(id); }
             }}>
             <Star size={14} fill={favorite ? 'currentColor' : 'none'} />
           </button>

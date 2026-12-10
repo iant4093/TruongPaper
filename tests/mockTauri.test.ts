@@ -78,6 +78,44 @@ describe('createMockBackend (browser preview)', () => {
     expect(() => backend.handle(cmd, SAMPLE_ARGS[cmd] ?? {})).not.toThrow();
   });
 
+  it('reusing one backend after runtime_shutdown_for_update: gated commands reject, reads still answer', () => {
+    // The shutdown latch is per-backend and never cleared: every gated
+    // command (the ensureNotUpdaterShutdown set) must refuse on the SAME
+    // reused backend instance, while ungated reads keep answering. A
+    // fresh-backend-per-command harness (the generic loop above) cannot
+    // see a latch that resets or a gate that only fires once.
+    const backend = createMockBackend(() => {}, () => {});
+    expect(backend.handle('runtime_shutdown_for_update')).toBeNull();
+    const gated: Array<[string, Record<string, unknown>]> = [
+      ['photo_trigger_refill', {}],
+      ['photo_retry_now', {}],
+      ['photo_rotate_next', { monitorId: 'DISPLAY-1' }],
+      ['photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: 'demo-photo-0001' }],
+      ['photo_blacklist_and_skip', { photoId: 'demo-photo-0001' }],
+      ['monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' } }],
+      ['playback_next', { monitorId: 'DISPLAY-1' }],
+      ['playlist_delete', { playlistId: 'demo-playlist-1' }],
+    ];
+    for (const [cmd, args] of gated) {
+      expect(() => backend.handle(cmd, args), cmd).toThrow(/shutting down to install an update/);
+    }
+    // Ungated reads on the same instance still work (the latch gates
+    // actions, it does not brick the backend):
+    expect((backend.handle('monitors_list') as Array<{ monitorId: string }>).map((m) => m.monitorId)).toContain('DISPLAY-1');
+    expect(backend.handle('photo_get_status')).toMatchObject({ filterMode: 'featured' });
+    expect(backend.handle('settings_get')).toMatchObject({ nextHotkey: 'CmdOrCtrl+Alt+Right' });
+    // A second shutdown call is a harmless no-op null, and the latch
+    // still holds afterwards (never cleared by re-invoking shutdown).
+    expect(backend.handle('runtime_shutdown_for_update')).toBeNull();
+    expect(() => backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' })).toThrow(/shutting down to install an update/);
+    // restart_app_after_update sets the same latch on a fresh backend.
+    const restarted = createMockBackend(() => {}, () => {});
+    restarted.handle('restart_app_after_update');
+    expect(() => restarted.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'photo_api' } }))
+      .toThrow(/shutting down to install an update/);
+    expect((restarted.handle('monitors_list') as unknown[]).length).toBeGreaterThan(0);
+  });
+
   it('steam_guest_availability: a syntactically VALID but unreachable id reports unknown, never a definitive verdict', () => {
     const backend = createMockBackend(() => {}, () => {});
     const availability = (workshopIds: string[]) => backend.handle('steam_guest_availability', { workshopIds });
@@ -267,7 +305,10 @@ describe('createMockBackend (browser preview)', () => {
     // Integer overflow is a serde REJECTION (u64 fields at 2^64,
     // photoDownloadsPerDay is u32 at 2^32), never a clamp — and a rejected
     // update stores nothing at all.
-    const beforeOverflow = { ...get() };
+    // DEEP snapshot (structuredClone), not a shallow spread: a rejected
+    // patch that mutated the nested photoCaptionByMonitor map in place
+    // (partial apply) would slip past a shallow copy sharing that map.
+    const beforeOverflow = structuredClone(get());
     for (const patch of [
       { photoDownloadsPerDay: 2 ** 32 },
       { rotationIntervalSeconds: 2 ** 64 },
@@ -290,6 +331,21 @@ describe('createMockBackend (browser preview)', () => {
       expect(() => update(patch), JSON.stringify(patch)).toThrow(/Invalid settings/);
       expect(get(), JSON.stringify(patch)).toEqual(beforeOverflow);
     }
+    // Rejected CAPTION patches are atomic too, deep-compared: seed a
+    // stored caption map, then bundle a VALID caption change (and a null
+    // caption reset) with an invalid sibling — neither may land, and the
+    // nested map must be byte-identical afterwards (the deep snapshot
+    // above is what makes an in-place nested mutation observable here).
+    update({ photoCaptionByMonitor: { 'DISPLAY-1': { time: true } } });
+    const beforeCaptionReject = structuredClone(get());
+    expect(() => update({
+      photoCaptionByMonitor: { 'DISPLAY-1': { time: false, album: true }, 'DISPLAY-2': { exif: true } },
+      rotationIntervalSeconds: 2 ** 64,
+    })).toThrow(/Invalid settings/);
+    expect(structuredClone(get())).toEqual(beforeCaptionReject);
+    expect(() => update({ photoCaptionByMonitor: null, photoDownloadsPerDay: 2 ** 32 })).toThrow(/Invalid settings/);
+    expect(structuredClone(get())).toEqual(beforeCaptionReject);
+    expect(get().photoCaptionByMonitor).toEqual({ 'DISPLAY-1': { time: true, album: false, exif: false } });
     // The exact bounds pass validation (then the sanitizer clamps them).
     // (2^64-1 itself is not representable as a JS double — it rounds to
     // 2^64 — so the largest passing side is pinned with 2^53, which is
@@ -319,7 +375,7 @@ describe('createMockBackend (browser preview)', () => {
     // UTF-16 units): a UTF-16 length check would wrongly say "too long",
     // while the backend (and this mock) reaches the Shortcut parse error.
     const backend = createMockBackend(() => {}, () => {});
-    const get = () => backend.handle('settings_get') as { nextHotkey: string };
+    const get = () => backend.handle('settings_get') as { nextHotkey: string; pauseHotkey: string };
     const update = (settings: Record<string, unknown>) => backend.handle('settings_update', { settings });
     const before = get().nextHotkey;
     expect(() => update({ nextHotkey: '\u{1F600}'.repeat(64) })).toThrow(/not a valid shortcut/);
@@ -328,6 +384,45 @@ describe('createMockBackend (browser preview)', () => {
     expect(get().nextHotkey).toBe(before);
     expect(() => update({ nextHotkey: `${'\u{1F600}'.repeat(64)}x` })).toThrow(/too long/);
     expect(get().nextHotkey).toBe(before);
+    // pauseHotkey gets the SAME treatment (a pause-only length/parse
+    // check would leave nextHotkey's pins passing while pause slips):
+    // 64 astral code points pass length then fail Shortcut parse; 33
+    // astral chars (66 UTF-16 units) still fail at PARSE, not length;
+    // 65 code points fail at length. Every rejection stores nothing.
+    const beforePause = get().pauseHotkey;
+    expect(() => update({ pauseHotkey: '\u{1F600}'.repeat(64) })).toThrow(/not a valid shortcut/);
+    expect(get().pauseHotkey).toBe(beforePause);
+    expect(get().nextHotkey).toBe(before);
+    expect(() => update({ pauseHotkey: '\u{1F600}'.repeat(33) })).toThrow(/not a valid shortcut/);
+    expect(get().pauseHotkey).toBe(beforePause);
+    expect(() => update({ pauseHotkey: `${'\u{1F600}'.repeat(64)}x` })).toThrow(/too long/);
+    expect(get().pauseHotkey).toBe(beforePause);
+    // A bundled patch with a VALID nextHotkey but an invalid pauseHotkey
+    // rejects atomically: the valid sibling must not be stored either.
+    expect(() => update({ nextHotkey: 'CmdOrCtrl+Alt+Down', pauseHotkey: '\u{1F600}'.repeat(64) })).toThrow(/not a valid shortcut/);
+    expect(get().nextHotkey).toBe(before);
+    expect(get().pauseHotkey).toBe(beforePause);
+    // Duplicate detection is on the PARSED accelerator, not the raw
+    // string: exact copies, modifier-order swaps and alias/case variants
+    // (Control/Ctrl, CmdOrCtrl) of the other hotkey all denote the same
+    // shortcut and reject with both stored values unchanged.
+    expect(() => update({ pauseHotkey: before })).toThrow(/same shortcut/);
+    expect(get().pauseHotkey).toBe(beforePause);
+    expect(() => update({ pauseHotkey: 'Alt+CmdOrCtrl+Right' })).toThrow(/same shortcut/);
+    expect(get().pauseHotkey).toBe(beforePause);
+    // Seed Next with a plain Ctrl form, then try pause spellings that
+    // canonicalize to it (alias + case + key-name variants).
+    update({ nextHotkey: 'Ctrl+Alt+Right' });
+    expect(get().nextHotkey).toBe('Ctrl+Alt+Right');
+    for (const dup of ['Control+Alt+Right', 'CTRL+ALT+RIGHT', 'alt+control+right', 'Control + Alt + Right']) {
+      expect(() => update({ pauseHotkey: dup }), dup).toThrow(/same shortcut/);
+      expect(get().pauseHotkey, dup).toBe(beforePause);
+      expect(get().nextHotkey, dup).toBe('Ctrl+Alt+Right');
+    }
+    // A genuinely distinct pause shortcut still lands and is stored.
+    update({ pauseHotkey: 'CmdOrCtrl+Alt+Down' });
+    expect(get().pauseHotkey).toBe('CmdOrCtrl+Alt+Down');
+    expect(get().nextHotkey).toBe('Ctrl+Alt+Right');
   });
 
   it('settings_update renderGpu sanitizer: keywords match EXACTLY (padded/cased reset to auto) and adapter names cap at 200 RAW chars', () => {
@@ -501,6 +596,74 @@ describe('createMockBackend (browser preview)', () => {
     expect(queued).toHaveLength(0);
     const queueEvents = events.filter(([e]) => e === 'photo-queue://updated').map(([, p]) => p as { isRefilling: boolean; downloadsToday: number });
     expect(queueEvents.at(-1)).toMatchObject({ isRefilling: false, downloadsToday: before.downloadsToday + expectedDownloads });
+  });
+
+  it('photo_set_filter awaited refill with orientation skipping OFF is a SINGLE unoriented pass (filtered queue tops to 5 total)', () => {
+    // The set_filter twin of the skip-off toggle pin above: same awaited
+    // refill helper, different entry command. With skipping off it is ONE
+    // pass topping the filtered unused count to 5 in total — the skip-on
+    // per-orientation shape would land at {landscape:5, portrait:5}.
+    const queued: Array<() => void> = [];
+    const backend = createMockBackend(() => {}, (fn) => { queued.push(fn); });
+    const status = () => backend.handle('photo_get_status') as {
+      cachedBytes: number; downloadsToday: number; rateLimitRemaining: number; unusedQueue: Array<{ width: number | null; height: number | null }>; isRefilling: boolean;
+    };
+    backend.handle('settings_update', { settings: { skipMismatchedOrientation: false } });
+    const before = status();
+    const expectedDownloads = 5 - before.unusedQueue.length;
+    expect(expectedDownloads).toBeGreaterThan(0);
+    backend.handle('photo_set_filter', { mode: 'featured', featuredOnly: true });
+    const after = status();
+    expect(after.unusedQueue).toHaveLength(5);
+    // Both orientations summed: NOT the skip-on {5, 5} shape.
+    const perOrientation = {
+      landscape: after.unusedQueue.filter((p) => !(p.width !== null && p.height !== null && p.height > p.width)).length,
+      portrait: after.unusedQueue.filter((p) => p.width !== null && p.height !== null && p.height > p.width).length,
+    };
+    expect(perOrientation.landscape + perOrientation.portrait).toBe(5);
+    expect(perOrientation).not.toEqual({ landscape: 5, portrait: 5 });
+    expect(after.downloadsToday).toBe(before.downloadsToday + expectedDownloads);
+    expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining - expectedDownloads);
+    expect(after.cachedBytes).toBeGreaterThan(before.cachedBytes);
+    expect(after.isRefilling).toBe(false);
+    expect(queued).toHaveLength(0);
+  });
+
+  it('scheduled photo_trigger_refill tops EACH present orientation to 5 when it runs (not before)', () => {
+    // The scheduled twin of the inline pins above: trigger_refill must
+    // NOT land inline (counters/queue untouched, one step queued), and
+    // when that step runs it tops {landscape, portrait} EACH to the
+    // unused target of 5 — a shared-pool refill would stop at 5 total.
+    const queued: Array<() => void> = [];
+    const backend = createMockBackend(() => {}, (fn) => { queued.push(fn); });
+    const status = () => backend.handle('photo_get_status') as {
+      cachedBytes: number; downloadsToday: number; rateLimitRemaining: number; unusedQueue: Array<{ width: number | null; height: number | null }>; isRefilling: boolean;
+    };
+    const orientationOf = (p: { width: number | null; height: number | null }) =>
+      (p.width !== null && p.height !== null && p.height > p.width ? 'portrait' : 'landscape');
+    const perOrientation = (queue: Array<{ width: number | null; height: number | null }>) => ({
+      landscape: queue.filter((p) => orientationOf(p) === 'landscape').length,
+      portrait: queue.filter((p) => orientationOf(p) === 'portrait').length,
+    });
+    const before = status();
+    const beforePerOrientation = perOrientation(before.unusedQueue);
+    const expectedDownloads = (5 - beforePerOrientation.landscape) + (5 - beforePerOrientation.portrait);
+    expect(expectedDownloads).toBeGreaterThan(0);
+    backend.handle('photo_trigger_refill');
+    // Scheduled, not landed: nothing moved yet and exactly one step waits.
+    expect(status().downloadsToday).toBe(before.downloadsToday);
+    expect(perOrientation(status().unusedQueue)).toEqual(beforePerOrientation);
+    expect(status().isRefilling).toBe(true);
+    expect(queued).toHaveLength(1);
+    for (const step of queued.splice(0)) step();
+    const after = status();
+    expect(perOrientation(after.unusedQueue)).toEqual({ landscape: 5, portrait: 5 });
+    expect(after.downloadsToday).toBe(before.downloadsToday + expectedDownloads);
+    expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining - expectedDownloads);
+    expect(after.cachedBytes).toBeGreaterThan(before.cachedBytes);
+    expect(after.unusedQueue).toHaveLength(before.unusedQueue.length + expectedDownloads);
+    expect(after.isRefilling).toBe(false);
+    expect(queued).toHaveLength(0);
   });
 
   it('unknown-id favorite/delete semantics: favoriting or deleting an unknown wallpaper fails, unfavoriting one is a no-op success', () => {
@@ -1401,12 +1564,46 @@ describe('createMockBackend (browser preview)', () => {
 
   it('rotates from the local queue and emits wallpaper://changed + photo-queue://updated', () => {
     const events: string[] = [];
-    const backend = createMockBackend((e) => events.push(e), (fn) => fn());
-    const before = (backend.handle('photo_get_status') as { unusedQueue: Array<{ id: string }> }).unusedQueue[0].id;
+    // Capture (don't run) the background-refill step so its orientation/
+    // top counts can be asserted: rotate picks the head of the filtered
+    // queue, dropping it to the <=2 refill threshold and scheduling ONE
+    // unoriented refill pass.
+    const queued: Array<() => void> = [];
+    const backend = createMockBackend((e) => events.push(e), (fn) => { queued.push(fn); });
+    const status = () => backend.handle('photo_get_status') as {
+      downloadsToday: number; cachedBytes: number; rateLimitRemaining: number;
+      unusedQueue: Array<{ id: string; width: number | null; height: number | null }>;
+    };
+    const perOrientation = (queue: Array<{ width: number | null; height: number | null }>) => ({
+      landscape: queue.filter((p) => !(p.width !== null && p.height !== null && p.height > p.width)).length,
+      portrait: queue.filter((p) => p.width !== null && p.height !== null && p.height > p.width).length,
+    });
+    const before = status();
+    const beforeId = before.unusedQueue[0].id;
+    expect(perOrientation(before.unusedQueue)).toEqual({ landscape: 3, portrait: 0 });
     const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }) as { id: string };
-    expect(shown.id).toBe(before);
+    expect(shown.id).toBe(beforeId);
     expect(events).toContain('wallpaper://changed');
     expect(events).toContain('photo-queue://updated');
+    // Background refill is SCHEDULED, not landed: one step queued, the
+    // filtered queue sits at 2 unused, no downloads counted yet.
+    expect(queued).toHaveLength(1);
+    const mid = status();
+    expect(perOrientation(mid.unusedQueue)).toEqual({ landscape: 2, portrait: 0 });
+    expect(mid.downloadsToday).toBe(before.downloadsToday);
+    for (const step of queued.splice(0)) step();
+    // The background pass is a SINGLE unoriented refill (unlike the
+    // scheduled trigger_refill's per-orientation tops): the filtered
+    // queue tops AT 5 TOTAL — deterministically {landscape:4,
+    // portrait:1} for this fixture's photo sequence — with exactly the
+    // top-up counted as downloads and rate-limit spent.
+    const after = status();
+    expect(perOrientation(after.unusedQueue)).toEqual({ landscape: 4, portrait: 1 });
+    expect(after.unusedQueue).toHaveLength(5);
+    expect(after.downloadsToday).toBe(before.downloadsToday + 3);
+    expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining - 3);
+    expect(after.cachedBytes).toBeGreaterThan(mid.cachedBytes);
+    expect(after.cachedBytes).toBeGreaterThan(before.cachedBytes);
   });
 
   it('retires the displaced photo into the previously-shown pool on rotate, workshop apply, none apply and playlist-workshop apply', () => {
@@ -1507,6 +1704,7 @@ describe('createMockBackend (browser preview)', () => {
       const backend = createMockBackend(() => {}, (fn) => fn());
       const status = () => backend.handle('photo_get_status') as {
         currentPhotoByMonitor: Record<string, { id: string } | null>; favoritePhotos: Array<{ id: string }>;
+        downloadsToday: number; cachedBytes: number; rateLimitRemaining: number; unusedQueue: Array<{ id: string }>;
       };
       // Disable the only saved album, then switch to the Albums filter:
       // matches nothing, refill overrides are null, no draw is possible.
@@ -1526,8 +1724,20 @@ describe('createMockBackend (browser preview)', () => {
       expect(monitor.activeWallpaperId).toBeNull();
       // photo_add_album re-enables the album but (backend parity) only emits
       // status — it must NOT refill-draw into the empty runtime.
+      const beforeAdd = status();
       backend.handle('photo_add_album', { urlOrSlug: 'bald-mountain-11-1' });
       expect(status().currentPhotoByMonitor['DISPLAY-1']).toBeNull();
+      // …and it must not refill/download AT ALL. Queue growth in this
+      // backend happens ONLY through refill downloads, and every such
+      // download bumps downloadsToday AND cachedBytes (by the new
+      // photo's bytes) AND spends rate limit — so those three counters
+      // standing still pins the raw queue unchanged. (The FILTERED
+      // status queue legitimately gains ids here: re-enabling the album
+      // un-hides already-queued photos matching it, which is not growth.)
+      const afterAdd = status();
+      expect(afterAdd.downloadsToday).toBe(beforeAdd.downloadsToday);
+      expect(afterAdd.cachedBytes).toBe(beforeAdd.cachedBytes);
+      expect(afterAdd.rateLimitRemaining).toBe(beforeAdd.rateLimitRemaining);
       // Explicit rotation from the true-empty runtime draws the first photo…
       backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
       const drawnId = status().currentPhotoByMonitor['DISPLAY-1']!.id;
@@ -1548,11 +1758,33 @@ describe('createMockBackend (browser preview)', () => {
       downloadsToday: number; unusedQueue: Array<{ id: string; width: number; height: number }>; historyCount: number;
     };
     const favoriteId = status().favoritePhotos[0].id; // demo-photo-0001, DISPLAY-1's initial current
+    // Orientation counts of the filtered queue, captured around the
+    // scheduled refill below so its per-orientation work is asserted
+    // (not just that SOME download happened).
+    const orientationCounts = () => ({
+      landscape: status().unusedQueue.filter((p) => p.width >= p.height).length,
+      portrait: status().unusedQueue.filter((p) => p.height > p.width).length,
+    });
+    const countsBeforeRefill = orientationCounts();
     // Exhaust the daily download budget: 1/day, one triggered refill spends it.
     backend.handle('settings_update', { settings: { photoDownloadsPerDay: 1 } });
     backend.handle('photo_trigger_refill');
     for (const step of queued.splice(0)) step();
     expect(status().downloadsToday).toBeGreaterThan(0);
+    // The scheduled refill is orientation-aware even under the tight
+    // budget: BOTH present orientations gain queued photos (landscape
+    // loop, then portrait — never a single shared pool), neither exceeds
+    // the per-orientation target of 5, and every gained photo is exactly
+    // one counted download.
+    const countsAfterRefill = orientationCounts();
+    expect(countsAfterRefill.landscape).toBeGreaterThan(countsBeforeRefill.landscape);
+    expect(countsAfterRefill.portrait).toBeGreaterThan(countsBeforeRefill.portrait);
+    expect(countsAfterRefill.landscape).toBeLessThanOrEqual(5);
+    expect(countsAfterRefill.portrait).toBeLessThanOrEqual(5);
+    expect(status().downloadsToday).toBe(
+      (countsAfterRefill.landscape - countsBeforeRefill.landscape)
+      + (countsAfterRefill.portrait - countsBeforeRefill.portrait),
+    );
     // Rotate through every DISPLAY-1-matching queued photo until the matching
     // queue is exhausted. The scheduled refill is orientation-aware (it tops
     // up each present orientation), so the exact queued ids are derived from
@@ -1838,8 +2070,10 @@ describe('createMockBackend (browser preview)', () => {
     const id = 'workshop:1100550912';
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
     // Fingerprint round-trip: trust binds to the fingerprint just read.
+    // The Rust command returns the FULL fingerprint (canonical exe path +
+    // companions segment + exe sha256), never the bare exe hex alone.
     const fingerprint = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
-    expect(fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    expect(fingerprint).toMatch(/^\/mock\/TruongPaper\/workshop\/1100550912\/aquarium\.exe\|lib:\|sha256:[0-9a-f]{64}$/);
     expect(backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: fingerprint })).toBeNull();
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
     expect(backend.handle('application_is_trusted', { wallpaperId: 'workshop:other' })).toBe(false);
@@ -1971,30 +2205,42 @@ describe('createMockBackend (browser preview)', () => {
     }
   });
 
-  it('accepts the full "<exe>|sha256:<hex>" fingerprint form as well as the bare hex (Rust)', () => {
-    // Rust application_set_trusted accepts expected == current full stored
-    // fingerprint (`<exe path>|sha256:<hex>`) OR expected == the bare hex;
-    // the mock mirrors that equality.
+  it('only the FULL "<exe>|lib:|sha256:<hex>" fingerprint trusts (Rust): bare hex and lib-less forms reject', () => {
+    // Rust application_fingerprint returns the full fingerprint
+    // (`<exe path>|lib:<companions>|sha256:<hex>`) and
+    // application_set_trusted accepts ONLY that exact current form: an
+    // exe-hex-only expectation is refused, because consent must cover
+    // the whole trusted code set (path + companions), not just the exe.
     const backend = createMockBackend();
     const id = 'workshop:1100550912';
-    const hex = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+    const fingerprint = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+    expect(fingerprint).toMatch(/^\/mock\/TruongPaper\/workshop\/1100550912\/aquarium\.exe\|lib:\|sha256:[0-9a-f]{64}$/);
+    const hex = fingerprint.split('|sha256:')[1];
     expect(hex).toMatch(/^[0-9a-f]{64}$/);
-    expect(backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: hex })).toBeNull();
+    // The exact full form round-trips.
+    expect(backend.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: fingerprint })).toBeNull();
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
-    const fullForm = `/mock/TruongPaper/workshop/1100550912/aquarium.exe|sha256:${hex}`;
-    const fresh = createMockBackend();
-    expect(fresh.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: fullForm })).toBeNull();
-    expect(fresh.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
-    // Wrong-path full form (correct hex, different exe path) is neither the
-    // bare hex nor the current full fingerprint: Rust rejects it and records
-    // no trust — the hex alone inside a fabricated path must not pass.
+    // Bare exe hex: refused as changed-since-reviewed, nothing recorded.
+    const bareHex = createMockBackend();
+    expect(() => bareHex.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: hex }))
+      .toThrow(/changed since it was reviewed/);
+    expect(bareHex.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+    // Path + sha256 but NO lib: segment: equally refused — the companions
+    // segment is part of the reviewed fingerprint.
+    const libLess = createMockBackend();
+    const libLessForm = `/mock/TruongPaper/workshop/1100550912/aquarium.exe|sha256:${hex}`;
+    expect(() => libLess.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: libLessForm }))
+      .toThrow(/changed since it was reviewed/);
+    expect(libLess.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+    // Wrong-path full form (correct hex, different exe path): refused —
+    // the hex alone inside a fabricated path must not pass.
     const wrongPath = createMockBackend();
-    const wrongPathForm = `/mock/TruongPaper/workshop/1100550912/evil.exe|sha256:${hex}`;
+    const wrongPathForm = `/mock/TruongPaper/workshop/1100550912/evil.exe|lib:|sha256:${hex}`;
     expect(() => wrongPath.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: wrongPathForm }))
       .toThrow(/changed since it was reviewed/);
     expect(wrongPath.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
     // Right path, wrong hex: equally rejected, nothing recorded.
-    const wrongHexForm = `/mock/TruongPaper/workshop/1100550912/aquarium.exe|sha256:${'0'.repeat(64)}`;
+    const wrongHexForm = `/mock/TruongPaper/workshop/1100550912/aquarium.exe|lib:|sha256:${'0'.repeat(64)}`;
     expect(() => wrongPath.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: wrongHexForm }))
       .toThrow(/changed since it was reviewed/);
     expect(wrongPath.handle('application_is_trusted', { wallpaperId: id })).toBe(false);

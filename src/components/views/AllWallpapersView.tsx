@@ -136,13 +136,19 @@ export const AllWallpapersView: React.FC<{
         preview = wallpaperPreviewSrc(item);
         if (preview) break;
       }
-      map.set(playlist.playlistId, preview ?? photoPreview);
+      // The photo fallback is only for photo-only playlists: a workshop or
+      // mixed playlist whose items are missing shows the placeholder.
+      map.set(playlist.playlistId, preview ?? (playlist.mode === 'photos_only' ? photoPreview : undefined));
     }
     return map;
   }, [playlists, wallpapers, photoPreview]);
   const installedTypes = useMemo(() => new Set(wallpapers.map((w) => w.type)), [wallpapers]);
   const filters = useMemo(() => TYPE_FILTERS.filter(([type]) => installedTypes.has(type)), [installedTypes]);
   const filter = selectedFilter === 'all' || selectedFilter === 'favorites' || (selectedFilter === 'playlists' && playlists.length > 0) || installedTypes.has(selectedFilter as WallpaperType) ? selectedFilter : 'all';
+  // Mirror for async settles: a favorite write settling after a filter
+  // switch must judge the CURRENT filter, not the click-time one.
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
   const search = deferredQuery.trim().toLowerCase();
   const favoriteCount = useMemo(() => wallpapers.filter((w) => w.isFavorite).length, [wallpapers]);
 
@@ -273,8 +279,9 @@ export const AllWallpapersView: React.FC<{
         // Un-starring under the Favorites filter unmounts the focused card: move
         // focus to the search box instead of dropping it on <body> — but only
         // reclaim focus actually lost to <body>, never steal it from wherever
-        // the user has since put it (same body-only guard as the failure path).
-        if (!next && filter === 'favorites' && document.activeElement === document.body) searchRef.current?.focus();
+        // the user has since put it (same body-only guard as the failure path),
+        // and only when the CURRENT filter (at settle time) is Favorites.
+        if (!next && filterRef.current === 'favorites' && document.activeElement === document.body) searchRef.current?.focus();
       },
       (err) => {
         toast.error(err, 'Could not update favorites');
@@ -282,11 +289,18 @@ export const AllWallpapersView: React.FC<{
         if (document.activeElement === document.body) searchRef.current?.focus();
       },
     );
-  }, [setWallpaperFavorite, filter]);
-  // Dismissing a download card unmounts its focused button: land on the search box.
+  }, [setWallpaperFavorite]);
+  // Dismissing a download card unmounts its focused button: land on the
+  // search box only when focus was inside the card being dismissed (and
+  // was actually lost to <body>) — never steal it from elsewhere.
   const dismissDownloadCard = useCallback((workshopId: string) => {
+    const active = document.activeElement;
+    const insideCard = active instanceof HTMLElement
+      && !!active.closest?.('.wallpaper-card.is-downloading, .wallpaper-card.is-failed');
     dismissDownload(workshopId);
-    searchRef.current?.focus();
+    if (insideCard) requestAnimationFrame(() => {
+      if (document.activeElement === document.body) searchRef.current?.focus();
+    });
   }, [dismissDownload]);
 
   const canApply = !!activeMonitorId;
@@ -318,6 +332,9 @@ export const AllWallpapersView: React.FC<{
   // (playlistsLoaded stays false, loadFailed false) — the playlists slice
   // gets its own Retry instead of silently showing a stale/empty list.
   const softPlaylistsFailed = loaded && !loadFailed && !playlistsLoaded;
+  // The soft-failure alert belongs to the All/Playlists surfaces only:
+  // under Favorites or a type filter the empty-state "no matches" shows.
+  const showSoftPlaylistsFailed = softPlaylistsFailed && (filter === 'all' || filter === 'playlists');
   const wasSoftPlaylistsFailed = useRef(false);
   useEffect(() => {
     if (wasSoftPlaylistsFailed.current && !softPlaylistsFailed && document.activeElement === document.body) searchRef.current?.focus();
@@ -422,7 +439,7 @@ export const AllWallpapersView: React.FC<{
             onClick={() => void refreshAll().catch(() => {})}>Retry</button>
         </div>
       )}
-      {softPlaylistsFailed && (
+      {showSoftPlaylistsFailed && (
         <div className="view-loading" role="alert">
           Could not load your playlists.
           <button type="button" className="button" style={{ marginLeft: 10 }}
@@ -431,7 +448,7 @@ export const AllWallpapersView: React.FC<{
       )}
       {!loaded && !loadFailed && <div className="view-loading" role="status">Loading…</div>}
       <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers" renderItem={renderEntry} />
-      {loaded && !loadFailed && !softPlaylistsFailed && !emptyLibrary && entries.length === 0 && (search || filter !== 'all') && (
+      {loaded && !loadFailed && !showSoftPlaylistsFailed && !emptyLibrary && entries.length === 0 && (search || filter !== 'all') && (
         <div className="empty-state" role="status">
           {filter === 'favorites' && !search
             ? <>No favorites yet. Press the star on a wallpaper to keep it here.</>

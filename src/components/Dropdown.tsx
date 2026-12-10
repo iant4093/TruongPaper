@@ -42,11 +42,15 @@ export function Dropdown<T extends string | number>({
   const [keyboardDriven, setKeyboardDriven] = useState(false);
   const [position, setPosition] = useState<CSSProperties>({});
   const positionRef = useRef<CSSProperties>({});
+  // Whether this open episode has measured a non-zero trigger rect yet:
+  // a zero-size rect only counts as "hidden" after real layout was seen
+  // (a never-laid-out trigger — still attaching, or no-layout env — is not).
+  const hasMeasuredRef = useRef(false);
   // Reset placement on close: a stale position surviving into the next open
   // would pass the scroll-into-view guard before fresh placement commits,
   // scrolling to the previous open's spot.
   useEffect(() => {
-    if (!open) { positionRef.current = {}; setPosition({}); }
+    if (!open) { positionRef.current = {}; setPosition({}); hasMeasuredRef.current = false; }
   }, [open]);
   const selected = options.findIndex(([key]) => key === value);
 
@@ -64,6 +68,37 @@ export function Dropdown<T extends string | number>({
     const place = () => {
       const rect = trigger.current?.getBoundingClientRect();
       if (!rect) return;
+      // Trigger hidden (display/visibility none, or an inert ancestor —
+      // e.g. the closed details drawer): a menu anchored to it is as
+      // detached as one scrolled off-screen, so close.
+      const triggerEl = trigger.current;
+      if (triggerEl) {
+        let hidden = false;
+        try {
+          if ((triggerEl as HTMLElement).inert || triggerEl.hasAttribute?.('inert')) hidden = true;
+          else {
+            const style = getComputedStyle(triggerEl);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') hidden = true;
+            else {
+              let ancestor = triggerEl.parentElement;
+              while (ancestor && !hidden) {
+                if ((ancestor as HTMLElement).inert || ancestor.hasAttribute?.('inert')) hidden = true;
+                else if (getComputedStyle(ancestor).display === 'none') hidden = true;
+                ancestor = ancestor.parentElement;
+              }
+            }
+          }
+        } catch { /* computed style unavailable: keep the geometry checks below */ }
+        if (hidden) { setOpen(false); return; }
+      }
+      // Zero-size after real layout was measured means the trigger
+      // collapsed/hid without a display change: close. Before the first
+      // real measurement a zero rect is just "not laid out yet".
+      if (rect.width === 0 && rect.height === 0) {
+        if (hasMeasuredRef.current) setOpen(false);
+        return;
+      }
+      hasMeasuredRef.current = true;
       // Trigger fully scrolled out of the viewport: close rather than
       // leaving a detached menu floating over unrelated content. A
       // degenerate (zero-size, no-layout) rect never closes.
@@ -126,17 +161,46 @@ export function Dropdown<T extends string | number>({
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
     window.addEventListener('resize', schedule);
     window.addEventListener('scroll', schedule, true);
-    // Trigger transforms/layout changes fire neither scroll nor resize (and
-    // ResizeObserver misses pure transforms), so while open, re-place on
-    // every animation frame — place() dedupes identical positions, so a
-    // stationary trigger costs no state churn.
-    let raf = 0;
-    const loop = () => { place(); raf = requestAnimationFrame(loop); };
-    raf = requestAnimationFrame(loop);
+    // Placement-change-detected frames: a frame loop still polls (layout
+    // changes from transforms fire neither scroll/resize nor RO), but the
+    // full place() pass — ancestor clip walk, computed styles — runs only
+    // when the trigger's rect/visibility signature actually changed.
+    // RO on the trigger/parent plus scroll/resize cover the common cases
+    // without waiting for the next frame.
+    let lastSignature = '';
+    const loop = () => {
+      const el = trigger.current;
+      if (el) {
+        const r = el.getBoundingClientRect();
+        let display = '';
+        let visibility = '';
+        try {
+          const cs = getComputedStyle(el);
+          display = cs.display;
+          visibility = cs.visibility;
+        } catch { /* signature falls back to geometry alone */ }
+        let inert = (el as HTMLElement).inert || el.hasAttribute?.('inert');
+        if (!inert) {
+          let ancestor = el.parentElement;
+          while (ancestor && !inert) {
+            inert = (ancestor as HTMLElement).inert || ancestor.hasAttribute?.('inert');
+            ancestor = ancestor.parentElement;
+          }
+        }
+        const signature = `${r.left}|${r.top}|${r.width}|${r.height}|${display}|${visibility}|${inert ? 1 : 0}`;
+        if (signature !== lastSignature) {
+          lastSignature = signature;
+          place();
+        }
+      }
+      raf = requestAnimationFrame(loop);
+    };
+    let raf = requestAnimationFrame(loop);
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && trigger.current) {
       resizeObserver = new ResizeObserver(schedule);
       resizeObserver.observe(trigger.current);
+      if (trigger.current.parentElement) resizeObserver.observe(trigger.current.parentElement);
     }
     return () => {
       cancelAnimationFrame(frame);
@@ -151,7 +215,11 @@ export function Dropdown<T extends string | number>({
     if (!open) return;
     const dismiss = (event: Event) => {
       if (event.target instanceof Node && !trigger.current?.contains(event.target) &&
-          !menu.current?.contains(event.target)) setOpen(false);
+          !menu.current?.contains(event.target)) {
+        search.current = { prefix: '', time: 0 };
+        setKeyboardDriven(false);
+        setOpen(false);
+      }
     };
     document.addEventListener('pointerdown', dismiss);
     document.addEventListener('focusin', dismiss);
@@ -228,6 +296,7 @@ export function Dropdown<T extends string | number>({
       setOpen(false);
     } else if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
       event.preventDefault();
+      search.current = { prefix: '', time: 0 };
       setKeyboardDriven(true);
       const step = key === 'ArrowDown' ? 1 : -1;
       const start = selected < 0 ? (step === 1 ? 0 : last) : selected;
@@ -235,6 +304,8 @@ export function Dropdown<T extends string | number>({
         : open ? Math.min(last, Math.max(0, active + step)) : start);
       setOpen(true);
     } else if (open && (key === 'Enter' || key === ' ')) {
+      // Holding Enter must not re-choose on auto-repeat.
+      if (key === 'Enter' && event.repeat) { event.preventDefault(); return; }
       event.preventDefault();
       choose(active);
     } else if (key.length === 1 && key !== ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
@@ -277,7 +348,11 @@ export function Dropdown<T extends string | number>({
         aria-controls={open ? id : undefined}
         aria-activedescendant={open && options[active] ? `${id}-${active}` : undefined}
         disabled={disabled || options.length === 0}
-        onClick={() => {
+        onClick={(event) => {
+          // Seed the stationary-pointer guard with the click position: an
+          // item appearing under a stationary cursor on this open fires
+          // mouseenter with these coordinates and must not count as hover.
+          lastPointerRef.current = { x: event.clientX, y: event.clientY };
           // A mouse open may not focus the trigger in WKWebView (buttons there
           // do not take focus on click): focus it explicitly so keyboard and
           // Escape handling have a home.

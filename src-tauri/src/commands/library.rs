@@ -1188,7 +1188,12 @@ pub async fn library_import_local(
             if let Ok(entries) = std::fs::read_dir(&backup_root) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if !name.starts_with(&prefix) {
+                    // Exact folder match: parse the folder between the known
+                    // prefix and the `-restore-` suffix instead of a prefix
+                    // match, which would also clean up (delete!) asides of a
+                    // longer folder name — importing `a` matching aside names
+                    // for `a-b` and removing its live aside.
+                    if import_backup_folder(&name).as_deref() != Some(folder.as_str()) {
                         continue;
                     }
                     // Staleness is judged by the aside's *creation marker*,
@@ -1291,7 +1296,18 @@ pub async fn library_import_local(
             } else {
                 wallpaper_delete_global_changed_since(import_completed_global)
             };
-            if wallpaper_deleting_contains(&found.install_dir) || generation_changed {
+            // Also check the *planned* destination: when the actual destination
+            // differs (the source changed mid-copy), a delete registered for the
+            // planned folder during the copy must still refuse this commit —
+            // the actual-folder check alone would miss it (the global generation
+            // fallback only covers deletes that already completed).
+            let planned_deleting = planned_dest_string
+                .as_deref()
+                .is_some_and(|dest| wallpaper_deleting_contains(dest));
+            if wallpaper_deleting_contains(&found.install_dir)
+                || planned_deleting
+                || generation_changed
+            {
                 refused_deleting = true;
                 // Completed (vs still in flight): the per-folder generation
                 // moved (only a completed delete bumps it) and the tombstone
@@ -1687,36 +1703,40 @@ pub async fn library_delete_wallpaper(
         // Owner-checked clear: only the call that claimed the tombstone at its row
         // deletion may clear it (a concurrent duplicate's success/rollback must not).
         let conn = state.db.lock();
+        // Completed-delete bump (same lock), recorded at owned-removal
+        // success *before* the tombstone clear and regardless of its
+        // outcome: the row and files are gone either way (a failed clear
+        // leaves the tombstone for the startup sweep), so an
+        // import/download that snapshotted the generation before this
+        // delete must still refuse its commit instead of resurrecting
+        // the folder — including when the clear itself fails. The bump
+        // also runs when the owner token no longer matches (a concurrent
+        // claim superseded ours after the files were removed): the row is
+        // gone, so the completed generation must still move; only the
+        // tombstone *clear* stays owner-checked.
+        note_wallpaper_completed_delete(Some(&conn), &pending_dir);
         if pending_delete_owner_token(&conn, &pending_dir).as_deref() == Some(delete_token.as_str())
         {
-            // Completed-delete bump (same lock), recorded at owned-removal
-            // success *before* the tombstone clear and regardless of its
-            // outcome: the row and files are gone either way (a failed clear
-            // leaves the tombstone for the startup sweep), so an
-            // import/download that snapshotted the generation before this
-            // delete must still refuse its commit instead of resurrecting
-            // the folder — including when the clear itself fails.
-            note_wallpaper_completed_delete(Some(&conn), &pending_dir);
             if let Err(err) = clear_pending_delete_dir_with_retry(&conn, &pending_dir) {
                 tracing::warn!(
                     "deleted {pending_dir} but could not clear its pending-delete record: {err}"
                 );
             }
         }
-    } else if !owned
-        || removed
-            .as_ref()
-            .is_err_and(|err| err.contains("is being imported or downloaded"))
-    {
-        // Row-removed deletes that never reach owned-removal success: a
-        // non-owned (Steam-managed) folder keeps its files and tombstone by
-        // design, and an importing stand-down skipped the files because an
-        // import owns the destination right now. Either way this call
-        // removed the library row, so an import/download that snapshotted
-        // the generation before this delete must still refuse its commit
-        // instead of resurrecting the row (the importer clears the
-        // tombstone on commit). Bump under the DB lock, like the
-        // owned-removal bump above; the tombstone stays in both cases.
+    } else {
+        // Every remaining outcome also removed the library row (this call
+        // won the row deletion above; there is no rollback past that point):
+        // a non-owned (Steam-managed) folder keeps its files and tombstone
+        // by design, an importing stand-down skipped the files because an
+        // import owns the destination right now, and an owned removal that
+        // ultimately failed (locked files after the retries, or a guarded
+        // stand-down) leaves the tombstone for the startup sweep. In all
+        // cases the row this delete snapshotted against is gone, so an
+        // import/download that snapshotted the generation before this
+        // delete must still refuse its commit instead of resurrecting the
+        // row (the importer clears the tombstone on commit). Bump under
+        // the DB lock, like the owned-removal bump above; the tombstone
+        // stays in all these cases.
         let conn = state.db.lock();
         note_wallpaper_completed_delete(Some(&conn), &pending_dir);
     }
@@ -1735,7 +1755,7 @@ pub async fn library_delete_wallpaper(
 /// the in-process stale cleanup instead. Runs *before* the pending-delete
 /// sweep below, so a restored folder under a pending delete is then removed
 /// by that sweep rather than resurrected after it.
-fn sweep_import_asides(local_root: &Path) {
+fn sweep_import_asides(conn: &rusqlite::Connection, local_root: &Path) {
     let Ok(entries) = std::fs::read_dir(local_root) else {
         return;
     };
@@ -1778,6 +1798,40 @@ fn sweep_import_asides(local_root: &Path) {
                 let _ = std::fs::remove_file(import_backup_marker_path(&path));
             }
         } else {
+            // Never resurrect a deleted folder from its aside: a live row
+            // denoting `dest` licenses the restore (the crash scenario this
+            // sweep exists for — the aside *is* that row's folder); a
+            // tombstone covering `dest`, or a completed-delete generation
+            // for it with no live row, proves the user deleted the folder
+            // and the aside is a deleted-aside to discard (with its markers),
+            // not to rename back into a discoverable orphan. A live-row read
+            // failure fails closed: leave the aside for a later sweep.
+            let dest_string = dest.to_string_lossy().into_owned();
+            let live_rows = match live_row_dirs_covering(conn, &dest_string) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    tracing::warn!(
+                        "startup sweep could not verify live rows for aside {} ({err}); \
+                         leaving it for a later sweep",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            let deleted = live_rows.is_empty()
+                && (tombstone_covers(
+                    &db::pending_delete_dirs(conn).unwrap_or_default(),
+                    &dest_string,
+                ) || wallpaper_completed_delete_generation(&dest_string) != 0);
+            if deleted {
+                if std::fs::remove_dir_all(&path).is_ok()
+                    || std::fs::symlink_metadata(&path).is_err()
+                {
+                    let _ = std::fs::remove_file(import_backup_marker_path(&path));
+                    let _ = std::fs::remove_file(import_backup_discard_marker_path(&path));
+                }
+                continue;
+            }
             match std::fs::rename(&path, &dest) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(import_backup_marker_path(&path));
@@ -1802,7 +1856,7 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
     seed_completed_delete_generations(conn);
     let workshop_root = crate::state::workshop_dir(app_data_dir);
     let local_root = app_data_dir.join("wallpapers").join("local");
-    sweep_import_asides(&local_root);
+    sweep_import_asides(conn, &local_root);
     let dirs = db::pending_delete_dirs(conn).unwrap_or_default();
     if dirs.is_empty() {
         return;
@@ -2590,6 +2644,34 @@ mod tests {
             "the deleted folder is not resurrected from the aside"
         );
         assert!(!import_backup_discard_marker_path(&aside).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn startup_aside_sweep_discards_deleted_aside_without_live_row() {
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-aside-deleted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let local = root.join("wallpapers").join("local");
+        std::fs::create_dir_all(&local).unwrap();
+        // Tombstoned destination: the aside must be discarded, not restored.
+        let aside = local.join(".truongpaper-backup-gone-restore-1-0");
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(aside.join("project.json"), "previous").unwrap();
+        write_import_backup_marker(&aside);
+        let conn = crate::state::test_db();
+        let dest = local.join("gone");
+        db::add_pending_delete_dir(&conn, &dest.to_string_lossy()).unwrap();
+        sweep_pending_deletes(&conn, &root);
+        assert!(
+            !aside.exists(),
+            "tombstoned aside is discarded, not restored"
+        );
+        assert!(
+            !dest.exists(),
+            "the deleted folder is not resurrected from the aside"
+        );
+        assert!(!import_backup_marker_path(&aside).exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

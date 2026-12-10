@@ -41,6 +41,29 @@ pub(crate) fn new_budget() -> Arc<AtomicUsize> {
 
 /// Per-component fallback: a non-finite component keeps `fallback`'s component instead
 /// of discarding the whole vector (the old all-or-nothing zeroing teleported anchors).
+/// `a + b` per component in f64, saturated to the finite f32 range on
+/// cast (NaN stays NaN so `finite_or_per_component` fallbacks still
+/// apply): anchor/position sums in f32 overflowed to infinity for
+/// huge-but-finite operands whose true sum is representable after
+/// saturation, poisoning child anchors.
+fn sat_add(a: Vec3, b: Vec3) -> Vec3 {
+    let sat = |x: f32, y: f32| -> f32 {
+        // Non-finite operands stay non-finite (NaN), so callers'
+        // `finite_or_per_component` fallbacks keep their old behaviour;
+        // only finite operands saturate at the f32 bounds.
+        if !x.is_finite() || !y.is_finite() {
+            return f32::NAN;
+        }
+        let v = x as f64 + y as f64;
+        if v.is_nan() {
+            f32::NAN
+        } else {
+            v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+        }
+    };
+    Vec3::new(sat(a.x, b.x), sat(a.y, b.y), sat(a.z, b.z))
+}
+
 fn finite_or_per_component(v: Vec3, fallback: Vec3) -> Vec3 {
     Vec3::new(
         if v.x.is_finite() { v.x } else { fallback.x },
@@ -116,7 +139,7 @@ impl ParticleSystemInstance {
         if self.worldspace {
             p.position
         } else {
-            self.anchor + p.position
+            sat_add(self.anchor, p.position)
         }
     }
 
@@ -179,8 +202,12 @@ impl ParticleSystemInstance {
                         }
                     } else if g.instances.is_empty() {
                         if let Some(slot) = BudgetSlot::acquire(&self.budget) {
-                            let inst =
-                                self.make_child(&spec, &file, self.anchor + spec.origin, false);
+                            let inst = self.make_child(
+                                &spec,
+                                &file,
+                                sat_add(self.anchor, spec.origin),
+                                false,
+                            );
                             g.instances.push(ChildInstance {
                                 parent_id: 0,
                                 inst,
@@ -192,7 +219,7 @@ impl ParticleSystemInstance {
                     if let Some(first) = g.instances.first_mut() {
                         let prev = first.inst.anchor;
                         first.inst.anchor =
-                            finite_or_per_component(self.anchor + spec.origin, prev);
+                            finite_or_per_component(sat_add(self.anchor, spec.origin), prev);
                     }
                 }
                 ParticleChildKind::EventFollow => {
@@ -209,10 +236,11 @@ impl ParticleSystemInstance {
                                 let pos = if self.worldspace {
                                     p.position
                                 } else {
-                                    self.anchor + p.position
+                                    sat_add(self.anchor, p.position)
                                 };
                                 let prev = ci.inst.anchor;
-                                ci.inst.anchor = finite_or_per_component(pos + spec.origin, prev);
+                                ci.inst.anchor =
+                                    finite_or_per_component(sat_add(pos, spec.origin), prev);
                             }
                             None => {
                                 ci.orphan = true;
@@ -231,7 +259,7 @@ impl ParticleSystemInstance {
                         let Some(slot) = BudgetSlot::acquire(&self.budget) else {
                             break;
                         };
-                        let pos = self.abs_position(p) + spec.origin;
+                        let pos = sat_add(self.abs_position(p), spec.origin);
                         let inst = self.make_child(&spec, &file, pos, false);
                         g.instances.push(ChildInstance {
                             parent_id: p.id,
@@ -254,7 +282,7 @@ impl ParticleSystemInstance {
                         let Some(slot) = BudgetSlot::acquire(&self.budget) else {
                             break;
                         };
-                        let inst = self.make_child(&spec, &file, *pos + spec.origin, true);
+                        let inst = self.make_child(&spec, &file, sat_add(*pos, spec.origin), true);
                         g.instances.push(ChildInstance {
                             parent_id: 0,
                             inst,
@@ -415,7 +443,20 @@ impl ParticleSystemInstance {
             }
             let prev = pt(i.saturating_sub(1));
             let next = pt((i + 1).min(n - 1));
-            let dir = (next - prev).truncate().normalize_or_zero();
+            // Direction normalised in f64: the f32 difference of huge
+            // opposite endpoints overflows to infinity and normalised to
+            // zero (dropping the rope direction) even though the true
+            // direction is perfectly representable.
+            let dir = {
+                let dx = next.x as f64 - prev.x as f64;
+                let dy = next.y as f64 - prev.y as f64;
+                let len = dx.hypot(dy);
+                if len.is_finite() && len > 0.0 {
+                    Vec3::new((dx / len) as f32, (dy / len) as f32, 0.0)
+                } else {
+                    Vec3::ZERO
+                }
+            };
             let normal = Vec3::new(-dir.y, dir.x, 0.0);
             // Saturated in f64 like the sprite path; NaN drops this rope point.
             let half_f64 = p.size as f64 * 0.5 * self.draw_scale as f64;
@@ -491,13 +532,17 @@ impl SetGeometry {
     /// Cuts the geometry to at most `capacity` quads, keeping only whole triangles whose
     /// vertices survive.
     pub fn fit(&mut self, capacity: usize) {
-        if (self.vertices.len() > capacity * 4 || self.indices.len() > capacity * 6)
+        // Checked products: a huge capacity wrapped `capacity * 4` to a
+        // small truncate length (or panicked in debug builds).
+        let vert_cap = capacity.checked_mul(4).unwrap_or(usize::MAX);
+        let index_cap = capacity.checked_mul(6).unwrap_or(usize::MAX);
+        if (self.vertices.len() > vert_cap || self.indices.len() > index_cap)
             && !CAP_LOGGED.swap(true, Ordering::Relaxed)
         {
             tracing::warn!("particle draw set exceeds {capacity} quads; extra particles dropped");
         }
-        self.vertices.truncate(capacity * 4);
-        self.indices.truncate(capacity * 6);
+        self.vertices.truncate(vert_cap);
+        self.indices.truncate(index_cap);
         let n = self.vertices.len();
         let keep = self
             .indices

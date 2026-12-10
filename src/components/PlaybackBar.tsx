@@ -170,7 +170,18 @@ export const PlaybackBar: React.FC = () => {
     removalSeqRef.current += 1;
     const monitorId = info.monitorId;
     runOnce(() => applyMonitorSource(monitorId, { kind: 'none' }).then(
-      () => toast.success(`${info.monitorName ?? 'This display'} now shows the system wallpaper`),
+      async () => {
+        // Only claim the system wallpaper once this display has actually
+        // landed on 'none': re-read live state (like the catch below) and
+        // verify the tuple before the success toast.
+        try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the live check */ }
+        const freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+        if (freshMonitor?.activeSource.kind === 'none') {
+          toast.success(`${info.monitorName ?? 'This display'} now shows the system wallpaper`);
+        } else {
+          toast.error(new Error(`${info.monitorName ?? 'This display'} did not change`), 'Could not remove the wallpaper');
+        }
+      },
       async (err) => {
         // The removal may have landed with only its follow-up refresh
         // failing: re-read live state once; if this display is now on the

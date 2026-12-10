@@ -2400,13 +2400,16 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             // resolve by the call's total arity; when the arity is unknown
             // (call closes past the scanned text) every overload agreeing
             // at this argument index decides.
-            let helper_swizzle: Option<&str> = if matches!(prev, Some(',') | Some('('))
+            // Resolved helper parameter width at this argument (1..=4 when
+            // known): width 4 (exact vec4 parameter) must suppress every
+            // swizzle, including the sampled-call `.xy` fallback below.
+            let helper_width: Option<usize> = if matches!(prev, Some(',') | Some('('))
                 && matches!(next, Some(',') | Some(')'))
             {
                 innermost_enclosing_call(&so_far).and_then(|(callee, arg_idx)| {
                     let overloads = param_widths.get(&callee)?;
                     let width_at =
-                        |ws: &[usize]| ws.get(arg_idx).copied().filter(|w| (1..4).contains(w));
+                        |ws: &[usize]| ws.get(arg_idx).copied().filter(|w| (1..=4).contains(w));
                     let total = {
                         let mut probe = format!("{so_far}{NAME}{after_code}");
                         if line_idx + 1 < all_lines.len() {
@@ -2468,22 +2471,23 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
                             distinct.sort_unstable();
                             distinct.dedup();
                             if distinct.len() == 1 {
-                                width = distinct.first().copied().filter(|w| (1..4).contains(w));
+                                width = distinct.first().copied().filter(|w| (1..=4).contains(w));
                             }
                         }
                     }
-                    width.and_then(|w| match w {
-                        1 => Some(".x"),
-                        2 => Some(".xy"),
-                        3 => Some(".xyz"),
-                        // Exact vec4 parameter: no truncation (the old `_`
-                        // arm wrongly mapped width 4 to `.xyz`).
-                        _ => None,
-                    })
+                    width
                 })
             } else {
                 None
             };
+            let helper_swizzle: Option<&str> = helper_width.and_then(|w| match w {
+                1 => Some(".x"),
+                2 => Some(".xy"),
+                3 => Some(".xyz"),
+                // Exact vec4 parameter: no truncation (the old `_`
+                // arm wrongly mapped width 4 to `.xyz`).
+                _ => None,
+            });
             // Binary neighbours decide the truncation width: a vec2 (or
             // scalar/unknown) neighbour truncates to `.xy`, a vec3 neighbour
             // to `.xyz`, and a vec4 neighbour never truncates (the result
@@ -2551,8 +2555,13 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
             if word_start && word_end && next != Some('.') && next != Some('[') && arithmetic {
                 // A known helper parameter width wins over the sampling-call
                 // default (`texture(t, uvOf(v_TexCoord))` with a vec3
-                // parameter takes `.xyz`, not the sampler's `.xy`).
-                consumed.push_str(helper_swizzle.or(arithmetic_swizzle).unwrap_or(".xy"));
+                // parameter takes `.xyz`, not the sampler's `.xy`). An exact
+                // vec4 parameter takes no swizzle at all: the sampled-call
+                // `.xy` fallback fires only when the helper width is
+                // unknown (or already decided `< 4` above).
+                if helper_width != Some(4) {
+                    consumed.push_str(helper_swizzle.or(arithmetic_swizzle).unwrap_or(".xy"));
+                }
             }
             rest = after;
         }
@@ -2569,6 +2578,99 @@ fn truncate_arithmetic_texcoord(src: &str) -> String {
 /// shaders assign a wider vector to a narrower one (`v_NoiseCoord = v_TexCoord;` with a `vec2`
 /// and a `vec4`). For whole-statement assignments between two declared global vectors, adds the
 /// swizzle GLSL needs (`v_NoiseCoord = v_TexCoord.xy;`).
+/// Resulting width of a truncating-assignment LHS: a bare identifier's
+/// declared width, a swizzle's length (`v.xyz` -> 3), or an indexed
+/// element's width (array element -> element width, vector index -> 1).
+fn truncating_lhs_width(
+    lhs: &str,
+    widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+) -> Option<usize> {
+    let lhs = lhs.trim();
+    let base_end = lhs
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(lhs.len());
+    let base = &lhs[..base_end];
+    if !base
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+    {
+        return None;
+    }
+    let rest = lhs[base_end..].trim();
+    if rest.is_empty() {
+        return widths.get(base).copied();
+    }
+    let base_w = widths.get(base).copied()?;
+    if let Some(sw) = rest.strip_prefix('.') {
+        let sw = sw.trim();
+        let in_xyz = !sw.is_empty() && sw.chars().all(|c| "xyzw".contains(c));
+        let in_rgba = !sw.is_empty() && sw.chars().all(|c| "rgba".contains(c));
+        if (in_xyz || in_rgba) && sw.len() <= base_w {
+            return Some(sw.len());
+        }
+        return None;
+    }
+    if rest.starts_with('[') {
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        let mut groups = 0usize;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] != b'[' {
+                return None;
+            }
+            let mut depth = 0i32;
+            let mut closed = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if !closed || depth != 0 {
+                return None;
+            }
+            groups += 1;
+        }
+        if groups == 0 {
+            return None;
+        }
+        return match array_dims.get(base) {
+            // `base_w` is the element width: indexing through every array
+            // dimension (`arr[0]` of `vec2 arr[4]`, `arr[0][1]` of a 2-D
+            // array) still yields the element; one further index enters
+            // the element vector and yields a scalar.
+            Some(&dims) => {
+                if groups <= dims {
+                    Some(base_w)
+                } else if groups == dims + 1 {
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+            None => (groups == 1).then_some(1),
+        };
+    }
+    None
+}
+
 pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
     // Local declarations count too (`vec2 d; d = wideVec;` inside a function), not just
     // globals; the global parse below overlays (and wins for globals redeclared local).
@@ -2576,6 +2678,7 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
         .into_iter()
         .filter(|(_, w)| *w >= 1)
         .collect();
+    let array_dims = declared_array_names(src);
     for line in src.lines() {
         let t = line.trim();
         let code = t.split("//").next().unwrap_or(t);
@@ -2681,17 +2784,24 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
             let Some(eq) = stmt_core.find('=') else {
                 continue;
             };
-            // Plain `=` only: not `==`, `>=`, `<=`, `!=`, `+=`, ... .
+            // Plain `=` or a compound `+=`/`-=`/`*=`/`/=` (operator directly
+            // before the `=`): not `==`, `>=`, `<=`, `!=`, … .
             let before_eq = stmt_core[..eq].chars().next_back();
             let after_eq = stmt_core[eq + 1..].chars().next();
-            if after_eq == Some('=') || before_eq.is_some_and(|c| "=<>!+-*/%&|".contains(c)) {
+            if after_eq == Some('=') {
                 continue;
             }
-            let (lhs, rhs) = (stmt_core[..eq].trim(), stmt_core[eq + 1..].trim());
-            if !ident(lhs) {
+            let (lhs_end, compound_op) = if matches!(before_eq, Some('+' | '-' | '*' | '/')) {
+                (eq - 1, before_eq)
+            } else if before_eq.is_some_and(|c| "=<>!%&|".contains(c)) {
                 continue;
-            }
-            let Some(&lw) = widths.get(lhs) else {
+            } else {
+                (eq, None)
+            };
+            let (lhs, rhs) = (stmt_core[..lhs_end].trim(), stmt_core[eq + 1..].trim());
+            // Swizzled/indexed LHS count at their resulting width (`v.xy`,
+            // `arr[0]`, `v[0]`), not just bare identifiers.
+            let Some(lw) = truncating_lhs_width(lhs, &widths, &array_dims) else {
                 continue;
             };
             // RHS width: a bare declared identifier's width, or a whole-RHS
@@ -2725,7 +2835,10 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
             let keep = segment.len() - stmt_core.len();
             rewritten_line.truncate(rewritten_line.len() - segment.len());
             rewritten_line.push_str(&segment[..keep]);
-            rewritten_line.push_str(&format!("{} = {}.{}", lhs, rhs, &"xyzw"[..lw]));
+            rewritten_line.push_str(&match compound_op {
+                Some(op) => format!("{lhs} {op}= {rhs}.{}", &"xyzw"[..lw]),
+                None => format!("{lhs} = {rhs}.{}", &"xyzw"[..lw]),
+            });
             let _ = prefix;
         }
         rewritten_line.push_str(&comment);
@@ -2751,22 +2864,26 @@ pub fn apply_scalar_conversion_compatibility(src: &str) -> String {
     let fn_returns = declared_function_return_widths(src);
     let mut out = String::with_capacity(src.len() + 64);
     for (line_no, line) in src.lines().enumerate() {
-        let converted = convert_scalar_decl(line, &int_names, &widths, &array_dims).or_else(|| {
-            let ret_ty = fn_ranges
-                .iter()
-                .rev()
-                .find(|(start, end, _)| *start <= line_no + 1 && line_no + 1 <= *end)
-                .map(|(_, _, ty)| ty.as_str());
-            convert_plain_scalar_statement(
-                line,
-                &types,
-                &int_names,
-                &widths,
-                &array_dims,
-                &fn_returns,
-                ret_ty,
-            )
-        });
+        let decl_converted = convert_scalar_decl(line, &int_names, &widths, &array_dims);
+        // Declaration conversion is per-segment, so a line may carry both a
+        // converted declaration and plain statements: run the plain pass on
+        // the declaration-converted text instead of skipping it entirely.
+        let working = decl_converted.as_deref().unwrap_or(line);
+        let ret_ty = fn_ranges
+            .iter()
+            .rev()
+            .find(|(start, end, _)| *start <= line_no + 1 && line_no + 1 <= *end)
+            .map(|(_, _, ty)| ty.as_str());
+        let converted = convert_plain_scalar_statement(
+            working,
+            &types,
+            &int_names,
+            &widths,
+            &array_dims,
+            &fn_returns,
+            ret_ty,
+        )
+        .or(decl_converted);
         out.push_str(&converted.unwrap_or_else(|| line.to_string()));
         out.push('\n');
     }
@@ -2819,19 +2936,18 @@ fn declared_scalar_types(src: &str) -> HashMap<String, String> {
     // wrong family's constructor breaks a store that was valid as-is
     // (e.g. `float(...)` into a `vec3` parameter in a blending helper).
     let mut types: HashMap<String, Option<String>> = HashMap::new();
-    let mut record_type =
-        |types: &mut HashMap<String, Option<String>>, name: String, ty: String| match types
-            .entry(name)
-        {
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(Some(ty));
+    let mut record_type = |types: &mut HashMap<String, Option<String>>,
+                           name: String,
+                           ty: String| match types.entry(name) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(Some(ty));
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            if e.get().as_deref() != Some(ty.as_str()) {
+                *e.get_mut() = None;
             }
-            std::collections::hash_map::Entry::Occupied(mut e) => {
-                if e.get().as_deref() != Some(ty.as_str()) {
-                    *e.get_mut() = None;
-                }
-            }
-        };
+        }
+    };
     for line in src.lines() {
         let code = line.split("//").next().unwrap_or(line);
         for segment in code.split([';', '{', '}']) {
@@ -3112,6 +3228,102 @@ fn convert_plain_scalar_statement(
         Some((a, b)) => (a, format!(" //{b}")),
         None => (line, String::new()),
     };
+    // Type family (0 float, 1 int, 2 uint, 3 bool) of a type spelling.
+    fn ty_family(ty: &str) -> u8 {
+        if ty.starts_with("ivec") || ty.starts_with("int") {
+            1
+        } else if ty.starts_with("uvec") || ty.starts_with("uint") {
+            2
+        } else if ty.starts_with("bvec") || ty.starts_with("bool") {
+            3
+        } else {
+            0
+        }
+    }
+    // Family of the RHS when it is statically obvious: a numeric literal, a
+    // whole-RHS constructor call, or a bare/member/indexed identifier whose
+    // declared type is known. Calls and compound expressions are unknown.
+    fn rhs_expr_family(rhs: &str, types: &HashMap<String, String>) -> Option<u8> {
+        let mut s = rhs.trim();
+        loop {
+            s = s.trim();
+            if let Some(rest) = s.strip_prefix('-').or_else(|| s.strip_prefix('+')) {
+                s = rest;
+                continue;
+            }
+            if s.starts_with('(') {
+                if let Some(close) = matching_close_after(s.as_bytes(), 0, b'(', b')') {
+                    if close == s.len() - 1 {
+                        s = s[1..close].trim();
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        if is_numeric_literal(s) {
+            if s.ends_with(['u', 'U']) {
+                return Some(2);
+            }
+            if s.contains(['.', 'e', 'E']) {
+                return Some(0);
+            }
+            return Some(1);
+        }
+        let name_end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len());
+        let name = &s[..name_end];
+        if name.is_empty() || !is_ident(name) {
+            return None;
+        }
+        let rest = s[name_end..].trim_start();
+        if rest.starts_with('(') {
+            let is_ctor = matches!(
+                name,
+                "float"
+                    | "int"
+                    | "uint"
+                    | "bool"
+                    | "vec2"
+                    | "vec3"
+                    | "vec4"
+                    | "ivec2"
+                    | "ivec3"
+                    | "ivec4"
+                    | "uvec2"
+                    | "uvec3"
+                    | "uvec4"
+                    | "bvec2"
+                    | "bvec3"
+                    | "bvec4"
+                    | "float2"
+                    | "float3"
+                    | "float4"
+                    | "int2"
+                    | "int3"
+                    | "int4"
+                    | "uint2"
+                    | "uint3"
+                    | "uint4"
+                    | "bool2"
+                    | "bool3"
+                    | "bool4"
+            ) || name.starts_with("CAST");
+            if is_ctor
+                && matching_close_after(rest.as_bytes(), 0, b'(', b')')
+                    .is_some_and(|close| close == rest.len() - 1)
+            {
+                return Some(if name.starts_with("CAST") {
+                    0
+                } else {
+                    ty_family(name)
+                });
+            }
+            return None;
+        }
+        types.get(name).map(|ty| ty_family(ty))
+    }
     let wrap_rhs = |rhs: &str, ty: &str| -> Option<String> {
         let rhs = rhs.trim();
         if rhs.is_empty() || rhs.contains(['{', '}']) || rhs.starts_with('=') {
@@ -3164,7 +3376,14 @@ fn convert_plain_scalar_statement(
             }
         };
         let rhs_width = modulo_operand_width_typed(rhs, widths, array_dims).or(call_width);
-        if init_is_wrapped(rhs, ty) || rhs_width == Some(target_width) {
+        // Equal width alone is not already-target-typed across families:
+        // an `ivec3` RHS stored into a `vec3` (or an int literal into a
+        // float, a float vector into an int vector) still needs the target
+        // constructor. Unknown family (calls, compound expressions) wraps.
+        let rhs_family = rhs_expr_family(rhs, types);
+        if init_is_wrapped(rhs, ty)
+            || (rhs_width == Some(target_width) && rhs_family == Some(ty_family(ty)))
+        {
             Some(rewritten)
         } else {
             Some(format!("{ty}({rewritten})"))
@@ -3193,27 +3412,42 @@ fn convert_plain_scalar_statement(
         let stripped = crate::shader_compat::strip_braceless_prefix(stmt);
         let core_start = boundary + (stmt.len() - stripped.len());
         let core = stripped.trim();
-        let replacement: Option<String> = if core.starts_with("return")
-            && core[6..]
-                .chars()
-                .next()
-                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
-        {
-            let ty = return_ty?;
-            let wrapped = wrap_rhs(&core[6..], ty)?;
-            Some(format!("return {wrapped}"))
-        } else {
-            // Plain `=` at bracket depth 0 only (not `==`/`+=`/…).
+        // Per-segment conversion: an unconvertible segment (unknown target
+        // type, no return type, ambiguous RHS) keeps its original text and
+        // must never abandon conversions already made on earlier segments.
+        let replacement: Option<String> = (|| -> Option<String> {
+            if core.starts_with("return")
+                && core[6..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            {
+                let ty = return_ty?;
+                let wrapped = wrap_rhs(&core[6..], ty)?;
+                return Some(format!("return {wrapped}"));
+            }
+            // Plain `=` or compound `+=`/`-=`/`*=`/`/=` at bracket depth 0
+            // only (not `==`/`>=`/…).
             let bytes = core.as_bytes();
-            let (mut depth, mut eq_at) = (0i32, None);
+            let (mut depth, mut eq_at, mut compound_op) = (0i32, None, None);
             for (i, &b) in bytes.iter().enumerate() {
                 match b {
                     b'(' | b'[' | b'{' => depth += 1,
                     b')' | b']' | b'}' => depth -= 1,
                     b'=' if depth <= 0 => {
-                        let prev = core[..i].trim_end().chars().next_back();
                         let next = bytes.get(i + 1).copied();
-                        if next != Some(b'=') && !prev.is_some_and(|c| "=<>!+-*/%&|".contains(c)) {
+                        if next == Some(b'=') {
+                            continue;
+                        }
+                        // Compound operator directly before the `=`.
+                        let prev_adj = core[..i].chars().next_back();
+                        if matches!(prev_adj, Some('+' | '-' | '*' | '/')) {
+                            eq_at = Some(i);
+                            compound_op = prev_adj;
+                            break;
+                        }
+                        let prev = core[..i].trim_end().chars().next_back();
+                        if !prev.is_some_and(|c| "=<>!+-*/%&|".contains(c)) {
                             eq_at = Some(i);
                             break;
                         }
@@ -3222,15 +3456,18 @@ fn convert_plain_scalar_statement(
                 }
             }
             let eq = eq_at?;
-            let lhs = core[..eq].trim();
+            let lhs_end = if compound_op.is_some() { eq - 1 } else { eq };
+            let lhs = core[..lhs_end].trim();
             if !is_ident(lhs) {
-                None
-            } else {
-                let ty = types.get(lhs)?;
-                let wrapped = wrap_rhs(&core[eq + 1..], ty)?;
-                Some(format!("{lhs} = {wrapped}"))
+                return None;
             }
-        };
+            let ty = types.get(lhs)?;
+            let wrapped = wrap_rhs(&core[eq + 1..], ty)?;
+            Some(match compound_op {
+                Some(op) => format!("{lhs} {op}= {wrapped}"),
+                None => format!("{lhs} = {wrapped}"),
+            })
+        })();
         match replacement {
             Some(text) => {
                 changed = true;
@@ -3310,8 +3547,60 @@ fn convert_scalar_decl(
         Some((a, b)) => (a, format!(" //{b}")),
         None => (line, String::new()),
     };
-    let indent_len = code.len() - code.trim_start().len();
-    let t = code.trim();
+    // Per-segment conversion (like the plain-statement pass): a declaration
+    // need not lead the line or be its only statement — `{ float d = f(x); }`,
+    // `x = 1.0; float d = f(y);` and `float d = f(x); d = pow(d, .1);` all
+    // convert their declaration segment(s); other segments stay verbatim.
+    let segments: Vec<&str> = code.split(';').collect();
+    let last = segments.len().saturating_sub(1);
+    let mut changed = false;
+    let mut out_segments: Vec<String> = Vec::with_capacity(segments.len());
+    for (idx, segment) in segments.iter().enumerate() {
+        if idx == last {
+            out_segments.push(segment.to_string());
+            continue;
+        }
+        let boundary = segment
+            .rfind(['{', '}'])
+            .map(|at| {
+                at + segment[at..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1)
+            })
+            .unwrap_or(0);
+        let stmt = &segment[boundary..];
+        let stripped = crate::shader_compat::strip_braceless_prefix(stmt);
+        let core_start = boundary + (stmt.len() - stripped.len());
+        let core = stripped.trim();
+        match convert_one_scalar_decl(core, int_names, widths, array_dims) {
+            Some(text) => {
+                changed = true;
+                out_segments.push(format!("{}{}", &segment[..core_start], text));
+            }
+            None => out_segments.push(segment.to_string()),
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let joined = out_segments.join(";");
+    if comment.is_empty() {
+        Some(joined)
+    } else {
+        Some(format!("{}{}", joined.trim_end(), comment))
+    }
+}
+
+/// Converts one declaration statement core (no trailing `;`, no comment):
+/// `<qualifiers> <type> <declarators>`.
+fn convert_one_scalar_decl(
+    t: &str,
+    int_names: &HashSet<String>,
+    widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+) -> Option<String> {
     // Leading qualifiers (`const`/`highp`/`mediump`/`lowp`, any order) are
     // preserved verbatim and skipped: `const float x = …` and
     // `highp vec3 c = …` are the same declaration shape as the plain form
@@ -3361,13 +3650,9 @@ fn convert_scalar_decl(
     {
         return None;
     }
-    // The whole statement must be a single declaration ending in `;`:
-    // several statements on one line (`float d = f(x); d = pow(d, .1);`) stay untouched.
-    let body = rest.strip_suffix(';')?;
-    if body.contains(';') {
-        return None;
-    }
-    let after_ty = body.strip_prefix(ty)?.trim_start();
+    // The segment is a single declaration by construction (the caller split
+    // on `;` and stripped any leading boundary/control header).
+    let after_ty = rest.strip_prefix(ty)?.trim_start();
     let declarators = split_top_level_commas(after_ty);
     if declarators.len() == 1 && !declarators[0].contains('=') {
         return None;
@@ -3432,10 +3717,8 @@ fn convert_scalar_decl(
         format!("{} ", qualifiers.join(" "))
     };
     Some(format!(
-        "{}{qualifier_prefix}{ty} {};{}",
-        &code[..indent_len],
-        out_declarators.join(", "),
-        comment
+        "{qualifier_prefix}{ty} {}",
+        out_declarators.join(", ")
     ))
 }
 
@@ -4544,6 +4827,153 @@ pub fn naga_module_to_wgsl(module: &naga::Module) -> Result<String, String> {
     Ok(wgsl)
 }
 
+/// Wraps a generated WGSL fragment entry point so its OUTPUT is clamped
+/// in-shader to ±32752 (the additive destination invariant's half-range
+/// bound): renames the generated `main` to `tp_main_clamped_impl` and
+/// appends a new `main` with the identical signature that calls it and
+/// clamps the returned rgb (NaN -> 0). Custom WE passes previously wrote
+/// arbitrary output into `rgba16161616f` FBOs, so a following additive
+/// draw could sum past the f16 range in the blend unit. Returns the
+/// source unchanged when the entry point cannot be recognised (no
+/// `@fragment fn main(...) -> ... vec4 ...` shape): the unwrapped shader
+/// still compiles, it just keeps the old residual risk.
+fn wrap_fragment_output_clamp(wgsl: &str) -> String {
+    let Some(frag_at) = wgsl.find("@fragment") else {
+        return wgsl.to_string();
+    };
+    let Some(fn_rel) = wgsl[frag_at..].find("fn main") else {
+        return wgsl.to_string();
+    };
+    let fn_at = frag_at + fn_rel;
+    let name_at = fn_at + "fn ".len();
+    let after_name = &wgsl[name_at + "main".len()..];
+    // `main` must be a whole identifier (not `main2` etc.).
+    if after_name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return wgsl.to_string();
+    }
+    let Some(open_rel) = after_name.find('(') else {
+        return wgsl.to_string();
+    };
+    let open_at = name_at + "main".len() + open_rel;
+    // Matching close paren of the parameter list (depth scan; generated
+    // WGSL parameter lists contain no string literals).
+    let bytes = wgsl.as_bytes();
+    let (mut depth, mut close_at) = (0i32, None);
+    for (i, &b) in bytes.iter().enumerate().skip(open_at) {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_at = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close_at) = close_at else {
+        return wgsl.to_string();
+    };
+    // Return type must be a single vec4 location output.
+    let ret = wgsl[close_at + 1..].split('{').next().unwrap_or("");
+    if !ret.contains("vec4") {
+        return wgsl.to_string();
+    }
+    let params = &wgsl[open_at + 1..close_at];
+    // Parameter names: the identifier before each top-level `:`.
+    let mut names: Vec<String> = Vec::new();
+    {
+        let mut depth = 0i32;
+        let mut piece_start = 0usize;
+        let mut pieces: Vec<&str> = Vec::new();
+        for (i, c) in params.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    pieces.push(&params[piece_start..i]);
+                    piece_start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        pieces.push(&params[piece_start..]);
+        for piece in pieces {
+            let piece = piece.trim();
+            if piece.is_empty() {
+                continue;
+            }
+            let Some(colon) = piece.find(':') else {
+                return wgsl.to_string();
+            };
+            // Strip leading `@attribute(...)` groups from the name side.
+            let mut head = piece[..colon].trim();
+            while let Some(stripped) = head.strip_prefix('@') {
+                match stripped.find(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    Some(at) => {
+                        // Skip the attribute name and any `(...)` arguments.
+                        let rest = &stripped[at..];
+                        let name_end = rest
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .unwrap_or(rest.len());
+                        let mut tail = rest[name_end..].trim_start();
+                        if let Some(args) = tail.strip_prefix('(') {
+                            let mut d = 0i32;
+                            let mut consumed = None;
+                            for (i, c) in args.char_indices() {
+                                match c {
+                                    '(' => d += 1,
+                                    ')' => {
+                                        d -= 1;
+                                        if d == 0 {
+                                            consumed = Some(i);
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let Some(c) = consumed else {
+                                return wgsl.to_string();
+                            };
+                            tail = args[c + 1..].trim_start();
+                        }
+                        head = tail;
+                    }
+                    None => return wgsl.to_string(),
+                }
+            }
+            let name_end = head
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(head.len());
+            let name = &head[..name_end];
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            {
+                return wgsl.to_string();
+            }
+            names.push(name.to_string());
+        }
+    }
+    let mut out = String::with_capacity(wgsl.len() + 512);
+    out.push_str(&wgsl[..name_at]);
+    out.push_str("tp_main_clamped_impl");
+    out.push_str(&wgsl[name_at + "main".len()..]);
+    out.push_str(&format!(
+        "\n@fragment\nfn main({params}) -> @location(0) vec4<f32> {{\n    let tp_c = tp_main_clamped_impl({});\n    let tp_rgb = clamp(tp_c.rgb, vec3<f32>(-32752.0), vec3<f32>(32752.0));\n    let tp_safe = select(vec3<f32>(0.0), tp_rgb, tp_rgb == tp_rgb);\n    let tp_a = select(0.0, tp_c.a, tp_c.a == tp_c.a);\n    return vec4<f32>(tp_safe, tp_a);\n}}\n",
+        names.join(", ")
+    ));
+    out
+}
+
 /// Translates via [`translate_we_shader_pair`] and creates the two `wgpu::ShaderModule`s.
 pub fn compile_we_shader_pair(
     device: &wgpu::Device,
@@ -4590,7 +5020,9 @@ pub fn compile_we_shader_pair(
 
     let fragment_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(&format!("{label}_frag")),
-        source: wgpu::ShaderSource::Wgsl(translated.fragment_wgsl.into()),
+        source: wgpu::ShaderSource::Wgsl(
+            wrap_fragment_output_clamp(&translated.fragment_wgsl).into(),
+        ),
     });
 
     Ok(CompiledWeShaderPair {
@@ -5128,8 +5560,7 @@ fn upgrade_to_naga_glsl450(
     // first, in sorted order. Unresolvable lengths keep the legacy behaviour.
     let mut needed_defines: Vec<(&String, &usize)> = Vec::new();
     for f in &uniform_fields {
-        if let Some((_, rest)) = f.name.split_once('[') {
-            let len = rest.trim_end_matches(']').trim();
+        if let Some(len) = first_bracket_inner(&f.name) {
             if len.parse::<usize>().is_err() {
                 // The bracket text is an expression (`COUNT + 2`, `(COUNT)`): fold it
                 // through the collected defines, and re-emit every define it names so
@@ -5251,7 +5682,22 @@ fn upgrade_to_naga_glsl450(
                 out.push_str("layout(location = 0) out vec4 out_FragColor;\n");
                 continue;
             }
-            if let Some(rest) = decl_keyword_rest(t, "attribute") {
+            // Precision qualifiers may precede the `attribute` keyword
+            // (`highp attribute vec4 …`): skip them before the keyword
+            // check, or the declaration leaks `attribute` into GLSL 450.
+            let attr_input = {
+                let mut r = t;
+                loop {
+                    let first = r.split_whitespace().next().unwrap_or("");
+                    if matches!(first, "highp" | "mediump" | "lowp") && r.len() > first.len() {
+                        r = r[first.len()..].trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                r
+            };
+            if let Some(rest) = decl_keyword_rest(attr_input, "attribute") {
                 out.push_str(&format!("layout(location = {attr_loc}) in {rest}\n"));
                 // An array attribute occupies one location per element and a
                 // matrix attribute one per column, so the next attribute's
@@ -5275,10 +5721,8 @@ fn upgrade_to_naga_glsl450(
                 let declarators = parts.next().unwrap_or("").trim_end_matches(';');
                 let mut slots: u32 = 0;
                 for segment in split_top_level_commas(declarators) {
-                    let len = segment
-                        .split_once('[')
-                        .and_then(|(_, n)| {
-                            let n = n.trim_end_matches(']').trim();
+                    let len = first_bracket_inner(segment)
+                        .and_then(|n| {
                             n.parse::<u32>().ok().or_else(|| {
                                 eval_int_expr(n, &int_defines).and_then(|v| u32::try_from(v).ok())
                             })
@@ -5428,10 +5872,8 @@ fn upgrade_to_naga_glsl450(
                         let base = segment.split('[').next().unwrap_or(segment).trim();
                         // One location per array element, times one per matrix
                         // column: a `mat4` varying occupies four locations.
-                        let slots = segment
-                            .split_once('[')
-                            .and_then(|(_, n)| {
-                                let n = n.trim_end_matches(']').trim();
+                        let slots = first_bracket_inner(segment)
+                            .and_then(|n| {
                                 n.parse::<u32>().ok().or_else(|| {
                                     eval_int_expr(n, &int_defines)
                                         .and_then(|v| u32::try_from(v).ok())
@@ -5530,17 +5972,23 @@ fn upgrade_to_naga_glsl450(
     (v450, f450, uniform_fields, total_ubo_size)
 }
 
+/// Text inside the FIRST `[...]` group of a declarator (multi-dimensional
+/// declarators report their first dimension only; trimming every trailing
+/// `]` turned `a[2][3]` into the unparseable `2][3`).
+fn first_bracket_inner(s: &str) -> Option<&str> {
+    let open = s.find('[')?;
+    let rest = &s[open + 1..];
+    let close = rest.find(']')?;
+    Some(rest[..close].trim())
+}
+
 /// Array length in `raw_name`'s brackets, folded through the collected `#define`s:
 /// the bracket text is an expression (`COUNT`, `COUNT + 2`, `(COUNT)`), not just a
 /// plain number or a bare define name.
 fn bracket_array_count(raw_name: &str, int_defines: &HashMap<String, usize>) -> usize {
-    let Some(bracket_idx) = raw_name.find('[') else {
+    let Some(len_str) = first_bracket_inner(raw_name) else {
         return 1;
     };
-    // Up to the matching `]` (a nested index in the length is not expected, but a
-    // trailing `]` trim would cut a `]`-less expression short anyway).
-    let inner = &raw_name[bracket_idx + 1..];
-    let len_str = inner.trim_end_matches(']').trim();
     len_str
         .parse::<usize>()
         .ok()

@@ -364,6 +364,14 @@ impl RotationScheduler {
     /// A planned rotation failed or timed out: plan the same rotation again after
     /// [`RETRY_DELAY`] (at most [`MAX_RETRIES`] times in a row).
     pub fn note_failed(&mut self, plan: PlannedRotation, now: Instant) {
+        self.note_failed_with_delay(plan, now, RETRY_DELAY);
+    }
+
+    /// [`Self::note_failed`] with an explicit retry delay. A revision-dropped
+    /// plan passes zero: its replacement must be replanned from the edited
+    /// playlist on the next tick, not after [`RETRY_DELAY`] (45 s) with the
+    /// stale item left on screen meanwhile.
+    fn note_failed_with_delay(&mut self, plan: PlannedRotation, now: Instant, delay: Duration) {
         if self.is_stale(&plan) {
             tracing::debug!(
                 "rotation scheduler: dropping stale failed outcome for {} (seq {})",
@@ -423,9 +431,15 @@ impl RotationScheduler {
             }
             return;
         }
-        let due = now + RETRY_DELAY;
+        let due = now + delay;
         self.retries.push((plan, due));
         self.next_wake = Some(self.next_wake.map_or(due, |n| n.min(due)));
+        if delay.is_zero() {
+            // Expedited replacement (revision drop): make the next loop
+            // iteration run a full tick instead of waiting out the idle
+            // safety interval; `next_wake` above already marks it due.
+            request_replan();
+        }
     }
 
     /// A rotation went through: clears its failure count. A stale (superseded)
@@ -448,13 +462,70 @@ impl RotationScheduler {
         self.revision_deferred_positions.remove(&plan.monitor_id);
     }
 
+    /// Cleans a superseded plan's advance bookkeeping for its own monitor:
+    /// clears any pending retry/failure count, discards its deferred
+    /// (unpersisted) position change, and reverts the in-memory position to
+    /// the actually-displayed rollback base. Run at outcome time (see
+    /// `note_outcome`): when the superseding manual action was on the routed
+    /// span source or a sibling, the next tick's manual handling matches
+    /// only that monitor's own id and would never clean this monitor.
+    fn discard_superseded_advance(&mut self, plan: &PlannedRotation) {
+        if self.is_stale(plan) {
+            return;
+        }
+        let monitor_id = &plan.monitor_id;
+        self.retries.retain(|(p, _)| &p.monitor_id != monitor_id);
+        self.failures.remove(monitor_id);
+        self.discard_deferred_position(monitor_id);
+        if let Some(prev) = self.position_prev.remove(monitor_id) {
+            let still_on_playlist = self.monitors.get(monitor_id).is_some_and(|s| {
+                matches!(
+                    &s.source,
+                    WallpaperSource::Playlist { playlist_id } if playlist_id == &prev.0
+                )
+            });
+            if still_on_playlist {
+                if let Some(s) = self.monitors.get_mut(monitor_id) {
+                    s.playlist_index = prev.1;
+                }
+                {
+                    let mut live = LIVE_SCHEDULES.lock();
+                    match live.get_mut(monitor_id) {
+                        Some(mirror) => mirror.playlist_index = prev.1,
+                        None => {
+                            if let Some(s) = self.monitors.get(monitor_id) {
+                                live.insert(
+                                    monitor_id.clone(),
+                                    LiveScheduleMirror {
+                                        playlist_index: prev.1,
+                                        source: s.source.clone(),
+                                        restart_playlist_pending: s.restart_playlist_pending,
+                                        restore_pending: s.restore_pending,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                self.positions.insert(monitor_id.clone(), prev);
+            }
+        }
+    }
+
     /// Re-queues a position change whose database write failed, so the next tick retries it
-    /// instead of silently dropping it.
+    /// instead of silently dropping it. Restores the deferred mark that
+    /// [`Self::take_deferred_position_changes`] cleared before the failed
+    /// persist: the re-queued entry must not be treated as freely persistable
+    /// by the next tick's `take_persistable_position_changes` (which would
+    /// persist it ahead of a not-yet-confirmed revision-stamped advance);
+    /// a recorded success releases it again via
+    /// [`Self::take_deferred_position_changes`].
     pub fn queue_position_change(&mut self, monitor_id: String, playlist_id: String, index: usize) {
-        let entry = (monitor_id, playlist_id, index);
+        let entry = (monitor_id.clone(), playlist_id, index);
         if !self.position_changes.contains(&entry) {
             self.position_changes.push(entry);
         }
+        self.revision_deferred_positions.insert(monitor_id);
         request_replan();
     }
 
@@ -521,7 +592,8 @@ impl RotationScheduler {
     /// Removes and returns the deferred position changes of `monitor_id`
     /// after its revision-stamped plan executed successfully (the caller
     /// persists them). Clears the deferred mark; a failed persist is
-    /// re-queued by the caller through [`Self::queue_position_change`].
+    /// re-queued by the caller through [`Self::queue_position_change`],
+    /// which restores the mark.
     fn take_deferred_position_changes(&mut self, monitor_id: &str) -> Vec<(String, String, usize)> {
         self.revision_deferred_positions.remove(monitor_id);
         let mut taken = Vec::new();
@@ -592,15 +664,27 @@ impl RotationScheduler {
         wake_generation: u64,
         clone_photos: bool,
     ) -> Vec<PlannedRotation> {
-        self.plan_inner(now, monitors, wake_generation, clone_photos, None, None)
+        self.plan_inner(
+            now,
+            monitors,
+            wake_generation,
+            clone_photos,
+            None,
+            None,
+            None,
+        )
     }
 
     /// [`Self::plan`] with the tick's drain-time stamps: `manual_snapshot` is
     /// taken atomically with the `MANUAL_NOTES` drain in `run_tick` (before the
     /// notes reach `self.manual`), and `playlist_revision` is the revision of
-    /// the playlist snapshot `monitors` was built from. Direct `plan` callers
-    /// (tests) pass `None` and get the live generations / current revision
-    /// sampled at the batch take below. See [`take_manual_notes_with_snapshot`].
+    /// the playlist snapshot `monitors` was built from. `routed_groups` maps
+    /// each tick monitor to the ids sharing its routed (span) entry at drain
+    /// time, so a manual note for the span source or a sibling also cleans
+    /// this monitor's retry/deferred/rollback bookkeeping (its own id alone
+    /// would never match that note). Direct `plan` callers (tests) pass
+    /// `None` and get the live generations / current revision sampled at the
+    /// batch take below. See [`take_manual_notes_with_snapshot`].
     fn plan_inner(
         &mut self,
         now: Instant,
@@ -609,6 +693,7 @@ impl RotationScheduler {
         clone_photos: bool,
         manual_snapshot: Option<ManualGenerationsSnapshot>,
         playlist_revision: Option<u64>,
+        routed_groups: Option<&HashMap<String, Vec<(String, u64)>>>,
     ) -> Vec<PlannedRotation> {
         if !self.launched && monitors.is_empty() {
             // The monitor list is not known yet: keep "Rotate on App Launch" for the first
@@ -767,6 +852,18 @@ impl RotationScheduler {
                     None => m.source == WallpaperSource::PhotoApi,
                 })
                 .collect();
+            // A manual note for the routed span source or a sibling sharing
+            // this monitor's routed entry supersedes this monitor's shared
+            // runtime just as its own note would, but never matches the
+            // own-id filter above: clean this monitor at note time too.
+            let sibling_manual = routed_groups.is_some_and(|groups| {
+                groups.get(&m.monitor_id).is_some_and(|group| {
+                    manual.iter().any(|n| {
+                        matches!(&n.monitor_id, Some(id)
+                            if group.iter().any(|(gid, _)| gid == id))
+                    })
+                })
+            });
             // A manual rotation/apply supersedes any queued retry for this monitor: the retry
             // was planned against the pre-manual state and would overwrite the user's action
             // when it fires (its source re-check passes whenever the source is unchanged).
@@ -774,7 +871,7 @@ impl RotationScheduler {
                 .monitors
                 .get(&m.monitor_id)
                 .is_some_and(|s| s.source != m.source);
-            if source_changed || !notes.is_empty() {
+            if source_changed || !notes.is_empty() || sibling_manual {
                 let id = &m.monitor_id;
                 self.retries.retain(|(p, _)| &p.monitor_id != id);
                 self.failures.remove(id);
@@ -870,7 +967,7 @@ impl RotationScheduler {
                     continue;
                 }
             }
-            if !notes.is_empty() {
+            if !notes.is_empty() || sibling_manual {
                 s.last_rotation = now;
                 s.wake_pending = false;
                 if notes.iter().any(|n| n.restart_playlist) || s.restart_playlist_pending {
@@ -1233,10 +1330,24 @@ impl RotationScheduler {
                     // playable item when no saved position applies — not
                     // "no base", which left the deferred unshown index to
                     // persist (and the in-memory index stuck) on exhaustion.
+                    // The same seed fallback applies when a saved position
+                    // exists but is inapplicable (playlist mismatch, out of
+                    // range, mode-disallowed or unplayable): the entry still
+                    // seeded from the first allowed+playable item, so that
+                    // seed — not the inapplicable saved slot — is the base.
                     let prev = self
                         .positions
                         .get(&m.monitor_id)
                         .cloned()
+                        .filter(|saved| {
+                            saved.0 == current.0
+                                && m.playlist.as_ref().is_some_and(|playlist| {
+                                    playlist.items.get(saved.1).is_some_and(|item| {
+                                        playlist_item_allowed(playlist.mode, item)
+                                            && item_playable_in(item, playable_ids)
+                                    })
+                                })
+                        })
                         .unwrap_or_else(|| {
                             let seed_index = m
                                 .playlist
@@ -1667,6 +1778,26 @@ pub(crate) fn live_reset_snapshot(
 /// schedule entry exists (consumed at seed time by `RotationScheduler::plan`).
 pub fn live_playlist_restart_pending(monitor_id: &str) -> bool {
     LIVE_PENDING_PLAYLIST_RESTARTS.lock().contains(monitor_id)
+}
+
+/// Union of every playlist restart deferred in the previous scheduler
+/// instance: the entry-less set plus the entry-ful per-entry deferred
+/// restarts mirrored in `LIVE_SCHEDULES`. A supervisor restart builds a
+/// fresh scheduler with no entries, so both kinds seed through its
+/// entry-less set (consumed at first seed in `plan`) — copying only the
+/// entry-less set lost restarts deferred on monitors that already had a
+/// schedule entry. Lock order `LIVE_SCHEDULES` ->
+/// `LIVE_PENDING_PLAYLIST_RESTARTS`, matching [`live_reset_snapshot`];
+/// callers read this *before* [`clear_live_playlist_indices`].
+fn supervisor_pending_playlist_restarts() -> std::collections::BTreeSet<String> {
+    let live = LIVE_SCHEDULES.lock();
+    let mut pending = LIVE_PENDING_PLAYLIST_RESTARTS.lock().clone();
+    for (monitor_id, mirror) in live.iter() {
+        if mirror.restart_playlist_pending {
+            pending.insert(monitor_id.clone());
+        }
+    }
+    pending
 }
 
 fn clear_live_playlist_indices() {
@@ -2196,6 +2327,24 @@ fn take_manual_notes_with_snapshot() -> (Vec<ManualNote>, ManualGenerationsSnaps
     (notes, snapshot)
 }
 
+/// The routed (span) entry a monitor belongs to for group sampling: the
+/// *installed* entry (`routed_entry_id`) when an apply actually landed on
+/// another monitor's entry, else the entry a span-eligible (`true`) apply
+/// *would* route to (`route_apply`). Installed-only grouping missed every
+/// sibling when no span-eligible runtime was installed yet (both displays
+/// still entry-less/`None`): `routed_entry_id` then falls back to each
+/// display itself, so no sibling shared a group — yet the next GPU apply
+/// would route them all onto the span source, and a manual bump on any of
+/// them must supersede the others' plans through that shared entry.
+fn routed_entry_for_group(host: &crate::host::WallpaperHost, monitor_id: &str) -> String {
+    let installed = host.routed_entry_id(monitor_id);
+    if installed != monitor_id {
+        installed
+    } else {
+        host.route_apply(monitor_id, true)
+    }
+}
+
 /// [`take_manual_notes_with_snapshot`] plus, per tick monitor, the manual
 /// generations of every monitor sharing its routed (span) entry — sampled
 /// from the same snapshot held under the lock, so a manual bump landing
@@ -2229,7 +2378,7 @@ fn take_manual_notes_with_snapshot_and_routed_groups(
         }
         let routed_of: HashMap<String, String> = candidates
             .iter()
-            .map(|id| (id.clone(), host.routed_entry_id(id)))
+            .map(|id| (id.clone(), routed_entry_for_group(host, id)))
             .collect();
         for monitor_id in tick_monitor_ids {
             let routed = routed_of
@@ -2346,11 +2495,15 @@ async fn run_loop(app: AppHandle, first_start: bool, launched: std::sync::Arc<At
         }
         let mut scheduler = RotationScheduler::new(crate::power::wake_generation());
         // Seed the fresh scheduler from the previous instance's mirrored
-        // entry-less pending playlist restarts *before* clearing mirrors:
+        // pending playlist restarts *before* clearing mirrors: both the
+        // entry-less deferred set and the entry-ful per-entry deferred
+        // restarts (`restart_playlist_pending` on mirrored schedules) —
         // those restarts were already drained from `MANUAL_NOTES`, so
         // clearing first would lose them and the monitor would seed from
-        // its persisted position instead of the manual first item.
-        scheduler.pending_playlist_restarts = LIVE_PENDING_PLAYLIST_RESTARTS.lock().clone();
+        // its persisted position instead of the manual first item. The
+        // fresh scheduler has no entries yet, so entry-ful restarts seed
+        // through its entry-less set (consumed at first seed in `plan`).
+        scheduler.pending_playlist_restarts = supervisor_pending_playlist_restarts();
         // A fresh scheduler has no schedule entries yet; drop the previous
         // instance's mirrored indexes until its first `plan` recreates them.
         clear_live_playlist_indices();
@@ -2519,6 +2672,7 @@ async fn run_tick(
         clone_photos,
         Some(manual_snapshot),
         Some(playlist_revision),
+        Some(&routed_groups),
     );
     // Stamp the routed-entry generation groups sampled at drain time (see
     // above): the pure `plan` cannot read host routing, so the runtime
@@ -2601,17 +2755,23 @@ fn note_outcome(
     }
     if outcome.revision_dropped {
         // The playlist was edited after this plan's snapshot, so the plan
-        // never executed. Record it like a failure (retry with the edited
-        // playlist, `position_prev` kept as the rollback base instead of
-        // being cleared as on success) rather than as a success: the
-        // advanced index was never shown and must not be confirmed.
-        scheduler.note_failed(plan, now);
+        // never executed (or, post-install, a manual generation moved).
+        // Record it like a failure (retry with the edited playlist,
+        // `position_prev` kept as the rollback base instead of being
+        // cleared as on success) rather than as a success: the advanced
+        // index was never shown and must not be confirmed. The retry is
+        // due immediately — the stale item must be replaced on the next
+        // tick, not after `RETRY_DELAY`.
+        scheduler.note_failed_with_delay(plan, now, Duration::ZERO);
     } else if outcome.superseded {
         // Dropped without executing because a manual/source change (or
         // shutdown) superseded it. Neither confirm the advance (success
         // would clear `position_prev` and release deferred positions) nor
-        // retry it: clearing is owned by the next tick's manual/source
-        // handling, which sees the note/source change that superseded it.
+        // retry it. Clean its bookkeeping now, at outcome time: when the
+        // superseding note names the routed span source or a sibling, the
+        // next tick's own-monitor manual handling never matches this
+        // monitor, so its retry/deferred/`position_prev` would linger.
+        scheduler.discard_superseded_advance(&plan);
     } else if outcome.failed {
         scheduler.note_failed(plan, now);
     } else {
@@ -2629,8 +2789,11 @@ struct PlanOutcome {
     /// The rotation outlived [`PLAN_TIMEOUT`] and keeps running in its own task. Not retried.
     still_running: bool,
     /// Dropped because the playlist was edited after this plan's snapshot
-    /// (revision mismatch). Never executed: retried against the edited
-    /// playlist, with `position_prev` kept (see [`note_outcome`]).
+    /// (revision mismatch), or — post-install only — because a manual
+    /// generation (own, routed group, or global) moved while installing.
+    /// Never confirmed: retried immediately against the edited playlist /
+    /// post-manual state, with `position_prev` kept and deferred positions
+    /// unpersisted (see [`note_outcome`]).
     revision_dropped: bool,
     /// Dropped without executing because a manual rotation, a source
     /// change, or shutdown superseded it. Neither a success (the advance
@@ -3110,16 +3273,26 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
             p.trigger
         );
     }
-    // Revalidate the revision after the show, still under the apply lock:
-    // a playlist edit (`playlist_save`, a wallpaper scrub) takes only the
-    // DB lock, so it can land between the pre-show check above and the
-    // install completing. Reporting success then would confirm (clear
-    // `position_prev`, persist deferred) an index the edited playlist may
-    // no longer hold that item at. Report revision-dropped instead: the
-    // retry replans against the edited playlist with the rollback base
-    // kept and the deferred index unpersisted, so the confirmed index
-    // matches what the retry shows. (The brief stale show itself cannot be
-    // unwound from here; the retry immediately replaces it.)
+    // Revalidate after the show, still under the apply lock: a playlist
+    // edit (`playlist_save`, a wallpaper scrub) takes only the DB lock, and
+    // a manual action on a routed sibling takes that sibling's apply lock
+    // (not this monitor's), so either can land between the pre-show checks
+    // above and the install completing. Reporting success then would
+    // confirm (clear `position_prev`, persist deferred) an index the edited
+    // playlist may no longer hold that item at, or overwrite a manual
+    // action that superseded this plan during the install. Report
+    // revision-dropped for both instead: the (immediate) retry replans with
+    // the rollback base kept and the deferred index unpersisted — and the
+    // next tick's manual handling clears that retry when the superseding
+    // note is for this monitor, its routed source, or a sibling. (The
+    // brief stale show itself cannot be unwound from here; the retry /
+    // manual state immediately replaces it.)
+    if !failed && !manual_generation_current_routed(&p, Some(&state.host.routed_entry_id(id))) {
+        tracing::debug!(
+            "rotation scheduler: manual rotation superseded {id}'s rotation while it was installing; reported revision-dropped for replan"
+        );
+        return PLAN_REVISION_DROPPED;
+    }
     if !failed && !playlist_revision_current(&p) {
         tracing::debug!(
             "rotation scheduler: playlist edited while {id}'s rotation was installing; reported revision-dropped for replan"
@@ -4288,6 +4461,186 @@ mod tests {
     }
 
     #[test]
+    fn inapplicable_saved_position_seeds_the_rollback_base_at_the_first_item() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+
+        // Saved index out of range: the entry seeds at the first item and
+        // the launch advance must record that seed (not the inapplicable
+        // saved slot) as its rollback base.
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("p1".to_string(), 99))]));
+        let launch = s.plan(t0, &ticks, 0, false);
+        assert_eq!(launch.len(), 1);
+        assert_eq!(
+            s.position_prev.get("A"),
+            Some(&("p1".into(), 0)),
+            "seed fallback also applies when the saved position is inapplicable"
+        );
+
+        // Playlist mismatch: same seed fallback.
+        let mut s = RotationScheduler::new(0);
+        s.restore_positions(HashMap::from([("A".to_string(), ("other".to_string(), 2))]));
+        let launch = s.plan(t0, &ticks, 0, false);
+        assert_eq!(launch.len(), 1);
+        assert_eq!(s.position_prev.get("A"), Some(&("p1".into(), 0)));
+    }
+
+    #[test]
+    fn sibling_manual_note_cleans_the_sibling_bookkeeping_at_note_time() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = vec![playlist_tick("SRC", &p), playlist_tick("SIB", &p)];
+        let mut sch = RotationScheduler::new(0);
+        let launch = sch.plan(t0, &ticks, 0, false); // both advance 0 -> 1
+        assert!(
+            sch.take_persistable_position_changes(&launch).is_empty(),
+            "both advances are revision-deferred"
+        );
+        assert!(sch.revision_deferred_positions.contains("SIB"));
+        let sib_plan = launch
+            .iter()
+            .find(|plan| plan.monitor_id == "SIB")
+            .unwrap()
+            .clone();
+        sch.note_failed(sib_plan, t0); // SIB: retry + failure count pending
+        assert_eq!(sch.retries.len(), 1);
+        assert!(sch.failures.contains_key("SIB"));
+
+        // A manual note for the span source SRC (never SIB's own id) must
+        // clean SIB's retry/deferred/position_prev in the same tick.
+        let groups: HashMap<String, Vec<(String, u64)>> = ["SRC", "SIB"]
+            .iter()
+            .map(|id| {
+                (
+                    (*id).to_string(),
+                    vec![("SRC".to_string(), 0), ("SIB".to_string(), 0)],
+                )
+            })
+            .collect();
+        sch.note_manual(ManualNote {
+            monitor_id: Some("SRC".into()),
+            restart_playlist: false,
+        });
+        let plans = sch.plan_inner(secs(t0, 1), &ticks, 0, false, None, None, Some(&groups));
+        assert!(
+            plans.is_empty(),
+            "neither monitor rotates on the manual tick"
+        );
+        assert!(
+            sch.retries.iter().all(|(plan, _)| plan.monitor_id != "SIB"),
+            "sibling retry cleared at note time"
+        );
+        assert!(!sch.failures.contains_key("SIB"));
+        assert!(!sch.position_prev.contains_key("SIB"));
+        assert!(!sch.revision_deferred_positions.contains("SIB"));
+        assert!(
+            sch.position_changes.iter().all(|(id, _, _)| id != "SIB"),
+            "sibling deferred advance discarded"
+        );
+        assert_eq!(
+            sch.playlist_index("SIB"),
+            Some(0),
+            "index reverted to displayed"
+        );
+        assert_eq!(sch.positions.get("SIB"), Some(&("p1".to_string(), 0)));
+    }
+
+    #[test]
+    fn superseded_outcome_cleans_its_advance_bookkeeping() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut sch = RotationScheduler::new(0);
+        let launch = sch.plan(t0, &ticks, 0, false); // advance 0 -> 1
+        assert!(sch.take_persistable_position_changes(&launch).is_empty());
+        assert!(sch.revision_deferred_positions.contains("A"));
+        note_outcome(&mut sch, launch[0].clone(), PLAN_SUPERSEDED, secs(t0, 1));
+        assert!(sch.retries.is_empty());
+        assert!(!sch.failures.contains_key("A"));
+        assert!(!sch.position_prev.contains_key("A"));
+        assert!(!sch.revision_deferred_positions.contains("A"));
+        assert!(
+            sch.position_changes.iter().all(|(id, _, _)| id != "A"),
+            "superseded deferred advance must not persist later"
+        );
+        assert_eq!(sch.playlist_index("A"), Some(0));
+        assert_eq!(sch.positions.get("A"), Some(&("p1".to_string(), 0)));
+    }
+
+    #[test]
+    fn failed_persist_requeue_restores_the_deferred_mark() {
+        let mut sch = RotationScheduler::new(0);
+        sch.queue_position_change("A".into(), "p1".into(), 2);
+        assert!(sch.revision_deferred_positions.contains("A"));
+        assert!(
+            sch.take_persistable_position_changes(&[]).is_empty(),
+            "re-queued change stays deferred until a recorded success"
+        );
+        assert_eq!(
+            sch.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 2)]
+        );
+    }
+
+    #[test]
+    fn routed_group_entry_uses_the_route_decision_without_an_installed_runtime() {
+        let host = crate::host::WallpaperHost::new();
+        host.set_span_source(Some("SRC".into()));
+        // No runtime installed anywhere yet: installed-only routing would
+        // leave SIB on itself, but a GPU apply would route it to SRC.
+        assert_eq!(host.routed_entry_id("SIB"), "SIB");
+        assert_eq!(routed_entry_for_group(&host, "SIB"), "SRC");
+        assert_eq!(routed_entry_for_group(&host, "SRC"), "SRC");
+    }
+
+    #[test]
+    fn supervisor_seed_unions_entry_ful_and_entry_less_restarts() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        {
+            let mut live = LIVE_SCHEDULES.lock();
+            live.insert(
+                "SUP-FULL".to_string(),
+                LiveScheduleMirror {
+                    playlist_index: 0,
+                    source: WallpaperSource::PhotoApi,
+                    restart_playlist_pending: true,
+                    restore_pending: false,
+                },
+            );
+            live.insert(
+                "SUP-NONE".to_string(),
+                LiveScheduleMirror {
+                    playlist_index: 0,
+                    source: WallpaperSource::PhotoApi,
+                    restart_playlist_pending: false,
+                    restore_pending: false,
+                },
+            );
+        }
+        LIVE_PENDING_PLAYLIST_RESTARTS
+            .lock()
+            .insert("SUP-EMPTY".to_string());
+        let pending = supervisor_pending_playlist_restarts();
+        assert!(
+            pending.contains("SUP-FULL"),
+            "entry-ful deferred restart kept"
+        );
+        assert!(
+            pending.contains("SUP-EMPTY"),
+            "entry-less deferred restart kept"
+        );
+        assert!(!pending.contains("SUP-NONE"));
+        LIVE_SCHEDULES.lock().remove("SUP-FULL");
+        LIVE_SCHEDULES.lock().remove("SUP-NONE");
+        LIVE_PENDING_PLAYLIST_RESTARTS.lock().remove("SUP-EMPTY");
+    }
+
+    #[test]
     fn reconnect_requeues_a_pending_photo_draw_retry() {
         let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let t0 = Instant::now();
@@ -4637,6 +4990,11 @@ mod tests {
         );
         assert_eq!(sch.position_prev.get("A"), Some(&("p1".to_string(), 1)));
         assert_eq!(sch.retries.len(), 1, "revision-dropped plan is retried");
+        assert_eq!(
+            sch.retries[0].1,
+            secs(t0, 2),
+            "revision-dropped replacement is due immediately, not after RETRY_DELAY"
+        );
         assert!(sch.failures.contains_key("A"));
     }
 

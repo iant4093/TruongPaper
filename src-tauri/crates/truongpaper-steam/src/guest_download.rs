@@ -791,6 +791,63 @@ fn cd_extra_fields_valid(extra: &[u8], header: &[u8; 46]) -> bool {
     true
 }
 
+/// ZIP64 local-header offset value from a CDFH extra field: sentinel
+/// fields are stored in APPNOTE order (uncompressed size, compressed
+/// size, local header offset, disk start), 8 bytes each, only for header
+/// fields holding the `0xFFFFFFFF` sentinel. Returns the offset-field
+/// value, or `None` when the ZIP64 subfield is absent/truncated.
+fn zip64_local_offset(header: &[u8; 46], extra: &[u8]) -> Option<u64> {
+    let u32_at = |at: usize| {
+        u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    if u32_at(42) != u32::MAX {
+        return None;
+    }
+    let mut preceding = 0usize;
+    if u32_at(24) == u32::MAX {
+        preceding += 8;
+    }
+    if u32_at(20) == u32::MAX {
+        preceding += 8;
+    }
+    let mut i = 0usize;
+    while i + 4 <= extra.len() {
+        let id = u16::from_le_bytes([extra[i], extra[i + 1]]);
+        let data_len = u16::from_le_bytes([extra[i + 2], extra[i + 3]]) as usize;
+        let data_start = i + 4;
+        if id == 0x0001 {
+            let at = data_start.checked_add(preceding)?;
+            let bytes = extra.get(at..at.checked_add(8)?)?;
+            return Some(u64::from_le_bytes(bytes.try_into().ok()?));
+        }
+        i = data_start.checked_add(data_len)?;
+    }
+    None
+}
+
+/// Modeled local-header offset addition check (mirrors the zip crate's
+/// checked per-entry offset math): the entry's local header offset —
+/// ZIP64-resolved when the header field is the sentinel — plus the
+/// central-record position, plus the archive offset, must not overflow.
+/// `extra` may be empty when the record carries no extra field.
+fn local_offset_additions_fit(
+    header: &[u8; 46],
+    extra: &[u8],
+    central_pos: u64,
+    archive_offset: u64,
+) -> bool {
+    let local32 = u32::from_le_bytes([header[42], header[43], header[44], header[45]]);
+    let local_base = if local32 == u32::MAX {
+        zip64_local_offset(header, extra).unwrap_or(u64::from(local32))
+    } else {
+        u64::from(local32)
+    };
+    local_base
+        .checked_add(central_pos)
+        .and_then(|v| v.checked_add(archive_offset))
+        .is_some()
+}
+
 /// Bounded CD count-walk: `total` CDFH records starting at `cd_start` must
 /// fit within `limit_end` (each record is at least the 46-byte fixed header;
 /// name/extra/comment lengths come from the header). Returns the end
@@ -804,6 +861,7 @@ fn cd_walk_end(
     cd_start: u64,
     limit_end: u64,
     total: u64,
+    archive_offset: u64,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Option<u64> {
     if total == 0 {
@@ -837,6 +895,7 @@ fn cd_walk_end(
         // a malformed subfield structure rejects the record instead of
         // being skipped by length alone. The header read left us at the
         // name; seek over it to the extra field.
+        let mut extra_buf: Vec<u8> = Vec::new();
         if extra_len > 0 {
             let mut extra = vec![0u8; extra_len as usize];
             if file.seek(SeekFrom::Current(name_len as i64)).is_err()
@@ -845,6 +904,12 @@ fn cd_walk_end(
             {
                 return None;
             }
+            extra_buf = extra;
+        }
+        // Modeled checked local-header offset additions for this entry
+        // (ZIP64-resolved offset + central pos + archive offset).
+        if !local_offset_additions_fit(&header, &extra_buf, pos, archive_offset) {
+            return None;
         }
         pos += record_len;
         if pos < limit_end && file.seek(SeekFrom::Start(pos)).is_err() {
@@ -865,6 +930,7 @@ fn cd_walk_end_at(
     cd_start: u64,
     limit_end: u64,
     total: u64,
+    archive_offset: u64,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Option<u64> {
     if total == 0 {
@@ -892,11 +958,16 @@ fn cd_walk_end_at(
         if record_len > limit_end - pos {
             return None;
         }
+        let mut extra_buf: Vec<u8> = Vec::new();
         if extra_len > 0 {
             let extra = read_span_at(file, pos + 46 + name_len, extra_len as usize)?;
             if !cd_extra_fields_valid(&extra, header) {
                 return None;
             }
+            extra_buf = extra;
+        }
+        if !local_offset_additions_fit(header, &extra_buf, pos, archive_offset) {
+            return None;
         }
         pos += record_len;
     }
@@ -937,12 +1008,17 @@ fn zip_entry_count_eocd(
     // the ZIP64 walk cache must live here too, not per-candidate.
     let mut first_cdfh_cache: HashMap<u64, (u64, Option<u64>)> = HashMap::new();
     let mut walk_cache: HashMap<(u64, u64, u64), Option<u64>> = HashMap::new();
-    let mut zip64_walk_cache: HashMap<(u64, u64, u64), Option<u64>> = HashMap::new();
+    let mut zip64_walk_cache: HashMap<(u64, u64), Option<u64>> = HashMap::new();
+    // ZIP64 record-scan work budget, GLOBAL across every EOCD candidate
+    // (planted signatures must not reset it per candidate and re-scan
+    // the same range unboundedly in aggregate).
+    let mut zip64_scan_work: u64 = 0;
     let validate_candidate = |file: &mut File,
                               i: usize,
                               first_cdfh_cache: &mut HashMap<u64, (u64, Option<u64>)>,
                               walk_cache: &mut HashMap<(u64, u64, u64), Option<u64>>,
-                              zip64_walk_cache: &mut HashMap<(u64, u64, u64), Option<u64>>|
+                              zip64_walk_cache: &mut HashMap<(u64, u64), Option<u64>>,
+                              zip64_scan_work: &mut u64|
      -> Option<(u64, u64)> {
         let eocd_abs = tail_start + i as u64;
         let comment_len = u64::from(u16::from_le_bytes([tail[i + 20], tail[i + 21]]));
@@ -1008,8 +1084,13 @@ fn zip_entry_count_eocd(
                 // would make, and walks charge their estimated bytes.
                 // Past the budget the scan stops (fail closed below).
                 const MAX_ZIP64_SCAN_WORK_BYTES: u64 = 64 * 1024 * 1024;
-                let mut scan_work: u64 = 0;
+                let scan_work = zip64_scan_work;
                 let mut walk_failed = false;
+                // Sequential scan bytes are charged to the same global
+                // budget as they are spent (per hit: the distance scanned
+                // since the last hit; trailing bytes after the last hit
+                // are charged after the scan below).
+                let mut scan_charged_to = loc_offset;
                 scan_sigs_in_range(
                     file,
                     loc_offset,
@@ -1020,8 +1101,11 @@ fn zip_entry_count_eocd(
                         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                             return false;
                         }
-                        scan_work = scan_work.saturating_add(56);
-                        if scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
+                        *scan_work = scan_work
+                            .saturating_add(pos.saturating_sub(scan_charged_to))
+                            .saturating_add(56);
+                        scan_charged_to = pos;
+                        if *scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
                             walk_failed = true;
                             return false;
                         }
@@ -1035,18 +1119,21 @@ fn zip_entry_count_eocd(
                             u64::from_le_bytes(rec[4..12].try_into().unwrap_or_default());
                         // zip 9.5 rejects only record_size < 40 (`MIN_SIZE - magic`);
                         // 40..44 reach its fixed-block parse like here.
-                        if record_size < 40
-                            || record_size.checked_add(12) != Some(locator_abs - pos)
-                        {
+                        if record_size < 40 {
                             return true;
                         }
-                        // Account zip's per-candidate allocation: its parse
-                        // allocates the `record_size - 44` extensible-data
-                        // sector for every record reaching this stage.
-                        scan_work = scan_work.saturating_add(record_size.saturating_sub(44));
-                        if scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
+                        // Charge zip's per-candidate allocation BEFORE any
+                        // equality/disk check (budget accounting mirrors
+                        // zip's parse order): its parse allocates the
+                        // `record_size - 44` extensible-data sector for
+                        // every parse-passing candidate.
+                        *scan_work = scan_work.saturating_add(record_size.saturating_sub(44));
+                        if *scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
                             walk_failed = true;
                             return false;
+                        }
+                        if record_size.checked_add(12) != Some(locator_abs - pos) {
+                            return true;
                         }
                         // Disk requirements (mirror the zip crate): record
                         // disk_number must be 0; record disk_with_cd must
@@ -1073,14 +1160,18 @@ fn zip_entry_count_eocd(
                         if num_on_disk != num_total {
                             return true;
                         }
-                        // Declared-total early reject: an over-cap total
-                        // cannot be accepted by the caller, so don't spend
-                        // a walk on it — but CONTINUE the scan like a
-                        // CD-fit failure (next record): zip's per-candidate
-                        // checks reject this record and move on, and a
-                        // later record may still be the viable one.
+                        // Over-cap declared total: RETURN it as the
+                        // selected total (don't skip to a later record),
+                        // so the caller's prescan rejects the archive on
+                        // the cap exactly like zip's selection would —
+                        // skipping would let a later, smaller planted
+                        // record shadow the record zip selects.
                         if num_total > MAX_ENTRIES as u64 {
-                            return true;
+                            let Some(archive_off) = pos.checked_sub(loc_offset) else {
+                                return true;
+                            };
+                            selected = Some((num_total, archive_off));
+                            return false;
                         }
                         // CD-fit (the zip crate's check, with checked
                         // arithmetic like zip's per-entry offset math): the
@@ -1117,19 +1208,33 @@ fn zip_entry_count_eocd(
                         };
                         // Charge the walk's estimated bytes to the scan
                         // work budget before spending it (memoised walks
-                        // are charged once, at insertion below).
-                        let walk_work = num_total.saturating_mul(46);
-                        let walk_key = (cd_start_abs, pos, num_total);
+                        // are charged once, at insertion below): per
+                        // record the budgeted worst case is the 46-byte
+                        // fixed header plus a maximal 65535-byte extra
+                        // field, capped at the bytes actually remaining
+                        // in the file from the CD start (the walk bound).
+                        // The cache key is (start, total) only — the
+                        // record position does not affect the walk.
+                        let walk_work = num_total
+                            .saturating_mul(46 + 65_535)
+                            .min(len.saturating_sub(cd_start_abs));
+                        let walk_key = (cd_start_abs, num_total);
                         if !zip64_walk_cache.contains_key(&walk_key) {
-                            scan_work = scan_work.saturating_add(walk_work);
-                            if scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
+                            *scan_work = scan_work.saturating_add(walk_work);
+                            if *scan_work > MAX_ZIP64_SCAN_WORK_BYTES {
                                 walk_failed = true;
                                 return false;
                             }
                         }
                         if !zip64_walk_cache.contains_key(&walk_key) {
-                            let walked =
-                                cd_walk_end_at(&cand_file, cd_start_abs, len, num_total, cancelled);
+                            let walked = cd_walk_end_at(
+                                &cand_file,
+                                cd_start_abs,
+                                len,
+                                num_total,
+                                archive_off,
+                                cancelled,
+                            );
                             zip64_walk_cache.insert(walk_key, walked);
                         }
                         if zip64_walk_cache.get(&walk_key).copied().flatten().is_none() {
@@ -1140,6 +1245,12 @@ fn zip_entry_count_eocd(
                         false
                     },
                 );
+                if selected.is_none() && !walk_failed {
+                    // Charge the sequential scan bytes past the last hit
+                    // (the scan read them to exhaustion) to the budget.
+                    *scan_work =
+                        scan_work.saturating_add(locator_abs.saturating_sub(scan_charged_to));
+                }
                 if let Some(found) = selected {
                     return Some(found);
                 }
@@ -1220,12 +1331,19 @@ fn zip_entry_count_eocd(
         // walk failure rejects the candidate (zip's walk would fail it
         // too) instead of accepting the count. Results are memoised.
         let walk_key = (cd_start, len, u64::from(total));
+        let archive_off = cd_start - cd_off;
         if !walk_cache.contains_key(&walk_key) {
-            let walked = cd_walk_end(file, cd_start, len, u64::from(total), cancelled);
+            let walked = cd_walk_end(
+                file,
+                cd_start,
+                len,
+                u64::from(total),
+                archive_off,
+                cancelled,
+            );
             walk_cache.insert(walk_key, walked);
         }
         let _walked_end = walk_cache.get(&walk_key).copied().flatten()?;
-        let archive_off = cd_start - cd_off;
         Some((on_disk, archive_off))
     };
     // Single backwards scan, exactly like the zip crate: the first candidate
@@ -1277,6 +1395,7 @@ fn zip_entry_count_eocd(
             &mut first_cdfh_cache,
             &mut walk_cache,
             &mut zip64_walk_cache,
+            &mut zip64_scan_work,
         ) {
             return Some(found);
         }

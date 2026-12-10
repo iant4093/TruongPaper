@@ -172,6 +172,45 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                                         bools.insert(name);
                                     }
                                 }
+                            } else if matches!(
+                                first,
+                                "float"
+                                    | "int"
+                                    | "uint"
+                                    | "void"
+                                    | "vec2"
+                                    | "vec3"
+                                    | "vec4"
+                                    | "ivec2"
+                                    | "ivec3"
+                                    | "ivec4"
+                                    | "uvec2"
+                                    | "uvec3"
+                                    | "uvec4"
+                                    | "bvec2"
+                                    | "bvec3"
+                                    | "bvec4"
+                                    | "bool2"
+                                    | "bool3"
+                                    | "bool4"
+                                    | "float2"
+                                    | "float3"
+                                    | "float4"
+                                    | "int2"
+                                    | "int3"
+                                    | "int4"
+                                    | "uint2"
+                                    | "uint3"
+                                    | "uint4"
+                                    | "mat2"
+                                    | "mat3"
+                                    | "mat4"
+                            ) {
+                                // A typed non-bool parameter ends the bool
+                                // inheritance: following bare continuators
+                                // take THIS type, not bool (and the type
+                                // token itself is never a bool name).
+                                inherited_bool = false;
                             } else if inherited_bool {
                                 let name = clean_bool_name(first);
                                 if !name.is_empty()
@@ -364,6 +403,81 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             i += 1;
         }
     }
+    // Names that are never compile-time constants in a `const` initializer:
+    // every declared parameter/local/varying/attribute (the `decl_types`
+    // keys plus bools and matrix names), except names declared `const`
+    // with a constant initializer themselves. `const float k = param;` (or
+    // a varying) must convert to a plain declaration — GLSL `const`
+    // initializers cannot reference parameters or varyings, and the old
+    // uniform/`g_*`-only check kept them verbatim.
+    let non_constant_idents: HashSet<String> = {
+        let mut declared_names: HashSet<String> = decl_types
+            .keys()
+            .cloned()
+            .chain(bools.iter().cloned())
+            .collect();
+        for c in re!(r"\bmat[234]\s+(\w+)").captures_iter(body) {
+            declared_names.insert(c[1].to_string());
+        }
+        const CTORS: &[&str] = &[
+            "float", "int", "uint", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4",
+            "mat2", "mat3", "mat4", "float2", "float3", "float4", "int2", "int3", "int4", "CAST2",
+            "CAST3", "CAST4",
+        ];
+        let mut const_pairs: Vec<(String, String)> = Vec::new();
+        for c in re!(r"(?m)(?:^|[;{}])\s*const\s+(?:(?:highp|mediump|lowp)\s+)?\w+\s+([^;]+);")
+            .captures_iter(body)
+        {
+            let decls = c[1].split("//").next().unwrap_or(&c[1]);
+            for declarator in split_top_level(decls.trim()) {
+                let Some(eq) = declarator.find('=') else {
+                    continue;
+                };
+                let name = declarator[..eq]
+                    .trim()
+                    .split(['[', '('])
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    const_pairs.push((name.to_string(), declarator[eq + 1..].to_string()));
+                }
+            }
+        }
+        let mut constant_names: HashSet<String> = HashSet::new();
+        loop {
+            let mut progressed = false;
+            for (name, rhs) in &const_pairs {
+                if constant_names.contains(name) {
+                    continue;
+                }
+                let calls_ok = re!(r"(\w+)\s*\(")
+                    .captures_iter(rhs)
+                    .all(|c| CTORS.contains(&&c[1]));
+                let ok = calls_ok
+                    && re!(r"\w+").find_iter(rhs).all(|m| {
+                        let id = m.as_str();
+                        !(id.starts_with("g_") || uniforms.contains(id))
+                            && (!declared_names.contains(id) || constant_names.contains(id))
+                    });
+                if ok {
+                    constant_names.insert(name.clone());
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        declared_names
+            .difference(&constant_names)
+            .cloned()
+            .collect()
+    };
     let main_variable = re!(r"\b(?:vec[234]|float[234]?|int)\s+main\b").is_match(body);
 
     let mut out_lines: Vec<String> = Vec::new();
@@ -609,7 +723,12 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                         .chars()
                         .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
                         || name.is_empty()
-                        || is_constant_initializer(rhs, &uniforms, &macro_converted)
+                        || is_constant_initializer(
+                            rhs,
+                            &uniforms,
+                            &macro_converted,
+                            &non_constant_idents,
+                        )
                     {
                         return None;
                     }
@@ -637,6 +756,22 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 }
             }
             if ordered.is_empty() {
+                // Every declarator is a kept constant: the segment stays
+                // verbatim, but its trailing text may carry another `const`
+                // (`const float a = 1.0; const float b = u_x;`). Split the
+                // trailing piece into its own segment and land the rescan
+                // on it instead of advancing past the kept const (which
+                // silently skipped the trailing conversion).
+                let trailing = trailing_src.trim();
+                if !trailing.is_empty() && !kept.is_empty() {
+                    let head = format!("{prefix}{indent}const {ty} {};", kept.join(", "));
+                    let head_code = head.split("//").next().unwrap_or("");
+                    running_depth += head_code.matches('{').count() as i32
+                        - head_code.matches('}').count() as i32;
+                    const_segments.splice(seg_idx..=seg_idx, [head, trailing.to_string()]);
+                    seg_idx += 1;
+                    continue;
+                }
                 let seg_code = segment_text.split("//").next().unwrap_or("");
                 running_depth +=
                     seg_code.matches('{').count() as i32 - seg_code.matches('}').count() as i32;
@@ -1077,12 +1212,45 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
                         .trim_end_matches(',')
                         .to_string()
                 };
-                let width = type_width(first);
-                let first_is_type = width > 0
-                    || matches!(
-                        first,
-                        "mat2" | "mat3" | "mat4" | "float" | "int" | "uint" | "bool"
-                    );
+                // Only known type names start a declaration segment:
+                // `type_width` also returns > 0 for any digit-ending token
+                // (`v_TexCoord2`, `g_Texture1`), which in a call-argument
+                // list is a variable, not a type.
+                let first_is_type = matches!(
+                    first,
+                    "mat2"
+                        | "mat3"
+                        | "mat4"
+                        | "float"
+                        | "int"
+                        | "uint"
+                        | "bool"
+                        | "vec2"
+                        | "vec3"
+                        | "vec4"
+                        | "ivec2"
+                        | "ivec3"
+                        | "ivec4"
+                        | "uvec2"
+                        | "uvec3"
+                        | "uvec4"
+                        | "bvec2"
+                        | "bvec3"
+                        | "bvec4"
+                        | "bool2"
+                        | "bool3"
+                        | "bool4"
+                        | "float2"
+                        | "float3"
+                        | "float4"
+                        | "int2"
+                        | "int3"
+                        | "int4"
+                        | "uint2"
+                        | "uint3"
+                        | "uint4"
+                );
+                let width = if first_is_type { type_width(first) } else { 0 };
                 if first_is_type {
                     inherited = Some(width);
                     if let Some(name_tok) = tokens.next() {
@@ -1443,10 +1611,12 @@ fn convert_bool_rvalue(rhs: &str, bools: &HashSet<String>, conv: &str) -> String
 }
 
 /// At bracket depth 0 of the rvalue (grouping parens only — never inside a
-/// call or index), wraps a bare known-bool operand that sits in arithmetic
+/// call), wraps a bare known-bool operand that sits in arithmetic
 /// position (`flag * 2.0`, `2.0 + flag`, a whole-rvalue `flag`/`(flag)`) in
-/// `float(...)`. Logical/comparison operands, ternary conditions and
-/// `!`-operands keep their bool form (handled by the other passes).
+/// `float(...)`. Inside an index bracket a bare bool instead converts to
+/// `int(...)` (`arr[flag]` -> `arr[int(flag)]`). Logical/comparison
+/// operands, ternary conditions and `!`-operands keep their bool form
+/// (handled by the other passes).
 fn wrap_bare_bool_operands(s: &str, bools: &HashSet<String>, conv: &str) -> String {
     #[derive(Clone, Copy, PartialEq)]
     enum Frame {
@@ -1548,7 +1718,29 @@ fn wrap_bare_bool_operands(s: &str, bools: &HashSet<String>, conv: &str) -> Stri
                         break;
                     }
                 }
-                let blocked = stack.iter().any(|f| *f != Frame::Group);
+                // Innermost non-grouping frame decides: inside a call's
+                // arguments the operand is blocked, but inside an index
+                // bracket (`arr[flag]`, `arr[(flag)]`) a bare bool converts
+                // to `int(...)` (HLSL bool-to-int index; GLSL indices must
+                // be integral) instead of the caller's target conversion.
+                let (blocked, bracket_index) = {
+                    let mut blocked = false;
+                    let mut bracket_index = false;
+                    for f in stack.iter().rev() {
+                        match f {
+                            Frame::Bracket => {
+                                bracket_index = true;
+                                break;
+                            }
+                            Frame::Call => {
+                                blocked = true;
+                                break;
+                            }
+                            Frame::Group => continue,
+                        }
+                    }
+                    (blocked, bracket_index)
+                };
                 if blocked || !bools.contains(word) {
                     i = chain_end;
                     continue;
@@ -1596,12 +1788,15 @@ fn wrap_bare_bool_operands(s: &str, bools: &HashSet<String>, conv: &str) -> Stri
                 let whole = p == 0 && s[n..].trim().is_empty();
                 let prev_arith = matches!(prev_ch, Some('*' | '/' | '+' | '-' | '%'));
                 let next_arith = matches!(next_ch, Some('*' | '/' | '+' | '-' | '%'));
-                if !(whole || prev_arith || next_arith) {
+                // Index position is convertible on its own (the guards
+                // above already excluded logical/comparison/ternary
+                // operands, which must stay bool).
+                if !(whole || prev_arith || next_arith || bracket_index) {
                     i = chain_end;
                     continue;
                 }
                 out.push_str(&s[last..start]);
-                out.push_str(conv);
+                out.push_str(if bracket_index { "int" } else { conv });
                 out.push('(');
                 out.push_str(&s[start..chain_end]);
                 out.push(')');
@@ -1822,12 +2017,25 @@ fn for_loop_int_bounds(line: &str) -> String {
     };
     let var = c[2].to_string();
     let condition = wrap_var_comparisons_preserving_parens(&c[4], &var);
+    // Grouped init (`int i = lo, j = hi`): only the FIRST declarator is the
+    // captured loop variable — wrap its initializer alone and keep the
+    // remaining declarators verbatim (wrapping the whole clause produced
+    // `int(lo, j = hi)`).
+    let init_parts = split_top_level(&c[3]);
+    let init_wrapped = match init_parts.split_first() {
+        Some((first, rest)) if !rest.is_empty() => format!(
+            "{}, {}",
+            wrap(first),
+            rest.iter().map(|p| p.trim()).collect::<Vec<_>>().join(", ")
+        ),
+        _ => wrap(&c[3]),
+    };
     // Recurse into the rest of the line: a second `for` later on the same
     // line (`…) { … } for (int j = …; …)`) otherwise escapes conversion.
     format!(
         "{}{}; {};{}",
         &c[1],
-        wrap(&c[3]),
+        init_wrapped,
         condition,
         for_loop_int_bounds(&c[5])
     )
@@ -2931,6 +3139,7 @@ fn is_constant_initializer(
     rhs: &str,
     uniforms: &HashSet<String>,
     macro_converted: &HashSet<String>,
+    non_constant: &HashSet<String>,
 ) -> bool {
     const CONSTRUCTORS: &[&str] = &[
         "float", "int", "uint", "bool", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "mat2",
@@ -2941,6 +3150,7 @@ fn is_constant_initializer(
         m.as_str().starts_with("g_")
             || uniforms.contains(m.as_str())
             || macro_converted.contains(m.as_str())
+            || non_constant.contains(m.as_str())
     }) {
         return false;
     }
@@ -3273,7 +3483,7 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
                     if !is_condition
                         && !inner_is_ternary
                         && has_top_level_comparison(inner)
-                        && !inner.trim_start().starts_with("float(")
+                        && !inner.trim_start().starts_with(&format!("{conv}("))
                     {
                         // A `!` directly before the group negates the *comparison*:
                         // `!float(a < b)` applies `!` to a float (invalid GLSL), so
@@ -3297,10 +3507,18 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
                                 out.pop();
                             }
                         }
+                        // Target conversion, not always `float`: an int/uint
+                        // compound target takes `int(!(a < b))` (a float
+                        // store there is rejected by naga; the ternary arm
+                        // above already keys off `conv`).
                         if negs > 0 {
-                            out.push_str(&format!("float({}({}))", "!".repeat(negs), inner.trim()));
+                            out.push_str(&format!(
+                                "{conv}({}({}))",
+                                "!".repeat(negs),
+                                inner.trim()
+                            ));
                         } else {
-                            out.push_str(&format!("float({})", inner.trim()));
+                            out.push_str(&format!("{conv}({})", inner.trim()));
                         }
                         i = close + 1;
                         continue;
@@ -3455,6 +3673,231 @@ fn comparison_arithmetic(line: &str) -> String {
                             }
                             for _ in 0..run {
                                 out.pop();
+                            }
+                        }
+                        // A `%` neighbour rewrites to `mod()` with typed
+                        // operands: `int(a < b) % 2.0` (the old wrap) is
+                        // still invalid GLSL when the other operand is a
+                        // float. Only simple-operand shapes rewrite — the
+                        // group as the whole left operand of `%` (nothing
+                        // multiplicative before it) or the whole right
+                        // operand (nothing multiplicative or `%`-chained
+                        // after it); the int-wrap below stays as fallback.
+                        if modulo {
+                            fn primary_end(s: &str, mut j: usize) -> Option<usize> {
+                                let b = s.as_bytes();
+                                while j < b.len() && b[j].is_ascii_whitespace() {
+                                    j += 1;
+                                }
+                                while j < b.len() && matches!(b[j], b'+' | b'-' | b'!') {
+                                    j += 1;
+                                    while j < b.len() && b[j].is_ascii_whitespace() {
+                                        j += 1;
+                                    }
+                                }
+                                if j >= b.len() {
+                                    return None;
+                                }
+                                if b[j] == b'(' {
+                                    j = matching_close_paren(s, j)? + 1;
+                                } else if b[j].is_ascii_alphanumeric()
+                                    || b[j] == b'_'
+                                    || b[j] >= 0x80
+                                {
+                                    while j < b.len()
+                                        && (b[j].is_ascii_alphanumeric()
+                                            || b[j] == b'_'
+                                            || b[j] == b'.'
+                                            || b[j] >= 0x80)
+                                    {
+                                        j += 1;
+                                    }
+                                } else {
+                                    return None;
+                                }
+                                loop {
+                                    let save = j;
+                                    while j < b.len() && b[j].is_ascii_whitespace() {
+                                        j += 1;
+                                    }
+                                    if j >= b.len() {
+                                        j = save;
+                                        break;
+                                    }
+                                    match b[j] {
+                                        b'.' => {
+                                            j += 1;
+                                            let name_start = j;
+                                            while j < b.len()
+                                                && (b[j].is_ascii_alphanumeric()
+                                                    || b[j] == b'_'
+                                                    || b[j] >= 0x80)
+                                            {
+                                                j += 1;
+                                            }
+                                            if j == name_start {
+                                                j = save;
+                                                break;
+                                            }
+                                        }
+                                        b'[' => {
+                                            let mut depth = 0i32;
+                                            let mut closed = false;
+                                            while j < b.len() {
+                                                match b[j] {
+                                                    b'[' => depth += 1,
+                                                    b']' => {
+                                                        depth -= 1;
+                                                        if depth == 0 {
+                                                            closed = true;
+                                                            j += 1;
+                                                            break;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                                j += 1;
+                                            }
+                                            if !closed {
+                                                return None;
+                                            }
+                                        }
+                                        b'(' => {
+                                            j = matching_close_paren(s, j)? + 1;
+                                        }
+                                        _ => {
+                                            j = save;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(j)
+                            }
+                            fn float_wrap(x: &str) -> String {
+                                let x = x.trim();
+                                if x.starts_with("float(")
+                                    && matching_close_paren(x, 5).is_some_and(|c| c == x.len() - 1)
+                                {
+                                    x.to_string()
+                                } else {
+                                    format!("float({x})")
+                                }
+                            }
+                            fn mod_left_start(s: &str) -> Option<usize> {
+                                let t = s.trim_end();
+                                if !t.ends_with('%') {
+                                    return None;
+                                }
+                                let tb = t.as_bytes();
+                                let pct = t.len() - 1;
+                                let mut depth = 0i32;
+                                let mut sep: Option<(usize, u8)> = None;
+                                for (idx, &ch) in tb[..pct].iter().enumerate() {
+                                    match ch {
+                                        b'(' | b'[' | b'{' => depth += 1,
+                                        b')' | b']' | b'}' => depth -= 1,
+                                        b';' | b',' | b'=' | b'+' | b'-' | b'*' | b'/' | b'%'
+                                        | b'?' | b':' | b'&' | b'|'
+                                            if depth <= 0 =>
+                                        {
+                                            sep = Some((idx, ch));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                let start = match sep {
+                                    Some((idx, ch)) => {
+                                        if matches!(ch, b'*' | b'/' | b'%') {
+                                            return None;
+                                        }
+                                        if matches!(ch, b'+' | b'-') {
+                                            // Unary sign belongs to the operand.
+                                            let mut p = idx;
+                                            while p > 0 && tb[p - 1].is_ascii_whitespace() {
+                                                p -= 1;
+                                            }
+                                            let unary = p == 0
+                                                || matches!(
+                                                    tb[p - 1],
+                                                    b'(' | b','
+                                                        | b'='
+                                                        | b';'
+                                                        | b'['
+                                                        | b'{'
+                                                        | b'?'
+                                                        | b':'
+                                                        | b'+'
+                                                        | b'-'
+                                                        | b'*'
+                                                        | b'/'
+                                                        | b'%'
+                                                        | b'<'
+                                                        | b'>'
+                                                        | b'!'
+                                                        | b'&'
+                                                        | b'|'
+                                                );
+                                            if unary {
+                                                idx
+                                            } else {
+                                                idx + 1
+                                            }
+                                        } else {
+                                            idx + 1
+                                        }
+                                    }
+                                    None => 0,
+                                };
+                                let lhs_raw = &t[start..pct];
+                                let lhs = lhs_raw.trim();
+                                if lhs.is_empty() {
+                                    return None;
+                                }
+                                let tstart = start + (lhs_raw.len() - lhs_raw.trim_start().len());
+                                let tend = primary_end(t, tstart)?;
+                                if t[tend..pct].trim().is_empty() {
+                                    Some(tstart)
+                                } else {
+                                    None
+                                }
+                            }
+                            let group_operand = if ng > 0 {
+                                format!("float({}({}))", "!".repeat(ng), inner.trim())
+                            } else {
+                                float_wrap(inner)
+                            };
+                            let eff_prev = out.trim_end().chars().next_back();
+                            // Group is the left operand: `(a < b) % rhs`.
+                            if next == Some('%') && !matches!(eff_prev, Some('*' | '/' | '%')) {
+                                let after_close = &line[close + 1..];
+                                let j = close
+                                    + 1
+                                    + (after_close.len() - after_close.trim_start().len());
+                                if bytes.get(j) == Some(&b'%') && bytes.get(j + 1) != Some(&b'=') {
+                                    if let Some(rhs_end) = primary_end(line, j + 1) {
+                                        let rhs_text = line[j + 1..rhs_end].trim();
+                                        out.push_str(&format!(
+                                            "mod({group_operand}, {})",
+                                            float_wrap(rhs_text)
+                                        ));
+                                        i = rhs_end;
+                                        continue;
+                                    }
+                                }
+                            }
+                            // Group is the right operand: `lhs % (a < b)`.
+                            if eff_prev == Some('%') && !matches!(next, Some('*' | '/' | '%')) {
+                                if let Some(start) = mod_left_start(&out) {
+                                    let pct = out.trim_end().len() - 1;
+                                    let lhs = out[start..pct].trim().to_string();
+                                    out.truncate(start);
+                                    out.push_str(&format!(
+                                        "mod({}, {group_operand})",
+                                        float_wrap(&lhs)
+                                    ));
+                                    i = close + 1;
+                                    continue;
+                                }
                             }
                         }
                         if ng > 0 {
@@ -3874,7 +4317,10 @@ mod tests {
         let out = fixup_hlsl_source(
             "const bool b = !h;\nbool flag;\nflag = !h;\nfloat xf = !h;\nfloat ff(float h) { return !h; }\nbool gf(float h) { return !h; }\n",
         );
-        assert!(out.contains("const bool b = !bool(h);"), "{out}");
+        // `h` is a parameter: the global const initializer is not a
+        // constant expression, so it converts (to a macro at global scope,
+        // the existing global-const conversion) instead of staying `const`.
+        assert!(out.contains("#define b (!h)"), "{out}");
         assert!(out.contains("flag = !bool(h);"), "{out}");
         assert!(out.contains("float xf = float(!bool(h));"), "{out}");
         assert!(out.contains("return float(!bool(h));"), "{out}");
@@ -3950,8 +4396,9 @@ mod tests {
     fn shifts_are_not_comparisons_and_modulo_converts() {
         let out = fixup_hlsl_source("x = (a << b) * 2.0;\ny = (a < b) % 2.0;\n");
         assert!(out.contains("x = (a << b) * 2.0;"), "{out}");
-        // `%` is an integer operator in GLSL: the comparison converts to int.
-        assert!(out.contains("y = int(a < b) % 2.0;"), "{out}");
+        // A comparison group next to `%` rewrites to `mod()` with typed
+        // operands (`int(a < b) % 2.0` would still be invalid GLSL).
+        assert!(out.contains("y = mod(float(a < b), float(2.0));"), "{out}");
     }
 
     #[test]

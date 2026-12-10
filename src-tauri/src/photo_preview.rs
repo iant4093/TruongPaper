@@ -160,12 +160,25 @@ pub(crate) fn open_no_follow_sync(path: &Path) -> io::Result<std::fs::File> {
 /// Windows open without following the final symlink: attributes are checked
 /// first (no-follow `GetFileAttributesW` refuses reparse points and devices —
 /// a plain `File::open` of a pipe/device path can block indefinitely), then
-/// `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED` so
-/// even a symlink swapped in after the check opens as the reparse point
-/// itself, and a pipe/device swapped in cannot block the open (overlapped
-/// opens return immediately), and the *handle's* attributes are rechecked
+/// a *synchronous* `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT`, so even
+/// a symlink swapped in after the check opens as the reparse point itself
+/// (refused by the handle recheck below, never followed into its target),
+/// and the *handle's* attributes are rechecked
 /// (`GetFileInformationByHandle`) before the handle's final path is verified
 /// against the caller's canonical `path`.
+///
+/// The handle must be synchronous: every caller reads/seeks it through the
+/// std/tokio `File` surface (`read`, `seek`, `take(..).read_to_end`), and a
+/// `FILE_FLAG_OVERLAPPED` handle wrapped as a sync `File` does not honor
+/// file-pointer sync reads (overlapped I/O needs an explicit `OVERLAPPED`
+/// per operation, which none of those paths supply). FIFO residual of the
+/// sync open: a blocking open needs a pipe/device *named at the filesystem
+/// path itself* — on Windows those live in the device namespace and reach a
+/// filesystem path only through a symlink/junction (a reparse point,
+/// opened-and-refused above without following) or a device path (refused by
+/// the attribute checks), so within the pinned cache roots the residual is
+/// documented rather than eliminated; the Unix twin uses `O_NONBLOCK` +
+/// fstat for the same reason.
 #[cfg(windows)]
 fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
     use std::ffi::c_void;
@@ -196,18 +209,21 @@ fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     // Required for directory handles; harmless for files (round-7 commands fix).
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    // Overlapped open never blocks on a pipe/device swapped in after the
-    // attributes pre-check; the handle attributes are rechecked below.
-    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path for both calls; the
-    // returned handle is owned by the `File` constructed from it.
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path for the calls
+    // below; the returned handle is owned by the `File` constructed from
+    // it. The extern block above is declared at function scope, so all
+    // three calls are in scope in this single block; the handle attribute
+    // recheck runs inside it (a device/reparse point swapped in after the
+    // pre-check is refused from the handle itself) before the `File` is
+    // handed out.
     let file = unsafe {
+        use std::os::windows::io::AsRawHandle;
         let attrs = GetFileAttributesW(wide.as_ptr());
         if attrs == INVALID_FILE_ATTRIBUTES {
             return Err(io::Error::last_os_error());
@@ -224,19 +240,13 @@ fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null_mut(),
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             std::ptr::null_mut(),
         );
         if handle.is_null() || handle as isize == -1 {
             return Err(io::Error::last_os_error());
         }
-        std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle)
-    };
-    // Handle attribute recheck: a device/reparse point swapped in after the
-    // pre-check must be refused from the handle itself (the overlapped open
-    // above guarantees this point is reached without blocking on a pipe).
-    unsafe {
-        use std::os::windows::io::AsRawHandle;
+        let file = std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle);
         let mut info = [0u8; 52];
         if GetFileInformationByHandle(file.as_raw_handle() as *mut c_void, info.as_mut_ptr()) == 0 {
             return Err(io::Error::last_os_error());
@@ -248,7 +258,8 @@ fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
                 "refusing to open a reparse point or device",
             ));
         }
-    }
+        file
+    };
     verify_final_path(&file, path)?;
     Ok(file)
 }
@@ -829,33 +840,22 @@ async fn fingerprint_open(path: &Path) -> anyhow::Result<(String, tokio::fs::Fil
     ))
 }
 
-/// Memory twin of `encode_photo_preview` for platforms without `/dev/fd`: mirrors its
-/// decode limits, 800 px thumbnail and JPEG encode exactly, over bytes already read
-/// from the verified fd. (The photo-api crate has no bytes-based preview entry.)
+/// Memory twin of `encode_photo_preview` for platforms without `/dev/fd`, over
+/// bytes already read from the verified fd. The decode goes through the
+/// photo-api crate's bytes entry (`decode_photo_bytes_for_wgpu`) so the
+/// non-Unix path gets exactly the Unix encoder's accounting — WebP EXIF
+/// prescan, retained-peak limits and decoder allocation limits — instead of
+/// a local width/total-bytes check that missed animated-WebP retained
+/// buffers and oversized EXIF chunks. The crate decode applies EXIF
+/// orientation and downscales into the 800 px box, matching the preview's
+/// 800 px cap; only the JPEG encode is local.
 #[cfg(not(unix))]
 fn encode_preview_from_memory(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
-    use image::{ImageDecoder, ImageReader};
-    use truongpaper_photo_api::decoder::{MAX_DECODE_BYTES, MAX_DECODE_DIMENSION};
-    let reader = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
-    let mut decoder = reader.into_decoder()?;
-    let (width, height) = decoder.dimensions();
-    anyhow::ensure!(
-        width <= MAX_DECODE_DIMENSION
-            && height <= MAX_DECODE_DIMENSION
-            && decoder.total_bytes() <= MAX_DECODE_BYTES,
-        "image exceeds the preview decode limits"
-    );
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut image = image::DynamicImage::from_decoder(decoder)?;
-    if image.width().max(image.height()) > 800 {
-        image = image.thumbnail(800, 800);
-    }
-    image.apply_orientation(orientation);
+    use image::ImageEncoder;
+    let decoded = truongpaper_photo_api::decoder::decode_photo_bytes_for_wgpu(bytes, 800)?;
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
-        .encode_image(&image.into_rgb8())?;
+        .encode_image(&image::DynamicImage::ImageRgba8(decoded.rgba).into_rgb8())?;
     Ok(out)
 }
 

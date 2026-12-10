@@ -188,6 +188,12 @@ describe('<SteamAuthModal />', () => {
       expect(invokeMock).toHaveBeenCalledWith('steam_submit_2fa_code', { code: 'AB12C' });
       expect(useAppStore.getState().need2Fa).toBeNull();
       expect(screen.queryByText('Check your email')).toBeNull();
+      // Verifying the code does NOT end the sign-in: the credentials
+      // login is still pending (its invoke never resolved), so the
+      // signing-in state must STAY true until that account lands — a
+      // verify-success that cleared it would re-enable the modal's
+      // tabs/inputs mid-login.
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
     } finally {
       unlisten();
     }
@@ -218,22 +224,34 @@ describe('<SteamAuthModal />', () => {
   });
 
   it('Close resets QR/2FA state', async () => {
+    let view: ReturnType<typeof render>;
     await act(async () => {
       useAppStore.setState({
         authModalOpen: true,
         qrMatrix: [[true]],
         need2Fa: { kind: 'email', prompt: 'Check your email' },
       });
-      render(<SteamAuthModal />);
+      view = render(<SteamAuthModal />);
     });
     // The stale 2FA prompt is actually showing before the close.
     fireEvent.click(screen.getByText('Username and code'));
     expect(screen.getByText('Check your email')).toBeTruthy();
     fireEvent.click(screen.getByText('Close'));
     expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, qrMatrix: null, need2Fa: null });
-    // Reopening on the password tab shows no stale prompt.
+    // Reopen the way App does it: the modal is UNMOUNTED while closed
+    // ({authOpen && <SteamAuthModal/>} inside its keyed boundary), so
+    // reopening is a fresh REMOUNT with fresh local state — not the same
+    // mounted instance toggling authModalOpen. Pin that lifecycle: the
+    // remounted modal starts on the default QR tab (local tab state
+    // reset by the unmount), and switching to the password tab shows no
+    // stale prompt.
+    view!.unmount();
     await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+    await act(async () => { render(<SteamAuthModal />); });
     expect(screen.queryByText('Check your email')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Show QR code' })).toBeTruthy();
+    expect(screen.queryByPlaceholderText('Steam Username')).toBeNull();
+    fireEvent.click(screen.getByText('Username and code'));
     expect(screen.getByPlaceholderText('Steam Username')).toBeTruthy();
   });
 
@@ -485,6 +503,12 @@ describe('<SteamAuthModal />', () => {
       // so no second QR login has started and signing-in is still false.
       expect(useAppStore.getState().steamSigningIn).toBe(false);
       expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(1);
+      // …but the modal's local starting-attempt flag covers this window:
+      // BOTH tabs stay disabled while the superseding attempt awaits the
+      // cancel, even though steamSigningIn reads false (deleting the
+      // startingAttempt half of tabsDisabled would re-enable them here).
+      expect(screen.getByRole('button', { name: 'Steam app (QR)' })).toHaveProperty('disabled', true);
+      expect(screen.getByRole('button', { name: 'Username and code' })).toHaveProperty('disabled', true);
       // Old-attempt events arriving in this window are dropped, not shown.
       await act(async () => {
         listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true]] } } as never);
@@ -844,6 +868,28 @@ describe('<SteamAuthModal />', () => {
     await act(async () => { useAppStore.setState({ authModalOpen: true, need2Fa: { kind: 'totp', prompt: 'Enter the code again' } }); });
     fireEvent.click(screen.getByText('Username and code'));
     expect((screen.getByPlaceholderText('Authenticator 2FA Code') as HTMLInputElement).value).toBe('');
+  });
+
+  it('closes and shows the account when the CURRENT credentials attempt resolves', async () => {
+    // The credentials twin of the QR-approve pin below: the phone-approve
+    // path proves the QR attempt's success lands; this proves the
+    // password attempt's success (steam_login_credentials resolving with
+    // the account name) signs in and closes too.
+    let approve!: (account: string) => void;
+    invokeMock.mockImplementationOnce(() => new Promise<string>((resolve) => { approve = resolve; }));
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+    await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+    expect(invokeMock).toHaveBeenCalledWith('steam_login_credentials', { username: 'ian', password: 'pw' });
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true, steamAccount: null });
+    await act(async () => { approve('ian'); });
+    expect(useAppStore.getState()).toMatchObject({ authModalOpen: false, steamAccount: 'ian', steamSigningIn: false, qrMatrix: null, need2Fa: null, steamAuthError: null });
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('closes and shows the account after the phone approves', async () => {

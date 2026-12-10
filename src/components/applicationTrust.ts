@@ -23,16 +23,14 @@ async function currentFingerprint(wallpaperId: string): Promise<string | null> {
   }
 }
 
-/** Fingerprints match when equal, or when one is the `path|sha256:<hex>` form of the
- *  other's bare hex (the backend accepts both forms). */
+/** Fingerprints match only when the FULL captured fingerprint is identical — the
+ *  executable path, every companion-library segment, and the exe `sha256:` segment
+ *  together. Comparing bare hex alone would treat a swapped companion DLL (or a
+ *  different executable path) at the same exe bytes as the reviewed program. The
+ *  backend's `application_fingerprint` returns the full form and
+ *  `application_set_trusted` binds consent to it atomically. */
 function fingerprintMatches(captured: string, other: string): boolean {
-  if (captured === other) return true;
-  const hex = (value: string) => {
-    const trimmed = value.trim();
-    const at = trimmed.lastIndexOf('sha256:');
-    return at >= 0 ? trimmed.slice(at + 'sha256:'.length) : trimmed;
-  };
-  return hex(captured) === hex(other);
+  return captured.trim() === other.trim();
 }
 
 /**

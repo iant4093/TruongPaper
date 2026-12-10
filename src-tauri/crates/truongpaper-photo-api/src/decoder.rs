@@ -50,6 +50,10 @@ struct WebpPrescan {
     /// (top-level or ANMF subchunk): YUV planes are allocated at the inner
     /// frame's own padded dims, which can differ from the canvas.
     vp8_padded_px: u64,
+    /// Declared size of the CONSUMED VP8 stream (path-prioritized like the
+    /// vendored decoder): its partitions are retained at ~2× the payload
+    /// plus the per-macroblock table (see `check_decoder_limits`).
+    vp8_payload_bytes: u64,
     /// Largest ANMF frame pixel count seen (frame header w/h at +6/+9):
     /// the animated path retains the current frame buffer at frame dims.
     frame_px: u64,
@@ -85,8 +89,10 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
     // ANMF/EXIF subchunks the decoder reaches beyond anything this scan
     // covered, so an unscanned suffix is assumed to carry an oversized
     // EXIF rather than letting `orientation()` materialize it.
+    let mut stream_len_rel: Option<u64> = None;
     let mut iter_budget: usize = match reader.seek(SeekFrom::End(0)) {
         Ok(end) => {
+            stream_len_rel = Some(end.saturating_sub(start));
             let _ = reader.seek(SeekFrom::Start(start));
             (end.saturating_sub(start) / 8)
                 .saturating_add(1)
@@ -166,7 +172,6 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
     // dims fit the decode budget; a longer stream that does not parse in
     // the window fails closed (unknown groups) like we-formats' probe.
     const META_READ_CAP: usize = 16 * 1024 * 1024;
-    let mut meta_attempted = false;
     let parse_meta_at = |reader: &mut R,
                          payload_rel: u64,
                          size: u64,
@@ -180,6 +185,24 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         truongpaper_we_formats::binary::vp8l_meta_group_info(&data, implicit)
     };
     let mut seen_top_alph = false;
+    // Path-prioritized candidates (charged only on the vendored decoder's
+    // consumed path after the walk — see the post-loop resolution): first
+    // top-level VP8/VP8L/ALPH occurrence, VP8X alpha flag, and the FIRST
+    // ANMF frame's first two subchunks under both registration models
+    // (`frame_real`: headers at assumed positions, the animated
+    // `read_frame` model; `frame_reg`: second header read sequentially,
+    // the static chunk-map model). Tuple: (fourcc, payload_rel, size,
+    // ALPH-lossless flag for ALPH entries).
+    let mut first_chunk: [u8; 4] = [0; 4];
+    let mut seen_first_chunk = false;
+    let mut top_vp8: Option<(u64, u64)> = None;
+    let mut top_vp8l: Option<(u64, u64)> = None;
+    let mut top_alph: Option<(u64, u64, Option<bool>)> = None;
+    let mut vp8x_alpha = false;
+    let mut first_anmf_seen = false;
+    let mut first_frame_dims: Option<(u32, u32)> = None;
+    let mut frame_real: Vec<([u8; 4], u64, u64, Option<bool>)> = Vec::new();
+    let mut frame_reg: Vec<([u8; 4], u64, u64, Option<bool>)> = Vec::new();
     let mut offset = 12u64;
     // Mirror image-webp's header bound: its scan loop runs `while position <
     // max_position` and reads a full 8-byte header there, so a header
@@ -197,6 +220,10 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         let Some((fourcc, size)) = read_chunk_at(reader, offset) else {
             break;
         };
+        if !seen_first_chunk {
+            first_chunk = fourcc;
+            seen_first_chunk = true;
+        }
         // Mirror the decoder's bound: image-webp's VP8X branch scans up to
         // `riff_size - 12` bytes past the VP8X payload, i.e. `riff_end` extended by
         // the VP8X chunk's rounded size. A chunk planted in that extension is
@@ -208,6 +235,7 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             // flag (byte 0, bit 1) and canvas (24-bit LE w-1/h-1 at +4/+7).
             if let Some(flags) = read_byte_at(reader, offset + 8) {
                 out.animated = flags & 0x02 != 0;
+                vp8x_alpha = flags & 0x10 != 0;
             }
             let canvas = read_byte_at(reader, offset + 12)
                 .zip(read_byte_at(reader, offset + 13))
@@ -222,54 +250,22 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
                 ));
             }
         }
-        if &fourcc == b"VP8 " {
-            if let Some(padded) = vp8_padded_px_at(reader, offset + 8) {
-                out.vp8_padded_px = out.vp8_padded_px.max(padded);
-            }
+        // Candidate recording only: charges are resolved post-loop on the
+        // consumed path (stray chunks off that path never contribute).
+        if &fourcc == b"VP8 " && top_vp8.is_none() {
+            top_vp8 = Some((offset + 8, size));
         }
-        if &fourcc == b"VP8L" {
-            out.has_vp8l = true;
-            if !meta_attempted {
-                meta_attempted = true;
-                match parse_meta_at(reader, offset + 8, size, None) {
-                    Some((groups, entropy_px)) => {
-                        out.meta_groups = groups;
-                        out.entropy_px = entropy_px;
-                    }
-                    None => out.meta_groups = u32::MAX,
-                }
-            }
+        if &fourcc == b"VP8L" && top_vp8l.is_none() {
+            top_vp8l = Some((offset + 8, size));
         }
         if &fourcc == b"ALPH" && !seen_top_alph {
             seen_top_alph = true;
-            if size >= 1 {
-                match read_byte_at(reader, offset + 8) {
-                    Some(b) if b & 0b11 == 1 => {
-                        out.alph_lossless = true;
-                        // Lossless ALPH is a VP8L stream at canvas dims:
-                        // its meta groups/entropy image charge too.
-                        if !meta_attempted {
-                            meta_attempted = true;
-                            match parse_meta_at(
-                                reader,
-                                offset + 9,
-                                size.saturating_sub(1),
-                                out.canvas,
-                            ) {
-                                Some((groups, entropy_px)) => {
-                                    out.meta_groups = groups;
-                                    out.entropy_px = entropy_px;
-                                }
-                                None => out.meta_groups = u32::MAX,
-                            }
-                        }
-                    }
-                    Some(b) if b & 0b11 == 0 => {
-                        out.alph_raw = true;
-                    }
-                    _ => {}
-                }
-            }
+            let lossless = if size >= 1 {
+                read_byte_at(reader, offset + 8).map(|b| b & 0b11 == 1)
+            } else {
+                None
+            };
+            top_alph = Some((offset + 8, size, lossless));
         }
         if &fourcc == b"EXIF" && size > MAX_WEBP_EXIF_BYTES {
             out.over_exif_limit = true;
@@ -290,6 +286,12 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
             // beyond the first two, keep the stricter riff-clipped scan.
             let claimed_end = offset.saturating_add(8 + size);
             let clipped_end = claimed_end.min(riff_end);
+            // Only the FIRST ANMF is on a consumed path (animated
+            // `read_frame` / static chunk-map registration both take the
+            // first frame); later frames' subchunks are candidates for
+            // nothing (their EXIF headers are still scanned below).
+            let is_first_anmf = !first_anmf_seen;
+            first_anmf_seen = true;
             // ANMF frame dims (24-bit LE w-1/h-1 at frame-header +6/+9):
             // the animated frame buffer (and an ALPH VP8L stream's implicit
             // dims) are sized by these, not the canvas.
@@ -302,9 +304,10 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
                 };
                 let frame_dims = (le24(0) + 1, le24(3) + 1);
                 anmf_frame_dims = Some(frame_dims);
-                out.frame_px = out
-                    .frame_px
-                    .max(u64::from(frame_dims.0).saturating_mul(u64::from(frame_dims.1)));
+                if is_first_anmf {
+                    first_frame_dims = Some(frame_dims);
+                    out.frame_px = u64::from(frame_dims.0).saturating_mul(u64::from(frame_dims.1));
+                }
             }
             let mut sub = offset.saturating_add(8 + 16);
             let mut seen = 0usize;
@@ -356,51 +359,35 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
                 // `sub + 8`; inner dims / ALPH info / VP8L meta bytes are
                 // read there, never at `read_at + 8`.
                 let payload_at = sub.saturating_add(8);
-                if &sub_fourcc == b"VP8 " {
-                    if let Some(padded) = vp8_padded_px_at(reader, payload_at) {
-                        out.vp8_padded_px = out.vp8_padded_px.max(padded);
-                    }
+                // Candidate recording for the first frame's first two
+                // subchunks, under both models (see the candidate block
+                // above): `frame_reg` from the sequential header just
+                // read (`sub_fourcc`/`sub_size` at `read_at`), payload at
+                // the assumed `payload_at`; `frame_real` with the header
+                // re-read at its REAL assumed position `sub` — for a
+                // well-formed [ALPH, VP8] frame the sequential read lands
+                // inside ALPH payload bytes, while `read_frame` seeks to
+                // the real second header after the ALPH payload.
+                if is_first_anmf && seen < 2 {
+                    let reg_lossless = if &sub_fourcc == b"ALPH" && sub_size >= 1 {
+                        read_byte_at(reader, payload_at).map(|b| b & 0b11 == 1)
+                    } else {
+                        None
+                    };
+                    frame_reg.push((sub_fourcc, payload_at, sub_size, reg_lossless));
+                    let (real_fourcc, real_size) = if seen == 0 {
+                        (sub_fourcc, sub_size)
+                    } else {
+                        read_chunk_at(reader, sub).unwrap_or((sub_fourcc, sub_size))
+                    };
+                    let real_lossless = if &real_fourcc == b"ALPH" && real_size >= 1 {
+                        read_byte_at(reader, payload_at).map(|b| b & 0b11 == 1)
+                    } else {
+                        None
+                    };
+                    frame_real.push((real_fourcc, payload_at, real_size, real_lossless));
                 }
-                if &sub_fourcc == b"VP8L" {
-                    out.has_vp8l = true;
-                    if !meta_attempted {
-                        meta_attempted = true;
-                        match parse_meta_at(reader, payload_at, sub_size, None) {
-                            Some((groups, entropy_px)) => {
-                                out.meta_groups = groups;
-                                out.entropy_px = entropy_px;
-                            }
-                            None => out.meta_groups = u32::MAX,
-                        }
-                    }
-                }
-                if &sub_fourcc == b"ALPH" && sub_size >= 1 {
-                    match read_byte_at(reader, payload_at) {
-                        Some(b) if b & 0b11 == 1 && !out.alph_lossless => {
-                            out.alph_lossless = true;
-                            out.alph_raw = false;
-                            if !meta_attempted {
-                                meta_attempted = true;
-                                match parse_meta_at(
-                                    reader,
-                                    payload_at.saturating_add(1),
-                                    sub_size.saturating_sub(1),
-                                    anmf_frame_dims,
-                                ) {
-                                    Some((groups, entropy_px)) => {
-                                        out.meta_groups = groups;
-                                        out.entropy_px = entropy_px;
-                                    }
-                                    None => out.meta_groups = u32::MAX,
-                                }
-                            }
-                        }
-                        Some(b) if b & 0b11 == 0 && !out.alph_lossless => {
-                            out.alph_raw = true;
-                        }
-                        _ => {}
-                    }
-                }
+                let _ = anmf_frame_dims;
                 if &sub_fourcc == b"EXIF" && sub_size > MAX_WEBP_EXIF_BYTES {
                     out.over_exif_limit = true;
                     restore(reader);
@@ -414,6 +401,132 @@ fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
         }
         offset =
             offset.saturating_add(8 + u64::from((size as u32).saturating_add((size as u32) & 1)));
+    }
+    // Path-prioritized resolution (mirroring image-webp's consumed paths):
+    // only the stream the vendored decoder would actually decode charges
+    // meta-Huffman groups / VP8 retention / ALPH planes — stray chunks off
+    // that path (a stray top-level VP8L before an animated ANMF, an ALPH
+    // before a static VP8L, …) contribute nothing, and the charge is the
+    // max over the actually-consumed stream only.
+    let clamped_payload = |payload: u64, size: u64| -> u64 {
+        match stream_len_rel {
+            Some(len) => size.min(len.saturating_sub(payload)),
+            None => size,
+        }
+    };
+    let set_vp8 = |reader: &mut R, out: &mut WebpPrescan, payload: u64, size: u64| {
+        out.vp8_padded_px = vp8_padded_px_at(reader, payload).unwrap_or(0);
+        out.vp8_payload_bytes = clamped_payload(payload, size);
+    };
+    let set_meta = |reader: &mut R,
+                    out: &mut WebpPrescan,
+                    payload: u64,
+                    size: u64,
+                    implicit: Option<(u32, u32)>| {
+        match parse_meta_at(reader, payload, size, implicit) {
+            Some((groups, entropy_px)) => {
+                out.meta_groups = groups;
+                out.entropy_px = entropy_px;
+            }
+            None => out.meta_groups = u32::MAX,
+        }
+    };
+    if out.animated {
+        // `read_frame` on the first frame only: real subchunk positions.
+        match frame_real.first() {
+            Some((fc, payload, size, _)) if fc == b"VP8 " => {
+                set_vp8(reader, &mut out, *payload, *size);
+            }
+            Some((fc, payload, size, _)) if fc == b"VP8L" => {
+                out.has_vp8l = true;
+                set_meta(reader, &mut out, *payload, *size, None);
+            }
+            Some((fc, payload, size, lossless)) if fc == b"ALPH" => {
+                match lossless {
+                    Some(true) => out.alph_lossless = true,
+                    Some(false) => out.alph_raw = true,
+                    None => {}
+                }
+                // The next REAL subchunk is the VP8 stream (no fourcc
+                // check in `read_frame`): dims + payload from its header
+                // at the real assumed position.
+                if let Some((_, p2, s2, _)) = frame_real.get(1) {
+                    set_vp8(reader, &mut out, *p2, *s2);
+                }
+                if *lossless == Some(true) {
+                    // Lossless ALPH is a VP8L stream at FRAME dims;
+                    // `read_frame` refuses frame dims over 16384 first.
+                    if first_frame_dims.is_some_and(|(w, h)| w > 16384 || h > 16384) {
+                        out.meta_groups = u32::MAX;
+                    } else {
+                        set_meta(
+                            reader,
+                            &mut out,
+                            payload.saturating_add(1),
+                            size.saturating_sub(1),
+                            first_frame_dims,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else if &first_chunk == b"VP8 " {
+        if let Some((payload, size)) = top_vp8 {
+            set_vp8(reader, &mut out, payload, size);
+        }
+    } else if &first_chunk == b"VP8L" {
+        if let Some((payload, size)) = top_vp8l {
+            out.has_vp8l = true;
+            set_meta(reader, &mut out, payload, size, None);
+        }
+    } else if &first_chunk == b"VP8X" {
+        // Extended static: chunk-map priority — VP8L first (top-level,
+        // else the first frame's registered subchunk), else VP8 with
+        // ALPH only under the VP8X alpha flag. Registered subchunks use
+        // the sequential-header model; ALPH meta is at CANVAS dims here
+        // (frame dims only on the animated path above).
+        let reg_find = |want: &[u8; 4]| {
+            frame_reg
+                .iter()
+                .find(|(fc, _, _, _)| fc == want)
+                .map(|(_, p, s, l)| (*p, *s, *l))
+        };
+        if let Some((payload, size)) =
+            top_vp8l.or_else(|| reg_find(b"VP8L").map(|(p, s, _)| (p, s)))
+        {
+            out.has_vp8l = true;
+            set_meta(reader, &mut out, payload, size, None);
+        } else {
+            let mut vp8_consumed = false;
+            if let Some((payload, size)) =
+                top_vp8.or_else(|| reg_find(b"VP8 ").map(|(p, s, _)| (p, s)))
+            {
+                vp8_consumed = true;
+                set_vp8(reader, &mut out, payload, size);
+            }
+            // ALPH is only read on the VP8 branch (`read_image` errors
+            // ChunkMissing without a VP8 range before touching ALPH).
+            if vp8_consumed && vp8x_alpha {
+                if let Some((payload, size, lossless)) = top_alph.or_else(|| reg_find(b"ALPH")) {
+                    match lossless {
+                        Some(true) => {
+                            out.alph_lossless = true;
+                            let canvas = out.canvas;
+                            set_meta(
+                                reader,
+                                &mut out,
+                                payload.saturating_add(1),
+                                size.saturating_sub(1),
+                                canvas,
+                            );
+                        }
+                        Some(false) => out.alph_raw = true,
+                        None => {}
+                    }
+                }
+            }
+        }
     }
     restore(reader);
     out
@@ -544,7 +657,7 @@ fn jpeg_prescan_dimensions<R: BufRead + Seek>(reader: &mut R, start: u64) -> Opt
 /// padded YUV planes at the inner VP8 frame's own dims (~1.5 B/inner-px),
 /// VP8L transform subimages, an uncompressed ALPH's 1 B/px plane or a
 /// lossless ALPH's 4 B/px temporary + 1 B/px plane, and the VP8L
-/// meta-Huffman tables (~100 KiB/group) plus entropy-image buffers
+/// meta-Huffman tables (~118 KiB/group) plus entropy-image buffers
 /// (6 B/entropy-px). A static VP8L decode peaks at ~7.5 B/px (3 B/px
 /// output + 4 B/px temporary + transform subimages), charged as a floor.
 fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> PhotoApiResult<()> {
@@ -565,7 +678,7 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> 
         // unparseable counted VP8L stream (or a count over the shared cap)
         // refuses outright instead of charging nothing.
         const MAX_VP8L_META_GROUPS: u32 = 2_048;
-        const VP8L_META_GROUP_BYTES: u64 = 100 * 1024;
+        const VP8L_META_GROUP_BYTES: u64 = 118 * 1024;
         if prescan.meta_groups > MAX_VP8L_META_GROUPS {
             return Err(PhotoApiError::Rejected(format!(
                 "image decodes to over {MAX_DECODE_BYTES} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
@@ -587,11 +700,20 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> 
                 .saturating_add(canvas_bytes)
                 .saturating_add(frame_px.saturating_mul(4));
         }
-        if prescan.vp8_padded_px > 0 {
+        if prescan.vp8_padded_px > 0 || prescan.vp8_payload_bytes > 0 {
             // YUV planes at the inner VP8 frame's macroblock-padded dims
             // (~1.5 B/inner-px), retained while the RGBA output fills.
             retained_peak =
                 retained_peak.saturating_add(prescan.vp8_padded_px.saturating_mul(3) / 2);
+            // VP8 payload retention: `init_partitions` keeps one copy of
+            // every partition plus a second copy of the final partition
+            // buffer (~2× the consumed payload), and the retained
+            // `macroblocks` vec charges ~64 B per 16×16 macroblock (Vec
+            // capacity growth included) — mirroring we-formats'
+            // `webp_retained_peak`.
+            retained_peak = retained_peak
+                .saturating_add(prescan.vp8_payload_bytes.saturating_mul(2))
+                .saturating_add((prescan.vp8_padded_px / 256).saturating_mul(64));
         }
         if prescan.has_vp8l {
             if prescan.animated {
@@ -612,6 +734,9 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> 
         };
         if prescan.alph_lossless {
             retained_peak = retained_peak.saturating_add(alph_px.saturating_mul(5));
+            // The lossless-ALPH VP8L stream also allocates transform
+            // subimages (~1/2 B/px), on top of its temp+plane charges.
+            retained_peak = retained_peak.saturating_add(alph_px / 2);
         } else if prescan.alph_raw {
             retained_peak = retained_peak.saturating_add(alph_px);
         }
@@ -1087,20 +1212,23 @@ mod tests {
 
     #[test]
     fn webp_prescan_reads_second_anmf_alph_at_registered_range_start() {
-        // First ANMF subchunk: a zero-size VP8L header at the frame payload
-        // start, so the decoder's sequential second header read lands on
-        // its payload start — where we plant a fake "ALPH" header — while
-        // the REGISTERED second-subchunk range starts after the first
-        // subchunk's claimed (zero) payload. The ALPH info byte there is
-        // lossless (1); the byte at the sequential read+8 is raw (0).
+        // STATIC VP8X (alpha flag, no animation): the first ANMF
+        // subchunk's payload start is where chunk-map registration reads
+        // the second header SEQUENTIALLY — we plant a fake "ALPH" header
+        // there — while the REGISTERED second-subchunk range starts after
+        // the first subchunk's claimed payload. The ALPH info byte at the
+        // registered range start is lossless (1); the byte at the
+        // sequential read+8 is raw (0). (On the ANIMATED path this same
+        // file-shape is consumed by `read_frame` from the real first
+        // subchunk instead, and the registered ALPH never charges.)
         let mut v = Vec::new();
         v.extend_from_slice(b"RIFF");
         v.extend_from_slice(&u32::MAX.to_le_bytes());
         v.extend_from_slice(b"WEBP");
-        // VP8X: animated flag, canvas 10x10.
+        // VP8X: alpha flag (static), canvas 10x10.
         v.extend_from_slice(b"VP8X");
         v.extend_from_slice(&10u32.to_le_bytes());
-        v.push(0x02);
+        v.push(0x10);
         v.extend_from_slice(&[0, 0, 0]);
         v.extend_from_slice(&9u32.to_le_bytes()[0..3]);
         v.extend_from_slice(&9u32.to_le_bytes()[0..3]);
@@ -1112,10 +1240,10 @@ mod tests {
         anmf.extend_from_slice(&2u32.to_le_bytes()[0..3]); // h-1 = 2
         anmf.extend_from_slice(&220u32.to_le_bytes()[0..3]); // duration
         anmf.push(0); // frame info
-                      // Subchunk 1: VP8L size 4 (its payload start is the sequential
+                      // Subchunk 1: JUNK size 4 (its payload start is the sequential
                       // second-header read position; the registered second-subchunk
                       // range starts 4 bytes later than the sequential header).
-        anmf.extend_from_slice(b"VP8L");
+        anmf.extend_from_slice(b"JUNK");
         anmf.extend_from_slice(&4u32.to_le_bytes());
         // At that sequential position: a fake ALPH header whose info byte
         // (sequential +8) reads raw.
@@ -1130,9 +1258,14 @@ mod tests {
         v.extend_from_slice(b"ANMF");
         v.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
         v.extend_from_slice(&anmf);
+        // A top-level VP8 puts the static path on its VP8 branch, where
+        // the registered ALPH (chunk-map fallback) is consumed.
+        v.extend_from_slice(b"VP8 ");
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(&[0, 0, 0, 0]);
         let mut cursor = Cursor::new(v);
         let prescan = webp_prescan(&mut cursor);
-        assert!(prescan.animated);
+        assert!(!prescan.animated);
         assert_eq!(prescan.frame_px, 12);
         assert!(
             prescan.alph_lossless,

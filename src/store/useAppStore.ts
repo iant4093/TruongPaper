@@ -86,6 +86,11 @@ export interface PendingUntrustedApplication {
   fingerprint?: string | null;
   /** Same value under the backend argument name, for callers that read it from here. */
   expectedFingerprint?: string | null;
+  /** Per-monitor apply seq that parked this prompt (internal): a newer apply for the
+   *  same monitor supersedes it, so confirm/restore/promotion recheck it. */
+  applySeq?: number;
+  /** Parked via the backend probe for a locally-unknown wallpaper (internal). */
+  probeParked?: boolean;
 }
 
 export interface AppState {
@@ -250,16 +255,12 @@ function cancelSteamLoginBackend(): Promise<void> {
   return steamLoginCancelPromise;
 }
 
-/** Fingerprints match when equal, or when one is the `path|sha256:<hex>` form of the
- *  other's bare hex (the backend accepts both forms). */
+/** Fingerprints match only when the FULL captured fingerprint is identical — the
+ *  executable path, every companion-library segment, and the exe `sha256:` segment
+ *  together. Comparing bare hex alone would treat a swapped companion DLL (or a
+ *  different executable path) at the same exe bytes as the reviewed program. */
 function fingerprintMatches(captured: string, other: string): boolean {
-  if (captured === other) return true;
-  const hex = (value: string) => {
-    const trimmed = value.trim();
-    const at = trimmed.lastIndexOf('sha256:');
-    return at >= 0 ? trimmed.slice(at + 'sha256:'.length) : trimmed;
-  };
-  return hex(captured) === hex(other);
+  return captured.trim() === other.trim();
 }
 /** Ordering token for cross-window selected-monitor events; older tokens lose. */
 let selectedMonitorSeq = 0;
@@ -436,7 +437,17 @@ export const useAppStore = create<AppState>((set, get) => {
   /** Per-playlist save counters + delete tombstones: a slow `playlist_save` ack must
    *  not upsert over a newer save (or resurrect a playlist deleted while it flew). */
   const playlistSaveSeqById = new Map<string, number>();
+  /** Latest save seq that actually LANDED locally per playlist: only a newer landed
+   *  save suppresses an older ack — a newer save that failed without landing must
+   *  not suppress the older success. */
+  const playlistLandedSeqById = new Map<string, number>();
   const deletedPlaylistTombstones = new Set<string>();
+  /** Same landed-seq discipline for preset saves: latest started / latest landed. */
+  const presetSaveSeqByWallpaper = new Map<string, number>();
+  const presetLandedSeqByWallpaper = new Map<string, number>();
+  /** Trust prompts parked behind an occupied slot for a DIFFERENT monitor, in arrival
+   *  order. Only the latest apply for its monitor may be promoted when the slot frees. */
+  let queuedUntrustedApplications: Array<{ pending: PendingUntrustedApplication; seq: number }> = [];
   /** Arrival tracking for `wallpaper://diagnostics`: a `loadAll` landing prunes only
    *  ids absent from BOTH the landed list and the arrivals during its flight. */
   let diagnosticsArrivalSeq = 0;
@@ -460,6 +471,10 @@ export const useAppStore = create<AppState>((set, get) => {
   let settingsChangedSeq = 0;
   let queuedSettingsChangedSeq = 0;
   let queuedSettingsPayload: AppSettings | null = null;
+  /** Last backend-CONFIRMED settings (seeded from the local value when a write starts
+   *  with nothing in flight, updated on every backend read/publish): a double-failure
+   *  rollback publishes this, never a predecessor write's unconfirmed optimistic value. */
+  let confirmedSettings: AppSettings | null = null;
   /** Arrival seq of the last `settings://changed` already reflected in a published
    *  settings value (a direct event landing, or a queued event consumed after a
    *  write settled). A write's own `settings_get` publish does NOT advance it:
@@ -717,6 +732,13 @@ export const useAppStore = create<AppState>((set, get) => {
     const dropped = new Set(
       state.playlists.map((p) => p.playlistId).filter((id) => !playlists.some((p) => p.playlistId === id)),
     );
+    // Tombstone + seq-bump every playlist this deletion empties: an in-flight
+    // `savePlaylist` for a dropped id must not resurrect it when its ack lands
+    // (a fresh explicit save after the scrub clears the tombstone, as usual).
+    for (const id of dropped) {
+      deletedPlaylistTombstones.add(id);
+      playlistSaveSeqById.set(id, (playlistSaveSeqById.get(id) ?? 0) + 1);
+    }
     // Presets cascade-delete with the wallpaper backend-side (same transaction);
     // mirror that locally instead of leaving orphaned presets behind. Prune to the
     // landed wallpaper set, not just the target: a re-list that also drops other
@@ -936,6 +958,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 : monitors[0]?.monitorId ?? null,
           };
         });
+        if (!settingsStale) confirmedSettings = settings;
         // Landed-data epochs: this landing is fresher than any list fetch that
         // started before it (e.g. download completion), so those stale checks fire.
         // Per-monitor: only the displays this snapshot actually landed (not the
@@ -989,10 +1012,18 @@ export const useAppStore = create<AppState>((set, get) => {
           ? state.wallpapers
           : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
         const effectivePlaylists = playlistsStale ? state.playlists : (playlists ?? state.playlists);
+        // Prune presets to the effective wallpaper set either way: snapshot presets
+        // for wallpapers this landing drops are orphans, and a stale-presets landing
+        // keeps the live map only for ids the effective list still contains.
+        const presetSource = presetsStale ? state.presetsByWallpaper : (presets ? presetsFrom(presets) : state.presetsByWallpaper);
+        const effectiveWallpaperIds = new Set(effectiveWallpapers.map((w) => w.wallpaperId));
+        const effectivePresets = Object.fromEntries(
+          Object.entries(presetSource ?? {}).filter(([id]) => effectiveWallpaperIds.has(id)),
+        );
         return {
           loaded: true,
           savedAlbums: albumsStale ? state.savedAlbums : (savedAlbums ?? state.savedAlbums),
-          presetsByWallpaper: presetsStale ? state.presetsByWallpaper : (presets ? presetsFrom(presets) : state.presetsByWallpaper),
+          presetsByWallpaper: effectivePresets,
           // Epoch-guarded like settings: a login/logout landing during the flight owns
           // the account value; this snapshot's read predates it.
           steamAccount: steamAccount === undefined || steamAccountLandedSeq !== startSteamAccountLandedSeq
@@ -1040,7 +1071,31 @@ export const useAppStore = create<AppState>((set, get) => {
       if (photoStatusSeq === startPhotoSeq) photoStatusSeq += 1;
       if (refreshLiveSeq === startLiveSeq) refreshLiveSeq += 1;
       relaunchInvalidatedRefreshLive();
+      if (!settingsStale) confirmedSettings = settings;
       if (savedAlbums) void migrateLegacyLists(savedAlbums);
+  };
+
+  /**
+   * Surface the oldest queued trust prompt when the slot is free — only if it is
+   * still the latest apply for its monitor and its wallpaper was not deleted
+   * meanwhile. Stale queued entries are dropped. Called at every point the slot
+   * settles empty (confirm success/failure without restore, dismiss, delete scrub).
+   */
+  const promoteQueuedUntrustedApplication = (): void => {
+    while (queuedUntrustedApplications.length > 0) {
+      if (get().pendingUntrustedApplication) return;
+      const [head, ...rest] = queuedUntrustedApplications;
+      queuedUntrustedApplications = rest;
+      if (deletedWallpaperTombstones.has(head.pending.wallpaperId)) continue;
+      if (applySeqByMonitor.get(head.pending.monitorId) !== head.seq) continue;
+      set({ pendingUntrustedApplication: head.pending });
+      return;
+    }
+  };
+  const purgeQueuedUntrustedApplications = (wallpaperId: string): void => {
+    queuedUntrustedApplications = queuedUntrustedApplications.filter(
+      (q) => q.pending.wallpaperId !== wallpaperId,
+    );
   };
 
   return {
@@ -1075,6 +1130,10 @@ export const useAppStore = create<AppState>((set, get) => {
       const startWallpapersLandedSeq = liveWallpapersLandedSeq;
       const presentAtStart = new Set(get().wallpapers.map((w) => w.wallpaperId));
       const tombstonesAtStart = new Set(deletedWallpaperTombstones);
+      // Diagnostics during-flight arrival guard, same logic as loadAll: arrivals
+      // after this fetch started are fresher than the re-list and survive its prune.
+      const startDiagnosticsSeq = diagnosticsArrivalSeq;
+      const diagnosticsAtRecoveryStart = new Set(Object.keys(get().diagnosticsByWallpaper ?? {}));
       try {
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
         // Landed during this fetch (a favorite mark, a delete scrub, a load): that
@@ -1113,13 +1172,19 @@ export const useAppStore = create<AppState>((set, get) => {
               Object.entries(state.presetsByWallpaper ?? {}).filter(([id]) => landedIds.has(id)),
             ),
             diagnosticsByWallpaper: Object.fromEntries(
-              Object.entries(state.diagnosticsByWallpaper ?? {}).filter(([id]) => landedIds.has(id)),
+              Object.entries(state.diagnosticsByWallpaper ?? {}).filter(([id]) =>
+                landedIds.has(id)
+                || (diagnosticsArrivalSeqById.get(id) ?? 0) > startDiagnosticsSeq
+                || !diagnosticsAtRecoveryStart.has(id)),
             ),
             selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId)
               ? state.selectedWallpaperId
               : null,
           };
         });
+        // Align the presets epoch with this landing's prune: a loadAll that started
+        // before the recovery must not overwrite the pruned map with its snapshot.
+        presetsSeq += 1;
       } catch {
         // Keep the optimistic values if the backend cannot be reached either.
       }
@@ -1140,6 +1205,18 @@ export const useAppStore = create<AppState>((set, get) => {
       const pending = get().pendingUntrustedApplication;
       if (!pending || pending.wallpaperId !== wallpaperId) return;
       set({ pendingUntrustedApplication: null });
+      // The parked apply must still be the latest for its monitor to restore or
+      // replay: a newer apply superseding it during these awaits owns the display
+      // (externally seeded pendings carry no seq and keep the legacy behaviour).
+      // Evaluated at USE time (restore / replay), not captured here: supersession
+      // and tombstones landing during the awaits below must be observed.
+      const stillLatestParkedApply = () => pending.applySeq === undefined
+        || applySeqByMonitor.get(pending.monitorId) === pending.applySeq;
+      // Slot restore gate shared by the changed-since and generic branches: tombstone
+      // and superseded applies never restore. Local-list presence is NOT required:
+      // the captured pending already matches this wallpaper (slot/wallpaper id), and
+      // probe-parked prompts are for locally-unknown apps by construction.
+      const canRestoreParked = () => !deletedWallpaperTombstones.has(wallpaperId) && stillLatestParkedApply();
       // Set when the parked fingerprint is missing: that rejection must not restore
       // the pending slot (see below), unlike a generic failure the user may retry.
       let missingParkedFingerprint = false;
@@ -1187,6 +1264,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (error) {
         if (missingParkedFingerprint) {
           // Require re-park: do not restore the fingerprint-less pending slot.
+          promoteQueuedUntrustedApplication();
           throw error;
         }
         if (/changed since it was (reviewed|trusted)|changed while it was being checked/i.test(errorMessage(error))) {
@@ -1195,34 +1273,57 @@ export const useAppStore = create<AppState>((set, get) => {
           // fingerprint to the current one and keep the pending slot carrying it, so
           // the prompt surfaces again for the NEW bytes and a retry binds to them.
           let refreshed: PendingUntrustedApplication | null = null;
-          try {
-            const current = await invoke<string>('application_fingerprint', { wallpaperId });
-            if (typeof current === 'string' && current) {
-              refreshed = { ...pending, fingerprint: current, expectedFingerprint: current };
-            }
-          } catch { refreshed = null; }
+          // Same tombstone/superseded gate as the generic branch below: a deleted or
+          // superseded parked apply must not resurface with a refreshed fingerprint.
+          if (canRestoreParked()) {
+            try {
+              const current = await invoke<string>('application_fingerprint', { wallpaperId });
+              if (typeof current === 'string' && current) {
+                refreshed = { ...pending, fingerprint: current, expectedFingerprint: current };
+              }
+            } catch { refreshed = null; }
+          }
           // Only the refreshed slot is restored: falling back to the stale parked
           // fingerprint would retry against the same mismatching expectation forever.
           // When the current fingerprint cannot be read, the slot stays cleared and
           // applying again re-parks with a fresh capture.
           if (refreshed) {
             set((state) => (state.pendingUntrustedApplication ? {} : { pendingUntrustedApplication: refreshed }));
+          } else {
+            promoteQueuedUntrustedApplication();
           }
         } else {
           // Keep the prompt so the user can retry instead of losing the pending apply —
-          // but only when the wallpaper still exists (not deleted/tombstoned during the
-          // attempt): resurrecting a prompt for a gone wallpaper would strand it.
-          const stillExists = !deletedWallpaperTombstones.has(wallpaperId)
-            && get().wallpapers.some((w) => w.wallpaperId === wallpaperId);
-          if (stillExists) {
+          // but only when it may still restore (not deleted/tombstoned and not
+          // superseded during the attempt; see `canRestoreParked`): resurrecting a
+          // prompt for a gone wallpaper would strand it. Local-list presence is NOT
+          // required — the captured slot already matches this wallpaper id, and
+          // probe-parked prompts cover locally-unknown apps.
+          if (canRestoreParked()) {
             set((state) => (state.pendingUntrustedApplication ? {} : { pendingUntrustedApplication: pending }));
+          } else {
+            promoteQueuedUntrustedApplication();
           }
         }
         throw error;
       }
-      await get().applyMonitorSource(pending.monitorId, pending.source);
+      // Recheck the parked apply seq before replaying: a newer apply for this monitor
+      // that started while trust was being recorded owns the display now — the trust
+      // stands (the user confirmed it), but replaying would overwrite newer intent.
+      if (!stillLatestParkedApply()) {
+        promoteQueuedUntrustedApplication();
+        return;
+      }
+      try {
+        await get().applyMonitorSource(pending.monitorId, pending.source);
+      } finally {
+        promoteQueuedUntrustedApplication();
+      }
     },
-    dismissUntrustedApplication: () => set({ pendingUntrustedApplication: null }),
+    dismissUntrustedApplication: () => {
+      set({ pendingUntrustedApplication: null });
+      promoteQueuedUntrustedApplication();
+    },
     refreshAll: async (options) => {
       // Guard `loadFailed` on both paths: only the newest load may clear/set it, so a
       // stale success dropped by `loadAll` cannot clear a newer failure, and a stale
@@ -1424,6 +1525,7 @@ export const useAppStore = create<AppState>((set, get) => {
           updateDisplay(() => {
             settingsLandedSeq += 1;
             publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
+            confirmedSettings = payload;
             set({ settings: payload });
           });
         }),
@@ -1550,6 +1652,21 @@ export const useAppStore = create<AppState>((set, get) => {
         // live data still lands instead of both being suppressed.
         if (refreshLiveInFlightSeq !== 0 && refreshLiveSeq !== refreshLiveInFlightSeq) {
           void get().refreshLive().catch(() => {});
+        }
+        // Migrate a restored localStorage-only selection into the backend's
+        // persisted selection (controls.rs seeds hotkey/tray targeting from
+        // its setting at startup): emit the restored selection once so the
+        // backend listener applies + persists it.
+        const restoredMonitorId = get().selectedMonitorId;
+        if (restoredMonitorId) {
+          try {
+            selectedMonitorSeq = Math.max(Date.now(), selectedMonitorSeq + 1);
+            const seq = selectedMonitorSeq;
+            if (seq > appliedSelectedMonitorSeq) appliedSelectedMonitorSeq = seq;
+            void emit(SELECTED_MONITOR_EVENT, { monitorId: restoredMonitorId, seq }).catch(() => {});
+          } catch {
+            // No Tauri event bridge (plain browser): nothing to migrate.
+          }
         }
       } catch (error) {
         unlisteners.forEach((unlisten) => unlisten());
@@ -1808,6 +1925,8 @@ export const useAppStore = create<AppState>((set, get) => {
                 && !state.wallpapers.some((w) => w.wallpaperId === item.wallpaperId))));
           return scrubDeletedWallpaper(state, wallpaperId, mergeNewWallpapers(base, candidates));
         });
+        purgeQueuedUntrustedApplications(wallpaperId);
+        promoteQueuedUntrustedApplication();
         throw error;
       }
       // The backend scrubs the wallpaper out of every playlist (deleting playlists it
@@ -1825,6 +1944,8 @@ export const useAppStore = create<AppState>((set, get) => {
       playlistsSeq += 1;
       presetsSeq += 1;
       set((state) => scrubDeletedWallpaper(state, wallpaperId));
+      purgeQueuedUntrustedApplications(wallpaperId);
+      promoteQueuedUntrustedApplication();
     },
 
     setWallpaperFavorite: async (wallpaperId, favorite) => {
@@ -2108,6 +2229,8 @@ export const useAppStore = create<AppState>((set, get) => {
       applySeqByMonitor.set(monitorId, seq);
       if (source.kind === 'workshop') {
         let wallpaper = get().wallpapers.find((w) => w.wallpaperId === source.wallpaperId);
+        // Distinguishes a FAILED list fetch from a confirmed local miss below.
+        let libraryFetchFailed = false;
         if (!wallpaper) {
           // Local-list miss (stale/absent local mirror): fetch the wallpaper by id
           // from the backend list so the trust gate below still runs instead of
@@ -2120,20 +2243,36 @@ export const useAppStore = create<AppState>((set, get) => {
             if (fetched) {
               wallpaper = fetched;
               if (!deletedWallpaperTombstones.has(fetched.wallpaperId)) {
+                // A landed upsert: bump the landed epoch (like every other landing)
+                // so an in-flight loadAll snapshot predating it reads as stale.
+                liveWallpapersLandedSeq += 1;
                 set((state) => ({ wallpapers: upsertWallpaper(state.wallpapers, fetched) }));
               }
             }
-          } catch { /* still unknown locally: the backend probe below decides */ }
+          } catch { libraryFetchFailed = true; /* still unknown locally: the backend probe below decides */ }
         }
-        // Park this apply for the trust prompt — but never overwrite a prompt already
-        // occupying the slot: that apply is superseded (CancelledError, no toast) and
-        // only the apply that parked may clear/restore its own slot. Either way the
-        // parked path throws CancelledError so callers show no spurious error toast.
-        const parkUntrusted = (fingerprint: string): never => {
+        // Park this apply for the trust prompt, rechecking the apply seq first: a
+        // superseded apply must neither occupy nor queue the prompt slot. Occupied
+        // slot: SAME monitor — this newer intent replaces the parked one; DIFFERENT
+        // monitor — queue behind the occupant (replacing any queued entry for this
+        // monitor) and surface it when the slot frees if still latest. The parked
+        // path throws CancelledError so callers show no spurious error toast.
+        const parkUntrusted = (fingerprint: string, probeParked = false): never => {
+          if (applySeqByMonitor.get(monitorId) !== seq) throw new CancelledError();
+          if (deletedWallpaperTombstones.has(source.wallpaperId)) throw new CancelledError();
           const pending: PendingUntrustedApplication = {
             wallpaperId: source.wallpaperId, monitorId, source, fingerprint, expectedFingerprint: fingerprint,
+            applySeq: seq, ...(probeParked ? { probeParked: true } : {}),
           };
-          set((state) => (state.pendingUntrustedApplication ? {} : { pendingUntrustedApplication: pending }));
+          const occupant = get().pendingUntrustedApplication;
+          if (!occupant || occupant.monitorId === monitorId) {
+            set({ pendingUntrustedApplication: pending });
+          } else {
+            queuedUntrustedApplications = [
+              ...queuedUntrustedApplications.filter((q) => q.pending.monitorId !== monitorId),
+              { pending, seq },
+            ];
+          }
           throw new CancelledError();
         };
         // No alreadyHere bypass: a fingerprint change must re-enter the trust prompt
@@ -2169,7 +2308,10 @@ export const useAppStore = create<AppState>((set, get) => {
           // Still unknown after the backend fetch: probe backend-side. A readable
           // fingerprint means an Application executable the backend knows — run the
           // same trust gate on it. Without one, fall through to the normal apply so
-          // the backend surfaces its own (correct) error for unknown/non-app ids.
+          // the backend surfaces its own (correct) error for unknown/non-app ids —
+          // EXCEPT when the list fetch FAILED: then "no fingerprint" cannot
+          // distinguish a confirmed non-app from an Application whose fingerprint
+          // is unreadable, so abort like the known path instead of applying blind.
           let fingerprint: string | null = null;
           try {
             const current = await invoke<string>('application_fingerprint', { wallpaperId: source.wallpaperId });
@@ -2182,7 +2324,9 @@ export const useAppStore = create<AppState>((set, get) => {
             } catch {
               trusted = false;
             }
-            if (!trusted) parkUntrusted(fingerprint);
+            if (!trusted) parkUntrusted(fingerprint, true);
+          } else if (libraryFetchFailed) {
+            throw new Error(`Could not read the current executable fingerprint of “${source.wallpaperId}” before prompting to trust it; refusing to ask.`);
           }
         }
       }
@@ -2245,6 +2389,10 @@ export const useAppStore = create<AppState>((set, get) => {
           };
         });
       };
+      // Recheck the apply seq AFTER every library-fetch/trust await and BEFORE the
+      // backend apply: a newer apply for this display superseded this one meanwhile,
+      // and invoking now would overwrite the newer intent on the display.
+      if (applySeqByMonitor.get(monitorId) !== seq) throw new CancelledError();
       try {
         await invoke('monitor_apply_wallpaper', { monitorId, source });
       } catch (error) {
@@ -2296,6 +2444,9 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     savePreset: async (wallpaperId, presetName) => {
+      const seq = (presetSaveSeqByWallpaper.get(wallpaperId) ?? 0) + 1;
+      presetSaveSeqByWallpaper.set(wallpaperId, seq);
+      const tombstonesAtStart = new Set(deletedWallpaperTombstones);
       // The backend snapshots its stored values, so land every pending debounced write
       // for this wallpaper first or the preset would capture stale slider values.
       wallpaperWrites.flush(`prop:${wallpaperId}:`);
@@ -2305,16 +2456,28 @@ export const useAppStore = create<AppState>((set, get) => {
         wallpaperId,
         presetName,
       });
-      presetsSeq += 1;
-      set((state) => ({
-        presetsByWallpaper: {
-          ...state.presetsByWallpaper,
-          [wallpaperId]: [
-            ...(state.presetsByWallpaper[wallpaperId] ?? []).filter((p) => p.presetId !== preset.presetId),
-            preset,
-          ],
-        },
-      }));
+      // Delete-tombstone/seq guard like savePlaylist: a delete scrub during the
+      // invoke (or a newer save that already landed) must not be undone locally by
+      // resurrecting the preset. A newer save that failed without landing does not
+      // suppress this older success.
+      const supersededByLanded = (presetLandedSeqByWallpaper.get(wallpaperId) ?? 0) > seq;
+      // Tombstone added DURING the flight (the scrub-during-invoke case): a delete
+      // that predates this save already failed backend-side at the invoke.
+      const tombstonedDuringFlight = deletedWallpaperTombstones.has(wallpaperId)
+        && !tombstonesAtStart.has(wallpaperId);
+      if (!supersededByLanded && !tombstonedDuringFlight) {
+        presetLandedSeqByWallpaper.set(wallpaperId, seq);
+        presetsSeq += 1;
+        set((state) => ({
+          presetsByWallpaper: {
+            ...state.presetsByWallpaper,
+            [wallpaperId]: [
+              ...(state.presetsByWallpaper[wallpaperId] ?? []).filter((p) => p.presetId !== preset.presetId),
+              preset,
+            ],
+          },
+        }));
+      }
       return preset;
     },
 
@@ -2395,12 +2558,17 @@ export const useAppStore = create<AppState>((set, get) => {
       // a delete landing AFTER this save started re-tombstones it (see deletePlaylist).
       deletedPlaylistTombstones.delete(inputId);
       const saved = await invoke<Playlist>('playlist_save', { playlist });
-      // Per-playlist landing guard: a slow ack superseded by a newer save (or by a
-      // delete that landed while it flew) must not upsert its stale value back.
-      const superseded = playlistSaveSeqById.get(inputId) !== seq;
+      // Per-playlist landing guard: a slow ack superseded by a newer save that
+      // actually LANDED (or by a delete that landed while it flew) must not upsert
+      // its stale value back. A newer save that failed without landing does not
+      // suppress this older success — it may still land.
+      const superseded = (playlistLandedSeqById.get(inputId) ?? 0) > seq
+        || (saved.playlistId !== inputId && (playlistLandedSeqById.get(saved.playlistId) ?? 0) > seq);
       const tombstoned = deletedPlaylistTombstones.has(inputId)
         || deletedPlaylistTombstones.has(saved.playlistId);
       if (!superseded && !tombstoned) {
+        playlistLandedSeqById.set(inputId, seq);
+        if (saved.playlistId !== inputId) playlistLandedSeqById.set(saved.playlistId, seq);
         playlistsSeq += 1;
         // Re-insert at the backend (name) position: saving keeps the edited/selected playlist
         // in the list with its server-trimmed name and clamped interval.
@@ -2412,13 +2580,22 @@ export const useAppStore = create<AppState>((set, get) => {
     updateSettings: async (partial) => {
       const seq = ++settingsSeq;
       const startChangedSeq = settingsChangedSeq;
-      settingsInFlight++;
       const before = get().settings;
+      // Seed the last-confirmed value only when nothing is in flight (then the local
+      // value IS confirmed): a write starting behind another write's optimistic
+      // value must roll back to that confirmed value, never to the predecessor's
+      // still-unconfirmed optimistic one.
+      if (settingsInFlight === 0) confirmedSettings = before;
+      settingsInFlight++;
       // Show the change at once; the backend value replaces it when the write returns.
       if (before) set({ settings: { ...before, ...partial } });
       try {
         await invoke('settings_update', { settings: partial });
         const settings = await invoke<AppSettings>('settings_get');
+        // This read is backend-confirmed whichever write is latest (like favorites):
+        // a superseded success still advances the rollback target to what the
+        // backend actually holds, even though only the latest write may publish.
+        confirmedSettings = settings;
         // A newer write is still in flight and will publish the final state.
         if (seq === settingsSeq) {
           // Landed epoch bump at publish: a loadAll begun after this write started
@@ -2431,6 +2608,7 @@ export const useAppStore = create<AppState>((set, get) => {
         if (seq === settingsSeq) {
           try {
             const settings = await invoke<AppSettings>('settings_get');
+            confirmedSettings = settings;
             // Recheck AFTER the re-read resolves: a newer write that started while
             // this rollback read was in flight owns the settings now, and publishing
             // this stale rollback would overwrite its (newer) optimistic value.
@@ -2439,7 +2617,10 @@ export const useAppStore = create<AppState>((set, get) => {
               set({ settings });
             }
           } catch {
-            if (seq === settingsSeq && before) { settingsLandedSeq += 1; set({ settings: before }); } /* both calls failed: show the last known value */
+            // Both calls failed: publish the last CONFIRMED settings, not this
+            // write's (possibly unconfirmed) predecessor optimistic value.
+            const rollbackSettings = confirmedSettings ?? before;
+            if (seq === settingsSeq && rollbackSettings) { settingsLandedSeq += 1; set({ settings: rollbackSettings }); }
           }
         }
         throw error;
@@ -2452,29 +2633,50 @@ export const useAppStore = create<AppState>((set, get) => {
         // newer than the last published settings seq at consumption time. The
         // second comparison covers a last settler that STARTED after the queued
         // arrival (its start baseline already includes it) while its own read
-        // raced the broadcast and never published it. Skipped when a newer write
-        // or a newer changed event landed during the re-read — those publish fresher.
+        // raced the broadcast and never published it. The queue is NOT cleared
+        // before the re-read completes: if a write started (or a newer event
+        // arrived) during the re-read, the queued arrival stays queued for that
+        // write's settle / the newer event's landing to reconsume, instead of
+        // being dropped with the superseded re-read. Cleared only on publish, or
+        // when a newer published seq already covers it.
         if (settingsInFlight === 0 && queuedSettingsChangedSeq > 0
           && (queuedSettingsChangedSeq > startChangedSeq || queuedSettingsChangedSeq > publishedSettingsSeq)) {
           const consumedSeq = queuedSettingsChangedSeq;
           const consumedPayload = queuedSettingsPayload;
           const settingsSeqAtConsume = settingsSeq;
-          queuedSettingsChangedSeq = 0;
-          queuedSettingsPayload = null;
           const stillCurrent = () => settingsSeq === settingsSeqAtConsume && settingsChangedSeq === consumedSeq;
+          const clearIfOurs = () => {
+            if (queuedSettingsChangedSeq === consumedSeq) {
+              queuedSettingsChangedSeq = 0;
+              queuedSettingsPayload = null;
+            }
+          };
           try {
             const settings = await invoke<AppSettings>('settings_get');
             if (stillCurrent()) {
+              clearIfOurs();
               settingsLandedSeq += 1;
               publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
+              confirmedSettings = settings;
               set({ settings });
+            } else if (publishedSettingsSeq >= consumedSeq) {
+              // A newer landing/write already published past this arrival.
+              clearIfOurs();
             }
+            // Otherwise leave it queued: the write that started during the re-read
+            // reconsumes it from its own finally when it settles.
           } catch {
             if (stillCurrent() && consumedPayload) {
+              clearIfOurs();
               settingsLandedSeq += 1;
               publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
+              confirmedSettings = consumedPayload;
               set({ settings: consumedPayload });
+            } else if (publishedSettingsSeq >= consumedSeq) {
+              clearIfOurs();
             }
+            // Read failed and not superseded by a publish: keep the queue for the
+            // next settler to retry instead of losing the arrival.
           }
         }
       }

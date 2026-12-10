@@ -344,7 +344,8 @@ pub struct SceneRuntime {
     extra_diagnostics: DiagnosticsLog,
     script_stats: ScriptStats,
     /// Layer-exchange sequence (one per `step_scripts` /
-    /// `apply_user_properties` call) and the sequence `strike_layer_exchange`
+    /// `apply_user_properties` / `dispatch_cursor` call, and per load
+    /// exchange in `load`) and the sequence `strike_layer_exchange`
     /// last struck on: a strike re-issue that re-hangs on the very layer that
     /// just overran must not add a second overrun to the same frame.
     exchange_seq: u64,
@@ -535,7 +536,10 @@ impl SceneRuntime {
         }
         // `init` may also write `thisLayer`. A pull failure degrades only the
         // failing script (recorded disabled below), never the whole scene.
+        // Each load exchange bumps the sequence so its strike guard is
+        // independent of the step exchange's (see `strike_layer_exchange`).
         if !rt.registered_slots.is_empty() {
+            rt.exchange_seq = rt.exchange_seq.wrapping_add(1);
             rt.pull_layers_best_effort("init");
         }
         for (slot, mut value) in init_outputs {
@@ -580,6 +584,7 @@ impl SceneRuntime {
         // state, not the init-time snapshot — collect+push, then apply.
         if let Some(json) = &initial_props {
             if !rt.registered_slots.is_empty() && json != "{}" {
+                rt.exchange_seq = rt.exchange_seq.wrapping_add(1);
                 if let Err(err) = rt.push_layers() {
                     tracing::warn!(
                         "scene {scene_path}: pushing init outputs before \
@@ -595,6 +600,7 @@ impl SceneRuntime {
         }
         // Nothing plays in a wallpaper host without media integration: tell scripts so.
         if !rt.registered_slots.is_empty() {
+            rt.exchange_seq = rt.exchange_seq.wrapping_add(1);
             if let Err(err) = rt.engine.dispatch_media_idle() {
                 tracing::warn!("scene {scene_path}: media idle events: {err}");
             }
@@ -850,6 +856,13 @@ impl SceneRuntime {
                 if step_started.elapsed() >= truongpaper_scenescript::FRAME_BUDGET {
                     self.drop_disabled_slots(DisableContext::Frame);
                 } else {
+                    // Salvage this frame's `thisLayer` writes made before
+                    // the trap (partial-pull, like `pull_layers`' collect
+                    // trap) before striking/returning — the trap must not
+                    // silently drop the whole frame's script writes.
+                    // Overrun traps skip the salvage: re-reading there
+                    // would re-hang on the layer that just overran.
+                    self.partial_pull_layers();
                     self.strike_layer_exchange();
                 }
                 return Err(err);
@@ -1083,6 +1096,11 @@ impl SceneRuntime {
         if self.registered_slots.is_empty() {
             return Ok(());
         }
+        // One layer exchange per cursor dispatch (its push/dispatch/pull,
+        // plus any buffered redelivery): bump the sequence so a strike
+        // recorded by the frame step does not suppress this exchange's
+        // own strike (and vice versa).
+        self.exchange_seq = self.exchange_seq.wrapping_add(1);
         // Redeliver events buffered by an earlier sync failure first: the
         // push they failed on is retried here, and only a recovered sync
         // (strike already recorded inside `push_layers`) dispatches them,
@@ -1238,9 +1256,13 @@ impl SceneRuntime {
         // engine (tracked timer-active), or `wants_script_frames` would drop a sole
         // such slot and stop stepping — timers included — for good.
         self.drop_disabled_slots(DisableContext::ApplyUserProperties);
-        applied?;
+        // Pull + settle before surfacing any error: the handler may have
+        // written `thisLayer` fields before throwing, and the buffered
+        // push error surfaces only after the pull — returning on
+        // `applied?` first silently dropped both.
         let pull_result = self.pull_layers();
         self.settle_scripts();
+        applied?;
         push_result?;
         pull_result?;
         Ok(())
@@ -1436,6 +1458,23 @@ impl SceneRuntime {
         }
     }
 
+    /// Whether any *enabled* slot owns `name` (a `name/prop` prefix slot or
+    /// the identity slot itself). Disabled/failed slots are removed from
+    /// `registered_slots` at drop time, so membership is the enabled test.
+    /// The engine's collect/sync follow the same convention (enabled
+    /// prefix owner first, else identity owner; disabled owners skipped),
+    /// so a layer with no enabled owner has no script-side state to land:
+    /// pushes to it are accepted-and-synced host-side instead of failing
+    /// read-back forever (see `push_layers`).
+    fn layer_has_enabled_owner(&self, name: &str) -> bool {
+        self.registered_slots.iter().any(|slot| {
+            slot == name
+                || slot
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
     /// True when the graph layer behind `script_layers[i]` still matches `st` (no allocation).
     fn layer_matches(&self, i: usize, st: &LayerState) -> bool {
         let Some(l) = self.layer_idx[i].map(|li| &self.graph.layers[li]) else {
@@ -1502,6 +1541,15 @@ impl SceneRuntime {
                 .is_some_and(|st| st == s);
             if landed {
                 self.synced.insert(s.name.clone(), s.clone());
+            } else if !self.layer_has_enabled_owner(&s.name) {
+                // No enabled owner: the engine's collect/sync skip disabled
+                // owners (and ownerless layers have no script state), so
+                // this layer can never land script-side — failing it would
+                // retry (and error) on every push forever. Accept the
+                // graph state as synced instead: the layer is dirty no
+                // longer, and if the owner is re-enabled later its writes
+                // pull fresh.
+                self.synced.insert(s.name.clone(), s.clone());
             } else {
                 failed.push(s.name.clone());
             }
@@ -1509,6 +1557,12 @@ impl SceneRuntime {
         if failed.is_empty() {
             Ok(())
         } else {
+            // Enabled-owner failures (e.g. frozen/non-configurable
+            // `thisLayer` fields `__sync` caught per layer) must strike
+            // the owner through the read trigger so it disables at
+            // threshold — after which the layer takes the no-enabled-owner
+            // branch above — instead of bailing identically every push.
+            self.strike_layer_exchange();
             anyhow::bail!(
                 "scene {}: host sync of layer(s) {failed:?} failed (setField rejected)",
                 self.graph.scene_path
@@ -1553,6 +1607,14 @@ impl SceneRuntime {
         // resolution, outside this module).
         let mut struck = false;
         for (_, key) in &self.script_layers {
+            // Disabled-owner layers are skipped everywhere (collect
+            // semantics): reading them only re-traps on a tombstoned
+            // owner's `thisLayer`, wasting the recovery budget. The
+            // `layer_states()` fallback below still runs when nothing
+            // struck (the engine collect skips disabled owners itself).
+            if !self.layer_has_enabled_owner(key) {
+                continue;
+            }
             if self.engine.layer_state(key).is_err() {
                 struck = true;
                 break;
@@ -1564,32 +1626,40 @@ impl SceneRuntime {
         self.drop_disabled_slots(DisableContext::LayerExchange);
     }
 
+    /// Partial pull salvage: a collect/step trap loses the writes the
+    /// scripts made before the trapping layer in that throw. Re-read
+    /// per layer in registration order (enabled-owner layers only —
+    /// disabled owners are skipped everywhere, and reading one would
+    /// stop the salvage at its trap) up to the first trap and apply
+    /// those writes now, so script writes from this frame are not
+    /// dropped just because a later layer traps.
+    fn partial_pull_layers(&mut self) {
+        let mut partial: Vec<LayerState> = Vec::new();
+        for (_, key) in &self.script_layers {
+            if !self.layer_has_enabled_owner(key) {
+                continue;
+            }
+            match self.engine.layer_state(key) {
+                Ok(Some(state)) => {
+                    if self.synced.get(&state.name) != Some(&state) {
+                        partial.push(state);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        if !partial.is_empty() {
+            self.apply_pulled(partial);
+        }
+    }
+
     /// `thisLayer` write-back: applies layers whose script-side state changed since the last sync.
     fn pull_layers(&mut self) -> anyhow::Result<usize> {
         let changed = match self.engine.changed_layers() {
             Ok(changed) => changed,
             Err(err) => {
-                // Partial pull: collect processed (and snapshot-consumed)
-                // writes for the layers before the trapping one, then lost
-                // them when the whole call threw. Re-read per layer in
-                // registration order up to the first trap and apply those
-                // writes now, so script writes from this frame are not
-                // dropped just because a later layer traps.
-                let mut partial: Vec<LayerState> = Vec::new();
-                for (_, key) in &self.script_layers {
-                    match self.engine.layer_state(key) {
-                        Ok(Some(state)) => {
-                            if self.synced.get(&state.name) != Some(&state) {
-                                partial.push(state);
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(_) => break,
-                    }
-                }
-                if !partial.is_empty() {
-                    self.apply_pulled(partial);
-                }
+                self.partial_pull_layers();
                 self.strike_layer_exchange();
                 return Err(err);
             }
@@ -1658,15 +1728,17 @@ impl SceneRuntime {
             ) {
                 applied += 1;
             }
-            // Only write text back when this pull actually changed the text, or the
-            // layer this state belongs to is itself a text layer. Applying it for
-            // every pulled layer handed a picture layer's empty `text` to a
-            // same-named text layer (`find_text_layer` resolves by name), clearing
-            // e.g. a clock that shares its name with a picture.
+            // Only write text back when the layer this state resolved to
+            // (`find_layer`) is itself a text layer. A picture layer's
+            // `thisLayer.text` is script scratch state, not graph text:
+            // applying it (even when the scratch changed) handed it to a
+            // same-named text layer (`apply_layer_text` resolves by name
+            // via `find_text_layer`), overwriting e.g. a clock that
+            // shares its name with a picture.
             let layer_is_text = self.graph.find_layer(&s.name).is_some_and(|li| {
                 matches!(self.graph.layers[li].kind, SceneLayerKind::Text { .. })
             });
-            if layer_is_text || changed_props.contains(&ScriptProperty::Text) {
+            if layer_is_text {
                 self.graph.apply_layer_text(&s.name, &s.text);
             }
             match self.synced.get_mut(&s.name) {

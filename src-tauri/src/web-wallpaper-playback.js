@@ -70,6 +70,38 @@
     }
     return live;
   }
+  // Every AudioContext ever constructed (or observed through a node's
+  // `context`), WeakRef'd like masterContexts: the pause sweep suspends
+  // ALL tracked contexts, not only the destination-connected ones in
+  // `masterContexts` — a never-connected (or not-yet-connected) context
+  // left running advances its clock and starts sounding the moment the
+  // page connects it, mid-pause.
+  const allContexts = new Set();
+  function trackContext(context) {
+    if (!context) return;
+    for (const ref of [...allContexts]) {
+      const live = derefMasterContext(ref);
+      if (!live || live.state === 'closed') {
+        allContexts.delete(ref);
+        continue;
+      }
+      if (live === context) return;
+    }
+    allContexts.add(masterContextRef(context));
+  }
+  function liveAllContexts() {
+    const live = [];
+    for (const ref of [...allContexts]) {
+      const context = derefMasterContext(ref);
+      if (!context || context.state === 'closed') {
+        allContexts.delete(ref);
+        if (context) masterNodes.delete(context);
+        continue;
+      }
+      live.push(context);
+    }
+    return live;
+  }
   // Open shadow roots wired below, held strongly so `collectAnimations` can
   // walk their animations (a WeakSet cannot be iterated). Bounded by the
   // page's own shadow roots, and pruned (below) as soon as a root's host
@@ -195,8 +227,50 @@
       });
     }
   } catch {}
+  // `srcObject` assignment is the same resource reset through the other
+  // reflecting property: clear the deferred (page-intent) play with it.
+  try {
+    const srcObjectDesc = Object.getOwnPropertyDescriptor(media, 'srcObject');
+    if (srcObjectDesc && typeof srcObjectDesc.set === 'function' && srcObjectDesc.configurable) {
+      const nativeSrcObjectSet = srcObjectDesc.set;
+      Object.defineProperty(media, 'srcObject', {
+        ...srcObjectDesc,
+        set(value) {
+          if (paused) playingMedia.delete(this);
+          return nativeSrcObjectSet.call(this, value);
+        },
+      });
+    }
+  } catch {}
+  // Attribute-path resets (`setAttribute`/`removeAttribute` for src/
+  // srcObject bypass the IDL setters above): intercept them on the media
+  // prototype so a deferred play intent recorded for the old resource is
+  // cleared with the reset, not replayed onto the new one at thaw.
+  try {
+    if (typeof media.removeAttribute === 'function') {
+      const nativeRemoveAttribute = media.removeAttribute;
+      media.removeAttribute = function (name) {
+        const attr = String(name).toLowerCase();
+        if (paused && (attr === 'src' || attr === 'srcobject')) playingMedia.delete(this);
+        return nativeRemoveAttribute.call(this, name);
+      };
+    }
+    if (typeof media.setAttribute === 'function') {
+      const nativeSetAttribute = media.setAttribute;
+      media.setAttribute = function (name, value) {
+        const attr = String(name).toLowerCase();
+        if (paused && (attr === 'src' || attr === 'srcobject')) playingMedia.delete(this);
+        return nativeSetAttribute.call(this, name, value);
+      };
+    }
+  } catch {}
   media.play = function () {
     if (paused) {
+      // Deferred page-intent play: track the element first so its
+      // resource resets (`emptied` from load/src/srcObject/attribute
+      // changes, wired in `trackMedia`) clear this intent instead of
+      // the thaw replaying the new resource.
+      trackMedia(this);
       playingMedia.add(this);
       return Promise.resolve();
     }
@@ -210,6 +284,7 @@
     const { connect, disconnect } = AudioNode.prototype;
     AudioNode.prototype.connect = function (destination, ...ports) {
       const context = this.context;
+      trackContext(context);
       // Offline rendering is part of the wallpaper's own sound processing.
       if (typeof context.resume !== 'function' || 'startRendering' in context) {
         return connect.apply(this, arguments);
@@ -264,6 +339,7 @@
         // plain `Ctor` instances with the subclass silently dropped.
         if (!new.target) throw new TypeError("AudioContext constructor requires 'new'");
         const ctx = Reflect.construct(Ctor, args, new.target);
+        trackContext(ctx);
         if (paused && ctx.state === 'running') {
           addSuspendedContext(ctx);
           ctx.suspend().catch(() => {});
@@ -273,6 +349,23 @@
       wrapped.prototype = Ctor.prototype;
       window[name] = wrapped;
     } catch {}
+  }
+  // A page `ctx.resume()` while host-paused must not start the context
+  // sounding mid-pause: no-op (resolved) while paused — the host thaw
+  // resumes exactly the contexts it suspended (`suspendedContexts`).
+  // Wrapped per constructor prototype (the `webkit` prototype can be a
+  // distinct object); the marker keeps a double-install inert.
+  for (const name of ['AudioContext', 'webkitAudioContext']) {
+    const Ctor = window[name];
+    const proto = Ctor && Ctor.prototype;
+    if (!proto || typeof proto.resume !== 'function' || proto.resume.__truongpaperWrapped) continue;
+    const nativeResume = proto.resume;
+    const wrappedResume = function (...args) {
+      if (paused) return Promise.resolve();
+      return nativeResume.apply(this, args);
+    };
+    wrappedResume.__truongpaperWrapped = true;
+    try { proto.resume = wrappedResume; } catch {}
   }
   function syncMasterNodes() {
     for (const context of liveMasterContexts()) {
@@ -491,6 +584,12 @@
   // paused (the resume path replays via `runningAnimations`). The reveal
   // exemption matches the sweeps. Host resume calls `play()` only after
   // `paused` clears, so this never fights the thaw.
+  //
+  // Rate sync is sign-aware: the native start just applied its own sign
+  // (`reverse()` negates the rate; `play()` resumes the current direction,
+  // which may be backward), so overwrite only the magnitude with the host
+  // rate, preserving that sign — writing `+rate` unconditionally flipped
+  // every reversed animation back to forward play.
   if (typeof Animation !== 'undefined' && Animation.prototype) {
     for (const name of ['play', 'reverse']) {
       const nativeStart = Animation.prototype[name];
@@ -499,7 +598,13 @@
         const result = nativeStart.apply(this, args);
         if (this.id !== 'truongpaper-reveal') {
           if (rate !== 1) {
-            try { this.playbackRate = rate; } catch {}
+            try {
+              const nativeRate = this.playbackRate;
+              // `reverse()` on a zero rate lands at -1 natively; keep
+              // that direction instead of defaulting it forward.
+              const sign = nativeRate < 0 || (nativeRate === 0 && name === 'reverse') ? -1 : 1;
+              this.playbackRate = sign * rate;
+            } catch {}
           }
           if (paused && this.playState === 'running') {
             try { hostPauseAnimation(this); } catch {}
@@ -508,6 +613,28 @@
         return result;
       };
     }
+    // `new Animation(...)` autoplays without ever calling `play()`: wrap
+    // the constructor so an animation created while paused starts paused
+    // (and at the host rate), instead of running until the async
+    // `animationstart` sweep catches it. `new.target` is forwarded so
+    // subclasses keep their prototype, mirroring the AudioContext wrap.
+    const NativeAnimation = Animation;
+    const WrappedAnimation = function (...args) {
+      if (!new.target) throw new TypeError("Animation constructor requires 'new'");
+      const animation = Reflect.construct(NativeAnimation, args, new.target);
+      if (animation && animation.id !== 'truongpaper-reveal') {
+        if (rate !== 1) {
+          try { animation.playbackRate = rate; } catch {}
+        }
+        if (paused && animation.playState === 'running') {
+          try { hostPauseAnimation(animation); } catch {}
+        }
+      }
+      return animation;
+    };
+    WrappedAnimation.prototype = NativeAnimation.prototype;
+    try { Object.setPrototypeOf(WrappedAnimation, NativeAnimation); } catch {}
+    try { window.Animation = WrappedAnimation; } catch {}
   }
 
   // The media element a `play` event belongs to: inside a shadow tree `event.target`
@@ -585,47 +712,50 @@
     // each element's open shadow root as well; observing wired roots (above)
     // covers later insertions inside them.
     const scanForShadowRoots = (node) => {
-      const stack = [node];
+      // Queue dedupe: mark every node seen *on enqueue* (whether it was
+      // already scan-marked or not) in a per-scan set, so a subtree
+      // reachable through several queued ancestors is walked once per
+      // scan instead of re-pushing its whole descendant list from every
+      // ancestor (the old push-on-pop shape) — O(n) per scan, and the
+      // pruned-host rewire pre-check below still runs on the first visit
+      // to each node. Iterative stack throughout (no recursion).
+      const queued = new Set();
+      const stack = [];
+      const enqueue = (el) => {
+        if (!el || (typeof el !== 'object' && typeof el !== 'function')) return;
+        if (queued.has(el)) return;
+        queued.add(el);
+        stack.push(el);
+      };
+      enqueue(node);
       while (stack.length) {
         const cur = stack.pop();
-        if (!cur || (typeof cur !== 'object' && typeof cur !== 'function')) continue;
         // Shadow check before the scanned-skip: re-inserting a pruned subtree
         // deletes only its host's scan mark, so nested hosts below it are
         // still scan-marked; checking (and re-wiring) their shadow roots
         // first makes the re-insertion rewire the whole subtree. Already
         // wired roots are left alone (and not re-walked).
         try {
-          if (cur.shadowRoot && !wiredShadowRoots.has(cur.shadowRoot)) {
-            wireShadowRoot(cur.shadowRoot);
-            stack.push(cur.shadowRoot);
-          }
-        } catch {}
-        if (scannedNodes.has(cur)) {
-          // A shadow root keeps its scan mark even when nested hosts below
-          // it were pruned (their marks/ascent may not reach it): still
-          // descend into its elements — their shadow pre-checks above
-          // re-wire pruned roots — because the scanned-skip would otherwise
-          // strand a re-inserted subtree's inner roots unwired. The same
-          // applies to a scanned *element* ancestor: descend its light-DOM
-          // children too (the prune unmarks ancestors, but a re-inserted
-          // ancestor scanned here must still recheck pruned hosts below
-          // it rather than skipping the whole subtree at its mark).
-          try {
-            if (typeof cur.querySelectorAll === 'function') {
-              cur.querySelectorAll('*').forEach((el) => stack.push(el));
-            }
-          } catch {}
-          continue;
-        }
-        scannedNodes.add(cur);
-        try {
           if (cur.shadowRoot) {
-            wireShadowRoot(cur.shadowRoot);
-            stack.push(cur.shadowRoot);
+            if (!wiredShadowRoots.has(cur.shadowRoot)) wireShadowRoot(cur.shadowRoot);
+            // Descend into already-wired roots too: a pruned nested host
+            // below a still-wired root only rewires when the scan reaches
+            // it through this root's elements.
+            enqueue(cur.shadowRoot);
           }
         } catch {}
+        if (!scannedNodes.has(cur)) {
+          scannedNodes.add(cur);
+        }
+        // Descend regardless of the scan mark: a shadow root keeps its
+        // mark even when nested hosts below it were pruned, and a scanned
+        // element ancestor must still recheck pruned hosts below it
+        // rather than stranding a re-inserted subtree's inner roots —
+        // the dedupe above is what bounds the walk, not a skip.
         try {
-          if (typeof cur.querySelectorAll === 'function') cur.querySelectorAll('*').forEach((el) => stack.push(el));
+          if (typeof cur.querySelectorAll === 'function') {
+            cur.querySelectorAll('*').forEach((el) => enqueue(el));
+          }
         } catch {}
       }
     };
@@ -845,7 +975,10 @@
       pausedSincePerf = realPerfNow();
       pausedSinceDate = realDateNow();
       freezeTimers();
-      for (const context of liveMasterContexts()) {
+      // Suspend ALL tracked contexts, not only destination-connected
+      // ones (`liveMasterContexts`): an unconnected running context
+      // would keep advancing (and sound once connected) through the pause.
+      for (const context of liveAllContexts()) {
         if (context.state === 'running') {
           addSuspendedContext(context);
           context.suspend().catch(() => {});

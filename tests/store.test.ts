@@ -626,6 +626,14 @@ describe('store → invoke() contract', () => {
     // Establish a last-successful catalog to fall back to.
     await expect(useAppStore.getState().fetchPublicCatalog()).resolves.toEqual([{ slug: 'seed' }]);
     expect(useAppStore.getState().publicCatalog).toEqual([{ slug: 'seed' }]);
+    // Mutate the published catalog to a DISTINCT value between the seed
+    // success and the newer failure below: a failure path that merely
+    // leaves state untouched (no explicit restore) would keep this
+    // mutation, while the correct restore must overwrite it with the
+    // last successful catalog (seed) — so the assertion after the
+    // failure cannot pass by accident.
+    useAppStore.setState({ publicCatalog: [{ slug: 'mutated-between' } as never] });
+    expect(useAppStore.getState().publicCatalog).toEqual([{ slug: 'mutated-between' }]);
     // Overlapping fetches: older starts first, newer second.
     const older = useAppStore.getState().fetchPublicCatalog();
     const newer = useAppStore.getState().fetchPublicCatalog();
@@ -1266,6 +1274,66 @@ describe('error cards, diagnostics and downloads', () => {
     });
   });
 
+  it('a LIGHT refreshAll landing prunes diagnostics whose wallpaper left the landed list', async () => {
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never],
+      diagnosticsByWallpaper: {
+        'workshop:1': ['kept diagnostics'],
+        'workshop:gone': ['stale diagnostics'],
+      },
+    });
+    // The tray's light path fetches the same library list and must prune
+    // against it exactly like the full load above (a light landing that
+    // skipped the prune would leak the gone id's diagnostics forever).
+    await useAppStore.getState().refreshAll({ light: true });
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+    expect(useAppStore.getState().diagnosticsByWallpaper).toEqual({
+      'workshop:1': ['kept diagnostics'],
+    });
+  });
+
+  it('a light-load landing preserves diagnostics that ARRIVED during its flight (pre-existing and never-listed ids)', async () => {
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({
+      wallpapers: [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never],
+      diagnosticsByWallpaper: {
+        'workshop:1': ['kept diagnostics'],
+        'workshop:gone': ['stale at load start'],
+      },
+    });
+    // Gate the library list so the light load stays in flight while
+    // diagnostics events arrive.
+    let releaseList!: () => void;
+    const listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') {
+        await listGate;
+        return [{ wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} }];
+      }
+      return responses[cmd] ?? null;
+    });
+    const loading = useAppStore.getState().refreshAll({ light: true });
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'library_list_wallpapers')).toBe(true));
+    // During the flight: a FRESH diagnostics arrival for the pre-existing
+    // gone id (its arrival seq now postdates the load start — the
+    // `!diagnosticsAtLoadStart` branch alone cannot save this one), and
+    // one for a never-listed id.
+    const diagnostics = listeners.get('wallpaper://diagnostics')!;
+    diagnostics({ payload: { monitorId: 'M1', wallpaperId: 'workshop:gone', messages: ['arrived during flight'] } });
+    diagnostics({ payload: { monitorId: 'M1', wallpaperId: 'workshop:late', messages: ['never listed, arrived during flight'] } });
+    expect(useAppStore.getState().diagnosticsByWallpaper['workshop:gone']).toEqual(['arrived during flight']);
+    releaseList();
+    await loading;
+    // Both during-flight arrivals survive the landing prune even though
+    // neither id is in the landed list; only the at-start stale entry
+    // for a listed-surviving id is kept as-is, nothing else is pruned in.
+    expect(useAppStore.getState().diagnosticsByWallpaper).toEqual({
+      'workshop:1': ['kept diagnostics'],
+      'workshop:gone': ['arrived during flight'],
+      'workshop:late': ['never listed, arrived during flight'],
+    });
+  });
+
   it('skips download progress updates that do not change the whole percent', async () => {
     await useAppStore.getState().initAppListeners();
     const progress = listeners.get('steam-download://progress')!;
@@ -1364,11 +1432,19 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     useAppStore.setState({ wallpapers: [{ wallpaperId: 'workshop:1', isFavorite: false, userProperties: {}, adjustments: {} } as never] });
     let rejectFirst!: (error: Error) => void;
     const firstGate = new Promise<void>((_resolve, reject) => { rejectFirst = reject; });
+    // The SECOND invoke is gated too: without that gate it would settle
+    // immediately after the first failure and re-mark true, masking a
+    // stale rollback. Gating it lets the intermediate state (after the
+    // first settles, before the second does) pin the isLatestToggle
+    // guard on the failure path.
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
     const favoriteArgs: boolean[] = [];
     invokeMock.mockImplementation(async (cmd: string, args?: { favorite?: boolean }) => {
       if (cmd === 'library_set_favorite') {
         favoriteArgs.push(args?.favorite ?? false);
         if (favoriteArgs.length === 1) await firstGate;
+        if (favoriteArgs.length === 2) await secondGate;
         return null;
       }
       return responses[cmd] ?? null;
@@ -1382,9 +1458,15 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     expect(useAppStore.getState().wallpapers[0].isFavorite).toBe(true);
     expect(favoriteArgs).toEqual([true]);
     // The older call fails: it is superseded, so its rollback must not mark
-    // over the newer toggle; the newer invoke then fires and succeeds.
+    // over the newer toggle; the newer invoke then fires (and is gated).
     rejectFirst(new Error('older favorite failed'));
     await expect(first).rejects.toThrow('older favorite failed');
+    await vi.waitFor(() => expect(favoriteArgs).toEqual([true, true]));
+    // INTERMEDIATE state, second toggle still in flight: a stale rollback
+    // (guard deleted) would have marked the last confirmed value (false)
+    // over the newer toggle's optimistic true by now.
+    expect(useAppStore.getState().wallpapers[0].isFavorite).toBe(true);
+    releaseSecond();
     await second;
     expect(favoriteArgs).toEqual([true, true]);
     expect(useAppStore.getState().wallpapers[0].isFavorite).toBe(true);
@@ -1394,11 +1476,18 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     useAppStore.setState({ wallpapers: [{ wallpaperId: 'workshop:1', isFavorite: false, userProperties: {}, adjustments: {} } as never] });
     let releaseFirst!: () => void;
     const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    // Gate the SECOND invoke as well (mirror of the failure pin above):
+    // ungated, it would settle right behind the first success and commit
+    // `false` last, masking a stale success re-mark. Gated, the
+    // intermediate state after the first success pins the guard.
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { releaseSecond = resolve; });
     const favoriteArgs: boolean[] = [];
     invokeMock.mockImplementation(async (cmd: string, args?: { favorite?: boolean }) => {
       if (cmd === 'library_set_favorite') {
         favoriteArgs.push(args?.favorite ?? false);
         if (favoriteArgs.length === 1) await firstGate;
+        if (favoriteArgs.length === 2) await secondGate;
         return null;
       }
       return responses[cmd] ?? null;
@@ -1411,9 +1500,15 @@ describe('new contracts: favorites, playlists, backup, offline retry', () => {
     expect(useAppStore.getState().wallpapers[0].isFavorite).toBe(false);
     expect(favoriteArgs).toEqual([true]);
     // The older success lands now: it must not re-apply its stale `true`;
-    // the newer invoke then fires and commits `false` last.
+    // the newer invoke then fires (and is gated in flight).
     releaseFirst();
     await first;
+    await vi.waitFor(() => expect(favoriteArgs).toEqual([true, false]));
+    // INTERMEDIATE state, second toggle still in flight: a stale success
+    // (guard deleted) would have re-applied `true` over the newer toggle's
+    // optimistic `false` by now.
+    expect(useAppStore.getState().wallpapers[0].isFavorite).toBe(false);
+    releaseSecond();
     await second;
     expect(favoriteArgs).toEqual([true, false]);
     expect(useAppStore.getState().wallpapers[0].isFavorite).toBe(false);

@@ -107,6 +107,18 @@ fn fold_supplement_char(c: char) -> Option<char> {
         (0x1D7E2, 0x1D7EB, '0'),
         (0x1D7EC, 0x1D7F5, '0'),
         (0x1D7F6, 0x1D7FF, '0'),
+        // Enclosed-supplement single-char forms, mirroring the shared
+        // fold: parenthesized capitals (parens dropped) and the
+        // tortoise-shell/circled S/C/R + dingbat digit zeros. The
+        // multi-char digit-stop/comma forms U+1F100–U+1F10A are NOT
+        // listed here: a single-char supplement would pre-empt the
+        // shared fold's "0."/"N," expansions, so they delegate.
+        (0x1F110, 0x1F129, 'A'),
+        (0x1F10B, 0x1F10B, '0'),
+        (0x1F10C, 0x1F10C, '0'),
+        (0x1F12A, 0x1F12A, 'S'),
+        (0x1F12B, 0x1F12B, 'C'),
+        (0x1F12C, 0x1F12C, 'R'),
         (0x1F130, 0x1F149, 'A'),
         (0x1F150, 0x1F169, 'A'),
         (0x1F170, 0x1F189, 'A'),
@@ -492,7 +504,14 @@ fn project_path_segments(project_file: &str) -> Option<Vec<&str>> {
             "" | "." => continue,
             ".." => return None,
             s => {
-                let folded = compat_fold_str(s);
+                // Traversal must use the shared fold's semantics: U+2025
+                // expands to `..` there (a lone `‥` segment is a parent
+                // hop), while the reserved-name supplement in
+                // `compat_fold_str` deliberately folds it to a single `.`
+                // for `__video_host__‥html` matching. Expand it to `..`
+                // BEFORE the supplement so the check below sees it.
+                let expanded = s.replace('\u{2025}', "..");
+                let folded = compat_fold_str(&expanded);
                 // NUL (mirroring `sanitize_virtual_path`): embedded NUL can
                 // never appear in a real entry name and truncates at C APIs.
                 if folded == ".."

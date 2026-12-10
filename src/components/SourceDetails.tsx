@@ -182,39 +182,107 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const [nextPending, setNextPending] = useState(false);
   const nextPendingRef = useRef(false);
   // Shared busy registry (Playlists view save/import/delete): subscribing
-  // disables this panel's Delete while any of them is in flight.
+  // disables this panel's editor/Save/Undo/Delete while any of them is in
+  // flight.
   const playlistsBusy = usePlaylistsBusy();
   const sharedBusy = playlistsBusy.savingDraft || playlistsBusy.importingPlaylists || playlistsBusy.deletingPlaylist;
-  // Save focus recovery: saving disables the focused Save button (focus →
-  // <body>); on settle, return focus to it (failure: still dirty/enabled) or
-  // to the editor's name field (success: Save stays disabled, not dirty).
+  const panelDisabled = saving || deleting || sharedBusy;
+  const panelDisabledRef = useRef(panelDisabled);
+  panelDisabledRef.current = panelDisabled;
+  // Focus recovery for controls that disabling drops to <body> (Save, Next,
+  // Delete, and any editor field): on settle, return focus to the control
+  // that had it (failure: still enabled) or to the editor's name field.
+  // Specific-control effects are declared before the generic panel one so
+  // they claim their focus first. panelHadFocus also covers WKWebView,
+  // where a mouse click on Save does not focus it — focus sits inside the
+  // panel (e.g. the name input the editor disables while saving).
   const rootRef = useRef<HTMLDivElement>(null);
   const saveBtnRef = useRef<HTMLButtonElement>(null);
   const saveHadFocusRef = useRef(false);
-  const savingRenderRef = useRef(false);
-  savingRenderRef.current = saving;
-  const prevSavingRef = useRef(false);
+  const nextBtnRef = useRef<HTMLButtonElement>(null);
+  const nextHadFocusRef = useRef(false);
+  const nextDisabledRenderRef = useRef(false);
+  nextDisabledRenderRef.current = nextPending || panelDisabled;
+  const deleteBtnRef = useRef<HTMLButtonElement>(null);
+  const deleteHadFocusRef = useRef(false);
+  const undoHadFocusRef = useRef(false);
+  const panelHadFocusRef = useRef(false);
+  const focusNameInput = () => {
+    rootRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)')?.focus();
+  };
+  const prevNextDisabledRef = useRef(false);
   useEffect(() => {
-    const wasSaving = prevSavingRef.current;
-    prevSavingRef.current = saving;
-    if (!wasSaving || saving || !saveHadFocusRef.current) return;
-    saveHadFocusRef.current = false;
+    const disabledNow = nextPending || panelDisabled;
+    const wasDisabled = prevNextDisabledRef.current;
+    prevNextDisabledRef.current = disabledNow;
+    if (!wasDisabled || disabledNow || !nextHadFocusRef.current) return;
+    nextHadFocusRef.current = false;
     if (document.activeElement !== document.body) return;
-    const btn = saveBtnRef.current;
+    const btn = nextBtnRef.current;
     if (btn && !btn.disabled) btn.focus();
-    else rootRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)')?.focus();
-  }, [saving]);
+    else focusNameInput();
+  }, [nextPending, panelDisabled]);
+  const prevDeleteDisabledRef = useRef(false);
+  useEffect(() => {
+    const wasDisabled = prevDeleteDisabledRef.current;
+    prevDeleteDisabledRef.current = panelDisabled;
+    if (!wasDisabled || panelDisabled || !deleteHadFocusRef.current) return;
+    deleteHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const btn = deleteBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else focusNameInput();
+  }, [panelDisabled]);
+  const prevPanelDisabledRef = useRef(false);
+  useEffect(() => {
+    const wasDisabled = prevPanelDisabledRef.current;
+    prevPanelDisabledRef.current = panelDisabled;
+    if (!wasDisabled || panelDisabled) return;
+    const hadSave = saveHadFocusRef.current;
+    const hadPanel = panelHadFocusRef.current;
+    saveHadFocusRef.current = false;
+    panelHadFocusRef.current = false;
+    if ((!hadSave && !hadPanel) || document.activeElement !== document.body) return;
+    if (hadSave) {
+      const btn = saveBtnRef.current;
+      if (btn && !btn.disabled) { btn.focus(); return; }
+    }
+    focusNameInput();
+  }, [panelDisabled]);
   const playlistRef = useRef(playlist);
   playlistRef.current = playlist;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   // The playlist id the deferred reset belongs to: a bare boolean would pair
   // a reset captured for one playlist with settling for another.
   const pendingResetRef = useRef<string | null>(null);
+  const lastPlaylistJsonRef = useRef(JSON.stringify(playlist));
+  const lastPlaylistRef = useRef(playlist);
   // A different playlist, or a save from elsewhere, resets the form — but never while a
   // save is in flight: the store publishing the saved copy mid-flight would discard
   // edits made after the save started. Suppressing the reset outright would lose that
-  // publish entirely, so it is deferred and applied once the save settles.
+  // publish entirely, so it is deferred and applied once the save settles. The reset
+  // is keyed on playlist CONTENT (JSON), not object identity: a recreated but equal
+  // playlist object must not discard a dirty draft. A genuine same-playlist change
+  // while dirty preserves the draft and warns instead of silently discarding it.
   useEffect(() => {
+    const json = JSON.stringify(playlist);
+    if (json === lastPlaylistJsonRef.current) return;
+    const prevPlaylist = lastPlaylistRef.current;
+    const prevJson = lastPlaylistJsonRef.current;
+    lastPlaylistJsonRef.current = json;
+    lastPlaylistRef.current = playlist;
     if (savingRef.current) { pendingResetRef.current = playlist.playlistId; return; }
+    const currentDraft = draftRef.current;
+    const dirtyVsPrev = JSON.stringify(currentDraft) !== prevJson;
+    const samePlaylist = prevPlaylist.playlistId === playlist.playlistId && currentDraft.playlistId === playlist.playlistId;
+    if (samePlaylist && dirtyVsPrev) {
+      toast.error(new Error('This playlist was changed elsewhere. Your unsaved edits are kept — compare before saving, or use Undo changes to discard them.'), 'Playlist changed elsewhere');
+      return;
+    }
+    if (dirtyVsPrev) {
+      toast.error(new Error(`Your unsaved edits to “${currentDraft.name}” were discarded because a different playlist is now shown.`), 'Playlist changed');
+    }
     pendingResetRef.current = null;
     setDraft(playlist);
   }, [playlist]);
@@ -302,11 +370,22 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   };
 
   return (
-    <div className="source-settings" ref={rootRef}>
+    <div className="source-settings" ref={rootRef}
+      onFocusCapture={() => { panelHadFocusRef.current = true; }}
+      onBlurCapture={(event) => {
+        if (panelDisabledRef.current) return;
+        const next = event.relatedTarget as Node | null;
+        if (!(next instanceof Node && rootRef.current?.contains(next))) panelHadFocusRef.current = false;
+      }}>
       {playingHere && monitorId && (
-        <button type="button" className="button" disabled={nextPending} aria-busy={nextPending}
+        <button type="button" ref={nextBtnRef} className="button" disabled={nextPending || saving || deleting || sharedBusy} aria-busy={nextPending}
+          onFocus={() => { nextHadFocusRef.current = true; }}
+          onBlur={(event) => {
+            if (nextDisabledRenderRef.current) return;
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) nextHadFocusRef.current = false;
+          }}
           onClick={() => {
-            if (nextPendingRef.current) return;
+            if (nextPendingRef.current || savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
             nextPendingRef.current = true;
             setNextPending(true);
             playbackNext(monitorId)
@@ -316,22 +395,43 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
           Next in playlist<SkipForward size={14} />
         </button>
       )}
-      <PlaylistEditor value={draft} onChange={setDraft} compact disabled={saving || deleting} />
+      <PlaylistEditor value={draft} onChange={setDraft} compact disabled={saving || deleting || sharedBusy} />
       <div className="inspector-buttons">
-        <button type="button" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || !playlistIsValid(draft)}
+        <button type="button" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || sharedBusy || !playlistIsValid(draft)}
           onFocus={() => { saveHadFocusRef.current = true; }}
           onBlur={(event) => {
-            if (savingRenderRef.current) return;
+            if (panelDisabledRef.current) return;
             if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) saveHadFocusRef.current = false;
           }}
           onClick={() => void save()}>
           {saving ? 'Saving…' : 'Save changes'}
         </button>
-        {dirty && <button type="button" className="button" disabled={saving || deleting} onClick={() => setDraft(playlist)}>Undo changes</button>}
+        {dirty && <button type="button" className="button" disabled={saving || deleting || sharedBusy}
+          onFocus={() => { undoHadFocusRef.current = true; }}
+          onBlur={(event) => {
+            if (panelDisabledRef.current) return;
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) undoHadFocusRef.current = false;
+          }}
+          onClick={(event) => {
+            const hadUndoFocus = undoHadFocusRef.current || document.activeElement === event.currentTarget;
+            undoHadFocusRef.current = false;
+            setDraft(playlist);
+            // Undo unmounts itself (no longer dirty): land focus on the
+            // editor's name field instead of <body>.
+            if (hadUndoFocus) requestAnimationFrame(() => {
+              if (document.activeElement === document.body) focusNameInput();
+            });
+          }}>Undo changes</button>}
       </div>
       <button type="button" className="button" onClick={onMore}>All playlists…</button>
       <div className="inspector-danger">
-        <button type="button" className="button button-danger-quiet" disabled={saving || deleting || sharedBusy} onClick={() => void remove()}>
+        <button type="button" className="button button-danger-quiet" ref={deleteBtnRef} disabled={saving || deleting || sharedBusy}
+          onFocus={() => { deleteHadFocusRef.current = true; }}
+          onBlur={(event) => {
+            if (panelDisabledRef.current) return;
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) deleteHadFocusRef.current = false;
+          }}
+          onClick={() => void remove()}>
           <Trash2 size={14} /> Delete playlist…
         </button>
       </div>

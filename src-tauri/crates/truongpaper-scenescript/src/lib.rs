@@ -71,6 +71,10 @@ pub const SCENESCRIPT_BOOTSTRAP_JS: &str = r#"
     // identifier to a fake object and redirect every host snippet that resolves
     // state (`__curSlot`, `__makeVec`, …) through it.
     Object.defineProperty(globalThis, 'globalThis', { value: globalThis, writable: false, configurable: false, enumerable: false });
+    // Outer-scope host token capture (read-only here; the timers IIFE below
+    // re-reads and deletes the temporary global): token-guarded accessors
+    // defined in THIS scope (e.g. the `__parents` holder) compare vs it.
+    const __tkOuter = globalThis.__hostTokenTmp;
     // Captured intrinsics (function references, taken before any script runs):
     // bootstrap helpers below use ONLY these closure-private references, never the
     // script-replaceable bare globals (`Math`/`Number`/`String`/`Object`/`Array`),
@@ -582,10 +586,17 @@ globalThis.__WEColor = {
         // The owning script is blamed (and disabled) when its timer overruns the frame budget.
         // Attribution: the running slot if any; else the drain stamp a
         // stamped continuation recorded (timers created in drained
-        // continuations blame their stamped creator); else neutral
-        // (`undefined`) — an unstamped await-resume job creating a timer
-        // must never blame the last-running slot instead.
-        __mapSet(timers, id, { fn, delay, repeat, due: engineRuntimeNow() + delay, slot: curSlot !== undefined ? curSlot : drainStamp });
+        // continuations blame their stamped creator); else the
+        // creator-creation context tracked via `lastSlot` — an async
+        // function's entry wrapper stamps its creator into `lastSlot`
+        // (`setCurSlot` updates it) and the internal await-resume job
+        // that later creates the timer runs with no current slot, so
+        // the tracked last-running slot is the creation context the
+        // strike lands on. `fallbackSlot` keeps that context separately
+        // for the truly unstamped residue (no slot had ever run).
+        const creationSlot = curSlot !== undefined ? curSlot : drainStamp;
+        const slot = creationSlot !== undefined ? creationSlot : lastSlot;
+        __mapSet(timers, id, { fn, delay, repeat, due: engineRuntimeNow() + delay, slot, fallbackSlot: lastSlot });
         return id;
     };
     // Like Wallpaper Engine, the returned handle is a function that cancels the timer.
@@ -603,6 +614,17 @@ globalThis.__WEColor = {
         const now = engineRuntimeNow();
         for (const [id, t] of __reflectApply(__MapProtoEntries, timers, [])) {
             if (!__mapHas(timers, id) || t.due > now) continue;
+            // Truly unstamped timers (no creator could be recorded at
+            // creation): drop them at their first due fire and strike
+            // the creation-context fallback slot instead of firing
+            // unattributed (a hang inside would be swallowed with no
+            // slot to blame) or leaking them unfired forever.
+            if (t.slot === undefined) {
+                __mapDelete(timers, id);
+                const strike = t.fallbackSlot !== undefined ? t.fallbackSlot : lastSlot;
+                if (strike !== undefined && !__arrIncludes(slow, strike)) slow.push(strike);
+                continue;
+            }
             // The script that set it was disabled for hanging or being slow: its timers stop
             // too. (A script disabled for throwing keeps them: they may still drive its layer.)
             if (t.slot !== undefined && __setHas(timersOff, t.slot)) { __mapDelete(timers, id); continue; }
@@ -719,6 +741,23 @@ globalThis.__animStub = function () {
     return a;
 };
 globalThis.__parents = {};
+// Closure-authoritative parents holder: `__setHierarchy` may replace a
+// poisoned (Proxy/frozen) `__parents` object wholesale — the global
+// binding is locked at bootstrap lockdown, so host readers use this
+// captured reference (updated on swap) instead of the global lookup.
+// The runtime IIFE cannot see this closure, so it reaches the holder
+// through these token-guarded accessors (wrong-token calls are no-ops).
+let __parentsObj = globalThis.__parents;
+__ObjectDefineProperty(globalThis, '__parentsHolder', {
+    value: (tk) => (tk === __tkOuter ? __parentsObj : undefined),
+    writable: false, configurable: false, enumerable: false,
+});
+__ObjectDefineProperty(globalThis, '__setParentsHolder', {
+    value: (tk, obj) => {
+        if (tk === __tkOuter && obj && (typeof obj === 'object' || typeof obj === 'function')) __parentsObj = obj;
+    },
+    writable: false, configurable: false, enumerable: false,
+});
 // 4x4 matrix, column-major like the engine's (`m[12..14]` is the translation).
 globalThis.Mat4 = class Mat4 {
     constructor(m) { this.m = m ? __ArrayFrom(m) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
@@ -770,7 +809,7 @@ globalThis.__layerStubs = function () {
             // Descriptor-safe registry reads (see `__ownData` above): no
             // live getters on `__layers`/`__parents` entries.
             const layers = __ownData(globalThis, '__layers');
-            const parents = __ownData(globalThis, '__parents');
+            const parents = __parentsObj;
             let m = globalThis.__localMatrix(this), cur = __ownData(parents, __ownData(this, 'name')), hops = 0;
             while (cur !== undefined && __ownData(layers, cur) !== undefined && hops++ < 256) {
                 m = globalThis.__localMatrix(__ownData(layers, cur)).multiply(m);
@@ -780,7 +819,7 @@ globalThis.__layerStubs = function () {
         },
         getVideoTexture() { return this.__video || (this.__video = globalThis.__videoStub()); },
         getParent() {
-            const parents = __ownData(globalThis, '__parents');
+            const parents = __parentsObj;
             const layers = __ownData(globalThis, '__layers');
             const p = __ownData(parents, __ownData(this, 'name'));
             if (p === undefined) return null;
@@ -789,7 +828,7 @@ globalThis.__layerStubs = function () {
         },
         getChildren() {
             const me = __ownData(this, 'name');
-            const parents = __ownData(globalThis, '__parents');
+            const parents = __parentsObj;
             const layers = __ownData(globalThis, '__layers');
             const out = [];
             for (const k of __ownNames(parents)) {
@@ -994,24 +1033,63 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         writable: false, configurable: false, enumerable: false,
     });
     __objDefineProperty(g, '__mergeUserProps', {
-        value: (tk, props) => {
+        value: (tk, props, installer) => {
             if (tk !== __tk) return false;
             // Owner attribution BEFORE any defineProperty write: the target
             // may be a script-replaced Proxy/accessor holder whose trap
-            // runs script code — it must execute attributed to the applying
-            // slot (stamped timers/continuations and interrupt blame), never
-            // unattributed. A trap failure still returns false and the
-            // caller strikes the installer (the applying slot).
-            const attrOwner = g.__lastSlot;
+            // runs script code — it must execute attributed to the INSTALLER
+            // slot (passed explicitly by the Rust caller, which snapshots
+            // it before the call) rather than whoever happens to be
+            // last-running when the merge runs. A trap failure that the
+            // holder replacement below cannot heal still returns false and
+            // the caller strikes the installer.
+            const attrOwner = (typeof installer === 'string' && installer !== '') ? installer : g.__lastSlot;
             if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
             try {
+                const propKeys = __objKeys(props);
                 let target = own(engineObj, 'userProperties');
-                if (!target || (typeof target !== 'object' && typeof target !== 'function')) {
+                let ok = !!target && (typeof target === 'object' || typeof target === 'function');
+                if (!ok) {
                     target = {};
-                    __objDefineProperty(engineObj, 'userProperties', { value: target, writable: true, configurable: true, enumerable: true });
+                    try {
+                        __objDefineProperty(engineObj, 'userProperties', { value: target, writable: true, configurable: true, enumerable: true });
+                        ok = true;
+                    } catch { ok = false; }
                 }
-                for (const k of __objKeys(props)) {
-                    __objDefineProperty(target, k, { value: props[k], writable: true, configurable: true, enumerable: true });
+                if (ok) {
+                    for (const k of propKeys) {
+                        try {
+                            __objDefineProperty(target, k, { value: props[k], writable: true, configurable: true, enumerable: true });
+                        } catch { ok = false; break; }
+                    }
+                }
+                if (ok) return true;
+                // Poisoned holder (script-replaced Proxy, frozen object,
+                // wedged accessor): replace it wholesale like
+                // `setPrimitiveField` — build a fresh holder copying the
+                // old one's own descriptors (skipping the wedged target
+                // keys being merged and any descriptor that will not
+                // re-create), write the merged props onto it, and swap
+                // it in as `engine.userProperties` (falling back to the
+                // primitive-field engine-holder replacement when the
+                // engine object itself is wedged).
+                const fresh = __objCreate(__objGetPrototypeOf(target) ?? null);
+                for (const k of [...__objGetOwnPropertyNames(target), ...__objGetOwnPropertySymbols(target)]) {
+                    if (__arrIncludes(propKeys, k)) continue;
+                    const d = __objGetOwnPropertyDescriptor(target, k);
+                    if (!d) continue;
+                    try {
+                        if (d.configurable) __objDefineProperty(fresh, k, d);
+                        else if ('value' in d) __objDefineProperty(fresh, k, { value: d.value, writable: true, configurable: true, enumerable: d.enumerable });
+                    } catch {}
+                }
+                for (const k of propKeys) {
+                    __objDefineProperty(fresh, k, { value: props[k], writable: true, configurable: true, enumerable: true });
+                }
+                try {
+                    __objDefineProperty(engineObj, 'userProperties', { value: fresh, writable: true, configurable: true, enumerable: true });
+                } catch {
+                    setPrimitiveField('engine', engineObj, 'userProperties', fresh);
                 }
                 return true;
             } catch { return false; }
@@ -1094,12 +1172,27 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         for (let j = 0; j < 16; j++) a[j] = nums[b + j];
         return a;
     };
+    // Restores the last-RUNNING slot (`__lastSlot`) captured before an
+    // owner-candidate scan: the scan attributes each candidate in turn
+    // (`setCurSlot` also updates `__lastSlot`), so without this restore an
+    // ownerless layer read would blame the LAST REGISTERED candidate the
+    // scan touched instead of the slot that actually ran last.
+    const restoreLastSlot = (prevLast) => {
+        if (prevLast !== undefined) {
+            g.__setCurSlot(__tk, prevLast);
+        } else {
+            const clr = own(g, '__clearLastSlot');
+            if (typeof clr === 'function') clr(__tk);
+            else g.__setCurSlot(__tk, undefined);
+        }
+    };
     // Appends every layer whose state differs from the last exchanged one. `keys` is
     // Rust's registered-slot snapshot: a layer's owning slot (by `thisLayer` identity,
     // else the `<layer>/…` slot-key prefix) is made current before the layer is read,
     // so a hanging getter/Proxy trap during `own()` blames the owner, not nobody.
     const collect = (nums, strs, keys) => {
         const owners = new __Map();
+        const prevLastCollect = g.__lastSlot;
         for (const sk of keys || []) {
             // Attribute to the CANDIDATE owner before any descriptor read on its
             // slot object, so a trap there blames this slot (never a previous one).
@@ -1108,7 +1201,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             const tl = slot ? own(slot, 'thisLayer') : undefined;
             if (tl && (typeof tl === 'object' || typeof tl === 'function')) __mapSet(owners, tl, sk);
         }
-        g.__setCurSlot(__tk, undefined);
+        restoreLastSlot(prevLastCollect);
         for (const k of __objKeys(g.__layers)) {
             // Descriptor-safe fetch: never invoke a getter installed on `__layers`.
             let desc = __objGetOwnPropertyDescriptor(g.__layers, k);
@@ -1263,6 +1356,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // there must not absorb blame or redirect attribution.
         const owners = new __Map();
         const slotKeys = keys || [];
+        const prevLastSync = g.__lastSlot;
         for (const sk of slotKeys) {
             // Candidate-owner attribution BEFORE descriptor reads (see `collect`).
             g.__setCurSlot(__tk, sk);
@@ -1270,7 +1364,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             const tl = slot ? own(slot, 'thisLayer') : undefined;
             if (tl && (typeof tl === 'object' || typeof tl === 'function')) __mapSet(owners, tl, sk);
         }
-        g.__setCurSlot(__tk, undefined);
+        restoreLastSlot(prevLastSync);
+        // Per-layer setField failures are collected here and returned so
+        // the Rust caller can strike the attributed owner — never
+        // swallowed silently (only the log line remains for context).
+        const struck = [];
         for (let i = 0, n = strs.length / 2; i < n; i++) {
             const name = strs[2 * i];
             __setAdd(hostLayerNames, name);
@@ -1288,8 +1386,19 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             }
             const l = desc.value;
             if (!l || (typeof l !== 'object' && typeof l !== 'function')) continue;
-            const prefixOwner = slotKeys.find((sk) => __strStartsWith(sk, name + '/') && !__setHas(disabledSet, sk));
-            const owner = __mapGet(owners, l) ?? prefixOwner;
+            // Owner preference aligned with `collect` exactly: the first
+            // ENABLED `<layer>/…` prefix slot wins, else the thisLayer
+            // identity owner when enabled; when every owner is tombstoned
+            // the layer is skipped untouched (never synced into a disabled
+            // owner's object, never blamed on the last-running slot).
+            const prefixOwners = slotKeys.filter((sk) => __strStartsWith(sk, name + '/'));
+            const identityOwner = __mapGet(owners, l);
+            const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
+            const activeOwner = enabledPrefix
+                ?? (identityOwner !== undefined && !__setHas(disabledSet, identityOwner) ? identityOwner : undefined);
+            const anyOwner = prefixOwners[0] ?? identityOwner;
+            if (anyOwner !== undefined && activeOwner === undefined) continue;
+            const owner = activeOwner;
             const attrOwner = owner !== undefined ? owner : g.__lastSlot;
             if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
             try {
@@ -1305,10 +1414,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 remember(name, l);
             } catch (err) {
                 __log('error', `[host] sync of layer ${name} failed: ${safeStr(err)}`);
+                if (attrOwner !== undefined && !__arrIncludes(struck, attrOwner)) struck.push(attrOwner);
             } finally {
                 if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
             }
         }
+        return struck;
     };
     // Creates layer objects from packed states.
     g.__register = function (tk, nums, strs) {
@@ -1569,13 +1680,17 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // identity, attributing candidate slots before any descriptor read on them.
     const resolveLayerOwner = (key, l, keys) => {
         let identityOwner = undefined;
+        const prevLastResolve = g.__lastSlot;
         for (const sk of keys || []) {
             g.__setCurSlot(__tk, sk);
             const slot = getSlot(sk);
             const tl = slot ? own(slot, 'thisLayer') : undefined;
-            if (tl !== undefined && tl === l && identityOwner === undefined) { identityOwner = sk; }
+            // Identity choice unified with `collect`/`__sync`: LAST wins
+            // (their owners maps overwrite per candidate), then the
+            // enabled-prefix > enabled-identity preference applies below.
+            if (tl !== undefined && tl === l) { identityOwner = sk; }
         }
-        g.__setCurSlot(__tk, undefined);
+        restoreLastSlot(prevLastResolve);
         const prefixOwners = (keys || []).filter((sk) => __strStartsWith(sk, key + '/'));
         const enabledPrefix = prefixOwners.find((sk) => !__setHas(disabledSet, sk));
         const active = enabledPrefix
@@ -1590,30 +1705,39 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // installer slot (the last-running slot, set current BEFORE the writes
     // so any trap runs attributed); the Rust caller records the strike and
     // still fails the hierarchy update.
-    g.__setHierarchy = function (tk, parentsJson, idsJson, groupsJson) {
+    g.__setHierarchy = function (tk, parentsJson, idsJson, groupsJson, installer) {
         if (tk !== __tk) return [false, []];
         const parents = __JSONParse(parentsJson);
         const ids = __JSONParse(idsJson);
         const groups = __JSONParse(groupsJson);
-        const parentsObj = own(g, '__parents');
-        if (!isObjectLike(parentsObj)) return [false, []];
-        const owner = g.__lastSlot;
+        const getParentsHolder = own(g, '__parentsHolder');
+        const initialParents = typeof getParentsHolder === 'function' ? getParentsHolder(__tk) : own(g, '__parents');
+        if (!isObjectLike(initialParents)) return [false, []];
+        // Wedges attribute to the INSTALLER slot (passed explicitly by the
+        // Rust caller, which snapshots it before the call), falling back
+        // to the last-running slot for legacy call shapes.
+        const owner = (typeof installer === 'string' && installer !== '') ? installer : g.__lastSlot;
         let wedged = false;
-        let existingKeys = [];
-        try { existingKeys = __objKeys(parentsObj); } catch { wedged = true; }
-        for (const k of existingKeys) {
-            try {
-                if (!delete parentsObj[k]) wedged = true;
-            } catch { wedged = true; }
-        }
+        let parentsWedged = false;
+        // Attribution BEFORE any parents-object touch (enumeration and
+        // deletes included): a Proxy trap there must execute blamed on
+        // the installer, never on whoever ran before.
         if (owner !== undefined) g.__setCurSlot(__tk, owner);
         try {
+            let parentsObj = initialParents;
+            let existingKeys = [];
+            try { existingKeys = __objKeys(parentsObj); } catch { parentsWedged = true; }
+            for (const k of existingKeys) {
+                try {
+                    if (!delete parentsObj[k]) parentsWedged = true;
+                } catch { parentsWedged = true; }
+            }
             let parentKeys = [];
-            try { parentKeys = __objKeys(parents); } catch { wedged = true; }
+            try { parentKeys = __objKeys(parents); } catch { parentsWedged = true; }
             for (const k of parentKeys) {
                 try {
                     __objDefineProperty(parentsObj, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
-                } catch { wedged = true; }
+                } catch { parentsWedged = true; }
             }
             const layersObj = own(g, '__layers');
             if (isObjectLike(layersObj)) {
@@ -1634,11 +1758,34 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                     } catch { wedged = true; }
                 }
             }
+            if (parentsWedged) {
+                // Poisoned `__parents` holder (Proxy/frozen): replace it
+                // wholesale like `setPrimitiveField` — a fresh object
+                // carrying exactly the new hierarchy, swapped into the
+                // closure-authoritative holder (the locked global binding
+                // is best-effort only; host readers use the closure ref).
+                const fresh = {};
+                let healed = true;
+                for (const k of parentKeys) {
+                    try {
+                        __objDefineProperty(fresh, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
+                    } catch { healed = false; }
+                }
+                if (healed) {
+                    const setParentsHolder = own(g, '__setParentsHolder');
+                    if (typeof setParentsHolder === 'function') setParentsHolder(__tk, fresh);
+                    parentsWedged = false;
+                    try {
+                        __objDefineProperty(g, '__parents', { value: fresh, writable: false, configurable: false, enumerable: true });
+                    } catch {}
+                }
+            }
         } finally {
             if (owner !== undefined) g.__setCurSlot(__tk, undefined);
         }
-        const struck = wedged && owner !== undefined ? [owner] : [];
-        return [!wedged, struck];
+        const anyWedged = wedged || parentsWedged;
+        const struck = anyWedged && owner !== undefined ? [owner] : [];
+        return [!anyWedged, struck];
     };
     g.__registerOneLayer = function (tk, name, nums) {
         if (tk !== __tk) return false;
@@ -1672,6 +1819,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const l = own(layersObj, name);
         if (!isObjectLike(l)) return 'null';
         const { active, anyOwner } = resolveLayerOwner(name, l, keys);
+        // Every owner tombstoned/disabled: report the layer absent
+        // without touching it (mirrors `collect`/`__layerStatesJson`).
+        if (anyOwner !== undefined && active === undefined) return 'null';
         const attrOwner = active ?? anyOwner ?? g.__lastSlot;
         if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
         try {
@@ -1871,18 +2021,21 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         });
         callAll('mediaTimelineChanged', { position: 0, duration: 0 });
     };
-    g.__applyUserPropsHost = function (tk, propsJson, keys) {
+    g.__applyUserPropsHost = function (tk, propsJson, keys, installer) {
         if (tk !== __tk) return [[], []];
         const props = __JSONParse(propsJson);
-        const preSlot = g.__lastSlot;
+        // Installer attribution is passed explicitly by the Rust caller
+        // (snapshotted before this call); the last-running slot is only
+        // the fallback for legacy call shapes.
+        const preSlot = (typeof installer === 'string' && installer !== '') ? installer : g.__lastSlot;
         const mergeFn = own(g, '__mergeUserProps');
-        // Attribute the merge writes to the applying slot BEFORE they run
+        // Attribute the merge writes to the installer slot BEFORE they run
         // (a Proxy trap on `engine.userProperties` must not execute
         // unattributed); on trap/failure the installer is struck below.
         if (preSlot !== undefined) g.__setCurSlot(__tk, preSlot);
         let merged = false;
         try {
-            merged = typeof mergeFn === 'function' ? __callVia(mergeFn, undefined, [__tk, props]) : false;
+            merged = typeof mergeFn === 'function' ? __callVia(mergeFn, undefined, [__tk, props, preSlot]) : false;
         } catch { merged = false; }
         finally {
             if (preSlot !== undefined) g.__setCurSlot(__tk, undefined);
@@ -1942,7 +2095,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError',
         'URIError', 'AggregateError',
         'eval', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
-        'encodeURI', 'decodeURI', 'encodeURIComponent', 'decodeURIComponent']) {
+        'encodeURI', 'decodeURI', 'encodeURIComponent', 'decodeURIComponent',
+        // Remaining reachable intrinsics: a script must not shadow these
+        // bindings for later host paths either.
+        'Atomics', 'SharedArrayBuffer', 'Iterator', 'Float16Array', 'performance',
+        'escape', 'unescape']) {
         const d = __objGetOwnPropertyDescriptor(g, n);
         if (d) __objDefineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
     }
@@ -1962,10 +2119,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // %TypedArray% prototype plus every typed-array prototype. Each is
     // frozen in isolation; absent constructors are skipped.
     const __extraProtos = [];
-    for (const __ctor of [g.Boolean, g.Symbol, g.BigInt, __errorCtor, g.EvalError, g.RangeError, g.ReferenceError, g.SyntaxError, g.TypeError, g.URIError, g.AggregateError, g.WeakMap, g.WeakSet, g.WeakRef, g.FinalizationRegistry, g.ArrayBuffer, g.DataView]) {
+    for (const __ctor of [g.Boolean, g.Symbol, g.BigInt, __errorCtor, g.EvalError, g.RangeError, g.ReferenceError, g.SyntaxError, g.TypeError, g.URIError, g.AggregateError, g.WeakMap, g.WeakSet, g.WeakRef, g.FinalizationRegistry, g.ArrayBuffer, g.DataView, g.SharedArrayBuffer, g.Iterator]) {
         try { if (__ctor && __ctor.prototype) __extraProtos.push(__ctor.prototype); } catch {}
     }
-    const __typedArrayCtors = [g.Int8Array, g.Uint8Array, g.Uint8ClampedArray, g.Int16Array, g.Uint16Array, g.Int32Array, g.Uint32Array, g.Float32Array, g.Float64Array, g.BigInt64Array, g.BigUint64Array];
+    const __typedArrayCtors = [g.Int8Array, g.Uint8Array, g.Uint8ClampedArray, g.Int16Array, g.Uint16Array, g.Int32Array, g.Uint32Array, g.Float32Array, g.Float64Array, g.BigInt64Array, g.BigUint64Array, g.Float16Array];
     for (const __ctor of __typedArrayCtors) {
         try { if (__ctor && __ctor.prototype) __extraProtos.push(__ctor.prototype); } catch {}
     }
@@ -2076,6 +2233,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         g.Object, g.Array, g.Map, g.Set, g.String, g.Number, g.Boolean,
         g.BigInt, g.Symbol, g.Function, g.Promise, g.Date, g.RegExp,
         g.Proxy, g.WeakMap, g.WeakSet, g.WeakRef, g.FinalizationRegistry,
+        g.Atomics, g.SharedArrayBuffer, g.Iterator, g.Float16Array, g.performance,
         g.ArrayBuffer, g.DataView, __errorCtor, g.EvalError, g.RangeError,
         g.ReferenceError, g.SyntaxError, g.TypeError, g.URIError,
         g.AggregateError, ...__typedArrayCtors, __typedArrayCtor,
@@ -3003,8 +3161,15 @@ impl SceneScriptEngine {
         let ids_json = serde_json::to_string(ids)?;
         let groups_json = serde_json::to_string(group_keys)?;
         let (ok, struck) = self.guarded(INIT_BUDGET, |ctx| {
+            // Installer snapshot BEFORE the call: wedges in `__setHierarchy`
+            // attribute to this slot explicitly, not to whoever is
+            // last-running when the JS entry happens to read it.
+            let installer: Option<String> = host_fn(ctx, "__getLastSlot")
+                .ok()
+                .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                .flatten();
             let arr: rquickjs::Array = host_fn(ctx, "__setHierarchy")?
-                .call((token, parents_json, ids_json, groups_json))
+                .call((token, parents_json, ids_json, groups_json, installer))
                 .map_err(|e| js_err(ctx, e))?;
             let ok: bool = arr.get(0).map_err(|e| js_err(ctx, e))?;
             let struck: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
@@ -3050,8 +3215,15 @@ impl SceneScriptEngine {
                 .map_err(|e| js_err(ctx, e))?;
             // `__setHierarchy` returns `[ok, struckSlots]` (per-key
             // isolation: wedged keys no longer abort the remaining ones).
+            // Installer snapshot (see `set_layer_hierarchy`): at load this
+            // names the slot that just registered — the most likely wedge
+            // installer — snapshotted before the JS entry reads it.
+            let installer: Option<String> = host_fn(ctx, "__getLastSlot")
+                .ok()
+                .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                .flatten();
             let arr: rquickjs::Array = host_fn(ctx, "__setHierarchy")?
-                .call((token, parents_json, ids_json, groups_json))
+                .call((token, parents_json, ids_json, groups_json, installer))
                 .map_err(|e| js_err(ctx, e))?;
             let ok: bool = arr.get(0).map_err(|e| js_err(ctx, e))?;
             let struck: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
@@ -3108,7 +3280,9 @@ impl SceneScriptEngine {
         let keys = self.registered_slot_keys();
         let name = layer_name.to_string();
         let started = Instant::now();
-        let res = self.guarded(INIT_BUDGET, |ctx| {
+        // Step (frame) budget, like `layer_states`: a single-layer read is
+        // a per-frame host path, not an init path.
+        let res = self.guarded(FRAME_BUDGET, |ctx| {
             host_fn(ctx, "__layerStateOne")?
                 .call::<_, String>((token, name, keys))
                 .map_err(|e| js_err(ctx, e))
@@ -3118,7 +3292,7 @@ impl SceneScriptEngine {
             Err(err) => {
                 // Strike the attributed owner (the helper attributes before
                 // touching the layer, so a hanging trap/valueOf blames it).
-                if started.elapsed() >= INIT_BUDGET {
+                if started.elapsed() >= FRAME_BUDGET {
                     self.record_overrun();
                 } else if let Some(slot) = self.blamed_slot() {
                     if self.breaker.borrow_mut().handler_failed(&slot) {
@@ -3195,11 +3369,24 @@ impl SceneScriptEngine {
         // never a live enumeration of `__scripts` (ghost entries must not absorb
         // blame for a script-replaced layer object).
         let keys = self.registered_slot_keys();
-        self.guarded(self.frame_budget.get(), |ctx| {
+        let struck: Vec<String> = self.guarded(self.frame_budget.get(), |ctx| {
             let f: Function = ctx.globals().get("__sync").map_err(|e| js_err(ctx, e))?;
-            f.call::<_, ()>((token, nums, strs, keys))
+            // `__sync` returns its struck-owner array directly.
+            f.call::<_, Vec<String>>((token, nums, strs, keys))
                 .map_err(|e| js_err(ctx, e))
-        })
+        })?;
+        // Per-layer setField failures surface here as struck owners (the
+        // JS side records them instead of swallowing them silently).
+        for slot in &struck {
+            if self.breaker.borrow_mut().handler_failed(slot) {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot}' wedged a layer sync; disabled"
+                );
+                self.disable_slot(slot, false);
+            }
+        }
+        Ok(())
     }
 
     /// Compiles a property script and runs its `init`. Returns the stringified initial value.
@@ -3658,8 +3845,14 @@ impl SceneScriptEngine {
         let keys = self.dispatch_slot_keys();
         let started = Instant::now();
         let res = self.guarded(INIT_BUDGET, |ctx| {
+            // Installer snapshot BEFORE the call (see `set_layer_hierarchy`):
+            // merge wedges strike this slot explicitly.
+            let installer: Option<String> = host_fn(ctx, "__getLastSlot")
+                .ok()
+                .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                .flatten();
             let arr: rquickjs::Array = host_fn(ctx, "__applyUserPropsHost")?
-                .call((token, canonical, keys))
+                .call((token, canonical, keys, installer))
                 .map_err(|e| js_err(ctx, e))?;
             let slow: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
             let failed: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;

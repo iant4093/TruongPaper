@@ -513,40 +513,264 @@ pub fn parse_vec4_or(raw: &str, default: Vec4) -> Vec4 {
     Vec4::from_array(fill_components(raw, default.to_array()))
 }
 
+/// Strips a single leading U+FEFF (byte-order mark): scene/effect/material/
+/// model/project files are commonly written with a BOM by Windows editors,
+/// and serde_json rejects it at the very first token.
+fn strip_bom(json: &str) -> &str {
+    json.strip_prefix('\u{FEFF}').unwrap_or(json)
+}
+
+/// Replaces numeric literals outside strings whose magnitude overflows f64
+/// (`1e400`, a 400-digit integer, …) with a clamped finite literal of the
+/// same sign. serde_json's `Value` parser rejects out-of-range numbers
+/// outright, which would abort the whole document over one bad scalar;
+/// per-field tolerant deserializers then map the clamped huge value to
+/// their field default exactly as they map any other oversized value.
+fn clamp_out_of_range_numbers(json: &str) -> String {
+    let bytes = json.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(json.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push(b'"');
+            i += 1;
+            continue;
+        }
+        let starts_number = b.is_ascii_digit()
+            || (b == b'-' && bytes.get(i + 1).is_some_and(|n| n.is_ascii_digit()));
+        if !starts_number {
+            // Byte-wise copy preserves UTF-8: only ASCII bytes are special
+            // above and multi-byte sequences contain none of them.
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        if bytes[j] == b'-' {
+            j += 1;
+        }
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'.' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+        }
+        if j < bytes.len() && (bytes[j] == b'e' || bytes[j] == b'E') {
+            let mut k = j + 1;
+            if k < bytes.len() && (bytes[k] == b'+' || bytes[k] == b'-') {
+                k += 1;
+            }
+            if k < bytes.len() && bytes[k].is_ascii_digit() {
+                j = k;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+        }
+        let token = &json[i..j];
+        match token.parse::<f64>() {
+            Ok(v) if v.is_finite() => out.extend_from_slice(token.as_bytes()),
+            _ => out.extend_from_slice(if token.starts_with('-') {
+                b"-1e308"
+            } else {
+                b"1e308"
+            }),
+        }
+        i = j;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| json.to_string())
+}
+
+/// Raw `(key, value)` spans of a top-level JSON object, string- and
+/// nesting-aware (iterative, no recursion). `None` when the text is not a
+/// well-formed-enough object for span extraction.
+fn top_level_object_members(json: &str) -> Option<Vec<(&str, &str)>> {
+    let bytes = json.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    // Scans a string starting at `start` (the opening quote); returns the
+    // index just past the closing quote.
+    let scan_string = |start: usize| -> Option<usize> {
+        let mut i = start + 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            i += 1;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return Some(i);
+            }
+        }
+        None
+    };
+    let mut i = skip_ws(0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut members = Vec::new();
+    loop {
+        i = skip_ws(i);
+        match bytes.get(i) {
+            Some(b'}') => return Some(members),
+            Some(b'"') => {}
+            _ => return None,
+        }
+        let key_end = scan_string(i)?;
+        let key = &json[i..key_end];
+        i = skip_ws(key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(i + 1);
+        let value_start = i;
+        // Scan one value: strings are skipped wholesale; bracket depth is a
+        // plain counter (the kept-member re-parse validates balance).
+        let mut depth = 0usize;
+        let mut value_end = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' => {
+                    i = scan_string(i)?;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        value_end = Some(i);
+                        break;
+                    }
+                    depth -= 1;
+                    i += 1;
+                }
+                b',' if depth == 0 => {
+                    value_end = Some(i);
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        let value_end = value_end.or((i >= bytes.len()).then_some(i))?;
+        members.push((key, json[value_start..value_end].trim()));
+        i = skip_ws(value_end);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => return Some(members),
+            _ => return None,
+        }
+    }
+}
+
+/// Shared `parse_*` core: BOM-stripped, Value-first (duplicate keys
+/// last-wins at every level, unlike a direct struct parse). On a `Value`
+/// failure it retries with out-of-f64-range number literals clamped, then
+/// — for failures clamping cannot fix (serde_json's nesting-depth cap) —
+/// drops top-level members whose own value does not parse and retries
+/// with the survivors, so one pathological field takes its field default
+/// instead of aborting the document. Residual cap: a value nested deeper
+/// than serde_json's limit INSIDE a kept member still drops that whole
+/// top-level member; the document parses only if the root is an object
+/// whose members can be span-extracted.
+fn parse_value_first<T>(json: &str) -> serde_json::Result<T>
+where
+    T: DeserializeOwned,
+{
+    let text = strip_bom(json);
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value) => serde_json::from_value(value),
+        Err(_) => {
+            let clamped = clamp_out_of_range_numbers(text);
+            let value_err = serde_json::from_str::<serde_json::Value>(&clamped);
+            match value_err {
+                Ok(value) => serde_json::from_value(value),
+                Err(err) => {
+                    if let Some(members) = top_level_object_members(&clamped) {
+                        let mut kept = String::from("{");
+                        let mut first = true;
+                        for (key, raw) in members {
+                            if serde_json::from_str::<serde_json::Value>(raw).is_ok() {
+                                if !first {
+                                    kept.push(',');
+                                }
+                                first = false;
+                                kept.push_str(key);
+                                kept.push(':');
+                                kept.push_str(raw);
+                            }
+                        }
+                        kept.push('}');
+                        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&kept) {
+                            return serde_json::from_value(value);
+                        }
+                    }
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
 /// Parses a `scene.json` document. The document goes through `Value` first so
 /// duplicate ROOT keys are last-wins (the `Value` map keeps the last occurrence),
 /// exactly like nested sections — deserializing the struct directly would abort
 /// the whole scene on the first duplicated root key.
 pub fn parse_scene_json(json: &str) -> serde_json::Result<SceneFile> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
-    serde_json::from_value(value)
+    parse_value_first(json)
 }
 
 /// Parses an effect descriptor document (`effect.json`), Value-first exactly like
 /// [`parse_scene_json`] so duplicate keys are last-wins at every level instead of
 /// aborting the whole file on the first duplicated key.
 pub fn parse_effect_json(json: &str) -> serde_json::Result<EffectFile> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
-    serde_json::from_value(value)
+    parse_value_first(json)
 }
 
 /// Parses a material descriptor document (`.json`), Value-first like
 /// [`parse_scene_json`] (duplicate keys last-wins).
 pub fn parse_material_json(json: &str) -> serde_json::Result<MaterialFile> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
-    serde_json::from_value(value)
+    parse_value_first(json)
 }
 
 /// Parses a model descriptor document (`model.json`), Value-first like
 /// [`parse_scene_json`] (duplicate keys last-wins).
 pub fn parse_model_json(json: &str) -> serde_json::Result<ModelJsonFile> {
-    let value: serde_json::Value = serde_json::from_str(json)?;
-    serde_json::from_value(value)
+    parse_value_first(json)
 }
 
-/// Parses a JSON object of user-property values into a [`UserPropertyMap`].
+/// Parses a JSON object of user-property values into a [`UserPropertyMap`],
+/// Value-first like [`parse_scene_json`] (duplicate keys last-wins, a
+/// leading BOM tolerated, out-of-range numbers clamped to the same
+/// defaults the value deserializers apply to oversized values).
 pub fn parse_user_properties(json: &str) -> serde_json::Result<UserPropertyMap> {
-    serde_json::from_str(json)
+    parse_value_first(json)
 }
 
 /// Treats an explicit JSON `null` like a missing field.
@@ -1897,6 +2121,64 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scene.camera.center, "2 2 2");
+    }
+
+    #[test]
+    fn parse_helpers_strip_leading_bom() {
+        let bom = '\u{FEFF}';
+        let scene = parse_scene_json(&format!(
+            "{bom}{{\"camera\": {{\"center\": \"1 2 3\"}}, \"objects\": []}}"
+        ))
+        .unwrap();
+        assert_eq!(scene.camera.center, "1 2 3");
+        let props = parse_user_properties(&format!("{bom}{{\"mode\": 2}}")).unwrap();
+        assert_eq!(props["mode"], json!(2));
+        assert!(parse_effect_json(&format!("{bom}{{\"passes\": []}}")).is_ok());
+        assert!(parse_material_json(&format!("{bom}{{}}")).is_ok());
+        assert!(parse_model_json(&format!("{bom}{{}}")).is_ok());
+    }
+
+    #[test]
+    fn parse_user_properties_duplicate_keys_are_last_wins() {
+        let props = parse_user_properties(r#"{"mode": 1, "mode": 2}"#).unwrap();
+        assert_eq!(props["mode"], json!(2));
+        let props = parse_user_properties(r#"{"mode": 2, "mode": 1}"#).unwrap();
+        assert_eq!(props["mode"], json!(1));
+    }
+
+    #[test]
+    fn value_first_out_of_range_numbers_clamp_instead_of_aborting() {
+        // 1e400 overflows f64: serde_json's Value parser rejects it, so the
+        // clamp retry must keep the document (and its other fields) alive.
+        let scene = parse_scene_json(
+            r#"{"objects": [{"name": "x", "alpha": 1e400}], "camera": {"center": "3 4 5"}}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.camera.center, "3 4 5");
+        assert_eq!(scene.objects.len(), 1);
+        let props = parse_user_properties(r#"{"a": 1e400, "b": -1e400, "c": "1e400"}"#).unwrap();
+        assert_eq!(props["c"], json!("1e400"), "string contents stay untouched");
+        assert!(props["a"]
+            .as_f64()
+            .is_some_and(|v| v.is_finite() && v > 0.0));
+        assert!(props["b"]
+            .as_f64()
+            .is_some_and(|v| v.is_finite() && v < 0.0));
+    }
+
+    #[test]
+    fn value_first_deep_nesting_drops_only_the_pathological_field() {
+        // Nesting past serde_json's recursion cap inside ONE top-level
+        // member drops that member (field default); siblings survive.
+        let deep = "[".repeat(400) + &"]".repeat(400);
+        let text = format!(
+            "{{\"camera\": {{\"center\": \"7 8 9\"}}, \"general\": {deep}, \"objects\": []}}"
+        );
+        let scene = parse_scene_json(&text).unwrap();
+        assert_eq!(scene.camera.center, "7 8 9");
+        let props = parse_user_properties(&format!("{{\"a\": {deep}, \"b\": 2}}")).unwrap();
+        assert_eq!(props["b"], json!(2));
+        assert!(!props.contains_key("a"));
     }
 
     #[test]

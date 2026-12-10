@@ -39,7 +39,9 @@ fn vs_main(v: VsIn) -> VsOut {
     let rotated = vec2<f32>(corner.x * c - corner.y * s, corner.x * s + corner.y * c);
     var out: VsOut;
     out.position = u.mvp * vec4<f32>(v.position + vec3<f32>(rotated, 0.0), 1.0);
-    out.uv = uv;
+    // `rotation_xy` carries the sampling uv (a sprite-sheet frame remaps
+    // it), like the plain particle shader; `uv` only places the quad corner.
+    out.uv = v.rotation_xy;
     // Clamp the vertex colour product (NaN -> 0) like the plain particle
     // shader: an overflowing/NaN product written into the varying
     // interpolated inf/NaN across the quad before the fragment stage ran.

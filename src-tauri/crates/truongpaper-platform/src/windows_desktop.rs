@@ -221,7 +221,11 @@ fn desktop_handles_valid(handles: &DesktopHandles) -> bool {
         return false;
     }
     if handles.is_raised_layered_desktop {
-        let ex_style = unsafe { GetWindowLongPtrW(handles.progman, GWL_EXSTYLE) as u32 };
+        // A failed style read (0 + last-error) is not a zero style: treat it
+        // as invalid rather than letting it fail/pass on the bit test alone.
+        let Some(ex_style) = read_window_exstyle(handles.progman) else {
+            return false;
+        };
         if ex_style & WS_EX_NOREDIRECTIONBITMAP.0 == 0 {
             return false;
         }
@@ -232,7 +236,16 @@ fn desktop_handles_valid(handles: &DesktopHandles) -> bool {
         return parent_of(handles.shell_dll_defview) == Some(handles.progman)
             && parent_of(handles.worker_w) == Some(handles.progman);
     }
-    // Classic: DefView may be absent from the returned set only when its host pair was not
+    // Classic: recheck Progman's raised-desktop bit before this set can be
+    // cached/returned as classic. A failed read (0 + last-error from a dying
+    // handle) must not classify as classic, and neither must a Progman that
+    // gained `WS_EX_NOREDIRECTIONBITMAP` since the lookup read its style:
+    // both fail validation here so the caller retries and reclassifies.
+    match read_window_exstyle(handles.progman) {
+        Some(style) if style & WS_EX_NOREDIRECTIONBITMAP.0 == 0 => {}
+        _ => return false,
+    }
+    // DefView may be absent from the returned set only when its host pair was not
     // found; when present it must be a live DefView window.
     handles.shell_dll_defview.0.is_null()
         || window_class_is(handles.shell_dll_defview, "SHELLDLL_DefView")
@@ -244,7 +257,12 @@ unsafe fn setup_desktop_layer_once() -> Option<DesktopHandles> {
         return None;
     }
 
-    let ex_style = GetWindowLongPtrW(progman, GWL_EXSTYLE) as u32;
+    // A failed read (0 + last-error, e.g. Progman died after the lookup)
+    // must not classify as classic: bail so the caller's retry re-reads
+    // instead of assembling a classic handle set from a guessed style.
+    let Some(ex_style) = read_window_exstyle(progman) else {
+        return None;
+    };
     let is_raised_layered_desktop = (ex_style & WS_EX_NOREDIRECTIONBITMAP.0) != 0;
 
     // Spawn WorkerW behind desktop icons. A hung Explorer answers at once instead of costing

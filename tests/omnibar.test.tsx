@@ -87,7 +87,13 @@ describe('<WorkshopImport />', () => {
   it('is only the import menu: no link field, no second search box', () => {
     render(<WorkshopImport />);
     expect(screen.getByRole('button', { name: /Import from computer/ })).toBeTruthy();
+    // BOTH text-entry roles counted: a search-type field has role
+    // searchbox (not textbox), so querying only 'textbox' would miss a
+    // second search box declared as type="search".
+    expect(screen.queryAllByRole('textbox')).toHaveLength(0);
+    expect(screen.queryAllByRole('searchbox')).toHaveLength(0);
     expect(screen.queryByRole('textbox')).toBeNull();
+    expect(screen.queryByRole('searchbox')).toBeNull();
   });
 
   it('ignores pasted Workshop links and never opens the sign-in sheet on its own', async () => {
@@ -121,6 +127,35 @@ describe('<WorkshopImport />', () => {
       expect(evt.defaultPrevented).toBe(false);
       expect(invokeMock).not.toHaveBeenCalled();
       expect(useAppStore.getState().authModalOpen).toBe(false);
+    } finally {
+      document.removeEventListener('paste', spy);
+    }
+  });
+
+  it('a paste dispatched on the WorkshopImport trigger subtree itself triggers no inspect', async () => {
+    // The button/descendant twin of the window/body dispatches above: a
+    // real paste targeted at the import trigger (or its icon/label
+    // descendant) bubbles button → … → document → window. WorkshopImport
+    // must not intercept it (no global/subtree paste handler), exactly as
+    // with the other targets.
+    render(<WorkshopImport />);
+    const trigger = screen.getByRole('button', { name: /Import from computer/ });
+    const descendant = trigger.querySelector('svg') ?? trigger.firstElementChild;
+    expect(descendant, 'trigger should render a descendant element').toBeTruthy();
+    const seen: string[] = [];
+    const spy = () => { seen.push('document-saw-paste'); };
+    document.addEventListener('paste', spy);
+    try {
+      const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
+      evt.clipboardData = { getData: () => 'steam://url/CommunityFilePage/2841928371' };
+      await act(async () => { descendant!.dispatchEvent(evt); });
+      // Non-vacuous: the event really traversed the subtree to document…
+      expect(seen).toEqual(['document-saw-paste']);
+      // …yet nothing intercepted it on the way.
+      expect(evt.defaultPrevented).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(useAppStore.getState().authModalOpen).toBe(false);
+      expect(screen.queryByRole('menu')).toBeNull();
     } finally {
       document.removeEventListener('paste', spy);
     }

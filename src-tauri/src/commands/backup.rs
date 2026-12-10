@@ -287,24 +287,36 @@ pub fn apply_backup(
         .collect();
     let mut summary = BackupSummary::default();
 
-    if backup.playlists.len() > MAX_IMPORT_PLAYLISTS {
-        tracing::warn!(
-            "backup import: {} playlists exceeds the {MAX_IMPORT_PLAYLISTS} cap; importing the first {MAX_IMPORT_PLAYLISTS}",
-            backup.playlists.len()
-        );
-    }
+    // Validate/dedupe before the cap: iterate all (bounded by the file-size
+    // cap) and count only *distinct successfully saved* ids toward it, so
+    // invalid or duplicate head entries cannot crowd out real playlists
+    // behind them. Skip tallies warn once, never per entry.
     let mut applied_playlists: BTreeSet<String> = BTreeSet::new();
-    for p in backup.playlists.iter().take(MAX_IMPORT_PLAYLISTS) {
+    let mut dropped_invalid_playlists = 0usize;
+    let mut playlists_truncated = false;
+    for p in &backup.playlists {
+        if applied_playlists.len() >= MAX_IMPORT_PLAYLISTS {
+            playlists_truncated = true;
+            break;
+        }
         match db::save_playlist(conn, p.clone()) {
             // Count distinct applied ids: a backup repeating one playlist id must not
-            // inflate the summary per save.
+            // inflate the summary per save (nor consume a second cap slot).
             Ok(saved) => {
                 if applied_playlists.insert(saved.playlist_id) {
                     summary.playlists += 1;
                 }
             }
-            Err(err) => tracing::warn!("backup import: playlist skipped: {err}"),
+            Err(_) => dropped_invalid_playlists += 1,
         }
+    }
+    if dropped_invalid_playlists > 0 {
+        tracing::warn!("backup import: dropped {dropped_invalid_playlists} invalid playlists");
+    }
+    if playlists_truncated {
+        tracing::warn!(
+            "backup import: playlists exceed the {MAX_IMPORT_PLAYLISTS} cap; importing the first {MAX_IMPORT_PLAYLISTS} valid distinct playlists"
+        );
     }
     {
         // Dedupe + cap: a crafted backup repeating one id 100k times must not turn into
@@ -348,10 +360,17 @@ pub fn apply_backup(
     let mut dropped_excess_properties = 0usize;
     let mut oversized_property_blobs = 0usize;
     let mut property_cap_reached = false;
+    // Distinct *trimmed* ids only: whitespace-colliding keys (" id" / "id ")
+    // are distinct map entries but one wallpaper — the first wins, and the
+    // storage cap counts distinct trimmed ids, never raw entries.
+    let mut seen_property_ids: BTreeSet<String> = BTreeSet::new();
     for (raw_id, props) in &backup.wallpaper_properties {
         // Trimmed at lookup/storage: an untrimmed map key would never match a library row.
         let id = raw_id.trim();
         if !existing.contains(id) {
+            continue;
+        }
+        if !seen_property_ids.insert(id.to_string()) {
             continue;
         }
         if stored_property_wallpapers >= MAX_IMPORT_WALLPAPER_PROPERTIES {
@@ -415,11 +434,31 @@ pub fn apply_backup(
              cap; importing the first {MAX_IMPORT_WALLPAPER_PROPERTIES}"
         );
     }
-    for (raw_id, adj) in &backup.wallpaper_adjustments {
-        let id = raw_id.trim();
-        if existing.contains(id) {
+    {
+        // Same distinct-trimmed-id entry cap as the property pass above:
+        // whitespace-colliding keys dedupe to the first entry, and at most
+        // MAX_IMPORT_WALLPAPER_PROPERTIES distinct wallpapers are written.
+        let mut seen_adjustment_ids: BTreeSet<String> = BTreeSet::new();
+        let mut stored_adjustments = 0usize;
+        let mut adjustments_truncated = false;
+        for (raw_id, adj) in &backup.wallpaper_adjustments {
+            let id = raw_id.trim();
+            if !existing.contains(id) || !seen_adjustment_ids.insert(id.to_string()) {
+                continue;
+            }
+            if stored_adjustments >= MAX_IMPORT_WALLPAPER_PROPERTIES {
+                adjustments_truncated = true;
+                break;
+            }
             db::set_adjustments(conn, id, &adj.sanitized())?;
             touched.insert(id.to_string());
+            stored_adjustments += 1;
+        }
+        if adjustments_truncated {
+            tracing::warn!(
+                "backup import: wallpaper adjustments exceed the {MAX_IMPORT_WALLPAPER_PROPERTIES} \
+                 cap; importing the first {MAX_IMPORT_WALLPAPER_PROPERTIES} distinct wallpapers"
+            );
         }
     }
     let mut presets_total = 0usize;
@@ -432,24 +471,36 @@ pub fn apply_backup(
     let mut dropped_invalid_preset_properties = 0usize;
     let mut dropped_excess_preset_properties = 0usize;
     let mut oversized_preset_blobs = 0usize;
+    // Per-wallpaper preset counts keyed by *trimmed* id, persisted across map
+    // entries: whitespace-colliding keys for one wallpaper share one counter,
+    // so the per-wallpaper cap cannot be reset by re-spelling the key.
+    let mut preset_counts: BTreeMap<String, usize> = BTreeMap::new();
     'preset_wallpapers: for (raw_id, presets) in &backup.wallpaper_presets {
         let id = raw_id.trim();
         if !existing.contains(id) {
             continue;
         }
-        let mut inserted_for_wallpaper = 0usize;
         for p in presets {
+            // Validate before the caps: invalid entries (blank/overlong name,
+            // empty/overlong preset id — the backend generates preset ids
+            // server-side and bounds ids at 512 chars) never consume a
+            // per-wallpaper or total slot ahead of valid presets behind them.
+            let name = p.name.trim();
+            let preset_id = p.preset_id.trim();
+            if name.is_empty()
+                || name.chars().count() > 128
+                || preset_id.is_empty()
+                || preset_id.chars().count() > 512
+            {
+                continue;
+            }
             if presets_total >= MAX_IMPORT_PRESETS_TOTAL {
                 preset_total_cap_reached = true;
                 break 'preset_wallpapers;
             }
+            let inserted_for_wallpaper = preset_counts.get(id).copied().unwrap_or(0);
             if inserted_for_wallpaper >= MAX_IMPORT_PRESETS_PER_WALLPAPER {
                 preset_per_wallpaper_dropped += 1;
-                continue;
-            }
-            let name = p.name.trim();
-            let preset_id = p.preset_id.trim();
-            if name.is_empty() || name.chars().count() > 128 || preset_id.is_empty() {
                 continue;
             }
             let mut clean_props: Map<String, Value> = Map::new();
@@ -493,7 +544,7 @@ pub fn apply_backup(
             // `INSERT OR IGNORE` over an existing preset_id changes nothing.
             if inserted > 0 {
                 presets_total += 1;
-                inserted_for_wallpaper += 1;
+                *preset_counts.entry(id.to_string()).or_insert(0) += 1;
                 touched.insert(id.to_string());
             }
         }
@@ -533,14 +584,12 @@ pub fn apply_backup(
         .map(|p| p.playlist_id)
         .collect();
     let mut applied_sources = Vec::new();
-    if backup.monitor_sources.len() > MAX_IMPORT_SOURCES {
-        tracing::warn!(
-            "backup import: {} monitor sources exceeds the {MAX_IMPORT_SOURCES} cap; importing the first {MAX_IMPORT_SOURCES}",
-            backup.monitor_sources.len()
-        );
-    }
+    // Validate/dedupe before the cap: iterate all entries and count only
+    // valid distinct monitors toward it, so invalid/duplicate head entries
+    // cannot crowd out real sources behind them.
     let mut seen_monitors: BTreeSet<String> = BTreeSet::new();
-    for (monitor, source) in backup.monitor_sources.iter().take(MAX_IMPORT_SOURCES) {
+    let mut sources_truncated = false;
+    for (monitor, source) in backup.monitor_sources.iter() {
         // Trim everywhere (mirroring the monitor-key trim below): an untrimmed inner
         // workshop/playlist id would never match a library row/playlist, and storing
         // it verbatim would leave a source no live lookup can resolve.
@@ -563,31 +612,47 @@ pub fn apply_backup(
         // Store the trimmed id: an untrimmed key would never match a live monitor.
         // Whitespace-colliding keys (" M1" / "M1 ") dedupe to the first one applied.
         let monitor_id = monitor.trim();
-        if ok
-            && !monitor_id.is_empty()
-            && monitor_id.len() <= 256
-            && seen_monitors.insert(monitor_id.to_string())
-        {
-            db::set_monitor_source(conn, monitor_id, &clean_source)?;
-            applied_sources.push((monitor_id.to_string(), clean_source));
+        if !ok || monitor_id.is_empty() || monitor_id.len() > 256 {
+            continue;
         }
+        if !seen_monitors.insert(monitor_id.to_string()) {
+            continue;
+        }
+        if applied_sources.len() >= MAX_IMPORT_SOURCES {
+            sources_truncated = true;
+            break;
+        }
+        db::set_monitor_source(conn, monitor_id, &clean_source)?;
+        applied_sources.push((monitor_id.to_string(), clean_source));
     }
-    if backup.saved_albums.len() > MAX_IMPORT_ALBUMS {
+    if sources_truncated {
         tracing::warn!(
-            "backup import: {} saved albums exceeds the {MAX_IMPORT_ALBUMS} cap; importing the first {MAX_IMPORT_ALBUMS}",
-            backup.saved_albums.len()
+            "backup import: monitor sources exceed the {MAX_IMPORT_SOURCES} cap; importing the first {MAX_IMPORT_SOURCES} valid distinct sources"
         );
     }
-    for album in backup.saved_albums.iter().take(MAX_IMPORT_ALBUMS) {
+    // Validate/dedupe before the cap: iterate all albums and count only
+    // distinct valid slugs toward it. Skips are tallied and warned once —
+    // a crafted backup with thousands of invalid slugs must not become a
+    // per-slug warn storm under the DB lock.
+    let mut seen_album_slugs: BTreeSet<String> = BTreeSet::new();
+    let mut stored_albums = 0usize;
+    let mut invalid_album_slugs = 0usize;
+    let mut failed_album_upserts = 0usize;
+    let mut albums_truncated = false;
+    for album in &backup.saved_albums {
         // Normalize/validate the slug; a malformed album is skipped, never stored with a
         // verbatim URL (the shell-open sink must only ever see the canonical album page).
         let Some(slug) = truongpaper_core::parse_album_slug(&album.album_slug) else {
-            tracing::warn!(
-                "backup import: skipping saved album with invalid slug '{}'",
-                album.album_slug
-            );
+            invalid_album_slugs += 1;
             continue;
         };
+        if !seen_album_slugs.insert(slug.clone()) {
+            continue;
+        }
+        if stored_albums >= MAX_IMPORT_ALBUMS {
+            albums_truncated = true;
+            break;
+        }
         let cover = album
             .cover_thumbnail_url
             .clone()
@@ -606,13 +671,29 @@ pub fn apply_backup(
                 added_at: now_ms(),
             },
         );
-        if let Err(err) = upsert {
-            tracing::warn!("backup import: saved album '{slug}' skipped: {err}");
+        if upsert.is_err() {
+            failed_album_upserts += 1;
             continue;
         }
         // Propagated: inside the atomic import this rolls the whole import back rather
         // than silently keeping the album's previous enabled state.
         truongpaper_core::set_album_enabled(conn, &slug, album.is_enabled).map_err(s)?;
+        stored_albums += 1;
+    }
+    if invalid_album_slugs > 0 {
+        tracing::warn!(
+            "backup import: skipped {invalid_album_slugs} saved albums with invalid slugs"
+        );
+    }
+    if failed_album_upserts > 0 {
+        tracing::warn!(
+            "backup import: skipped {failed_album_upserts} saved albums whose upsert failed"
+        );
+    }
+    if albums_truncated {
+        tracing::warn!(
+            "backup import: saved albums exceed the {MAX_IMPORT_ALBUMS} cap; importing the first {MAX_IMPORT_ALBUMS} valid distinct albums"
+        );
     }
     // One transaction for the whole restore (the per-id form rewrites the pending
     // favorites JSON on every call — O(n²) on a large backup).
@@ -664,38 +745,69 @@ pub fn apply_backup(
 ///
 /// The core helper opens its own transaction (`unchecked_transaction` → `BEGIN`), which
 /// fails with "cannot start a transaction within a transaction" when `apply_backup_atomic`
-/// already holds the outer transaction. In that case (detected via `is_autocommit`) the
-/// same writes are made on the passed connection so they participate in — and roll back
-/// with — the outer transaction; in autocommit the core helper is used as-is.
+/// already holds the outer transaction. Inside a transaction (detected via
+/// `is_autocommit`) the same writes are made on the passed connection so they
+/// participate in — and roll back with — the outer transaction; in autocommit
+/// the batch runs in its own transaction here, so pending-cap accounting and
+/// the truncation warning happen on both paths.
 fn restore_photo_favorites(conn: &Connection, favorite_ids: &[String]) -> Result<(), String> {
-    if favorite_ids.is_empty() || conn.is_autocommit() {
-        return truongpaper_core::restore_favorites(conn, favorite_ids).map_err(s);
+    if favorite_ids.is_empty() {
+        return Ok(());
     }
-    // Mirrors core `restore_favorites` (MAX_PENDING_FAVORITES = 10_000 there).
+    // Mirrors core `restore_favorites` (MAX_PENDING_FAVORITES = 10_000 there),
+    // including in autocommit (own transaction) so the pending-cap accounting
+    // below — existing pending count included — and its truncation warning
+    // apply on every path, not only inside a caller's transaction.
     const MAX_PENDING_FAVORITES: usize = 10_000;
-    let mut pending: Vec<String> =
-        truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
-            .map_err(s)?
-            .unwrap_or_default();
-    let mut pending_dirty = false;
-    for photo_id in favorite_ids {
-        let updated = conn
-            .execute(
-                "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
-                params![photo_id],
+    fn restore_inner(conn: &Connection, favorite_ids: &[String]) -> Result<usize, String> {
+        let mut pending: Vec<String> =
+            truongpaper_core::get_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES)
+                .map_err(s)?
+                .unwrap_or_default();
+        let mut pending_dirty = false;
+        let mut dropped = 0usize;
+        for photo_id in favorite_ids {
+            let updated = conn
+                .execute(
+                    "UPDATE photos_cache SET is_favorite = 1 WHERE id = ?1",
+                    params![photo_id],
+                )
+                .map_err(s)?;
+            if updated == 0 && !pending.iter().any(|id| id == photo_id) {
+                // The cap accounts the *existing* pending list (loaded above):
+                // ids beyond it are truncated, tallied here and warned once by
+                // the caller instead of being dropped silently.
+                if pending.len() < MAX_PENDING_FAVORITES {
+                    pending.push(photo_id.clone());
+                    pending_dirty = true;
+                } else {
+                    dropped += 1;
+                }
+            }
+        }
+        if pending_dirty {
+            truongpaper_core::set_setting(
+                conn,
+                truongpaper_core::SETTING_PENDING_FAVORITES,
+                &pending,
             )
             .map_err(s)?;
-        if updated == 0
-            && !pending.iter().any(|id| id == photo_id)
-            && pending.len() < MAX_PENDING_FAVORITES
-        {
-            pending.push(photo_id.clone());
-            pending_dirty = true;
         }
+        Ok(dropped)
     }
-    if pending_dirty {
-        truongpaper_core::set_setting(conn, truongpaper_core::SETTING_PENDING_FAVORITES, &pending)
-            .map_err(s)?;
+    let dropped = if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction().map_err(s)?;
+        let dropped = restore_inner(&tx, favorite_ids)?;
+        tx.commit().map_err(s)?;
+        dropped
+    } else {
+        restore_inner(conn, favorite_ids)?
+    };
+    if dropped > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped} photo favorites over the \
+             {MAX_PENDING_FAVORITES} pending-favorites cap (existing pending favorites count toward it)"
+        );
     }
     Ok(())
 }

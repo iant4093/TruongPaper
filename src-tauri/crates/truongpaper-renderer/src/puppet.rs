@@ -712,18 +712,22 @@ fn header_score_inner(
         // single neighbouring phantom tried in turn — see there), never on
         // `exact_header` (which re-enters this penalty and would recurse).
         //
-        // Successor-shift exemption (distance 1 only): when the peer is
-        // this candidate's own +1 successor shift (`peer_id == id >> 8`,
-        // peer `unk[3]` == this name's first byte) the peer must not
-        // penalise a candidate that carries no absorption bonus
-        // (`unk == 0`, or a printable `unk[3]` already charged -20): such
-        // a candidate is the verbatim header and the peer is its shift.
-        // A predecessor phantom absorbing a printable `unk` byte has
-        // `unk != 0` with `unk[3] == 0` (the +15 bonus), so it is not
-        // exempt — the successor-swallow alias that let it escape. The
-        // exemption is also confined to non-empty-first candidates: an
-        // empty-first candidate's +1 peer is the non-empty successor parse
-        // the cluster resolves to (see the scoring note above).
+        // Successor-shift exemption (distances 1 and 2): when the peer is
+        // this candidate's own successor shift (`peer_id == id >> 8`
+        // resp. `id >> 16`, the peer's trailing `unk` bytes == this name's
+        // first byte(s)) the peer must not penalise a candidate that
+        // carries no absorption bonus (`unk == 0`, or a printable `unk[3]`
+        // already charged -20): such a candidate is the verbatim header
+        // and the peer is its shift. A predecessor phantom absorbing a
+        // printable `unk` byte has `unk != 0` with `unk[3] == 0` (the +15
+        // bonus), so it is not exempt — the successor-swallow alias that
+        // let it escape. The distance-1 exemption is confined to
+        // non-empty-first candidates while the successor id stays in the
+        // credible range: an empty-first candidate's +1 peer is the
+        // non-empty successor parse the cluster resolves to (see the
+        // scoring note above), except when that successor id is wildly
+        // out of range (`id >> 8 > 10000`), where it is only this
+        // candidate's shift residue.
         let id_bonus: i32 = if (1..=10_000).contains(&id) {
             15
         } else if id > 100_000 {
@@ -743,6 +747,20 @@ fn header_score_inner(
                 .and_then(|b| b.try_into().ok())
                 .map(i32::from_le_bytes);
             let peer_raw = header_score_inner(bytes, peer, true, false);
+            // Distance-2 successor shift (this candidate's own +2 shift
+            // parse): peer id is the candidate id shifted by two bytes and
+            // the peer's last `unk` bytes swallowed the candidate name's
+            // first two bytes — symmetric to the distance-1 exemption.
+            let successor_shift_exempt2 = dist == 2
+                && !first_empty
+                && id >= 65536
+                && peer_id == Some(id >> 16)
+                && eff
+                    .first()
+                    .is_some_and(|&b| bytes.get(peer + 6) == Some(&b))
+                && eff.get(1).is_some_and(|&b| bytes.get(peer + 7) == Some(&b))
+                && peer_raw.is_some_and(|r| r <= cand_raw)
+                && (unk == 0 || (0x20..=0x7e).contains(&unk_bytes[3]));
             let successor_shift_exempt = dist == 1
                 && !first_empty
                 && id >= 256
@@ -752,10 +770,31 @@ fn header_score_inner(
                     .is_some_and(|&b| bytes.get(peer + 7) == Some(&b))
                 && peer_raw.is_some_and(|r| r <= cand_raw)
                 && (unk == 0 || (0x20..=0x7e).contains(&unk_bytes[3]));
-            if successor_shift_exempt {
+            // Empty-first candidates: their +1 successor parse (same name/
+            // mode/trailer offsets, id>>8) is the parse they lose to in the
+            // documented ambiguous cases (id256/genuine vs phantom) — but
+            // only while that successor id is itself credible. When the
+            // successor id is wildly out of range (id>>8 > 10000), the
+            // successor is this candidate's own shift residue, not an
+            // independent verbatim header, and must not penalise it.
+            let empty_first_wild_exempt = dist == 1
+                && first_empty
+                && id >= 256
+                && (id >> 8) > 10_000
+                && peer_id == Some(id >> 8)
+                && peer_raw.is_some_and(|r| r <= cand_raw);
+            if successor_shift_exempt || successor_shift_exempt2 || empty_first_wild_exempt {
                 continue;
             }
-            if exact_header_excluding(bytes, peer, pos) {
+            // Distance-2 exact penalty requires successor credibility
+            // (mirroring the distance-1 fallback at the id-range check
+            // below): the peer id must be in the credible range. A +2
+            // shift residue of this candidate reads id 0 or a huge
+            // shifted value, and penalising on it punished verbatim
+            // headers for their own shifts.
+            let dist2_credible =
+                dist != 2 || peer_id.is_some_and(|pid| (1..=10_000).contains(&pid));
+            if dist2_credible && exact_header_excluding(bytes, peer, pos) {
                 penalize = true;
                 break;
             }
@@ -824,6 +863,19 @@ fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
         };
         if nb == exclude {
             continue;
+        }
+        // Distance-2 neighbours are this header's own ±2 shift parses
+        // unless their id is in the credible range: a shift residue
+        // (id 0 or a huge shifted value) outscoring `pos` on raw score
+        // is not an independent veto.
+        if delta.abs() == 2 {
+            let nb_id = bytes
+                .get(nb..nb + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes);
+            if !nb_id.is_some_and(|pid| (1..=10_000).contains(&pid)) {
+                continue;
+            }
         }
         if let Some(ns) = header_score_inner(bytes, nb, true, false) {
             if ns > score {

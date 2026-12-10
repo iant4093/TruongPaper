@@ -135,7 +135,12 @@ export const PlaylistEditor: React.FC<{
   };
   // Items past the backend's 1000 cap can never be saved: adding paths cap at
   // the limit and surface a hint instead of silently growing an unsavable draft.
-  const [limitHit, setLimitHit] = useState(false);
+  // The hint is derived from the current draft each render (an externally
+  // replaced over-cap draft shows it; one shrinking back under clears it),
+  // OR from a refused add attempt at exactly the cap.
+  const [limitHitAttempt, setLimitHit] = useState(false);
+  const limitHit = draft.items.length > MAX_PLAYLIST_ITEMS
+    || (limitHitAttempt && draft.items.length >= MAX_PLAYLIST_ITEMS);
   const capItems = (items: PlaylistItem[]): PlaylistItem[] => {
     const capped = items.length > MAX_PLAYLIST_ITEMS;
     setLimitHit(capped);
@@ -165,8 +170,19 @@ export const PlaylistEditor: React.FC<{
     const currentPhotos = leavingSyntheticDraw
       ? []
       : draft.items.filter((i) => i.kind === 'photo_api_draw');
-    const workshop = currentWorkshop.length > 0 ? currentWorkshop : stash.workshop;
-    const photos = currentPhotos.length > 0 ? currentPhotos : stash.photos;
+    // The 1000 cap below applies to the draft VIEW only: the stash keeps
+    // the full lists. When the draft on screen is a capped prefix of a
+    // stash list, the stash's full list wins — otherwise switching away
+    // from a capped draft would commit the truncated list over the full
+    // stash and destroy the items past the cap.
+    const fullList = (draftList: PlaylistItem[], stashList: PlaylistItem[]): PlaylistItem[] =>
+      draftList.length === 0 ? stashList
+        : stashList.length > draftList.length
+          && draftList.every((item, idx) => JSON.stringify(item) === JSON.stringify(stashList[idx]))
+          ? stashList
+          : draftList;
+    const workshop = fullList(currentWorkshop, stash.workshop);
+    const photos = fullList(currentPhotos, stash.photos);
     // An explicit stash (incl. an explicit 0 photos-per-round) wins over the
     // "insert one draw" fallback in mixed mode; photos_only still needs a draw
     // to be a valid non-empty playlist.
@@ -313,15 +329,28 @@ export const PlaylistEditor: React.FC<{
   );
 };
 
+/** Rust `str::trim` set (Pattern_White_Space), as the backend trims ids. */
+const trimRustWs = (s: string): string =>
+  s.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/, '')
+    .replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/, '');
+
 /** True when the playlist can be saved. Mirrors the backend (`save_playlist`):
  *  at least one item the mode actually allows — photos_only needs a photo
- *  draw, workshop_only needs a workshop item (mixed allows either). */
+ *  draw, workshop_only needs a workshop item (mixed allows either) — plus
+ *  its id rejections: a blank (after Rust trim) or >512-char workshop item
+ *  id, or a >512-char playlist id, is refused. */
 export const playlistIsValid = (p: Playlist) => {
-  const name = p.name.trim();
+  const name = trimRustWs(p.name);
   const modeOk = p.mode === 'photos_only'
     ? p.items.some((i) => i.kind === 'photo_api_draw')
     : p.mode === 'workshop_only'
       ? p.items.some((i) => i.kind === 'workshop')
       : p.items.length > 0;
-  return modeOk && p.items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
+  const idsOk = [...trimRustWs(p.playlistId)].length <= 512
+    && p.items.every((i) => {
+      if (i.kind !== 'workshop') return true;
+      const wallpaperId = trimRustWs(i.wallpaperId);
+      return wallpaperId !== '' && [...wallpaperId].length <= 512;
+    });
+  return modeOk && idsOk && p.items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
 };

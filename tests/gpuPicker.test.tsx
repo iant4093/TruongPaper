@@ -74,6 +74,22 @@ describe('GpuPicker', () => {
     await act(async () => { fireEvent.pointerDown(combo); fireEvent.click(combo); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(onChange).not.toHaveBeenCalled();
+    // The same toggle-close on a trigger DESCENDANT: a real press lands
+    // on the label <span> inside the button, not the button itself. The
+    // outside-pointerdown dismiss must ignore descendant targets
+    // (contains(), not target===trigger), so pointerdown alone leaves
+    // the menu open and the bubbled click toggles it closed. An
+    // identity-check dismiss would close on pointerdown and the click
+    // would reopen (net: still open).
+    const labelSpan = combo.querySelector('span')!;
+    expect(labelSpan).toBeTruthy();
+    expect(labelSpan).not.toBe(combo);
+    await act(async () => { fireEvent.pointerDown(labelSpan); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    await act(async () => { fireEvent.click(labelSpan); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('empty adapter list keeps retrying with backoff and retains the saved name as (loading…), never (not found)', async () => {
@@ -444,6 +460,9 @@ describe('GpuPicker', () => {
     await act(async () => { fireEvent.mouseMove(listbox, { clientX: 10, clientY: 10 }); });
     await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 10 }); });
     expect(highlighted()).toBe(1);
+    // The keyboard-active flag rides along: still set after the guarded
+    // (stationary) enter — it is what suppresses the hover paint — …
+    expect(listbox.getAttribute('data-keyboard-active')).toBe('true');
     // Positive control: a REAL pointer move (changed coordinates) onto Alpha
     // does highlight it — the guard is coordinate-based, not mouse-off. (No
     // mouseMove at the new coordinates first: in a real browser the enter
@@ -451,6 +470,8 @@ describe('GpuPicker', () => {
     // position (10,10).)
     await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 30, clientY: 10 }); });
     expect(highlighted()).toBe(0);
+    // …and a genuine pointer takeover CLEARS the flag.
+    expect(screen.getByRole('listbox', { name: 'Test' }).getAttribute('data-keyboard-active')).toBeNull();
   });
 
   it('stationary-cursor guard survives close/reopen seeding, and a vertical-only move counts as a real move', async () => {
@@ -478,6 +499,7 @@ describe('GpuPicker', () => {
     // drag active to Alpha.)
     await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 10 }); });
     expect(highlighted()).toBe(1);
+    expect(screen.getByRole('listbox', { name: 'Test' }).getAttribute('data-keyboard-active')).toBe('true');
     // Genuine mouseEnter semantics, per the Dropdown handler shape
     // (ul onMouseMove tracks; li onMouseEnter applies): a vertical-only
     // move WITHIN the same item is a mouseMove, and real browsers do NOT
@@ -487,10 +509,12 @@ describe('GpuPicker', () => {
     // within-item move produces.)
     await act(async () => { fireEvent.mouseMove(screen.getAllByRole('option')[0], { clientX: 10, clientY: 30 }); });
     expect(highlighted()).toBe(1);
+    expect(screen.getByRole('listbox', { name: 'Test' }).getAttribute('data-keyboard-active')).toBe('true');
     // Positive control: a genuine RE-ENTRY at changed coordinates IS a new
     // mouseEnter against a different last position, and highlights Alpha.
     await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 30, clientY: 30 }); });
     expect(highlighted()).toBe(0);
+    expect(screen.getByRole('listbox', { name: 'Test' }).getAttribute('data-keyboard-active')).toBeNull();
   });
 
   it('stationary-cursor guard uses a pointer position seeded while the dropdown was CLOSED (always-on window tracker)', async () => {
@@ -516,6 +540,7 @@ describe('GpuPicker', () => {
     // guard must keep the keyboard-active Alpine.
     await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 10 }); });
     expect(highlighted()).toBe(1);
+    expect(screen.getByRole('listbox', { name: 'Test' }).getAttribute('data-keyboard-active')).toBe('true');
   });
 
   it('a genuine mouseEnter with ONLY the vertical coordinate changed still highlights (stationary guard compares both axes)', async () => {
@@ -536,13 +561,16 @@ describe('GpuPicker', () => {
     // leave the keyboard-active Alpine highlighted.
     await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 30 }); });
     expect(highlighted()).toBe(0);
+    expect(screen.getByRole('listbox', { name: 'Test' }).getAttribute('data-keyboard-active')).toBeNull();
     expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[0].id);
     // Contrast: a same-coordinates re-entry (item scrolled under a truly
     // stationary cursor) is still guarded after that genuine move.
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(highlighted()).toBe(1);
+    expect(screen.getByRole('listbox', { name: 'Test' }).getAttribute('data-keyboard-active')).toBe('true');
     await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 30 }); });
     expect(highlighted()).toBe(1);
+    expect(screen.getByRole('listbox', { name: 'Test' }).getAttribute('data-keyboard-active')).toBe('true');
   });
 
   it('scroll closes an open dropdown only when its trigger has scrolled fully offscreen', async () => {
@@ -641,6 +669,69 @@ describe('GpuPicker', () => {
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     combo.getBoundingClientRect = () => rect(400);
     await scrollContainer();
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+    // HORIZONTAL exits against the same container clip, with the
+    // container's clip window moved right (x 200..600, y 100..300) so the
+    // window clip alone cannot explain the closes: a trigger fully LEFT
+    // of clipLeft (right 170 <= 200, still on-screen) closes…
+    container.getBoundingClientRect = () => ({ ...rect(100, 200), bottom: 300, height: 200, width: 400, right: 600 }) as DOMRect;
+    combo.getBoundingClientRect = () => rect(150, 250);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    combo.getBoundingClientRect = () => rect(150, 50);
+    await scrollContainer();
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+    // …and fully RIGHT of clipRight (left 650 >= 600, still on-screen).
+    combo.getBoundingClientRect = () => rect(150, 250);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    combo.getBoundingClientRect = () => rect(150, 650);
+    await scrollContainer();
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('a HIDDEN-only ancestor (overflow hidden, no auto/scroll) still clips the trigger out', async () => {
+    // The clip walk matches overflow hidden/clip as well as auto/scroll:
+    // a non-scrollable hidden ancestor (e.g. a masked pane) detaches the
+    // trigger just the same. (The scrollable-ancestor pin above cannot
+    // see a walk that only matched auto/scroll.)
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']];
+    await act(async () => {
+      render(
+        <div style={{ overflowY: 'hidden', overflowX: 'hidden' }}>
+          <Dropdown label="Test" value="a" options={options} onChange={onChange} />
+        </div>,
+      );
+    });
+    const combo = screen.getByRole('combobox', { name: 'Test' }) as HTMLButtonElement;
+    const container = combo.parentElement!.parentElement! as HTMLElement;
+    expect(getComputedStyle(container).overflowY).toBe('hidden');
+    expect(getComputedStyle(container).overflowX).toBe('hidden');
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    const rect = (top: number, left = 0) => ({
+      x: left, y: top, left, right: left + 120, top, bottom: top + 32, width: 120, height: 32,
+      toJSON() { return {}; },
+    }) as DOMRect;
+    // Hidden container's clip window y 100..300, x 0..400.
+    container.getBoundingClientRect = () => ({ ...rect(100), bottom: 300, height: 200, width: 400, right: 400 }) as DOMRect;
+    // Trigger INSIDE the hidden clip: stays open across placement passes.
+    combo.getBoundingClientRect = () => rect(150);
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    // Trigger fully ABOVE the hidden clip (still inside the window
+    // viewport): the placement loop closes it — no scroll event exists
+    // for a non-scrollable container, so this also pins that the
+    // every-frame placement pass (not just scroll handlers) applies clips.
+    combo.getBoundingClientRect = () => rect(10);
     await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
     expect(combo.getAttribute('aria-expanded')).toBe('false');
     expect(onChange).not.toHaveBeenCalled();

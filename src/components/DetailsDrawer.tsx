@@ -10,6 +10,7 @@ import { confirmAction, toast } from '../store/feedback';
 import { WALLPAPER_TYPE_LABEL, formatBytes, photoPreviewSrc, plural, wallpaperPreviewSrc } from '../lib/format';
 import { PhotoSourceSettings, PlaylistDetails } from './SourceDetails';
 import { ensureApplicationTrusted } from './applicationTrust';
+import { beginWallpaperFavorite, endWallpaperFavorite, useWallpaperFavoritePending } from './WallpaperCard';
 import type { WallpaperSource } from '../types/ipc';
 import type { StudioTab } from '../App';
 
@@ -67,6 +68,46 @@ export const DetailsDrawer: React.FC<{
     const btn = applyBtnRef.current;
     (btn && !btn.disabled ? btn : favoriteBtnRef.current ?? closeRef.current)?.focus();
   }, [applying, closeRef]);
+  // Favorite toggle: guarded by the shared pending registry (a card star
+  // write in flight disables this toggle and vice versa).
+  const favPending = useWallpaperFavoritePending(selected?.wallpaperId ?? '');
+  const favPendingRenderRef = useRef(false);
+  favPendingRenderRef.current = favPending;
+  const favHadFocusRef = useRef(false);
+  const prevFavPendingRef = useRef(false);
+  useEffect(() => {
+    const wasPending = prevFavPendingRef.current;
+    prevFavPendingRef.current = favPending;
+    if (!wasPending || favPending || !favHadFocusRef.current) return;
+    favHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const btn = favoriteBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+  }, [favPending]);
+  // Remove settle refocus: cancel/failure → the Remove button; success →
+  // the drawer close button (or view heading when the drawer is gone).
+  const removeBtnRef = useRef<HTMLButtonElement>(null);
+  const removeHadFocusRef = useRef(false);
+  const removingRenderRef = useRef(false);
+  removingRenderRef.current = removing;
+  const removeOutcomeRef = useRef<'cancel' | 'failure' | 'success' | null>(null);
+  const prevRemovingRef = useRef(false);
+  useEffect(() => {
+    const wasRemoving = prevRemovingRef.current;
+    prevRemovingRef.current = removing;
+    if (!wasRemoving || removing) return;
+    const outcome = removeOutcomeRef.current;
+    removeOutcomeRef.current = null;
+    if (document.activeElement !== document.body) { removeHadFocusRef.current = false; return; }
+    if (outcome === 'success') {
+      removeHadFocusRef.current = false;
+      (closeRef.current ?? document.querySelector<HTMLElement>('.view-content h2[tabindex="-1"]'))?.focus();
+      return;
+    }
+    if (!removeHadFocusRef.current) return;
+    removeHadFocusRef.current = false;
+    removeBtnRef.current?.focus();
+  }, [removing, closeRef]);
 
   if (!photoSource && !selected && !playlist) return null;
   const title = photoSource ? 'Ian Truong Photography' : playlist ? playlist.name : selected!.title;
@@ -93,10 +134,13 @@ export const DetailsDrawer: React.FC<{
     if (!selected || removingRef.current) return;
     removingRef.current = true;
     setRemoving(true);
+    removeOutcomeRef.current = 'cancel';
     try {
       const ok = await confirmAction(`Remove “${selected.title}” from your library?`, 'Remove', 'This deletes its files from this computer.');
       if (!ok) return;
+      removeOutcomeRef.current = 'failure';
       await deleteWallpaper(selected.wallpaperId);
+      removeOutcomeRef.current = 'success';
       toast.success(`Removed ${selected.title}`);
       onClose();
     } catch (err) { toast.error(err, 'Could not remove'); }
@@ -135,8 +179,19 @@ export const DetailsDrawer: React.FC<{
             </button>
           )}
           {selected && (
-            <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite}
-              onClick={() => setWallpaperFavorite(selected.wallpaperId, !selected.isFavorite).catch((e) => toast.error(e, 'Could not update favorites'))}>
+            <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite} disabled={favPending} aria-busy={favPending || undefined}
+              onFocus={() => { favHadFocusRef.current = true; }}
+              onBlur={(event) => {
+                if (favPendingRenderRef.current) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) favHadFocusRef.current = false;
+              }}
+              onClick={async () => {
+                const wallpaperId = selected.wallpaperId;
+                if (!beginWallpaperFavorite(wallpaperId)) return;
+                try { await setWallpaperFavorite(wallpaperId, !selected.isFavorite); }
+                catch (e) { toast.error(e, 'Could not update favorites'); }
+                finally { endWallpaperFavorite(wallpaperId); }
+              }}>
               <Star size={14} fill={selected.isFavorite ? 'currentColor' : 'none'} />{selected.isFavorite ? 'Favorited' : 'Add to favorites'}
             </button>
           )}
@@ -160,7 +215,13 @@ export const DetailsDrawer: React.FC<{
             onPropertyChange={(k, v) => setLocalWallpaperProperty(selected.wallpaperId, k, v)}
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
           <div className="inspector-danger">
-            <button type="button" className="button button-danger-quiet" disabled={removing} aria-busy={removing} onClick={() => void remove()}>
+            <button type="button" ref={removeBtnRef} className="button button-danger-quiet" disabled={removing} aria-busy={removing}
+              onFocus={() => { removeHadFocusRef.current = true; }}
+              onBlur={(event) => {
+                if (removingRenderRef.current) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) removeHadFocusRef.current = false;
+              }}
+              onClick={() => void remove()}>
               <Trash2 size={14} /> {removing ? 'Removing…' : 'Remove from library…'}
             </button>
           </div>

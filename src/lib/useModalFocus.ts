@@ -22,26 +22,49 @@ function isIframeElement(el: HTMLElement): el is HTMLIFrameElement {
   return Ctor ? el instanceof Ctor : false;
 }
 
-/** A present, non-empty `tabindex` attribute. `tabindex=""` (or whitespace only)
- *  is an invalid integer whose value is taken as absent, exactly like a missing
- *  attribute — it must not count as an explicit tab stop. */
-function hasValidTabIndex(el: HTMLElement): boolean {
+/** Strict integer parse of the `tabindex` attribute: only an optional sign and
+ *  digits (HTML ASCII whitespace may surround them) is a valid integer; anything
+ *  else (`""`, `"abc"`, `"1.5"`, `"2x"`) is invalid and counts as absent, exactly
+ *  like a missing attribute — never trust the reflected `tabIndex` for it. */
+function parsedTabIndex(el: HTMLElement): number | null {
   const attr = el.getAttribute('tabindex');
-  return attr !== null && attr.trim() !== '';
+  if (attr === null || !/^[ \t\n\f\r]*[+-]?\d+[ \t\n\f\r]*$/.test(attr)) return null;
+  const value = Number.parseInt(attr, 10);
+  return Number.isFinite(value) ? value : null;
+}
+
+
+/** The `<img>` whose `usemap` references this area's `<map>`, if any. The reference
+ *  is the fragment after the FIRST `#` in the `usemap` value, and resolves to the
+ *  first `<map>` in tree order whose `id` OR `name` equals that fragment (an area in
+ *  a later duplicate map is not referenced). */
+function referencingImgForArea(el: HTMLElement): HTMLElement | null {
+  if (el.tagName !== 'AREA' || !el.hasAttribute('href')) return null;
+  let mapNode: HTMLElement | null = el.parentElement;
+  while (mapNode && mapNode.tagName !== 'MAP') mapNode = mapNode.parentElement;
+  if (!mapNode) return null;
+  const doc = el.ownerDocument;
+  if (!doc) return null;
+  const maps = [...doc.querySelectorAll('map')];
+  for (const img of doc.querySelectorAll('img')) {
+    const usemap = img.getAttribute('usemap');
+    if (usemap === null) continue;
+    const hashAt = usemap.indexOf('#');
+    if (hashAt < 0) continue;
+    const fragment = usemap.slice(hashAt + 1);
+    if (!fragment) continue;
+    const firstMatchingMap = maps.find(
+      (candidate) => candidate.id === fragment || candidate.getAttribute('name') === fragment,
+    );
+    if (firstMatchingMap === mapNode) return img as HTMLElement;
+  }
+  return null;
 }
 
 /** An `<area href>` is a tab stop only when it sits in a `<map>` that some
  *  `<img usemap>` in the same document references (the spec's referenced-map rule). */
 function isAreaInReferencedMap(el: HTMLElement): boolean {
-  if (el.tagName !== 'AREA' || !el.hasAttribute('href')) return false;
-  let node = el.parentElement;
-  while (node && node.tagName !== 'MAP') node = node.parentElement;
-  if (!node) return false;
-  const name = node.getAttribute('name') ?? node.id;
-  if (!name) return false;
-  const doc = el.ownerDocument;
-  if (!doc) return false;
-  return [...doc.querySelectorAll('img')].some((img) => img.getAttribute('usemap') === `#${name}`);
+  return referencingImgForArea(el) !== null;
 }
 
 type ContentEditableState = 'host' | 'false';
@@ -106,14 +129,16 @@ function isTabbable(el: HTMLElement): boolean {
   // its first summary (below) and is not a stop of its own.
   const isSummarylessDetails = el.tagName === 'DETAILS'
     && ![...el.children].some((child) => child.tagName === 'SUMMARY');
-  const hasTabIndex = hasValidTabIndex(el);
+  const parsedTab = parsedTabIndex(el);
+  const hasTabIndex = parsedTab !== null;
   const tabIndexAttr = el.getAttribute('tabindex');
-  const invalidTabIndex = tabIndexAttr !== null && tabIndexAttr.trim() === '';
+  const invalidTabIndex = tabIndexAttr !== null && parsedTab === null;
   const naturallyTabbable =
     isFirstSummary
     || isSummarylessDetails
     || ((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))
     || editingHost
+    || el.tagName === 'IFRAME'
     || ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)
     || (el.tagName === 'A' && el.hasAttribute('href'))
     || (el.tagName === 'AREA' && isAreaInReferencedMap(el));
@@ -125,6 +150,9 @@ function isTabbable(el: HTMLElement): boolean {
   const NATIVELY_TABBABLE = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
   if (contentEditableAttr !== null && !editingHost && !hasTabIndex
     && !NATIVELY_TABBABLE.has(el.tagName)
+    && el.tagName !== 'IFRAME'
+    && !isSummarylessDetails
+    && !(el.tagName === 'AREA' && isAreaInReferencedMap(el))
     && !(el.tagName === 'A' && el.hasAttribute('href'))
     && !((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))) {
     return false;
@@ -138,13 +166,13 @@ function isTabbable(el: HTMLElement): boolean {
   // carries its own valid explicit tabindex (0/positive). The NEAREST VALID
   // ancestor state decides (invalid values inherit past themselves): a nearer
   // `"false"` island breaks the host and re-enables its descendants.
-  if (hasEditingHostAncestor(el) && !(hasTabIndex && el.tabIndex >= 0)) return false;
+  if (hasEditingHostAncestor(el) && !(parsedTab !== null && parsedTab >= 0)) return false;
   if (invalidTabIndex) {
-    // `tabindex=""` counts as absent: only an element tabbable by nature passes
-    // (an href-less `<a tabindex="">` is not, whatever the engine's reflected
-    // tabIndex for the invalid value happens to be).
+    // An invalid `tabindex` (`""`, `"abc"`, `"1.5"`) counts as absent: only an
+    // element tabbable by nature passes (an href-less `<a tabindex="">` is not,
+    // whatever the engine's reflected tabIndex for the invalid value be).
     if (!naturallyTabbable) return false;
-  } else if (el.tabIndex < 0 && !(naturallyTabbable && !hasTabIndex)) return false;
+  } else if ((parsedTab ?? el.tabIndex) < 0 && !(naturallyTabbable && !hasTabIndex)) return false;
   // The `[tabindex]` selector branch would otherwise admit disabled controls
   // (e.g. a disabled button carrying a tabindex). The `disabled` attribute only
   // disables form controls — on an `a[href]` or a `summary` it has no effect.
@@ -155,6 +183,10 @@ function isTabbable(el: HTMLElement): boolean {
   } catch { /* selector unsupported: the checks above still apply */ }
   if (isInputElement(el) && el.type === 'hidden') return false;
   if (el.closest('[inert]')) return false;
+  // An `<area>` has no rendering of its own: its visibility is that of the `<img>`
+  // whose `usemap` references its map (computed display/visibility of the img and
+  // its ancestors), never the area's own computed style.
+  const visibilityEl = el.tagName === 'AREA' ? (referencingImgForArea(el) ?? el) : el;
   // Ancestor checks `checkVisibility`/jsdom do not reliably apply, decided by computed
   // style so an author `display` override beats the `hidden` attribute: a closed
   // `<details>` shows only its first summary (everything slotted outside it is
@@ -162,7 +194,7 @@ function isTabbable(el: HTMLElement): boolean {
   // `display: none` (incl. an un-overridden `[hidden]`) ancestor hides its subtree.
   try {
     if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
-      let node: HTMLElement | null = el;
+      let node: HTMLElement | null = visibilityEl;
       let childOnPath: HTMLElement | null = null;
       while (node) {
         if (childOnPath && node.tagName === 'DETAILS' && !node.hasAttribute('open')) {
@@ -178,17 +210,27 @@ function isTabbable(el: HTMLElement): boolean {
       }
     }
   } catch { /* keep the element: the visibility checks below still apply */ }
-  const checkable = el as HTMLElement & { checkVisibility?: (options?: { checkVisibilityCSS?: boolean }) => boolean };
+  const checkable = visibilityEl as HTMLElement & { checkVisibility?: (options?: { checkVisibilityCSS?: boolean }) => boolean };
   if (typeof checkable.checkVisibility === 'function') {
     try {
-      if (!checkable.checkVisibility({ checkVisibilityCSS: true })) return false;
+      if (!checkable.checkVisibility({ checkVisibilityCSS: true })) {
+        // `display: contents` generates no box of its own, so the box-based
+        // checkVisibility result must not hide it: its ancestors (already walked
+        // above) decide. A contents control is tabbable.
+        let isContents = false;
+        try {
+          isContents = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+            && window.getComputedStyle(visibilityEl).display === 'contents';
+        } catch { /* keep the visibility verdict */ }
+        if (!isContents) return false;
+      }
     } catch { /* keep the element */ }
   } else if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
     // Fallback when `checkVisibility` is unavailable: walk the ancestor chain,
     // because an element's own computed style does not reflect a `display: none`
     // (or hidden visibility) ancestor hiding it.
     try {
-      let node: HTMLElement | null = el;
+      let node: HTMLElement | null = visibilityEl;
       // `display: none` on any ancestor hides the whole subtree, but `visibility` is
       // overridable: the nearest ancestor-or-self that *specifies* a visibility wins,
       // so a descendant explicitly `visibility: visible` inside a hidden ancestor is
@@ -209,9 +251,48 @@ function isTabbable(el: HTMLElement): boolean {
   return true;
 }
 
+/** Focusable candidates in flat-tree order: the root itself first, then descendants
+ *  walking the composed tree — shadow-root children for hosts, assigned nodes (in
+ *  order) for slots, light children otherwise. */
+function collectFocusable(root: HTMLElement): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const seen = new Set<Element>();
+  const visit = (node: Element): void => {
+    if (seen.has(node)) return;
+    seen.add(node);
+    try {
+      if (node.matches(FOCUSABLE)) out.push(node as HTMLElement);
+    } catch { /* selector unsupported on this node: still traverse below */ }
+    const el = node as HTMLElement;
+    if (el.tagName === 'SLOT') {
+      let assigned: Node[] = [];
+      try {
+        const slot = el as unknown as HTMLSlotElement;
+        if (typeof slot.assignedNodes === 'function') assigned = slot.assignedNodes({ flatten: true });
+      } catch { assigned = []; }
+      if (assigned.length > 0) {
+        for (const child of assigned) {
+          if (child.nodeType === 1) visit(child as Element);
+        }
+        return;
+      }
+      // No assigned nodes: fall through to the slot's own (fallback) children.
+    }
+    let shadow: ShadowRoot | null = null;
+    try { shadow = el.shadowRoot ?? null; } catch { shadow = null; }
+    if (shadow) {
+      for (const child of [...shadow.children]) visit(child);
+      return;
+    }
+    for (const child of [...el.children]) visit(child);
+  };
+  visit(root);
+  return out;
+}
+
 /** Tabbable elements in tab order: positive tabIndex first (ascending), then document order. */
 function tabbableIn(root: HTMLElement): HTMLElement[] {
-  const items = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(isTabbable);
+  const items = collectFocusable(root).filter(isTabbable);
   // Radio groups (same name + same form owner): only the checked radio — or,
   // when none is checked, the first enabled one — is a tab stop; every other
   // member is reachable with arrow keys once the group has focus. Unnamed
@@ -250,11 +331,18 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
       if (representative && members.includes(representative)) radioTabStops.add(representative);
     }
   }
-  const groupFiltered = radioTabStops.size === 0
-    ? items
-    : items.filter((el) => !(isInputElement(el) && el.type === 'radio' && el.name) || radioTabStops.has(el));
+  // Filter unconditionally (no empty-set shortcut): when the sole group's
+  // representative lives OUTSIDE this root, no in-root radio is a stop — filtering
+  // to none, not admitting every in-root member as its own stop.
+  const groupFiltered = items.filter(
+    (el) => !(isInputElement(el) && el.type === 'radio' && el.name) || radioTabStops.has(el),
+  );
   return groupFiltered
-    .map((el, index) => ({ el, index, rank: el.tabIndex > 0 ? el.tabIndex : Number.POSITIVE_INFINITY }))
+    .map((el, index) => {
+      const parsed = parsedTabIndex(el);
+      const rankValue = parsed ?? el.tabIndex;
+      return { el, index, rank: rankValue > 0 ? rankValue : Number.POSITIVE_INFINITY };
+    })
     .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
     .map(({ el }) => el);
 }
@@ -338,8 +426,11 @@ export function useModalFocus(
             ? (items[frameIndex - 1] ?? items[items.length - 1])
             : (items[frameIndex + 1] ?? items[0]);
         } else {
+          // The frame itself is excluded from the tab order: search from the exit
+          // side — forward finds the first following item, Shift+Tab REVERSE-searches
+          // for the nearest preceding one (not the first preceding in tab order).
           target = event.shiftKey
-            ? items.find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
+            ? [...items].reverse().find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
             : items.find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
           target ??= event.shiftKey ? items[items.length - 1] : items[0];
         }
@@ -423,8 +514,11 @@ export function useModalFocus(
     }
     // Focus-boundary guard for frames we cannot listen into: once focus has
     // entered an inaccessible frame, a focusin landing OUTSIDE the dialog is
-    // an exit through the frame boundary — pull it back to the item after
-    // the frame instead of letting it escape the trap.
+    // an exit through the frame boundary — pull it back inside instead of
+    // letting it escape the trap. Direction-aware: the exit target's position
+    // relative to the frame says which way focus left — a backward (Shift+Tab)
+    // exit lands before the frame and returns to its PREDECESSOR (wrapping to
+    // the last item), a forward exit to its successor (wrapping to the first).
     let enteredInaccessibleFrame: HTMLIFrameElement | null = null;
     const onFocusInBoundary = (event: FocusEvent) => {
       if (!isTopEscapeLayer(layer) || !dialogRef.current) return;
@@ -442,8 +536,26 @@ export function useModalFocus(
       const frame = enteredInaccessibleFrame;
       enteredInaccessibleFrame = null;
       const items = focusable();
+      let backward = false;
+      try {
+        backward = !!(frame.compareDocumentPosition(target) & Node.DOCUMENT_POSITION_PRECEDING);
+      } catch { backward = false; }
       const at = items.indexOf(frame);
-      (items[at + 1] ?? items[0])?.focus();
+      let rescue: HTMLElement | undefined;
+      if (at >= 0) {
+        rescue = backward
+          ? (items[at - 1] ?? items[items.length - 1])
+          : (items[at + 1] ?? items[0]);
+      } else if (backward) {
+        rescue = [...items].reverse().find(
+          (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING),
+        ) ?? items[items.length - 1];
+      } else {
+        rescue = items.find(
+          (item) => !!(frame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING),
+        ) ?? items[0];
+      }
+      rescue?.focus();
     };
     document.addEventListener('focusin', onFocusInBoundary, true);
     return () => {

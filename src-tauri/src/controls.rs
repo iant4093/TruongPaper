@@ -8,16 +8,16 @@
 //!   [`SETTING_MONITOR_VOLUMES`] (`{ monitorId: 0..1 }`) are restored at startup before the
 //!   first frame.
 
-use crate::commands::monitor::{apply_user_pause, live_monitors};
+use crate::commands::monitor::live_monitors;
 use crate::commands::photo::{rotate_photo_next, PhotoServiceState};
 use crate::host::WallpaperHost;
-use crate::models::WallpaperSource;
+use crate::models::{PlaybackPauseChanged, WallpaperSource, EVENT_PLAYBACK_PAUSE_CHANGED};
 use crate::state::AppState;
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use tauri::{AppHandle, Listener, Manager};
+use tauri::{AppHandle, Emitter, Listener, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use truongpaper_core::{get_setting, set_setting, CoreResult};
 
@@ -25,6 +25,11 @@ use truongpaper_core::{get_setting, set_setting, CoreResult};
 pub const SETTING_USER_PAUSE: &str = "user_pause";
 /// `settings` key of the persisted per-display volumes.
 pub const SETTING_MONITOR_VOLUMES: &str = "monitor_volumes";
+/// `settings` key of the backend-persisted Studio selection, written by the
+/// selected-monitor listener on every applied frontend event and seeded
+/// back into [`SELECTED_MONITOR`] by [`restore_persisted`] at startup, so
+/// tray/hotkey Next targets the restored display before Studio interaction.
+pub const SETTING_SELECTED_MONITOR_ID: &str = "selected_monitor_id";
 
 // ---------------------------------------------------------------------------------------------
 // Persistence
@@ -169,9 +174,17 @@ pub fn legacy_monitor_id_renames() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Applies the persisted pause and display volumes to the host. Called once during setup,
-/// before the render thread and the webview bridge start, so the first frame already honors them.
+/// Applies the persisted pause and display volumes to the host, and seeds
+/// the backend Studio selection from [`SETTING_SELECTED_MONITOR_ID`] when
+/// present. Called once during setup, before the render thread and the
+/// webview bridge start, so the first frame already honors them — and so a
+/// tray/hotkey Next before Studio is shown still targets the display the
+/// user last selected (the frontend otherwise only reports its selection
+/// after an in-Studio change, leaving the backend at `None`/primary).
 pub fn restore_persisted(conn: &Connection, host: &WallpaperHost) {
+    if let Ok(Some(selected)) = get_setting::<String>(conn, SETTING_SELECTED_MONITOR_ID) {
+        set_selected_monitor(Some(selected));
+    }
     let pause = load_pause(conn);
     host.set_user_paused(None, pause.global);
     for (id, paused) in &pause.monitors {
@@ -194,11 +207,15 @@ pub const EVENT_SELECTED_MONITOR: &str = "ui://selected-monitor";
 /// Display currently selected in Studio (`None` until the UI reports one),
 /// plus the highest frontend `seq` token applied so far. The frontend
 /// stamps every selection with a monotonic token (`Date.now()`-based, so
-/// tokens order across windows) and ignores events at or below the token
-/// it last applied; the backend listener must do the same, or a stale
-/// cross-window event delivered late would revert the tray/hotkey target
-/// to an older display. Both fields live under one lock so the check and
-/// the store are atomic.
+/// tokens order across windows); the backend listener drops tokens below
+/// the last applied one, or a stale cross-window event delivered late
+/// would revert the tray/hotkey target to an older display. An *equal*
+/// token is the one exception: the frontend generator
+/// (`max(Date.now(), own + 1)`) can mint the same millisecond token in two
+/// windows for *different* displays, and first-wins would keep whichever
+/// happened to land first — so an equal token naming a different monitor
+/// applies, while equal + same monitor is a duplicate and drops. Both
+/// fields live under one lock so the check and the store are atomic.
 #[derive(Debug, Default)]
 struct SelectedMonitorState {
     monitor_id: Option<String>,
@@ -212,7 +229,11 @@ static SELECTED_MONITOR: Mutex<SelectedMonitorState> =
     });
 
 /// Direct (Rust-side) selection set: unconditional, and it leaves the
-/// event `seq` guard untouched so a later stale event still loses.
+/// event `seq` guard untouched so a later stale event still loses. This is
+/// the production seeding path for a restored selection
+/// ([`restore_persisted`] at startup); the frontend otherwise drives the
+/// selection through [`EVENT_SELECTED_MONITOR`], which
+/// [`listen_selected_monitor`] applies (and persists) the same way.
 pub fn set_selected_monitor(monitor_id: Option<String>) {
     SELECTED_MONITOR.lock().monitor_id = monitor_id.filter(|id| !id.trim().is_empty());
 }
@@ -221,19 +242,26 @@ pub fn selected_monitor() -> Option<String> {
     SELECTED_MONITOR.lock().monitor_id.clone()
 }
 
-/// Applies one `ui://selected-monitor` event: a token at or below the last
+/// Applies one `ui://selected-monitor` event: a token below the last
 /// applied one is stale and ignored entirely; a fresher token is recorded
 /// even when the monitor is unchanged (mirroring the frontend listener).
-/// Events without a token apply unconditionally.
+/// An equal token applies only when it names a different monitor than the
+/// last applied one (same-millisecond tokens minted independently by two
+/// windows — see [`SelectedMonitorState`]); equal + same monitor drops as
+/// a duplicate. Events without a token apply unconditionally.
 fn apply_selected_monitor(monitor_id: Option<String>, seq: Option<u64>) {
     let mut state = SELECTED_MONITOR.lock();
+    let monitor_id = monitor_id.filter(|id| !id.trim().is_empty());
     if let Some(seq) = seq {
-        if seq <= state.seq {
+        if seq < state.seq {
+            return;
+        }
+        if seq == state.seq && state.monitor_id == monitor_id {
             return;
         }
         state.seq = seq;
     }
-    state.monitor_id = monitor_id.filter(|id| !id.trim().is_empty());
+    state.monitor_id = monitor_id;
 }
 
 /// Parses an `ui://selected-monitor` payload.
@@ -267,10 +295,26 @@ fn apply_selected_payload(payload: &str) {
     apply_selected_monitor(monitor_id, seq);
 }
 
+/// Persists the current backend selection under
+/// [`SETTING_SELECTED_MONITOR_ID`], so [`restore_persisted`] can seed it
+/// again next startup (before Studio shows/restores its own selection).
+fn persist_selected_monitor(conn: &Connection) -> CoreResult<()> {
+    set_setting(conn, SETTING_SELECTED_MONITOR_ID, &selected_monitor())
+}
+
 /// Tracks the Studio display selection so the tray and hotkeys act on it.
+/// Every applied event is also persisted backend-side
+/// ([`persist_selected_monitor`]): the frontend's own copy lives in
+/// `localStorage`, which only an in-Studio change emits — persisting here
+/// is what lets a later startup seed the backend selection from settings
+/// instead of defaulting to the primary display.
 pub fn listen_selected_monitor(app: &AppHandle) {
-    app.listen(EVENT_SELECTED_MONITOR, |event| {
+    let app_handle = app.clone();
+    app.listen(EVENT_SELECTED_MONITOR, move |event| {
         apply_selected_payload(event.payload());
+        if let Some(state) = app_handle.try_state::<AppState>() {
+            let _ = persist_selected_monitor(&state.db.lock());
+        }
     });
 }
 
@@ -556,6 +600,10 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             if !can_advance {
                 return Err("This playlist has nothing to advance".into());
             }
+            // The simulation above awaits (Application executable hashes):
+            // an updater shutdown may have begun meanwhile, so recheck
+            // before queueing the forced Next for a dying scheduler.
+            crate::commands::updater::ensure_not_updater_shutdown()?;
             crate::scheduler::request_next(monitor_id);
             Ok(())
         }
@@ -588,13 +636,33 @@ pub fn toggle_pause_now(app: &AppHandle) -> Result<(), String> {
     crate::commands::updater::ensure_not_updater_shutdown()?;
     let state = app.try_state::<AppState>().ok_or("App is starting")?;
     let monitors = live_monitors(app);
+    // Atomic read-decide-write under the DB lock — the same lock
+    // `apply_user_pause` (commands::monitor) holds across its persist +
+    // host setter, inlined here because that helper takes the lock itself
+    // (holding it across the call would deadlock) and the decision must
+    // not be separated from the write it steers: deciding from the host
+    // state and only then applying let a concurrent pause write land in
+    // between, so two rapid toggles both read "unpaused" and both paused
+    // instead of the second resuming. Persist first (a failed write keeps
+    // the old host state), setter and emit under the same lock so emit
+    // order is persist order (see `apply_user_pause`).
+    let conn = state.db.lock();
     let pause = if monitors.is_empty() {
         // No live display: still flip the global flag.
         !state.host.user_paused("")
     } else {
         monitors.iter().any(|m| !state.host.user_paused(&m.id))
     };
-    apply_user_pause(app, &state, None, pause)
+    persist_pause(&conn, None, pause).map_err(|err| err.to_string())?;
+    state.host.set_user_paused(None, pause);
+    let _ = app.emit(
+        EVENT_PLAYBACK_PAUSE_CHANGED,
+        PlaybackPauseChanged {
+            monitor_id: None,
+            paused: pause,
+        },
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1192,11 +1260,13 @@ mod tests {
         set_selected_monitor(Some("  ".into()));
         assert_eq!(selected_monitor(), None);
 
-        // Frontend seq tokens: stale (<= last applied) events are ignored,
+        // Frontend seq tokens: below-last-applied events are ignored,
         // fresher ones apply, and a token is recorded even when the monitor
-        // is unchanged. Token-less events apply unconditionally (the
-        // frontend listener treats them the same way). This test is the
-        // only writer of the shared selection state, so reset it first.
+        // is unchanged. Equal tokens apply only for a *different* monitor
+        // (same-ms tokens minted by two windows); equal + same monitor
+        // drops. Token-less events apply unconditionally (the frontend
+        // listener treats them the same way). This test is the only writer
+        // of the shared selection state, so reset it first.
         {
             let mut state = SELECTED_MONITOR.lock();
             state.monitor_id = None;
@@ -1213,8 +1283,14 @@ mod tests {
         apply_selected_payload(r#"{"monitorId":"M-STALE","seq":10}"#);
         assert_eq!(
             selected_monitor().as_deref(),
-            Some("M2"),
-            "equal seq is stale"
+            Some("M-STALE"),
+            "equal seq for a different monitor applies (same-ms cross-window)"
+        );
+        apply_selected_payload(r#"{"monitorId":"M-STALE","seq":10}"#);
+        assert_eq!(
+            selected_monitor().as_deref(),
+            Some("M-STALE"),
+            "equal seq for the same monitor is a duplicate and drops"
         );
         apply_selected_payload(r#"{"monitorId":"M3","seq":11}"#);
         assert_eq!(selected_monitor().as_deref(), Some("M3"));
@@ -1224,18 +1300,43 @@ mod tests {
             Some("M4"),
             "token-less events apply unconditionally"
         );
-        apply_selected_payload(r#"{"monitorId":"M-STALE","seq":11}"#);
+        apply_selected_payload(r#"{"monitorId":"M2","seq":10}"#);
         assert_eq!(
             selected_monitor().as_deref(),
             Some("M4"),
-            "a token-less apply leaves the seq guard untouched"
+            "a token-less apply leaves the seq guard (11) untouched"
+        );
+        apply_selected_payload(r#"{"monitorId":"M4","seq":11}"#);
+        assert_eq!(
+            selected_monitor().as_deref(),
+            Some("M4"),
+            "equal seq + same monitor drops"
         );
         apply_selected_payload(r#"{"monitorId":"M4","seq":12}"#);
         apply_selected_payload(r#"{"monitorId":"M-STALE","seq":12}"#);
         assert_eq!(
             selected_monitor().as_deref(),
-            Some("M4"),
-            "the same-monitor fresh seq was recorded (12 is now stale)"
+            Some("M-STALE"),
+            "the same-monitor fresh seq was recorded, then equal+different applied"
+        );
+        // Backend persistence + startup seeding: an applied selection is
+        // persisted under `selected_monitor_id`, and `restore_persisted`
+        // seeds it back before Studio is shown.
+        apply_selected_payload(r#"{"monitorId":"M-SEED","seq":20}"#);
+        assert_eq!(selected_monitor().as_deref(), Some("M-SEED"));
+        let conn = test_db();
+        persist_selected_monitor(&conn).unwrap();
+        assert_eq!(
+            get_setting::<String>(&conn, SETTING_SELECTED_MONITOR_ID).unwrap(),
+            Some("M-SEED".to_string())
+        );
+        set_selected_monitor(None);
+        assert_eq!(selected_monitor(), None);
+        restore_persisted(&conn, &WallpaperHost::new());
+        assert_eq!(
+            selected_monitor().as_deref(),
+            Some("M-SEED"),
+            "startup seeding restores the persisted backend selection"
         );
         {
             let mut state = SELECTED_MONITOR.lock();

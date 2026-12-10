@@ -5,6 +5,8 @@
 //! brightness and alpha are applied by the GPU when the bitmap is composited).
 
 use ab_glyph::{point, Font, FontRef, FontVec, PxScale, ScaleFont};
+use std::collections::HashMap;
+use std::rc::Rc;
 use truongpaper_we_formats::WeVirtualFileSystem;
 
 /// Largest bitmap side in pixels; larger layers are scaled by the sampler.
@@ -517,6 +519,7 @@ pub fn rasterize(
     // of zero-advance combining marks over one spot) must not rasterize
     // unboundedly just because each individual glyph is small.
     let mut raster_budget: u64 = MAX_TOTAL_RASTER_PIXELS;
+    let mut outline_cache: OutlineCache = HashMap::new();
     for line in layout_text(&metrics, text, (width as f32, height as f32), style) {
         let mut x = line.x;
         let mut prev: Option<ab_glyph::GlyphId> = None;
@@ -537,7 +540,7 @@ pub fn rasterize(
                 if raster_budget == 0 {
                     continue;
                 }
-                if let Some(outlined) = fb.outline_glyph(glyph) {
+                if let Some(outlined) = cached_outline_glyph(fb, glyph, &mut outline_cache) {
                     blit(&mut bitmap, &outlined, &mut raster_budget);
                 }
                 continue;
@@ -558,7 +561,7 @@ pub fn rasterize(
             if raster_budget == 0 {
                 continue;
             }
-            let Some(outlined) = font.outline_glyph(glyph) else {
+            let Some(outlined) = cached_outline_glyph(font, glyph, &mut outline_cache) else {
                 continue;
             };
             blit(&mut bitmap, &outlined, &mut raster_budget);
@@ -572,6 +575,44 @@ pub fn rasterize(
 /// glyphs). Charged per glyph by its *intersection* with the bitmap, so a
 /// glyph mostly outside the bitmap costs only its visible part.
 pub const MAX_TOTAL_RASTER_PIXELS: u64 = 64_000_000;
+
+/// Cache key for a memoised outline parse: (font identity, glyph id,
+/// scale, pen position). Position is part of the key because the parsed
+/// outline is translated by it (subpixel coverage differs).
+type OutlineCacheKey = (usize, u32, u32, u32, u32, u32);
+type OutlineCache = HashMap<OutlineCacheKey, Rc<ab_glyph::OutlinedGlyph>>;
+
+/// `font.outline_glyph(glyph)` memoised per glyph+size+position within
+/// one `rasterize` call: `outline_glyph` re-parses the glyph curves on
+/// every call, so zero-advance repeats (combining marks stacked on one
+/// spot — the pathological case the raster budget bounds) and other
+/// same-position repeats paid a full parse each time even when the
+/// raster itself was about to be skipped as budget-exhausted or
+/// fully outside the bitmap. The cache is capped; past the cap glyphs
+/// parse as before.
+fn cached_outline_glyph<F: Font>(
+    font: &F,
+    glyph: ab_glyph::Glyph,
+    cache: &mut OutlineCache,
+) -> Option<Rc<ab_glyph::OutlinedGlyph>> {
+    let key: OutlineCacheKey = (
+        font as *const F as usize,
+        glyph.id.0 as u32,
+        glyph.scale.x.to_bits(),
+        glyph.scale.y.to_bits(),
+        glyph.position.x.to_bits(),
+        glyph.position.y.to_bits(),
+    );
+    if let Some(outlined) = cache.get(&key) {
+        return Some(outlined.clone());
+    }
+    let outlined = font.outline_glyph(glyph)?;
+    let rc = Rc::new(outlined);
+    if cache.len() < 8192 {
+        cache.insert(key, rc.clone());
+    }
+    Some(rc)
+}
 
 /// Adds an outlined glyph's coverage into the bitmap's alpha channel.
 fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph, budget: &mut u64) {

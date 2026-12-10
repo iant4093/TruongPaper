@@ -71,6 +71,19 @@ fn saturated_mul(a: f32, b: f32) -> f32 {
     }
 }
 
+/// Triple product in f64, clamped once at the end: pairwise
+/// `saturated_mul` clamped the intermediate product to ±HDR_MAX first,
+/// so `(1e30 · 1e30) · 1e-30` collapsed to ~6.5e-26 instead of the true
+/// (saturated) value.
+fn saturated_mul3(a: f32, b: f32, c: f32) -> f32 {
+    let v = a as f64 * b as f64 * c as f64;
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-HDR_MAX, HDR_MAX) as f32
+    }
+}
+
 /// Sanitised light direction for upload: normalised (the shader normalises
 /// again, but a zero/non-finite direction uploads as-is and `normalize(0)`
 /// is NaN in WGSL). Zero or non-finite directions fall back to
@@ -134,7 +147,11 @@ fn normal_matrix(model: Mat4) -> Mat4 {
     // direction (and the det sign flip for mirrored models) while keeping
     // all entries finite in [-1, 1].
     let exact: Vec<f32> = cof.iter().map(|&c| (c / det) as f32).collect::<Vec<_>>();
-    let entries: [f32; 9] = if exact.iter().all(|v| v.is_finite()) {
+    // Finite-but-huge entries also take the rescaled path: the shader
+    // normalises with `length()` in f32, whose squares overflow around
+    // 1e19 even though the entries themselves are finite f32.
+    let exact_ok = exact.iter().all(|v| v.is_finite() && v.abs() <= 1e19);
+    let entries: [f32; 9] = if exact_ok {
         exact.try_into().unwrap()
     } else {
         let scale = cof.iter().fold(0.0f64, |m, &c| m.max(c.abs()));
@@ -781,10 +798,12 @@ impl ModelResources {
         // The additive blend (`src*alpha + dst`) saturates nowhere in the
         // blend unit. *Every* model pipeline (opaque/alpha/additive) uses
         // the half-range (±32752) source-clamped variant, so every model
-        // write is ≤32752 and a following additive model draw (src ≤32752
-        // with alpha ≤1 over a model-written dst ≤32752) sums to ≤65504 —
-        // the destination invariant for model draw stacks (see
-        // `scene_renderer::blend_bounded_wgsl` for the particle side).
+        // pre-blend contribution is ≤32752: replace writes store ≤32752
+        // truly, and an additive draw over a ≤32752 destination sums to
+        // ≤65504. The hardware additive RESULT is not fs-clamped (it is
+        // computed after the fragment stage), so repeated additive model
+        // draws accumulate past 32752 exactly like particle/composite
+        // additive (see `scene_renderer::blend_bounded_wgsl`).
         // Tradeoff: HDR highlights above 32752 from model draws are
         // clipped at write time; a model additive over a destination
         // written by other pipelines can still saturate (residual risk).
@@ -1142,9 +1161,9 @@ impl ModelResources {
     ) {
         let m = &model.material;
         let tint = Vec4::new(
-            saturated_mul(saturated_mul(frame.tint.x, m.color.x), m.brightness),
-            saturated_mul(saturated_mul(frame.tint.y, m.color.y), m.brightness),
-            saturated_mul(saturated_mul(frame.tint.z, m.color.z), m.brightness),
+            saturated_mul3(frame.tint.x, m.color.x, m.brightness),
+            saturated_mul3(frame.tint.y, m.color.y, m.brightness),
+            saturated_mul3(frame.tint.z, m.color.z, m.brightness),
             saturated_mul(frame.tint.w, m.alpha),
         );
         let uniforms = ModelUniforms {

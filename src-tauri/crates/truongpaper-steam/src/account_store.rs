@@ -211,33 +211,53 @@ fn home_dir_candidates() -> Vec<PathBuf> {
         // - USER's passwd entry exists but its UID differs from the env
         //   UID (including an unparseable passwd UID field).
         let mut passwd_uid_mismatch = uid_present && uid.is_none();
-        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
-            for line in passwd.lines() {
-                let fields: Vec<&str> = line.split(':').collect();
-                if fields.len() < 6 {
-                    continue;
+        match std::fs::read_to_string("/etc/passwd") {
+            Ok(passwd) => {
+                for line in passwd.lines() {
+                    let fields: Vec<&str> = line.split(':').collect();
+                    // Lines with at least the name/uid fields participate
+                    // in the MISMATCH checks below (a `name:x:uid` line is
+                    // enough evidence); only the home-returning match
+                    // needs the full 6-field shape.
+                    if fields.len() < 2 {
+                        continue;
+                    }
+                    let name = fields[0];
+                    let entry_uid_parsed = fields
+                        .get(2)
+                        .and_then(|entry_uid| entry_uid.trim().parse::<u32>().ok());
+                    if let (Some(uid), Some(user)) = (uid, &user) {
+                        if entry_uid_parsed == Some(uid) && name != user.as_str() {
+                            passwd_uid_mismatch = true;
+                        }
+                        if name == user.as_str() && entry_uid_parsed != Some(uid) {
+                            passwd_uid_mismatch = true;
+                        }
+                    }
+                    if fields.len() < 6 {
+                        continue;
+                    }
+                    let home = fields[5];
+                    let matches = match (uid, &user) {
+                        (Some(uid), Some(user)) => {
+                            entry_uid_parsed == Some(uid) && name == user.as_str()
+                        }
+                        (Some(uid), None) if !user_present => entry_uid_parsed == Some(uid),
+                        (None, Some(user)) if !uid_present => name == user.as_str(),
+                        _ => false,
+                    };
+                    if matches && home.starts_with('/') {
+                        out.push(PathBuf::from(home));
+                        return out;
+                    }
                 }
-                let (name, entry_uid, home) = (fields[0], fields[2], fields[5]);
-                let entry_uid_parsed = entry_uid.trim().parse::<u32>().ok();
-                if let (Some(uid), Some(user)) = (uid, &user) {
-                    if entry_uid_parsed == Some(uid) && name != user.as_str() {
-                        passwd_uid_mismatch = true;
-                    }
-                    if name == user.as_str() && entry_uid_parsed != Some(uid) {
-                        passwd_uid_mismatch = true;
-                    }
-                }
-                let matches = match (uid, &user) {
-                    (Some(uid), Some(user)) => {
-                        entry_uid_parsed == Some(uid) && name == user.as_str()
-                    }
-                    (Some(uid), None) if !user_present => entry_uid_parsed == Some(uid),
-                    (None, Some(user)) if !uid_present => name == user.as_str(),
-                    _ => false,
-                };
-                if matches && home.starts_with('/') {
-                    out.push(PathBuf::from(home));
-                    return out;
+            }
+            Err(_) => {
+                // Unreadable/non-UTF8 passwd: no entry can vouch for the
+                // env identity, so a parseable UID counts as mismatch
+                // evidence and the conventional fallback is skipped.
+                if uid.is_some() {
+                    passwd_uid_mismatch = true;
                 }
             }
         }

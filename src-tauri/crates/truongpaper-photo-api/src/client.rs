@@ -632,13 +632,21 @@ fn parse_json_string_prefix(text: &str, start: usize, target: &str) -> String {
             '\\' => {
                 let esc_at = i + 1;
                 let Some(esc) = text.get(esc_at..).and_then(|s| s.chars().next()) else {
-                    // Lone backslash at EOF: a pending escape can never
-                    // complete to the target (the escape contributes at
-                    // least one decoded char, and none can arrive), so the
-                    // prefix DIVERGES — decode U+FFFD like any malformed
-                    // escape instead of leaving a still-matching prefix
-                    // that would preserve the earlier recorded value.
-                    out.push('\u{FFFD}');
+                    // Lone backslash at EOF: the escape itself is truncated,
+                    // but it could still COMPLETE as `\uXXXX` (or a
+                    // surrogate-pair escape) producing the next target
+                    // char — when the decoded prefix is a proper prefix of
+                    // the target, leave it matching instead of diverging.
+                    // Only when no completion can reach the target (prefix
+                    // already diverged, or the target is fully matched and
+                    // any escape char would overshoot it) does the prefix
+                    // DIVERGE like any malformed escape.
+                    let completable = target
+                        .strip_prefix(out.as_str())
+                        .is_some_and(|suffix| !suffix.is_empty());
+                    if !completable {
+                        out.push('\u{FFFD}');
+                    }
                     break;
                 };
                 i = esc_at + esc.len_utf8();
@@ -851,6 +859,14 @@ fn route_not_found_in_truncated(text: &str) -> bool {
                 i += 1;
             }
             _ => {
+                // Garbage token bytes (identifiers/numbers outside a
+                // string): anything but whitespace between the root `{`/
+                // `,` and the next string means that string is NOT a root
+                // key position, so a planted `"error"` after garbage must
+                // not be read as the root's error key.
+                if !bytes[i].is_ascii_whitespace() {
+                    expect_root_key = false;
+                }
                 i += 1;
             }
         }
@@ -1737,6 +1753,18 @@ mod tests {
         // recorded earlier `not_found` is cleared.
         assert!(!is_route_not_found(
             br#"{"error":"not_found","error":"not_found\"#
+        ));
+        // …but a lone backslash whose decoded prefix is a PROPER prefix of
+        // the target can still complete via `\uXXXX` (`\u0064` = 'd'), so
+        // the recorded earlier `not_found` stands.
+        assert!(is_route_not_found(
+            br#"{"error":"not_found","error":"not_foun\"#
+        ));
+        // Garbage token bytes before a string clear root-key position: a
+        // planted `"error"` after garbage is not the root's error key.
+        assert!(!is_route_not_found(br#"{garbage "error":"not_found"}"#));
+        assert!(!is_route_not_found(
+            br#"{"x":1,garbage "error":"not_found"}"#
         ));
         // Leading garbage: a later object is never the root.
         assert!(!is_route_not_found(br#"garbage {"error":"not_found"}"#));

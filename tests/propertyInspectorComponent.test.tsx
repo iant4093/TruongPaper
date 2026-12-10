@@ -46,10 +46,10 @@ const project: ProjectJsonSchema = {
 beforeEach(() => invokeMock.mockClear());
 afterEach(cleanup);
 
-function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project, installDir?: string) {
+function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project, installDir?: string, active = true) {
   const onPropertyChange = vi.fn();
   const onAdjustmentChange = vi.fn();
-  const { container, unmount } = render(
+  const element = (activeProp: boolean) => (
     <PropertyInspector
       wallpaperId="workshop:1"
       project={usedProject}
@@ -58,9 +58,15 @@ function renderInspector(values: Record<string, string | number | boolean>, used
       adjustments={adjustments}
       onPropertyChange={onPropertyChange}
       onAdjustmentChange={onAdjustmentChange}
+      active={activeProp}
     />
   );
-  return { onPropertyChange, onAdjustmentChange, container, unmount };
+  const { container, unmount, rerender } = render(element(active));
+  // Re-render with a toggled `active` (drawer open/closed) keeping the
+  // same spies — the usershortcut disarm pin drives the drawer through
+  // this, exactly like DetailsDrawer's inert-but-mounted hosting.
+  const rerenderActive = (activeProp: boolean) => rerender(element(activeProp));
+  return { onPropertyChange, onAdjustmentChange, container, unmount, rerenderActive };
 }
 
 describe('<PropertyInspector />', () => {
@@ -123,6 +129,67 @@ describe('<PropertyInspector />', () => {
     // value): an explicitly empty string DOES render empty.
     renderInspector({ enable_rain: true, mode: 2, caption: '' });
     expect((screen.getByRole('textbox', { name: 'Caption' }) as HTMLInputElement).value).toBe('');
+  });
+
+  it('usershortcut: renders assign button, captures the next key combo, and disarms when the drawer closes', () => {
+    const shortcutProject: ProjectJsonSchema = {
+      title: 'Shortcuts',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          toggle: { type: 'usershortcut', text: 'Toggle Effect', order: 0, value: 'ctrl+alt+t' },
+          unassigned: { type: 'usershortcut', text: 'Unassigned Shortcut', order: 1 },
+        },
+      },
+    };
+    const { onPropertyChange, rerenderActive } = renderInspector({}, shortcutProject);
+    // Rendered: an assigned value shows as the button label; an empty one
+    // offers "Assign shortcut". Both carry the assign aria-label.
+    const toggleButton = screen.getByRole('button', { name: 'Assign shortcut for Toggle Effect' });
+    expect(toggleButton.textContent).toBe('ctrl+alt+t');
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByRole('button', { name: 'Assign shortcut for Unassigned Shortcut' }).textContent).toBe('Assign shortcut');
+    // Assign: click arms capture (button flips to the press-a-key prompt),
+    // the next non-modifier keydown writes "<modifiers>+<key>" lowercased.
+    fireEvent.click(toggleButton);
+    expect(toggleButton.textContent).toContain('Press a key… (Esc to cancel)');
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
+    // A bare modifier press alone does not assign (still capturing).
+    fireEvent.keyDown(document, { key: 'Control', ctrlKey: true });
+    expect(onPropertyChange).not.toHaveBeenCalled();
+    expect(toggleButton.textContent).toContain('Press a key…');
+    fireEvent.keyDown(document, { key: 'K', ctrlKey: true, shiftKey: true });
+    expect(onPropertyChange).toHaveBeenCalledWith('toggle', 'ctrl+shift+k');
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'toggle', propValue: 'ctrl+shift+k',
+    });
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+    onPropertyChange.mockClear();
+    invokeMock.mockClear();
+    // Escape cancels an armed capture without assigning.
+    fireEvent.click(toggleButton);
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+    expect(onPropertyChange).not.toHaveBeenCalled();
+    // Closed-drawer disarm: arm again, then deactivate (drawer closed but
+    // inspector still mounted). Capture must disarm at once — the button
+    // drops back to its idle label — and a later keypress anywhere must
+    // NOT assign (no global listener while inactive).
+    fireEvent.click(toggleButton);
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('true');
+    rerenderActive(false);
+    expect(toggleButton.getAttribute('aria-pressed')).toBe('false');
+    expect(toggleButton.textContent).not.toContain('Press a key…');
+    fireEvent.keyDown(document, { key: 'x', ctrlKey: true });
+    expect(onPropertyChange).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalledWith('monitor_update_property', expect.objectContaining({ propKey: 'toggle' }));
+    // Reopening (active again) does not resurrect the abandoned capture:
+    // keys still assign nothing until the button is clicked again.
+    rerenderActive(true);
+    fireEvent.keyDown(document, { key: 'y', ctrlKey: true });
+    expect(onPropertyChange).not.toHaveBeenCalled();
   });
 
   it('degrades a combo with non-array options instead of throwing (string / object / number forms)', () => {
@@ -276,10 +343,16 @@ describe('<PropertyInspector />', () => {
           mode: { type: 'combo', text: 'Mode', order: 3, value: 0, options: [{ label: 'Clear', value: 0 }] },
           weather_end: { type: 'groupend', text: 'Weather End Marker', order: 4 },
           after_end: { type: 'textinput', text: 'After End', order: 5, value: 'a' },
+          // A SECOND group after the groupend reset: its own false
+          // condition must hide its heading/members again (the reset is
+          // not a one-way latch), with its referenced control exempt.
+          second_group: { type: 'group', text: 'Second Group', order: 6, condition: 'toggle2.value == true' },
+          toggle2: { type: 'bool', text: 'Toggle Two', order: 7, value: false },
+          secret2: { type: 'textinput', text: 'Secret Two', order: 8, value: 's' },
         },
       },
     };
-    renderInspector({ enable_rain: false, mode: 0 }, groupedEnd);
+    renderInspector({ enable_rain: false, mode: 0, toggle2: false }, groupedEnd);
     // Hidden group + members before the groupend…
     expect(screen.queryByText('Weather')).toBeNull();
     expect(screen.queryByText('Rain Speed')).toBeNull();
@@ -290,6 +363,11 @@ describe('<PropertyInspector />', () => {
     expect(screen.queryByText('Weather End Marker')).toBeNull();
     // …and the property AFTER it renders again with no new group heading.
     expect(screen.getByRole('textbox', { name: 'After End' })).toBeTruthy();
+    // The second group re-hides: heading + unreferenced member gone, its
+    // referenced control (toggle2) exempt and reachable.
+    expect(screen.queryByText('Second Group')).toBeNull();
+    expect(screen.getByText('Toggle Two')).toBeTruthy();
+    expect(screen.queryByText('Secret Two')).toBeNull();
   });
 
   it('group-condition refs are TOKEN-based: a name inside a string literal does NOT exempt its property, a compound reference does', () => {
@@ -338,6 +416,51 @@ describe('<PropertyInspector />', () => {
     expect(screen.queryByText('Compound Group')).toBeNull();
     expect(screen.getByRole('textbox', { name: 'Mode' })).toBeTruthy();
     expect(screen.getByRole('checkbox', { name: 'Enable Rain' })).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Rain Speed' })).toBeNull();
+    cleanup();
+    // (c) DOUBLE-quoted literal mention: 'rain_speed' inside a
+    // double-quoted string is still a value token, not a reference — the
+    // hidden group hides rain_speed exactly like the single-quoted case
+    // in (a), while the real mode reference stays exempt.
+    const doubleQuotedProject: ProjectJsonSchema = {
+      title: 'DoubleQuotedRef',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          g: { type: 'group', text: 'Double Quoted Group', order: 0, condition: 'mode.value == "rain_speed"' },
+          mode: { type: 'textinput', text: 'Mode', order: 1, value: 'hello' },
+          rain_speed: { type: 'textinput', text: 'Rain Speed', order: 2, value: '1' },
+        },
+      },
+    };
+    renderInspector({ mode: 'hello' }, doubleQuotedProject);
+    expect(screen.queryByText('Double Quoted Group')).toBeNull();
+    expect(screen.getByRole('textbox', { name: 'Mode' })).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Rain Speed' })).toBeNull();
+    cleanup();
+    // (d) Member-arg token refs: a prop referenced as a string-method
+    // ARGUMENT (`other.value` inside startsWith(...)) is a real prop
+    // token, so BOTH the base prop and the argument prop stay visible in
+    // the hidden group, while an unreferenced member hides. (Condition
+    // is false here: 'hello' does not start with 'zzz'.)
+    const memberArgProject: ProjectJsonSchema = {
+      title: 'MemberArgRef',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          g: { type: 'group', text: 'Member Arg Group', order: 0, condition: 'mode.value.startsWith(other.value)' },
+          mode: { type: 'textinput', text: 'Mode', order: 1, value: 'hello' },
+          other: { type: 'textinput', text: 'Other', order: 2, value: 'zzz' },
+          rain_speed: { type: 'textinput', text: 'Rain Speed', order: 3, value: '1' },
+        },
+      },
+    };
+    renderInspector({ mode: 'hello', other: 'zzz' }, memberArgProject);
+    expect(screen.queryByText('Member Arg Group')).toBeNull();
+    expect(screen.getByRole('textbox', { name: 'Mode' })).toBeTruthy();
+    expect(screen.getByRole('textbox', { name: 'Other' })).toBeTruthy();
     expect(screen.queryByRole('textbox', { name: 'Rain Speed' })).toBeNull();
   });
 
@@ -835,6 +958,128 @@ describe('evaluatePropertyCondition edge cases', () => {
     const t2 = performance.now();
     expect(evaluatePropertyCondition(negated, v)).toBe(true);
     expect(performance.now() - t2).toBeLessThan(1000);
+  });
+
+  it('lazy short-circuit: an untaken branch that would PARSE-FAIL is skipped, not failed open', () => {
+    // Every false below would be TRUE if the untaken side were parsed
+    // (PARSE_FAILURE → fail-open at the top): these pin that &&/||/?:
+    // skip untaken operands token-wise instead of evaluating them.
+    const vals = { a: 1, b: 'x', c: true, z: 0 };
+    expect(evaluatePropertyCondition('z.value && a.value ==', vals)).toBe(false);
+    expect(evaluatePropertyCondition('z.value && (a.value == 1', vals)).toBe(false);
+    expect(evaluatePropertyCondition('c.value ? z.value : (a.value == )', vals)).toBe(false);
+    expect(evaluatePropertyCondition('z.value ? (a.value == ) : z.value', vals)).toBe(false);
+    // Value-mode (parenthesized) twins: the taken branch's VALUE compares.
+    expect(evaluatePropertyCondition('(c.value ? a.value : (a.value == )) == 2', vals)).toBe(false);
+    expect(evaluatePropertyCondition('(z.value ? (a.value == ) : a.value) == 2', vals)).toBe(false);
+    expect(evaluatePropertyCondition("(b.value || (a.value == )) == 'x'", vals)).toBe(true);
+    // Taken-branch companions: the same shapes evaluate normally.
+    expect(evaluatePropertyCondition('c.value && a.value == 1', vals)).toBe(true);
+    expect(evaluatePropertyCondition('c.value ? c.value : (a.value == )', vals)).toBe(true);
+    expect(evaluatePropertyCondition('(c.value ? a.value : (a.value == )) == 1', vals)).toBe(true);
+  });
+
+  it('bare literals (true/false/null/undefined/Infinity/NaN) are values, never prop lookups', () => {
+    const withNull = { ...v, x: null } as unknown as Record<string, string | number | boolean>;
+    // A prop NAMED like a literal is shadowed by the literal token.
+    expect(evaluatePropertyCondition('true', { true: false } as never)).toBe(true);
+    expect(evaluatePropertyCondition('false', { false: true } as never)).toBe(false);
+    expect(evaluatePropertyCondition('TRUE', v)).toBe(true);
+    expect(evaluatePropertyCondition('true && a.value == 1', v)).toBe(true);
+    expect(evaluatePropertyCondition('false || z.value', v)).toBe(false);
+    expect(evaluatePropertyCondition('null == null', v)).toBe(true);
+    expect(evaluatePropertyCondition('x.value == null', withNull)).toBe(true);
+    expect(evaluatePropertyCondition('missing.value == null', v)).toBe(false);
+    // …but a `.value`-suffixed word is a PROPERTY reference even when the
+    // prop is named like a literal: `null.value` looks up prop "null"
+    // (missing here → undefined), it is NOT the null literal.
+    expect(evaluatePropertyCondition('null.value == null', v)).toBe(false);
+    expect(evaluatePropertyCondition('null.value == undefined', v)).toBe(true);
+    expect(evaluatePropertyCondition('null.value == 5', { null: 5 } as never)).toBe(true);
+    expect(evaluatePropertyCondition('true.value', { true: false } as never)).toBe(false);
+    expect(evaluatePropertyCondition('undefined == undefined', v)).toBe(true);
+    expect(evaluatePropertyCondition('missing.value == undefined', v)).toBe(true);
+    expect(evaluatePropertyCondition('Infinity > 999999', v)).toBe(true);
+    expect(evaluatePropertyCondition('inf.value == Infinity', { inf: Infinity })).toBe(true);
+    expect(evaluatePropertyCondition('NaN == NaN', v)).toBe(false);
+    expect(evaluatePropertyCondition('NaN != NaN', v)).toBe(true);
+  });
+
+  it('adjacent ++/-- fail open (maximal munch); spaced unary signs evaluate normally', () => {
+    // In JS `a++`/`a--` are single increment tokens this evaluator cannot
+    // honor: tokenizing them as two unary signs would silently
+    // reinterpret the expression, so the whole condition fails open.
+    expect(evaluatePropertyCondition('a.value++ == 2', v)).toBe(true);
+    expect(evaluatePropertyCondition('a.value-- == 2', v)).toBe(true);
+    expect(evaluatePropertyCondition('z.value++ == 1', v)).toBe(true);
+    // …but a ++/-- in a lazily SKIPPED dead branch does not poison the
+    // whole condition: the taken side decides (false here, not fail-open).
+    expect(evaluatePropertyCondition('z.value && a.value++ == 2', v)).toBe(false);
+    expect(evaluatePropertyCondition('c.value ? z.value : a.value++ == 2', v)).toBe(false);
+    // Spaced signs are NOT adjacent tokens and evaluate as unary +/-:
+    // 1 - (-1) = 2, 1 + (+1) = 2 — false twins prove real evaluation.
+    expect(evaluatePropertyCondition('a.value - -1 == 2', v)).toBe(true);
+    expect(evaluatePropertyCondition('a.value - -1 == 3', v)).toBe(false);
+    expect(evaluatePropertyCondition('a.value + +1 == 2', v)).toBe(true);
+    expect(evaluatePropertyCondition('a.value + +1 == 3', v)).toBe(false);
+  });
+
+  it('string escapes decode (hex \\x, \\u, octal, NUL); invalid escapes fail open', () => {
+    const vals = { h: 'A', b: 'B', nul: '\u0000', nul8: '\u0000' + '8' };
+    expect(evaluatePropertyCondition("h.value == '\\x41'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("h.value == '\\x42'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("h.value == '\\101'", vals)).toBe(true); // octal 101 = 'A'
+    expect(evaluatePropertyCondition("h.value == '\\102'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("h.value == '\\u0041'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("h.value == '\\u{41}'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("nul.value == '\\0'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("nul8.value == '\\08'", vals)).toBe(true); // NUL + '8'
+    expect(evaluatePropertyCondition("nul.value == '\\08'", vals)).toBe(false);
+    expect(evaluatePropertyCondition("b.value == '\\x42'", vals)).toBe(true);
+    // Invalid/short escapes cannot tokenize → fail open (true), in
+    // contrast to the valid-escape FALSE twins above.
+    expect(evaluatePropertyCondition("h.value == '\\x4'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("h.value == '\\u41'", vals)).toBe(true);
+  });
+
+  it("'+' concatenates missing/null as 'undefined'/'null' (JS String coercion), adds numerically otherwise", () => {
+    const withNull = { ...v, x: null } as unknown as Record<string, string | number | boolean>;
+    expect(evaluatePropertyCondition("b.value + missing.value == 'xundefined'", withNull)).toBe(true);
+    expect(evaluatePropertyCondition("missing.value + b.value == 'undefinedx'", withNull)).toBe(true);
+    expect(evaluatePropertyCondition("b.value + x.value == 'xnull'", withNull)).toBe(true);
+    expect(evaluatePropertyCondition("b.value + missing.value == 'x'", withNull)).toBe(false);
+    // No string operand: missing is NaN (compares false, bare-NaN falsy),
+    // null is 0.
+    expect(evaluatePropertyCondition('missing.value + 1 == 1', withNull)).toBe(false);
+    expect(evaluatePropertyCondition('missing.value + 1', withNull)).toBe(false);
+    expect(evaluatePropertyCondition('x.value + 1 == 1', withNull)).toBe(true);
+    // Numeric/bool-encoded strings add numerically, not by concatenation.
+    expect(evaluatePropertyCondition("'1' + 1 == 2", v)).toBe(true);
+    expect(evaluatePropertyCondition("'true' + 1 == 2", v)).toBe(true);
+    expect(evaluatePropertyCondition("b.value + 'y' == 'xy'", v)).toBe(true);
+  });
+
+  it('bare-literal member access: true companions paired with false twins', () => {
+    const vals = { b: 'xray' };
+    const cases: Array<[string, boolean]> = [
+      ["'xray'.length == 4", true],
+      ["'xray'.length == 3", false],
+      ["'xray'.startsWith('xr')", true],
+      ["'xray'.startsWith('zz')", false],
+      ["'xray'.endsWith('zz')", false],
+      ["'xray'.includes('zz')", false],
+      ['42.length == 2', true],
+      ['42.length == 3', false],
+      ['true.length == 4', true],
+      ['true.length == 5', false],
+      ['null.length == 0', true],
+      ['null.length == 4', false],
+      ['undefined.length == 0', true],
+      ['undefined.length == 9', false],
+    ];
+    for (const [cond, expected] of cases) {
+      expect(evaluatePropertyCondition(cond, vals), cond).toBe(expected);
+    }
   });
 });
 

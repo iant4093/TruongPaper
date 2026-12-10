@@ -388,7 +388,28 @@ mod imp {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
-        let routed = state.host.routed_entry_id(monitor_id);
+        let mut routed = state.host.routed_entry_id(monitor_id);
+        // Verify the routed-to source actually holds *this* photo (the
+        // `landed_span_source` discipline for wallpapers): a span publish
+        // or a concurrent apply landing on the source between `set_photo`
+        // and this call can leave the source showing a different photo (or
+        // a scene), and crediting it as this photo's primary would tint
+        // the desktop from a wallpaper that is not on screen. When the
+        // source does not hold this exact photo, fall back to this
+        // display's own entry (its primary check then stands alone) — the
+        // sequence bump above still supersedes any straddling claim.
+        if routed != monitor_id {
+            let holds_this_photo = state.host.monitor(&routed).is_some_and(|rt| {
+                matches!(
+                    &rt.active,
+                    crate::host::ActiveRuntime::Photo { path: Some(installed) }
+                        if installed.as_path() == path
+                )
+            });
+            if !holds_this_photo {
+                routed = monitor_id.to_string();
+            }
+        }
         photo_shown_routed(app, &state, monitor_id, &routed, path, decoded);
     }
 

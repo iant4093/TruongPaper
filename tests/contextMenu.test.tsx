@@ -279,6 +279,16 @@ describe('context menu', () => {
       const menu = screen.getByRole('menu');
       await act(async () => { fireEvent.pointerDown(menu); });
       expect(screen.getByRole('menu')).toBeTruthy();
+      // Inside pointerdown on a menuitem DESCENDANT (the label span/icon
+      // inside an item, not the item or the menu itself) also must not
+      // dismiss: a real press aimed at an item lands on its descendant,
+      // and an identity/top-level-only guard would close the menu before
+      // the click could run the item.
+      const firstItem = screen.getAllByRole('menuitem')[0];
+      const descendant = firstItem.querySelector('*');
+      expect(descendant, 'menuitem should render a descendant element').toBeTruthy();
+      await act(async () => { fireEvent.pointerDown(descendant!); });
+      expect(screen.getByRole('menu')).toBeTruthy();
       // Outside pointerdown (capture listener): plain close — menu gone,
       // no item ran, and focus is NOT restored to the opener (that is
       // closeAndRestore's Escape/Tab/activation behaviour, not this path).

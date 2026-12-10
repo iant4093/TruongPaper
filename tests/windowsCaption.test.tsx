@@ -387,11 +387,16 @@ describe('WindowsCaptionButtons', () => {
     // green traffic light must flip Maximize/Restore exactly like it.
     invokeMock.mockResolvedValue(true);
     win.max = false;
-    await act(async () => { render(<WindowControls />); });
+    let unmountControls: () => void = () => {};
+    await act(async () => { ({ unmount: unmountControls } = render(<WindowControls />)); });
     expect(await screen.findByRole('button', { name: 'Maximize window' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
     expect(win.onResized).toHaveBeenCalledTimes(1);
     expect(resizeHandler).not.toBeNull();
+    // The traffic-light copy minimizes through the same window handle
+    // (its yellow dot), exactly like the Windows caption Minimize pin.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Minimize window' })); });
+    expect(win.minimize).toHaveBeenCalledTimes(1);
     // OS maximizes behind our back: the resize callback re-syncs the label.
     win.max = true;
     await act(async () => { await resizeHandler!(); });
@@ -406,6 +411,12 @@ describe('WindowsCaptionButtons', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Restore window' })); });
     expect(win.toggleMaximize).toHaveBeenCalledTimes(2);
     expect(await screen.findByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    // RESIZE CLEANUP copy: unmounting the traffic-light variant must
+    // unsubscribe its resize listener (the Windows variant's pin above
+    // covers the sibling component only — a missing cleanup here would
+    // leak a live handler on a dead component).
+    await act(async () => { unmountControls(); });
+    expect(resizeUnlisten).toHaveBeenCalledTimes(1);
   });
 
   it('the mac/linux traffic-light variant closes through the same reopenable gate', async () => {

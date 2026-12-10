@@ -25,11 +25,17 @@ export const SteamAuthModal: React.FC = () => {
   // Track attempts started from this modal (the only supersede source) locally.
   const [startingAttempt, setStartingAttempt] = useState(false);
   const startAttemptRef = useRef(0);
-  const runSignInAttempt = (start: () => Promise<void>) => {
+  const runSignInAttempt = (start: () => Promise<void>, focusTarget?: () => HTMLElement | null) => {
     const attempt = ++startAttemptRef.current;
     setStartingAttempt(true);
     void start().finally(() => {
-      if (attempt === startAttemptRef.current) setStartingAttempt(false);
+      if (attempt !== startAttemptRef.current) return;
+      setStartingAttempt(false);
+      // Mirror the 2FA settle: disabling the controls drops focus to
+      // <body>, so hand it back to this attempt's primary control.
+      if (focusTarget) window.setTimeout(() => {
+        if (attempt === startAttemptRef.current) focusTarget()?.focus();
+      }, 0);
     });
   };
   const tabsDisabled = steamSigningIn || startingAttempt;
@@ -40,6 +46,8 @@ export const SteamAuthModal: React.FC = () => {
 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const twoFaInputRef = useRef<HTMLInputElement | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const qrButtonRef = useRef<HTMLButtonElement | null>(null);
   const firstRef = useRef<HTMLButtonElement | null>(null);
 
   // Every close path also drops the local "verifying" latch, so reopening (or a new
@@ -163,7 +171,7 @@ export const SteamAuthModal: React.FC = () => {
                 Generating Steam QR session...
               </div>
             ) : (
-              <button type="button" className="button button-primary" onClick={() => runSignInAttempt(() => startSteamQrLogin())}>
+              <button type="button" ref={qrButtonRef} className="button button-primary" onClick={() => runSignInAttempt(() => startSteamQrLogin(), () => qrButtonRef.current)}>
                 {steamAuthError ? 'New QR code' : 'Show QR code'}
               </button>
             )}
@@ -176,7 +184,7 @@ export const SteamAuthModal: React.FC = () => {
                   e.preventDefault();
                   const typed = password;
                   setPassword('');
-                  runSignInAttempt(() => submitSteamCredentials(username, typed));
+                  runSignInAttempt(() => submitSteamCredentials(username, typed), () => passwordInputRef.current ?? twoFaInputRef.current);
                 }}
                 style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
               >
@@ -193,6 +201,7 @@ export const SteamAuthModal: React.FC = () => {
                   required
                 />
                 <input
+                  ref={passwordInputRef}
                   type="password"
                   placeholder="Steam Password"
                   aria-label="Steam password"

@@ -665,7 +665,9 @@ fn sha256_reader<R: std::io::Read>(mut reader: R) -> Result<String, String> {
 }
 
 /// Streaming SHA-256 of a file's contents, hex-encoded (size-capped; see
-/// [`MAX_APPLICATION_HASH_BYTES`]).
+/// [`MAX_APPLICATION_HASH_BYTES`]). Retained for tests; production fingerprinting
+/// goes through [`hash_open_exe`] so the exe segment is never trusted alone.
+#[allow(dead_code)]
 fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let file = open_exe_no_follow(path)?;
     if file.metadata().map_err(|e| e.to_string())?.len() > MAX_APPLICATION_HASH_BYTES {
@@ -694,6 +696,24 @@ struct FileIdentity {
     volume_serial: u32,
     #[cfg(windows)]
     file_index: u64,
+}
+
+impl FileIdentity {
+    /// Stable string form of this identity (size + mtime + device/inode or
+    /// volume/file-index), for the short-TTL fingerprint memo key.
+    fn fingerprint_key(&self) -> String {
+        let nanos = self
+            .modified
+            .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut key = format!("{}:{nanos}:", self.len);
+        #[cfg(unix)]
+        key.push_str(&format!("{}:{}:", self.dev, self.ino));
+        #[cfg(windows)]
+        key.push_str(&format!("{}:{}:", self.volume_serial, self.file_index));
+        key
+    }
 }
 
 /// `(volume serial, file index)` of an opened file on Windows, from its handle.
@@ -798,6 +818,38 @@ fn open_exe_no_follow(path: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
+/// Short-TTL memo for [`hash_open_exe`]: trust, playability and spawn checks for the
+/// same executable can land milliseconds apart, and re-hashing up to 512 MiB several
+/// times per apply is wasteful. Keyed by (canonical path, exe identity, companion
+/// listing hash of rel-path + per-file size/mtime/inode) and expiring after
+/// [`FINGERPRINT_CACHE_TTL`], so an in-place change either changes the key (mtime/
+/// inode/size) or is caught on the next expiry — the memo never outlives the TTL.
+const FINGERPRINT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+static FINGERPRINT_CACHE: LazyLock<
+    parking_lot::Mutex<HashMap<PathBuf, (std::time::Instant, String, String)>>,
+> = LazyLock::new(Default::default);
+
+fn fingerprint_cache_get(canon: &Path, key: &str) -> Option<String> {
+    let cache = FINGERPRINT_CACHE.lock();
+    let (expires, cached_key, fingerprint) = cache.get(canon)?;
+    (cached_key == key && *expires > std::time::Instant::now()).then(|| fingerprint.clone())
+}
+
+fn fingerprint_cache_put(canon: &Path, key: &str, fingerprint: &str) {
+    let mut cache = FINGERPRINT_CACHE.lock();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(
+        canon.to_path_buf(),
+        (
+            std::time::Instant::now() + FINGERPRINT_CACHE_TTL,
+            key.to_string(),
+            fingerprint.to_string(),
+        ),
+    );
+}
+
 /// Opens `exe` once, hashes it *from that handle*, and verifies the handle still describes
 /// the same file afterwards (and that `exe` still resolves to it). Returns the trust
 /// fingerprint and the handle's identity, so a spawner can re-verify the path immediately
@@ -811,6 +863,19 @@ fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
     // spellings of different files must not share a fingerprint, and the
     // same file reached through a symlink must not mint a second one.
     let canon = exe.canonicalize().map_err(|e| e.to_string())?;
+    // Enumerate companions (bounded walk, no canonicalization per entry) and stat
+    // the exe *before* the memo lookup, so a cache hit still costs a fresh
+    // identity + listing pass — only the content hashing is memoized.
+    let candidates = companion_candidates(&canon)?;
+    let cache_key = format!(
+        "{}|{}",
+        file_identity_for_path(&canon)?.fingerprint_key(),
+        companion_listing_key(&candidates)
+    );
+    if let Some(cached) = fingerprint_cache_get(&canon, &cache_key) {
+        let identity = file_identity_for_path(&canon)?;
+        return Ok((cached, identity));
+    }
     let mut file = open_exe_no_follow(&canon)?;
     let identity = file_identity_for_handle(&file)?;
     if identity.len > MAX_APPLICATION_HASH_BYTES {
@@ -827,22 +892,24 @@ fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
         return Err("Application executable changed while it was being checked".into());
     }
     // An Application executable can load companion libraries from its own
-    // folder, so hashing only the executable would leave the trusted code
-    // incomplete: a swapped DLL beside a trusted exe would still spawn.
-    // Bind the names + content hashes of every loadable companion
-    // (.dll/.dylib/.so) present in the same folder at trust time. The exe's
-    // own `sha256:` segment stays last: `application_set_trusted` extracts
-    // the reviewed hex after the final `sha256:`.
-    let companions = companion_library_fingerprints(&canon)?;
+    // folder (recursively, e.g. Unity `<stem>_Data/Plugins`) and launch sibling
+    // executables, so hashing only the executable would leave the trusted code
+    // incomplete: a swapped DLL beside a trusted exe would still spawn. Bind
+    // the relative paths + content hashes of every loadable companion
+    // (.dll/.dylib/.so) and sibling executable (.exe, or an executable-bit
+    // binary on Unix such as a Mach-O helper) under the exe's folder. The
+    // exe's own `sha256:` segment stays last (the frontend extracts the exe
+    // hex after the final `sha256:` for display compare only; trust storage
+    // compares the *full* fingerprint — see `application_set_trusted`).
+    let companions = companion_library_fingerprints(&canon, &candidates)?;
     let companions_segment = companions
         .iter()
         .map(|(name, hash)| format!("{}={hash}", escape_fingerprint_name(name)))
         .collect::<Vec<_>>()
         .join(",");
-    Ok((
-        format!("{}|lib:{companions_segment}|sha256:{hex}", canon.display()),
-        identity,
-    ))
+    let fingerprint = format!("{}|lib:{companions_segment}|sha256:{hex}", canon.display());
+    fingerprint_cache_put(&canon, &cache_key, &fingerprint);
+    Ok((fingerprint, identity))
 }
 
 /// Escapes the fingerprint separators in a companion file name so the
@@ -854,52 +921,180 @@ fn escape_fingerprint_name(name: &str) -> String {
         .replace('=', "%3D")
 }
 
-/// `(name, sha256)` for each loadable companion library beside the canonical
-/// executable `canon`, sorted by name for a stable fingerprint. Each file is
-/// hashed from a no-follow handle with the same size cap and identity
-/// recheck as the executable; a companion that changes (or a folder that
-/// cannot be listed) fails the whole fingerprint closed.
-fn companion_library_fingerprints(canon: &Path) -> Result<Vec<(String, String)>, String> {
+/// One companion file bound into the fingerprint: `rel` is its `/`-joined path
+/// relative to the canonical exe dir (stable across spellings), `path` is
+/// `<canon exe dir>/<rel>` built from real directory entries — never a stored
+/// canonical target, so a symlinked companion cannot smuggle outside content
+/// under a trusted name (re-verified at hash time).
+struct CompanionCandidate {
+    rel: String,
+    path: PathBuf,
+}
+
+/// Whether `name` names loadable code (.dll/.dylib/.so, incl. versioned .so).
+fn is_loadable_companion_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".dll")
+        || lower.ends_with(".dylib")
+        || lower.ends_with(".so")
+        || lower.contains(".so.")
+}
+
+/// Whether `name` names a sibling executable by extension (.exe helpers).
+fn is_executable_companion_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".exe")
+}
+
+/// Companion candidates under the canonical exe's folder: loadable libraries
+/// and sibling executables, found by a bounded recursive walk (depth and total
+/// entries capped *during* the walk, before any canonicalization, so a huge
+/// folder aborts early instead of after a canonicalize-per-entry pass).
+/// Symlinked directories are never descended into and dot-directories are
+/// skipped. Sorted by relative path for a stable fingerprint. A symlinked
+/// *file* candidate fails closed (its content would live outside the trusted
+/// folder under this name), except a symlink alias of the main executable
+/// itself, which the exe hash already binds.
+fn companion_candidates(canon: &Path) -> Result<Vec<CompanionCandidate>, String> {
     const MAX_COMPANION_LIBRARIES: usize = 512;
+    const MAX_WALK_ENTRIES: usize = 16_384;
+    const MAX_WALK_DEPTH: usize = 6;
     let Some(dir) = canon.parent() else {
         return Ok(Vec::new());
     };
-    let mut companions: Vec<(String, PathBuf)> = Vec::new();
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let loadable = Path::new(&name)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("dll")
-                    || ext.eq_ignore_ascii_case("dylib")
-                    || ext.eq_ignore_ascii_case("so")
-            });
-        if !loadable {
-            continue;
+    let mut candidates: Vec<CompanionCandidate> = Vec::new();
+    let mut total_entries = 0usize;
+    // (directory, relative prefix, depth of this directory below the exe dir)
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.to_path_buf(), String::new(), 0)];
+    while let Some((cur, prefix, depth)) = stack.pop() {
+        let mut entries: Vec<std::fs::DirEntry> = Vec::new();
+        for entry in std::fs::read_dir(&cur).map_err(|e| e.to_string())? {
+            entries.push(entry.map_err(|e| e.to_string())?);
         }
-        let canon_companion = entry.path().canonicalize().map_err(|e| e.to_string())?;
-        if canon_companion == canon {
-            continue;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            total_entries += 1;
+            if total_entries > MAX_WALK_ENTRIES {
+                return Err(format!(
+                    "Executable folder has more than {MAX_WALK_ENTRIES} entries; refusing to fingerprint it"
+                ));
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            if kind.is_dir() {
+                if !name.starts_with('.') && depth < MAX_WALK_DEPTH {
+                    stack.push((entry.path(), rel, depth + 1));
+                }
+                continue;
+            }
+            if !(kind.is_file() || kind.is_symlink()) {
+                continue;
+            }
+            // Executable-bit binaries (Mach-O helpers on Unix) count as sibling
+            // executables alongside .exe files; both are launchable by the main
+            // process, so both belong in the fingerprint.
+            #[cfg(unix)]
+            let exec_bit = kind.is_file()
+                && entry
+                    .metadata()
+                    .map(|m| {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        m.permissions().mode() & 0o111 != 0
+                    })
+                    .unwrap_or(false);
+            #[cfg(not(unix))]
+            let exec_bit = false;
+            if !(is_loadable_companion_name(&name)
+                || is_executable_companion_name(&name)
+                || exec_bit)
+            {
+                continue;
+            }
+            if candidates.len() >= MAX_COMPANION_LIBRARIES {
+                return Err(format!(
+                    "Executable folder has more than {MAX_COMPANION_LIBRARIES} companion libraries; refusing to fingerprint it"
+                ));
+            }
+            let path = entry.path();
+            if kind.is_symlink() {
+                // Only an alias of the main exe itself is benign (the exe hash
+                // already binds that file under its canonical name).
+                match path.canonicalize() {
+                    Ok(resolved) if resolved == canon => continue,
+                    _ => {
+                        return Err(format!(
+                            "Companion {rel} is a symbolic link; refusing to fingerprint it"
+                        ))
+                    }
+                }
+            }
+            if path == canon {
+                continue;
+            }
+            candidates.push(CompanionCandidate { rel, path });
         }
-        if !std::fs::metadata(&canon_companion)
-            .map_err(|e| e.to_string())?
-            .is_file()
-        {
-            continue;
-        }
-        companions.push((name, canon_companion));
     }
-    companions.sort_by(|a, b| a.0.cmp(&b.0));
-    if companions.len() > MAX_COMPANION_LIBRARIES {
-        return Err(format!(
-            "Executable folder has more than {MAX_COMPANION_LIBRARIES} companion libraries; refusing to fingerprint it"
-        ));
+    candidates.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(candidates)
+}
+
+/// Listing key for the fingerprint memo: a hash over each candidate's relative
+/// path plus its (size, mtime, device/inode) identity from a no-follow stat, so
+/// any companion appearing, vanishing or being replaced changes the key (and a
+/// metadata failure folds in as a marker rather than silently matching).
+fn companion_listing_key(candidates: &[CompanionCandidate]) -> String {
+    let mut hasher = Sha256::new();
+    for candidate in candidates {
+        let identity = match std::fs::symlink_metadata(&candidate.path) {
+            Ok(meta) => {
+                let nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    format!("{}:{}:{}:{}", meta.len(), nanos, meta.dev(), meta.ino())
+                }
+                #[cfg(not(unix))]
+                {
+                    format!("{}:{nanos}:", meta.len())
+                }
+            }
+            Err(_) => "missing".to_string(),
+        };
+        hasher.update(format!("{}={identity};", candidate.rel).as_bytes());
     }
-    let mut out = Vec::with_capacity(companions.len());
-    for (name, path) in companions {
-        let mut file = open_exe_no_follow(&path)?;
+    hasher.finalize_hex()
+}
+
+/// `(relative path, sha256)` for each companion candidate, sorted by relative
+/// path. Each file is re-verified *by name in the exe dir* at hash time: the
+/// candidate path must still canonicalize to itself (`<exe-dir>/<rel>`), so a
+/// symlink swapped in (or a stored canonical target from enumeration) is never
+/// hashed by target alone. Hashing is from a no-follow handle with the same
+/// size cap and identity recheck as the executable; any change or resolution
+/// mismatch fails the whole fingerprint closed.
+fn companion_library_fingerprints(
+    _canon: &Path,
+    candidates: &[CompanionCandidate],
+) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let path = &candidate.path;
+        if path.canonicalize().map_err(|e| e.to_string())? != *path {
+            return Err(format!(
+                "Companion {} no longer resolves to itself; refusing to fingerprint it",
+                candidate.rel
+            ));
+        }
+        let mut file = open_exe_no_follow(path)?;
         let identity = file_identity_for_handle(&file)?;
         if identity.len > MAX_APPLICATION_HASH_BYTES {
             return Err(format!(
@@ -909,11 +1104,12 @@ fn companion_library_fingerprints(canon: &Path) -> Result<Vec<(String, String)>,
         }
         let hash = sha256_reader(&mut file)?;
         if file_identity_for_handle(&file)? != identity
-            || file_identity_for_path(&path)? != identity
+            || file_identity_for_path(path)? != identity
+            || path.canonicalize().map_err(|e| e.to_string())? != *path
         {
             return Err("Application companion library changed while it was being checked".into());
         }
-        out.push((name, hash));
+        out.push((candidate.rel.clone(), hash));
     }
     Ok(out)
 }
@@ -1019,10 +1215,12 @@ pub async fn application_is_trusted(
         .map_err(|e| e.to_string())
 }
 
-/// The current content fingerprint (SHA-256 hex, size-capped) of an Application wallpaper's
-/// executable, for the consent prompt: the UI passes this exact value back as
-/// `expectedFingerprint` to `application_set_trusted`, binding the recorded trust to the
-/// executable bytes the user actually reviewed. Runs on a blocking worker.
+/// The current *full* trust fingerprint of an Application wallpaper's executable
+/// (canonical path + companion/sibling-executable hashes + exe SHA-256, size-capped),
+/// for the consent prompt: the UI passes this exact value back as
+/// `expectedFingerprint` to `application_set_trusted`, binding the recorded trust to
+/// the code the user actually reviewed — exe bytes alone would leave a swapped
+/// companion library or sibling helper outside the consent. Runs on a blocking worker.
 #[tauri::command]
 pub async fn application_fingerprint(
     state: State<'_, AppState>,
@@ -1032,21 +1230,20 @@ pub async fn application_fingerprint(
         return Err("Invalid wallpaper id".into());
     }
     let db = Arc::clone(&state.db);
-    tokio::task::spawn_blocking(move || {
-        let exe = application_exe_for_db(&db, &wallpaper_id)?;
-        sha256_file_hex(&exe)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || application_fingerprint_for_db(&db, &wallpaper_id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Records trust for the Application wallpaper's current executable, but only when it still
-/// matches the fingerprint the user reviewed (`expected_fingerprint`, from
-/// [`application_fingerprint`]; the full stored fingerprint is accepted too). The hash and
-/// the comparison run inside the same blocking task as the write, so the executable cannot
-/// change between the check and recording trust. Called by the Studio only after the user
-/// confirms the prompt; every other path (playlist, scheduler, backup import, startup
-/// restore) reaches the spawn point without this and is refused there.
+/// matches the *full* fingerprint the user reviewed (`expected_fingerprint`, from
+/// [`application_fingerprint`]: canonical path + companions + exe hash). An exe-hex-only
+/// expectation is refused: the consent must cover the whole trusted code set, not just
+/// the main executable. The hash and the comparison run inside the same blocking task
+/// as the write, so the executable cannot change between the check and recording trust.
+/// Called by the Studio only after the user confirms the prompt; every other path
+/// (playlist, scheduler, backup import, startup restore) reaches the spawn point
+/// without this and is refused there.
 #[tauri::command]
 pub async fn application_set_trusted(
     state: State<'_, AppState>,
@@ -1063,12 +1260,7 @@ pub async fn application_set_trusted(
     let db = Arc::clone(&state.db);
     tokio::task::spawn_blocking(move || {
         let current = application_fingerprint_for_db(&db, &wallpaper_id)?;
-        let hex = current
-            .rsplit("sha256:")
-            .next()
-            .unwrap_or_default()
-            .to_string();
-        if expected != current && expected != hex {
+        if expected != current {
             return Err(
                 "The Application executable changed since it was reviewed; refusing to trust it"
                     .into(),
@@ -3081,6 +3273,65 @@ mod tests {
                 with_new_dll
             );
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_binds_recursive_companions_and_sibling_exes() {
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-companions-deep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugins = root.join("app_Data").join("Plugins").join("x86_64");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        let deep_dll = plugins.join("deep.dll");
+        std::fs::write(&deep_dll, b"deep-v1").unwrap();
+        let helper = root.join("helper.exe");
+        std::fs::write(&helper, b"helper-v1").unwrap();
+        let before = application_fingerprint_for_exe(&file).unwrap();
+        assert!(
+            before.contains("app_Data/Plugins/x86_64/deep.dll="),
+            "recursive companion bound by relative path: {before}"
+        );
+        assert!(
+            before.contains("helper.exe="),
+            "sibling executable bound: {before}"
+        );
+        // A same-length swap of the deep companion or the sibling changes the
+        // fingerprint even though the main executable is untouched.
+        std::fs::write(&deep_dll, b"deep-v2").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        std::fs::write(&deep_dll, b"deep-v1").unwrap();
+        std::fs::write(&helper, b"helper-v2").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_refuses_symlinked_companion() {
+        let root = std::env::temp_dir().join(format!(
+            "truongpaper-companions-link-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("truongpaper-outside-{}.dll", std::process::id()));
+        std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked.dll")).unwrap();
+        assert!(
+            application_fingerprint_for_exe(&file).is_err(),
+            "a companion resolving outside the exe dir must fail closed, not hash by target"
+        );
+        let _ = std::fs::remove_file(&outside);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

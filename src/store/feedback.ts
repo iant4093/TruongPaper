@@ -49,14 +49,33 @@ const settledConfirmIds = new Set<number>();
  *  the next queued confirm without a reset subscription resolving it `false` first. */
 const rawConfirmResolvers = new WeakMap<ConfirmRequest, (ok: boolean) => void>();
 
+/** Resilience guards: zustand applies state before notifying subscribers, so a throwing
+ *  subscriber (or a foreign entry with a throwing `resolve`, or null entries seeded by an
+ *  external `setState`) must never cascade into the store action that published it. */
+const safeSet = (fn: () => void): void => {
+  try { fn(); } catch { /* state was already applied before notification */ }
+};
+const safeResolve = (request: ConfirmRequest | null | undefined, ok: boolean): void => {
+  try { request?.resolve?.(ok); } catch { /* one throwing entry cannot abort the rest */ }
+};
+/** Non-null queue entries that have not settled yet (nulls from a partial reset dropped). */
+const liveQueueOf = (queue: unknown): ConfirmRequest[] =>
+  (Array.isArray(queue) ? queue : []).filter(
+    (q): q is ConfirmRequest => !!q && typeof q === 'object' && !settledConfirmIds.has((q as ConfirmRequest).id),
+  );
+
 export const useFeedback = create<FeedbackState>((set, get) => ({
   toasts: [],
   confirm: null,
   confirmQueue: [],
   push: (toast) => {
     const id = nextId++;
-    set((state) => {
-      const toasts = [...(state.toasts ?? []), { ...toast, tone: toast.tone ?? 'info', id }];
+    // Guarded: a throwing subscriber must not reject the push — the caller still gets
+    // its id (state was applied before notification). Null toasts seeded externally
+    // are filtered so the eviction scan below never dereferences one.
+    safeSet(() => set((state) => {
+      const existing = (state.toasts ?? []).filter((t): t is Toast => !!t);
+      const toasts = [...existing, { ...toast, tone: toast.tone ?? 'info', id }];
       // Evict the oldest plain toasts first, but never the toast just pushed: it is the
       // newest entry and evicting it would return a phantom id the caller cannot dismiss.
       // An Undo toast is skipped while any older plain toast is evictable; when every
@@ -69,10 +88,14 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
       }
       while (toasts.length > HARD_MAX_TOASTS) toasts.splice(0, 1);
       return { toasts };
-    });
+    }));
     return id;
   },
-  dismiss: (id) => set((state) => ({ toasts: (state.toasts ?? []).filter((t) => t.id !== id) })),
+  // Guarded + null-filtering, like push: one throwing subscriber or one null toast
+  // seeded externally must not break dismissing the rest.
+  dismiss: (id) => safeSet(() => set((state) => ({
+    toasts: (state.toasts ?? []).filter((t) => !!t && t.id !== id),
+  }))),
   ask: (request) => new Promise<boolean>((rawResolve) => {
     const id = nextId++;
     const entry: ConfirmRequest = {
@@ -91,19 +114,22 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
     // Settled questions (resolved by a reset) are dropped here too: promoting a settled
     // head would show a phantom prompt whose answer can never settle its promise again.
     const { confirm, confirmQueue } = get();
-    const queue = (confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
+    const queue = liveQueueOf(confirmQueue);
     // A visible confirm that has already settled is a phantom: queueing behind
     // it would strand this question (and the already-queued ones) behind a
     // prompt nobody can answer. Treat it as no visible confirm and promote the
     // oldest queued question instead.
     const visible = confirm && !settledConfirmIds.has(confirm.id) ? confirm : null;
-    if (visible) set({ confirmQueue: [...queue, entry] });
+    // Every publishing set is guarded: a throwing subscriber must not reject this
+    // promise (the executor throwing would). Zustand applied the state before
+    // notifying, so the dialog still shows and `answer` still resolves it.
+    if (visible) safeSet(() => set({ confirmQueue: [...queue, entry] }));
     else if (queue.length > 0) {
       // A partial external reset cleared `confirm` but left the queue: promote the
       // oldest queued question rather than stranding it behind this new one.
       const [head, ...rest] = queue;
-      set({ confirm: head, confirmQueue: [...rest, entry] });
-    } else set({ confirm: entry, confirmQueue: queue });
+      safeSet(() => set({ confirm: head, confirmQueue: [...rest, entry] }));
+    } else safeSet(() => set({ confirm: entry, confirmQueue: queue }));
   }),
   answer: (ok, id) => {
     const current = get().confirm;
@@ -112,25 +138,25 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
     // reset-detection subscription firing during `set` does not resolve this one
     // `false` ahead of the real answer (and a reset-dropped queue cannot throw here).
     settledConfirmIds.add(current.id);
-    // Skip (and drop) any settled heads a reset left queued: they must never be promoted.
-    const queue = (get().confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
-    // Resolve the answered promise BEFORE publishing the promotion: a subscriber
-    // throwing during `set` must not hang the caller (promise callbacks still run
-    // after this synchronous block, so the reset-detection subscription below —
-    // which sees the id already settled — cannot resolve this one `false` first).
+    // Resolve the answered (visible) promise FIRST — before dereferencing the queue
+    // or publishing the promotion: a subscriber throwing during `set`, a null queue
+    // entry, or a throwing foreign `resolve` must not hang the caller (promise
+    // callbacks still run after this synchronous block, so the reset-detection
+    // subscription below — which sees the id already settled — cannot resolve this
+    // one `false` first).
     const rawResolver = rawConfirmResolvers.get(current);
     if (rawResolver) {
-      rawResolver(ok);
+      try { rawResolver(ok); } catch { /* the raw promise resolver cannot throw in practice */ }
     } else {
       // A cloned entry (external setState) has no raw resolver: its `resolve` wrapper
       // early-returns on the id just pre-added above, so bypass that check by removing
       // the id first — the wrapper then records it settled and resolves the promise.
       settledConfirmIds.delete(current.id);
-      current.resolve?.(ok);
+      safeResolve(current, ok);
     }
-    try {
-      set({ confirm: queue[0] ?? null, confirmQueue: queue.slice(1) });
-    } catch { /* the answered promise has already settled; zustand applied the state before notifying */ }
+    // Skip (and drop) any settled heads a reset left queued: they must never be promoted.
+    const queue = liveQueueOf(get().confirmQueue);
+    safeSet(() => set({ confirm: queue[0] ?? null, confirmQueue: queue.slice(1) }));
   },
 }));
 
@@ -141,7 +167,11 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
 useFeedback.subscribe((state, prev) => {
   const present = new Set<number>();
   if (state.confirm) present.add(state.confirm.id);
-  for (const queued of state.confirmQueue ?? []) present.add(queued.id);
+  // Null queue entries (external partial reset) must never throw here: they are
+  // simply not present, and the branches below drop them via `liveQueueOf`.
+  for (const queued of Array.isArray(state.confirmQueue) ? state.confirmQueue : []) {
+    if (queued) present.add(queued.id);
+  }
   // Capture the partial-reset shape BEFORE the orphan loop below settles the
   // dropped visible request (which would make this check see it as settled):
   // visible cleared, queue left behind, no promotion — see the branch below.
@@ -151,9 +181,11 @@ useFeedback.subscribe((state, prev) => {
   // promotion — except its queued questions must be PROMOTED, not resolved
   // false: the visible answer already settled the head of the line.
   const clearedSettledWithoutPromotion = !state.confirm && !!prev.confirm && settledConfirmIds.has(prev.confirm.id);
-  for (const request of [prev.confirm, ...(prev.confirmQueue ?? [])]) {
+  for (const request of [prev.confirm, ...(Array.isArray(prev.confirmQueue) ? prev.confirmQueue : [])]) {
     if (request && !settledConfirmIds.has(request.id) && !present.has(request.id)) {
-      request.resolve(false);
+      // Per-entry guard: a foreign throwing resolve cannot abort orphan settling
+      // for the remaining entries (nor the promotion / prune below).
+      safeResolve(request, false);
     }
   }
   // A partial external reset (`confirm` cleared, queue left behind, no promotion):
@@ -167,24 +199,24 @@ useFeedback.subscribe((state, prev) => {
     // behind the cleared, already-settled visible confirm. The nested `set`
     // re-runs this subscription with `prev.confirm` already null, so this
     // cannot loop.
-    const liveQueue = (state.confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
+    const liveQueue = liveQueueOf(state.confirmQueue);
     if (liveQueue.length > 0) {
-      useFeedback.setState({ confirm: liveQueue[0], confirmQueue: liveQueue.slice(1) });
-    } else if (liveQueue.length !== (state.confirmQueue ?? []).length) {
-      useFeedback.setState({ confirmQueue: liveQueue });
+      safeSet(() => useFeedback.setState({ confirm: liveQueue[0], confirmQueue: liveQueue.slice(1) }));
+    } else if (liveQueue.length !== (Array.isArray(state.confirmQueue) ? state.confirmQueue : []).length) {
+      safeSet(() => useFeedback.setState({ confirmQueue: liveQueue }));
     }
   }
   if (clearedWithoutPromotion) {
-    for (const queued of state.confirmQueue ?? []) {
-      if (!settledConfirmIds.has(queued.id)) queued.resolve(false);
+    for (const queued of Array.isArray(state.confirmQueue) ? state.confirmQueue : []) {
+      if (queued && !settledConfirmIds.has(queued.id)) safeResolve(queued, false);
     }
     // Remove the just-settled questions from the queue instead of leaving resolved
     // entries behind for a later `ask`/`answer` promotion to resurrect as phantoms.
     // (The nested `set` re-runs this subscription with `prev.confirm` already null, so
     // `clearedWithoutPromotion` is false there and this cannot loop.)
-    const remaining = (state.confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
-    if (remaining.length !== (state.confirmQueue ?? []).length) {
-      useFeedback.setState({ confirmQueue: remaining });
+    const remaining = liveQueueOf(state.confirmQueue);
+    if (remaining.length !== (Array.isArray(state.confirmQueue) ? state.confirmQueue : []).length) {
+      safeSet(() => useFeedback.setState({ confirmQueue: remaining }));
     }
   }
   // Prune settled ids that are no longer visible or queued so the set stays bounded

@@ -145,7 +145,35 @@ fn camera_basis_from_axes(
         if center.is_finite() {
             dist *= 10.0;
         } else {
-            dist *= 1e-3;
+            // Mirror `point_along` in scene_graph: near f32::MAX the
+            // finite-and-distinct window can be narrower than a 1000x
+            // shrink step, so binary-search the largest distance whose
+            // point is still finite (the predicate is monotone: the
+            // feasible set is an interval containing 0).
+            let at = |d: f64| {
+                Vec3::new(
+                    (origin.x as f64 + forward.x as f64 * d) as f32,
+                    (origin.y as f64 + forward.y as f64 * d) as f32,
+                    (origin.z as f64 + forward.z as f64 * d) as f32,
+                )
+            };
+            let (mut lo, mut hi) = (0.0f64, dist);
+            for _ in 0..80 {
+                let mid = (lo + hi) / 2.0;
+                if mid <= lo || mid >= hi {
+                    break;
+                }
+                if at(mid).is_finite() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let candidate = at(lo);
+            if candidate.is_finite() && candidate != origin {
+                center = candidate;
+            }
+            break;
         }
     }
     // The escalation can oscillate (overflow -> shrink -> rounds back to the eye) and
@@ -259,6 +287,78 @@ pub fn active_camera_with_attachments(
             id_to_index.entry(id).or_insert(i);
         }
     }
+    // Effective parents after the scene graph's index-sequential cycle
+    // rooting (see `build_nodes` in scene_graph): replicated here so the
+    // camera chain composes exactly the ancestors the graph keeps. A
+    // per-walk truncation cannot reproduce which cycle member the
+    // index-order walks root first (it depends on processing order).
+    let eff_parents: Vec<Option<usize>> = {
+        let n = objects.len();
+        let mut parents: Vec<Option<usize>> = (0..n)
+            .map(|i| {
+                objects[i]
+                    .parent
+                    .and_then(|pid| id_to_index.get(&pid).copied())
+                    .filter(|&p| p != i)
+            })
+            .collect();
+        let mut state = vec![0u8; n];
+        let mut walk_mark = vec![0u32; n];
+        let mut walk_pos = vec![0usize; n];
+        let mut walk_id: u32 = 0;
+        for i in 0..n {
+            if state[i] == 1 {
+                continue;
+            }
+            if state[i] == 2 {
+                parents[i] = None;
+                continue;
+            }
+            walk_id += 1;
+            let mut stack: Vec<usize> = vec![i];
+            walk_mark[i] = walk_id;
+            walk_pos[i] = 0;
+            let mut cur = parents[i].filter(|&p| p < n);
+            let mut cycle_at: Option<usize> = None;
+            while let Some(c) = cur {
+                if state[c] == 1 || (state[c] == 2 && c < i) {
+                    break;
+                }
+                if walk_mark[c] == walk_id {
+                    cycle_at = Some(walk_pos[c]);
+                    break;
+                }
+                walk_mark[c] = walk_id;
+                walk_pos[c] = stack.len();
+                stack.push(c);
+                cur = parents[c].filter(|&p| p < n);
+            }
+            match cycle_at {
+                None => {
+                    for &node in &stack {
+                        state[node] = 1;
+                    }
+                }
+                Some(0) => {
+                    parents[i] = None;
+                    state[i] = 2;
+                    for &node in &stack[1..] {
+                        state[node] = 0;
+                    }
+                }
+                Some(k) => {
+                    for &node in &stack[k..] {
+                        parents[node] = None;
+                        state[node] = 2;
+                    }
+                    for &node in &stack[..k] {
+                        state[node] = 1;
+                    }
+                }
+            }
+        }
+        parents
+    };
     let sane = |v: Vec3| {
         Vec3::new(
             if v.x.is_finite() { v.x } else { 0.0 },
@@ -267,42 +367,33 @@ pub fn active_camera_with_attachments(
         )
     };
     refs.iter().rev().find_map(|r| {
-        // Ancestor chain, camera first: walk `parent` ids up to the root.
-        // Cycle rooting parity with the scene graph: there, a node whose
-        // ancestor walk revisits any node (a cycle reachable from it,
-        // including a self-parent) has its parent cleared and is treated
-        // as a root. Mirror that here — a reachable cycle roots the
-        // camera itself (chain = camera only) instead of composing the
-        // partial pre-cycle ancestors.
+        // Ancestor chain, camera first: walk the EFFECTIVE parents up to
+        // the root (post cycle-rooting, computed above), so composition
+        // matches the scene graph exactly. The seen-guard/truncation
+        // remains only as a safety net should a cycle survive rooting.
         let mut chain: Vec<usize> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
         let mut cur = r.object_index;
-        let mut cycle = false;
+        let mut cycle_entry: Option<usize> = None;
         loop {
             if !seen.insert(cur) {
-                cycle = true;
+                cycle_entry = Some(cur);
                 break;
             }
-            let Some(obj) = objects.get(cur) else {
+            if objects.get(cur).is_none() {
                 return None;
-            };
+            }
             chain.push(cur);
-            match obj.parent {
-                Some(pid) => match id_to_index.get(&pid) {
-                    Some(&p) => {
-                        if p == cur {
-                            cycle = true;
-                            break;
-                        }
-                        cur = p;
-                    }
-                    _ => break,
-                },
-                None => break,
+            match eff_parents.get(cur).copied().flatten() {
+                Some(p) if p != cur => cur = p,
+                _ => break,
             }
         }
-        if cycle {
-            chain.truncate(1);
+        if let Some(entry) = cycle_entry {
+            match chain.iter().position(|&i| i == entry) {
+                Some(k) => chain.truncate(k + 1),
+                None => chain.truncate(1),
+            }
         }
         // A hidden ancestor hides the camera, exactly like any other layer.
         if chain
@@ -402,12 +493,9 @@ pub fn active_camera_with_attachments(
             let (a_origin, a_quat, a_scale) = local_trs(anc);
             let a_att = attachment_of(anc);
             let a_mat = rot_scale(a_quat, a_scale);
-            let scaled = [
-                a_scale.x as f64 * eye64[0],
-                a_scale.y as f64 * eye64[1],
-                a_scale.z as f64 * eye64[2],
-            ];
-            let rotated = apply_mat3(&a_mat, scaled);
+            // `a_mat` is already R*S: apply it ONCE to the eye (scaling
+            // first and multiplying again applied S twice).
+            let rotated = apply_mat3(&a_mat, eye64);
             eye64 = [
                 clamp64(a_origin.x as f64 + a_att.x as f64 + rotated[0]),
                 clamp64(a_origin.y as f64 + a_att.y as f64 + rotated[1]),
@@ -578,9 +666,10 @@ mod tests {
 
     #[test]
     fn round12_cycle_rooting_attachment_and_huge_axes() {
-        // Parent cycle reachable from the camera: scene-graph parity roots
-        // the camera (its parent is cleared there), so no ancestor origin
-        // is composed.
+        // Parent cycle reachable from the camera: index-sequential parity
+        // with the scene graph roots `p` (processed first; its parent is
+        // cleared there) and keeps the camera parented to it, so the
+        // rooted ancestor's origin IS composed.
         let scene_json = r#"{"objects":[
             { "id": 1, "name": "p", "parent": 2, "origin": "100 0 0" },
             { "id": 2, "name": "cam", "parent": 1, "camera": "default", "origin": "1 2 3", "fov": 40 }
@@ -589,8 +678,9 @@ mod tests {
         let scene = parse_scene_json(scene_json).unwrap();
         let refs = collect_camera_objects(&raw);
         let view = active_camera(&refs, &scene.objects, &UserPropertyMap::new()).unwrap();
-        assert_eq!(view.eye, Vec3::new(1.0, 2.0, 3.0));
-        // Self-parent ancestor: also a reachable cycle -> rooted camera.
+        assert_eq!(view.eye, Vec3::new(101.0, 2.0, 3.0));
+        // Self-parent ancestor: it is its own cycle member (rooted), and
+        // the camera stays parented to the rooted ancestor.
         let scene_json = r#"{"objects":[
             { "id": 3, "name": "p", "parent": 3, "origin": "100 0 0" },
             { "id": 2, "name": "cam", "parent": 3, "camera": "default", "origin": "1 2 3", "fov": 40 }
@@ -599,7 +689,7 @@ mod tests {
         let scene = parse_scene_json(scene_json).unwrap();
         let refs = collect_camera_objects(&raw);
         let view = active_camera(&refs, &scene.objects, &UserPropertyMap::new()).unwrap();
-        assert_eq!(view.eye, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(view.eye, Vec3::new(101.0, 2.0, 3.0));
         // Puppet attachment offsets compose as T(attachment) * pivot at
         // both the camera and its ancestor.
         let scene_json = r#"{"objects":[

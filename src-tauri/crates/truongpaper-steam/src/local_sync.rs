@@ -107,6 +107,11 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
     // `//` after an in-token NUL is token text, not a comment.
     let mut root_pair_closed = false;
     let mut trailing_nul_seen = false;
+    // Opening quote of a `#base` raw value that turned out unterminated
+    // (macro failure): on the backtracked ordinary rescan that quote is an
+    // ordinary token char, NOT a string opener, so braces after it count
+    // structurally instead of being swallowed as string content.
+    let mut failed_base_quote: Option<usize> = None;
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
@@ -139,7 +144,11 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                     root_seen = true;
                     root_pair_closed = false;
                 }
-                in_string = true;
+                if failed_base_quote == Some(i - 1) {
+                    failed_base_quote = None;
+                } else {
+                    in_string = true;
+                }
                 at_token_boundary = false;
             }
             '/' if at_token_boundary && chars.get(i) == Some(&'/') => {
@@ -217,20 +226,41 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                         root_pair_closed = false;
                     }
                 } else if chars.get(i) == Some(&'"') {
+                    let quote_pos = i;
                     i += 1;
                     // The parser consumes the #base value as a RAW quoted string
                     // (`quoted_raw_string`): it ends at the FIRST next `"`, with no
                     // escape processing — a `\"` inside does NOT extend the token.
                     // (Normal strings above stay escape-aware, matching the parser's
                     // escaped quoted strings; only #base is raw.)
+                    let mut closed = false;
                     while i < chars.len() {
                         let c2 = chars[i];
                         i += 1;
                         if c2 == '"' {
+                            closed = true;
                             break;
                         }
                     }
-                    at_token_boundary = true;
+                    if !closed {
+                        // Unterminated raw quoted value: `quoted_raw_string`
+                        // cannot match, so the whole `base_macro` FAILS and
+                        // pest backtracks — `#base` scans as an ordinary
+                        // unquoted KEY and everything after it (braces
+                        // included) is ordinary token text. Resume normal
+                        // scanning right after `#base` instead of swallowing
+                        // the rest of the input as directive payload (deep
+                        // braces after an unterminated quote must count).
+                        i = after_base;
+                        failed_base_quote = Some(quote_pos);
+                        at_token_boundary = false;
+                        if depth == 0 {
+                            root_seen = true;
+                            root_pair_closed = false;
+                        }
+                    } else {
+                        at_token_boundary = true;
+                    }
                 } else {
                     while i < chars.len()
                         && !is_ascii_ws(chars[i])
@@ -1018,6 +1048,26 @@ mod tests {
         assert!(vdf_within_depth_limit(&with_value));
         // Attached comment form with a following value token likewise.
         assert!(vdf_within_depth_limit("#base//c\n\"v\" \"root\" { }"));
+    }
+
+    #[test]
+    fn vdf_prescan_base_unterminated_quote_backtracks() {
+        // An unterminated RAW quoted #base value cannot match
+        // `quoted_raw_string`, so the macro fails and pest backtracks:
+        // `#base` is an ordinary key and the deep braces after the quote
+        // are ordinary structural tokens, not directive payload.
+        let deep = format!("#base \"unterminated{}", "{".repeat(40));
+        assert!(!vdf_within_depth_limit(&deep));
+        // Same with skip (comment + whitespace) before the quote.
+        let deep2 = format!("#base //note\n\"unterminated{}", "{".repeat(40));
+        assert!(!vdf_within_depth_limit(&deep2));
+        // A shallow unterminated value stays within the limit (the real
+        // parser rejects it later; the depth prescan only bounds nesting).
+        assert!(vdf_within_depth_limit("#base \"unterminated"));
+        // A TERMINATED raw value still consumes exactly one token: braces
+        // inside it stay inert.
+        let terminated = format!("#base \"x{}\n\"v\" \"root\" {{ }}", "{".repeat(40));
+        assert!(vdf_within_depth_limit(&terminated));
     }
 
     #[test]

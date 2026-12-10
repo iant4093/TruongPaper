@@ -273,10 +273,59 @@ export const App: React.FC = () => {
   const canInspect = photoSourceSelected || wallpaperSelected || playlistSelected;
   const showInspector = detailsOpen && canInspect;
   const wasInspectorOpen = useRef(false);
+  const viewContentRef = useRef<HTMLDivElement>(null);
+  const inspectorSlotRef = useRef<HTMLDivElement>(null);
+  const pendingNavFocusRef = useRef(false);
   useEffect(() => {
-    if (showInspector && !wasInspectorOpen.current) closeButtonRef.current?.focus();
+    const wasOpen = wasInspectorOpen.current;
     wasInspectorOpen.current = showInspector;
+    if (showInspector && !wasOpen) closeButtonRef.current?.focus();
+    else if (wasOpen && !showInspector && !pendingNavFocusRef.current) {
+      // The drawer hid without closeDetails (selection loss, or a direct
+      // detailsOpen=false): focus was on the close button or dropped to
+      // <body>. Restore it to the opener, falling back to the view heading
+      // when the opener unmounted with the selection. A close via
+      // closeDetails already focused the opener, so it is left alone.
+      const active = document.activeElement;
+      const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
+      if (active === document.body || inInspector) {
+        const opener = openerRef.current;
+        if (opener?.isConnected) opener.focus();
+        else viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], [tabindex="-1"]')?.focus();
+      }
+    }
   }, [showInspector]);
+  // A drawer navigation (e.g. "All playlists…") switches views: the outgoing
+  // opener is in the old view and may unmount, so focus lands on the
+  // destination heading instead (waiting out a lazily loaded chunk).
+  useEffect(() => {
+    if (!pendingNavFocusRef.current) return;
+    let cancelled = false;
+    const tryFocus = (): boolean => {
+      if (cancelled) return true;
+      const active = document.activeElement;
+      const inInspector = active instanceof Node && !!inspectorSlotRef.current?.contains(active);
+      if (active !== document.body && !inInspector) { pendingNavFocusRef.current = false; return true; }
+      const target = viewContentRef.current?.querySelector<HTMLElement>('h2[tabindex="-1"], h2, [tabindex="-1"]');
+      if (!target) return false;
+      target.focus();
+      pendingNavFocusRef.current = false;
+      return true;
+    };
+    if (tryFocus()) return;
+    let observer: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined' && viewContentRef.current) {
+      observer = new MutationObserver(() => { tryFocus(); });
+      observer.observe(viewContentRef.current, { childList: true, subtree: true });
+    }
+    const frame = requestAnimationFrame(() => { tryFocus(); });
+    const timer = window.setTimeout(() => {
+      cancelled = true;
+      observer?.disconnect();
+      pendingNavFocusRef.current = false;
+    }, 3000);
+    return () => { cancelled = true; cancelAnimationFrame(frame); observer?.disconnect(); window.clearTimeout(timer); };
+  }, [activeTab, detailsOpen]);
   useEffect(() => {
     if (!showInspector) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -286,8 +335,26 @@ export const App: React.FC = () => {
     return () => document.removeEventListener('keydown', onKeyDown);
   }, [showInspector, closeDetails]);
 
+  // The selected/first display's source can be inspected only when it is not
+  // 'none' and (for workshop/playlist) actually loaded.
+  const currentInspectable = useAppStore((s) => {
+    const m = s.monitors.find((x) => x.monitorId === s.selectedMonitorId) ?? s.monitors[0];
+    const source = m?.activeSource;
+    if (!source) return false;
+    if (source.kind === 'photo_api') return true;
+    if (source.kind === 'workshop') return s.wallpapers.some((w) => w.wallpaperId === source.wallpaperId);
+    if (source.kind === 'playlist') return s.playlists.some((p) => p.playlistId === source.playlistId);
+    return false;
+  });
   const activeId = monitors.find(([id]) => id === selectedMonitorId)?.[0] ?? monitors[0]?.[0] ?? '';
   const navigate = (tab: StudioTab) => { setActiveTab(tab); };
+  const navigateFromDrawer = (tab: StudioTab) => {
+    // Not closeDetails: refocusing the opener would strand focus on the
+    // outgoing view. The pending flag lands it on the destination heading.
+    pendingNavFocusRef.current = true;
+    setDetailsOpen(false);
+    setActiveTab(tab);
+  };
   const openSettings = useCallback(() => setActiveTab('settings'), []);
 
   const view = (() => {
@@ -354,7 +421,7 @@ export const App: React.FC = () => {
             const hide = (showInspector && showingCurrent) || (detailsOpen && currentKind === 'none');
             return (
               <button type="button" className={`button details-toggle ${hide ? 'is-active' : ''}`} aria-pressed={hide}
-                disabled={monitors.length === 0 && !detailsOpen}
+                disabled={!detailsOpen && !currentInspectable}
                 onClick={(event) => { openerRef.current = event.currentTarget; if (hide) closeDetails(); else openCurrentDetails(); }}>
                 {hide ? 'Hide details' : 'Current wallpaper'}
               </button>
@@ -373,15 +440,15 @@ export const App: React.FC = () => {
                 <button type="button" className="button" onClick={() => setLoadAttempt((n) => n + 1)}>Retry</button>
               </div>
             )}
-            <div key={activeTab} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>
+            <div key={activeTab} ref={viewContentRef} className={`view-content${activeTab === 'settings' ? ' settings-enter' : ''}`}>
               <ErrorBoundary>
                 <Suspense fallback={<div className="view-loading" role="status">Loading…</div>}>{dormant ? null : view}</Suspense>
               </ErrorBoundary>
             </div>
           </main>
           {showInspector && <div className="inspector-scrim" aria-hidden="true" onClick={closeDetails} />}
-          <div className="inspector-slot" inert={!showInspector} aria-hidden={!showInspector}>
-            <DetailsDrawer active={showInspector} closeRef={closeButtonRef} onClose={closeDetails} onNavigate={(tab) => { closeDetails(); navigate(tab); }} />
+          <div className="inspector-slot" ref={inspectorSlotRef} inert={!showInspector} aria-hidden={!showInspector}>
+            <DetailsDrawer active={showInspector} closeRef={closeButtonRef} onClose={closeDetails} onNavigate={navigateFromDrawer} />
           </div>
         </div>
         <PlaybackBar />

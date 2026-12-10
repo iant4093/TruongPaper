@@ -33,7 +33,8 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   // disabled, e.g. the name cleared after a successful save).
   const nameInputRef = useRef<HTMLInputElement>(null);
   const saveBtnRef = useRef<HTMLButtonElement>(null);
-  const focusedControlRef = useRef<'name' | 'save' | null>(null);
+  const focusedControlRef = useRef<'name' | 'save' | 'preset' | null>(null);
+  const presetWrapRef = useRef<HTMLDivElement>(null);
   const controlsDisabled = saving || applyPending > 0;
   const disablingRenderRef = useRef(false);
   disablingRenderRef.current = controlsDisabled;
@@ -45,7 +46,9 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
     const wanted = focusedControlRef.current;
     focusedControlRef.current = null;
     if (!wanted || document.activeElement !== document.body) return;
-    const primary = wanted === 'name' ? nameInputRef.current : saveBtnRef.current;
+    const primary = wanted === 'name' ? nameInputRef.current
+      : wanted === 'preset' ? presetWrapRef.current?.querySelector<HTMLButtonElement>('.dropdown-trigger') ?? null
+        : saveBtnRef.current;
     const fallback = wanted === 'name' ? saveBtnRef.current : nameInputRef.current;
     const isDisabledEl = (el: HTMLInputElement | HTMLButtonElement | null) =>
       !el || (el as HTMLButtonElement).disabled;
@@ -116,10 +119,22 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
 
   return (
     <div className="preset-bar">
-      <Dropdown label="Preset" value={selected} disabled={saving}
-        options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
-        onChange={onApply}
-      />
+      <div ref={presetWrapRef}
+        onFocusCapture={(event) => {
+          if ((event.target as HTMLElement).closest?.('.dropdown-trigger')) focusedControlRef.current = 'preset';
+        }}
+        onBlurCapture={(event) => {
+          if (disablingRenderRef.current) return;
+          const next = event.relatedTarget as Node | null;
+          if (!(next instanceof Node && presetWrapRef.current?.contains(next)) && focusedControlRef.current === 'preset') {
+            focusedControlRef.current = null;
+          }
+        }}>
+        <Dropdown label="Preset" value={selected} disabled={saving}
+          options={[['', 'Choose a preset'], ...presets.map((preset) => [preset.presetId, `Preset: ${preset.name}`] as const)]}
+          onChange={onApply}
+        />
+      </div>
       <form onSubmit={onSave} className="preset-save">
         <input
           type="text"

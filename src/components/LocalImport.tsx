@@ -44,9 +44,19 @@ export const LocalImport: React.FC<{
   // click that picks. Record pointerdowns inside the menu so that blur is
   // treated as internal instead of unmounting the menu under the press.
   const menuPointerDownRef = useRef(false);
-  // Press that started inside the popover itself (vs on the trigger): a
+  // Press that started on a menu ITEM (vs on the trigger/padding): a
   // drag-off release or a pointercancel after such a press closes the menu.
   const menuItemPressRef = useRef(false);
+  const pressedItemRef = useRef<HTMLElement | null>(null);
+  const pressedPointerIdRef = useRef<number | null>(null);
+  const pressTokenRef = useRef(0);
+  const clearItemPress = () => {
+    menuPointerDownRef.current = false;
+    menuItemPressRef.current = false;
+    pressedItemRef.current = null;
+    pressedPointerIdRef.current = null;
+    pressTokenRef.current += 1;
+  };
 
   const reportError = (message: string) => { if (onError) onError(message); else onStatus?.(message); };
   // Focus only once the trigger is enabled again (the busy render disables it),
@@ -72,32 +82,68 @@ export const LocalImport: React.FC<{
       if (event.key === 'Escape') { event.stopPropagation(); setChoosing(false); triggerRef.current?.focus(); }
     };
     const pointerDown = (event: Event) => {
+      const pe = event as PointerEvent;
+      const pid = typeof pe.pointerId === 'number' ? pe.pointerId : null;
+      // Ignore other pointers/buttons: a second finger (or a non-primary
+      // mouse button) must not hijack the tracked press.
+      if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
+      if (pe.pointerType === 'mouse' && typeof pe.button === 'number' && pe.button !== 0) return;
       const target = event.target;
       // Internal includes the TRIGGER: with focus inside the menu, a trigger
       // press blurts the focused item to null before the click — treating it
       // as internal lets that click toggle the menu closed on the first try
       // instead of closing on blur and reopening on click.
       menuPointerDownRef.current = !!(target instanceof Node && root.current?.contains(target));
-      menuItemPressRef.current = !!(target instanceof Node && root.current?.querySelector('.menu-popover')?.contains(target));
+      const item = target instanceof Element ? target.closest<HTMLElement>('.menu-popover .menu-item') : null;
+      pressedItemRef.current = item;
+      menuItemPressRef.current = !!item;
+      pressedPointerIdRef.current = pid;
+      pressTokenRef.current += 1;
     };
     const pointerUp = (event: Event) => {
-      // Drag-off release: pressed in the menu, released outside it — no click
-      // will land on an item, so close (and clear the flag) rather than leave
-      // a stale open menu / stuck internal-blur record.
-      const target = event.target;
-      if (menuItemPressRef.current && target instanceof Node && !root.current?.querySelector('.menu-popover')?.contains(target)) {
-        menuItemPressRef.current = false;
-        menuPointerDownRef.current = false;
-        setChoosing(false);
-        return;
+      const pe = event as PointerEvent;
+      const pid = typeof pe.pointerId === 'number' ? pe.pointerId : null;
+      if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
+      // Drag-off release: pressed on a menu item, released anywhere else
+      // (another item, menu padding, outside the popover) — no click will
+      // land on the pressed item, so close rather than leave a stale open
+      // menu. Implicit pointer capture retargets this pointerup to the
+      // pressed item, so also check the release COORDINATES against its
+      // rect (capture-phase listener, as registered below).
+      const pressedItem = pressedItemRef.current;
+      if (menuItemPressRef.current && pressedItem) {
+        const target = event.target;
+        const releaseItem = target instanceof Element ? target.closest('.menu-item') : null;
+        const rect = pressedItem.getBoundingClientRect();
+        const withinRect = typeof pe.clientX === 'number' && typeof pe.clientY === 'number'
+          ? pe.clientX >= rect.left && pe.clientX <= rect.right && pe.clientY >= rect.top && pe.clientY <= rect.bottom
+          : true;
+        if (releaseItem !== pressedItem || !withinRect) {
+          clearItemPress();
+          setChoosing(false);
+          return;
+        }
       }
-      window.setTimeout(() => { menuPointerDownRef.current = false; menuItemPressRef.current = false; }, 0);
+      const token = pressTokenRef.current;
+      window.setTimeout(() => {
+        // Cancellable by token: a newer press supersedes this cleanup.
+        if (pressTokenRef.current !== token) return;
+        menuPointerDownRef.current = false;
+        menuItemPressRef.current = false;
+        pressedItemRef.current = null;
+        pressedPointerIdRef.current = null;
+      }, 0);
     };
-    const pointerCancel = () => {
-      menuPointerDownRef.current = false;
-      menuItemPressRef.current = false;
+    const pointerCancel = (event: Event) => {
+      const pid = typeof (event as PointerEvent).pointerId === 'number' ? (event as PointerEvent).pointerId : null;
+      if (pressedPointerIdRef.current !== null && pid !== null && pid !== pressedPointerIdRef.current) return;
+      clearItemPress();
       setChoosing(false);
     };
+    // Release outside the window may never reach the document: window
+    // blur / page hide closes and clears the press state.
+    const windowBlur = () => { clearItemPress(); setChoosing(false); };
+    const visibility = () => { if (document.hidden) { clearItemPress(); setChoosing(false); } };
     const focusOut = (event: FocusEvent) => {
       // Tabbing past the last item (or focus leaving the popover any other way) closes it,
       // so aria-expanded never reports an open menu that focus has already left.
@@ -105,7 +151,10 @@ export const LocalImport: React.FC<{
       // internal (WebKit menuitem press, see menuPointerDownRef): ignore it so
       // the click still lands and picks instead of unmounting the menu first.
       if (!event.relatedTarget && menuPointerDownRef.current) return;
-      if (root.current && !(event.relatedTarget instanceof Node && root.current.contains(event.relatedTarget))) setChoosing(false);
+      if (root.current && !(event.relatedTarget instanceof Node && root.current.contains(event.relatedTarget))) {
+        clearItemPress();
+        setChoosing(false);
+      }
     };
     document.addEventListener('pointerdown', away);
     document.addEventListener('pointerdown', pointerDown, true);
@@ -113,6 +162,8 @@ export const LocalImport: React.FC<{
     document.addEventListener('pointercancel', pointerCancel, true);
     document.addEventListener('keydown', key, true);
     document.addEventListener('focusout', focusOut);
+    window.addEventListener('blur', windowBlur);
+    document.addEventListener('visibilitychange', visibility);
     return () => {
       document.removeEventListener('pointerdown', away);
       document.removeEventListener('pointerdown', pointerDown, true);
@@ -120,9 +171,18 @@ export const LocalImport: React.FC<{
       document.removeEventListener('pointercancel', pointerCancel, true);
       document.removeEventListener('keydown', key, true);
       document.removeEventListener('focusout', focusOut);
-      menuPointerDownRef.current = false;
-      menuItemPressRef.current = false;
+      window.removeEventListener('blur', windowBlur);
+      document.removeEventListener('visibilitychange', visibility);
+      clearItemPress();
     };
+  }, [choosing]);
+
+  // Opening by mouse does not focus anything inside the popover in
+  // WKWebView (buttons take no click focus): focus the first menu item so
+  // Tab/focusin dismissal and keyboard operation work from the menu.
+  useEffect(() => {
+    if (!choosing) return;
+    (root.current?.querySelector<HTMLElement>('.menu-popover .menu-item') ?? triggerRef.current)?.focus();
   }, [choosing]);
 
   const pick = async (kind: 'folder' | 'video') => {
@@ -141,9 +201,11 @@ export const LocalImport: React.FC<{
     const path = Array.isArray(selected) ? selected[0] : selected;
     if (!path) { triggerRef.current?.focus(); return; }
     const hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
+    // Busy + status inside the try: a throwing onStatus must not strand
+    // the shared busy mark (the finally clears it either way).
     setSharedBusy(true);
-    onStatus?.('Copying into your library…');
     try {
+      onStatus?.('Copying into your library…');
       const item = await importLocalWallpaper(path);
       onImported?.(item);
       onStatus?.(`Imported “${item.title}”.`);

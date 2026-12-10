@@ -422,6 +422,26 @@ impl FaultLedger {
     pub fn take_newly_blocked(&mut self) -> Vec<String> {
         std::mem::take(&mut self.fresh)
     }
+
+    /// Scene keys whose block expired since the last call (entries
+    /// removed): the render loop reloads a monitor still showing the
+    /// blocked failure for such a key instead of leaving the failure
+    /// card up until the next generation change. `blocked_at` already
+    /// reads expired blocks as unblocked; this only *reports* the
+    /// transition once (and prunes the stale entry).
+    pub fn take_expired_blocks(&mut self) -> Vec<String> {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .blocked
+            .iter()
+            .filter(|(_, t)| now.saturating_duration_since(**t) >= FAULT_BLOCK_FOR)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &expired {
+            self.blocked.remove(key);
+        }
+        expired
+    }
 }
 
 static SCENE_FAULTS: Mutex<Option<FaultLedger>> = Mutex::new(None);
@@ -442,6 +462,17 @@ fn with_faults<R>(f: impl FnOnce(&mut FaultLedger) -> R) -> R {
 
 fn scene_blocked(desc: &SceneDescriptor) -> bool {
     with_faults(|l| l.is_blocked(&scene_key(desc)))
+}
+
+/// Drops a removed monitor incarnation's panic-path snapshot entry (see
+/// [`RENDERER_DIAG_SNAPSHOT`]): a kept/carried monitor's entry is refreshed
+/// by `mark_current` every pass, but a dropped monitor never marks again,
+/// so its stale pending-clear/live-scene pair would otherwise linger until
+/// the next panic consumed it (emitting a clear for a gone display).
+fn prune_renderer_diag_snapshot(monitor_id: &str) {
+    RENDERER_DIAG_SNAPSHOT
+        .lock()
+        .retain(|(id, _, _)| id != monitor_id);
 }
 
 /// Pixel size of the host scene target: finite, within `1..=MAX_SCENE_TARGET_DIMENSION`.
@@ -621,7 +652,13 @@ pub fn surface_geometry_changed(current: &[MonitorGeometry], next: &[MonitorGeom
             || current.iter().any(|old| !next.iter().any(|new| old == new)))
 }
 
-static LIVE_CACHE: Mutex<Option<(Instant, Vec<crate::commands::monitor::LiveMonitor>)>> =
+/// `(stored-at, list, generation)` — the generation stamp is what a TTL
+/// hit must match: an entry stored before the last invalidation must never
+/// be trusted on TTL alone, because the invalidation that bumped the
+/// generation clears the cache under the lock *after* bumping, so a reader
+/// that loaded the new generation and then locked the cache before the
+/// clearer did would otherwise resurrect the pre-change list.
+static LIVE_CACHE: Mutex<Option<(Instant, Vec<crate::commands::monitor::LiveMonitor>, u64)>> =
     parking_lot::const_mutex(None);
 /// Generation of the shared monitor list, bumped by every invalidation. A
 /// query captures it at start: if it changed while the query ran, the query
@@ -634,10 +671,19 @@ static LIVE_CACHE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::LiveMonitor> {
     use std::sync::atomic::Ordering;
     'outer: loop {
-        let generation = LIVE_CACHE_GENERATION.load(Ordering::Acquire);
-        if let Some((at, list)) = LIVE_CACHE.lock().as_ref() {
-            if at.elapsed() < LIVE_MONITORS_TTL {
-                return list.clone();
+        let mut generation;
+        {
+            let cache = LIVE_CACHE.lock();
+            // Re-read the generation under the cache lock: an invalidation
+            // bumps it before taking this lock to clear, so the generation
+            // read here orders against the clear — a stamp mismatch means
+            // the entry predates the last display change and must not be
+            // TTL-trusted (fall through and re-query instead).
+            generation = LIVE_CACHE_GENERATION.load(Ordering::Acquire);
+            if let Some((at, list, stamp)) = cache.as_ref() {
+                if *stamp == generation && at.elapsed() < LIVE_MONITORS_TTL {
+                    return list.clone();
+                }
             }
         }
         // Timestamped by query *start*, stored only when no newer-started
@@ -647,14 +693,16 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
         let started = Instant::now();
         let list = live_monitors(app);
         let mut cache = LIVE_CACHE.lock();
-        if LIVE_CACHE_GENERATION.load(Ordering::Acquire) != generation {
+        let current = LIVE_CACHE_GENERATION.load(Ordering::Acquire);
+        if current != generation {
             // Invalidated while this query ran: its list may predate the
-            // display change. Return a newer cached list if one landed;
-            // otherwise re-query under the new generation instead of
-            // returning (or storing) this stale one.
-            if let Some((at, cached)) = cache
+            // display change. Return a newer cached list if one landed
+            // under the *current* generation; otherwise re-query under the
+            // new generation instead of returning (or storing) this stale
+            // one.
+            if let Some((_at, cached, _stamp)) = cache
                 .as_ref()
-                .filter(|(at, _)| at.elapsed() < LIVE_MONITORS_TTL)
+                .filter(|(at, _, stamp)| *stamp == current && at.elapsed() < LIVE_MONITORS_TTL)
             {
                 let cached = cached.clone();
                 drop(cache);
@@ -663,12 +711,20 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
             drop(cache);
             continue 'outer;
         }
-        if cache.as_ref().is_none_or(|(at, _)| *at <= started) {
-            *cache = Some((started, list.clone()));
+        if cache.as_ref().is_none_or(|(at, ..)| *at <= started) {
+            *cache = Some((started, list.clone(), generation));
             return list;
         }
         // A newer-started query already landed: return ITS list, never the
-        // older list this call just queried.
+        // older list this call just queried — unless an invalidation since
+        // that store bumped the generation (its stamp is now stale), in
+        // which case re-query under the new generation.
+        if cache.as_ref().expect("newer cache entry").2
+            != LIVE_CACHE_GENERATION.load(Ordering::Acquire)
+        {
+            drop(cache);
+            continue 'outer;
+        }
         return cache.as_ref().expect("newer cache entry").1.clone();
     }
 }
@@ -1700,10 +1756,13 @@ mod platform {
             if foreign {
                 self.lost_found = true;
             }
-            // SAFETY: read-only checks of window handles.
+            // SAFETY: read-only checks of window handles. A `GetParent`
+            // Err (no parent / dead handle) is detached, i.e. lost — our
+            // windows are always parented to the desktop layer, so
+            // treating Err as fine left a detached window unrebuilt.
             let lost = self.hwnds.iter().any(|(_, hwnd, _, _)| unsafe {
                 !IsWindow(Some(*hwnd)).as_bool()
-                    || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
+                    || GetParent(*hwnd).map_or(true, |p| !IsWindow(Some(p)).as_bool())
             });
             let rebuild = restarted || lost || foreign;
             if rebuild {
@@ -1790,6 +1849,11 @@ mod platform {
             keep: &[String],
         ) -> Vec<SurfaceTarget> {
             let mut out = Vec::new();
+            // Whether every kept window re-attached and every new window
+            // was created+attached in this call: only then are pre-existing
+            // lost verdicts superseded (cleared at the end). Any failure
+            // below clears this, so a real loss still surfaces.
+            let mut reattach_clean = true;
             // SAFETY: Win32 window creation on this (render) thread, which also pumps its
             // messages in `pump`; handles are destroyed in `teardown`.
             unsafe {
@@ -1831,6 +1895,7 @@ mod platform {
                                 && m.monitor_rect.right == r.right
                                 && m.monitor_rect.bottom == r.bottom)
                     }) else {
+                        reattach_clean = false;
                         continue;
                     };
                     let m_id = &geom.id;
@@ -1856,6 +1921,7 @@ mod platform {
                                 // the entry without touching the foreign window.
                                 self.lost_found = true;
                                 self.explorer_restarted = true;
+                                reattach_clean = false;
                                 continue;
                             }
                             if win_desktop::attach_hwnd_to_desktop(hwnd, &desktop, r) {
@@ -1878,7 +1944,12 @@ mod platform {
                                 // `explorer_restarted` makes the rebuild a full one).
                                 self.lost_found = true;
                                 self.explorer_restarted = true;
+                                reattach_clean = false;
                             }
+                        } else {
+                            // A kept display with no retained window was not
+                            // re-attached by this recreation.
+                            reattach_clean = false;
                         }
                         continue;
                     }
@@ -1897,14 +1968,17 @@ mod platform {
                         Some(hinstance.into()),
                         None,
                     ) else {
+                        reattach_clean = false;
                         continue;
                     };
                     if !win_desktop::attach_hwnd_to_desktop(hwnd, &desktop, r) {
                         let _ = DestroyWindow(hwnd);
+                        reattach_clean = false;
                         continue;
                     }
                     let Some(raw) = NonZeroIsize::new(hwnd.0 as isize) else {
                         let _ = DestroyWindow(hwnd);
+                        reattach_clean = false;
                         continue;
                     };
                     let mut handle = wgpu::rwh::Win32WindowHandle::new(raw);
@@ -1947,6 +2021,7 @@ mod platform {
                                 let _ = DestroyWindow(hwnd);
                                 self.lost_found = true;
                                 self.explorer_restarted = true;
+                                reattach_clean = false;
                                 continue;
                             }
                             // Only windows with a live surface are retained: an orphaned
@@ -1963,9 +2038,19 @@ mod platform {
                         Err(err) => {
                             tracing::warn!("desktop surface for {}: {err}", m.device_name);
                             let _ = DestroyWindow(hwnd);
+                            reattach_clean = false;
                         }
                     }
                 }
+            }
+            // A fully clean recreation (every kept window re-attached, every
+            // new window created and attached) supersedes lost verdicts
+            // recorded before it: clear them so the next pass does not
+            // rebuild pointlessly. Failures above set the flags and clear
+            // `reattach_clean`, so they still surface.
+            if reattach_clean {
+                self.lost_found = false;
+                self.explorer_restarted = false;
             }
             out
         }
@@ -2056,7 +2141,9 @@ mod platform {
                 !window_is_ours(*hwnd)
                     || unsafe {
                         !IsWindow(Some(*hwnd)).as_bool()
-                            || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
+                            // GetParent Err (detached / dead handle) is lost
+                            // too — see `take_rebuild_required`.
+                            || GetParent(*hwnd).map_or(true, |p| !IsWindow(Some(p)).as_bool())
                     }
             });
             if lost {
@@ -2145,7 +2232,16 @@ mod platform {
                         d.is_raised_layered_desktop
                             && !raised_order_ok(d.shell_dll_defview, *hwnd, d.worker_w)
                     });
-                    rect_bad || parent_bad || order_bad
+                    // Raised-layered (24H2) windows must also still carry
+                    // WS_EX_LAYERED (alpha 255, set by the attach before
+                    // parenting): parent/order/rect alone accepted a window
+                    // whose layered style was stripped, leaving it drawn
+                    // wrong-or-not-at-all with no rebuild ever firing.
+                    let layered_bad = self.desktop.as_ref().is_some_and(|d| {
+                        d.is_raised_layered_desktop
+                            && GetWindowLongPtrW(*hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 == 0
+                    });
+                    rect_bad || parent_bad || order_bad || layered_bad
                 };
                 if mismatch {
                     repair_failed = true;
@@ -3465,6 +3561,18 @@ impl MonitorRenderer {
                 others > 0
             })
         });
+        // A suppressed clear (the wallpaper still runs on another monitor,
+        // whose own list is authoritative) must not stay pending forever:
+        // it would wedge the idle-skip gate (`diag_clear.is_some()` keeps
+        // every pass awake) for as long as the other display shows that
+        // wallpaper. Consume it — silently, without emitting the empty
+        // list that would wipe the other monitor's live notes — at the
+        // next emission point below (this monitor's replacement scene
+        // payload, its no-scene clear, or its settle), by which time this
+        // monitor's own UI list is superseded anyway. When the wallpaper
+        // has stopped running anywhere the filter above passes and the
+        // clear emits (and is consumed) normally.
+        let clear_suppressed = self.diag_clear.is_some() && clear_id.is_none();
         // Settle reached this call (stage 0 emits immediately; stage 1
         // settles by engine elapsed *or* wall-clock since stage 1 began —
         // the engine clock freezes while paused, the wall clock does not).
@@ -3538,6 +3646,8 @@ impl MonitorRenderer {
                     wallpaper_id,
                     messages: Vec::new(),
                 });
+            } else if clear_suppressed {
+                self.diag_clear.take();
             }
             out.push(payload);
         } else if !matches!(self.content, Content::Scene(_)) {
@@ -3549,6 +3659,8 @@ impl MonitorRenderer {
                     wallpaper_id,
                     messages: Vec::new(),
                 });
+            } else if clear_suppressed {
+                self.diag_clear.take();
             }
         } else if settle_reached {
             // The replacement settled unchanged (no new messages to emit):
@@ -3562,6 +3674,8 @@ impl MonitorRenderer {
                     wallpaper_id,
                     messages: Vec::new(),
                 });
+            } else if clear_suppressed {
+                self.diag_clear.take();
             }
         }
         out
@@ -4938,6 +5052,7 @@ fn run_renderer(
                             removed_diag_clears
                                 .push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
                         }
+                        prune_renderer_diag_snapshot(&m.monitor_id);
                     }
                 }
                 // Only displays that still had a renderer keep their window.
@@ -4977,8 +5092,9 @@ fn run_renderer(
                         removed_diag_clears.push((monitor_id.clone(), wallpaper_id));
                     }
                     if let Content::Scene(scene) = &carry.content {
-                        removed_diag_clears.push((monitor_id, scene.wallpaper_id.clone()));
+                        removed_diag_clears.push((monitor_id.clone(), scene.wallpaper_id.clone()));
                     }
+                    prune_renderer_diag_snapshot(&monitor_id);
                 }
                 // Emit the rebuild-drain clears, suppressed for a wallpaper
                 // still running on a surviving monitor (its own list is
@@ -5194,6 +5310,12 @@ fn run_renderer(
         // unrelated host change (the gate opens on `fault_blocked` below,
         // so the taken list is always consumed here).
         let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
+        // Blocks expiring this pass likewise open the gate: a monitor
+        // showing a blocked scene's failure card reloads it below now
+        // that the block has lapsed, instead of waiting for an unrelated
+        // generation change (the 250 ms idle timeout alone would only
+        // re-check on a skipped pass).
+        let newly_unblocked = with_faults(FaultLedger::take_expired_blocks);
         if can_skip_idle_pass(IdleState {
             was_idle,
             host_changed: epoch != last_epoch,
@@ -5211,7 +5333,7 @@ fn run_renderer(
                 m.diag_clear.is_some()
                     || matches!(&m.content, Content::Scene(scene) if scene.diag.stage < 2)
             }),
-            fault_blocked: !newly_blocked.is_empty(),
+            fault_blocked: !newly_blocked.is_empty() || !newly_unblocked.is_empty(),
         }) {
             host.wait_for_change(epoch, IDLE_WAIT);
             continue;
@@ -5315,6 +5437,19 @@ fn run_renderer(
                     m.fail_scene(&gpu.device, rt, SCENE_BLOCKED_MESSAGE.into());
                 }
             }
+            // A block that expired this pass retriggers the load: forget
+            // the synced generation for a monitor still showing that
+            // scene's failure, so `sync_content` below reloads it instead
+            // of early-returning on the unchanged generation forever.
+            // (Guarded on `load_failed`: other load failures are not
+            // block expiries and must not reload-loop.)
+            if m.load_failed {
+                if let Some(ActiveRuntime::Scene(desc)) = rt.map(|runtime| &runtime.active) {
+                    if newly_unblocked.contains(&scene_key(desc)) {
+                        m.generation = None;
+                    }
+                }
+            }
             m.mark_current();
             m.sync_content(
                 &gpu.device,
@@ -5361,6 +5496,11 @@ fn run_renderer(
         // skipped here as well; ownership loss was already applied in the
         // pre-passes above regardless. `frame()` re-syncs idempotently later.
         for (index, m) in monitors.iter_mut().enumerate() {
+            // Attribute any fault this monitor's property flush/reload
+            // attributes to the crash-loop guard to *this* monitor's scene:
+            // the earlier `mark_current` pass left the guard pointing at
+            // the last monitor synced in that pass.
+            m.mark_current();
             let rt = rt_of(&m.monitor_id);
             if let Content::Scene(scene) = &mut m.content {
                 if !shows_system_wallpaper(rt) {
@@ -5561,6 +5701,7 @@ fn run_renderer(
             if let Content::Scene(scene) = &m.content {
                 clears.push((m.monitor_id.clone(), scene.wallpaper_id.clone()));
             }
+            prune_renderer_diag_snapshot(&m.monitor_id);
         }
         for (monitor_id, wallpaper_id) in clears {
             emit_json(
@@ -6025,6 +6166,27 @@ mod tests {
         assert!(l.take_newly_blocked().is_empty());
         // Further errors of a blocked scene do not report it again.
         assert_eq!(l.note_error(t0 + Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn expired_blocks_are_reported_once_and_pruned() {
+        let mut l = FaultLedger::default();
+        l.set_current(Some("bad"));
+        let t0 = Instant::now();
+        for _ in 0..FAULT_ERROR_LIMIT {
+            l.note_error(t0);
+        }
+        assert!(l.is_blocked("bad"));
+        assert!(
+            l.take_expired_blocks().is_empty(),
+            "fresh block has not expired"
+        );
+        // Backdate the block past the expiry: reported once, then pruned.
+        l.blocked
+            .insert("bad".to_string(), Instant::now() - FAULT_BLOCK_FOR);
+        assert_eq!(l.take_expired_blocks(), ["bad"]);
+        assert!(!l.is_blocked("bad"));
+        assert!(l.take_expired_blocks().is_empty());
     }
 
     #[test]

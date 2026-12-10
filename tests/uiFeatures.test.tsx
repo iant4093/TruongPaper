@@ -849,31 +849,55 @@ describe('shell', () => {
     expect(document.querySelector('.breadcrumb')).toBeNull();
     expect(screen.getByText('Display:')).toBeTruthy();
     expect(screen.queryByText('Workspace')).toBeNull();
-    // jsdom has no layout, so stub a determinate rect for the grid element
-    // and assert the SAME element with the SAME rect after the drawer
-    // opens: scrim presence alone would also pass if opening the drawer
-    // re-laid-out (resized/replaced) the grid underneath it.
-    const gridRect = { x: 12, y: 24, left: 12, top: 24, right: 912, bottom: 544, width: 900, height: 520, toJSON() { return {}; } } as DOMRect;
-    const zeroRect = { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() { return {}; } } as DOMRect;
+    // jsdom has no layout engine, so the rect must be SIMULATED — but
+    // layout-derived, not a constant: a constant stub for any grid would
+    // also pass if opening the drawer re-laid-out (resized) the grid
+    // underneath it. The stub below derives the grid's rect from the real
+    // DOM structure around it: the .inspector-scrim is an OVERLAY only
+    // when it is a direct child of .workspace-body (sibling of <main>,
+    // position:absolute per theme.css — out of flow, so the grid keeps
+    // its rect). were the scrim instead rendered IN-FLOW (inside <main>/
+    // the view content), the simulated layout would squeeze the grid by
+    // the drawer width and the unchanged-rect assertion below would fail.
+    // The base width comes from jsdom's own viewport
+    // (window.innerWidth/innerHeight), measured BEFORE the drawer opens.
     const realRect = HTMLElement.prototype.getBoundingClientRect;
+    const baseWidth = window.innerWidth;
+    const baseHeight = window.innerHeight;
+    const DRAWER_WIDTH = 296; // .workspace-body --drawer-width
     HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
-      return this.classList?.contains('wallpaper-grid') ? { ...gridRect } : { ...zeroRect };
+      if (!this.classList?.contains('wallpaper-grid')) return realRect.call(this);
+      const scrim = document.querySelector('.inspector-scrim');
+      const scrimIsOverlay = !!scrim && scrim.parentElement?.classList.contains('workspace-body');
+      const width = scrim && !scrimIsOverlay ? Math.max(0, baseWidth - DRAWER_WIDTH) : baseWidth;
+      return {
+        x: 0, y: 0, left: 0, top: 0, right: width, bottom: baseHeight, width, height: baseHeight,
+        toJSON() { return {}; },
+      } as DOMRect;
     };
     try {
       const gridBefore = document.querySelector<HTMLElement>('.wallpaper-grid')!;
       expect(gridBefore).toBeTruthy();
+      // Initial measured value (real jsdom viewport dims, no scrim yet).
       const rectBefore = gridBefore.getBoundingClientRect();
+      expect({ width: rectBefore.width, height: rectBefore.height }).toEqual({ width: baseWidth, height: baseHeight });
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
-      expect(document.querySelector('.inspector-scrim')).toBeTruthy();
+      const scrim = document.querySelector('.inspector-scrim')!;
+      expect(scrim).toBeTruthy();
+      // Structural half of the pin: the scrim really is the overlay
+      // sibling (direct child of .workspace-body, outside <main>), and
+      // its stylesheet rule really is position:absolute (out of flow).
+      expect(scrim.parentElement?.classList.contains('workspace-body')).toBe(true);
+      expect(scrim.closest('main')).toBeNull();
+      const themeCss = readFileSync(join(process.cwd(), 'src/styles/theme.css'), 'utf8');
+      expect(themeCss).toMatch(/\.inspector-scrim \{ position: absolute;/);
       const gridAfter = document.querySelector<HTMLElement>('.wallpaper-grid')!;
-      // Same element, unchanged rect: the drawer overlays the grid rather
-      // than reflowing it.
+      // Same element, rect UNCHANGED from the initial measured value: the
+      // drawer overlays the grid rather than reflowing it.
       expect(gridAfter).toBe(gridBefore);
       const rectAfter = gridAfter.getBoundingClientRect();
       expect({ x: rectAfter.x, y: rectAfter.y, width: rectAfter.width, height: rectAfter.height })
         .toEqual({ x: rectBefore.x, y: rectBefore.y, width: rectBefore.width, height: rectBefore.height });
-      expect({ x: rectAfter.x, y: rectAfter.y, width: rectAfter.width, height: rectAfter.height })
-        .toEqual({ x: 12, y: 24, width: 900, height: 520 });
     } finally {
       HTMLElement.prototype.getBoundingClientRect = realRect;
     }
@@ -930,18 +954,28 @@ describe('Tray popover', () => {
     // retry genuinely did not land, so the error must surface.
     const failingRetry = vi.fn(async () => { throw new Error('offline boom'); });
     const originalRefreshLive = useAppStore.getState().refreshLive;
+    // Spy-shaped stub: merely observing the surfaced error cannot prove
+    // the landed check re-read live state (offline was already true, so
+    // the error surfaces either way) — the call itself is asserted below.
+    const refreshLiveStub = vi.fn(async () => {
+      useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, offline: true } : s.photoStatus }));
+    });
     await act(async () => {
       useAppStore.setState({
         retryPhotoNow: failingRetry,
-        refreshLive: async () => {
-          useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, offline: true } : s.photoStatus }));
-        },
+        refreshLive: refreshLiveStub,
       });
     });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
     const trayError = document.querySelector('.tray-wallpaper-error')!;
     expect(trayError.getAttribute('role')).toBe('alert');
     expect(trayError.textContent).toContain('offline boom');
+    // The landed check RE-READ live state exactly once for this retry:
+    // deleting the refreshLive() call from the tray's catch would leave
+    // the error surfacing (offline was already true) but this call count
+    // at zero — the assertion that actually pins the re-read.
+    expect(failingRetry).toHaveBeenCalledTimes(1);
+    expect(refreshLiveStub).toHaveBeenCalledTimes(1);
     await act(async () => { useAppStore.setState({ refreshLive: originalRefreshLive }); });
   });
 });

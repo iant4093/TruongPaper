@@ -247,6 +247,20 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     </div>;
   };
 
+  // Page-jump draft lifted here so Prev/Next flush it first: clicking Next
+  // with an uncommitted typed page must step from that committed page, not
+  // from the stale fetched page the click handlers closed over.
+  const [jumpDraft, setJumpDraft] = useState('');
+  const displayedPage = data ? (error ? query.page : data.page) : query.page;
+  useEffect(() => { setJumpDraft(String(displayedPage)); }, [displayedPage]);
+  const flushedJumpPage = (() => {
+    if (!data || !jumpDraft.trim()) return null;
+    const wanted = Math.round(Number(jumpDraft));
+    return Number.isFinite(wanted) ? Math.min(data.totalPages, Math.max(1, wanted)) : null;
+  })();
+  const paginationBasePage = flushedJumpPage ?? displayedPage;
+  const stepPage = (delta: number) => changePage(paginationBasePage + delta);
+
   return <div ref={top} className="workshop-discover"
     onFocusCapture={(event) => {
       if ((event.target as HTMLElement).closest?.('.workshop-browse-grid, .workshop-pagination')) hadGridFocusRef.current = true;
@@ -313,17 +327,25 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
           never jump to a stale last-good page number from the old filters; the
           error banner's Retry refetches the failed page itself. Forward
           navigation stays disabled while errored. */}
-      <button className="button" aria-label="Previous Workshop page" disabled={loading || (error ? query.page <= 1 : data.page <= 1)} onClick={() => changePage(error ? Math.max(1, query.page - 1) : data.page - 1)}><ChevronLeft size={15} />Previous</button>
-      <PageJump page={error ? query.page : data.page} totalPages={data.totalPages} disabled={loading || !!error} onGo={changePage} />
-      <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || data.page >= data.totalPages} onClick={() => changePage(data.page + 1)}>Next<ChevronRight size={15} /></button>
+      {/* mousedown preventDefault: keep the jump input's blur commit (and
+          the loading-disable it triggers) from pre-empting the click —
+          the click handler flushes the typed page first, then steps. */}
+      <button className="button" aria-label="Previous Workshop page" disabled={loading || paginationBasePage <= 1} onMouseDown={(e) => e.preventDefault()} onClick={() => stepPage(-1)}><ChevronLeft size={15} />Previous</button>
+      <PageJump page={error ? query.page : data.page} totalPages={data.totalPages} disabled={loading || !!error} onGo={changePage} value={jumpDraft} onValueChange={setJumpDraft} />
+      <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || paginationBasePage >= data.totalPages} onMouseDown={(e) => e.preventDefault()} onClick={() => stepPage(1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;
 };
 
 /** "Page [n] of N": type a page number and press Enter (or leave the box) to go there. */
-export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: boolean; onGo: (page: number) => void }> = ({ page, totalPages, disabled, onGo }) => {
-  const [draft, setDraft] = useState(String(page));
-  useEffect(() => setDraft(String(page)), [page]);
+export const PageJump: React.FC<{ page: number; totalPages: number; disabled?: boolean; onGo: (page: number) => void; value?: string; onValueChange?: (next: string) => void }> = ({ page, totalPages, disabled, onGo, value, onValueChange }) => {
+  const [internalDraft, setInternalDraft] = useState(String(page));
+  useEffect(() => { if (value === undefined) setInternalDraft(String(page)); }, [page, value]);
+  const draft = value ?? internalDraft;
+  const setDraft = (next: string) => {
+    if (value === undefined) setInternalDraft(next);
+    onValueChange?.(next);
+  };
   const go = () => {
     const wanted = Math.round(Number(draft));
     if (!draft.trim() || !Number.isFinite(wanted)) { setDraft(String(page)); return; }

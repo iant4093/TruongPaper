@@ -56,6 +56,20 @@ export const ToggleRow: React.FC<{ label: string; description?: string; checked:
       hadFocusRef.current = false;
     }
   }, [disabled]);
+  // Pointer-away during the disabled window ends recovery rights: focus
+  // lost to our own disable sits on <body>, and a click on a non-focusable
+  // element elsewhere fires no focusin to clear hadFocus — without this,
+  // re-enable would steal focus back from wherever the user went.
+  useEffect(() => {
+    const onPointerDown = (event: Event) => {
+      if (!disablingRef.current) return;
+      const target = event.target;
+      if (target instanceof Node && inputRef.current?.parentElement?.contains(target)) return;
+      hadFocusRef.current = false;
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, []);
   return (
     <label className="toggle-row">
       <span>{label}{description && <div className="toggle-description">{description}</div>}</span>
@@ -90,6 +104,19 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
     const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(wanted) : wanted.replace(/["\\]/g, '\\$&');
     containerRef.current?.querySelector<HTMLElement>(`[data-segment-value="${escaped}"]`)?.focus();
   }, [disabled]);
+  // Pointer-away during the disabled window ends the pending refocus (see
+  // ToggleRow): a click on a non-focusable element fires no focusin/blur
+  // to clear it, and the body-only reclaim check alone would steal focus.
+  useEffect(() => {
+    const onPointerDown = (event: Event) => {
+      if (!disablingRef.current) return;
+      const target = event.target;
+      if (target instanceof Node && containerRef.current?.contains(target)) return;
+      pendingRefocusRef.current = null;
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, []);
   return (
     <div ref={containerRef} className="segmented-control" role="group" aria-label={label}
       onFocusCapture={(e) => {
@@ -102,7 +129,7 @@ export function SegmentedControl<T extends string>({ value, options, onChange, d
       }}>
       {options.map(([key, optionLabel]) => (
         <button key={key} type="button" className="button" data-segment-value={key}
-          aria-pressed={value === key} disabled={disabled} onClick={() => onChange(key)}>{optionLabel}</button>
+          aria-pressed={value === key} disabled={disabled} onClick={() => { if (key !== value) onChange(key); }}>{optionLabel}</button>
       ))}
     </div>
   );

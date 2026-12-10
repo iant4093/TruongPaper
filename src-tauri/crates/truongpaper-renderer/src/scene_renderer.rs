@@ -770,10 +770,12 @@ struct SimpleUniforms {
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
 @group(1) @binding(0) var scene_backdrop: texture_2d<f32>;
-// Source-clamp bounds for `fs_main`, rewritten per blend mode by
+// Source/output-clamp bounds for `fs_main`, rewritten per blend mode by
 // `blend_bounded_wgsl` (see `ensure_composite_pipeline`).
 const TP_BLEND_SRC_MIN: f32 = -65504.0;
 const TP_BLEND_SRC_MAX: f32 = 65504.0;
+const TP_BLEND_OUT_MIN: f32 = -65504.0;
+const TP_BLEND_OUT_MAX: f32 = 65504.0;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -799,8 +801,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let product = textureSample(src_tex, src_sampler, in.uv) * u.color;
     let rgb_clamped = clamp(product.rgb, vec3<f32>(TP_BLEND_SRC_MIN), vec3<f32>(TP_BLEND_SRC_MAX));
     let rgb = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
+    // Output clamp: the fragment result itself (pre-blend) is bounded too,
+    // per blend mode (`blend_bounded_wgsl`).
+    let rgb_out = clamp(rgb, vec3<f32>(TP_BLEND_OUT_MIN), vec3<f32>(TP_BLEND_OUT_MAX));
     let a = select(clamp(product.a, 0.0, 1.0), 0.0, product.a != product.a);
-    return vec4<f32>(rgb, a);
+    return vec4<f32>(rgb_out, a);
 }
 
 @fragment
@@ -876,10 +881,12 @@ struct SimpleUniforms {
 @group(0) @binding(0) var<uniform> u: SimpleUniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
-// Source-clamp bounds for `fs_main`, rewritten per blend mode by
+// Source/output-clamp bounds for `fs_main`, rewritten per blend mode by
 // `blend_bounded_wgsl` (see `ensure_particle_pipeline`).
 const TP_BLEND_SRC_MIN: f32 = -65504.0;
 const TP_BLEND_SRC_MAX: f32 = 65504.0;
+const TP_BLEND_OUT_MIN: f32 = -65504.0;
+const TP_BLEND_OUT_MAX: f32 = 65504.0;
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -925,7 +932,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let product = textureSample(src_tex, src_sampler, in.uv) * in.color;
     let rgb = clamp(product.rgb, vec3<f32>(TP_BLEND_SRC_MIN), vec3<f32>(TP_BLEND_SRC_MAX));
     let a = select(clamp(product.a, 0.0, 1.0), 0.0, product.a != product.a);
-    return vec4<f32>(select(rgb, vec3<f32>(0.0), rgb != rgb), a);
+    // Output clamp: the fragment result itself (pre-blend) is bounded too,
+    // per blend mode (`blend_bounded_wgsl`).
+    let rgb_out = clamp(
+        select(rgb, vec3<f32>(0.0), rgb != rgb),
+        vec3<f32>(TP_BLEND_OUT_MIN),
+        vec3<f32>(TP_BLEND_OUT_MAX),
+    );
+    return vec4<f32>(rgb_out, a);
 }
 "#;
 
@@ -940,28 +954,45 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// destination magnitude; additive keeps half-range headroom (`±32752`).
 /// Particle and composite pipelines apply this rewrite for *every* blend
 /// mode — including normal/translucent, which also clamp to `±32752` —
-/// and model pipelines use the same half-range variant, so the
-/// destination invariant holds across particle/model/composite/layer
-/// draw stacks: every such write is ≤32752 (`fs_layer_color` clamps its
-/// output in-shader the same way), hence a following additive draw
-/// (src ≤32752 with alpha ≤1, dst ≤32752) sums to ≤65504 and cannot
-/// overflow to infinity in the blend unit. Tradeoff: HDR highlights
-/// above 32752 written by those draws are clipped at write time.
-/// The invariant covers every internal write: particle/composite/model
-/// fragment outputs clamp their source to ±32752 in-shader (the additive
-/// rewrite above and the model variant), the frame clear colour is
-/// clamped to ±32752 at the clear site, and the refract pass clamps its
-/// backdrop output to ±32752 — so an additive draw over any internal
-/// destination sums to at most 65504 and stays finite. Residual risk:
-/// custom WE effect shaders (unrewritten, arbitrary output) and the
-/// bloom pass can still write a destination a following additive draw
-/// sums past the f16 range.
+/// and model pipelines use the same half-range variant. Both the source
+/// AND the fragment output are clamped in-shader (`TP_BLEND_SRC_*` /
+/// `TP_BLEND_OUT_*`), so every *pre-blend* contribution is ≤32752.
+/// What that does and does not guarantee, precisely:
+/// - Replace (normal) writes store the clamped output: ≤32752 truly.
+/// - Translucent writes are a convex mix (`src·a + dst·(1−a)`, a∈[0,1]
+///   in these shaders) of two ≤32752 values: ≤32752 while the
+///   destination already satisfies the bound.
+/// - `fs_layer_color` (which computes its result in-shader) and the
+///   custom-effect wrapper in `compile_we_shader_pair` clamp their
+///   RESULT to ±32752 the same way.
+/// - HARDWARE additive/multiply results are computed in the blend unit
+///   AFTER the fragment stage, so no fragment clamp can bound the
+///   stored result: repeated additive draws accumulate
+///   (`dst + src·a`, src ≤32752) and can pass 32752, up to f16 overflow
+///   after enough accumulation over a bright destination. Bounding
+///   that would require reading the destination per draw (a feedback
+///   hazard for in-pass accumulation), so it remains a residual risk:
+///   an additive draw over a destination already above the half range
+///   (from earlier additive accumulation, custom multiply passes, or
+///   the bloom pass) can overflow to infinity in the f16 target. The
+///   final scene blit is itself source/output-clamped, so infinity
+///   does not reach the display, but it can enter the HDR scene and
+///   bloom before that. Tradeoff: HDR highlights above 32752 written
+///   by replace/translucent draws are clipped at write time.
 fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
     let (min, max) = match blend {
         BlendMode::Additive => (-32752.0f32, 32752.0f32),
         BlendMode::Multiply => (-1.0, 1.0),
         BlendMode::Screen => (0.0, 1.0),
         BlendMode::Normal | BlendMode::Translucent => (-32752.0f32, 32752.0f32),
+    };
+    let (out_min, out_max) = match blend {
+        BlendMode::Additive | BlendMode::Normal | BlendMode::Translucent => {
+            (-32752.0f32, 32752.0f32)
+        }
+        // Multiply/screen fragment outputs are already ≤1 in magnitude
+        // via the source clamp; the output bound only needs to not bite.
+        BlendMode::Multiply | BlendMode::Screen => (-65504.0f32, 65504.0f32),
     };
     base.replace(
         "const TP_BLEND_SRC_MIN: f32 = -65504.0;",
@@ -970,6 +1001,14 @@ fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
     .replace(
         "const TP_BLEND_SRC_MAX: f32 = 65504.0;",
         &format!("const TP_BLEND_SRC_MAX: f32 = {max};"),
+    )
+    .replace(
+        "const TP_BLEND_OUT_MIN: f32 = -65504.0;",
+        &format!("const TP_BLEND_OUT_MIN: f32 = {out_min};"),
+    )
+    .replace(
+        "const TP_BLEND_OUT_MAX: f32 = 65504.0;",
+        &format!("const TP_BLEND_OUT_MAX: f32 = {out_max};"),
     )
 }
 
@@ -1863,7 +1902,8 @@ struct TexHeaderDims {
     /// decompressed length where compressed, else the stored byte count.
     payload_total_bytes: u64,
     /// Summed decoded-size estimates probed from *every* image's first
-    /// payload container header (`w*h*4` per image). Mip header dims are
+    /// payload container header (native bytes-per-pixel per image, see
+    /// `tex_payload_native_estimate`). Mip header dims are
     /// untrusted (they can understate the container), and probing only the
     /// first image's payload missed later images entirely.
     payload_estimate_bytes: u64,
@@ -1877,6 +1917,21 @@ struct TexHeaderDims {
 /// of the already-loaded payload (no copy for uncompressed payloads) and
 /// the LZ4 sniff decompresses into at most this many bytes.
 const PROBE_HEAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Wider *search* bound for container headers when the first head found
+/// none (dims lie: a JPEG SOF behind >64 MiB of EXIF/app segments, an MP4
+/// `moov` deep in the file). Slicing the already-loaded payload costs no
+/// allocation, so uncompressed probes may scan this far; LZ4 payloads are
+/// still decompressed into at most [`PROBE_HEAD_BYTES`] and charged the
+/// worst case instead when the header is not in that prefix (see the
+/// probe loop in `parse_tex_header_dims_with_cancel`).
+const PROBE_SCAN_BYTES: usize = 256 * 1024 * 1024;
+
+/// Images probed per `.tex`, mirroring the real parser's cap
+/// (`MAX_TEX_IMAGES` in truongpaper-we-formats): probing every marched
+/// image let a crafted header make the estimator decompress thousands of
+/// payload heads the decoder would reject anyway.
+const MAX_PROBE_IMAGES: i32 = 64;
 
 /// Decodes only the first `cap` bytes of an LZ4 *block* stream. Sequences
 /// decode strictly in order, so a header probe never needs the whole
@@ -2005,7 +2060,7 @@ fn tex_payload_is_mp4(payload: &[u8]) -> bool {
 /// returning the *first* plausible candidate (box fits the scanned length,
 /// dimensions sane) rather than the largest fabrication.
 fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
-    let scan = &data[..data.len().min(PROBE_HEAD_BYTES)];
+    let scan = &data[..data.len().min(PROBE_SCAN_BYTES)];
     let word = |at: usize| -> Option<u32> {
         scan.get(at..at + 4)
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
@@ -2160,6 +2215,47 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
             }
         }
     }
+    // Tail window: non-faststart MP4s carry `moov` at the END of the file,
+    // past even the 256 MiB head scan for large payloads. Byte-scan the
+    // last PROBE_HEAD_BYTES for the same first-plausible `tkhd`.
+    if data.len() > PROBE_HEAD_BYTES {
+        let tail = &data[data.len() - PROBE_HEAD_BYTES..];
+        let tail_word = |at: usize| -> Option<u32> {
+            tail.get(at..at + 4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let mut from = 0usize;
+        while from + 4 <= tail.len() {
+            let Some(rel) = tail[from..]
+                .windows(4)
+                .position(|w| w == b"tkhd".as_slice())
+            else {
+                break;
+            };
+            let idx = from + rel;
+            from = idx + 4;
+            if idx < 4 {
+                continue;
+            }
+            let box_start = idx - 4;
+            let Some(size) = tail_word(box_start).map(|v| v as usize) else {
+                continue;
+            };
+            if size < 16 || box_start + size > tail.len() {
+                continue;
+            }
+            let box_end = box_start + size;
+            let (Some(w), Some(h)) = (
+                tail_word(box_end - 8).map(|v| (v >> 16) as i32),
+                tail_word(box_end - 4).map(|v| (v >> 16) as i32),
+            ) else {
+                continue;
+            };
+            if w > 0 && h > 0 && w <= 16384 && h <= 16384 {
+                return (w, h);
+            }
+        }
+    }
     (0, 0)
 }
 
@@ -2169,20 +2265,149 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
 /// (a slice of the already-loaded bytes, so the bound costs no allocation).
 fn container_image_dims(data: &[u8]) -> (i32, i32) {
     use image::ImageDecoder as _;
-    let head = &data[..data.len().min(PROBE_HEAD_BYTES)];
-    let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(head)).with_guessed_format()
-    else {
-        return (0, 0);
-    };
-    let Ok(decoder) = reader.into_decoder() else {
-        return (0, 0);
-    };
-    let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 {
-        (0, 0)
-    } else {
-        (w.min(16384) as i32, h.min(16384) as i32)
+    // First the cheap 64 MiB head; when no header is found there and the
+    // payload is longer, retry with the wider 256 MiB search bound
+    // (headers can sit behind megabytes of preamble, and the `.tex`
+    // header dims can lie about the container's real size).
+    for cap in [PROBE_HEAD_BYTES, PROBE_SCAN_BYTES] {
+        let head = &data[..data.len().min(cap)];
+        if let Ok(reader) =
+            image::ImageReader::new(std::io::Cursor::new(head)).with_guessed_format()
+        {
+            if let Ok(decoder) = reader.into_decoder() {
+                let (w, h) = decoder.dimensions();
+                if w > 0 && h > 0 {
+                    return (w.min(16384) as i32, h.min(16384) as i32);
+                }
+            }
+        }
+        if data.len() <= cap {
+            break;
+        }
     }
+    (0, 0)
+}
+
+/// Native decoded-size estimate for one probed payload at `pw`x`ph`,
+/// charged per image at the format's real bytes-per-pixel instead of a
+/// flat RGBA8 `* 4`: 16-bit PNGs decode to 16-bit channels (up to
+/// 8 B/px), float TIFFs to 16 B/px, and WebP retains its canvas plus
+/// (for lossy) YUV420 planes and (with ALPH) an alpha plane while the
+/// RGBA result is produced. Unknown formats keep the safe `* 4` floor.
+fn tex_payload_native_estimate(payload: &[u8], pw: i32, ph: i32) -> u64 {
+    let px = u64::from(pw as u32).saturating_mul(u64::from(ph as u32));
+    // PNG: IHDR bit depth (offset 24) / colour type (offset 25) decide
+    // the native channel width; 16-bit samples decode at 2 B/sample.
+    if payload.starts_with(b"\x89PNG\r\n\x1a\n") && payload.len() >= 26 {
+        if payload[24] == 16 {
+            let bpp = match payload[25] {
+                0 => 2u64, // grey16
+                2 => 6,    // rgb16
+                4 => 4,    // grey+alpha16
+                _ => 8,    // rgba16 (and palette16, expanded on decode)
+            };
+            return px.saturating_mul(bpp.max(4));
+        }
+        return px.saturating_mul(4);
+    }
+    // TIFF: first IFD's BitsPerSample × SamplesPerPixel (16 B/px for
+    // float32 RGBA, 8 B/px for uint16 RGBA).
+    if payload.starts_with(b"II*\0") || payload.starts_with(b"MM\0*") {
+        let le = payload[0] == b'I';
+        let u16_at = |at: usize| -> Option<u16> {
+            let b = payload.get(at..at + 2)?;
+            Some(if le {
+                u16::from_le_bytes([b[0], b[1]])
+            } else {
+                u16::from_be_bytes([b[0], b[1]])
+            })
+        };
+        let u32_at = |at: usize| -> Option<u32> {
+            let b = payload.get(at..at + 4)?;
+            Some(if le {
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            } else {
+                u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+            })
+        };
+        if let Some(ifd_off) = u32_at(4).map(|v| v as usize) {
+            if let Some(count) = u16_at(ifd_off).map(|v| v as usize) {
+                let (mut bits, mut samples) = (8u64, 4u64);
+                for i in 0..count {
+                    let entry = ifd_off + 2 + i * 12;
+                    let Some(tag) = u16_at(entry) else { break };
+                    let Some(typ) = u16_at(entry + 2) else { break };
+                    let Some(cnt) = u32_at(entry + 4) else { break };
+                    let Some(val_off) = u32_at(entry + 8) else {
+                        break;
+                    };
+                    // SHORT (3) values sit inline in the value field
+                    // (endian-first); larger counts go through an offset.
+                    let short_at = |k: usize| -> Option<u16> {
+                        let base = entry + 8 + k * 2;
+                        if cnt as usize * 2 <= 4 {
+                            u16_at(base)
+                        } else {
+                            u16_at(val_off as usize + k * 2)
+                        }
+                    };
+                    let _ = typ;
+                    match tag {
+                        258 => {
+                            if let Some(v) = short_at(0) {
+                                if v > 0 {
+                                    bits = v as u64;
+                                }
+                            }
+                        }
+                        277 => {
+                            if let Some(v) = short_at(0) {
+                                if v > 0 {
+                                    samples = v as u64;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let bpp = bits.saturating_mul(samples) / 8;
+                return px.saturating_mul(bpp.max(4));
+            }
+        }
+        return px.saturating_mul(4);
+    }
+    // WebP: retained canvas (RGBA, 4 B/px) + lossy YUV420 planes
+    // (Y = px, U/V = quarter each) + ALPH plane (px) when present.
+    if payload.starts_with(b"RIFF") && payload.get(8..12) == Some(b"WEBP".as_slice()) {
+        let (w, h) = (pw as u64, ph as u64);
+        let mut est = px.saturating_mul(4);
+        let mut pos = 12usize;
+        while pos + 8 <= payload.len() {
+            let fourcc = &payload[pos..pos + 4];
+            let size = u32::from_le_bytes([
+                payload[pos + 4],
+                payload[pos + 5],
+                payload[pos + 6],
+                payload[pos + 7],
+            ]) as usize;
+            match fourcc {
+                b"VP8 " => {
+                    let cw = (w + 1) / 2;
+                    let ch = (h + 1) / 2;
+                    est = est
+                        .saturating_add(px)
+                        .saturating_add(cw.saturating_mul(ch).saturating_mul(2));
+                }
+                b"ALPH" => {
+                    est = est.saturating_add(px);
+                }
+                _ => {}
+            }
+            pos = pos + 8 + size + (size & 1);
+        }
+        return est;
+    }
+    px.saturating_mul(4)
 }
 
 /// Dimensions declared by the embedded payload itself: MP4 track size for
@@ -2199,11 +2424,21 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
     parse_tex_header_dims_with_probe(bytes, true)
 }
 
-/// `parse_tex_header_dims` with the payload probe optional: with
+fn parse_tex_header_dims_with_probe(bytes: &[u8], probe_payloads: bool) -> Option<TexHeaderDims> {
+    parse_tex_header_dims_with_cancel(bytes, probe_payloads, &|| true)
+}
+
+/// `parse_tex_header_dims_with_probe` with the payload probe optional: with
 /// `probe_payloads == false` no payload is decompressed or container-parsed
 /// (header/mip march only), so a caller can reserve budget from the cheap
-/// header estimate *before* any probe decompression runs.
-fn parse_tex_header_dims_with_probe(bytes: &[u8], probe_payloads: bool) -> Option<TexHeaderDims> {
+/// header estimate *before* any probe decompression runs. `should_continue`
+/// is polled between probed images so a stale load stops probing (each
+/// probe can decompress a payload head) instead of running to completion.
+fn parse_tex_header_dims_with_cancel(
+    bytes: &[u8],
+    probe_payloads: bool,
+    should_continue: &(dyn Fn() -> bool + Sync),
+) -> Option<TexHeaderDims> {
     let mut pos = 0usize;
     let cstr = |pos: &mut usize, max: usize| -> Option<String> {
         let rest = bytes.get(*pos..)?;
@@ -2308,7 +2543,10 @@ fn parse_tex_header_dims_with_probe(bytes: &[u8], probe_payloads: bool) -> Optio
     let mut image_first_payloads: Vec<(usize, i32, bool, i32)> = Vec::new();
     let mut total: u64 = 0;
     let mut payload_total: u64 = 0;
-    'images: for img in 0..image_count {
+    // Mirror the real parser's image cap: later images are rejected by
+    // `read_container` anyway, and marching/probing thousands of them
+    // only burned estimator CPU.
+    'images: for img in 0..image_count.min(MAX_PROBE_IMAGES) {
         let count = if img == 0 {
             mipmap_count
         } else {
@@ -2403,17 +2641,31 @@ fn parse_tex_header_dims_with_probe(bytes: &[u8], probe_payloads: bool) -> Optio
         for (idx, &(payload_pos, byte_count, lz4, decomp)) in
             image_first_payloads.iter().enumerate()
         {
+            if !should_continue() {
+                break;
+            }
             let Some(payload) = tex_first_payload(bytes, payload_pos, byte_count, lz4, decomp)
             else {
                 continue;
             };
             let (pw, ph) = tex_payload_dims(&payload);
             if pw > 0 && ph > 0 {
-                payload_estimate_total = payload_estimate_total.saturating_add(
-                    u64::from(pw as u32)
-                        .saturating_mul(u64::from(ph as u32))
-                        .saturating_mul(4),
-                );
+                // Native-side estimate per image at the format's real
+                // bytes-per-pixel (16F/float/WebP retained planes are
+                // larger than the flat RGBA8 assumption).
+                payload_estimate_total = payload_estimate_total
+                    .saturating_add(tex_payload_native_estimate(&payload, pw, ph));
+            } else {
+                // No header found in the examined prefix, but the payload
+                // continues past what was scanned/decompressed: the real
+                // header (and dims) may sit beyond the bound, so charge
+                // the full container cap instead of zero.
+                let truncated = (decomp > 0 && decomp as usize > PROBE_HEAD_BYTES)
+                    || byte_count as usize > PROBE_SCAN_BYTES;
+                if truncated {
+                    payload_estimate_total =
+                        payload_estimate_total.saturating_add(16384u64 * 16384 * 4);
+                }
             }
             if idx == 0 {
                 dims.payload_width = pw;
@@ -2447,7 +2699,15 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
 }
 
 fn tex_estimated_rgba_bytes_with_probe(bytes: &[u8], probe_payloads: bool) -> u64 {
-    if let Some(dims) = parse_tex_header_dims_with_probe(bytes, probe_payloads) {
+    tex_estimated_rgba_bytes_with_cancel(bytes, probe_payloads, &|| true)
+}
+
+fn tex_estimated_rgba_bytes_with_cancel(
+    bytes: &[u8],
+    probe_payloads: bool,
+    should_continue: &(dyn Fn() -> bool + Sync),
+) -> u64 {
+    if let Some(dims) = parse_tex_header_dims_with_cancel(bytes, probe_payloads, should_continue) {
         let pick = |image: i32, texture: i32| -> u64 {
             let v = if image > 0 { image } else { texture };
             u64::try_from(v)
@@ -2576,19 +2836,28 @@ pub fn predecode_textures(
                     Some(cur.saturating_sub(amount))
                 });
             };
-            let pre_estimate = tex_estimated_rgba_bytes_with_probe(&file_bytes, false)
-                .max(file_bytes.len() as u64);
+            let pre_estimate =
+                tex_estimated_rgba_bytes_with_cancel(&file_bytes, false, should_continue)
+                    .max(file_bytes.len() as u64);
             if !try_reserve(pre_estimate) {
-                // Over budget before probing: the rest decodes on the render
-                // thread when needed.
-                break;
+                // This texture does not fit the remaining budget: skip it
+                // (it decodes on the render thread when needed) and try
+                // the next, smaller one. Only a globally exhausted budget
+                // (nothing more can ever fit) stops the worker.
+                if bytes.load(Ordering::Relaxed) >= PREDECODE_BUDGET_BYTES {
+                    break;
+                }
+                continue;
             }
-            let estimate = tex_estimated_rgba_bytes(&file_bytes);
+            let estimate = tex_estimated_rgba_bytes_with_cancel(&file_bytes, true, should_continue);
             let mut reserved_estimate = pre_estimate;
             if estimate > reserved_estimate {
                 if !try_reserve(estimate - reserved_estimate) {
                     release(reserved_estimate);
-                    break;
+                    if bytes.load(Ordering::Relaxed) >= PREDECODE_BUDGET_BYTES {
+                        break;
+                    }
+                    continue;
                 }
                 reserved_estimate = estimate;
             } else if estimate < reserved_estimate {
@@ -3723,6 +3992,7 @@ impl SceneRenderer {
         &'a self,
         id: &RenderTargetId,
         targets: &'a HashMap<RenderTargetId, GpuTarget>,
+        uv_rect: Option<[f32; 4]>,
     ) -> SlotBinding<'a> {
         let t = match id {
             RenderTargetId::FullFrame => Some(&self.full_frame),
@@ -3731,16 +4001,28 @@ impl SceneRenderer {
             other => targets.get(other),
         };
         match t {
-            Some(t) => SlotBinding {
-                view: &t.view,
-                resolution: Vec4::new(
-                    t.width as f32,
-                    t.height as f32,
-                    t.width as f32,
-                    t.height as f32,
-                ),
-                repeat: false,
-            },
+            Some(t) => {
+                // `FboDesc.uvs` sub-rect: the sampled region is only that
+                // fraction of the target, so the visible (`resolution.zw`)
+                // size the pass's uniform carries scales by the rect span
+                // (the `xy` half stays the full texture size).
+                let (vis_w, vis_h) = match uv_rect {
+                    Some([u0, v0, u1, v1])
+                        if [u0, v0, u1, v1].iter().all(|v| v.is_finite()) && u1 > u0 && v1 > v0 =>
+                    {
+                        (
+                            t.width as f32 * (u1 - u0).clamp(0.0, 1.0),
+                            t.height as f32 * (v1 - v0).clamp(0.0, 1.0),
+                        )
+                    }
+                    _ => (t.width as f32, t.height as f32),
+                };
+                SlotBinding {
+                    view: &t.view,
+                    resolution: Vec4::new(t.width as f32, t.height as f32, vis_w, vis_h),
+                    repeat: false,
+                }
+            }
             None => self.white_binding(),
         }
     }
@@ -4072,8 +4354,10 @@ impl SceneRenderer {
             // A composition (passthrough) layer with no visible effect just redraws what is
             // behind it; Wallpaper Engine draws nothing for it (linux-wallpaperengine skips it
             // too). Skipping avoids resampling the scene through a small FBO.
+            // Skip only when the plan has no steps at all: a Copy-only plan
+            // (no passes) still has to execute its copies.
             if matches!(layer.kind, SceneLayerKind::Composition { .. })
-                && plan.as_ref().is_some_and(|p| p.passes().next().is_none())
+                && plan.as_ref().is_some_and(|p| p.steps.is_empty())
                 && layer.id.is_none_or(|id| !referenced.contains(&id))
             {
                 self.layers.push(None);
@@ -4702,8 +4986,22 @@ impl SceneRenderer {
         {
             return None;
         }
-        let tint = layer.color * layer.brightness;
-        if !(tint.max_element() <= 1.0 && tint.min_element() >= 0.0 && layer.alpha <= 1.0) {
+        // Validate with the same f64 product path the direct draw uploads
+        // (`direct_tint`): an f32 product can round a >1 tint down to
+        // exactly 1.0 (or overflow), passing this gate for a draw the FBO
+        // path would produce differently. The gate must prove the clamped
+        // f64 product equals the exact product, per component.
+        let tint_ok = [layer.color.x, layer.color.y, layer.color.z]
+            .iter()
+            .all(|&c| {
+                let v = c as f64 * layer.brightness as f64;
+                v.is_finite() && (0.0..=1.0).contains(&v)
+            });
+        let alpha_ok = {
+            let a = layer.alpha as f64;
+            a.is_finite() && (0.0..=1.0).contains(&a)
+        };
+        if !(tint_ok && alpha_ok) {
             return None;
         }
         let tex0 = texture_paths
@@ -4806,7 +5104,13 @@ impl SceneRenderer {
             for (slot, path) in texture_paths.iter().enumerate().take(8) {
                 if let Some(p) = path {
                     let b = if p == RT_FULL_FRAME_BUFFER {
-                        self.target_binding(&RenderTargetId::FullFrame, &targets)
+                        self.target_binding(
+                            &RenderTargetId::FullFrame,
+                            &targets,
+                            plan.all_fbos()
+                                .find(|f| f.id == RenderTargetId::FullFrame)
+                                .and_then(|f| f.uvs),
+                        )
                     } else if let Some(id) = parse_layer_composite(p) {
                         // Another layer's finished composite (allocated by the
                         // load-time referenced scan, which now includes these
@@ -4815,7 +5119,13 @@ impl SceneRenderer {
                         if Some(id) == layer.id {
                             self.white_binding()
                         } else {
-                            self.target_binding(&RenderTargetId::LayerOutput(id), &targets)
+                            self.target_binding(
+                                &RenderTargetId::LayerOutput(id),
+                                &targets,
+                                plan.all_fbos()
+                                    .find(|f| f.id == RenderTargetId::LayerOutput(id))
+                                    .and_then(|f| f.uvs),
+                            )
                         }
                     } else if p.starts_with("_rt_") {
                         self.white_binding()
@@ -4938,7 +5248,11 @@ impl SceneRenderer {
                             bindings.insert(
                                 *slot,
                                 match b {
-                                    TextureBinding::Target(id) => self.target_binding(id, &targets),
+                                    TextureBinding::Target(id) => self.target_binding(
+                                        id,
+                                        &targets,
+                                        plan.all_fbos().find(|f| &f.id == id).and_then(|f| f.uvs),
+                                    ),
                                     TextureBinding::Asset(path) => self.asset_binding(path),
                                 },
                             );
@@ -4997,7 +5311,7 @@ impl SceneRenderer {
                                     GpuStep::Copy {
                                         draw: self.make_simple_draw(
                                             device,
-                                            self.target_binding(&source, &targets).view,
+                                            self.target_binding(&source, &targets, None).view,
                                         ),
                                         source,
                                         target: p.target.clone(),
@@ -5027,14 +5341,17 @@ impl SceneRenderer {
                         ));
                     }
                     GpuStep::Copy {
-                        draw: self
-                            .make_simple_draw(device, self.target_binding(source, &targets).view),
+                        draw: self.make_simple_draw(
+                            device,
+                            self.target_binding(source, &targets, None).view,
+                        ),
                         source: source.clone(),
                         target: target.clone(),
                     }
                 }
                 EffectStep::Composite { source, blending } => GpuStep::Composite {
-                    draw: self.make_simple_draw(device, self.target_binding(source, &targets).view),
+                    draw: self
+                        .make_simple_draw(device, self.target_binding(source, &targets, None).view),
                     blending: *blending,
                     source: source.clone(),
                 },
@@ -5056,8 +5373,10 @@ impl SceneRenderer {
                         RenderTargetId::FboA
                     };
                     GpuStep::Copy {
-                        draw: self
-                            .make_simple_draw(device, self.target_binding(&source, &targets).view),
+                        draw: self.make_simple_draw(
+                            device,
+                            self.target_binding(&source, &targets, None).view,
+                        ),
                         source,
                         target: p.target.clone(),
                     }

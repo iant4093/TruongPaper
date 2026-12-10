@@ -408,7 +408,9 @@ pub struct ParticleSystemInstance {
     pub overrides: ParticleOverrides,
     pub spec: std::sync::Arc<ParticleFile>,
     pub particles: Vec<SingleParticle>,
-    pub emit_accumulators: Vec<f32>,
+    /// Per-emitter spawn debt, stored in f64: the f32 field lost small
+    /// residuals (and clamped huge rates to f32::MAX debt) across frames.
+    pub emit_accumulators: Vec<f64>,
     pub control_points: [Vec3; 8],
     pub rng_state: u64,
     pub elapsed_time: f32,
@@ -723,22 +725,21 @@ impl ParticleSystemInstance {
             let add = emitter.rate as f64 * self.overrides.rate.max(0.0) as f64 * emit_dt as f64;
             if add > 0.0 {
                 let capped = add.min(max_count.max(1) as f64);
-                self.emit_accumulators[e_idx] =
-                    clamp_f64_to_f32(self.emit_accumulators[e_idx] as f64 + capped);
+                self.emit_accumulators[e_idx] += capped;
             }
             if !self.emit_accumulators[e_idx].is_finite() {
                 self.emit_accumulators[e_idx] = 0.0;
             }
             // Cap the debt: an uncapped accumulator (huge rate x long frame) floors to a
             // saturating `usize` and stays enormous for thousands of later frames.
-            let cap = max_count.max(1) as f32;
+            let cap = max_count.max(1) as f64;
             let acc = self.emit_accumulators[e_idx];
             let periodic = if acc > 0.0 {
                 acc.floor().min(cap) as usize
             } else {
                 0
             };
-            self.emit_accumulators[e_idx] = (acc - periodic as f32).clamp(0.0, cap);
+            self.emit_accumulators[e_idx] = (acc - periodic as f64).clamp(0.0, cap);
             to_spawn += periodic;
 
             if emit_dt <= 0.0 {
@@ -1526,11 +1527,28 @@ pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
     // `parse_vec3_json_saturating`): a huge-but-finite token (`1e300`)
     // parsed as f32 becomes infinity and was *dropped*, shifting every
     // later component into the wrong axis.
+    // Overflow tokens (`1e999`, a digit string past f64 range) parse to
+    // ±inf in f64: saturate them to ±f32::MAX instead of discarding the
+    // token (which shifted every later component into the wrong axis).
+    // Literal `inf`/`nan` tokens are not numeric overflow: they keep the
+    // old drop behaviour.
     let mut it = s.split_whitespace().filter_map(|p| {
-        p.parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(clamp_f64_to_f32)
+        let v = p.parse::<f64>().ok()?;
+        if v.is_nan() {
+            return None;
+        }
+        if v.is_infinite() {
+            let numeric = {
+                let t = p.trim_start_matches(['+', '-']);
+                t.chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit() || c == '.')
+            };
+            if !numeric {
+                return None;
+            }
+        }
+        Some(clamp_f64_to_f32(v))
     });
     match (it.next(), it.next(), it.next()) {
         (Some(x), Some(y), Some(z)) => Vec3::new(x, y, z),

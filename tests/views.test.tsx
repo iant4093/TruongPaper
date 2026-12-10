@@ -462,10 +462,34 @@ describe('Tray popover', () => {
       // apply switches to photos, then the follow-up failure throws. The
       // catch's refreshLive reads photo_api, so NO error may be shown over
       // the successful switch (and the tray shows photos again).
+      //
+      // NON-VACUOUS stale-local-state pin: the real apply also updates the
+      // LOCAL store to photo_api, which would let the catch pass its
+      // landed check even if the refreshLive re-read were deleted (the
+      // fresh local state alone would look landed). So after the real
+      // apply lands backend-side, the stub locally REVERTS the monitor to
+      // the workshop source and flushes any event-driven refreshes — at
+      // catch time local state is stale (video shown locally) while the
+      // backend is on photos (proven by a direct monitors_list read).
+      // Only the catch's refreshLive re-read can then see photo_api:
+      // deleting it surfaces the error and fails this leg.
       await act(async () => {
         useAppStore.setState({
           applyMonitorSource: async (monitorId, source) => {
             await realApply(monitorId, source);
+            // Let any wallpaper://changed-driven refresh settle, then
+            // force the local snapshot stale while the backend stays
+            // landed on photos.
+            await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+            const backendMonitors = await invoke<Array<{ monitorId: string; activeSource: { kind: string } }>>('monitors_list');
+            expect(backendMonitors.find((m) => m.monitorId === monitorId)?.activeSource.kind).toBe('photo_api');
+            useAppStore.setState((s) => ({
+              monitors: s.monitors.map((m) => (m.monitorId === monitorId
+                ? { ...m, activeSource: { kind: 'workshop', wallpaperId: lofiId } as never }
+                : m)),
+            }));
+            // At throw time: local stale (workshop), backend landed (photo_api).
+            expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: lofiId });
             throw new Error('apply landed but follow-up failed');
           },
         });

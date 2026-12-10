@@ -186,6 +186,73 @@ describe('WindowsCaptionButtons', () => {
     }
   });
 
+  it('focus DURING an in-flight query does not start a second one (single-flight)', async () => {
+    let resolveQuery!: (v: boolean) => void;
+    let calls = 0;
+    invokeMock.mockImplementation(() => {
+      calls += 1;
+      if (calls === 1) return new Promise<boolean>((resolve) => { resolveQuery = resolve; });
+      return Promise.resolve(true);
+    });
+    await act(async () => { render(<WindowsCaptionButtons />); });
+    await act(async () => {});
+    expect(calls).toBe(1);
+    expect(screen.getByRole('button', { name: 'Close window' })).toBeTruthy(); // not yet answered
+    // Focus events while the mount query is still in flight: the
+    // single-flight guard must refuse to mint concurrent queries whose
+    // slower, older results could land after (and overwrite) the fresh one.
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(calls).toBe(1);
+    // The in-flight query settles: its answer lands (Hide) — focus during
+    // flight neither lost nor duplicated it.
+    await act(async () => { resolveQuery(true); });
+    await act(async () => {});
+    expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
+    expect(calls).toBe(1);
+    // And once nothing is in flight, focus queries again normally.
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    expect(calls).toBe(2);
+  });
+
+  it('unmount with a retry pending cancels it: no invoke fires after unmount', async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockRejectedValue(new Error('ipc down'));
+      const { unmount } = render(<WindowsCaptionButtons />);
+      await act(async () => {});
+      expect(invokeMock.mock.calls.length).toBe(1); // mount query failed, retry armed at 500ms
+      // Unmount while the backoff retry is pending: the cleanup must cancel
+      // the timer (a leaked retry would invoke into a dead component).
+      await act(async () => { unmount(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(120000); });
+      expect(invokeMock.mock.calls.length).toBe(1);
+    } finally {
+      invokeMock.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
+  it('an in-flight query settling after unmount schedules no retry and applies nothing', async () => {
+    vi.useFakeTimers();
+    try {
+      let rejectQuery!: (e: Error) => void;
+      invokeMock.mockImplementationOnce(() => new Promise<boolean>((_resolve, reject) => { rejectQuery = reject; }));
+      const { unmount } = render(<WindowsCaptionButtons />);
+      await act(async () => {});
+      expect(invokeMock.mock.calls.length).toBe(1);
+      await act(async () => { unmount(); });
+      // The dead query rejects late: cleanup bumped the seq/alive flags, so
+      // its settle must not schedule a backoff retry into the void.
+      await act(async () => { rejectQuery(new Error('ipc down')); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(120000); });
+      expect(invokeMock.mock.calls.length).toBe(1);
+    } finally {
+      invokeMock.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
   it('backoff EXHAUSTION: after MAX_RETRIES the queries stop and the close label settles (fail-closed)', async () => {
     vi.useFakeTimers();
     try {

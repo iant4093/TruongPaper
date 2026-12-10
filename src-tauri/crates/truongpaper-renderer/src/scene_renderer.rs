@@ -411,6 +411,7 @@ impl Default for UniformValues {
                 model_inverse: Mat4::IDENTITY,
                 view_projection: Mat4::IDENTITY,
                 view: Mat4::IDENTITY,
+                capture: Mat4::IDENTITY,
             },
             time: 0.0,
             daytime: 0.5,
@@ -848,7 +849,18 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     let rgb_clamped = clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
     let rgb_safe = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
     let dst_a = select(clamp(dst.a, 0.0, 1.0), 0.0, dst.a != dst.a);
-    return vec4(mix(b, rgb_safe, alpha), dst_a);
+    // Half-range output clamp (the additive destination invariant, see
+    // `blend_bounded_wgsl`): this pipeline *replaces* the destination
+    // (Normal blend), so an unclamped mix here wrote up to ±65504 and a
+    // following additive particle/model/composite draw (src ≤32752) summed
+    // past the f16 range in the blend unit. The blend maths above stays
+    // full-range; only the stored result is clamped to ±32752 (with the
+    // backdrop pass-through at alpha 0 clamped the same way — the same
+    // documented trade-off particle/model writes already make).
+    let mixed = mix(b, rgb_safe, alpha);
+    let out_clamped = clamp(mixed, vec3<f32>(-32752.0), vec3<f32>(32752.0));
+    let out_rgb = select(vec3<f32>(0.0), out_clamped, out_clamped == out_clamped);
+    return vec4(out_rgb, dst_a);
 }
 "#;
 
@@ -926,16 +938,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// source range is pre-clamped so the blend stays in range:
 /// multiply `[-1, 1]` and screen `[0, 1]` bound their results by the
 /// destination magnitude; additive keeps half-range headroom (`±32752`).
-/// Particle pipelines apply this rewrite for *every* blend mode —
-/// including normal/translucent, which also clamp to `±32752` — so the
-/// destination invariant holds within particle/model draw stacks: every
-/// particle/model write is ≤32752, hence a following additive draw
+/// Particle and composite pipelines apply this rewrite for *every* blend
+/// mode — including normal/translucent, which also clamp to `±32752` —
+/// and model pipelines use the same half-range variant, so the
+/// destination invariant holds across particle/model/composite/layer
+/// draw stacks: every such write is ≤32752 (`fs_layer_color` clamps its
+/// output in-shader the same way), hence a following additive draw
 /// (src ≤32752 with alpha ≤1, dst ≤32752) sums to ≤65504 and cannot
 /// overflow to infinity in the blend unit. Tradeoff: HDR highlights
-/// above 32752 written by particle/model draws are clipped at write
-/// time (composite/layer pipelines keep the full-range clamp; a
-/// particle additive over a destination written by those pipelines can
-/// still saturate — the residual risk round 9 documented).
+/// above 32752 written by those draws are clipped at write time.
+/// Residual risk: custom WE effect shaders (unrewritten, arbitrary
+/// output) and the refract/bloom passes can still write a destination a
+/// following additive draw sums past the f16 range.
 fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
     let (min, max) = match blend {
         BlendMode::Additive => (-32752.0f32, 32752.0f32),
@@ -1384,7 +1398,6 @@ pub struct SceneRenderer {
     full_frame_stale: std::sync::atomic::AtomicBool,
     simple_layout: wgpu::BindGroupLayout,
     ubo_layout: wgpu::BindGroupLayout,
-    composite_module: wgpu::ShaderModule,
     color_blend_layout: wgpu::BindGroupLayout,
     color_blend_pipeline: wgpu::RenderPipeline,
     color_blend_backdrop: wgpu::BindGroup,
@@ -1898,11 +1911,22 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
     // Structural walk: top-level boxes, then `moov` (and nested containers)
     // looking for `tkhd` as a direct `trak` descendant. Bounded depth/count.
     let (mut best, mut area) = ((0i32, 0i32), 0u64);
+    // Bounded collection: a crafted head of minimum-size boxes could push
+    // millions of `moov` ranges (8+ bytes of Vec each) before the walk
+    // above ever started. Past the cap the structural walk is abandoned
+    // entirely (`moov_ranges` cleared) and the byte-scan fallback below
+    // decides, exactly as for a file with no top-level `moov`.
+    const MAX_MOOV_RANGES: usize = 32;
     let mut moov_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut moov_overflow = false;
     {
         let mut pos = 0usize;
         while let Some((box_end, ty, payload)) = read_box(pos, scan.len()) {
             if &ty == b"moov" {
+                if moov_ranges.len() >= MAX_MOOV_RANGES {
+                    moov_overflow = true;
+                    break;
+                }
                 moov_ranges.push((payload, box_end));
             }
             if box_end <= pos {
@@ -1910,6 +1934,9 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
             }
             pos = box_end;
         }
+    }
+    if moov_overflow {
+        moov_ranges.clear();
     }
     let mut visited = 0usize;
     let mut stack: Vec<(usize, usize, bool, usize)> = moov_ranges
@@ -2576,9 +2603,12 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
     let tex = parse_tex(bytes).map_err(|e| e.to_string())?;
     if tex.is_mp4() {
         let h_ = &tex.header;
+        // Unclamped per-axis pick: the aspect-preserving fit below applies
+        // the 4096 cap to the *pair*, so clamping here would distort the
+        // aspect before the fit ever sees it.
         let pick = |image: u32, texture: u32| {
             let v = if image > 0 { image } else { texture };
-            v.clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION)
+            v.max(1)
         };
         // Size the placeholder from the probed MP4 track dims too (the same
         // bounded estimator probe `tex_estimated_rgba_bytes` uses): the
@@ -2586,21 +2616,40 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
         // size, and the header-only pick under-sized the placeholder then.
         let probe = parse_tex_header_dims(bytes);
         let payload_dims = probe.as_ref().and_then(|d| {
-            (d.payload_width > 0 && d.payload_height > 0).then_some((
-                (d.payload_width as u32).clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION),
-                (d.payload_height as u32).clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION),
-            ))
+            (d.payload_width > 0 && d.payload_height > 0)
+                .then_some((d.payload_width as u32, d.payload_height as u32))
         });
         // Prefer the track's own (tkhd) dimensions as a single source pair:
         // taking the per-axis max of header and track dims hybridises two
         // aspects (e.g. a 4:3 header over a 16:9 track) into a placeholder
         // aspect neither source declares.
-        let (width, height) = payload_dims.unwrap_or_else(|| {
+        let (raw_w, raw_h) = payload_dims.unwrap_or_else(|| {
             (
                 pick(h_.image_width as u32, h_.texture_width as u32),
                 pick(h_.image_height as u32, h_.texture_height as u32),
             )
         });
+        // Aspect-preserving fit to the placeholder cap: clamping each axis
+        // independently to 4096 turned an 8192x1024 track into a 4:1
+        // placeholder (the source is 8:1). Scale both axes by the same
+        // factor (never upscale) so the placeholder keeps the source
+        // aspect whichever single source pair produced it.
+        let (width, height) = {
+            let cap = MAX_EMBEDDED_VIDEO_DIMENSION as f64;
+            let longest = (raw_w.max(raw_h)) as f64;
+            if longest > cap {
+                let k = cap / longest;
+                (
+                    (((raw_w as f64 * k).round() as u32).clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION)),
+                    (((raw_h as f64 * k).round() as u32).clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION)),
+                )
+            } else {
+                (
+                    raw_w.clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION),
+                    raw_h.clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION),
+                )
+            }
+        };
         return Ok(TexDecode::EmbeddedVideo {
             width,
             height,
@@ -2796,6 +2845,9 @@ impl SceneRenderer {
                 source: wgpu::ShaderSource::Wgsl(src.to_string().into()),
             })
         };
+        // Only the `fs_layer_color` pipeline is built from this shared
+        // module (composite pipelines get bounded variants, see
+        // `ensure_composite_pipeline`); the pipeline keeps it alive.
         let composite_module = module("scene_composite", SCENE_COMPOSITE_WGSL);
         let bloom_module = module("bloom.wgsl", crate::BLOOM_WGSL);
         let sampler = |label: &str, mode: wgpu::AddressMode| {
@@ -2900,7 +2952,6 @@ impl SceneRenderer {
             full_frame,
             simple_layout,
             ubo_layout,
-            composite_module,
             color_blend_layout,
             color_blend_pipeline,
             color_blend_backdrop,
@@ -3001,22 +3052,21 @@ impl SceneRenderer {
         if self.composite_pipelines.contains_key(&(format, blend)) {
             return;
         }
-        // Additive/multiply/screen get the source-clamped variant (see
-        // `blend_bounded_wgsl`); only `fs_main` reads the clamp constants,
-        // the `fs_layer_color` pipeline (Normal) keeps the shared module.
-        let variant;
-        let module = match blend {
-            BlendMode::Additive | BlendMode::Multiply | BlendMode::Screen => {
-                variant = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("scene_composite_bounded"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        blend_bounded_wgsl(SCENE_COMPOSITE_WGSL, blend).into(),
-                    ),
-                });
-                &variant
-            }
-            _ => &self.composite_module,
-        };
+        // Every blend gets the source-clamped variant (see
+        // `blend_bounded_wgsl`): Normal/Translucent composites previously
+        // kept the shared module's full-range ±65504 clamp, so a composite
+        // write broke the ±32752 destination invariant for a following
+        // additive draw (dst 65504 + src 32752 overflows f16 in the blend
+        // unit). Only `fs_main` reads the clamp constants; the
+        // `fs_layer_color` pipeline keeps the shared module and clamps its
+        // own output to ±32752 in-shader instead.
+        let variant = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scene_composite_bounded"),
+            source: wgpu::ShaderSource::Wgsl(
+                blend_bounded_wgsl(SCENE_COMPOSITE_WGSL, blend).into(),
+            ),
+        });
+        let module = &variant;
         let pipeline = Self::build_composite_pipeline(
             device,
             module,
@@ -5562,6 +5612,11 @@ impl SceneRenderer {
             matrices.model_view_projection_inverse =
                 finite_inverse(&matrices.model_view_projection);
             matrices.view_projection = pre * matrices.view_projection;
+            // Record the premultiply itself: model draws key their
+            // front-face flip to det(model)*det(view)*det(capture), and
+            // folding `pre` into the MVP alone flipped winding under a
+            // mirrored group capture without flipping the cull.
+            matrices.capture = pre;
         }
         let Some(gpu) = self.layers[li].as_ref() else {
             return;
@@ -5628,6 +5683,7 @@ impl SceneRenderer {
                         mvp: matrices.model_view_projection,
                         model: matrices.model,
                         view: matrices.view,
+                        capture: matrices.capture,
                         tint: hdr_tint(layer.color, layer.brightness, layer.alpha),
                         ambient: saturating_add3(
                             base_values.ambient_color,
@@ -5777,6 +5833,7 @@ impl SceneRenderer {
                     model_inverse: Mat4::IDENTITY,
                     view_projection: local,
                     view: matrices.view,
+                    capture: matrices.capture,
                 },
                 alpha: tint.w,
                 color: tint.truncate(),
@@ -5954,6 +6011,7 @@ impl SceneRenderer {
                 model_inverse: Mat4::IDENTITY,
                 view_projection: local,
                 view: matrices.view,
+                capture: matrices.capture,
             },
             alpha: hdr_scalar(layer.alpha),
             color: Vec3::new(
@@ -5976,6 +6034,7 @@ impl SceneRenderer {
                 model_inverse: Mat4::IDENTITY,
                 view_projection: Mat4::IDENTITY,
                 view: Mat4::IDENTITY,
+                capture: Mat4::IDENTITY,
             },
             ..local_values.clone()
         };

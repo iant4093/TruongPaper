@@ -596,7 +596,7 @@ fn parse_json_string_token(text: &str, start: usize) -> Option<(String, usize)> 
 /// surrogate does). Used only to tell whether a truncated duplicate `error`
 /// value can still become a given target: once the decoded prefix is no
 /// longer a prefix of the target, the value can never equal it.
-fn parse_json_string_prefix(text: &str, start: usize) -> String {
+fn parse_json_string_prefix(text: &str, start: usize, target: &str) -> String {
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'"') {
         return String::new();
@@ -626,7 +626,34 @@ fn parse_json_string_prefix(text: &str, start: usize) -> String {
                 match esc {
                     'u' => {
                         let Some(code) = hex4(i) else {
-                            out.push('\u{FFFD}');
+                            // EOF-truncated `\uXXXX`: if every remaining
+                            // byte is a hex digit and the code range still
+                            // open could complete to the next target char,
+                            // the prefix can still become the target — do
+                            // NOT append U+FFFD (that would falsely diverge
+                            // and clear the recorded classification). Only
+                            // a prefix that can no longer complete to the
+                            // target diverges.
+                            let rest = text.get(i.min(text.len())..).unwrap_or("");
+                            let completable = rest.len() < 4
+                                && rest.bytes().all(|b| b.is_ascii_hexdigit())
+                                && target
+                                    .strip_prefix(out.as_str())
+                                    .and_then(|suffix| suffix.chars().next())
+                                    .is_some_and(|needed| {
+                                        let partial: u32 = if rest.is_empty() {
+                                            0
+                                        } else {
+                                            u32::from_str_radix(rest, 16).unwrap_or(0)
+                                        };
+                                        let shift = 4 * (4 - rest.len() as u32);
+                                        let lo = partial << shift;
+                                        let hi = lo | ((1u32 << shift) - 1);
+                                        (lo..=hi).contains(&(needed as u32))
+                                    });
+                            if !completable {
+                                out.push('\u{FFFD}');
+                            }
                             break;
                         };
                         i += 4;
@@ -716,7 +743,7 @@ fn route_not_found_in_truncated(text: &str) -> bool {
                             // earlier value even though the string never
                             // terminates. A prefix that could still complete
                             // to "not_found" leaves the recorded value.
-                            let prefix = parse_json_string_prefix(text, j);
+                            let prefix = parse_json_string_prefix(text, j, "not_found");
                             if !"not_found".starts_with(&prefix) {
                                 last_error_not_found = false;
                             }
@@ -751,7 +778,15 @@ fn route_not_found_in_truncated(text: &str) -> bool {
                 i += 1;
             }
             b'}' | b']' => {
+                // First root close ends the scan: trailing garbage after
+                // the root value is ignored (serde fails the whole body
+                // too, and this fallback keeps the FIRST classification)
+                // instead of letting a planted second object override it.
+                let was_root = stack.len() == 1;
                 stack.pop();
+                if was_root {
+                    return last_error_not_found;
+                }
                 expect_root_key = false;
                 i += 1;
             }
@@ -1621,5 +1656,23 @@ mod tests {
         body.extend(std::iter::repeat(b' ').take(300));
         body.extend_from_slice(b"\"not_found\"");
         assert!(is_route_not_found(&body));
+        // EOF-truncated `\u` in a duplicate error value: `\u006` can still
+        // complete to 'd' (`\u0064`), so the recorded `not_found` stands.
+        assert!(is_route_not_found(
+            br#"{"error":"not_found","error":"not_foun\u006"#
+        ));
+        // …but `\u007x` can never be the needed 'n' (0x6E): the prefix has
+        // diverged, so the truncated duplicate clears the recorded value.
+        assert!(!is_route_not_found(
+            br#"{"error":"not_found","error":"not_fou\u007"#
+        ));
+        // Trailing garbage after the first root object is ignored: the
+        // first classification wins, a planted second object cannot flip it.
+        assert!(is_route_not_found(
+            br#"{"error":"not_found"} {"error":"other"}"#
+        ));
+        assert!(!is_route_not_found(
+            br#"{"error":"other"} {"error":"not_found"}"#
+        ));
     }
 }

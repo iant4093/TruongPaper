@@ -118,6 +118,11 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // and is cleared by a focus return to this card or a new apply cycle.
   const clickAwayRef = useRef(false);
   const modalSuppressedRecoveryRef = useRef(false);
+  // Previous applying value, so a new apply cycle (false→true) is the only
+  // effect run that clears a stale click-away at cycle start — clearing on
+  // every run while applying would erase a click-away registered during the
+  // flight before the settle gets to consume it.
+  const prevApplyingRef = useRef(false);
   const modalOpenPresent = useAnyModalOpen();
   // Focus inside a modal (the Application trust prompt opened from Apply)
   // is modal-owned, not a user move away: recovery rights survive it and
@@ -194,9 +199,15 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     // A new apply cycle starts here: a click-away registered BEFORE it
     // (already spent by the press that applied, or a stale record) must
     // not block this cycle's recovery. Clicks away during the cycle set
-    // the flag again after this pass.
-    if (applying) clickAwayRef.current = false;
-    if (!applyHadFocusRef.current) { modalSuppressedRecoveryRef.current = false; clickAwayRef.current = false; return; }
+    // the flag again after this pass. Only the false→true transition is
+    // cycle start: this effect also re-runs while applying (canApply/active/
+    // modal changes), and clearing on those runs would erase a click-away
+    // registered during the flight before the settle consumes it. The flag
+    // is otherwise consumed only at the settle below or on focus return.
+    const wasApplyingCycle = prevApplyingRef.current;
+    prevApplyingRef.current = !!applying;
+    if (applying && !wasApplyingCycle) clickAwayRef.current = false;
+    if (!applyHadFocusRef.current) { modalSuppressedRecoveryRef.current = false; if (!applying) clickAwayRef.current = false; return; }
     const activeEl = document.activeElement;
     // While a modal owns focus (the trust prompt from this Apply), recovery
     // is suppressed, not forfeited: keep the rights so the settle after the

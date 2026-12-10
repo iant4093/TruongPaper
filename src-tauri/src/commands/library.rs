@@ -115,20 +115,39 @@ pub(crate) fn wallpaper_importing_contains(dir: &str) -> bool {
     counted_contains(&IMPORTING_DIRS, dir)
 }
 
-/// Monotonic per-folder delete generation, bumped when a delete *starts*
-/// (under the DB lock, at registration) and again when its owned file
-/// removal *completes* (tombstone clear, same lock). An import/download
-/// snapshots it before its copy starts ([`begin_wallpaper_import`]) and
-/// refuses its commit if it changed meanwhile — including the case where
-/// the delete ran to completion during the copy and left neither a
-/// tombstone nor a deleting-set registration to refuse on. In-memory only:
-/// the race it closes is between concurrent in-process commands, and the
-/// persisted tombstone remains the cross-restart record.
+/// Monotonic per-folder *completed*-delete generation, bumped only when a
+/// delete's owned file removal succeeds (under the DB lock, at the
+/// tombstone-clear step) — never when a delete merely starts or later
+/// aborts/rolls back. An import/download snapshots it before its copy
+/// starts ([`begin_wallpaper_import`]) and refuses its commit if it changed
+/// meanwhile — including the case where the delete ran to completion during
+/// the copy and left neither a tombstone nor a deleting-set registration to
+/// refuse on. A delete still in flight is refused via the deleting-set
+/// itself; bumping at start as well would make an aborted delete (row
+/// removal failed, tombstone rolled back, row still live) permanently
+/// refuse commits that started before it, even though nothing was deleted.
+/// The bump is recorded at owned-removal success regardless of whether the
+/// tombstone clear that follows succeeds: the files and the row are gone
+/// either way (the sweep retries the clear), so a later commit must still
+/// refuse rather than resurrect the folder. In-memory only: the race it
+/// closes is between concurrent in-process commands, and the persisted
+/// tombstone remains the cross-restart record.
 static DELETE_GENERATIONS: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Current delete generation for `dir` (0 if no delete ever recorded one).
-pub(crate) fn wallpaper_delete_generation(dir: &str) -> u64 {
+/// Process-wide completed-delete counter (any folder), bumped alongside the
+/// per-folder generation in [`note_wallpaper_completed_delete`]. Fallback
+/// snapshot for imports whose destination was not planned ahead (and for
+/// planned imports whose actual destination turned out different — the
+/// source changed between planning and copying): the per-folder snapshot
+/// cannot be taken for a folder not yet known, so such a commit refuses if
+/// *any* delete completed during its copy (conservative: an unrelated
+/// delete completing merely makes the import retry, never resurrect).
+static COMPLETED_DELETE_GLOBAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current completed-delete generation for `dir` (0 if no delete ever
+/// completed for it in this process).
+pub(crate) fn wallpaper_completed_delete_generation(dir: &str) -> u64 {
     DELETE_GENERATIONS
         .lock()
         .iter()
@@ -137,34 +156,51 @@ pub(crate) fn wallpaper_delete_generation(dir: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Bumps `dir`'s delete generation. Callers hold the DB lock (delete start
-/// and completion both do), which serializes the bump against an
-/// importer's snapshot+commit checks under the same lock.
-pub(crate) fn note_wallpaper_delete_activity(dir: &str) {
-    let mut generations = DELETE_GENERATIONS.lock();
-    let existing = generations
-        .keys()
-        .find(|registered| same_install_dir(registered, dir))
-        .cloned();
-    let key = existing.unwrap_or_else(|| deleting_dir_key(dir));
-    *generations.entry(key).or_default() += 1;
+/// Records a *completed* delete of `dir`: bumps its completed-delete
+/// generation and the process-wide counter. Callers hold the DB lock (the
+/// completion and its tombstone clear both do), which serializes the bump
+/// against an importer's snapshot+commit checks under the same lock.
+pub(crate) fn note_wallpaper_completed_delete(dir: &str) {
+    {
+        let mut generations = DELETE_GENERATIONS.lock();
+        let existing = generations
+            .keys()
+            .find(|registered| same_install_dir(registered, dir))
+            .cloned();
+        let key = existing.unwrap_or_else(|| deleting_dir_key(dir));
+        *generations.entry(key).or_default() += 1;
+    }
+    COMPLETED_DELETE_GLOBAL.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Whether any delete activity was recorded for `dir` since `generation`
-/// was snapshotted (see [`DELETE_GENERATIONS`]).
-pub(crate) fn wallpaper_delete_changed_since(dir: &str, generation: u64) -> bool {
-    wallpaper_delete_generation(dir) != generation
+/// Current process-wide completed-delete counter (see
+/// [`COMPLETED_DELETE_GLOBAL`]).
+pub(crate) fn completed_delete_global_generation() -> u64 {
+    COMPLETED_DELETE_GLOBAL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether any delete completed (any folder) since `generation` was
+/// snapshotted from [`completed_delete_global_generation`].
+pub(crate) fn wallpaper_delete_global_changed_since(generation: u64) -> bool {
+    completed_delete_global_generation() != generation
+}
+
+/// Whether a delete of `dir` *completed* since `generation` was snapshotted
+/// (see [`DELETE_GENERATIONS`]). Aborted deletes never move this.
+pub(crate) fn wallpaper_completed_delete_changed_since(dir: &str, generation: u64) -> bool {
+    wallpaper_completed_delete_generation(dir) != generation
 }
 
 /// Registers `dir` as being imported/downloaded and returns the guard plus
-/// the current delete generation to snapshot. The caller must hold the DB
-/// lock across this call (together with its deleting/importing pre-check):
-/// a delete registers and bumps the generation under that same lock, so
-/// the snapshot cannot straddle a delete completing. Hold the guard until
+/// the current *completed*-delete generation to snapshot. The caller must
+/// hold the DB lock across this call (together with its deleting/importing
+/// pre-check): a delete registers in the deleting-set under that same lock
+/// and bumps its completed generation under it at completion, so the
+/// snapshot cannot straddle a delete completing. Hold the guard until
 /// after the commit (and any rollback/restore) has run.
 pub(crate) fn begin_wallpaper_import(dir: &str) -> (WallpaperImportGuard, u64) {
     let key = register_counted(&IMPORTING_DIRS, dir);
-    let generation = wallpaper_delete_generation(dir);
+    let generation = wallpaper_completed_delete_generation(dir);
     (WallpaperImportGuard(key), generation)
 }
 
@@ -949,6 +985,13 @@ pub async fn library_import_local(
 ) -> Result<WallpaperItem, String> {
     let root = local_dir(&state);
     let source = PathBuf::from(path);
+    // Create the local root before planning: the planner canonicalizes it and
+    // yields `None` while it does not exist yet, which would leave even a
+    // valid first import unplanned (no importing registration and no
+    // per-folder completed-delete snapshot for its destination — see the
+    // global-counter fallback at the commit). `import_local` creates the
+    // root anyway; creating it here only makes the destination known ahead.
+    let _ = std::fs::create_dir_all(&root);
     // Re-importing the item currently on screen replaces its folder: release (and later
     // restore) its files first, like the Workshop download path — Windows cannot rename a
     // folder with open/memory-mapped files.
@@ -966,17 +1009,22 @@ pub async fn library_import_local(
         .as_deref()
         .and_then(|id| id.strip_prefix("local:"))
         .map(str::to_string);
-    // Importing registration + delete-generation snapshot, taken under the
-    // DB lock together with the refusal checks and held for the whole
-    // copy/aside/commit span (released when this command returns, after
-    // every rollback/restore below): a delete completing during the copy
-    // (tombstone cleared, deleting-set unregistered) still refuses the
+    // Importing registration + completed-delete-generation snapshot, taken
+    // under the DB lock together with the refusal checks and held for the
+    // whole copy/aside/commit span (released when this command returns,
+    // after every rollback/restore below): a delete completing during the
+    // copy (tombstone cleared, deleting-set unregistered) still refuses the
     // commit via the generation, and a delete starting meanwhile stands
     // its file removal down while the destination is being written. When
-    // no destination is planned ahead, there is nothing to register — the
-    // commit's deleting-set check remains the only guard for that path.
+    // no destination is planned ahead, there is no folder to register, so
+    // a process-wide completed-delete snapshot is taken under the DB lock
+    // instead and the commit refuses on *any* completed delete since (see
+    // there) — with the root created above, an unplanned destination now
+    // means the source did not validate at planning time, so this is only
+    // a safety net for a source that changed into validity mid-copy.
     let mut import_guard: Option<WallpaperImportGuard> = None;
     let mut import_generation: u64 = 0;
+    let mut import_completed_global: u64 = 0;
     if let Some(folder) = &planned_folder {
         let dest = root.join(folder);
         let dest_string = dest.to_string_lossy().into_owned();
@@ -990,12 +1038,16 @@ pub async fn library_import_local(
                 let (guard, generation) = begin_wallpaper_import(&dest_string);
                 import_guard = Some(guard);
                 import_generation = generation;
+                import_completed_global = completed_delete_global_generation();
                 None
             }
         };
         if let Some(message) = refused {
             return Err(message.to_string());
         }
+    } else {
+        let _conn = state.db.lock();
+        import_completed_global = completed_delete_global_generation();
     }
     let showing = match &planned_id {
         Some(id) => release_wallpaper_files(&app, &state, id).await,
@@ -1016,6 +1068,11 @@ pub async fn library_import_local(
     // A stale aside from a crashed earlier import of the same folder is
     // cleaned up first (best effort, by creation marker age).
     let planned_dest = planned_folder.as_ref().map(|folder| root.join(folder));
+    // String form captured before `root` moves into the blocking closure
+    // below, for the commit's destination-match check.
+    let planned_dest_string = planned_dest
+        .as_ref()
+        .map(|dest| dest.to_string_lossy().into_owned());
     let backup_folder = planned_folder.clone();
     let backup_root = root.clone();
     let (import_backup, found) = tokio::task::spawn_blocking(move || {
@@ -1108,16 +1165,39 @@ pub async fn library_import_local(
             // refuse the commit (no upsert, no tombstone clear) so the imported
             // copy cannot resurrect a row the in-flight delete is removing.
             // A delete that *completed* during the copy (tombstone cleared,
-            // deleting-set unregistered) is caught by the generation snapshot
-            // taken before the copy — the set alone would miss it.
-            let generation_changed = import_guard.is_some()
-                && wallpaper_delete_changed_since(&found.install_dir, import_generation);
+            // deleting-set unregistered) is caught by the completed-delete
+            // generation snapshot taken before the copy — the set alone would
+            // miss it; aborted deletes do not move that generation, so they
+            // never refuse a commit that started before them. When the actual
+            // destination matches the planned one the per-folder snapshot is
+            // precise; an unplanned (or, via a mid-copy source change,
+            // differently-planned) destination has no per-folder snapshot, so
+            // the process-wide completed-delete counter taken at the same
+            // moment is the fallback (conservatively refusing also on an
+            // unrelated folder's completed delete — the import retries).
+            let dest_matches_planned = planned_dest_string
+                .as_deref()
+                .is_some_and(|dest| same_install_dir(dest, &found.install_dir));
+            let generation_changed = if import_guard.is_some() && dest_matches_planned {
+                wallpaper_completed_delete_changed_since(&found.install_dir, import_generation)
+            } else {
+                wallpaper_delete_global_changed_since(import_completed_global)
+            };
             if wallpaper_deleting_contains(&found.install_dir) || generation_changed {
                 refused_deleting = true;
                 // Completed (vs still in flight) when nothing owns the folder
-                // any more: no registration and no tombstone left. Decides
-                // the rollback below (a completed delete keeps no copy).
-                refused_delete_completed = generation_changed
+                // any more: no registration and no tombstone left. Only the
+                // per-folder snapshot proves *this* folder completed — a
+                // global-counter change may be an unrelated folder's delete,
+                // and the rollback below must not throw away the planned
+                // folder's aside copy on that suspicion alone. Decides the
+                // rollback below (a completed delete keeps no copy).
+                refused_delete_completed = import_guard.is_some()
+                    && dest_matches_planned
+                    && wallpaper_completed_delete_changed_since(
+                        &found.install_dir,
+                        import_generation,
+                    )
                     && !wallpaper_deleting_contains(&found.install_dir)
                     && !tombstone_covers(
                         &db::pending_delete_dirs(&conn).unwrap_or_default(),
@@ -1184,10 +1264,15 @@ pub async fn library_import_local(
                 } else {
                     // No previous copy was set aside (first import, or the
                     // aside move failed): still remove the refused copy so it
-                    // cannot be rediscovered as an orphan.
+                    // cannot be rediscovered as an orphan. The importing
+                    // cover (registered for the actual destination, known
+                    // only now) keeps a starting delete's guarded removal
+                    // standing down while the refused copy is taken away.
                     let new_dir = PathBuf::from(&found.install_dir);
                     let _ = tokio::task::spawn_blocking(move || {
+                        let dest_cover = register_wallpaper_importing(&new_dir);
                         let _ = std::fs::remove_dir_all(&new_dir);
+                        drop(dest_cover);
                     })
                     .await;
                 }
@@ -1254,11 +1339,12 @@ pub async fn library_delete_wallpaper(
         let row = db::get_wallpaper(&conn, &wallpaper_id)?
             .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
         _deleting_registration = Some(register_wallpaper_deleting(&row.install_dir));
-        // Delete-generation bump at registration (same lock): an import or
-        // download whose copy started before this delete now refuses its
-        // commit on the generation change alone, even if this delete later
-        // rolls back or completes and unregisters.
-        note_wallpaper_delete_activity(&row.install_dir);
+        // No completed-delete generation bump here: registration in the
+        // deleting-set (same lock) is the in-flight signal import/download
+        // commits refuse on, and the completed generation moves only when
+        // this delete's owned removal actually completes (below) — an
+        // aborted delete that rolls back must not refuse commits that
+        // started before it.
         // Claim ownership when this call creates the tombstone (the token is stored
         // *before* the tombstone is added, so a token-write failure aborts with
         // everything intact, and a concurrent duplicate that finds the tombstone
@@ -1452,12 +1538,16 @@ pub async fn library_delete_wallpaper(
         // Owner-checked clear: only the call that claimed the tombstone at its row
         // deletion may clear it (a concurrent duplicate's success/rollback must not).
         let conn = state.db.lock();
-        // Completion bump (same lock): covers a delete that *started* before
-        // an importer's generation snapshot and finishes during its copy —
-        // the registration bump alone predates that snapshot.
-        note_wallpaper_delete_activity(&pending_dir);
         if pending_delete_owner_token(&conn, &pending_dir).as_deref() == Some(delete_token.as_str())
         {
+            // Completed-delete bump (same lock), recorded at owned-removal
+            // success *before* the tombstone clear and regardless of its
+            // outcome: the row and files are gone either way (a failed clear
+            // leaves the tombstone for the startup sweep), so an
+            // import/download that snapshotted the generation before this
+            // delete must still refuse its commit instead of resurrecting
+            // the folder — including when the clear itself fails.
+            note_wallpaper_completed_delete(&pending_dir);
             if let Err(err) = clear_pending_delete_dir_with_retry(&conn, &pending_dir) {
                 tracing::warn!(
                     "deleted {pending_dir} but could not clear its pending-delete record: {err}"
@@ -1596,6 +1686,11 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
         if gone {
             if lexically_within(&path, &workshop_root) || lexically_direct_child(&path, &local_root)
             {
+                // The folder is already gone: this delete has completed, so
+                // record it in the completed generation (same lock the
+                // caller holds) before clearing the tombstone — an import
+                // snapshotting before this sweep must still refuse.
+                note_wallpaper_completed_delete(&dir);
                 let _ = clear_pending_delete_dir(conn, &dir);
                 clear_live_row_overrides_canonical(conn, &dir);
             }
@@ -1640,7 +1735,9 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
             },
         ) {
             Ok(()) => {
-                note_wallpaper_delete_activity(&dir);
+                // Removal succeeded: record the completed delete before the
+                // (best-effort) tombstone clear, regardless of its outcome.
+                note_wallpaper_completed_delete(&dir);
                 let _ = clear_pending_delete_dir(conn, &dir);
                 clear_live_row_overrides_canonical(conn, &dir);
             }
@@ -2144,24 +2241,29 @@ mod tests {
     }
 
     #[test]
-    fn delete_generation_changes_on_activity_and_importing_guard_spans() {
+    fn delete_generation_changes_on_completion_and_importing_guard_spans() {
         let root = std::env::temp_dir()
             .join(format!("truongpaper-gen-{}", std::process::id()))
             .join("item");
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
         std::fs::create_dir_all(&root).unwrap();
         let dotted = format!("{}/../item", root.display());
-        let snapshot = wallpaper_delete_generation(&root.to_string_lossy());
-        assert!(!wallpaper_delete_changed_since(
+        let snapshot = wallpaper_completed_delete_generation(&root.to_string_lossy());
+        assert!(!wallpaper_completed_delete_changed_since(
             &root.to_string_lossy(),
             snapshot
         ));
         let (guard, snapshotted) = begin_wallpaper_import(&root.to_string_lossy());
         assert_eq!(snapshotted, snapshot);
         assert!(wallpaper_importing_contains(&dotted));
-        note_wallpaper_delete_activity(&dotted);
+        // Only a *completed* delete moves the generation an importer
+        // snapshots (an aborted delete must not) — and with it the global
+        // fallback counter for unplanned destinations.
+        let global_snapshot = completed_delete_global_generation();
+        note_wallpaper_completed_delete(&dotted);
+        assert!(wallpaper_delete_global_changed_since(global_snapshot));
         assert!(
-            wallpaper_delete_changed_since(&root.to_string_lossy(), snapshot),
+            wallpaper_completed_delete_changed_since(&root.to_string_lossy(), snapshot),
             "a delete completing during the copy (unregistered, tombstone cleared) \
              still refuses the commit via the generation"
         );

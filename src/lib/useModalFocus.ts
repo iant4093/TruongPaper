@@ -7,6 +7,45 @@ import { hasNewerEscapeLayer, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer 
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"]), summary, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
 
+type ContentEditableState = 'host' | 'false';
+
+/** The valid specified state of a `contenteditable` attribute, or null when it
+ *  does not specify one: only `""`/`"true"`/`"plaintext-only"` are editing-host
+ *  states and only `"false"` is the false state (all ASCII case-insensitive).
+ *  Any other value is invalid and INHERITS, exactly like a missing attribute. */
+function specifiedContentEditableState(el: HTMLElement): ContentEditableState | null {
+  const attr = el.getAttribute('contenteditable');
+  if (attr === null) return null;
+  const value = attr.toLowerCase();
+  if (value === '' || value === 'true' || value === 'plaintext-only') return 'host';
+  if (value === 'false') return 'false';
+  return null;
+}
+
+/** Effective editing-host state: the nearest ancestor-or-self with a VALID
+ *  specified state decides; invalid/missing values inherit past themselves. */
+function isEditingHost(el: HTMLElement): boolean {
+  let node: HTMLElement | null = el;
+  while (node) {
+    const state = specifiedContentEditableState(node);
+    if (state) return state === 'host';
+    node = node.parentElement;
+  }
+  return false;
+}
+
+/** Whether an ancestor (excluding `el` itself) is an editing host, by the same
+ *  nearest-valid-state walk: a nearer `"false"` island breaks the host. */
+function hasEditingHostAncestor(el: HTMLElement): boolean {
+  let node = el.parentElement;
+  while (node) {
+    const state = specifiedContentEditableState(node);
+    if (state) return state === 'host';
+    node = node.parentElement;
+  }
+  return false;
+}
+
 /** Actually tabbable right now: positive/zero tabIndex, not hidden, not inert. */
 function isTabbable(el: HTMLElement): boolean {
   // The first `summary` of a `details`, `contenteditable` (unless "false") and media
@@ -18,24 +57,37 @@ function isTabbable(el: HTMLElement): boolean {
   const isFirstSummary = el.tagName === 'SUMMARY'
     && el.parentElement?.tagName === 'DETAILS'
     && [...el.parentElement.children].find((child) => child.tagName === 'SUMMARY') === el;
+  // Only a valid host state (own, or inherited through invalid/missing values)
+  // makes the element itself naturally tabbable — and only when it carries the
+  // attribute: a plain descendant of a host is part of that host's one stop,
+  // not a stop of its own. An invalid value with no host ancestor inherits
+  // non-host, and a valid `"false"` is not a host at all.
+  const editingHost = contentEditableAttr !== null && isEditingHost(el);
   const naturallyTabbable =
     isFirstSummary
     || ((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))
-    || (contentEditableAttr !== null && contentEditableAttr.toLowerCase() !== 'false');
+    || editingHost;
+  // A non-host contenteditable element (valid `"false"`, or an invalid value
+  // inheriting non-host) on an element with no other natural tabbability is
+  // not a stop on the attribute's account alone — only an explicit tabindex
+  // (checked below) can still make it one. This also guards engines whose
+  // default tabIndex for such an element is not -1.
+  const NATIVELY_TABBABLE = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
+  if (contentEditableAttr !== null && !editingHost && !el.hasAttribute('tabindex')
+    && !NATIVELY_TABBABLE.has(el.tagName)
+    && !(el.tagName === 'A' && el.hasAttribute('href'))
+    && !((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))) {
+    return false;
+  }
   // Nested contenteditable: an editing host inside another editing host is part
   // of that host's single tab stop, not a stop of its own — only the outermost
-  // host is exposed. The NEAREST contenteditable ancestor decides: `false`
-  // re-enables this element as its own host, a true/empty ancestor absorbs it.
-  if (contentEditableAttr !== null && contentEditableAttr.toLowerCase() !== 'false') {
-    let ancestor = el.parentElement;
-    while (ancestor) {
-      const ancestorAttr = ancestor.getAttribute('contenteditable');
-      if (ancestorAttr !== null) {
-        if (ancestorAttr.toLowerCase() !== 'false') return false;
-        break;
-      }
-      ancestor = ancestor.parentElement;
-    }
+  // host is exposed. The NEAREST VALID ancestor state decides (invalid values
+  // inherit past themselves): `false` re-enables this element as its own host,
+  // a host ancestor absorbs it. EXCEPTION: an explicit tabindex (0/positive)
+  // makes the nested element a separate stop in its own right.
+  if (editingHost && hasEditingHostAncestor(el)) {
+    const hasExplicitTabStop = el.hasAttribute('tabindex') && el.tabIndex >= 0;
+    if (!hasExplicitTabStop) return false;
   }
   if (el.tabIndex < 0 && !(naturallyTabbable && !el.hasAttribute('tabindex'))) return false;
   // The `[tabindex]` selector branch would otherwise admit disabled controls
@@ -106,9 +158,13 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
   // Radio groups (same name + same form owner): only the checked radio — or,
   // when none is checked, the first enabled one — is a tab stop; every other
   // member is reachable with arrow keys once the group has focus. Unnamed
-  // radios are singleton groups and always stay. Grouping is scoped to this
-  // root's candidates (disabled members are already filtered out above, so
-  // "first enabled" is the first surviving member in document order).
+  // radios are singleton groups and always stay. The representative is chosen
+  // from the FULL group in the document (the checked radio anywhere in the
+  // form/document, else the first enabled member there), not merely from this
+  // root's surviving candidates: when that representative is filtered out of
+  // this root (outside it, disabled, hidden…), the group has NO tab stop here
+  // at all — promoting another member would invent a stop the browser does
+  // not have.
   const radioGroups = new Map<HTMLFormElement | null, Map<string, HTMLElement[]>>();
   for (const el of items) {
     if (el instanceof HTMLInputElement && el.type === 'radio' && el.name) {
@@ -120,9 +176,22 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
     }
   }
   const radioTabStops = new Set<HTMLElement>();
-  for (const byName of radioGroups.values()) {
-    for (const members of byName.values()) {
-      radioTabStops.add(members.find((m) => (m as HTMLInputElement).checked) ?? members[0]);
+  for (const [formKey, byName] of radioGroups) {
+    for (const [name, members] of byName) {
+      let representative: HTMLElement | undefined;
+      const doc = members[0].ownerDocument;
+      const fullMembers = doc
+        ? [...doc.querySelectorAll<HTMLInputElement>('input[type="radio"]')]
+          .filter((candidate) => candidate.name === name && candidate.form === formKey)
+        : [];
+      if (fullMembers.length > 0) {
+        representative = fullMembers.find((m) => m.checked)
+          ?? fullMembers.find((m) => !m.disabled && !m.hasAttribute('disabled'))
+          ?? fullMembers[0];
+      } else {
+        representative = members.find((m) => (m as HTMLInputElement).checked) ?? members[0];
+      }
+      if (representative && members.includes(representative)) radioTabStops.add(representative);
     }
   }
   const groupFiltered = radioTabStops.size === 0
@@ -149,11 +218,13 @@ export function useModalFocus(
     const layer = pushEscapeLayer();
     const focusable = () => (dialogRef.current ? tabbableIn(dialogRef.current) : []);
     const initial = initialFocusRef?.current;
-    const initialTarget = initial && dialogRef.current?.contains(initial) && isTabbable(initial)
-      ? initial
-      : undefined;
-    (initialTarget ?? focusable()[0])?.focus();
-    const onKey = (event: KeyboardEvent) => {
+    // The initial-focus path applies the same grouping/visibility rules as Tab
+    // navigation (a non-representative radio, for instance, is not a stop):
+    // only an element that survives `tabbableIn` may be the initial target.
+    const initialItems = focusable();
+    const initialTarget = initial && initialItems.includes(initial) ? initial : undefined;
+    (initialTarget ?? initialItems[0])?.focus();
+    const onKey = (event: KeyboardEvent, iframeElement?: HTMLIFrameElement) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {
         // An Escape that ends (or is swallowed by) an IME composition must not
@@ -172,6 +243,40 @@ export function useModalFocus(
       if (event.key !== 'Tab' || !dialogRef.current || !isTopEscapeLayer(layer)) return;
       const items = focusable();
       const dialog = dialogRef.current;
+      if (iframeElement) {
+        // Tab pressed INSIDE an embedded document: internal focusables keep
+        // their own tab order until the first/last one, where the trap takes
+        // over — moving to the item after/before the iframe (wrapping at the
+        // dialog edges) instead of letting focus escape the dialog.
+        if (items.length === 0) { event.preventDefault(); return; }
+        let innerItems: HTMLElement[] = [];
+        let innerActive: Element | null = null;
+        try {
+          const innerDoc = iframeElement.contentDocument;
+          innerActive = innerDoc?.activeElement ?? null;
+          if (innerDoc?.body) innerItems = tabbableIn(innerDoc.body as HTMLElement);
+        } catch { /* inaccessible: the focus-boundary guard below covers exits */ }
+        const atInnerBoundary = innerItems.length === 0
+          || !innerActive
+          || !innerItems.includes(innerActive as HTMLElement)
+          || (event.shiftKey ? innerItems[0] === innerActive : innerItems[innerItems.length - 1] === innerActive);
+        if (!atInnerBoundary) return; // default moves within the embedded document
+        event.preventDefault();
+        const frameIndex = items.indexOf(iframeElement);
+        let target: HTMLElement | undefined;
+        if (frameIndex >= 0) {
+          target = event.shiftKey
+            ? (items[frameIndex - 1] ?? items[items.length - 1])
+            : (items[frameIndex + 1] ?? items[0]);
+        } else {
+          target = event.shiftKey
+            ? items.find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING))
+            : items.find((item) => !!(iframeElement.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+          target ??= event.shiftKey ? items[items.length - 1] : items[0];
+        }
+        target?.focus();
+        return;
+      }
       const activeElement = document.activeElement as HTMLElement | null;
       // The focused button may have just become disabled, which drops focus to <body>: pull it back in.
       if (!dialog.contains(activeElement)) {
@@ -201,8 +306,82 @@ export function useModalFocus(
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     };
     document.addEventListener('keydown', onKey, true);
+    // Keydowns inside an embedded document never reach this document, so a
+    // focusable <iframe> in the dialog needs the same handler attached inside
+    // its document (Escape closes, Tab wraps at the boundary — see onKey).
+    // Same-origin documents are reachable; every navigation replaces the
+    // document, so re-attach on load and watch for later-inserted frames.
+    // RESIDUAL: a cross-origin frame's internal keydowns cannot be observed
+    // at all — for those, the focus-boundary guard below is the containment.
+    const iframeCleanups: Array<() => void> = [];
+    const attachedIframeDocs = new Set<Document>();
+    const inaccessibleIframes = new Set<HTMLIFrameElement>();
+    const attachIframeListeners = (iframe: HTMLIFrameElement) => {
+      let doc: Document | null = null;
+      try { doc = iframe.contentDocument; } catch { doc = null; }
+      if (!doc) { inaccessibleIframes.add(iframe); return; }
+      inaccessibleIframes.delete(iframe);
+      if (attachedIframeDocs.has(doc)) return;
+      attachedIframeDocs.add(doc);
+      const handler = (event: KeyboardEvent) => onKey(event, iframe);
+      doc.addEventListener('keydown', handler, true);
+      iframeCleanups.push(() => {
+        doc.removeEventListener('keydown', handler, true);
+        attachedIframeDocs.delete(doc);
+      });
+    };
+    const loadWatchedFrames = new Set<HTMLIFrameElement>();
+    const scanIframes = () => {
+      const root = dialogRef.current;
+      if (!root) return;
+      const frames = root instanceof HTMLIFrameElement
+        ? [root]
+        : [...root.querySelectorAll<HTMLIFrameElement>('iframe')];
+      for (const frame of frames) {
+        attachIframeListeners(frame);
+        if (loadWatchedFrames.has(frame)) continue;
+        loadWatchedFrames.add(frame);
+        const onLoad = () => attachIframeListeners(frame);
+        frame.addEventListener('load', onLoad);
+        iframeCleanups.push(() => frame.removeEventListener('load', onLoad));
+      }
+    };
+    scanIframes();
+    let iframeObserver: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined' && dialogRef.current) {
+      iframeObserver = new MutationObserver(() => scanIframes());
+      iframeObserver.observe(dialogRef.current, { childList: true, subtree: true });
+    }
+    // Focus-boundary guard for frames we cannot listen into: once focus has
+    // entered an inaccessible frame, a focusin landing OUTSIDE the dialog is
+    // an exit through the frame boundary — pull it back to the item after
+    // the frame instead of letting it escape the trap.
+    let enteredInaccessibleFrame: HTMLIFrameElement | null = null;
+    const onFocusInBoundary = (event: FocusEvent) => {
+      if (!isTopEscapeLayer(layer) || !dialogRef.current) return;
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (target instanceof HTMLIFrameElement && inaccessibleIframes.has(target)) {
+        enteredInaccessibleFrame = target;
+        return;
+      }
+      if (dialogRef.current.contains(target)) {
+        enteredInaccessibleFrame = null;
+        return;
+      }
+      if (!enteredInaccessibleFrame) return;
+      const frame = enteredInaccessibleFrame;
+      enteredInaccessibleFrame = null;
+      const items = focusable();
+      const at = items.indexOf(frame);
+      (items[at + 1] ?? items[0])?.focus();
+    };
+    document.addEventListener('focusin', onFocusInBoundary, true);
     return () => {
       document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('focusin', onFocusInBoundary, true);
+      iframeObserver?.disconnect();
+      for (const cleanup of iframeCleanups) cleanup();
       // A newer dialog is still open on top of this one: it owns focus, so restoring
       // the pre-dialog element here would steal focus out from under it.
       const newerOpen = hasNewerEscapeLayer(layer);

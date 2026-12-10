@@ -310,6 +310,10 @@ pub struct ModelFrame {
     /// Capture/view matrix alone (no projection): cull flipping keys to
     /// det(model) × det(view), excluding the projection.
     pub view: Mat4,
+    /// Group/capture premultiply folded into `mvp` (identity for a direct
+    /// scene draw): cull flipping also keys to det(capture) — see
+    /// `draw_inner`.
+    pub capture: Mat4,
     /// Layer `color * brightness` (rgb) and `alpha` (w).
     pub tint: Vec4,
     pub ambient: Vec3,
@@ -671,28 +675,23 @@ impl ModelResources {
                 if !needs_count && !needs_budget {
                     break;
                 }
-                // Last resort for the *count* bound only: when every other
-                // target was cleared this frame (or is exempt), evict the
-                // least-recently-used cleared target anyway — exceeding
-                // MAX_DEPTH_TARGETS unboundedly is worse. Its depth contents
-                // this frame are lost (a later draw of that key re-creates
-                // and re-clears it; the re-clear cost is acknowledged), but
-                // the count bound holds. Budget pressure alone never takes
-                // this path.
+                // Count-bound eviction never takes a target cleared this
+                // frame: its depth contents are live for the rest of the
+                // frame (evicting it would force a re-clear mid-frame and
+                // lose the depth other draws already wrote). When every
+                // other target was cleared this frame (or is exempt), stop
+                // evicting and exceed MAX_DEPTH_TARGETS temporarily — the
+                // count bound reasserts itself on a later allocation once
+                // this frame's cleared set is stale. Budget pressure below
+                // is unaffected (it already only evicts uncleared targets;
+                // if none remain the charge check skips the draw).
                 let exempt = |k: &(usize, u32, u32)| {
                     *k == (0, self.initial_depth_size.0, self.initial_depth_size.1) || *k == key
                 };
                 let at = cache
                     .order
                     .iter()
-                    .position(|k| !exempt(k) && !cache.cleared.contains(k))
-                    .or_else(|| {
-                        if needs_count {
-                            cache.order.iter().position(|k| !exempt(k))
-                        } else {
-                            None
-                        }
-                    });
+                    .position(|k| !exempt(k) && !cache.cleared.contains(k));
                 let Some(at) = at else {
                     break;
                 };
@@ -1019,6 +1018,15 @@ impl ModelResources {
     /// depth-testing against that size's cached depth buffer. This is the
     /// size-aware entry point; a single shared depth buffer for every colour
     /// view mismatches the attachment size whenever the view is not scene-sized.
+    ///
+    /// Deprecated: like [`Self::draw`], the depth cache is keyed by the view
+    /// *wrapper's* address here, which is not the texture's identity. The
+    /// scene renderer (the in-crate caller) routes through
+    /// [`Self::draw_sized_with_color_identity`] with a stable per-texture
+    /// identity; external callers must supply one there too.
+    #[deprecated(
+        note = "depth cache keyed by view-wrapper address; use draw_sized_with_color_identity with a stable per-texture identity"
+    )]
     pub fn draw_sized(
         &self,
         device: &wgpu::Device,
@@ -1159,13 +1167,16 @@ impl ModelResources {
             ],
         };
         queue.write_buffer(&model.uniform, 0, bytemuck::bytes_of(&uniforms));
-        // Mirroring is keyed to det(model) × det(capture/view), excluding
-        // the projection: the projection's upper-3×3 determinant sign (the
-        // RH z-flip, or a far/near swap) says nothing about framebuffer
-        // winding, while a mirrored model or a mirrored capture rotation
-        // flips every face. Draw with the matching front-face pipeline
-        // variant (created in `create_model_inner`).
-        let mirrored = model_is_mirrored(&frame.model) ^ model_is_mirrored(&frame.view);
+        // Mirroring is keyed to det(model) × det(view) × det(capture),
+        // excluding the projection: the projection's upper-3×3 determinant
+        // sign (the RH z-flip, or a far/near swap) says nothing about
+        // framebuffer winding, while a mirrored model, view, or group
+        // capture premultiply (folded into the MVP by the caller, carried
+        // here as `frame.capture`) flips every face. Draw with the matching
+        // front-face pipeline variant (created in `create_model_inner`).
+        let mirrored = model_is_mirrored(&frame.model)
+            ^ model_is_mirrored(&frame.view)
+            ^ model_is_mirrored(&frame.capture);
         let Some(pipeline) = self.pipelines.get(&Self::key_for(m, mirrored)) else {
             return;
         };

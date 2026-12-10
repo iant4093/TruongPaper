@@ -128,6 +128,7 @@ fn render(depth_test: bool) -> Option<([u8; 4], [u8; 4])> {
         mvp: vp * model,
         model,
         view: capture,
+        capture: Mat4::IDENTITY,
         tint,
         ambient: Vec3::ONE,
         light_dir: DEFAULT_LIGHT_DIR,

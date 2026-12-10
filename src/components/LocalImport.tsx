@@ -39,6 +39,11 @@ export const LocalImport: React.FC<{
   busyRef.current = busy;
   const root = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  // WebKit does not focus a button on mousedown, so pressing a menu item first
+  // blurs the previously focused control with relatedTarget null — before the
+  // click that picks. Record pointerdowns inside the menu so that blur is
+  // treated as internal instead of unmounting the menu under the press.
+  const menuPointerDownRef = useRef(false);
 
   const reportError = (message: string) => { if (onError) onError(message); else onStatus?.(message); };
   // Focus only once the trigger is enabled again (the busy render disables it),
@@ -63,18 +68,32 @@ export const LocalImport: React.FC<{
     const key = (event: KeyboardEvent) => {
       if (event.key === 'Escape') { event.stopPropagation(); setChoosing(false); triggerRef.current?.focus(); }
     };
+    const pointerDown = (event: Event) => {
+      const target = event.target;
+      menuPointerDownRef.current = !!(target instanceof Node && root.current?.querySelector('.menu-popover')?.contains(target));
+    };
+    const pointerUp = () => { window.setTimeout(() => { menuPointerDownRef.current = false; }, 0); };
     const focusOut = (event: FocusEvent) => {
       // Tabbing past the last item (or focus leaving the popover any other way) closes it,
       // so aria-expanded never reports an open menu that focus has already left.
+      // A null-relatedTarget blur caused by a pointerdown on a menu item is
+      // internal (WebKit menuitem press, see menuPointerDownRef): ignore it so
+      // the click still lands and picks instead of unmounting the menu first.
+      if (!event.relatedTarget && menuPointerDownRef.current) return;
       if (root.current && !(event.relatedTarget instanceof Node && root.current.contains(event.relatedTarget))) setChoosing(false);
     };
     document.addEventListener('pointerdown', away);
+    document.addEventListener('pointerdown', pointerDown, true);
+    document.addEventListener('pointerup', pointerUp, true);
     document.addEventListener('keydown', key, true);
     document.addEventListener('focusout', focusOut);
     return () => {
       document.removeEventListener('pointerdown', away);
+      document.removeEventListener('pointerdown', pointerDown, true);
+      document.removeEventListener('pointerup', pointerUp, true);
       document.removeEventListener('keydown', key, true);
       document.removeEventListener('focusout', focusOut);
+      menuPointerDownRef.current = false;
     };
   }, [choosing]);
 

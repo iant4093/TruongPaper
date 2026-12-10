@@ -164,8 +164,14 @@ export const TrayApp: React.FC = () => {
       // Dismiss only the error instance captured at retry start: a fresh error
       // landing during the retry must survive this settle.
       .then(() => { if (useAppStore.getState().wallpaperErrors[monitorId] === failureAtStart) dismissWallpaperError(monitorId); })
-      .catch((error) => {
-        if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+      .catch(async (error) => {
+        // Like the Next path: the retry may have landed with only its
+        // follow-up refresh failing. Re-read live state once; if the error
+        // instance captured at retry start is gone (landed/cleared), the
+        // retry worked — no error over a successful retry.
+        try { await refreshLive(); } catch { /* fall through to the live check */ }
+        const landed = useAppStore.getState().wallpaperErrors[monitorId] === undefined;
+        if (!landed && seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
       })
       .finally(() => setRetryingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
@@ -284,7 +290,18 @@ export const TrayApp: React.FC = () => {
     setSwitchingMonitorIds((set) => new Set(set).add(monitorId));
     try { await blacklistAndSkipPhoto(photoId); }
     catch (error) {
-      if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+      // Like the Next path: the blacklist/skip may have landed with only its
+      // follow-up refresh failing. Re-read live state once; if this display's
+      // photo has moved on from the hidden one, the skip worked — no error
+      // over a successful hide.
+      try { await refreshLive(); } catch { /* fall through to the live check */ }
+      const fresh = useAppStore.getState();
+      const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
+      const freshPhotoId = freshMonitor
+        ? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null
+        : null;
+      const advanced = !!freshMonitor && freshPhotoId !== photoId;
+      if (!advanced && seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
     } finally {
       setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
     }

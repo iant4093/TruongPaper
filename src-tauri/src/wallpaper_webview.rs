@@ -707,6 +707,11 @@ struct WebWindow {
     /// load. A load finishing bumps `load_generation`, which stale-matches
     /// this marker and re-arms the bridge retry if the load failed.
     home_queued_generation: Option<u64>,
+    /// When the queued home navigation for `home_queued_generation` was
+    /// dispatched: a load that hangs or fails without a finish past the
+    /// grace period is re-navigated by the bridge instead of trusting the
+    /// in-flight marker forever.
+    home_queued_at: Option<Instant>,
     /// Load scripts of the *latest* spec applied to this window (updated on
     /// every reuse): a recovery reload's load handler delivers these, not
     /// the scripts captured when the window was built.
@@ -845,6 +850,7 @@ fn mark_not_loaded(label: &str) {
         // home for it instead of stranding it logged-only.
         w.awaiting_home = true;
         w.home_queued_generation = None;
+        w.home_queued_at = None;
     }
     wake_bridge();
 }
@@ -855,6 +861,7 @@ fn mark_not_loaded(label: &str) {
 fn mark_home_queued(label: &str) {
     if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
         w.home_queued_generation = Some(w.load_generation);
+        w.home_queued_at = Some(Instant::now());
     }
 }
 
@@ -999,13 +1006,26 @@ pub async fn show(
                 "reused wallpaper window {label}: load scripts could not be delivered; \
                  marking it not loaded and reloading home"
             );
+            // Recovery already in flight for this generation (a home
+            // navigation queued and not yet finished): do not reset or
+            // restart it. The load handler delivers this spec's scripts
+            // (stored on the entry above) when that load finishes, and
+            // the bridge's grace-period retry re-arms it if it hangs.
+            let recovery_in_flight = WINDOWS
+                .lock()
+                .values()
+                .find(|w| w.label == label && w.load_generation == reuse_generation)
+                .is_some_and(|w| w.home_queued_generation == Some(reuse_generation));
+            if recovery_in_flight {
+                return Ok(());
+            }
             // Generation-gated reset: a fresh load completing during the
             // evals above bumped the generation and is already being handled
             // by the load handler (which delivers this spec's scripts from
             // the entry updated above) — resetting/navigating here would
             // clobber that fresh page. Only the still-current generation is
             // ours to reset and reload.
-            let reset_applied = if let Some(w) = WINDOWS
+            let queued_generation = if let Some(w) = WINDOWS
                 .lock()
                 .values_mut()
                 .find(|w| w.label == label && w.load_generation == reuse_generation)
@@ -1018,23 +1038,30 @@ pub async fn show(
                 w.load_generation = w.load_generation.wrapping_add(1);
                 // The reload queued below owes the bridge a home load: flag
                 // it (cleared by the load handler on load-finish) so a failed
-                // recovery load is retried home instead of stranded.
+                // recovery load is retried home instead of stranded. The
+                // in-flight marker is recorded only after the navigation
+                // below actually succeeds — setting it here stranded the
+                // window when the navigate failed (bridge retry skipped
+                // the marked generation forever).
                 w.awaiting_home = true;
-                w.home_queued_generation = Some(w.load_generation);
-                true
+                w.home_queued_generation = None;
+                w.home_queued_at = None;
+                Some(w.load_generation)
             } else {
-                false
+                None
             };
-            if !reset_applied {
+            let Some(queued_generation) = queued_generation else {
                 return Ok(());
-            }
+            };
             wake_bridge();
             match app.get_webview_window(&label) {
                 Some(window) => {
                     if let Err(err) = window.navigate(url.clone()) {
-                        // No reload is coming to recover this window: surface the
-                        // failure to the caller (the window stays visibly not-loaded
-                        // above) instead of reporting a successful show.
+                        // No reload is coming to recover this window: leave
+                        // the in-flight marker clear so the bridge retries
+                        // home, and surface the failure to the caller (the
+                        // window stays visibly not-loaded above) instead of
+                        // reporting a successful show.
                         tracing::warn!("returning {label} to its wallpaper page: {err}");
                         return Err(format!("could not reload wallpaper window {label}: {err}"));
                     }
@@ -1047,6 +1074,16 @@ pub async fn show(
                         "wallpaper window {label} is no longer available (not loaded)"
                     ));
                 }
+            }
+            // Navigation queued: only now record the in-flight generation
+            // (still current — a load starting meanwhile bumps it).
+            if let Some(w) = WINDOWS
+                .lock()
+                .values_mut()
+                .find(|w| w.label == label && w.load_generation == queued_generation)
+            {
+                w.home_queued_generation = Some(queued_generation);
+                w.home_queued_at = Some(Instant::now());
             }
             return Ok(());
         }
@@ -1121,6 +1158,23 @@ pub async fn show(
         .position(lx, ly)
         .inner_size(lw, lh)
         .on_page_load(move |window, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Started {
+                // Any load start bumps the generation: snapshots recorded
+                // against the dying page must not land on the new one, and
+                // a home navigation queued for the old generation is
+                // superseded by this load actually starting — re-arm its
+                // in-flight marker (with a fresh grace timestamp) only
+                // when a home load is still owed, so a load that now hangs
+                // without Finished still gets the bridge's timed retry.
+                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                    w.load_generation = w.load_generation.wrapping_add(1);
+                    if w.awaiting_home {
+                        w.home_queued_generation = Some(w.load_generation);
+                        w.home_queued_at = Some(Instant::now());
+                    }
+                }
+                return;
+            }
             if payload.event() != tauri::webview::PageLoadEvent::Finished {
                 return;
             }
@@ -1271,6 +1325,7 @@ pub async fn show(
                 w.revealed = false;
                 w.awaiting_home = false;
                 w.home_queued_generation = None;
+                w.home_queued_at = None;
                 // The bridge re-sends the pause and audio state for the fresh page.
                 w.paused_sent = None;
                 w.audio_sent = None;
@@ -1492,6 +1547,7 @@ pub async fn show(
             revealed: false,
             awaiting_home: false,
             home_queued_generation: None,
+            home_queued_at: None,
             on_load_scripts: spec.on_load_scripts.clone(),
             preview_ready_at,
             paused_sent: None,
@@ -1923,11 +1979,30 @@ fn labels_for(wallpaper_id: &str, kind: WebviewKind) -> Vec<String> {
 }
 
 /// Runs `js` in every Web (`kind = Web`) or Video window showing `wallpaper_id`.
+///
+/// The script is also recorded on each window's stored load scripts
+/// *before* the eval: property forwards are the only callers, and a
+/// recovery reload's load handler replays the stored scripts — without
+/// recording, it re-ran the build-time property snapshot and lost every
+/// forward since. (Reuse writes the latest spec's scripts first the same
+/// way, in `show`.) Identical consecutive scripts are not duplicated.
 pub fn eval_for_wallpaper(wallpaper_id: &str, kind: WebviewKind, js: &str) {
     let Some(app) = APP.get() else {
         return;
     };
-    for label in labels_for(wallpaper_id, kind) {
+    let labels = labels_for(wallpaper_id, kind);
+    {
+        let mut windows = WINDOWS.lock();
+        for w in windows
+            .values_mut()
+            .filter(|w| w.wallpaper_id == wallpaper_id && w.kind == kind)
+        {
+            if w.on_load_scripts.last().is_none_or(|last| last != js) {
+                w.on_load_scripts.push(js.to_string());
+            }
+        }
+    }
+    for label in labels {
         eval(app, &label, js);
     }
 }
@@ -2042,18 +2117,25 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             // `mark_not_loaded` / a reuse-failure reload): without this they
             // stay `!loaded` forever, since every other bridge dispatch
             // filters loaded windows out. A home navigation already in flight
-            // for the current generation (`home_queued_generation`) is never
-            // restarted; `awaiting_home` itself clears only when a load
-            // finishes (the load handler), not when a navigation merely
-            // queues — a failed attempt dirties the next pass for a retry.
+            // for the current generation (`home_queued_generation`) is not
+            // restarted within the grace period — but a load that hangs or
+            // fails without Finished past that grace is re-navigated here
+            // (its queued generation re-arms on every Started dispatch, so
+            // the in-flight marker alone can never strand it). `awaiting_home`
+            // itself clears only when a load finishes (the load handler),
+            // not when a navigation merely queues — a failed attempt
+            // dirties the next pass for a retry.
             {
+                const HOME_LOAD_GRACE: Duration = Duration::from_secs(10);
                 let stranded: Vec<(String, String, String, u64)> = WINDOWS
                     .lock()
                     .iter()
                     .filter(|(_, w)| {
                         w.awaiting_home
                             && !w.loaded
-                            && w.home_queued_generation != Some(w.load_generation)
+                            && (w.home_queued_generation != Some(w.load_generation)
+                                || w.home_queued_at
+                                    .is_some_and(|at| at.elapsed() >= HOME_LOAD_GRACE))
                     })
                     .map(|(_, w)| {
                         (
@@ -2095,6 +2177,7 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                                 && w.load_generation == generation
                         }) {
                             w.home_queued_generation = Some(generation);
+                            w.home_queued_at = Some(Instant::now());
                         }
                     } else {
                         dispatch_dirty = true;
@@ -2702,6 +2785,7 @@ mod tests {
             revealed: false,
             awaiting_home: false,
             home_queued_generation: None,
+            home_queued_at: None,
             on_load_scripts: vec![],
             preview_ready_at: Instant::now(),
             paused_sent: None,

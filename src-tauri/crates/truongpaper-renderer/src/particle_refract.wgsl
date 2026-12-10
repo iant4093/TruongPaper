@@ -62,5 +62,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let off = refract_offset(nw, rp.amount.x, strength);
     let pix = clamp(in.position.xy + off * dims, vec2<f32>(0.0), dims - vec2<f32>(1.0));
     let scene = textureLoad(scene_backdrop, vec2<i32>(pix), 0);
-    return vec4<f32>(scene.rgb, strength);
+    // Sanitise the backdrop: a non-finite HDR pixel (inf/NaN in the
+    // half-float scene copy) must not pass through as the refracted
+    // colour — clamp to the f16 range, NaN components to 0 (clamp alone
+    // propagates NaN, hence the select).
+    let rgb_clamped = clamp(scene.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let rgb = select(vec3<f32>(0.0), rgb_clamped, rgb_clamped == rgb_clamped);
+    return vec4<f32>(rgb, strength);
 }

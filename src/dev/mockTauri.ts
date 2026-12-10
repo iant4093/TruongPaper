@@ -599,6 +599,21 @@ export function createMockBackend(
     }
   };
 
+  /** Backend `show_photos_on_empty_displays` parity: after a successful refill,
+   *  displays left with an empty Photo{None} runtime (Photos-API or playlist
+   *  source, no active wallpaper, no current photo) draw a photo now instead
+   *  of sitting empty until their next rotation. Pinned/workshop/none displays
+   *  and displays showing a wallpaper are never touched. */
+  const drawOnEmptyPhotoDisplays = () => {
+    for (const monitor of monitors) {
+      const isEmptyPhotoDisplay = (monitor.activeSource.kind === 'photo_api' || monitor.activeSource.kind === 'playlist')
+        && monitor.activeWallpaperId === null
+        && (currentByMonitor[monitor.monitorId] ?? null) === null;
+      if (!isEmptyPhotoDisplay) continue;
+      try { rotate(monitor.monitorId, true); } catch { /* still no photo to draw */ }
+    }
+  };
+
   /** Scheduled filtered refill shared by `photo_trigger_refill` and `photo_retry_now`
    *  (backend both refill the active filter, retry also clears the backoff). */
   const scheduleActiveFilterRefill = () => {
@@ -608,19 +623,44 @@ export function createMockBackend(
       refillQueue(activePhotoFilterOverrides, matchesActivePhotoFilter);
       isRefilling = false;
       emitEvent('photo-queue://updated', photoStatus());
+      drawOnEmptyPhotoDisplays();
     }, 600);
     return null;
   };
 
   /** The backend awaits `photo_trigger_refill` inside toggle/set-filter/reset-history,
    *  so the refill has landed (and status been emitted) by the time those commands
-   *  return — run it inline here rather than scheduling it. */
+   *  return — run it inline here rather than scheduling it. Like the backend
+   *  `trigger_refill`: with orientation skipping on, loop the orientations
+   *  present among the live displays (landscape first, portrait second; no
+   *  displays = landscape only) and top EACH orientation's unused count to
+   *  the target of 5 — not one shared pool. With skipping off it is one
+   *  unoriented pass. (The scheduled refill keeps its shared-pool shape.) */
   const runAwaitedActiveFilterRefill = () => {
     isRefilling = true;
     emitEvent('photo-queue://updated', photoStatus());
-    refillQueue(activePhotoFilterOverrides, matchesActivePhotoFilter);
+    if (!settings.skipMismatchedOrientation) {
+      refillQueue(activePhotoFilterOverrides, matchesActivePhotoFilter);
+    } else {
+      const present = new Set(monitors.map((m) => (m.height > m.width ? 'portrait' : 'landscape')));
+      const orientations = (['landscape', 'portrait'] as const)
+        .filter((o) => present.has(o) || (monitors.length === 0 && o === 'landscape'));
+      for (const orientation of orientations) {
+        const portrait = orientation === 'portrait';
+        const matchesOrientation = (photo: PhotoItem): boolean =>
+          matchesActivePhotoFilter(photo)
+          && (photo.width !== null && photo.height !== null && photo.height > photo.width ? 'portrait' : 'landscape') === orientation;
+        const overridesForOrientation = (): Partial<PhotoItem> | null => {
+          const base = activePhotoFilterOverrides();
+          if (!base) return null;
+          return { ...base, width: portrait ? 4000 : 6000, height: portrait ? 6000 : 4000 };
+        };
+        refillQueue(overridesForOrientation, matchesOrientation);
+      }
+    }
     isRefilling = false;
     emitEvent('photo-queue://updated', photoStatus());
+    drawOnEmptyPhotoDisplays();
   };
 
   const rotate = (monitorId: string, fromPlaylistAdvance = false): PhotoItem => {
@@ -717,6 +757,7 @@ export function createMockBackend(
     recordShownInHistory(shown);
     const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? { kind: 'photo_api' };
     emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
+    emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
     // Background refill once the *filtered* unused queue drops to <= 2
     // (backend `needs_deck_refill` threshold, keyed on the active filter's
     // unused count, not the raw queue length): top up filtered to 5.
@@ -784,9 +825,14 @@ export function createMockBackend(
   // exact steamcommunity hosts, filedetails paths, 6–12 digit ids only — no digit
   // run plucked from an unrelated host or a 13-digit number.
   const parseWorkshopId = (urlOrId: unknown): string => {
-    const raw = String(urlOrId ?? '');
-    const id = parseSteamWorkshopId(raw);
-    if (!id) throw new Error(`Not a Steam Workshop URL or ID: ${raw}`);
+    // Serde parity: the Rust argument is a `String`, so a numeric/array/other
+    // non-string value fails deserialization instead of being String()-coerced
+    // into a parseable id.
+    if (typeof urlOrId !== 'string') {
+      throw new Error(`Not a Steam Workshop URL or ID: ${String(urlOrId ?? '')}`);
+    }
+    const id = parseSteamWorkshopId(urlOrId);
+    if (!id) throw new Error(`Not a Steam Workshop URL or ID: ${urlOrId}`);
     return id;
   };
 
@@ -858,8 +904,8 @@ export function createMockBackend(
       return current;
     }
     try {
+      // `rotate` already emits changed + loaded for the drawn photo.
       const shown = rotate(monitorId, true);
-      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       return shown;
     } catch {
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
@@ -998,7 +1044,10 @@ export function createMockBackend(
       s.rotationIntervalSeconds = Math.min(24 * 3600, Math.max(5 * 60, s.rotationIntervalSeconds));
     }
     s.maxPhotoCacheBytes = Math.min(10 * 1024 * MB, Math.max(100 * MB, s.maxPhotoCacheBytes));
+    // f32 semantics: a finite JS number beyond f32::MAX is a non-finite f32
+    // in Rust, so the clamp falls back to the 1.2 default instead of clamping.
     s.transitionDurationSeconds = Number.isFinite(s.transitionDurationSeconds)
+      && Math.abs(s.transitionDurationSeconds) <= 3.4028234663852886e38
       ? Math.min(3, Math.max(0.3, s.transitionDurationSeconds)) : 1.2;
     if (!['fill', 'fit_blur', 'fit_black', 'stretch'].includes(s.defaultFitMode)) s.defaultFitMode = 'fill';
     // Legacy spellings canonicalize (backend `sanitize_settings`): they are
@@ -1009,8 +1058,10 @@ export function createMockBackend(
       s.transitionType = 'liquid_glass';
     }
     if (s.fpsCap !== 'display_native' && ![30, 60, 120].includes(s.fpsCap)) s.fpsCap = 60;
-    s.nextHotkey = rustTrim(s.nextHotkey).slice(0, 64);
-    s.pauseHotkey = rustTrim(s.pauseHotkey).slice(0, 64);
+    // Backend `sanitize_settings` (state.rs): `trim().chars().take(64)` —
+    // code points, not UTF-16 units, so an astral character counts once.
+    s.nextHotkey = [...rustTrim(s.nextHotkey)].slice(0, 64).join('');
+    s.pauseHotkey = [...rustTrim(s.pauseHotkey)].slice(0, 64).join('');
     if (!['low', 'medium', 'high', 'ultra'].includes(s.qualityPreset)) s.qualityPreset = 'high';
     // Legacy "continue" canonicalizes to continue_playing (backend sanitize_settings).
     if ((s.batteryPolicy as string) === 'continue') {
@@ -1045,11 +1096,12 @@ export function createMockBackend(
     }
     if (s.photoCaptionByMonitor) {
       // Mirror backend sanitize + the capped deserializer: drop empty/Rust-
-      // whitespace-only, overlong (>256 chars) or control-character (C0/C1,
-      // U+0000–U+009F, Rust `char::is_control`) monitor ids, keep at most 64
-      // entries, and default missing caption parts to false.
+      // whitespace-only, overlong (>256 chars) or control-character (C0/C1:
+      // U+0000–U+001F and U+007F–U+009F only, Rust `char::is_control`)
+      // monitor ids, keep at most 64 entries, and default missing caption
+      // parts to false.
       const entries = Object.entries(s.photoCaptionByMonitor)
-        .filter(([k]) => rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u009f]/.test(k))
+        .filter(([k]) => rustTrim(k).length > 0 && [...k].length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(k))
         .slice(0, 64)
         .map(([k, parts]): [string, typeof parts] => [k, {
           time: parts?.time === true,
@@ -1082,6 +1134,10 @@ export function createMockBackend(
       if (typeof value !== 'number' || !Number.isFinite(value)) {
         throw new Error(`Invalid adjustments: ${key} must be a number`);
       }
+      // A finite JS number beyond f32::MAX deserializes as a non-finite f32 in
+      // Rust, so `sanitized()` resets it to the per-field default instead of
+      // clamping it to the bound.
+      if (Math.abs(value) > 3.4028234663852886e38) return fallback;
       return value;
     };
     const clampOr = (value: number, min: number, max: number): number =>
@@ -1217,6 +1273,20 @@ export function createMockBackend(
         throw new Error(`Monitor '${monitorId}' is not connected`);
       }
       if (!photo) throw new Error('This favorite is no longer available on disk');
+      // Pinned-target check (backend `photo_apply_favorite`): a target showing
+      // its own Web/Video/Application runtime draws that per-display runtime
+      // whatever the routed source would show, so the favorite must be refused
+      // instead of clobbering the pinned wallpaper. Checked after the favorite
+      // lookup, before any source commit/mutation.
+      const targetMonitor = monitors.find((m) => m.monitorId === monitorId);
+      const pinnedWallpaperId = targetMonitor?.activeWallpaperId
+        ?? (targetMonitor?.activeSource.kind === 'workshop' ? targetMonitor.activeSource.wallpaperId : null);
+      const pinnedType = pinnedWallpaperId
+        ? wallpapers.find((w) => w.wallpaperId === pinnedWallpaperId)?.type
+        : undefined;
+      if (pinnedType === 'web' || pinnedType === 'video' || pinnedType === 'application') {
+        throw new Error(`Display ${monitorId} is showing a Web, video or application wallpaper; switch it to Photos before applying a favorite`);
+      }
       // A photo another display is already showing must not be silently stolen by
       // this apply (backend re-checks the assignment inside its transaction).
       const showingElsewhere = Object.entries(currentByMonitor)
@@ -1237,6 +1307,7 @@ export function createMockBackend(
       // Shown first, recorded second (history rule): a successful apply enters history.
       recordShownInHistory(shown);
       emitEvent('wallpaper://changed', { monitorId, source, currentItem: shown, transitionUsed: settings.transitionType });
+      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
@@ -1386,14 +1457,41 @@ export function createMockBackend(
 
     // --- Steam Workshop & Wallpaper Engine ---
     steam_browse_workshop: (args) => {
-      const query = (args.query ?? {}) as Partial<WorkshopBrowseQuery>;
-      const page = query.page ?? 1;
+      // Mirror the backend `browse_url` validation (and the serde defaults for
+      // missing fields): bogus page/sort/days or overlong/control search/tags
+      // reject instead of returning a page.
+      if (!args.query || typeof args.query !== 'object' || Array.isArray(args.query)) {
+        throw new Error('Workshop browse query must be an object');
+      }
+      const query = args.query as Partial<WorkshopBrowseQuery>;
+      const hasControl = (value: string) => /[\u0000-\u001f\u007f-\u009f]/.test(value);
+      const page = query.page === undefined ? 1 : query.page;
+      if (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || page > 1000) {
+        throw new Error('Workshop page must be between 1 and 1000');
+      }
+      const sort = query.sort === undefined ? 'trending' : query.sort;
+      if (!['trending', 'most_subscribed', 'newest', 'top_rated'].includes(sort as string)) {
+        throw new Error(`Unknown Workshop sort: ${String(sort)}`);
+      }
+      const days = query.days === undefined ? 7 : query.days;
+      if (![7, 30, 90, 365, -1].includes(days as number)) {
+        throw new Error('Invalid trending period');
+      }
+      const search = query.search === undefined ? '' : query.search;
+      if (typeof search !== 'string' || [...search].length > 200 || hasControl(search)) {
+        throw new Error('Search is too long or contains control characters');
+      }
+      const tags = query.tags === undefined ? [] : query.tags;
+      if (!Array.isArray(tags) || tags.length > 16
+        || tags.some((tag) => typeof tag !== 'string' || !tag || [...tag].length > 80 || hasControl(tag))) {
+        throw new Error('Invalid Workshop filters');
+      }
       const samples = [
         { ...previewFor('3800000001'), title: 'Quiet mountain lake', tags: ['Scene', 'Nature', 'Wallpaper'], author: 'Landscape Studio', subscribers: 14250, rating: 5 },
         { ...previewFor('3800000002'), title: 'City after dark', tags: ['Video', 'City', 'Wallpaper'], author: 'Nightfall', subscribers: 9600, rating: 4 },
         { ...previewFor('3800000003'), title: 'Minimal orbit', tags: ['Web', 'Abstract', 'Wallpaper'], author: 'Orbit', subscribers: 4100, rating: 4 },
       ];
-      const items = samples.filter((item) => (!query.search || item.title.toLowerCase().includes(query.search.toLowerCase())) && (query.tags ?? []).every((t) => item.tags.includes(t)));
+      const items = samples.filter((item) => (!search || item.title.toLowerCase().includes(search.toLowerCase())) && tags.every((t) => item.tags.includes(t)));
       return { items: page === 1 ? items : [...items].reverse(), page, totalPages: items.length ? 3 : 1, totalItems: items.length * 3,
         tagGroups: [{name: 'Type', tags: ['Scene','Video','Web','Application'].map((tag) => ({tag, label: tag}))}, {name:'Genre', tags:['Nature','City','Abstract'].map((tag) => ({tag,label:tag}))}, {name:'Resolution', tags:[{tag:'1920 x 1080',label:'1920 x 1080'}]}, {name:'Miscellaneous', tags:[{tag:'Audio responsive',label:'Audio responsive'}]}, {name:'Age Rating', tags:[{tag:'Everyone',label:'Everyone'}]}] };
     },
@@ -1728,8 +1826,7 @@ export function createMockBackend(
       // of leaving the display empty / mismatched.
       if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentByMonitor[monitorId] ?? null, monitorId)) {
         try {
-          rotate(monitorId, true);
-          emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+          rotate(monitorId, true); // emits changed + loaded itself
           return null;
         } catch { /* no photo available yet: fall through to the empty change */ }
       }
@@ -1738,12 +1835,34 @@ export function createMockBackend(
       emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
       return null;
     },
-    wallpaper_set_lock_screen: () => null,
+    wallpaper_set_lock_screen: (args) => {
+      // Mirror the backend command: `monitor_id: String` (serde type first),
+      // `validate_monitor_id` (Rust-trim non-blank, ≤256 bytes), the display
+      // must be live, and it must have a still preview to publish.
+      if (typeof args.monitorId !== 'string') throw new Error('Invalid monitor id');
+      const monitorId = args.monitorId;
+      if (!rustTrim(monitorId) || new TextEncoder().encode(monitorId).length > 256) {
+        throw new Error('Invalid monitor id');
+      }
+      const monitor = monitors.find((m) => m.monitorId === monitorId);
+      if (!monitor) throw new Error(`Monitor '${monitorId}' is not connected`);
+      const activeWallpaper = monitor.activeWallpaperId
+        ? wallpapers.find((w) => w.wallpaperId === monitor.activeWallpaperId)
+        : undefined;
+      const stillPath = activeWallpaper
+        ? activeWallpaper.previewPath || null
+        : (currentByMonitor[monitorId]?.filePath || null);
+      if (!stillPath) throw new Error('This wallpaper has no preview image to use as a still');
+      return null;
+    },
     monitor_update_property: (args) => {
       // Backend `validate_property_update`: Rust-trimmed key of 1-128 chars, and a
       // bounded scalar value only (string ≤4096 chars, finite number within f32
       // range, or boolean) — validated before the wallpaper lookup, stored trimmed.
-      const key = rustTrim(typeof args.propKey === 'string' ? args.propKey : String(args.propKey ?? ''));
+      // Serde parity: `prop_key: String` — a non-string key rejects instead of
+      // being String()-coerced into a valid trimmed key.
+      if (typeof args.propKey !== 'string') throw new Error('Property key must be 1-128 characters');
+      const key = rustTrim(args.propKey);
       if (!key || [...key].length > 128) throw new Error('Property key must be 1-128 characters');
       const value = args.propValue;
       const valueOk = typeof value === 'boolean'
@@ -1962,7 +2081,9 @@ export function createMockBackend(
         const duration = rawTransition.durationSeconds;
         transition = {
           type: (types.includes(mappedType) ? mappedType : 'liquid_glass') as TransitionType,
-          durationSeconds: Number.isFinite(duration) ? Math.min(3, Math.max(0.3, duration)) : 1.2,
+          // f32 semantics: beyond f32::MAX reads as non-finite -> 1.2, not clamped.
+          durationSeconds: Number.isFinite(duration) && Math.abs(duration) <= 3.4028234663852886e38
+            ? Math.min(3, Math.max(0.3, duration)) : 1.2,
         };
       }
       const playlist: Playlist = {
@@ -2132,9 +2253,20 @@ export function createMockBackend(
       for (const monitorId of affectedMonitorIds) drawPhotoForMonitor(monitorId);
       return null;
     },
-    backup_export: (args) => {
+    backup_export: (args): BackupImportSummary => {
       if (!rustTrim(String(args.path ?? ''))) throw new Error('Choose where to save the backup.');
-      return null;
+      // Backend `backup_export` returns the summary of what was written:
+      // settings included, no hotkeys skipped, and the playlist / wallpaper-
+      // favorite / library counts from the exported backup.
+      return {
+        settings: true,
+        hotkeysSkipped: false,
+        refreshFailures: [],
+        playlists: playlists.length,
+        favorites: wallpapers.filter((w) => w.isFavorite).length,
+        wallpapers: wallpapers.length,
+        missingWorkshopIds: [],
+      };
     },
     backup_import: (args): BackupImportSummary => {
       if (!rustTrim(String(args.path ?? ''))) throw new Error('Choose a backup file.');

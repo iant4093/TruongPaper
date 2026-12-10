@@ -517,93 +517,6 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // tag still open at `at`: scanning backwards for `<script` (not merely the last
     // `<`, which may sit inside a quoted attribute value) and requiring no unquoted
     // `>` between the tag open and the marker.
-    let find_script_tag_start = |at: usize| -> Option<usize> {
-        let mut search_end = at;
-        loop {
-            let rel = lower[..search_end].rfind("<script")?;
-            let boundary_ok = matches!(
-                lower_bytes.get(rel + 7),
-                Some(&b) if b.is_ascii_whitespace() || b == b'/' || b == b'>'
-            );
-            if boundary_ok {
-                // The candidate must be a real tag open, not a `<script`
-                // fragment inside a preceding tag's attribute (quoted or
-                // otherwise): scan the nearest preceding tag-like `<…` with
-                // the attribute scanner — if that tag is still open at the
-                // candidate, the candidate is attribute text inside it.
-                let inside_preceding_tag = {
-                    let mut bad = false;
-                    let mut p_search = rel;
-                    while p_search > 0 {
-                        let Some(p) = lower[..p_search].rfind('<') else {
-                            break;
-                        };
-                        let next = lower_bytes.get(p + 1).copied();
-                        let tag_like = next.is_some_and(|b| b.is_ascii_alphabetic())
-                            || (next == Some(b'/')
-                                && lower_bytes
-                                    .get(p + 2)
-                                    .is_some_and(|b| b.is_ascii_alphabetic()));
-                        if tag_like {
-                            let mut sc = TagAttrScanner::default();
-                            let mut q = p + 1;
-                            if lower_bytes.get(q) == Some(&b'/') {
-                                q += 1;
-                            }
-                            while q < rel
-                                && !lower_bytes[q].is_ascii_whitespace()
-                                && lower_bytes[q] != b'/'
-                                && lower_bytes[q] != b'>'
-                            {
-                                q += 1;
-                            }
-                            let mut ended = false;
-                            for &b in &lower_bytes[q..rel] {
-                                if sc.feed(b) {
-                                    ended = true;
-                                    break;
-                                }
-                            }
-                            bad = !ended;
-                            break;
-                        }
-                        if p == 0 {
-                            break;
-                        }
-                        p_search = p;
-                    }
-                    bad
-                };
-                if inside_preceding_tag {
-                    if rel == 0 {
-                        return None;
-                    }
-                    search_end = rel;
-                    continue;
-                }
-                // Attribute state machine: a quote only opens a quoted value
-                // where a value is expected (after `=` in name state); quotes and
-                // `=` inside unquoted values or names are ordinary bytes and must
-                // not hide the tag's real `>`, and `>` ends the tag even right
-                // after `=`.
-                let mut scanner = TagAttrScanner::default();
-                let mut closed = false;
-                for &b in &lower_bytes[rel + 7..at] {
-                    if scanner.feed(b) {
-                        closed = true;
-                        break;
-                    }
-                }
-                if !closed {
-                    return Some(rel);
-                }
-            }
-            if rel == 0 {
-                return None;
-            }
-            search_end = rel;
-        }
-    };
     // Forward context scan to the marker: track comment / tag / quoted-attribute /
     // script-rawtext state from the document start, so a decoy marker inside an
     // HTML comment (`<!-- <script id="valve-ssr-data"> -->`), a quoted attribute
@@ -1236,7 +1149,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // becomes the current node until its end tag.
                         foreign_html_open.push(tag_name.clone());
                     }
-                    if !tag_closing && !was_foreign && tag_name == "frameset" {
+                    // Current-node check: a special HTML element opened
+                    // inside foreign content (`foreign_html_open`) IS the
+                    // current node, so HTML-namespace tokens handled here
+                    // (frameset/plaintext below) apply even though the
+                    // foreign stack still holds the svg/math ancestor —
+                    // the stack alone must not gate them (stale-stack bug).
+                    let current_is_html = !was_foreign || !foreign_html_open.is_empty();
+                    if !tag_closing && current_is_html && tag_name == "frameset" {
                         // Bounded frameset-context latch (see the variable
                         // declaration): script tags from here on are ignored
                         // tokens, in frameset and in after-frameset alike.
@@ -1256,7 +1176,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         template_in_bogus_comment = false;
                         template_script_escape = 0;
                     } else if !tag_closing
-                        && !was_foreign
+                        && current_is_html
                         && !frameset_context
                         && tag_name == "plaintext"
                     {
@@ -1461,18 +1381,15 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
             }
             scanner.id_count
         };
+        // Forward scanner is PRIMARY and sole authority for the tag start:
+        // the legacy backward-search fallback
+        // could treat a `<script` fragment inside a quoted attribute value
+        // (e.g. the mismatched-quote decoy whose unterminated value
+        // swallowed a spelling of the opener) as the marker's real tag
+        // start. Per the tokenizer, that fragment is attribute text inside
+        // the forward-tracked tag, never an opener — so no backward
+        // candidate is consulted here at all.
         count_ids_before(tag_start) == 0
-            || find_script_tag_start(at).is_some_and(|alt| {
-                // Legacy merged-tag fallback (mismatched-quote decoy above):
-                // the forward scanner's tag start is the decoy tag whose
-                // unterminated quoted value swallowed the real opener, so
-                // its earlier `id` counts against the real marker. The
-                // backward search's nearest `<script` is the real opener
-                // in that shape; it is only consulted when the forward
-                // (comment/rawtext-aware) start fails this check, and the
-                // marker itself has already passed the forward scan.
-                alt != tag_start && count_ids_before(alt) == 0
-            })
     };
     // Candidate positions come from the lowercased copy (tag/attribute NAMES are
     // case-insensitive), but the id VALUE match is case-sensitive: only the exact
@@ -1487,8 +1404,11 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // Scan from the tag's `<` (not from inside the id value) with the attribute
     // state machine, so the start tag's real `>` is found even when a quoted
     // value contains one (and a `>` right after `=` still ends the tag).
-    let tag_start = marker_context_ok(marker)
-        .unwrap_or_else(|| find_script_tag_start(marker).unwrap_or(marker));
+    // The accepted marker always carries its forward-scanner tag start
+    // (`is_marker_at` required it); there is no backward-search fallback —
+    // a `<script` fragment the forward scan tracked as attribute text is
+    // never an opener.
+    let tag_start = marker_context_ok(marker).unwrap_or(marker);
     let mut scanner = TagAttrScanner::default();
     let mut start = None;
     {
@@ -1825,7 +1745,6 @@ mod tests {
         for decoy in [
             "<!-- <script id=\"valve-ssr-data\">{}</script> -->",
             "<div title=\"<script id='valve-ssr-data'>\"></div>",
-            "<script id=\"valve-ssr-data' >{}</script>",
             "<script id=\"decoy\" id=\"valve-ssr-data\">{}</script>",
             "<script>var s = \"<script id='valve-ssr-data'>\";</script>",
             // Id VALUE matching is case-sensitive (only names fold case).
@@ -1856,12 +1775,56 @@ mod tests {
             // A `</template>` inside a quoted attribute of a nested tag does
             // not close the template; the script inside stays inert.
             "<template><div title=\"</template>\"><script id=\"valve-ssr-data\">{}</script></div></template>",
+            // Nested `<template/>`: the solidus is ignored, so the inner
+            // template still needs its own `</template>` — the single close
+            // here only closes the inner one and the marker stays inert.
+            "<template><template/></template><script id=\"valve-ssr-data\">{}</script></template>",
+            // Foreign content inside a template shares the foreign stack:
+            // a `<script>` under `<svg>` in template contents is a foreign
+            // element, not HTML script data.
+            "<template><svg><script id=\"valve-ssr-data\">{}</script></svg></template>",
+            // Double-escaped script data inside a template: the inner
+            // `</script>` only drops back to single-escaped.
+            "<template><script><!--<script></script><script id=\"valve-ssr-data\">{}</script>--></script></template>",
+            // `</svg>` is ignored while a special HTML element (`div` here)
+            // is the current node inside the foreign content: the marker
+            // script that follows is still foreign.
+            "<svg><div></svg><script id=\"valve-ssr-data\">{}</script></div></svg>",
         ] {
             let page = parse_browse_page(&format!("{decoy}{real}"))
                 .unwrap_or_else(|e| panic!("decoy {decoy:?} accepted as marker: {e}"));
             assert_eq!(page.items.len(), 1, "decoy: {decoy}");
             assert_eq!(page.items[0].preview.title, "Ocean");
         }
+        // Frameset context: script tokens are ignored in frameset /
+        // after-frameset, so a marker script inside a frameset document
+        // (even the otherwise-real fixture) is never a marker.
+        let framed = format!("<frameset>{real}</frameset>");
+        assert!(
+            parse_browse_page(&framed).is_err(),
+            "script inside frameset context must be ignored"
+        );
+        // Mismatched-quote decoy: the forward scanner merges the decoy tag
+        // and the real opener into one tag (the decoy's quoted id value
+        // only closes at the real tag's opening quote), so the real marker
+        // is attribute-name text inside the merged tag — NOT a marker. The
+        // legacy backward-search fallback that rescued it treated the
+        // quoted `<script` fragment as an opener; that is removed, so the
+        // page now fails closed instead of extracting the merged content.
+        let merged = format!("<script id=\"valve-ssr-data' >{{}}</script>{real}");
+        assert!(
+            parse_browse_page(&merged).is_err(),
+            "merged-tag fragment must not be treated as the marker opener"
+        );
+        // `<plaintext>` inside a special HTML element inside `<svg>`: the
+        // current node is HTML (the div), so plaintext swallows the rest
+        // of the document even though the foreign stack is stale-nonempty —
+        // the real marker after the svg close must NOT be accepted.
+        let swallowed = format!("<svg><div><plaintext></div></svg>{real}");
+        assert!(
+            parse_browse_page(&swallowed).is_err(),
+            "plaintext must swallow the rest of the document"
+        );
         // Whitespace around `=` (after-attribute-name state): the pending
         // `id` name still owns the quoted marker value.
         let spaced = real.replacen("id=\"valve-ssr-data\"", "id = \"valve-ssr-data\"", 1);

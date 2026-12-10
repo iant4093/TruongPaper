@@ -480,9 +480,13 @@ pub fn apply_linked_varying_compatibility(vert_src: &str, frag_src: &str) -> Str
     for name in &upgraded_names {
         widths.insert(name.clone(), 4);
     }
+    let array_dims = declared_array_names(&upgraded_src);
+    let fn_returns = declared_function_return_widths(&upgraded_src);
     upgraded_src
         .lines()
-        .map(|line| rewrite_linked_assignments(line, &upgraded_names, &widths))
+        .map(|line| {
+            rewrite_linked_assignments(line, &upgraded_names, &widths, &array_dims, &fn_returns)
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -634,6 +638,215 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
         }
     }
     widths
+}
+
+/// Names declared as arrays (with their bracket-group count) in `src`:
+/// `vec4 v[4]` → `v: 1`. The widening analysis needs this to tell indexing
+/// a *vector* (`v[0]` → scalar) from indexing an *array of vectors*
+/// (`arr[0]` → element width) — the declared width alone cannot.
+fn declared_array_names(src: &str) -> HashMap<String, usize> {
+    let type_width = |ty: &str| match ty {
+        "float" | "int" | "uint" | "bool" => Some(1),
+        "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" => Some(2),
+        "vec3" | "float3" | "int3" | "uint3" | "bool3" | "ivec3" | "uvec3" | "bvec3" => Some(3),
+        "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
+        _ => None,
+    };
+    let mut dims: HashMap<String, usize> = HashMap::new();
+    let record = |declarator: &str, dims: &mut HashMap<String, usize>| {
+        // Only the declarator head (before any `=`) carries the array
+        // brackets; an index in an initializer is not a declaration.
+        let head = declarator.split('=').next().unwrap_or(declarator);
+        if !head.contains('[') {
+            return;
+        }
+        let name = head.split('[').next().unwrap_or("").trim();
+        if is_ident(name) {
+            let count = head.matches('[').count().max(1);
+            let entry = dims.entry(name.to_string()).or_insert(count);
+            *entry = (*entry).max(count);
+        }
+    };
+    // Statement-scoped declarations (grouped declarators included).
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        for segment in code.split([';', '{', '}']) {
+            let rest = strip_qualifier_words(
+                segment.trim(),
+                &[
+                    "const",
+                    "varying",
+                    "uniform",
+                    "attribute",
+                    "in",
+                    "out",
+                    "highp",
+                    "mediump",
+                    "lowp",
+                ],
+            );
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if type_width(ty).is_none() {
+                continue;
+            }
+            for declarator in split_top_level_commas(declarators) {
+                // A `(` before any `=`/`[` is a function declarator.
+                let head = declarator.split('=').next().unwrap_or(declarator);
+                if head.contains('(') {
+                    continue;
+                }
+                record(declarator, &mut dims);
+            }
+        }
+    }
+    // Function parameters / for-init locals (parenthesised lists).
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'(' {
+                i += 1;
+                continue;
+            }
+            let mut depth = 0i32;
+            let mut close = None;
+            for (j, &b) in bytes.iter().enumerate().skip(i) {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else { break };
+            let mut inherited_typed = false;
+            for segment in split_top_level_commas(&code[i + 1..close]) {
+                for (clause_idx, clause) in segment.split(';').enumerate() {
+                    if clause_idx > 0 {
+                        inherited_typed = false;
+                    }
+                    let rest = strip_qualifier_words(
+                        clause.trim(),
+                        &["const", "in", "out", "inout", "highp", "mediump", "lowp"],
+                    );
+                    let mut parts = rest.split_whitespace();
+                    let (Some(first), second) = (parts.next(), parts.next()) else {
+                        continue;
+                    };
+                    if type_width(first).is_some() {
+                        inherited_typed = true;
+                        if let Some(name_tok) = second {
+                            record(name_tok, &mut dims);
+                        }
+                        continue;
+                    }
+                    if inherited_typed {
+                        record(first, &mut dims);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    dims
+}
+
+/// Return widths of functions declared (defined or prototyped) in `src`, by
+/// name: `vec4 getPos() { … }` → `getPos: 4`, `float f(float x);` → `f: 1`.
+/// A call site counts only when the parenthesised list is followed by `{`
+/// or `;` and the token before the callee is a known type — call arguments
+/// never look like that. Overloads disagreeing on the return width (not
+/// legal GLSL, but cheap to guard) drop the name entirely.
+fn declared_function_return_widths(src: &str) -> HashMap<String, usize> {
+    let type_width = |ty: &str| match ty {
+        "float" | "int" | "uint" | "bool" => Some(1),
+        "vec2" | "float2" | "int2" | "uint2" | "bool2" | "ivec2" | "uvec2" | "bvec2" => Some(2),
+        "vec3" | "float3" | "int3" | "uint3" | "bool3" | "ivec3" | "uvec3" | "bvec3" => Some(3),
+        "vec4" | "float4" | "int4" | "uint4" | "bool4" | "ivec4" | "uvec4" | "bvec4" => Some(4),
+        _ => None,
+    };
+    let cleaned: String = src
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bytes = cleaned.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut map: HashMap<String, usize> = HashMap::new();
+    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        // Callee name ending just before `(`.
+        let mut end = i;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && is_id(bytes[start - 1]) {
+            start -= 1;
+        }
+        let name = &cleaned[start..end];
+        if name.is_empty() || matches!(name, "if" | "while" | "for" | "switch" | "return") {
+            i += 1;
+            continue;
+        }
+        // Return-type token before the callee name.
+        let mut ty_end = start;
+        while ty_end > 0 && bytes[ty_end - 1].is_ascii_whitespace() {
+            ty_end -= 1;
+        }
+        let mut ty_start = ty_end;
+        while ty_start > 0 && is_id(bytes[ty_start - 1]) {
+            ty_start -= 1;
+        }
+        let ty_tok = &cleaned[ty_start..ty_end];
+        let prev_ok = ty_start == 0
+            || !matches!(cleaned.as_bytes()[ty_start - 1], b'.')
+                && !is_id(cleaned.as_bytes()[ty_start - 1]);
+        let Some(width) = type_width(ty_tok).filter(|_| prev_ok) else {
+            i += 1;
+            continue;
+        };
+        let Some(close) = matching_close_after(bytes, i, b'(', b')') else {
+            i += 1;
+            continue;
+        };
+        let after = cleaned[close + 1..].trim_start().chars().next();
+        if !matches!(after, Some('{') | Some(';')) {
+            i += 1;
+            continue;
+        }
+        if ambiguous.contains(name) {
+            i += 1;
+            continue;
+        }
+        match map.entry(name.to_string()) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(width);
+            }
+            std::collections::hash_map::Entry::Occupied(e) => {
+                if *e.get() != width {
+                    ambiguous.insert(name.to_string());
+                    e.remove();
+                }
+            }
+        }
+        i += 1;
+    }
+    map
 }
 
 /// Names declared with an integer type (`int`/`uint`/`ivec*`/`uvec*` and the
@@ -793,8 +1006,14 @@ fn declared_integer_names(src: &str) -> HashSet<String> {
 /// Known component width of a widening RHS: constructor/macro prefixes, a wide swizzle
 /// of the target itself, a lone swizzled identifier, or a lone identifier with a known
 /// declared width. Unknown expressions default to the legacy vec2 widening.
-fn widening_rhs_width(rhs: &str, var_name: &str, widths: &HashMap<String, usize>) -> Option<usize> {
-    widening_rhs_width_depth(rhs, var_name, widths, 0)
+fn widening_rhs_width(
+    rhs: &str,
+    var_name: &str,
+    widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
+) -> Option<usize> {
+    widening_rhs_width_depth(rhs, var_name, widths, array_dims, fn_returns, 0)
 }
 
 /// Deepest ternary/binary recursion [`widening_rhs_width_depth`] (and the
@@ -807,6 +1026,8 @@ fn widening_rhs_width_depth(
     rhs: &str,
     var_name: &str,
     widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
     recursion_depth: usize,
 ) -> Option<usize> {
     if recursion_depth > MAX_EXPR_RECURSION_DEPTH {
@@ -896,6 +1117,8 @@ fn widening_rhs_width_depth(
                     core[q + 1..c].trim(),
                     var_name,
                     widths,
+                    array_dims,
+                    fn_returns,
                     recursion_depth + 1,
                 )
                 .unwrap_or(2);
@@ -903,6 +1126,8 @@ fn widening_rhs_width_depth(
                     core[c + 1..].trim(),
                     var_name,
                     widths,
+                    array_dims,
+                    fn_returns,
                     recursion_depth + 1,
                 )
                 .unwrap_or(2);
@@ -943,7 +1168,48 @@ fn widening_rhs_width_depth(
         // Whitespace-flexible: `vec4 (` is the same constructor as `vec4(`.
         let ctor_name = prefix.trim_end_matches('(');
         if let Some(rest) = rhs.strip_prefix(ctor_name) {
-            if rest.trim_start().starts_with('(') {
+            let trimmed = rest.trim_start();
+            let open = rest.len() - trimmed.len();
+            if trimmed.starts_with('(') {
+                // Postfix on the constructor result (`vec4(x).xyz`,
+                // `vec3(x)[0]`): the postfix, not the constructor, decides
+                // the width — returning the ctor width here widened a
+                // vec3 swizzle as vec4. A postfix followed by more
+                // expression (`vec4(x).xyz + t`) defers to the binary
+                // analysis below instead of returning early.
+                if let Some(close) = matching_close_after(rest.as_bytes(), open, b'(', b')') {
+                    let after = rest[close + 1..].trim_start();
+                    if after.is_empty() {
+                        return Some(width);
+                    }
+                    if let Some(sw) = after.strip_prefix('.') {
+                        let run = sw.chars().take_while(|c| "xyzwrgba".contains(*c)).count();
+                        let tail = &sw[run..];
+                        let terminated = tail
+                            .chars()
+                            .next()
+                            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+                        if (1..=4).contains(&run) && terminated {
+                            if tail.trim().is_empty() {
+                                return Some(run);
+                            }
+                            break;
+                        }
+                    }
+                    if after.starts_with('[') {
+                        if let Some(bclose) = matching_close_after(after.as_bytes(), 0, b'[', b']')
+                        {
+                            if after[bclose + 1..].trim().is_empty() {
+                                return Some(1);
+                            }
+                            break;
+                        }
+                    }
+                    // Anything else follows the call (binary op, …): let
+                    // the binary-operand analysis below take the widest
+                    // operand instead of returning the ctor width blindly.
+                    break;
+                }
                 return Some(width);
             }
         }
@@ -971,10 +1237,14 @@ fn widening_rhs_width_depth(
     if is_ident(rhs) {
         return widths.get(rhs).copied().or(Some(2));
     }
-    // A bare indexed expression (`v_Y[i]`, `arr[i][j]`): indexing yields an element,
-    // whose width is the declared width of the base array/variable.
+    // A bare indexed expression (`v_Y[i]`, `arr[i][j]`): indexing a
+    // *vector* yields a scalar (`v_Y[0]` → 1); indexing an *array* yields
+    // its element (`vec4 arr[4]; arr[i]` → 4, `arr[i][j]` on a 2-D array →
+    // 4). `array_dims` (declared bracket groups) tells the two apart —
+    // the declared width alone cannot.
     if rhs.ends_with(']') {
         let mut base = rhs;
+        let mut indices = 0usize;
         loop {
             if !base.ends_with(']') {
                 break;
@@ -996,9 +1266,20 @@ fn widening_rhs_width_depth(
             }
             let Some(open) = open else { break };
             base = base[..open].trim_end();
+            indices += 1;
             if !base.ends_with(']') {
                 if is_ident(base) {
-                    return widths.get(base).copied().or(Some(2));
+                    let dims = array_dims.get(base).copied().unwrap_or(0);
+                    if indices <= dims && dims > 0 {
+                        // Indexing into (or exactly through) a declared
+                        // array: the element width. `indices < dims` is a
+                        // partial multi-dim index — element width is the
+                        // documented fallback for that rare shape.
+                        return widths.get(base).copied().or(Some(2));
+                    }
+                    // Vector indexing (`vec4 v; v[0]`) or indexing past an
+                    // array element into the element vector: scalar.
+                    return Some(1);
                 }
                 break;
             }
@@ -1016,7 +1297,14 @@ fn widening_rhs_width_depth(
     // (`vec4(tmp.xyz, 1.0) + t.xyz`) takes its width from its widest
     // operand, not from the trailing swizzle an inner operand happens to
     // end with.
-    if let Some(w) = binary_operand_width(rhs, var_name, widths, recursion_depth) {
+    if let Some(w) = binary_operand_width(
+        rhs,
+        var_name,
+        widths,
+        array_dims,
+        fn_returns,
+        recursion_depth,
+    ) {
         return Some(w);
     }
     // A trailing swizzle on a call/index/paren (`getPos().xyz`, `arr[i].xy`): the swizzle
@@ -1041,7 +1329,14 @@ fn widening_rhs_width_depth(
     // inside it. Binary analysis must run *before* the widest-swizzle
     // heuristic below, which would otherwise return the inner swizzle's
     // width (3) and miss the vec4 operand.
-    if let Some(w) = binary_operand_width(rhs, var_name, widths, recursion_depth) {
+    if let Some(w) = binary_operand_width(
+        rhs,
+        var_name,
+        widths,
+        array_dims,
+        fn_returns,
+        recursion_depth,
+    ) {
         return Some(w);
     }
     // A swizzled operand inside a larger expression (`tmp.xyz * scale`): the widest
@@ -1078,8 +1373,36 @@ fn widening_rhs_width_depth(
     // Compound expression: the width follows its operands (a binary op's
     // result is as wide as its widest operand; a unary sign was already
     // stripped at the top of this function, so the operand's width stands).
-    if let Some(w) = binary_operand_width(rhs, var_name, widths, recursion_depth) {
+    if let Some(w) = binary_operand_width(
+        rhs,
+        var_name,
+        widths,
+        array_dims,
+        fn_returns,
+        recursion_depth,
+    ) {
         return Some(w);
+    }
+    // Bare call RHS (`getPos()`, `texture(…)`): the declared return width
+    // when the shader declares the function (`fn_returns`); unknown calls
+    // fail closed at width 4 — wrapping a potentially-vec4 result in
+    // `vec4(…, 0.0, 1.0)` is a hard GLSL error (too many components),
+    // while assuming 4 merely skips the wrap (wrong only for narrower
+    // unknown returns, the documented residual).
+    {
+        let trimmed = rhs.trim();
+        let name_end = trimmed
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(trimmed.len());
+        let name = &trimmed[..name_end];
+        let rest = trimmed[name_end..].trim_start();
+        if !name.is_empty() && is_ident(name) && rest.starts_with('(') {
+            let open = trimmed.len() - rest.len();
+            if matching_close_after(trimmed.as_bytes(), open, b'(', b')') == Some(trimmed.len() - 1)
+            {
+                return Some(fn_returns.get(name).copied().unwrap_or(4));
+            }
+        }
     }
     Some(2)
 }
@@ -1140,6 +1463,8 @@ fn binary_operand_width(
     s: &str,
     var_name: &str,
     widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
     depth: usize,
 ) -> Option<usize> {
     if depth > MAX_EXPR_RECURSION_DEPTH {
@@ -1223,10 +1548,24 @@ fn binary_operand_width(
                 if scalar_result {
                     return Some(1);
                 }
-                let lw =
-                    widening_rhs_width_depth(left.trim(), var_name, widths, depth + 1).unwrap_or(2);
-                let rw = widening_rhs_width_depth(right.trim(), var_name, widths, depth + 1)
-                    .unwrap_or(2);
+                let lw = widening_rhs_width_depth(
+                    left.trim(),
+                    var_name,
+                    widths,
+                    array_dims,
+                    fn_returns,
+                    depth + 1,
+                )
+                .unwrap_or(2);
+                let rw = widening_rhs_width_depth(
+                    right.trim(),
+                    var_name,
+                    widths,
+                    array_dims,
+                    fn_returns,
+                    depth + 1,
+                )
+                .unwrap_or(2);
                 return Some(lw.max(rw));
             }
             _ => {}
@@ -1245,6 +1584,8 @@ fn rewrite_linked_assignments(
     line: &str,
     names: &[String],
     widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
 ) -> String {
     if names.is_empty() {
         return line.to_string();
@@ -1360,7 +1701,8 @@ fn rewrite_linked_assignments(
             // has too many components. A vec3-producing RHS takes exactly one filler
             // component, a scalar three; an unknown-width expression keeps the legacy
             // vec2 widening (two components).
-            let Some(rhs_width) = widening_rhs_width(rhs, var_name, widths) else {
+            let Some(rhs_width) = widening_rhs_width(rhs, var_name, widths, array_dims, fn_returns)
+            else {
                 continue;
             };
             if rhs_width >= 4 {
@@ -2427,20 +2769,58 @@ fn convert_scalar_decl(
     };
     let indent_len = code.len() - code.trim_start().len();
     let t = code.trim();
+    // Leading qualifiers (`const`/`highp`/`mediump`/`lowp`, any order) are
+    // preserved verbatim and skipped: `const float x = …` and
+    // `highp vec3 c = …` are the same declaration shape as the plain form
+    // (previously the qualifier itself read as the type token and the
+    // declaration was missed entirely).
+    let mut rest = t;
+    let mut qualifiers: Vec<&str> = Vec::new();
+    loop {
+        let Some(first) = rest.split_whitespace().next() else {
+            return None;
+        };
+        if matches!(first, "const" | "highp" | "mediump" | "lowp") && rest.len() > first.len() {
+            qualifiers.push(first);
+            rest = rest[first.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
     // Whitespace-flexible type separator: a tab or a run of spaces after
     // the type (`float\tx = …`, `float  x = …`) is the same declaration as
     // the single-space form.
-    let ty = t.split_whitespace().next()?;
+    let ty = rest.split_whitespace().next()?;
     if !matches!(
         ty,
-        "uint" | "int" | "float" | "vec2" | "vec3" | "vec4" | "float2" | "float3" | "float4"
-    ) || t.len() == ty.len()
+        "uint"
+            | "int"
+            | "float"
+            | "vec2"
+            | "vec3"
+            | "vec4"
+            | "float2"
+            | "float3"
+            | "float4"
+            | "int2"
+            | "int3"
+            | "int4"
+            | "uint2"
+            | "uint3"
+            | "uint4"
+            | "ivec2"
+            | "ivec3"
+            | "ivec4"
+            | "uvec2"
+            | "uvec3"
+            | "uvec4"
+    ) || rest.len() == ty.len()
     {
         return None;
     }
     // The whole statement must be a single declaration ending in `;`:
     // several statements on one line (`float d = f(x); d = pow(d, .1);`) stay untouched.
-    let body = t.strip_suffix(';')?;
+    let body = rest.strip_suffix(';')?;
     if body.contains(';') {
         return None;
     }
@@ -2503,8 +2883,13 @@ fn convert_scalar_decl(
             }
         }
     }
+    let qualifier_prefix = if qualifiers.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", qualifiers.join(" "))
+    };
     Some(format!(
-        "{}{ty} {};{}",
+        "{}{qualifier_prefix}{ty} {};{}",
         &code[..indent_len],
         out_declarators.join(", "),
         comment
@@ -2602,23 +2987,52 @@ fn left_operand_start(s: &str) -> usize {
             let Some(open_idx) = matching_open_before(bytes, end - 1, open, close) else {
                 return 0;
             };
+            // Whitespace between the callee/index base and its `(`/`[`
+            // (`f (x) % c`, `arr [0] % c`): skip it before walking the
+            // identifier, and skip it again before testing for a chained
+            // call/index result (`g(x) f (y)` never occurs, but
+            // `get() [0]` does).
             let mut start = open_idx;
+            while start > 0 && bytes[start - 1].is_ascii_whitespace() {
+                start -= 1;
+            }
             while start > 0 && is_ident_byte(bytes[start - 1]) {
                 start -= 1;
             }
-            if start > 0 && (bytes[start - 1] == b')' || bytes[start - 1] == b']') {
-                end = start;
+            let mut pre = start;
+            while pre > 0 && bytes[pre - 1].is_ascii_whitespace() {
+                pre -= 1;
+            }
+            if pre > 0 && (bytes[pre - 1] == b')' || bytes[pre - 1] == b']') {
+                end = pre;
                 continue;
             }
             return extend_sign(bytes, start);
         }
         if is_ident_byte(last) {
+            // `v .x % c`: whitespace may sit between the base and a member
+            // dot; keep walking across it while ident bytes precede it.
             let mut start = end;
-            while start > 0 && is_ident_byte(bytes[start - 1]) {
-                start -= 1;
+            loop {
+                while start > 0 && is_ident_byte(bytes[start - 1]) {
+                    start -= 1;
+                }
+                let mut pre = start;
+                while pre > 0 && bytes[pre - 1].is_ascii_whitespace() {
+                    pre -= 1;
+                }
+                if pre < start && pre > 0 && is_ident_byte(bytes[pre - 1]) {
+                    start = pre;
+                    continue;
+                }
+                break;
             }
-            if start > 0 && (bytes[start - 1] == b')' || bytes[start - 1] == b']') {
-                end = start;
+            let mut pre = start;
+            while pre > 0 && bytes[pre - 1].is_ascii_whitespace() {
+                pre -= 1;
+            }
+            if pre > 0 && (bytes[pre - 1] == b')' || bytes[pre - 1] == b']') {
+                end = pre;
                 continue;
             }
             return extend_sign(bytes, start);
@@ -2634,13 +3048,30 @@ fn right_operand_end(s: &str) -> usize {
     if bytes.is_empty() {
         return 0;
     }
+    // Leading whitespace before the operand (and between a unary sign and
+    // its operand: `% - (…)` / `% - vec4(…)`) is part of the extraction
+    // span, not a terminator.
     let mut pos = 0usize;
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return 0;
+    }
     // A unary sign belongs to the operand (`% -b`).
-    if (bytes[0] == b'-' || bytes[0] == b'+')
-        && bytes.len() > 1
-        && (bytes[1].is_ascii_alphanumeric() || bytes[1] == b'_' || bytes[1] == b'(')
-    {
-        pos = 1;
+    if bytes[pos] == b'-' || bytes[pos] == b'+' {
+        let mut after_sign = pos + 1;
+        while after_sign < bytes.len() && bytes[after_sign].is_ascii_whitespace() {
+            after_sign += 1;
+        }
+        if after_sign < bytes.len()
+            && (bytes[after_sign].is_ascii_alphanumeric()
+                || bytes[after_sign] == b'_'
+                || bytes[after_sign] == b'('
+                || bytes[after_sign] == b'[')
+        {
+            pos = after_sign;
+        }
     }
     let first = bytes[pos];
     let mut end: usize;
@@ -2677,29 +3108,39 @@ fn right_operand_end(s: &str) -> usize {
     } else {
         return 0;
     }
-    // Suffixes: call arguments, indexing and member access (`f(x)[0].y`).
+    // Suffixes: call arguments, indexing and member access (`f(x)[0].y`),
+    // with whitespace allowed before the suffix operator (and after `.`):
+    // `f (x)`, `arr [0]`, `v .xy` extract whole.
     loop {
-        if end >= bytes.len() {
+        let mut j = end;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() {
             break;
         }
-        match bytes[end] {
-            b'[' => match matching_close_after(bytes, end, b'[', b']') {
+        match bytes[j] {
+            b'[' => match matching_close_after(bytes, j, b'[', b']') {
                 Some(close_idx) => end = close_idx + 1,
                 None => break,
             },
-            b'(' => match matching_close_after(bytes, end, b'(', b')') {
+            b'(' => match matching_close_after(bytes, j, b'(', b')') {
                 Some(close_idx) => end = close_idx + 1,
                 None => break,
             },
             b'.' => {
-                let mut j = end + 1;
-                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-                    j += 1;
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
                 }
-                if j == end + 1 {
+                let id_start = k;
+                while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                    k += 1;
+                }
+                if k == id_start {
                     break;
                 }
-                end = j;
+                end = k;
             }
             _ => break,
         }
@@ -2990,16 +3431,22 @@ fn modulo_operand_width_depth(
         ("float4", 4),
         ("ivec4", 4),
         ("uvec4", 4),
+        ("int4", 4),
+        ("uint4", 4),
         ("CAST4", 4),
         ("vec3", 3),
         ("float3", 3),
         ("ivec3", 3),
         ("uvec3", 3),
+        ("int3", 3),
+        ("uint3", 3),
         ("CAST3", 3),
         ("vec2", 2),
         ("float2", 2),
         ("ivec2", 2),
         ("uvec2", 2),
+        ("int2", 2),
+        ("uint2", 2),
         ("CAST2", 2),
     ] {
         if let Some(rest) = s.strip_prefix(name) {
@@ -3016,6 +3463,55 @@ fn modulo_operand_width_depth(
     if is_ident(s) {
         return widths.get(s).copied();
     }
+    // Ternary operand: the width follows its branches (widest branch
+    // wins), like the widening analysis — a binary scan here would split
+    // on operators inside the branches and misjudge the width.
+    {
+        let bytes = s.as_bytes();
+        let mut depth = 0i32;
+        let mut question = None;
+        for (i, &b) in bytes.iter().enumerate() {
+            match b {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b'?' if depth <= 0 => {
+                    question = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(q) = question {
+            let mut nested = 0i32;
+            let mut d = 0i32;
+            let mut colon = None;
+            for (i, &b) in bytes.iter().enumerate().skip(q + 1) {
+                match b {
+                    b'(' | b'[' | b'{' => d += 1,
+                    b')' | b']' | b'}' => d -= 1,
+                    b'?' if d <= 0 => nested += 1,
+                    b':' if d <= 0 => {
+                        if nested == 0 {
+                            colon = Some(i);
+                            break;
+                        }
+                        nested -= 1;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(c) = colon {
+                let tw = modulo_operand_width_depth(&s[q + 1..c], widths, level + 1);
+                let ew = modulo_operand_width_depth(&s[c + 1..], widths, level + 1);
+                return match (tw, ew) {
+                    (Some(a), Some(bv)) => Some(a.max(bv)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(bv)) => Some(bv),
+                    (None, None) => None,
+                };
+            }
+        }
+    }
     // Binary chain: the widest operand wins (`a * b.xy`).
     {
         let bytes = s.as_bytes();
@@ -3027,7 +3523,14 @@ fn modulo_operand_width_depth(
                 b'*' | b'/' | b'+' | b'-'
                     if depth == 0
                         && i > 0
-                        && !(b == b'-' && i > 0 && matches!(bytes[i - 1], b'e' | b'E')) =>
+                        // Exponent sign only in a numeric literal: `1e-3`
+                        // (`e` preceded by a digit/dot). An identifier
+                        // ending in e/E (`value-1.0`) is a binary minus,
+                        // and `1e+3`'s `+` is an exponent sign too.
+                        && !(matches!(b, b'-' | b'+')
+                            && i >= 2
+                            && matches!(bytes[i - 1], b'e' | b'E')
+                            && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.')) =>
                 {
                     let lw = modulo_operand_width_depth(&s[..i], widths, level + 1);
                     let rw = modulo_operand_width_depth(&s[i + 1..], widths, level + 1);
@@ -4053,15 +4556,85 @@ fn upgrade_to_naga_glsl450(
                     continue;
                 }
             }
-            if let Some(rest) = decl_keyword_rest(t, "varying") {
+            // Via the shared `parse_varying_decl` so precision-qualified
+            // spellings (`highp varying vec4 …`, `varying highp vec4 …`)
+            // convert to `layout(location) in/out` exactly like the plain
+            // form — previously they fell through verbatim (no location),
+            // so the two stages keyed the varying inconsistently (and
+            // `varying` is not valid GLSL 450 at all). Stage-appropriate
+            // kinds only: vertex `varying`/`out`, fragment `varying`/`in`
+            // (a vertex `in` is an attribute input, handled above).
+            // `parse_varying_decl` covers vec2/3/4 (the location-keyed
+            // linking case); scalar/other varyings (`varying float …`)
+            // fall back to the generic token split so they still convert
+            // instead of leaking `varying` into GLSL 450.
+            let varying_decl: Option<(String, &str)> = parse_varying_decl(t)
+                .filter(|decl| {
+                    if is_vert {
+                        matches!(decl.0, "varying" | "out")
+                    } else {
+                        matches!(decl.0, "varying" | "in")
+                    }
+                })
+                .map(|(_, width, rest)| {
+                    // The type token sits after any precision/storage
+                    // qualifiers (parse_varying_decl consumed them but
+                    // does not return the type spelling).
+                    let ty = t
+                        .split_whitespace()
+                        .find(|tok| {
+                            !matches!(
+                                *tok,
+                                "highp" | "mediump" | "lowp" | "varying" | "in" | "out"
+                            )
+                        })
+                        .unwrap_or(match width {
+                            2 => "vec2",
+                            3 => "vec3",
+                            _ => "vec4",
+                        });
+                    (ty.to_string(), rest)
+                })
+                .or_else(|| {
+                    // Generic fallback (scalar varyings), precision-aware
+                    // in either position. Only the `varying` keyword
+                    // converts here (stage `in`/`out` spellings without a
+                    // vec width keep their verbatim form, as before).
+                    let base = {
+                        let first = t.split_whitespace().next().unwrap_or("");
+                        if matches!(first, "highp" | "mediump" | "lowp") {
+                            t[first.len()..].trim_start()
+                        } else {
+                            t
+                        }
+                    };
+                    decl_keyword_rest(base, "varying").and_then(|mut rest| {
+                        loop {
+                            let first = rest.split_whitespace().next()?;
+                            if matches!(first, "highp" | "mediump" | "lowp")
+                                && rest.len() > first.len()
+                            {
+                                rest = rest[first.len()..].trim_start();
+                            } else {
+                                break;
+                            }
+                        }
+                        let mut parts = rest.splitn(2, char::is_whitespace);
+                        let ty = parts.next()?;
+                        let names = parts.next()?;
+                        Some((ty.to_string(), names))
+                    })
+                });
+            if let Some((ty_owned, rest)) = varying_decl {
+                let ty = ty_owned.as_str();
                 let decl = rest.split(';').next().unwrap_or(rest).trim();
                 let qualifier = if is_vert { "out" } else { "in" };
                 // One layout line per declarator (grouped `varying vec2 a, b;` works too),
                 // keyed by the base name so `v_X[4]` in one stage links with `v_X` (or
                 // `v_X[4]`) in the other. `varying vec2 v_TexCoord[4];` occupies one
                 // location per element.
-                let mut parts = decl.splitn(2, char::is_whitespace);
-                if let (Some(ty), Some(names)) = (parts.next(), parts.next()) {
+                let names = decl;
+                {
                     for segment in split_top_level_commas(names) {
                         let segment = segment.trim();
                         if segment.is_empty() {
@@ -4675,8 +5248,28 @@ mod compat_tests {
     #[test]
     fn bare_indexed_rhs_uses_base_width() {
         let widths: HashMap<String, usize> = [("v_Y".to_string(), 4usize)].into_iter().collect();
-        assert_eq!(widening_rhs_width("v_Y[i]", "v_X", &widths), Some(4));
-        assert_eq!(widening_rhs_width("v_Y[i][j]", "v_X", &widths), Some(4));
+        let no_dims: HashMap<String, usize> = HashMap::new();
+        let no_fns: HashMap<String, usize> = HashMap::new();
+        // Vector indexing yields a scalar.
+        assert_eq!(
+            widening_rhs_width("v_Y[i]", "v_X", &widths, &no_dims, &no_fns),
+            Some(1)
+        );
+        // Array-of-vec indexing yields the element width (1-D and 2-D).
+        let dims1: HashMap<String, usize> = [("v_Y".to_string(), 1usize)].into_iter().collect();
+        assert_eq!(
+            widening_rhs_width("v_Y[i]", "v_X", &widths, &dims1, &no_fns),
+            Some(4)
+        );
+        let dims2: HashMap<String, usize> = [("v_Y".to_string(), 2usize)].into_iter().collect();
+        assert_eq!(
+            widening_rhs_width("v_Y[i][j]", "v_X", &widths, &dims2, &no_fns),
+            Some(4)
+        );
+        // The declaration scan tells the two apart from source text.
+        let arr = declared_array_names("vec4 v_Y[4];\nvec4 v_Z;\n");
+        assert_eq!(arr.get("v_Y"), Some(&1));
+        assert!(!arr.contains_key("v_Z"), "{arr:?}");
     }
 
     #[test]
@@ -4727,7 +5320,13 @@ mod compat_tests {
         // Binary analysis beats the widest inner swizzle.
         let no_widths: HashMap<String, usize> = HashMap::new();
         assert_eq!(
-            widening_rhs_width("vec4(tmp.xyz, 1.0) * s", "v_X", &no_widths),
+            widening_rhs_width(
+                "vec4(tmp.xyz, 1.0) * s",
+                "v_X",
+                &no_widths,
+                &no_widths,
+                &no_widths
+            ),
             Some(4)
         );
         // Texcoord truncation is width-aware: never beside a vec4 operand,
@@ -4783,5 +5382,116 @@ mod compat_tests {
             out.contains("textureProjGrad(t, v_TexCoord, dx, dy)"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn round11_modulo_spaces_exponents_ternary_and_int_ctors() {
+        // Whitespace before `(`/`[` and after a unary sign extracts whole.
+        assert_eq!(rewrite_modulo("a % - (b)"), "mod(float(a), float(- (b)))");
+        assert_eq!(
+            rewrite_modulo("a % - vec2(x)"),
+            "mod(vec2(float(a)), - vec2(x))"
+        );
+        assert_eq!(
+            rewrite_modulo("f (x) % arr [0]"),
+            "mod(float(f (x)), float(arr [0]))"
+        );
+        // int2/uint3 constructor widths in the modulo depth function.
+        let none: HashMap<String, usize> = HashMap::new();
+        assert_eq!(modulo_operand_width("int2(1)", &none), Some(2));
+        assert_eq!(modulo_operand_width("uint3(1)", &none), Some(3));
+        assert_eq!(modulo_operand_width("-uint4(1)", &none), Some(4));
+        // Exponent signs are not binary operators; an identifier ending
+        // in `e` is not an exponent (`value-1.0` splits at the minus).
+        let widths: HashMap<String, usize> =
+            [("value".to_string(), 3usize), ("w".to_string(), 2usize)]
+                .into_iter()
+                .collect();
+        assert_eq!(modulo_operand_width("value-1.0", &widths), Some(3));
+        assert_eq!(modulo_operand_width("1e-3+w", &widths), Some(2));
+        assert_eq!(modulo_operand_width("1e+3+w", &widths), Some(2));
+        // Ternary operands take their widest branch width.
+        assert_eq!(
+            modulo_operand_width("c ? vec4(1.0) : vec2(1.0)", &none),
+            Some(4)
+        );
+        assert_eq!(
+            modulo_operand_width("c ? vec2(1.0) : vec3(1.0)", &none),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn round11_scalar_decl_qualifiers_and_int_vector_types() {
+        let out = apply_scalar_conversion_compatibility(
+            "const float k = step(a, b);\nhighp vec3 c = g;\nconst highp int2 v = h;\nuint3 u = q;\n",
+        );
+        assert!(out.contains("const float k = float(step(a, b));"), "{out}");
+        assert!(out.contains("highp vec3 c = vec3(g);"), "{out}");
+        assert!(out.contains("const highp int2 v = int2(h);"), "{out}");
+        assert!(out.contains("uint3 u = uint3(q);"), "{out}");
+    }
+
+    #[test]
+    fn round11_precision_varyings_get_consistent_locations() {
+        let vert = "highp varying vec4 v_X;\nvarying highp vec3 v_Y;\nvoid main() {}\n";
+        let frag = "varying vec4 v_X;\nhighp varying vec3 v_Y;\nvoid main() {}\n";
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(vert, frag);
+        assert!(
+            v450.contains("layout(location = 0) out vec4 v_X;"),
+            "{v450}"
+        );
+        assert!(f450.contains("layout(location = 0) in vec4 v_X;"), "{f450}");
+        assert!(
+            v450.contains("layout(location = 1) out vec3 v_Y;"),
+            "{v450}"
+        );
+        assert!(f450.contains("layout(location = 1) in vec3 v_Y;"), "{f450}");
+        assert!(!v450.contains("highp varying"), "{v450}");
+        assert!(!f450.contains("highp varying"), "{f450}");
+    }
+
+    #[test]
+    fn round11_widening_ctor_postfix_and_bare_call_returns() {
+        let none: HashMap<String, usize> = HashMap::new();
+        // Constructor postfix decides the width, not the constructor.
+        assert_eq!(
+            widening_rhs_width("vec4(x).xyz", "v_X", &none, &none, &none),
+            Some(3)
+        );
+        assert_eq!(
+            widening_rhs_width("vec4(x).xy", "v_X", &none, &none, &none),
+            Some(2)
+        );
+        assert_eq!(
+            widening_rhs_width("vec4(x)[0]", "v_X", &none, &none, &none),
+            Some(1)
+        );
+        // Binary analysis still wins over a postfix operand.
+        assert_eq!(
+            widening_rhs_width("vec4(x).xyz + vec4(y)", "v_X", &none, &none, &none),
+            Some(4)
+        );
+        // Declared function return widths; unknown calls fail closed at 4.
+        let fns = declared_function_return_widths(
+            "vec3 getPos() { return vec3(0.0); }\nfloat scalar(float x) { return x; }\nvec4 tex(vec2 uv);\n",
+        );
+        assert_eq!(fns.get("getPos"), Some(&3));
+        assert_eq!(fns.get("scalar"), Some(&1));
+        assert_eq!(fns.get("tex"), Some(&4));
+        assert_eq!(
+            widening_rhs_width("getPos()", "v_X", &none, &none, &fns),
+            Some(3)
+        );
+        assert_eq!(
+            widening_rhs_width("mystery()", "v_X", &none, &none, &fns),
+            Some(4)
+        );
+        // A declared vec2 return widens with two fillers end-to-end.
+        let out = apply_linked_varying_compatibility(
+            "varying vec2 v_X;\nvec2 getUv() { return vec2(0.0); }\nvoid main() { v_X = getUv(); }\n",
+            "varying vec4 v_X;\n",
+        );
+        assert!(out.contains("v_X = vec4(getUv(), 0.0, 1.0);"), "{out}");
     }
 }

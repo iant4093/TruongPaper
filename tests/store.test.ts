@@ -692,6 +692,36 @@ describe('store → invoke() contract', () => {
     });
   });
 
+  it('steamLogout superseded by a sign-in that landed the SAME account name does not clear it', async () => {
+    // Same-name variant of the landed-login pin above: the superseding
+    // sign-in lands 'ian' — byte-identical to the pre-logout account. A guard
+    // comparing NAMES would read it as "still the old account" and clear it
+    // when the stale sign-out settles; only the landed-epoch distinguishes a
+    // fresh landing of the same string, and that landing must be kept.
+    useAppStore.setState({ steamAccount: 'ian', steamSigningIn: false, authModalOpen: false });
+    let releaseLogout!: () => void;
+    const logoutGate = new Promise<void>((resolve) => { releaseLogout = resolve; });
+    let releaseLogin!: (account: string) => void;
+    const loginGate = new Promise<string>((resolve) => { releaseLogin = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'steam_logout') { await logoutGate; return null; }
+      if (cmd === 'steam_login_qr') return loginGate;
+      return responses[cmd] ?? null;
+    });
+    const loggingOut = useAppStore.getState().steamLogout();
+    const loggingIn = useAppStore.getState().startSteamQrLogin();
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true });
+    releaseLogin('ian');
+    await loggingIn;
+    expect(useAppStore.getState()).toMatchObject({ steamAccount: 'ian', steamSigningIn: false, authModalOpen: false });
+    const landedAttempt = useAppStore.getState().steamLoginAttempt;
+    releaseLogout();
+    await loggingOut;
+    expect(useAppStore.getState()).toMatchObject({
+      steamAccount: 'ian', steamSigningIn: false, authModalOpen: false, steamLoginAttempt: landedAttempt,
+    });
+  });
+
   it('surfaces Steam auth failures in steamAuthError instead of throwing', async () => {
     invokeMock.mockRejectedValueOnce(new Error('bad password'));
     await useAppStore.getState().submitSteamCredentials('ian', 'x');
@@ -860,6 +890,40 @@ describe('store → listen() event wiring', () => {
     await Promise.resolve();
     await Promise.resolve();
     // No resurrection of the deleted download; the untouched item stays.
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+  });
+
+  it('download-complete landing does not resurrect a wallpaper ABSENT at fetch start but deleted mid-flight (tombstone only)', async () => {
+    await useAppStore.getState().initAppListeners();
+    // Absent-at-start variant of the pin above: workshop:424242 is NOT in
+    // the local list when the completion fetch starts, so the
+    // present-at-start guard cannot be what saves it — only the
+    // deleteWallpaper tombstone recorded mid-flight (deleteWallpaper
+    // tombstones unconditionally, even for an id not currently shown)
+    // distinguishes "deleted during flight" from a genuine never-present
+    // download that must be added. (A fresh id: the tombstone set is
+    // module-level and the pin above already tombstoned workshop:9.)
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: {}, adjustments: {} } as never,
+      ],
+    });
+    let releaseList!: (listed: unknown) => void;
+    const listGate = new Promise<unknown>((resolve) => { releaseList = resolve; });
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'library_list_wallpapers') return listGate;
+      return responses[cmd] ?? null;
+    });
+    listeners.get('steam-download://progress')!({ payload: { workshopId: '424242', title: 'New', progressPercent: 100, state: 'completed' } });
+    await useAppStore.getState().deleteWallpaper('workshop:424242');
+    expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
+    releaseList([
+      { wallpaperId: 'workshop:1', workshopId: '1', isFavorite: false, userProperties: {}, adjustments: {} },
+      { wallpaperId: 'workshop:424242', workshopId: '424242', isFavorite: false, userProperties: {}, adjustments: {} },
+    ]);
+    await vi.waitFor(() => expect(useAppStore.getState().downloadsById['424242'].state).toBe('completed'));
+    await Promise.resolve();
+    await Promise.resolve();
     expect(useAppStore.getState().wallpapers.map((w) => w.wallpaperId)).toEqual(['workshop:1']);
   });
 
@@ -1643,6 +1707,49 @@ describe('round-9 landing/tombstone race pins', () => {
     expect(useAppStore.getState().monitors[0]).not.toMatchObject({ name: 'stale-load' });
   });
 
+  it('a pre-delete refreshLive landing after the delete scrub is dropped (the refreshLiveSeq bump distinguishes it)', async () => {
+    // refreshLive (not refreshAll) variant of the scrub-epoch pin above: the
+    // live snapshot was READ before the delete, the scrub lands during its
+    // flight, and deleteWallpaper's refreshLiveSeq bump is what distinguishes
+    // this pre-delete flight from a refresh started after the scrub (which
+    // must land normally). The stale snapshot must not resurrect the scrubbed
+    // playlist source on M1.
+    useAppStore.setState({
+      wallpapers: [
+        { wallpaperId: 'workshop:1', userProperties: {}, adjustments: {} } as never,
+        { wallpaperId: 'workshop:2', userProperties: {}, adjustments: {} } as never,
+      ],
+      playlists: [{ playlistId: 'pl1', name: 'P1', mode: 'mixed', intervalSeconds: 60, items: [{ kind: 'workshop', wallpaperId: 'workshop:1' }] } as never],
+      selectedPlaylistId: 'pl1',
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1' } as never],
+      selectedMonitorId: 'M1',
+    });
+    let releaseMonitors!: (monitors: unknown) => void;
+    const monitorsGate = new Promise<unknown>((resolve) => { releaseMonitors = resolve; });
+    let monitorCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitors_list') {
+        monitorCalls += 1;
+        // First call is the pre-delete refreshLive (held); any relaunched
+        // post-scrub refresh reads the scrubbed state.
+        return monitorCalls === 1 ? monitorsGate : [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null }];
+      }
+      return responses[cmd] ?? null;
+    });
+    const refreshing = useAppStore.getState().refreshLive();
+    await vi.waitFor(() => expect(monitorCalls).toBe(1));
+    // The delete succeeds and its scrub lands during the refresh flight.
+    await useAppStore.getState().deleteWallpaper('workshop:1');
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: { kind: 'photo_api' }, activeWallpaperId: null });
+    // The pre-delete snapshot still shows the deleted playlist playing on M1.
+    releaseMonitors([{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'playlist', playlistId: 'pl1' }, activeWallpaperId: 'workshop:1', name: 'stale-refresh' }]);
+    await refreshing;
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useAppStore.getState().monitors[0]).toMatchObject({ activeSource: { kind: 'photo_api' }, activeWallpaperId: null });
+    expect(useAppStore.getState().monitors[0]).not.toMatchObject({ name: 'stale-refresh' });
+  });
+
   it('write-error recovery does not resurrect the failed item when it was deleted mid-fetch (resurrectsDeleted fallback)', async () => {
     useAppStore.setState({
       wallpapers: [
@@ -1742,6 +1849,38 @@ describe('round-9 landing/tombstone race pins', () => {
     await applying;
     expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: 'workshop:9' });
     expect(useAppStore.getState().monitors[0]).not.toMatchObject({ name: 'stale-showlist' });
+  });
+
+  it('applyMonitorSource showList race: a monitors landing that REMOVES the monitor during the post-apply fetch is not re-inserted by the stale list', async () => {
+    // Removed-monitor variant of the pin above: the fresher landing is a
+    // refreshLive whose snapshot no longer contains M1 at all. Displays a
+    // snapshot removes count as landed for their per-monitor seq, so the
+    // stale showList snapshot (which still lists M1) must skip entirely —
+    // merging it would re-insert the removed display.
+    await useAppStore.getState().initAppListeners();
+    useAppStore.setState({
+      monitors: [{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } as never],
+      wallpapers: [],
+    });
+    let releaseShowList!: (monitors: unknown) => void;
+    const showListGate = new Promise<unknown>((resolve) => { releaseShowList = resolve; });
+    let monitorCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'monitors_list') {
+        monitorCalls += 1;
+        // First call is the apply's showList fetch (held); the refreshLive
+        // landing reads a backend that no longer has M1.
+        return monitorCalls === 1 ? showListGate : [];
+      }
+      return responses[cmd] ?? null;
+    });
+    const applying = useAppStore.getState().applyMonitorSource('M1', { kind: 'photo_api' });
+    await vi.waitFor(() => expect(monitorCalls).toBe(1));
+    await useAppStore.getState().refreshLive();
+    expect(useAppStore.getState().monitors).toEqual([]);
+    releaseShowList([{ monitorId: 'M1', userPaused: false, activeSource: { kind: 'photo_api' }, activeWallpaperId: null, name: 'stale-showlist' }]);
+    await applying;
+    expect(useAppStore.getState().monitors).toEqual([]);
   });
 
   it('a queued settings://changed whose consumption re-read REJECTS after a newer write landed does not publish its fallback payload (stillCurrent rejection guard)', async () => {

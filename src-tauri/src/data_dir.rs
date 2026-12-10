@@ -774,6 +774,53 @@ pub fn rewrite_moved_paths(
                 }
             }
         }
+        // Per-dir pending-delete marker keys embed the folder path in the
+        // key itself (`pending_delete_live_row:<dir>` /
+        // `pending_delete_owner:<dir>`): rename each key whose dir suffix
+        // moves to the new root (same prefix rules), or exact-key lookups
+        // under the new root miss a live-row override / owner token and the
+        // sweep can delete a live folder (or resurrect a tombstone). When
+        // the new-root key already exists it wins (it is the current
+        // spelling) and the stale old-root key is dropped.
+        for prefix in ["pending_delete_live_row:", "pending_delete_owner:"] {
+            let keys: Vec<(String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT key, value_json FROM settings \
+                     WHERE substr(key, 1, length(?1)) = ?1",
+                )?;
+                let mapped = stmt.query_map(params![prefix], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let mut rows = Vec::new();
+                for row in mapped {
+                    rows.push(row?);
+                }
+                rows
+            };
+            for (key, value_json) in keys {
+                let Some(suffix) = key.strip_prefix(prefix) else {
+                    continue;
+                };
+                let new_suffix = path_with_new_prefix(suffix, &old, &new);
+                if new_suffix == suffix {
+                    continue;
+                }
+                let new_key = format!("{prefix}{new_suffix}");
+                let new_key_exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)",
+                    params![new_key],
+                    |r| r.get(0),
+                )?;
+                if !new_key_exists {
+                    tx.execute(
+                        "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                        params![new_key, value_json],
+                    )?;
+                }
+                tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+                changed += 1;
+            }
+        }
     }
     // Case-insensitive matching is done in Rust over the fetched paths: SQLite
     // `lower()` folds ASCII only, missing non-ASCII folder-name case (and the
@@ -875,6 +922,22 @@ pub fn rewrite_moved_paths(
                     .iter()
                     .filter(|dir| path_with_new_prefix(dir, &old, &new) != dir.as_str())
                     .count();
+            }
+        }
+        // Marker keys embed the old root in the key: any key whose dir
+        // suffix still rewrites counts as uncovered, so the marker is
+        // kept and the (idempotent) rename is retried next launch.
+        for prefix in ["pending_delete_live_row:", "pending_delete_owner:"] {
+            let mut stmt =
+                conn.prepare("SELECT key FROM settings WHERE substr(key, 1, length(?1)) = ?1")?;
+            let mapped = stmt.query_map(params![prefix], |r| r.get::<_, String>(0))?;
+            for row in mapped {
+                let key = row?;
+                if let Some(suffix) = key.strip_prefix(prefix) {
+                    if path_with_new_prefix(suffix, &old, &new) != suffix {
+                        remaining += 1;
+                    }
+                }
             }
         }
     }

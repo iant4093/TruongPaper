@@ -35,12 +35,21 @@ const args = [...process.argv.slice(2)];
 // `--notes` is release-only and is removed from the args forwarded to Tauri.
 // `--target`/`--config` stay in `args` (the Tauri CLI needs them); they are
 // only read here for validation.
+/** First `--` terminator: flags after it are Tauri's, not ours, and must not
+ *  be parsed here (a `--config`/`--target`/`--notes` after `--` stays forwarded
+ *  verbatim and must not drive this script's manifest decisions). */
+function flagEndIndex() {
+  const idx = args.indexOf('--');
+  return idx < 0 ? args.length : idx;
+}
+
 /** @param {string} flag @returns {string | undefined} */
 function peekValueFlag(flag) {
-  const eq = args.find((a) => a.startsWith(`${flag}=`));
+  const end = flagEndIndex();
+  const eq = args.slice(0, end).find((a) => a.startsWith(`${flag}=`));
   if (eq !== undefined) return eq.slice(flag.length + 1);
   const idx = args.indexOf(flag);
-  if (idx < 0) return undefined;
+  if (idx < 0 || idx >= end) return undefined;
   const value = args[idx + 1];
   if (value === undefined || value.startsWith('--')) {
     fail(`${flag} requires a value.`);
@@ -50,18 +59,60 @@ function peekValueFlag(flag) {
 
 /** @param {string} flag */
 function removeFlag(flag) {
-  const eq = args.findIndex((a) => a.startsWith(`${flag}=`));
+  const end = flagEndIndex();
+  const eq = args.slice(0, end).findIndex((a) => a.startsWith(`${flag}=`));
   if (eq >= 0) {
     args.splice(eq, 1);
     return;
   }
   const idx = args.indexOf(flag);
-  if (idx >= 0) args.splice(idx, 2);
+  if (idx >= 0 && idx < end) args.splice(idx, 2);
 }
 
 const notes = peekValueFlag('--notes') ?? '';
 removeFlag('--notes');
-const targetArg = peekValueFlag('--target');
+/**
+ * The target triple as typed, in ANY form the Tauri CLI accepts: `--target v`,
+ * `--target=v`, `-t v`, `-tv`, `-t=v`, and boolean-short clusters carrying `-t`
+ * (`-dtv`, `-dt v`). The first occurrence before `--` wins here (the CLI itself
+ * rejects a repeated `--target`); a value-taking short (`-t`) owns the rest of
+ * its cluster, so `-tc…` is a target value, never a config.
+ * @returns {string | undefined}
+ */
+function peekTargetFlag() {
+  const end = flagEndIndex();
+  /** @param {number} idx @returns {string} */
+  const separateValue = (idx) => {
+    const value = args[idx + 1];
+    if (value === undefined || value.startsWith('--')) {
+      fail('--target requires a value.');
+    }
+    return value;
+  };
+  for (let i = 0; i < end; i += 1) {
+    const a = args[i];
+    if (a === '--target') return separateValue(i);
+    if (a.startsWith('--target=')) return a.slice('--target='.length);
+    if (a.startsWith('-') && !a.startsWith('--') && a.length > 1) {
+      const cluster = a.slice(1);
+      for (let j = 0; j < cluster.length; j += 1) {
+        const ch = cluster[j];
+        if (ch === 't') {
+          const rest = cluster.slice(j + 1);
+          if (rest.startsWith('=')) return rest.slice(1);
+          if (rest.length > 0) return rest;
+          return separateValue(i);
+        }
+        // Only known boolean shorts may precede `-t` in a cluster; any other
+        // short owns the rest of the arg as its value (or is rejected by the
+        // CLI later), so the scan stops there.
+        if (ch !== 'd' && ch !== 'v') break;
+      }
+    }
+  }
+  return undefined;
+}
+const targetArg = peekTargetFlag();
 // Tauri accepts `--config`, its `-c` alias, and `--config=<json>`, and merges
 // repeated occurrences in order (later values win). Mirror that here: collect
 // EVERY occurrence, validate each one (Tauri would reject a malformed config
@@ -73,7 +124,8 @@ const targetArg = peekValueFlag('--target');
 function collectConfigValues() {
   /** @type {string[]} */
   const values = [];
-  for (let i = 0; i < args.length; i += 1) {
+  const end = flagEndIndex();
+  for (let i = 0; i < end; i += 1) {
     const a = args[i];
     if (a === '--config' || a === '-c') {
       const value = args[i + 1];
@@ -84,58 +136,181 @@ function collectConfigValues() {
       i += 1;
     } else if (a.startsWith('--config=')) {
       values.push(a.slice('--config='.length));
+    } else if (a.startsWith('-') && !a.startsWith('--') && a.length > 1) {
+      // Short forms the CLI accepts: `-c<json>`, `-c=<json>`, and boolean-short
+      // clusters carrying `-c` (`-dc<json>`, `-dc <json>`). A `-t` earlier in
+      // the cluster owns the rest as ITS value, so `-tc…` is never a config.
+      const cluster = a.slice(1);
+      for (let j = 0; j < cluster.length; j += 1) {
+        const ch = cluster[j];
+        if (ch === 'c') {
+          const rest = cluster.slice(j + 1);
+          if (rest.startsWith('=')) {
+            values.push(rest.slice(1));
+          } else if (rest.length > 0) {
+            values.push(rest);
+          } else {
+            const value = args[i + 1];
+            if (value === undefined || value.startsWith('--')) {
+              fail('--config requires a value.');
+            }
+            values.push(value);
+            i += 1;
+          }
+          break;
+        }
+        if (ch !== 'd' && ch !== 'v') break;
+      }
     }
   }
   return values;
 }
+/** Keys that must never be merged: assigning/merging through them walks the
+ *  prototype chain (`target["__proto__"]`, `target.constructor.prototype`)
+ *  and would pollute every object in the process. Tauri config files never
+ *  legitimately carry them at merge depth. */
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 /**
- * Deep-merge `source` into `target`: plain objects merge key by key, every
- * other value (scalars, arrays, null) replaces — later configs win.
+ * Deep-merge `source` into `target` with RFC 7396 (JSON Merge Patch)
+ * semantics: plain objects merge key by key, `null` DELETES the key from the
+ * target, every other value (scalars, arrays) replaces — later configs win.
+ * Prototype-polluting keys are skipped at every depth, and object branches
+ * are copied through the merge (never aliased from the parsed source), so a
+ * hostile inline config cannot mutate `Object.prototype` or smuggle shared
+ * references into the effective config.
  * @param {Record<string, unknown>} target
  * @param {Record<string, unknown>} source
  * @returns {Record<string, unknown>}
  */
 function mergeConfig(target, source) {
   for (const [key, value] of Object.entries(source)) {
+    if (PROTO_KEYS.has(key)) continue;
+    if (value === null) {
+      delete target[key];
+      continue;
+    }
     const existing = target[key];
-    if (
-      value !== null && typeof value === 'object' && !Array.isArray(value)
-      && existing !== null && typeof existing === 'object' && !Array.isArray(existing)
-    ) {
-      mergeConfig(/** @type {Record<string, unknown>} */ (existing), /** @type {Record<string, unknown>} */ (value));
+    if (typeof value === 'object' && !Array.isArray(value)) {
+      if (existing !== null && typeof existing === 'object' && !Array.isArray(existing)) {
+        mergeConfig(/** @type {Record<string, unknown>} */ (existing), /** @type {Record<string, unknown>} */ (value));
+      } else {
+        target[key] = mergeConfig({}, /** @type {Record<string, unknown>} */ (value));
+      }
     } else {
       target[key] = value;
     }
   }
   return target;
 }
-/** @type {Record<string, unknown>} */
-let mergedOverride = {};
+/** The triple whose platform config (if any) Tauri would merge for this build.
+ *  Resolved once here (validation happens below) because the effective-config
+ *  extraction needs the platform even when the triple turns out unsupported. */
+const requestedTriple = targetArg ?? process.env.TAURI_ENV_TARGET_TRIPLE ?? hostTargetTriple();
+/**
+ * Effective config = tauri.conf.json, merged with the platform config
+ * (`tauri.macos|windows|linux.conf.json` beside it, which the Tauri CLI
+ * auto-merges for the target platform), then patched in order by every
+ * `--config` value (RFC 7396: `null` deletes from the effective config, so a
+ * nulled `version` falls through to Cargo.toml and an explicit empty
+ * `endpoints: []` does NOT resurrect the base endpoint).
+ * @type {Record<string, unknown>}
+ */
+const effectiveConf = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+{
+  const platformSlug = requestedTriple?.includes('windows')
+    ? 'windows'
+    : requestedTriple?.includes('darwin')
+      ? 'macos'
+      : requestedTriple?.includes('linux')
+        ? 'linux'
+        : null;
+  if (platformSlug) {
+    const platformPath = join(root, 'src-tauri', `tauri.${platformSlug}.conf.json`);
+    if (existsSync(platformPath)) {
+      /** @type {unknown} */
+      let platformConf;
+      try {
+        platformConf = JSON.parse(readFileSync(platformPath, 'utf8'));
+      } catch (err) {
+        fail(`Platform config ${platformPath} is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (platformConf === null || typeof platformConf !== 'object' || Array.isArray(platformConf)) {
+        fail(`Platform config ${platformPath} must be a JSON object.`);
+      }
+      mergeConfig(effectiveConf, /** @type {Record<string, unknown>} */ (platformConf));
+    }
+  }
+}
 for (const configArg of collectConfigValues()) {
-  if (!configArg.trim().startsWith('{')) {
-    fail('--config must be an inline JSON object (e.g. --config \'{"version":"1.2.3"}\').');
+  /** @type {string} */
+  let configText;
+  /** @type {string} */
+  let configLabel;
+  if (configArg.trim().startsWith('{')) {
+    configText = configArg;
+    configLabel = 'inline --config value';
+  } else {
+    // File-path form (the CLI resolves it against the working directory,
+    // which the build below pins to the repo root — mirror that here).
+    const configPath = resolve(root, configArg);
+    if (!existsSync(configPath)) {
+      fail(`--config file not found: ${configArg} (looked at ${configPath}). Pass an inline JSON object or a path to a config file.`);
+    }
+    if (!configPath.toLowerCase().endsWith('.json')) {
+      const ext = configPath.match(/\.[^.]+$/)?.[0] ?? '(no extension)';
+      fail(
+        `--config file "${configArg}" is ${ext}: release.mjs only reads .json config files. ` +
+        'The Tauri CLI also accepts .json5/.toml files — convert the file to JSON and pass that path instead.',
+      );
+    }
+    configText = readFileSync(configPath, 'utf8');
+    configLabel = `--config file "${configArg}"`;
   }
   /** @type {unknown} */
   let parsed;
   try {
-    parsed = JSON.parse(configArg);
+    parsed = JSON.parse(configText);
   } catch (err) {
-    fail(`--config is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
+    fail(`${configLabel} is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    fail('--config must be a JSON object.');
+    fail(`${configLabel} must be a JSON object.`);
   }
-  mergedOverride = mergeConfig(mergedOverride, /** @type {Record<string, unknown>} */ (parsed));
+  mergeConfig(effectiveConf, /** @type {Record<string, unknown>} */ (parsed));
 }
-/** @type {{ version?: string, plugins?: { updater?: { endpoints?: string[] } } }} */
-const override = /** @type {{ version?: string, plugins?: { updater?: { endpoints?: string[] } } }} */ (mergedOverride);
-
-const conf = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8'));
-const version = override.version ?? conf.version;
+/** `[package].version` from src-tauri/Cargo.toml: the fallback Tauri itself
+ *  uses when the effective config carries no version (absent, or deleted by
+ *  an RFC 7396 `null` patch). */
+function cargoPackageVersion() {
+  try {
+    const cargo = readFileSync(join(root, 'src-tauri', 'Cargo.toml'), 'utf8');
+    return cargo.match(/^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1];
+  } catch {
+    return undefined;
+  }
+}
+const version = effectiveConf.version ?? cargoPackageVersion();
 if (!/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(String(version))) {
   fail(`Invalid version "${version}": expected <major>.<minor>.<patch> (optional -prerelease/+build).`);
 }
-const endpoint = override.plugins?.updater?.endpoints?.[0] ?? conf.plugins?.updater?.endpoints?.[0] ?? '';
+const effectiveUpdater = /** @type {{ endpoints?: unknown } | undefined} */ (
+  /** @type {{ plugins?: { updater?: { endpoints?: unknown } } }} */ (effectiveConf).plugins?.updater
+);
+let endpoint = '';
+if (effectiveUpdater != null && typeof effectiveUpdater === 'object' && Object.hasOwn(effectiveUpdater, 'endpoints') && effectiveUpdater.endpoints !== undefined) {
+  // Present in the EFFECTIVE config (base, platform or any --config patch):
+  // it replaces the base list wholesale. An explicit [] therefore yields ''
+  // (refused below) instead of resurrecting the base endpoint Tauri did not
+  // build this archive with.
+  if (!Array.isArray(effectiveUpdater.endpoints)) {
+    fail('Invalid updater endpoints in the effective config: plugins.updater.endpoints must be an array of strings.');
+  }
+  const first = effectiveUpdater.endpoints[0];
+  if (first !== undefined && typeof first !== 'string') {
+    fail('Invalid updater endpoints in the effective config: plugins.updater.endpoints must be an array of strings.');
+  }
+  endpoint = first ?? '';
+}
 
 // --- Target / platform validation ---
 // The manifest platform key must be derived from a validated target triple,
@@ -147,7 +322,7 @@ const PLATFORM_BY_TARGET = {
   'x86_64-pc-windows-msvc': 'windows-x86_64',
   'aarch64-pc-windows-msvc': 'windows-aarch64',
 };
-let targetTriple = targetArg ?? process.env.TAURI_ENV_TARGET_TRIPLE ?? hostTargetTriple();
+let targetTriple = requestedTriple;
 // Object.hasOwn, not a truthiness read: PLATFORM_BY_TARGET['__proto__'] /
 // ['constructor'] / ['toString'] resolve through the prototype chain and
 // must not pass as a supported target.

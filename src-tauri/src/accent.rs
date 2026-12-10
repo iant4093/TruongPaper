@@ -273,7 +273,11 @@ mod imp {
         monitor_id: &str,
         wallpaper_id: &str,
     ) -> Option<String> {
-        let routed = state.host.route_apply(monitor_id, true);
+        // Install-time routing: `wallpaper_applied` runs right after the
+        // install, so read the entry the runtime actually landed on
+        // (host snapshot of installed runtimes) instead of re-deriving
+        // apply routing from the incoming kind.
+        let routed = state.host.routed_entry_id(monitor_id);
         if routed == monitor_id {
             return None;
         }
@@ -322,15 +326,28 @@ mod imp {
         let Some(state) = app.try_state::<AppState>() else {
             return;
         };
+        // Pre-install: the photo has not landed yet, so routing is the
+        // apply-time decision for a span-eligible (photo) runtime.
+        let routed = state.host.route_apply(monitor_id, true);
+        photo_shown_routed(app, &state, monitor_id, &routed, path, decoded);
+    }
+
+    fn photo_shown_routed(
+        app: &AppHandle,
+        state: &AppState,
+        monitor_id: &str,
+        routed: &str,
+        path: &Path,
+        decoded: Option<&RgbaImageData>,
+    ) {
         // Photos are span-eligible: a photo shown via a secondary display
         // draws from the span source, so the routed entry counts for the
         // primary check exactly like in `wallpaper_applied`.
-        let routed = state.host.route_apply(monitor_id, true);
-        let on_primary = is_primary(app, monitor_id) || is_primary(app, &routed);
-        if !enabled(&state) || !on_primary {
+        let on_primary = is_primary(app, monitor_id) || is_primary(app, routed);
+        if !enabled(state) || !on_primary {
             return;
         }
-        photo_color(app, &state, path, decoded);
+        photo_color(app, state, path, decoded);
     }
 
     /// The photo at `path` has just been *installed* on `monitor_id` (the
@@ -363,7 +380,16 @@ mod imp {
         decoded: Option<&RgbaImageData>,
     ) {
         PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
-        photo_shown(app, monitor_id, path, decoded);
+        // Install-time routing: the install has landed, so attribute the
+        // photo to the entry it actually drew from (host snapshot of the
+        // installed runtimes) rather than the pre-install apply decision
+        // `photo_shown` made — a span publish between show and install
+        // must not re-attribute the accent to the wrong display.
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let routed = state.host.routed_entry_id(monitor_id);
+        photo_shown_routed(app, &state, monitor_id, &routed, path, decoded);
     }
 
     fn photo_color(

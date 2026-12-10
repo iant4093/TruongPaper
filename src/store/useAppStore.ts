@@ -390,6 +390,10 @@ export const useAppStore = create<AppState>((set, get) => {
   let photoStatusSeq = 0;
   /** Latest `fetchPublicCatalog` start seq: a stale resolve must not overwrite a newer catalog. */
   let catalogSeq = 0;
+  /** Newest successful catalog fetch: a newer fetch failing must fall back to it
+   *  instead of discarding an older success that resolves after the failure. */
+  let lastSuccessfulCatalogSeq = 0;
+  let lastSuccessfulCatalog: PublicCatalogAlbum[] | null = null;
   /** Bumped by every fresh live snapshot/event that makes an in-flight `refreshLive` stale. */
   let refreshLiveSeq = 0;
   /** Bumped by every `loadAll`; an older full load landing after a newer one is dropped. */
@@ -440,6 +444,13 @@ export const useAppStore = create<AppState>((set, get) => {
   let settingsChangedSeq = 0;
   let queuedSettingsChangedSeq = 0;
   let queuedSettingsPayload: AppSettings | null = null;
+  /** Arrival seq of the last `settings://changed` already reflected in a published
+   *  settings value (a direct event landing, or a queued event consumed after a
+   *  write settled). A write's own `settings_get` publish does NOT advance it:
+   *  that read can race the queued broadcast, so the settling write's start seq
+   *  alone must not gate consumption — the consumption-time comparison against
+   *  this seq decides whether the queued arrival is already published. */
+  let publishedSettingsSeq = 0;
   /** Bumped when local playlists/albums/presets change through their actions. */
   let playlistsSeq = 0;
   let albumsSeq = 0;
@@ -693,8 +704,15 @@ export const useAppStore = create<AppState>((set, get) => {
     // Presets cascade-delete with the wallpaper backend-side (same transaction);
     // mirror that locally instead of leaving orphaned presets behind.
     const { [wallpaperId]: _deletedPresets, ...presetsByWallpaper } = state.presetsByWallpaper;
+    // Diagnostics for the deleted wallpaper (and any other id no longer listed)
+    // are stale once the scrub lands: prune them with the wallpaper itself.
+    const survivingIds = new Set(wallpapers.map((w) => w.wallpaperId));
+    const diagnosticsByWallpaper = Object.fromEntries(
+      Object.entries(state.diagnosticsByWallpaper).filter(([id]) => survivingIds.has(id)),
+    );
     return {
       presetsByWallpaper,
+      diagnosticsByWallpaper,
       wallpapers,
       selectedWallpaperId: wallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId)
         ? state.selectedWallpaperId
@@ -702,8 +720,14 @@ export const useAppStore = create<AppState>((set, get) => {
       playlists,
       selectedPlaylistId:
         state.selectedPlaylistId && dropped.has(state.selectedPlaylistId) ? null : state.selectedPlaylistId,
+      // Fall back EVERY display referencing the deleted wallpaper, mirroring the
+      // backend switch: direct workshop displays, displays whose playlist was
+      // dropped by the scrub, and displays still sourced to a surviving playlist
+      // while showing the deleted item (their next refresh re-advances them).
       monitors: state.monitors.map((m) =>
-        m.activeSource?.kind === 'playlist' && dropped.has(m.activeSource.playlistId)
+        (m.activeSource?.kind === 'playlist' && dropped.has(m.activeSource.playlistId))
+        || m.activeWallpaperId === wallpaperId
+        || (m.activeSource?.kind === 'workshop' && m.activeSource.wallpaperId === wallpaperId)
           ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null }
           : m
       ),
@@ -865,12 +889,19 @@ export const useAppStore = create<AppState>((set, get) => {
           // flight keeps its (possibly empty) live value — array emptiness is
           // not a never-landed signal (the seq only moves on an actual landing).
           const keepLiveMonitors = monitorsStale;
+          const effectiveWallpapers = wallpapersStale ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites);
           return {
             loaded: true,
             photoStatus: photoStale && state.photoStatus ? state.photoStatus : photoStatus,
             monitors: keepLiveMonitors ? state.monitors : mergeLiveMonitors(state.monitors, monitors, false, pendingVolumes, pendingVolumeSeq),
             policyStateByMonitor: keepLiveMonitors ? state.policyStateByMonitor : mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
-            wallpapers: wallpapersStale ? state.wallpapers : mergeListedWallpapers(state.wallpapers, wallpapers, pendingWrites),
+            wallpapers: effectiveWallpapers,
+            // Diagnostics are keyed by wallpaper: ids the landed list no longer
+            // contains are stale and dropped with the landing.
+            diagnosticsByWallpaper: Object.fromEntries(
+              Object.entries(state.diagnosticsByWallpaper)
+                .filter(([id]) => effectiveWallpapers.some((w) => w.wallpaperId === id)),
+            ),
             settings: settingsStale ? state.settings : settings,
             selectedMonitorId: keepLiveMonitors ? state.selectedMonitorId
               : monitors.some((m) => m.monitorId === state.selectedMonitorId)
@@ -948,6 +979,11 @@ export const useAppStore = create<AppState>((set, get) => {
               ? state.selectedMonitorId
               : monitors[0]?.monitorId ?? null,
           wallpapers: effectiveWallpapers,
+          // Diagnostics keyed by wallpaper ids the landed list dropped are stale.
+          diagnosticsByWallpaper: Object.fromEntries(
+            Object.entries(state.diagnosticsByWallpaper)
+              .filter(([id]) => effectiveWallpapers.some((w) => w.wallpaperId === id)),
+          ),
           selectedWallpaperId: effectiveWallpapers.some((w) => w.wallpaperId === state.selectedWallpaperId) ? state.selectedWallpaperId : null,
           settings: settingsStale ? state.settings : settings,
           playlists: effectivePlaylists,
@@ -1338,7 +1374,11 @@ export const useAppStore = create<AppState>((set, get) => {
             queuedSettingsPayload = payload;
             return;
           }
-          updateDisplay(() => { settingsLandedSeq += 1; set({ settings: payload }); });
+          updateDisplay(() => {
+            settingsLandedSeq += 1;
+            publishedSettingsSeq = Math.max(publishedSettingsSeq, arrivalSeq);
+            set({ settings: payload });
+          });
         }),
         listen<PlaybackPauseChanged>('playback://pause-changed', ({ payload }) => {
           updateDisplay(() => {
@@ -1492,12 +1532,28 @@ export const useAppStore = create<AppState>((set, get) => {
 
     fetchPublicCatalog: async () => {
       const seq = ++catalogSeq;
-      const publicCatalog = await invoke<PublicCatalogAlbum[]>('photo_fetch_public_catalog');
-      // A newer fetch started meanwhile: its (later) resolve owns the catalog;
-      // this stale snapshot must not overwrite it. The caller still gets the
-      // value it fetched.
-      if (seq === catalogSeq) set({ publicCatalog });
-      return publicCatalog;
+      try {
+        const publicCatalog = await invoke<PublicCatalogAlbum[]>('photo_fetch_public_catalog');
+        // Record the newest success: a newer fetch failing later falls back to
+        // it, and an older success resolving after that failure still lands
+        // (its seq is then the newest success). A stale success resolving after
+        // a NEWER success must not overwrite it. The caller still gets the
+        // value it fetched either way.
+        if (seq > lastSuccessfulCatalogSeq) {
+          lastSuccessfulCatalogSeq = seq;
+          lastSuccessfulCatalog = publicCatalog;
+        }
+        if (seq === lastSuccessfulCatalogSeq) set({ publicCatalog });
+        return publicCatalog;
+      } catch (error) {
+        // The newest fetch failed: restore the last successful catalog instead
+        // of discarding it (an older fetch may still resolve after this and
+        // supersede it as the newest success). The failure still propagates.
+        if (seq === catalogSeq && lastSuccessfulCatalog) {
+          set({ publicCatalog: lastSuccessfulCatalog });
+        }
+        throw error;
+      }
     },
 
     addAlbum: async (urlOrSlug, displayName) => {
@@ -1817,11 +1873,19 @@ export const useAppStore = create<AppState>((set, get) => {
             ...monitors.map((m) => m.monitorId),
             ...get().monitors.map((m) => m.monitorId).filter((id) => !reloadMonitorIds.has(id)),
           ]);
-          set((state) => ({
+          set((state) => {
             // Local paused state and any unsent volume debounce win over this reload.
-            monitors: mergeLiveMonitors(state.monitors, monitors, true, pendingVolumes, pendingVolumeSeq),
-            policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
-          }));
+            const mergedMonitors = mergeLiveMonitors(state.monitors, monitors, true, pendingVolumes, pendingVolumeSeq);
+            return {
+              monitors: mergedMonitors,
+              // A display can disappear in this reload: repair a selection that
+              // pointed at it instead of leaving a stale selectedMonitorId.
+              selectedMonitorId: mergedMonitors.some((m) => m.monitorId === state.selectedMonitorId)
+                ? state.selectedMonitorId
+                : mergedMonitors[0]?.monitorId ?? null,
+              policyStateByMonitor: mergePolicySeed(state.policyStateByMonitor, monitors, startPolicySeq),
+            };
+          });
         }
       } catch { /* the next refresh will catch up */ }
       // The row was deleted but a display refresh failed backend-side: the local
@@ -2042,7 +2106,15 @@ export const useAppStore = create<AppState>((set, get) => {
             delete rest[monitorId];
             policyStateByMonitor = rest;
           }
-          return { monitors: mergedMonitors, policyStateByMonitor };
+          return {
+            monitors: mergedMonitors,
+            policyStateByMonitor,
+            // The applied display may have disappeared in this reload: repair a
+            // selection that pointed at a now-absent monitor.
+            selectedMonitorId: mergedMonitors.some((m) => m.monitorId === state.selectedMonitorId)
+              ? state.selectedMonitorId
+              : mergedMonitors[0]?.monitorId ?? null,
+          };
         });
       };
       try {
@@ -2227,12 +2299,17 @@ export const useAppStore = create<AppState>((set, get) => {
         throw error;
       } finally {
         settingsInFlight--;
-        // A `settings://changed` arrived while this write was in flight and was queued
+        // A `settings://changed` arrived while a write was in flight and was queued
         // instead of dropped. Once the last in-flight write settles, re-read the
         // backend and publish it (above the write's own publish) when the queued
-        // arrival is newer than this write's baseline. Skipped when a newer write
+        // arrival is not yet published: newer than this write's start baseline OR
+        // newer than the last published settings seq at consumption time. The
+        // second comparison covers a last settler that STARTED after the queued
+        // arrival (its start baseline already includes it) while its own read
+        // raced the broadcast and never published it. Skipped when a newer write
         // or a newer changed event landed during the re-read — those publish fresher.
-        if (settingsInFlight === 0 && queuedSettingsChangedSeq > startChangedSeq) {
+        if (settingsInFlight === 0 && queuedSettingsChangedSeq > 0
+          && (queuedSettingsChangedSeq > startChangedSeq || queuedSettingsChangedSeq > publishedSettingsSeq)) {
           const consumedSeq = queuedSettingsChangedSeq;
           const consumedPayload = queuedSettingsPayload;
           const settingsSeqAtConsume = settingsSeq;
@@ -2243,11 +2320,13 @@ export const useAppStore = create<AppState>((set, get) => {
             const settings = await invoke<AppSettings>('settings_get');
             if (stillCurrent()) {
               settingsLandedSeq += 1;
+              publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
               set({ settings });
             }
           } catch {
             if (stillCurrent() && consumedPayload) {
               settingsLandedSeq += 1;
+              publishedSettingsSeq = Math.max(publishedSettingsSeq, consumedSeq);
               set({ settings: consumedPayload });
             }
           }

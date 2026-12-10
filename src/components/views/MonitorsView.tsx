@@ -63,11 +63,16 @@ export function routedSpanPhoto(
   // Check EVERY exact-source candidate: the first match's resolved/direct
   // photo being null (suppressed resolved photo, no direct entry keyed by
   // it) must not stop the search — a later display carrying the same
-  // exact source may hold the on-screen photo.
-  for (const exact of candidates) {
-    if (sourceKey(exact.activeSource) !== sourceKey(source.activeSource)) continue;
+  // exact source may hold the on-screen photo. Resolved photos are checked
+  // across ALL candidates before any direct photoStatus entry: a later
+  // candidate's resolved (actually-on-screen) photo takes precedence over
+  // an earlier candidate's direct entry.
+  const exacts = candidates.filter((m) => sourceKey(m.activeSource) === sourceKey(source.activeSource));
+  for (const exact of exacts) {
     const resolved = resolvedPhoto(exact);
     if (resolved) return resolved;
+  }
+  for (const exact of exacts) {
     const direct = photoStatus?.currentPhotoByMonitor?.[exact.monitorId] ?? null;
     if (direct) return direct;
   }
@@ -367,6 +372,7 @@ export const MonitorsView: React.FC = () => {
       let cloned = 0;
       let failed = 0;
       let parked = 0;
+      const parkedIds = new Set<string>();
       let firstError: unknown = null;
       for (const monitorId of targets) {
         if (monitorId === activeId) continue;
@@ -383,9 +389,31 @@ export const MonitorsView: React.FC = () => {
           } else cloned += 1;
         }
         catch (err) {
-          if (err instanceof CancelledError) parked += 1;
+          if (err instanceof CancelledError) { parked += 1; parkedIds.add(monitorId); }
           else { failed += 1; firstError ??= err; }
         }
+      }
+      // Re-verify EVERY display after the loop (not only at apply time and
+      // not only the origin): a display cloned early can be rotated or
+      // superseded while later displays are still being applied, and the
+      // final tally must reflect where every display ended up. Parked
+      // (trust-awaiting) displays stay parked unless they have since landed.
+      {
+        let finalCloned = 0;
+        let finalFailed = 0;
+        for (const monitorId of targets) {
+          if (monitorId === activeId) continue;
+          if (matchesExpected(monitorId, activeSource)) {
+            finalCloned += 1;
+            if (parkedIds.delete(monitorId)) parked -= 1;
+          } else if (!parkedIds.has(monitorId)) {
+            finalFailed += 1;
+            const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+            firstError ??= new Error(`${monitorLabel(landed ?? active)} did not change`);
+          }
+        }
+        cloned = finalCloned;
+        failed = finalFailed;
       }
       // Include the active display itself in verification: if its source
       // changed under the clone (rotation, another window), the targets got

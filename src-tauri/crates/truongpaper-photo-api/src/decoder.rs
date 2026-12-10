@@ -29,12 +29,34 @@ pub const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 /// the RIFF chunk table is pre-scanned and an oversized EXIF chunk is rejected up front.
 pub const MAX_WEBP_EXIF_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Result of the WebP prescan: the EXIF-over-limit verdict plus the
+/// retained-allocation features (animated canvas, lossless/ALPH presence)
+/// the decode limit check needs.
+#[derive(Debug, Default, Clone, Copy)]
+struct WebpPrescan {
+    /// An `EXIF` chunk exceeds [`MAX_WEBP_EXIF_BYTES`], or the scan budget
+    /// ran out before the walk finished (fail closed: chunks beyond the
+    /// budget are assumed present, mirroring image-webp's registration of
+    /// ANMF/EXIF subchunks the decoder would reach).
+    over_exif_limit: bool,
+    is_webp: bool,
+    animated: bool,
+    canvas: Option<(u32, u32)>,
+    has_vp8l: bool,
+    alph_lossless: bool,
+}
+
 /// Whether the seekable input is a WebP whose `EXIF` RIFF chunk exceeds
 /// [`MAX_WEBP_EXIF_BYTES`]. Only chunk headers are read (8 bytes per chunk, seeking over
 /// payloads); the reader position is restored before returning.
 fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
+    webp_prescan(reader).over_exif_limit
+}
+
+fn webp_prescan<R: BufRead + Seek>(reader: &mut R) -> WebpPrescan {
+    let mut out = WebpPrescan::default();
     let Ok(start) = reader.stream_position() else {
-        return false;
+        return out;
     };
     let restore = |reader: &mut R| {
         let _ = reader.seek(SeekFrom::Start(start));
@@ -44,7 +66,10 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
     // remaining stream is `remaining/8`; cap that further at an absolute
     // 1<<20 iterations so a header-stuffed (or seek-stuffed) stream cannot
     // turn the prescan into unbounded seek/read work. Past the budget the
-    // prescan gives up (not flagged) and the decoder path decides.
+    // prescan FAILS CLOSED (flagged over-limit): image-webp registers
+    // ANMF/EXIF subchunks the decoder reaches beyond anything this scan
+    // covered, so an unscanned suffix is assumed to carry an oversized
+    // EXIF rather than letting `orientation()` materialize it.
     let mut iter_budget: usize = match reader.seek(SeekFrom::End(0)) {
         Ok(end) => {
             let _ = reader.seek(SeekFrom::Start(start));
@@ -63,12 +88,13 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
     let mut header = [0u8; 12];
     if reader.read_exact(&mut header).is_err() {
         restore(reader);
-        return false;
+        return out;
     }
     if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
         restore(reader);
-        return false;
+        return out;
     }
+    out.is_webp = true;
     let mut riff_end = u64::from(u32::from_le_bytes([
         header[4], header[5], header[6], header[7],
     ]))
@@ -84,6 +110,15 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
             u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])),
         ))
     };
+    let read_byte_at = |reader: &mut R, rel: u64| -> Option<u8> {
+        reader
+            .seek(SeekFrom::Start(start.saturating_add(rel)))
+            .ok()?;
+        let mut b = [0u8; 1];
+        reader.read_exact(&mut b).ok()?;
+        Some(b[0])
+    };
+    let mut seen_top_alph = false;
     let mut offset = 12u64;
     // Mirror image-webp's header bound: its scan loop runs `while position <
     // max_position` and reads a full 8-byte header there, so a header
@@ -92,8 +127,10 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
     // here missed exactly those trailing headers.
     while offset < riff_end {
         if iter_budget == 0 {
+            // Budget exhausted mid-walk: fail closed (see the budget note).
+            out.over_exif_limit = true;
             restore(reader);
-            return false;
+            return out;
         }
         iter_budget -= 1;
         let Some((fourcc, size)) = read_chunk_at(reader, offset) else {
@@ -106,10 +143,37 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
         if offset == 12 && &fourcc == b"VP8X" {
             riff_end =
                 riff_end.saturating_add(u64::from((size as u32).saturating_add((size as u32) & 1)));
+            // Retained-allocation features from the VP8X payload: animation
+            // flag (byte 0, bit 1) and canvas (24-bit LE w-1/h-1 at +4/+7).
+            if let Some(flags) = read_byte_at(reader, offset + 8) {
+                out.animated = flags & 0x02 != 0;
+            }
+            let canvas = read_byte_at(reader, offset + 12)
+                .zip(read_byte_at(reader, offset + 13))
+                .zip(read_byte_at(reader, offset + 14))
+                .zip(read_byte_at(reader, offset + 15))
+                .zip(read_byte_at(reader, offset + 16))
+                .zip(read_byte_at(reader, offset + 17));
+            if let Some((((((w0, w1), w2), h0), h1), h2)) = canvas {
+                out.canvas = Some((
+                    (u32::from(w0) | (u32::from(w1) << 8) | (u32::from(w2) << 16)) + 1,
+                    (u32::from(h0) | (u32::from(h1) << 8) | (u32::from(h2) << 16)) + 1,
+                ));
+            }
+        }
+        if &fourcc == b"VP8L" {
+            out.has_vp8l = true;
+        }
+        if &fourcc == b"ALPH" && !seen_top_alph {
+            seen_top_alph = true;
+            if size >= 1 && read_byte_at(reader, offset + 8).is_some_and(|b| b & 0b11 == 1) {
+                out.alph_lossless = true;
+            }
         }
         if &fourcc == b"EXIF" && size > MAX_WEBP_EXIF_BYTES {
+            out.over_exif_limit = true;
             restore(reader);
-            return true;
+            return out;
         }
         // Descend ANMF frames: image-webp registers the first frame's subchunks as
         // top-level chunks, so an oversized EXIF subchunk inside an ANMF payload
@@ -137,7 +201,11 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
             let mut first_payload_start: Option<u64> = None;
             loop {
                 if iter_budget == 0 {
-                    break;
+                    // Budget exhausted inside ANMF subchunks: fail closed
+                    // (an oversized EXIF subchunk may sit beyond the scan).
+                    out.over_exif_limit = true;
+                    restore(reader);
+                    return out;
                 }
                 iter_budget -= 1;
                 let readable = if seen == 0 {
@@ -161,9 +229,20 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
                 if seen == 0 {
                     first_payload_start = Some(sub.saturating_add(8));
                 }
+                if &sub_fourcc == b"VP8L" {
+                    out.has_vp8l = true;
+                }
+                if &sub_fourcc == b"ALPH"
+                    && !out.alph_lossless
+                    && sub_size >= 1
+                    && read_byte_at(reader, read_at + 8).is_some_and(|b| b & 0b11 == 1)
+                {
+                    out.alph_lossless = true;
+                }
                 if &sub_fourcc == b"EXIF" && sub_size > MAX_WEBP_EXIF_BYTES {
+                    out.over_exif_limit = true;
                     restore(reader);
-                    return true;
+                    return out;
                 }
                 sub = sub.saturating_add(
                     8 + u64::from((sub_size as u32).saturating_add((sub_size as u32) & 1)),
@@ -175,7 +254,7 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
             offset.saturating_add(8 + u64::from((size as u32).saturating_add((size as u32) & 1)));
     }
     restore(reader);
-    false
+    out
 }
 
 /// Decoder limits applied BEFORE `into_decoder()` constructs the format decoder.
@@ -295,7 +374,14 @@ fn jpeg_prescan_dimensions<R: BufRead + Seek>(reader: &mut R, start: u64) -> Opt
 
 /// Rejects a decoder whose header declares absurd dimensions/total_bytes, before
 /// `from_decoder` allocates the full pixel buffer from those untrusted numbers.
-fn check_decoder_limits<D: ImageDecoder>(decoder: &D) -> PhotoApiResult<()> {
+/// For WebP the bound is retained-aware: `total_bytes` covers only the output
+/// buffer, but animated decode also retains a full-canvas buffer plus the
+/// current frame buffer, VP8L retains predictor/color subimages (~1/2 B/px),
+/// and a lossless ALPH holds a 4B/px temporary plus the 1B/px plane — all
+/// sized from the VP8X canvas when the prescan found one. The estimated
+/// retained peak must fit the same budget, at 4 bytes per canvas pixel when
+/// lossless/animated features are detectable.
+fn check_decoder_limits<D: ImageDecoder>(decoder: &D, prescan: &WebpPrescan) -> PhotoApiResult<()> {
     let (width, height) = decoder.dimensions();
     if width == 0 || height == 0 {
         return Err(PhotoApiError::Rejected(format!(
@@ -307,10 +393,26 @@ fn check_decoder_limits<D: ImageDecoder>(decoder: &D) -> PhotoApiResult<()> {
             "image dimensions {width}x{height} exceed the {MAX_DECODE_DIMENSION}px decode limit"
         )));
     }
-    if decoder.total_bytes() > MAX_DECODE_BYTES {
+    let mut retained_peak = decoder.total_bytes();
+    if prescan.is_webp {
+        let (cw, ch) = prescan.canvas.unwrap_or((width, height));
+        let canvas_px = u64::from(cw).saturating_mul(u64::from(ch));
+        let canvas_bytes = canvas_px.saturating_mul(4);
+        retained_peak = retained_peak.max(canvas_bytes);
+        if prescan.animated {
+            // Canvas buffer + current frame buffer (frame <= canvas).
+            retained_peak = retained_peak.saturating_add(canvas_bytes);
+        }
+        if prescan.has_vp8l {
+            retained_peak = retained_peak.saturating_add(canvas_px / 2);
+        }
+        if prescan.alph_lossless {
+            retained_peak = retained_peak.saturating_add(canvas_px.saturating_mul(5));
+        }
+    }
+    if retained_peak > MAX_DECODE_BYTES {
         return Err(PhotoApiError::Rejected(format!(
-            "image decodes to {} bytes, over the {MAX_DECODE_BYTES}-byte limit",
-            decoder.total_bytes()
+            "image decodes to {retained_peak} retained bytes, over the {MAX_DECODE_BYTES}-byte limit"
         )));
     }
     Ok(())
@@ -328,13 +430,13 @@ fn swaps_axes(orientation: Orientation) -> bool {
 
 /// [`inspect_display_dimensions_from_reader`] body once the size/SOF prescans
 /// have passed: build the decoder under the inspect allocation budget.
-fn inspect_with_decoder<R: BufRead + Seek>(reader: R) -> Option<(u32, u32)> {
+fn inspect_with_decoder<R: BufRead + Seek>(reader: R, prescan: &WebpPrescan) -> Option<(u32, u32)> {
     let mut reader = ImageReader::new(reader).with_guessed_format().ok()?;
     reader.limits(decoder_limits(INSPECT_MAX_ALLOC_BYTES));
     let mut decoder = reader.into_decoder().ok()?;
     // Limits BEFORE orientation(): asking a WebP decoder for its orientation materializes
     // the EXIF chunk, so an oversized header must be rejected without ever reaching it.
-    check_decoder_limits(&decoder).ok()?;
+    check_decoder_limits(&decoder, prescan).ok()?;
     let (raw_w, raw_h) = decoder.dimensions();
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     if swaps_axes(orientation) {
@@ -367,7 +469,8 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
     if stream_len.is_some_and(|len| len > MAX_INSPECT_BYTES) {
         return None;
     }
-    if webp_exif_chunk_over_limit(&mut reader) {
+    let prescan = webp_prescan(&mut reader);
+    if prescan.over_exif_limit {
         return None;
     }
     let jpeg_dims = jpeg_prescan_dimensions(&mut reader, start);
@@ -384,7 +487,7 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
     // Always cap the reader handed to the decoder: even when the SOF prescan
     // found nothing (or the stream length was unknown to the seek check
     // above), the decoder construction must never read past the inspect cap.
-    inspect_with_decoder(reader.take(MAX_INSPECT_BYTES))
+    inspect_with_decoder(reader.take(MAX_INSPECT_BYTES), &prescan)
 }
 
 /// [`inspect_display_dimensions_from_reader`] for a file on disk.
@@ -417,7 +520,8 @@ pub fn effective_max_dimension(device_max_texture_dim_2d: u32) -> u32 {
 }
 
 fn decode_oriented<R: BufRead + Seek>(mut reader: R) -> PhotoApiResult<DynamicImage> {
-    if webp_exif_chunk_over_limit(&mut reader) {
+    let prescan = webp_prescan(&mut reader);
+    if prescan.over_exif_limit {
         return Err(PhotoApiError::Rejected(format!(
             "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
         )));
@@ -432,7 +536,7 @@ fn decode_oriented<R: BufRead + Seek>(mut reader: R) -> PhotoApiResult<DynamicIm
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    check_decoder_limits(&decoder)?;
+    check_decoder_limits(&decoder, &prescan)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut dyn_img =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
@@ -469,7 +573,8 @@ pub fn decode_photo_for_wgpu_fitted(
     target: impl FnOnce((u32, u32)) -> (u32, u32),
 ) -> PhotoApiResult<DecodedGpuPhoto> {
     let mut buf_reader = BufReader::new(File::open(path)?);
-    if webp_exif_chunk_over_limit(&mut buf_reader) {
+    let prescan = webp_prescan(&mut buf_reader);
+    if prescan.over_exif_limit {
         return Err(PhotoApiError::Rejected(format!(
             "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
         )));
@@ -481,7 +586,7 @@ pub fn decode_photo_for_wgpu_fitted(
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    check_decoder_limits(&decoder)?;
+    check_decoder_limits(&decoder, &prescan)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut img =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
@@ -517,7 +622,8 @@ pub fn decode_photo_for_wgpu_fitted(
 /// Encodes a display-oriented JPEG for the app UI, capped at 800 pixels on either edge.
 pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
     let mut buf_reader = BufReader::new(File::open(path)?);
-    if webp_exif_chunk_over_limit(&mut buf_reader) {
+    let prescan = webp_prescan(&mut buf_reader);
+    if prescan.over_exif_limit {
         return Err(PhotoApiError::Rejected(format!(
             "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
         )));
@@ -529,7 +635,7 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    check_decoder_limits(&decoder)?;
+    check_decoder_limits(&decoder, &prescan)?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
@@ -730,6 +836,41 @@ mod tests {
             inspect_display_dimensions_from_bytes(&webp_with_exif(9 * 1024 * 1024)),
             None
         );
+    }
+
+    #[test]
+    fn webp_prescan_fails_closed_on_budget_exhaustion_and_reads_canvas() {
+        // More zero-size chunks than the 1<<20 iteration budget: the walk
+        // cannot reach the end, so it must fail closed (over-limit) instead
+        // of reporting "no oversized EXIF found".
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&u32::MAX.to_le_bytes());
+        v.extend_from_slice(b"WEBP");
+        for _ in 0..(1 << 20) + 16 {
+            v.extend_from_slice(b"JUNK");
+            v.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let mut cursor = Cursor::new(v);
+        assert!(webp_exif_chunk_over_limit(&mut cursor));
+        assert_eq!(cursor.position(), 0);
+        // VP8X canvas + animation flag are reported for the retained bound.
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&28u32.to_le_bytes());
+        v.extend_from_slice(b"WEBP");
+        v.extend_from_slice(b"VP8X");
+        v.extend_from_slice(&10u32.to_le_bytes());
+        v.push(0x02); // animation flag
+        v.extend_from_slice(&[0, 0, 0]);
+        v.extend_from_slice(&99u32.to_le_bytes()[0..3]); // canvas w-1 = 99
+        v.extend_from_slice(&49u32.to_le_bytes()[0..3]); // canvas h-1 = 49
+        let mut cursor = Cursor::new(v);
+        let prescan = webp_prescan(&mut cursor);
+        assert!(prescan.is_webp && !prescan.over_exif_limit);
+        assert!(prescan.animated);
+        assert_eq!(prescan.canvas, Some((100, 50)));
+        assert_eq!(cursor.position(), 0);
     }
 
     #[test]

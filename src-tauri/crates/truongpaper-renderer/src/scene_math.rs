@@ -146,6 +146,13 @@ pub struct PassMatrices {
     /// `view_projection`): model draws key their cull flip to
     /// model × capture determinants, which must exclude the projection.
     pub view: Mat4,
+    /// Group/capture premultiply folded into `model_view_projection` and
+    /// `view_projection` for this pass (identity except inside composition
+    /// groups, where `scene_renderer::draw_layer` premultiplies by the
+    /// group capture). Model draws must include `det(capture)` in their
+    /// mirrored (front-face flip) key — folding it into the MVP alone
+    /// flipped winding under a mirrored group without flipping cull.
+    pub capture: Mat4,
 }
 
 /// Builds every matrix uniform for a layer pass.
@@ -178,6 +185,7 @@ pub fn build_pass_matrices(
         model_inverse: finite_inverse(&model),
         view_projection,
         view,
+        capture: Mat4::IDENTITY,
     }
 }
 

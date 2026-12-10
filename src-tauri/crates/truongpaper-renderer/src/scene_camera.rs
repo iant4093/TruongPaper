@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use glam::{EulerRot, Quat, Vec3};
+use glam::{EulerRot, Mat3, Quat, Vec3};
 use truongpaper_we_formats::{
     parse_vec3_or, resolve_bound_bool, resolve_bound_value, resolve_json_binding, SceneObject,
     UserPropertyMap,
@@ -72,8 +72,32 @@ pub fn camera_basis(origin: Vec3, angles: Vec3) -> (Vec3, Vec3, Vec3) {
 /// Eye/look-at/up for a camera at `origin` with an already-composed world
 /// rotation (ancestor transforms applied by [`active_camera`]).
 fn camera_basis_from_quat(origin: Vec3, rot: Quat) -> (Vec3, Vec3, Vec3) {
-    let forward = rot * Vec3::NEG_Z;
-    let mut up = rot * Vec3::Y;
+    camera_basis_from_axes(origin, rot * Vec3::NEG_Z, rot * Vec3::Y, rot * Vec3::X)
+}
+
+/// Eye/look-at/up from already-composed basis axes (the full ancestor 3×3
+/// applied to the camera axes by [`active_camera`]): forward/up are
+/// normalised columns of that matrix — ancestor non-uniform scale/shear
+/// genuinely rotates the axes, so a quaternion-only composition (which
+/// drops scale) pointed the camera wrong under scaled parents. `right` is
+/// the pitch-fallback up axis. Zero/non-finite columns fall back to the
+/// unrotated axes.
+fn camera_basis_from_axes(
+    origin: Vec3,
+    forward_raw: Vec3,
+    up_raw: Vec3,
+    right_raw: Vec3,
+) -> (Vec3, Vec3, Vec3) {
+    let sane_axis = |v: Vec3, fallback: Vec3| {
+        if v.is_finite() && v.length_squared() > 0.0 {
+            v.normalize()
+        } else {
+            fallback
+        }
+    };
+    let forward = sane_axis(forward_raw, Vec3::NEG_Z);
+    let mut up = sane_axis(up_raw, Vec3::Y);
+    let right = sane_axis(right_raw, Vec3::X);
     // Defensive: a finite rotation of finite axes is finite, but never hand
     // a non-finite up vector to look-at construction.
     if !up.is_finite() {
@@ -82,7 +106,7 @@ fn camera_basis_from_quat(origin: Vec3, rot: Quat) -> (Vec3, Vec3, Vec3) {
     // Pitching a full 90 degrees makes the up vector parallel to the view direction, which
     // look-at matrices cannot orthonormalise (NaN). Fall back to the camera's local X axis.
     if up.dot(forward).abs() > 0.999 {
-        up = rot * Vec3::X;
+        up = right;
     }
     // The look-at point is `origin + forward` computed in f64, with the offset scaled up
     // when `origin` is large: at |origin| ~ 1e8 an f32 unit offset rounds away entirely
@@ -265,14 +289,33 @@ pub fn active_camera(
             let quat = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
             (origin, quat, scale)
         };
-        // Compose nearest-parent-first: eye = T (R (S eye)), quat = Rq * q.
-        let (mut eye, mut quat, _) = local_trs(r.object_index);
+        // Compose nearest-parent-first: eye = T (R (S eye)) — the eye uses
+        // the full TRS at each level — and the orientation is the full
+        // composed 3x3 (R*S of every ancestor, nearest first, times the
+        // camera's own R*S), *not* a quaternion product: non-uniform
+        // ancestor scale (and the shear it induces with rotation) rotates
+        // the camera axes, which a quat-only composition drops.
+        // `camera_basis_from_axes` normalises the resulting columns.
+        let scale_mat3 = |s: Vec3| {
+            Mat3::from_cols(
+                Vec3::new(s.x, 0.0, 0.0),
+                Vec3::new(0.0, s.y, 0.0),
+                Vec3::new(0.0, 0.0, s.z),
+            )
+        };
+        let (mut eye, local_quat, local_scale) = local_trs(r.object_index);
+        let mut orient = Mat3::from_quat(local_quat) * scale_mat3(local_scale);
         for &anc in &chain[1..] {
             let (a_origin, a_quat, a_scale) = local_trs(anc);
             eye = a_origin + a_quat * (a_scale * eye);
-            quat = a_quat * quat;
+            orient = (Mat3::from_quat(a_quat) * scale_mat3(a_scale)) * orient;
         }
-        let (eye, center, up) = camera_basis_from_quat(eye, quat);
+        let (eye, center, up) = camera_basis_from_axes(
+            eye,
+            orient * Vec3::NEG_Z,
+            orient * Vec3::Y,
+            orient * Vec3::X,
+        );
         Some(CameraView {
             eye,
             center,
@@ -378,6 +421,32 @@ mod tests {
         assert_eq!(eye, Vec3::new(0.0, 2.0, 0.0));
         assert!(eye.is_finite() && center.is_finite() && up.is_finite());
         assert!(center != eye);
+    }
+
+    #[test]
+    fn ancestor_scale_shears_camera_orientation() {
+        // Parent scale (2,1,1) over a yaw-45 camera: the composed 3x3
+        // S(2,1,1)*R_y(45) maps -Z to (-2 sin45, 0, -cos45), NOT the
+        // quaternion-only (-sin45, 0, -cos45).
+        let scene_json = r#"{
+            "camera": { "center": "0 0 -1", "eye": "0 0 0", "up": "0 1 0" },
+            "general": {},
+            "objects": [
+                { "id": 1, "name": "parent", "origin": "0 0 0", "scale": "2 1 1" },
+                { "id": 2, "name": "cam", "parent": 1, "camera": "default",
+                  "origin": "0 0 0", "angles": "0 0.7853981633974483 0", "fov": 40 }
+            ]
+        }"#;
+        let raw = Value::parse(scene_json).unwrap();
+        let scene = parse_scene_json(scene_json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let view = active_camera(&refs, &scene.objects, &UserPropertyMap::new()).unwrap();
+        let dir = (view.center - view.eye).normalize();
+        let expected = Vec3::new(-0.894_427_2, 0.0, -0.447_213_6);
+        assert!(
+            (dir - expected).length() < 1e-4,
+            "forward {dir} != sheared {expected}"
+        );
     }
 
     #[test]

@@ -445,21 +445,25 @@ fn line_width(font: &FontVec, px: f32, text: &str) -> f32 {
     x
 }
 
-/// `line_width` measured in full, with a work bound: an intermediate
-/// overflow does *not* early-exit, because later negative kerning can bring
-/// the total back under `cap` (a prefix over the line width was wrongly
-/// reported as over-wide). Only once the character budget is exhausted may
-/// the walk stop early — past it, a still-over-`cap` accumulation is
-/// reported as-is, which is all `wrap_words`/`hard_break_word` compare
-/// against. The budget keeps pathological megabyte strings bounded.
-fn line_width_capped(font: &FontVec, px: f32, text: &str, cap: f32) -> f32 {
-    const MAX_MEASURE_CHARS: usize = 8192;
+/// `line_width` measured over the *whole* string, with a character budget
+/// as the only bound: there is no cap-based early exit, because an
+/// intermediate overflow does not decide the total — later negative
+/// kerning can bring the width back under any cap (a prefix over the line
+/// width was wrongly reported as over-wide). Past
+/// [`MAX_MEASURE_CHARS`] characters the walk stops regardless of the
+/// accumulation (the returned width is then the measured prefix, a lower
+/// bound the wrap comparisons treat conservatively); `wrap_words` already
+/// truncates its scan to 8192 bytes, so this only bounds pathological
+/// direct inputs. The budget keeps megabyte strings bounded.
+const MAX_MEASURE_CHARS: usize = 8192;
+
+fn line_width_capped(font: &FontVec, px: f32, text: &str, _cap: f32) -> f32 {
     let scaled = font.as_scaled(PxScale::from(px));
     let mut x = 0.0;
     let mut prev = None;
     for (n, c) in text.chars().enumerate() {
-        if n >= MAX_MEASURE_CHARS && x > cap {
-            return x;
+        if n >= MAX_MEASURE_CHARS {
+            break;
         }
         if let Some(fb) = crate::text::fallback_font_for(font, c) {
             let fs = fb.as_scaled(PxScale::from(px));
@@ -849,6 +853,23 @@ mod tests {
         assert!(
             lines[1].ends_with('…') && chars(&lines[1]) <= 9.0,
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn ellipsis_is_emitted_only_when_it_fits() {
+        // Room narrower than the ellipsis itself: no over-wide `…` line.
+        let lines = wrap_words("one two three four", 0.5, 1, chars);
+        assert!(
+            lines.iter().all(|l| chars(l) <= 0.5),
+            "over-wide line emitted: {lines:?}"
+        );
+        // Room for exactly the ellipsis: the truncated line is just `…`.
+        let lines = wrap_words("one two three four five", 1.0, 1, chars);
+        assert!(lines.iter().all(|l| chars(l) <= 1.0), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.ends_with('…')),
+            "expected an ellipsis line that fits: {lines:?}"
         );
     }
 

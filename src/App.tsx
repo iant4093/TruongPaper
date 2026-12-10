@@ -190,7 +190,7 @@ export const App: React.FC = () => {
 
   // Warm the other views once the first screen is up, so switching tabs is instant.
   useEffect(() => {
-    const timer = window.setTimeout(() => { Object.values(loaders).forEach((load) => void load()); }, 1500);
+    const timer = window.setTimeout(() => { Object.values(loaders).forEach((load) => void load().catch(() => {})); }, 1500);
     return () => window.clearTimeout(timer);
   }, []);
 
@@ -280,7 +280,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!showInspector) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented) closeDetails();
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) closeDetails();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);

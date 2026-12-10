@@ -50,6 +50,79 @@ describe('GpuPicker', () => {
     expect(onChange).toHaveBeenCalledWith('adapter:AMD Radeon(TM) Graphics');
   });
 
+  it('clicking the trigger again toggles the dropdown closed (no change emitted)', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['beta', 'Beta']];
+    await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    await act(async () => { fireEvent.click(combo); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // Second click on the trigger toggles closed — it must not re-open,
+    // choose the highlighted option, or emit a change.
+    await act(async () => { fireEvent.click(combo); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+    // And a third click reopens (toggle, not one-way close).
+    await act(async () => { fireEvent.click(combo); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('empty adapter list keeps retrying with backoff and retains the saved name as (loading…), never (not found)', async () => {
+    // An empty-but-successful gpu_list_adapters answer has NOT landed: the
+    // enumeration may not be ready, and judging a saved adapter against []
+    // would falsely claim "(not found)". The saved name must be retained
+    // with the loading suffix while the backoff retry runs; only a landed
+    // non-empty list missing the name earns "(not found)".
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockResolvedValueOnce([]).mockResolvedValue(twoGpus);
+      await act(async () => { render(<GpuPicker value="adapter:Old GPU" onChange={vi.fn()} />); });
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      expect(combo.textContent).toContain('Old GPU (loading…)');
+      expect(combo.textContent).not.toContain('(not found)');
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(1);
+      // No retry before the first backoff (500ms) elapses…
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(1);
+      // …exactly one retry at 500ms, which lands the real list: now the
+      // missing saved GPU is honestly "(not found)".
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      await act(async () => {});
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(2);
+      expect(combo.textContent).toContain('Old GPU (not found)');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rejected adapter list retains the saved name with (couldn\'t load list) and retries with backoff until it lands', async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock.mockRejectedValueOnce(new Error('enumeration down')).mockResolvedValue(twoGpus);
+      await act(async () => { render(<GpuPicker value="adapter:Old GPU" onChange={vi.fn()} />); });
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      // Failure retains the saved name with the couldn't-load suffix — it
+      // must not claim "(not found)" for a list that never arrived.
+      expect(combo.textContent).toContain("Old GPU (couldn't load list)");
+      expect(combo.textContent).not.toContain('(not found)');
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      await act(async () => {});
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(2);
+      expect(combo.textContent).toContain('Old GPU (not found)');
+      expect(combo.textContent).not.toContain("couldn't load list");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('shows older kind and name choices as the GPU they land on and keeps a missing one visible', async () => {
     invokeMock.mockResolvedValue([...twoGpus, { name: 'Intel Arc A770', kind: 'dedicated', inUse: false, recommended: false }]);
     await act(async () => { render(<GpuPicker value="integrated" onChange={vi.fn()} />); });
@@ -194,6 +267,39 @@ describe('GpuPicker', () => {
       expect(highlighted()).toBe(1);
       await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
       expect(onChange).toHaveBeenCalledWith('alpine');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('type-ahead window boundary: a letter at 649ms still accumulates, at 651ms it starts fresh (650ms window)', async () => {
+    // The expiry test above advances 700ms, which a mutant shrinking the
+    // window (say to 500ms) or growing it (say to 800ms) would both pass.
+    // Pin BOTH sides of the exact 650ms boundary: 649ms accumulates onto the
+    // previous prefix, 651ms starts a fresh search.
+    vi.useFakeTimers();
+    try {
+      const onChange = vi.fn();
+      const options: Array<readonly [string, string]> = [
+        ['alpine', 'Alpine'], ['apple', 'Apple'], ['apricot', 'Apricot'], ['beta', 'Beta'],
+      ];
+      await act(async () => { render(<Dropdown label="Test" value="beta" options={options} onChange={onChange} />); });
+      const combo = screen.getByRole('combobox', { name: 'Test' });
+      combo.focus();
+      const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+      await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+      expect(highlighted()).toBe(0); // Alpine
+      // 649ms later (inside the window): 'p' ACCUMULATES to prefix 'ap' and
+      // lands on Apple — a fresh single-letter 'p' search matches nothing
+      // and would leave Alpine highlighted.
+      await act(async () => { await vi.advanceTimersByTimeAsync(649); });
+      await act(async () => { fireEvent.keyDown(combo, { key: 'p' }); });
+      expect(highlighted()).toBe(1); // Apple via accumulated 'ap'
+      // 651ms after that (outside the window): 'b' starts FRESH and lands on
+      // Beta — an accumulated 'apb' prefix would match nothing and stay.
+      await act(async () => { await vi.advanceTimersByTimeAsync(651); });
+      await act(async () => { fireEvent.keyDown(combo, { key: 'b' }); });
+      expect(highlighted()).toBe(3); // Beta via fresh 'b'
     } finally {
       vi.useRealTimers();
     }
@@ -372,8 +478,8 @@ describe('GpuPicker', () => {
     combo.focus();
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
-    const rect = (top: number) => ({
-      x: 0, y: top, left: 0, right: 120, top, bottom: top + 32, width: 120, height: 32,
+    const rect = (top: number, left = 0) => ({
+      x: left, y: top, left, right: left + 120, top, bottom: top + 32, width: 120, height: 32,
       toJSON() { return {}; },
     }) as DOMRect;
     // Onscreen trigger: a scroll-triggered placement pass must NOT close.
@@ -382,6 +488,25 @@ describe('GpuPicker', () => {
     await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // PARTIALLY offscreen (bottom past the viewport edge, top still inside):
+    // the trigger is still reachable, so the menu must NOT close — only a
+    // FULLY offscreen trigger detaches it.
+    combo.getBoundingClientRect = () => rect(window.innerHeight - 10);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // Fully offscreen HORIZONTALLY (left past the viewport's right edge):
+    // detached sideways closes it exactly like the vertical case.
+    combo.getBoundingClientRect = () => rect(10, window.innerWidth + 50);
+    await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+    // Reopen for the fully-below phase.
+    combo.getBoundingClientRect = () => rect(10);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     // Trigger fully below the viewport: the placement pass on scroll closes
     // the detached menu (no change emitted) instead of leaving it floating
     // over unrelated content.
@@ -420,6 +545,34 @@ describe('GpuPicker', () => {
     } finally {
       document.removeEventListener('keydown', competitor, true);
     }
+  });
+
+  it('outside pointerdown and outside focusin each dismiss the open dropdown; inside pointerdown does not', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta']];
+    render(<><Dropdown label="Test" value="a" options={options} onChange={onChange} /><button type="button">Outside</button></>);
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    const outside = screen.getByRole('button', { name: 'Outside' });
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    // Inside pointerdown (on a menu option): the contains() guard keeps the
+    // menu open for the ensuing click — dismissal is for truly-outside acts.
+    await act(async () => { fireEvent.pointerDown(screen.getAllByRole('option')[0]); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    // Outside pointerdown: plain dismiss, no change emitted.
+    await act(async () => { fireEvent.pointerDown(outside); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+    // Reopen, then outside FOCUSIN (tabbing/clicking into another control
+    // without a pointerdown reaching document): also dismisses.
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    await act(async () => { fireEvent.focusIn(outside); });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('closes an open dropdown when it becomes disabled mid-open (no change emitted)', async () => {

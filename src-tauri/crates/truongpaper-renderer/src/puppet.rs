@@ -704,7 +704,38 @@ fn header_score_inner(
     // instead of a blanket `peer_id > 1` exclusion (which also exempted a
     // genuine id-1 header's predecessor).
     if apply_peer_penalty {
-        if let Some(eff0) = eff.first().copied() {
+        // Exact-neighbour penalty: this candidate sitting at `t - 1` of a
+        // credible *exact* header at `t = pos + 1` is penalised heavily
+        // regardless of the peer id and regardless of the successor-swallow
+        // signature below. That signature aliases: for a genuine
+        // predecessor, the peer's `unk[3]` IS the byte this candidate
+        // absorbed as its first name byte (`peer_unk3 == eff0`), which the
+        // exemption below reads as "shifted successor of a true header" —
+        // so the predecessor escaped the penalty entirely and could win.
+        // Exactness is judged on raw (penalty-free) neighbour scores via
+        // `exact_header_excluding` (this candidate excluded from the
+        // peer's neighbour comparison), never on `exact_header` (which
+        // re-enters this penalty for every neighbour and would recurse
+        // without bound).
+        let peer = pos + 1;
+        // Empty-first successor phantom: for an empty-first id>=256 header
+        // the +1 parse re-reads the same second name with id>>8 and ties
+        // the verbatim raw score — it is a shifted successor of *this*
+        // candidate, not a verbatim header this candidate precedes, so the
+        // exact-neighbour penalty must not fire (the pre-existing
+        // successor-swallow exemption below covers this shape too).
+        let peer_id_direct = bytes
+            .get(peer..peer + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(i32::from_le_bytes);
+        let empty_first_successor = first_empty && id >= 256 && peer_id_direct == Some(id >> 8);
+        let peer_exact = !empty_first_successor
+            && plausible_header(bytes, peer)
+            && header_mode_is_anchor(bytes, peer)
+            && exact_header_excluding(bytes, peer, pos);
+        if peer_exact {
+            score -= 70;
+        } else if let Some(eff0) = eff.first().copied() {
             if (0x20..=0x7e).contains(&eff0) {
                 let peer = pos + 1;
                 if plausible_header(bytes, peer) && header_mode_is_anchor(bytes, peer) {
@@ -738,6 +769,39 @@ fn header_score_inner(
         score -= 10;
     }
     Some(score)
+}
+
+/// Whether the header at `pos` is the verbatim one judged on raw
+/// (peer-penalty-free) scores, *excluding* the neighbour at `exclude`
+/// from the comparison: the predecessor penalty in `header_score_inner`
+/// calls this for its successor neighbour, so it must never re-enter the
+/// penalty (directly or through `exact_header`) — that recursed along
+/// the whole neighbour chain. The candidate at `pos - 1` is excluded
+/// because its raw score is precisely what the penalty is about to
+/// discount (a predecessor absorbing a printable `unk` byte plus a zero
+/// `unk[3]` bonus can outscore the verbatim header raw); every other
+/// neighbour (±1/±2) still compares at raw score.
+fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
+    let Some(score) = header_score_inner(bytes, pos, true, false) else {
+        return false;
+    };
+    if score < 60 {
+        return false;
+    }
+    for delta in [-2i64, -1, 1, 2] {
+        let Some(nb) = pos.checked_add_signed(delta as isize) else {
+            continue;
+        };
+        if nb == exclude {
+            continue;
+        }
+        if let Some(ns) = header_score_inner(bytes, nb, true, false) {
+            if ns > score {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether the header at `pos` is the verbatim one (not a ±1/±2 shifted
@@ -1546,6 +1610,27 @@ mod resync_tests {
         let bytes = header_custom(256, [0, 0, 0, 0], b"\x00wave");
         assert_eq!(header_score(&bytes, 0, true), Some(135));
         assert!(exact_header(&bytes, 0));
+    }
+
+    #[test]
+    fn predecessor_of_exact_header_is_penalised_despite_swallow_alias() {
+        // True header at `at` with a printable last `unk` byte ('x'): the
+        // predecessor parse at `at - 1` absorbs 'x' as its first name byte,
+        // so the peer's `unk[3]` equals the predecessor's effective first
+        // byte — the successor-swallow exemption used to alias this case
+        // and let the predecessor escape (and potentially win). The
+        // exact-neighbour check must penalise it regardless.
+        let mut bytes = vec![0u8; 1];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [5, 0, 0, b'x'], b"wave"));
+        assert!(exact_header_excluding(&bytes, at, at - 1));
+        let pred = header_score(&bytes, at - 1, true).expect("predecessor plausible");
+        let verbatim = header_score(&bytes, at, true).expect("verbatim plausible");
+        assert!(
+            pred < verbatim,
+            "predecessor {pred} must lose to verbatim {verbatim}"
+        );
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
     }
 
     #[test]

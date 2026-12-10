@@ -39,7 +39,26 @@
     }
     return live;
   }
+  // Suspended-by-the-preload contexts, held as WeakRefs (like
+  // `masterContexts` above): a strong Set kept every paused context alive
+  // until the next prune sweep, including closed/dropped ones. Dead and
+  // closed refs are pruned on every sweep and at resume time.
   const suspendedContexts = new Set();
+  function addSuspendedContext(context) {
+    suspendedContexts.add(masterContextRef(context));
+  }
+  function liveSuspendedContexts() {
+    const live = [];
+    for (const ref of [...suspendedContexts]) {
+      const context = derefMasterContext(ref);
+      if (!context || context.state === 'closed') {
+        suspendedContexts.delete(ref);
+        continue;
+      }
+      live.push(context);
+    }
+    return live;
+  }
   // Open shadow roots wired below, held strongly so `collectAnimations` can
   // walk their animations (a WeakSet cannot be iterated). Bounded by the
   // page's own shadow roots, and pruned (below) as soon as a root's host
@@ -182,7 +201,7 @@
         // A context created or resumed while paused must not sound: suspend it now (the
         // pause-time sweep over masterNodes only sees contexts that existed back then).
         if (paused && context.state === 'running') {
-          suspendedContexts.add(context);
+          addSuspendedContext(context);
           context.suspend().catch(() => {});
         }
         connect.call(this, master, ...ports);
@@ -208,7 +227,7 @@
         if (!new.target) throw new TypeError("AudioContext constructor requires 'new'");
         const ctx = Reflect.construct(Ctor, args, new.target);
         if (paused && ctx.state === 'running') {
-          suspendedContexts.add(ctx);
+          addSuspendedContext(ctx);
           ctx.suspend().catch(() => {});
         }
         return ctx;
@@ -276,11 +295,7 @@
     // Closed audio contexts held in `suspendedContexts` must not accumulate
     // for as long as the page stays paused (strong refs): drop them on
     // every sweep — this prune runs from the observer and animation sweeps.
-    for (const context of [...suspendedContexts]) {
-      try {
-        if (!context || context.state === 'closed') suspendedContexts.delete(context);
-      } catch { suspendedContexts.delete(context); }
-    }
+    liveSuspendedContexts();
     for (const root of [...wiredShadowRoots]) {
       let host = null;
       try { host = wiredShadowHosts.get(root) ?? root.host ?? null; } catch {}
@@ -347,13 +362,61 @@
     return [...all];
   }
 
+  // Page-pause isolation for animations (mirrors media: the overridden
+  // `media.pause` deletes from `playingMedia`): when the host pauses an
+  // animation, wrap that instance's `pause` so a later PAGE-initiated pause
+  // during the host pause removes it from `runningAnimations` and the thaw
+  // cannot resurrect the page's own pause. Host pauses go through the
+  // captured native `pause` directly, never the wrapper. Wrappers are
+  // restored at thaw, so later page play()/host cycles re-wrap afresh.
+  // Residual: an animation object that refuses own-property wrapping (and
+  // a page pause issued through a reference obtained before wrapping while
+  // the object was never host-paused) keeps the unfixed replay behaviour.
+  const wrappedAnimations = new Map();
+  function wrapAnimationPause(animation) {
+    if (!animation || wrappedAnimations.has(animation) || typeof animation.pause !== 'function') return;
+    const nativePause = animation.pause;
+    let ownPause;
+    try { ownPause = Object.getOwnPropertyDescriptor(animation, 'pause'); } catch {}
+    const wrapper = function (...args) {
+      runningAnimations.delete(animation);
+      return nativePause.apply(this, args);
+    };
+    try {
+      Object.defineProperty(animation, 'pause', { configurable: true, writable: true, value: wrapper });
+    } catch {
+      try { animation.pause = wrapper; } catch {}
+    }
+    let installed = false;
+    try { installed = animation.pause === wrapper; } catch {}
+    if (!installed) return;
+    wrappedAnimations.set(animation, { nativePause, ownPause });
+  }
+  function unwrapAnimationPauses() {
+    for (const [animation, record] of wrappedAnimations) {
+      try {
+        if (record.ownPause) Object.defineProperty(animation, 'pause', record.ownPause);
+        else delete animation.pause;
+      } catch {
+        try { if (record.ownPause && 'value' in record.ownPause) animation.pause = record.ownPause.value; } catch {}
+      }
+    }
+    wrappedAnimations.clear();
+  }
+  function hostPauseAnimation(animation) {
+    wrapAnimationPause(animation);
+    const record = wrappedAnimations.get(animation);
+    const nativePause = record ? record.nativePause : animation.pause;
+    nativePause.call(animation);
+    runningAnimations.add(animation);
+  }
+
   function pauseAnimations() {
     for (const animation of collectAnimations()) {
       // The host's reveal must still finish when applying a paused wallpaper.
       if (animation.playState !== 'running' || animation.id === 'truongpaper-reveal') continue;
       try {
-        animation.pause();
-        runningAnimations.add(animation);
+        hostPauseAnimation(animation);
       } catch {}
     }
   }
@@ -375,8 +438,7 @@
         // The host's reveal exemption, as in the pause sweep: never freeze it.
         if (paused && animation.playState === 'running') {
           try {
-            animation.pause();
-            runningAnimations.add(animation);
+            hostPauseAnimation(animation);
           } catch {}
         }
       }
@@ -479,9 +541,13 @@
           // it were pruned (their marks/ascent may not reach it): still
           // descend into its elements — their shadow pre-checks above
           // re-wire pruned roots — because the scanned-skip would otherwise
-          // strand a re-inserted subtree's inner roots unwired.
+          // strand a re-inserted subtree's inner roots unwired. The same
+          // applies to a scanned *element* ancestor: descend its light-DOM
+          // children too (the prune unmarks ancestors, but a re-inserted
+          // ancestor scanned here must still recheck pruned hosts below
+          // it rather than skipping the whole subtree at its mark).
           try {
-            if (cur.host && typeof cur.querySelectorAll === 'function') {
+            if (typeof cur.querySelectorAll === 'function') {
               cur.querySelectorAll('*').forEach((el) => stack.push(el));
             }
           } catch {}
@@ -717,7 +783,7 @@
       freezeTimers();
       for (const context of liveMasterContexts()) {
         if (context.state === 'running') {
-          suspendedContexts.add(context);
+          addSuspendedContext(context);
           context.suspend().catch(() => {});
         }
       }
@@ -733,7 +799,7 @@
       pausedSincePerf = null;
       pausedSinceDate = null;
       thawTimers();
-      for (const context of suspendedContexts) context.resume().catch(() => {});
+      for (const context of liveSuspendedContexts()) { try { context.resume().catch(() => {}); } catch {} }
       suspendedContexts.clear();
       for (const [id, frame] of frames) schedule(id, frame);
       for (const element of playingMedia) {
@@ -744,6 +810,7 @@
         if (animation.playState === 'paused') animation.play();
       }
       runningAnimations.clear();
+      unwrapAnimationPauses();
     }
   });
 })();

@@ -297,6 +297,63 @@ describe('Library downloads', () => {
     expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
   });
 
+  it('a REJECTED cancel settle does NOT steal focus when the user tabbed away mid-flight', async () => {
+    await openApp();
+    let rejectCancel!: (error: Error) => void;
+    const cancelGate = new Promise<void>((_resolve, reject) => { rejectCancel = reject; });
+    useAppStore.setState({
+      cancelWorkshopDownload: async () => { await cancelGate; return false; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+    await act(async () => { fireEvent.click(cancelBtn); });
+    expect(cancelBtn.disabled).toBe(true);
+    // Tab away mid-flight to a real control…
+    const allFilter = screen.getByRole('button', { name: 'All' });
+    allFilter.focus();
+    expect(document.activeElement).toBe(allFilter);
+    // …then the cancel REJECTS: its settle resets the mark (button back to
+    // an enabled Cancel) but focus recovery may only reclaim focus lost to
+    // <body>, never steal from the control the user moved to.
+    await act(async () => { rejectCancel(new Error('backend down')); });
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+      expect(btn.textContent).toBe('Cancel download');
+      expect(btn.disabled).toBe(false);
+    });
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(document.activeElement).toBe(allFilter);
+  });
+
+  it('a Retry settle does NOT steal focus when the user tabbed away mid-flight', async () => {
+    await openApp();
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    useAppStore.setState({
+      downloadWorkshopItem: async () => { await retryGate; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const retryBtn = within(card).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+    retryBtn.focus();
+    expect(document.activeElement).toBe(retryBtn);
+    await act(async () => { fireEvent.click(retryBtn); });
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /Retrying/ })).toBeTruthy());
+    // Tab away mid-retry…
+    const allFilter = screen.getByRole('button', { name: 'All' });
+    allFilter.focus();
+    expect(document.activeElement).toBe(allFilter);
+    // …then the retry settles back to an enabled Retry: focus stays where
+    // the user put it (recovery reclaims only focus lost to <body>).
+    await act(async () => { releaseRetry(); });
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: 'Retry' })).toBeTruthy());
+    await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    expect(document.activeElement).toBe(allFilter);
+  });
+
   it('guards a double-clicked Retry on a failed Library card', async () => {
     await openApp();
     let releaseRetry!: () => void;

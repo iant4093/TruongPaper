@@ -1,6 +1,6 @@
 import { Dropdown } from './Dropdown';
 // src/components/PropertyInspector.tsx
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { ColorPicker, normalizeHex } from './ColorPicker';
@@ -265,7 +265,9 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     if (condition.startsWith('&&', i)) { tokens.push({ kind: 'and' }); i += 2; continue; }
     if (condition.startsWith('||', i)) { tokens.push({ kind: 'or' }); i += 2; continue; }
     if (condition.startsWith('===', i) || condition.startsWith('!==', i)) {
-      tokens.push({ kind: 'op', op: condition.slice(i, i + 3) === '===' ? '==' : '!=' }); i += 3; continue;
+      // Strict equality stays distinct from loose ==/!=: ===/!== apply JS
+      // strict semantics in the parser (no bool/numeric coercion).
+      tokens.push({ kind: 'op', op: condition.slice(i, i + 3) }); i += 3; continue;
     }
     if (condition.startsWith('==', i) || condition.startsWith('!=', i) || condition.startsWith('>=', i) || condition.startsWith('<=', i)) {
       tokens.push({ kind: 'op', op: condition.slice(i, i + 2) }); i += 2; continue;
@@ -383,6 +385,10 @@ export function evaluatePropertyCondition(
   const MAX_DEPTH = 32;
   const MAX_STEPS = 4096;
   let steps = 0;
+  // Whether the most recently parsed operand was a bare unary expression
+  // (!x, -x, +x, ~x — not parenthesized): `**` rejects a unary left operand
+  // in JS (`-2 ** 2` is a SyntaxError), so parsePower fails open on it.
+  let operandWasUnary = false;
   const peek = () => tokens[pos];
   // An operand is a literal/property, a `!`-negated operand (negation binds to the
   // operand, not to a following comparison: `!a.value > 0` is `(!a.value) > 0`), a
@@ -416,16 +422,9 @@ export function evaluatePropertyCondition(
         value = value === undefined || value === null ? 0 : Array.isArray(value) ? value.length : String(value).length;
         continue;
       }
-      // Zero-argument text members may be written with or without parens.
-      const optionalParens = member === 'toLowerCase' || member === 'toUpperCase' || member === 'trim';
-      if (peek()?.kind !== 'lparen') {
-        if (!optionalParens) return PARSE_FAILURE;
-        const haystack0 = value === undefined || value === null ? '' : String(value);
-        value = member === 'toLowerCase' ? haystack0.toLowerCase()
-          : member === 'toUpperCase' ? haystack0.toUpperCase()
-            : haystack0.trim();
-        continue;
-      }
+      // Method members require call parens: a bare reference (`.trim` with no
+      // `()`) is not a call — fail open instead of silently applying it.
+      if (peek()?.kind !== 'lparen') return PARSE_FAILURE;
       pos += 1;
       // Multi-argument calls: full value expressions separated by commas
       // (ternary/logical/comparison inside each argument). Zero args allowed.
@@ -473,17 +472,21 @@ export function evaluatePropertyCondition(
   };
   const parseOperand = (depth = 0): ConditionValue | typeof PARSE_FAILURE => {
     if (depth > MAX_DEPTH || ++steps > MAX_STEPS) return PARSE_FAILURE;
+    operandWasUnary = false;
     const tok = peek();
     if (!tok) return PARSE_FAILURE;
     if (tok.kind === 'not') {
       pos += 1;
       const inner = parseOperand(depth + 1);
-      return inner === PARSE_FAILURE ? PARSE_FAILURE : !conditionTruthy(inner);
+      if (inner === PARSE_FAILURE) return PARSE_FAILURE;
+      operandWasUnary = true;
+      return !conditionTruthy(inner);
     }
     if (tok.kind === 'arith' && (tok.op === '-' || tok.op === '+' || tok.op === '~')) {
       pos += 1;
       const inner = parseOperand(depth + 1);
       if (inner === PARSE_FAILURE) return PARSE_FAILURE;
+      operandWasUnary = true;
       const n = conditionNumber(inner);
       return tok.op === '-' ? -n : tok.op === '+' ? n : ~n;
     }
@@ -491,7 +494,12 @@ export function evaluatePropertyCondition(
       const saved = pos;
       pos += 1;
       const grouped = parseOperand(depth + 1);
-      if (grouped !== PARSE_FAILURE && peek()?.kind === 'rparen') { pos += 1; return applyMembers(grouped, depth); }
+      if (grouped !== PARSE_FAILURE && peek()?.kind === 'rparen') {
+        pos += 1;
+        const visited = applyMembers(grouped, depth);
+        operandWasUnary = false;
+        return visited;
+      }
       pos = saved + 1;
       // Value-space parse: a parenthesized operand preserves its values
       // through ||/&& (`(a || b) == 'x'` compares the selected operand,
@@ -499,7 +507,9 @@ export function evaluatePropertyCondition(
       const inner = parseConditionalValue(depth + 1);
       if (inner === PARSE_FAILURE || peek()?.kind !== 'rparen') return PARSE_FAILURE;
       pos += 1;
-      return applyMembers(inner, depth);
+      const visited = applyMembers(inner, depth);
+      operandWasUnary = false;
+      return visited;
     }
     // A prop value passes through as-is: undefined stays missing, and a
     // runtime null stays null — neither is a parse failure. Own-property
@@ -507,11 +517,15 @@ export function evaluatePropertyCondition(
     // toString, __proto__) are missing values, not inherited functions.
     if (tok.kind === 'prop') {
       pos += 1;
-      return applyMembers(Object.hasOwn(currentValues, tok.name) ? currentValues[tok.name] : undefined, depth);
+      const visited = applyMembers(Object.hasOwn(currentValues, tok.name) ? currentValues[tok.name] : undefined, depth);
+      operandWasUnary = false;
+      return visited;
     }
     if (tok.kind !== 'value') return PARSE_FAILURE;
     pos += 1;
-    return applyMembers(tok.value, depth);
+    const visited = applyMembers(tok.value, depth);
+    operandWasUnary = false;
+    return visited;
   };
   // Arithmetic/bitwise precedence (loosest last): ** (right-assoc), then
   // * / %, + -, shifts, &, ^, |. Comparison operands are these expressions,
@@ -521,7 +535,11 @@ export function evaluatePropertyCondition(
   const parsePower: ArithParseFn = (depth = 0) => {
     const left = parseOperand(depth);
     if (left === PARSE_FAILURE) return PARSE_FAILURE;
+    const leftWasUnary = operandWasUnary;
     if (peek()?.kind === 'arith' && (peek() as { op: string }).op === '**') {
+      // A unary expression may not be the left operand of ** (`-2 ** 2` is
+      // invalid, unlike `(-2) ** 2`): fail open for the whole condition.
+      if (leftWasUnary) return PARSE_FAILURE;
       pos += 1;
       const right = parsePower(depth);
       if (right === PARSE_FAILURE) return PARSE_FAILURE;
@@ -567,12 +585,17 @@ export function evaluatePropertyCondition(
   const parseEqualityValue: ArithParseFn = (depth = 0) => {
     let lhs: ConditionValue | typeof PARSE_FAILURE = parseRelationalValue(depth);
     if (lhs === PARSE_FAILURE) return PARSE_FAILURE;
-    while (peek()?.kind === 'op' && ((peek() as { op: string }).op === '==' || (peek() as { op: string }).op === '!=')) {
+    while (peek()?.kind === 'op' && ['==', '!=', '===', '!=='].includes((peek() as { op: string }).op)) {
       const op = (peek() as { op: string }).op;
       pos += 1;
       const rhs = parseRelationalValue(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
-      lhs = op === '==' ? conditionEquals(lhs, rhs) : !conditionEquals(lhs, rhs);
+      // ===/!== are strict: plain JS equality on the raw values, with no
+      // bool-encoding/numeric coercion (1 !== true, '1' !== 1).
+      lhs = op === '==' ? conditionEquals(lhs, rhs)
+        : op === '!=' ? !conditionEquals(lhs, rhs)
+        : op === '===' ? lhs === rhs
+        : lhs !== rhs;
     }
     return lhs;
   };
@@ -710,6 +733,73 @@ export function resolveLocalizedText(
   return text;
 }
 
+/**
+ * Wallpaper Engine's simple Markdown for titles/descriptions: **bold**,
+ * *italic*, ~~strikethrough~~, [label](url) links and line breaks, with
+ * backslash escapes for \*, \~, \[, \], \(, \) and \\. Rendered to React
+ * elements only (never innerHTML): text stays text, HTML shows literally,
+ * and links are allowed only for http(s)/www./single-recipient mailto:/
+ * Workshop-item steam: targets — anything else renders as plain label text.
+ */
+function markdownLinkHref(rawUrl: string): string | null {
+  const url = rawUrl.trim();
+  if (/^https?:\/\/[^\s)]+$/i.test(url)) return url;
+  if (/^www\.[^\s)]+$/i.test(url)) return `https://${url}`;
+  if (/^mailto:[^@\s,;]+@[^@\s,;]+$/i.test(url)) return url;
+  if (/^steam:\/\/url\/CommunityFilePage\/\d+$/i.test(url)) return url;
+  return null;
+}
+
+function renderMarkdownLite(text: string): React.ReactNode {
+  const nodes: React.ReactNode[] = [];
+  let buffer = '';
+  let key = 0;
+  const flush = () => { if (buffer) { nodes.push(buffer); buffer = ''; } };
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\' && i + 1 < text.length && '*~[]()\\'.includes(text[i + 1])) { buffer += text[i + 1]; i += 2; continue; }
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && text[i + 1] === '\n') i += 1;
+      flush();
+      nodes.push(<br key={key++} />);
+      i += 1;
+      continue;
+    }
+    if (text.startsWith('**', i)) {
+      const close = text.indexOf('**', i + 2);
+      if (close > i + 2) { flush(); nodes.push(<strong key={key++}>{renderMarkdownLite(text.slice(i + 2, close))}</strong>); i = close + 2; continue; }
+    }
+    if (text.startsWith('~~', i)) {
+      const close = text.indexOf('~~', i + 2);
+      if (close > i + 2) { flush(); nodes.push(<del key={key++}>{renderMarkdownLite(text.slice(i + 2, close))}</del>); i = close + 2; continue; }
+    }
+    if (ch === '*') {
+      const close = text.indexOf('*', i + 1);
+      if (close > i + 1 && text[close + 1] !== '*') { flush(); nodes.push(<em key={key++}>{renderMarkdownLite(text.slice(i + 1, close))}</em>); i = close + 1; continue; }
+    }
+    if (ch === '[') {
+      const labelEnd = text.indexOf(']', i + 1);
+      if (labelEnd > i && text[labelEnd + 1] === '(') {
+        const urlEnd = text.indexOf(')', labelEnd + 2);
+        if (urlEnd > labelEnd) {
+          const href = markdownLinkHref(text.slice(labelEnd + 2, urlEnd));
+          const inner = text.slice(i + 1, labelEnd);
+          flush();
+          if (href) nodes.push(<a key={key++} href={href} target="_blank" rel="noreferrer">{renderMarkdownLite(inner)}</a>);
+          else nodes.push(<React.Fragment key={key++}>{renderMarkdownLite(inner)}</React.Fragment>);
+          i = urlEnd + 1;
+          continue;
+        }
+      }
+    }
+    buffer += ch;
+    i += 1;
+  }
+  flush();
+  return <>{nodes}</>;
+}
+
 interface PropertyInspectorProps {
   wallpaperId: string;
   project: ProjectJsonSchema;
@@ -763,6 +853,8 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
 
   const onWriteErrorRef = useRef(onWriteError);
   onWriteErrorRef.current = onWriteError;
+  // The usershortcut property currently capturing a key assignment, if any.
+  const [capturingShortcutKey, setCapturingShortcutKey] = useState<string | null>(null);
   const adjustmentsRef = useRef(adjustments);
   adjustmentsRef.current = adjustments;
 
@@ -799,6 +891,34 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       .catch((error) => onWriteErrorRef.current?.(error));
     if (immediate) wallpaperWrites.flush(writeKey);
   };
+
+  // Key capture for usershortcut assignments: the next non-modifier keydown
+  // writes "<modifiers>+<key>" to the property; Escape cancels the capture
+  // (and is swallowed at capture phase so it cannot also close the drawer).
+  useEffect(() => {
+    if (!capturingShortcutKey) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setCapturingShortcutKey(null);
+        return;
+      }
+      if (event.key === 'Control' || event.key === 'Shift' || event.key === 'Alt' || event.key === 'Meta') return;
+      event.preventDefault();
+      event.stopPropagation();
+      const keyName = event.key === ' ' ? 'space' : event.key.toLowerCase();
+      const shortcut = [event.ctrlKey && 'ctrl', event.altKey && 'alt', event.shiftKey && 'shift', event.metaKey && 'meta', keyName]
+        .filter(Boolean)
+        .join('+');
+      handleChange(capturingShortcutKey, shortcut);
+      setCapturingShortcutKey(null);
+    };
+    document.addEventListener('keydown', onKeyDown, true);
+    return () => document.removeEventListener('keydown', onKeyDown, true);
+    // handleChange is recreated per render; the effect re-subscribes on capture changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [capturingShortcutKey]);
 
   // Active group visibility for the render loop below: a `group` entry hides
   // every following property until the next `group`/`groupend` when its own
@@ -881,7 +1001,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             if (!isVisible) return null;
             return (
               <div key={prop.key} className="property-group">
-                {resolveLocalizedText(prop.text, project) || prop.key}
+                {renderMarkdownLite(resolveLocalizedText(prop.text, project) || prop.key)}
               </div>
             );
           }
@@ -898,7 +1018,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (propType === 'title' || propType === 'text') {
             return (
               <div key={prop.key} className="property-group">
-                {label}
+                {renderMarkdownLite(label)}
               </div>
             );
           }
@@ -913,9 +1033,17 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (propType === 'image') {
             const imageAlt = resolveLocalizedText(prop.text, project);
             const src = typeof currentVal === 'string' && /^(?:https?:|data:)/i.test(currentVal) ? currentVal : null;
-            return src
-              ? <img key={prop.key} className="property-image" src={src} alt={imageAlt} />
-              : <div key={prop.key} className="property-image-placeholder" role="img" aria-label={imageAlt || 'Wallpaper image'} />;
+            // WE image entries carry an optional URL that opens on click:
+            // wrap the image (or its placeholder) in a link when a safe one
+            // is present, and render it plain otherwise.
+            const rawUrl = (prop as unknown as { url?: unknown }).url;
+            const linkHref = typeof rawUrl === 'string' ? markdownLinkHref(rawUrl) : null;
+            const imageEl = src
+              ? <img className="property-image" src={src} alt={imageAlt} />
+              : <div className="property-image-placeholder" role="img" aria-label={imageAlt || 'Wallpaper image'} />;
+            return linkHref
+              ? <a key={prop.key} href={linkHref} target="_blank" rel="noreferrer">{imageEl}</a>
+              : <React.Fragment key={prop.key}>{imageEl}</React.Fragment>;
           }
 
           if (prop.type === 'slider') {
@@ -927,12 +1055,19 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             const step = Number.isFinite(stepRaw) && stepRaw > 0 ? stepRaw : (prop.fraction && range > 0 ? range / 100 : 1);
             const rawValue = Number(currentVal);
             const sliderValue = Math.min(max, Math.max(min, Number.isFinite(rawValue) ? rawValue : num(prop.value, min)));
+            // WE stores `precision` as decimal places + 1: display that many
+            // fewer places (precision 2 = 1 place). Without the field, a
+            // fraction slider shows 2 places and an integer slider none.
+            const precisionRaw = Number((prop as unknown as { precision?: unknown }).precision);
+            const sliderDecimals = Number.isFinite(precisionRaw) && precisionRaw >= 1
+              ? Math.floor(precisionRaw) - 1
+              : prop.fraction ? 2 : 0;
             return (
               <label key={prop.key} className="property-field">
                 <span className="property-row">
-                  <span>{label}</span>
+                  <span>{renderMarkdownLite(label)}</span>
                   <span className="property-value" aria-hidden="true">
-                    {sliderValue.toFixed(prop.fraction ? 2 : 0)}
+                    {sliderValue.toFixed(sliderDecimals)}
                   </span>
                 </span>
                 <input
@@ -953,7 +1088,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             const checked = propertyBoolValue(currentVal as string | number | boolean | undefined);
             return (
               <label key={prop.key} className="property-field property-row">
-                <span>{label}</span>
+                <span>{renderMarkdownLite(label)}</span>
                 <input
                   type="checkbox"
                   checked={checked}
@@ -980,7 +1115,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
             const comboOptions = (Array.isArray(prop.options) ? prop.options : []).filter((option) => option && typeof option === 'object' && option.value !== undefined && option.value !== null);
             return (
               <div key={prop.key} className="property-field">
-                <span>{label}</span>
+                <span>{renderMarkdownLite(label)}</span>
                 <Dropdown label={label} value={String(currentVal ?? '')}
                   options={comboOptions.map((option) => [String(option.value), resolveLocalizedText(option.label, project) || String(option.value)])}
                   onChange={(value) => {
@@ -996,16 +1131,29 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (prop.type === 'file' || prop.type === 'scenetexture' || prop.type === 'directory') {
             return (
               <div key={prop.key} className="property-field">
-                <span>{label}</span>
+                <span>{renderMarkdownLite(label)}</span>
                 <button
                   type="button"
                   className="button"
                   aria-label={`Choose file for ${label}`}
                   onClick={async () => {
                     try {
+                      // WE fileType restricts the picker: "image"/"video"
+                      // map to WE's extension lists; anything else is read
+                      // as a bare extension list. Directories take no filter.
+                      const rawFileType = (prop as unknown as { fileType?: unknown }).fileType;
+                      const fileType = typeof rawFileType === 'string' ? rawFileType.trim().toLowerCase() : '';
+                      const extensions = fileType === 'image'
+                        ? ['jpg', 'jpeg', 'jfif', 'png', 'bmp', 'gif', 'svg', 'webp']
+                        : fileType === 'video'
+                          ? ['webm', 'ogg', 'ogv']
+                          : fileType.split(/[^a-z0-9]+/).filter(Boolean);
                       const selected = await open({
                         directory: prop.type === 'directory',
                         multiple: false,
+                        ...(prop.type !== 'directory' && extensions.length > 0
+                          ? { filters: [{ name: fileType === 'image' ? 'Image' : fileType === 'video' ? 'Video' : 'Files', extensions }] }
+                          : {}),
                       });
                       if (typeof selected === 'string') {
                         const value = prop.type === 'scenetexture' || prop.type === 'directory'
@@ -1018,7 +1166,28 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                     }
                   }}
                 >
-                  {currentVal ? String(currentVal).split(/[\\/]/).pop() : 'Choose File...'}
+                  {currentVal ? (() => {
+                    const name = String(currentVal).split(/[\\/]/).pop() ?? '';
+                    try { return decodeURIComponent(name); } catch { return name; }
+                  })() : 'Choose File...'}
+                </button>
+              </div>
+            );
+          }
+
+          // User shortcuts are assignable: a button that captures the next
+          // key combination and writes it as the property value (see the
+          // capture effect above), instead of a display-only heading.
+          if (propType === 'usershortcut') {
+            const capturing = capturingShortcutKey === prop.key;
+            const assigned = typeof currentVal === 'string' && currentVal !== '' ? currentVal : null;
+            return (
+              <div key={prop.key} className="property-field">
+                <span>{renderMarkdownLite(label)}</span>
+                <button type="button" className="button"
+                  aria-label={`Assign shortcut for ${label}`} aria-pressed={capturing}
+                  onClick={() => setCapturingShortcutKey(capturing ? null : prop.key)}>
+                  {capturing ? 'Press a key… (Esc to cancel)' : assigned ?? 'Assign shortcut'}
                 </button>
               </div>
             );
@@ -1031,14 +1200,14 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (propType !== 'textinput') {
             return (
               <div key={prop.key} className="property-group">
-                {label}
+                {renderMarkdownLite(label)}
               </div>
             );
           }
 
           return (
             <label key={prop.key} className="property-field">
-              <span>{label}</span>
+              <span>{renderMarkdownLite(label)}</span>
               <input
                 type="text"
                 className="button"

@@ -1044,13 +1044,53 @@ impl RotationScheduler {
                     let plan = match revalidated_retry(&retry, m, playable_ids) {
                         Some(plan) => plan,
                         None => {
-                            let Some(schedule) = self.monitors.get_mut(&retry.monitor_id) else {
-                                self.failures.remove(&retry.monitor_id);
-                                continue;
+                            let restored = {
+                                let Some(schedule) = self.monitors.get_mut(&retry.monitor_id)
+                                else {
+                                    self.failures.remove(&retry.monitor_id);
+                                    continue;
+                                };
+                                restored_playlist_action(schedule, m, playable_ids)
                             };
-                            let Some(action) = restored_playlist_action(schedule, m, playable_ids)
-                            else {
+                            let Some(action) = restored else {
+                                // Nothing displayable to fall back to and the
+                                // stored retry no longer fits the edited
+                                // playlist: the advance it carried never
+                                // reached the display. Drop its deferred
+                                // position changes with their mark (releasing
+                                // the mark alone would let the queued unshown
+                                // index persist on a later tick), forget the
+                                // rollback base, and put the in-memory
+                                // position back to the displayed item it
+                                // records — the persisted position still
+                                // holds it because the deferred change never
+                                // landed, so no replacement change is queued.
+                                // The end-of-plan mirror refresh republishes
+                                // the reverted index.
                                 self.failures.remove(&retry.monitor_id);
+                                // `discard_deferred_position`, inlined
+                                // field-wise: `playable_ids` still borrows
+                                // `self` immutably across this loop, so the
+                                // `&mut self` helper cannot run here.
+                                self.revision_deferred_positions.remove(&retry.monitor_id);
+                                self.position_changes
+                                    .retain(|(id, _, _)| id != &retry.monitor_id);
+                                if let Some(prev) = self.position_prev.remove(&retry.monitor_id) {
+                                    let still_on_playlist =
+                                        self.monitors.get(&retry.monitor_id).is_some_and(|s| {
+                                            matches!(
+                                                &s.source,
+                                                WallpaperSource::Playlist { playlist_id }
+                                                if *playlist_id == prev.0
+                                            )
+                                        });
+                                    if still_on_playlist {
+                                        if let Some(s) = self.monitors.get_mut(&retry.monitor_id) {
+                                            s.playlist_index = prev.1;
+                                        }
+                                        self.positions.insert(retry.monitor_id.clone(), prev);
+                                    }
+                                }
                                 continue;
                             };
                             PlannedRotation {
@@ -1483,6 +1523,50 @@ pub fn live_schedule_state(
             restart_playlist_pending: mirror.restart_playlist_pending,
             restore_pending: mirror.restore_pending,
         })
+}
+
+/// One atomic read of everything `controls::forced_next_can_advance` needs
+/// to decide a pending reset: the live mirror entry plus both deferred
+/// playlist-restart flags (the entry-less deferred-restart set mirrored at
+/// the end of `plan`, and a restart note still queued in [`MANUAL_NOTES`]).
+/// The three statics are locked together and held for the whole read, so a
+/// tick draining a note into the mirrors cannot hand controls a torn mix
+/// (e.g. the queued note gone but neither mirror flag set yet). Lock order
+/// `LIVE_SCHEDULES` -> `LIVE_PENDING_PLAYLIST_RESTARTS` -> `MANUAL_NOTES`
+/// follows the end-of-plan mirror refresh; no path locks `MANUAL_NOTES`
+/// and then a live-mirror lock while holding it.
+pub(crate) struct LiveResetSnapshot {
+    pub live: Option<LiveScheduleState>,
+    /// A restart recorded before the monitor's first schedule entry was
+    /// seeded (`pending_playlist_restarts`, mirrored by `plan`).
+    pub entryless_playlist_restart_pending: bool,
+    /// A restart note still queued in `MANUAL_NOTES`, not yet drained.
+    pub queued_playlist_restart_pending: bool,
+}
+
+/// Snapshot of `monitor_id`'s pending-reset state (see [`LiveResetSnapshot`]).
+pub(crate) fn live_reset_snapshot(
+    monitor_id: &str,
+    current_source: &WallpaperSource,
+) -> LiveResetSnapshot {
+    let live = LIVE_SCHEDULES.lock();
+    let entryless = LIVE_PENDING_PLAYLIST_RESTARTS.lock();
+    let queued = MANUAL_NOTES.lock();
+    let live_state = live.get(monitor_id).map(|mirror| LiveScheduleState {
+        playlist_index: mirror.playlist_index,
+        source_changed: mirror.source != *current_source,
+        restart_playlist_pending: mirror.restart_playlist_pending,
+        restore_pending: mirror.restore_pending,
+    });
+    let entryless_playlist_restart_pending = entryless.contains(monitor_id);
+    let queued_playlist_restart_pending = queued
+        .iter()
+        .any(|note| note.restart_playlist && note.monitor_id.as_deref() == Some(monitor_id));
+    LiveResetSnapshot {
+        live: live_state,
+        entryless_playlist_restart_pending,
+        queued_playlist_restart_pending,
+    }
 }
 
 /// Whether a playlist restart is deferred for `monitor_id` before its first
@@ -2778,6 +2862,11 @@ async fn execute_plan(app: &AppHandle, p: PlannedRotation, clone_photos: bool) -
 mod tests {
     use super::*;
 
+    /// Serializes the tests that share the global `MANUAL_NOTES` /
+    /// generation / live-restart statics: each of them drains the queue,
+    /// so two running in parallel would steal each other's notes.
+    static MANUAL_NOTES_TEST_LOCK: Mutex<()> = parking_lot::const_mutex(());
+
     #[tokio::test]
     async fn a_stuck_plan_times_out_without_blocking_the_others() {
         let stuck = wait_bounded(
@@ -3466,6 +3555,7 @@ mod tests {
 
     #[test]
     fn manual_notes_are_bounded() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         for _ in 0..(MAX_PENDING_MANUAL_NOTES + 10) {
             note_manual_rotation(Some("X"), false);
         }
@@ -3974,6 +4064,7 @@ mod tests {
 
     #[test]
     fn manual_rotation_bumps_the_generation_plans_are_checked_against() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let mut mine = photo_plan("GEN-MINE");
         let other = photo_plan("GEN-OTHER");
         assert!(manual_generation_current(&mine));
@@ -4125,7 +4216,55 @@ mod tests {
     }
 
     #[test]
+    fn unrevalidatable_retry_without_fallback_clears_deferred_advance_state() {
+        let t0 = Instant::now();
+        let p = playlist(PlaylistMode::Mixed, vec![ws("a"), ws("b"), ws("c")]);
+        let ticks = [playlist_tick("A", &p)];
+        let mut sch = RotationScheduler::new(0);
+        sch.plan(t0, &ticks, 0, false); // launch advance 0 -> 1
+        sch.take_position_changes();
+        sch.note_force_next("A");
+        let plans = sch.plan(secs(t0, 1), &ticks, 0, false); // advance 1 -> 2
+        assert_eq!(sch.position_prev.get("A"), Some(&("p1".to_string(), 1)));
+        // The revision-stamped advance is held unpersisted...
+        assert!(sch.take_persistable_position_changes(&plans).is_empty());
+        assert!(sch.revision_deferred_positions.contains("A"));
+        assert_eq!(
+            sch.position_changes,
+            vec![("A".to_string(), "p1".to_string(), 2)]
+        );
+        sch.note_failed(plans[0].clone(), secs(t0, 2));
+
+        // ...the playlist is edited so no item is allowed any more: the retry
+        // neither revalidates nor has a playable fallback to resume.
+        let edited = playlist(PlaylistMode::PhotosOnly, vec![ws("a"), ws("b"), ws("c")]);
+        let edited_ticks = [playlist_tick("A", &edited)];
+        let due = secs(t0, 2) + RETRY_DELAY;
+        assert!(sch.plan(due, &edited_ticks, 0, false).is_empty());
+        assert!(!sch.revision_deferred_positions.contains("A"));
+        assert!(
+            sch.position_changes.is_empty(),
+            "the unshown deferred index must not persist later: {:?}",
+            sch.position_changes
+        );
+        assert!(!sch.position_prev.contains_key("A"));
+        assert_eq!(
+            sch.playlist_index("A"),
+            Some(1),
+            "in-memory position returns to the displayed item"
+        );
+        assert_eq!(
+            sch.positions.get("A"),
+            Some(&("p1".to_string(), 1)),
+            "persisted-position mirror matches, so no replacement change queues"
+        );
+        assert!(sch.retries.is_empty());
+        assert!(sch.failures.is_empty());
+    }
+
+    #[test]
     fn manual_note_eviction_reverts_the_evicted_generation_bump() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let _ = take_manual_notes();
         let before = manual_generations_for("EVICT-MON").0;
         {
@@ -4169,6 +4308,7 @@ mod tests {
 
     #[test]
     fn queued_restart_mirror_and_drain_snapshot_track_the_atomic_bump() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
         let before = manual_generations_for("QUEUED-RESTART-MON").0;
         assert!(!queued_playlist_restart_pending("QUEUED-RESTART-MON"));
         note_manual_rotation(Some("QUEUED-RESTART-MON"), true);
@@ -4198,6 +4338,29 @@ mod tests {
         LIVE_PENDING_PLAYLIST_RESTARTS
             .lock()
             .remove("QUEUED-RESTART-MON");
+    }
+
+    #[test]
+    fn live_reset_snapshot_reads_both_restart_flags() {
+        let _guard = MANUAL_NOTES_TEST_LOCK.lock();
+        let id = "SNAPSHOT-RESTART-MON";
+        // Queued (un-drained) restart note: only the queued flag is set.
+        note_manual_rotation(Some(id), true);
+        let snap = live_reset_snapshot(id, &WallpaperSource::PhotoApi);
+        assert!(snap.live.is_none());
+        assert!(snap.queued_playlist_restart_pending);
+        assert!(!snap.entryless_playlist_restart_pending);
+
+        // After the drain mirrors the note, the entry-less flag takes over
+        // and the queued flag clears — one snapshot sees the pair together.
+        let (notes, _) = take_manual_notes_with_snapshot();
+        for note in notes.iter().filter(|n| n.monitor_id.as_deref() == Some(id)) {
+            mirror_drained_manual_note(note);
+        }
+        let snap = live_reset_snapshot(id, &WallpaperSource::PhotoApi);
+        assert!(!snap.queued_playlist_restart_pending);
+        assert!(snap.entryless_playlist_restart_pending);
+        LIVE_PENDING_PLAYLIST_RESTARTS.lock().remove(id);
     }
 
     #[test]

@@ -70,8 +70,17 @@ fn schedule_spawn_retry() {
     *SPAWN_RETRY_AT.lock() = Some(Instant::now() + SPAWN_RETRY_DELAY);
 }
 
-fn clear_spawn_retry() {
-    *SPAWN_RETRY_AT.lock() = None;
+/// Seq-gated clear: only the demand claim that is still the latest (and
+/// still wanted) may clear the retry. An unconditional clear from a
+/// superseded starter wiped a *newer* claim's scheduled retry (scheduled
+/// after this starter captured its seq but before it cleared), stranding
+/// that demand workerless until the next host change.
+fn clear_spawn_retry_if_current(seq: u64) {
+    let mut retry = SPAWN_RETRY_AT.lock();
+    let demand = DEMAND.lock();
+    if demand.seq == seq && demand.wanted {
+        *retry = None;
+    }
 }
 
 /// Clears the spawn retry only if it is still the timestamp the caller
@@ -197,7 +206,7 @@ fn set_demand_gated(demand: Option<f32>, expected_seq: Option<u64>) {
                 })
             };
             if running.is_some() {
-                clear_spawn_retry();
+                clear_spawn_retry_if_current(seq);
                 return;
             }
             let Some(bridge) = start() else {
@@ -223,7 +232,7 @@ fn set_demand_gated(demand: Option<f32>, expected_seq: Option<u64>) {
                     }
                 }
                 if adopted {
-                    clear_spawn_retry();
+                    clear_spawn_retry_if_current(seq);
                 } else {
                     // Nobody is running: schedule a paced retry on the demand
                     // path (`latest_frame`) so a transient spawn failure does
@@ -278,7 +287,7 @@ fn set_demand_gated(demand: Option<f32>, expected_seq: Option<u64>) {
             // outside the lock.
             drop(loser);
             if BRIDGE.lock().is_some() {
-                clear_spawn_retry();
+                clear_spawn_retry_if_current(seq);
             }
         }
         None => {
@@ -327,6 +336,16 @@ pub fn latest_frame() -> Option<Arc<AudioSpectrumFrame>> {
     }
     let current = BRIDGE.lock();
     let bridge = current.as_ref()?;
+    // Seq-gated demand: demand is read under the BRIDGE lock (the publish
+    // section's lock order), so a withdrawal that bumped the sequence and
+    // cleared `wanted` — but has not taken the bridge yet — is observed
+    // here and no frame is served for withdrawn demand.
+    {
+        let demand = DEMAND.lock();
+        if !demand.wanted {
+            return None;
+        }
+    }
     if bridge.all_paused.load(Ordering::Relaxed) {
         return None;
     }

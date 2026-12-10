@@ -1004,6 +1004,23 @@ mod tests {
     }
 
     #[test]
+    fn vdf_prescan_base_comment_no_value_backtracks() {
+        // `#base//comment` with NO value token after the comment: the
+        // directive macro fails in the parser and the text is an ordinary
+        // key token, so structural braces after it count toward depth.
+        let deep = format!("#base//comment\n\"root\" {}", "{".repeat(40));
+        assert!(!vdf_within_depth_limit(&deep));
+        let deep_obj = format!("#base//comment\n{}", "{".repeat(40));
+        assert!(!vdf_within_depth_limit(&deep_obj));
+        // With a value after the comment the directive consumes exactly
+        // that token; braces inside the comment stay inert.
+        let with_value = format!("#base // {}\n\"v\" \"root\" {{ }}", "{".repeat(40));
+        assert!(vdf_within_depth_limit(&with_value));
+        // Attached comment form with a following value token likewise.
+        assert!(vdf_within_depth_limit("#base//c\n\"v\" \"root\" { }"));
+    }
+
+    #[test]
     fn workshop_content_dir_layout() {
         assert_eq!(
             workshop_content_dir(Path::new("/lib")),

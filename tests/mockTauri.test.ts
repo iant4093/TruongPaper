@@ -78,6 +78,23 @@ describe('createMockBackend (browser preview)', () => {
     expect(() => backend.handle(cmd, SAMPLE_ARGS[cmd] ?? {})).not.toThrow();
   });
 
+  it('steam_guest_availability: a syntactically VALID but unreachable id reports unknown, never a definitive verdict', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const availability = (workshopIds: string[]) => backend.handle('steam_guest_availability', { workshopIds });
+    // '3800000008' is a canonical Workshop id (10 significant digits) whose
+    // preview probe is unreachable: the answer is 'unknown' under the
+    // caller's spelling — NOT 'available'/'unavailable', which would be a
+    // definitive claim the probe never earned.
+    expect(availability(['3800000008'])).toEqual({ '3800000008': 'unknown' });
+    // Contrast (preview heuristic): reachable valid ids DO get definitive
+    // verdicts, so 'unknown' above is the unreachable case, not a blanket
+    // answer for valid ids.
+    expect(availability(['3800000001', '3800000002'])).toEqual({
+      '3800000001': 'available',
+      '3800000002': 'unavailable',
+    });
+  });
+
   it('applies a saved preset and rejects missing or foreign preset ids (Rust errors)', () => {
     const backend = createMockBackend(() => {}, () => {});
     const scene = 'workshop:2841928371';
@@ -222,6 +239,85 @@ describe('createMockBackend (browser preview)', () => {
     }
   });
 
+  it('settings_update sanitizer: fpsCap falls back to 60, caption null reads as {}, and integer overflow rejects the whole update atomically', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const get = () => backend.handle('settings_get') as {
+      fpsCap: unknown; photoCaptionByMonitor: Record<string, unknown>;
+      rotationIntervalSeconds: number; maxPhotoCacheBytes: number; photoDownloadsPerDay: number;
+    };
+    const update = (settings: Record<string, unknown>) => backend.handle('settings_update', { settings });
+    // fpsCap is a serde_json::Value in the backend: EVERY JSON value
+    // deserializes (never a type rejection), and sanitize maps anything but
+    // 30/60/120/'display_native' to 60.
+    for (const ok of [30, 60, 120, 'display_native']) {
+      update({ fpsCap: ok });
+      expect(get().fpsCap, String(ok)).toBe(ok);
+    }
+    update({ fpsCap: 30 });
+    for (const bad of [45, 0, '30', 'bogus', true, null, {}, []]) {
+      update({ fpsCap: bad });
+      expect(get().fpsCap, JSON.stringify(bad)).toBe(60);
+      update({ fpsCap: 30 }); // re-seed so the next reset is observable
+    }
+    // photoCaptionByMonitor: an explicit null reads as an empty map (the
+    // backend's deserialize_any visitor), NOT a rejection and NOT the prior map.
+    update({ photoCaptionByMonitor: { 'DISPLAY-1': { time: true } } });
+    update({ photoCaptionByMonitor: null });
+    expect(get().photoCaptionByMonitor).toEqual({});
+    // Integer overflow is a serde REJECTION (u64 fields at 2^64,
+    // photoDownloadsPerDay is u32 at 2^32), never a clamp — and a rejected
+    // update stores nothing at all.
+    const beforeOverflow = { ...get() };
+    for (const patch of [
+      { photoDownloadsPerDay: 2 ** 32 },
+      { rotationIntervalSeconds: 2 ** 64 },
+      { maxPhotoCacheBytes: 2 ** 64 },
+      { rotationIntervalSeconds: 1.5 },
+      { photoDownloadsPerDay: -1 },
+    ]) {
+      expect(() => update(patch), JSON.stringify(patch)).toThrow(/Invalid settings/);
+      expect(get(), JSON.stringify(patch)).toEqual(beforeOverflow);
+    }
+    // The exact bounds pass validation (then the sanitizer clamps them).
+    // (2^64-1 itself is not representable as a JS double — it rounds to
+    // 2^64 — so the largest passing side is pinned with 2^53, which is
+    // exact in f64 and still far above every clamp.)
+    update({ photoDownloadsPerDay: 0xffff_ffff });
+    expect(get().photoDownloadsPerDay).toBe(50);
+    update({ rotationIntervalSeconds: 2 ** 53 });
+    expect(get().rotationIntervalSeconds).toBe(24 * 3600);
+    update({ maxPhotoCacheBytes: 2 ** 53 });
+    expect(get().maxPhotoCacheBytes).toBe(10 * 1024 * 1024 * 1024);
+    // A stored caption entry survives sanitization (missing parts default
+    // false): a plain ASCII monitor id has no control characters and must
+    // be retained — asserted LAST so the null/overflow pins above exercise
+    // their paths even if this retention regresses.
+    update({ photoCaptionByMonitor: { 'DISPLAY-1': { time: true } } });
+    expect(get().photoCaptionByMonitor).toEqual({ 'DISPLAY-1': { time: true, album: false, exif: false } });
+  });
+
+  it('settings_update hotkey cap counts CODE POINTS: length reject is by code point, then Shortcut parse rejects astral keys', () => {
+    // Backend (`commands/settings.rs`): >64 CODE POINTS reject as "too long"
+    // BEFORE sanitizing; exactly 64 pass the length check (`state.rs`
+    // `chars().take(64)`), then `apply_hotkeys` parses a Tauri `Shortcut`
+    // and global-hotkey rejects emoji as an unsupported key — the WHOLE
+    // update is rejected and the stored shortcut is unchanged. So 64 astral
+    // chars must NOT be stored intact; they fail at parse, not at length.
+    // The code-point counting is pinned by 33 emoji (33 code points but 66
+    // UTF-16 units): a UTF-16 length check would wrongly say "too long",
+    // while the backend (and this mock) reaches the Shortcut parse error.
+    const backend = createMockBackend(() => {}, () => {});
+    const get = () => backend.handle('settings_get') as { nextHotkey: string };
+    const update = (settings: Record<string, unknown>) => backend.handle('settings_update', { settings });
+    const before = get().nextHotkey;
+    expect(() => update({ nextHotkey: '\u{1F600}'.repeat(64) })).toThrow(/not a valid shortcut/);
+    expect(get().nextHotkey).toBe(before);
+    expect(() => update({ nextHotkey: '\u{1F600}'.repeat(33) })).toThrow(/not a valid shortcut/);
+    expect(get().nextHotkey).toBe(before);
+    expect(() => update({ nextHotkey: `${'\u{1F600}'.repeat(64)}x` })).toThrow(/too long/);
+    expect(get().nextHotkey).toBe(before);
+  });
+
   it('settings_update renderGpu sanitizer: keywords match EXACTLY (padded/cased reset to auto) and adapter names cap at 200 RAW chars', () => {
     // Backend `GpuPreference::is_valid_setting` (gpu_select.rs): the keywords
     // match byte-exactly with NO trim (' auto ', 'Auto', 'integrated ' are
@@ -323,25 +419,42 @@ describe('createMockBackend (browser preview)', () => {
       const before = { ...status(), queueLength: status().unusedQueue.length };
       expect(before.downloadsToday, name).toBe(0);
       expect(before.queueLength, name).toBe(3);
+      // Orientation-aware refill (backend `trigger_refill`): with orientation
+      // skipping on, the fixture's TWO displays (DISPLAY-1 landscape,
+      // DISPLAY-2 portrait) each get their own pass topping THAT
+      // orientation's unused count to QUEUE_TARGET_UNUSED=5 — not one shared
+      // pool of 5. Compute the expected downloads from the BEFORE split so
+      // the pin stays exact whatever the fixture photos' orientations are.
+      const orientationOf = (p: { width: number | null; height: number | null }) =>
+        (p.width !== null && p.height !== null && p.height > p.width ? 'portrait' : 'landscape');
+      const perOrientation = (queue: Array<{ width: number | null; height: number | null }>) => ({
+        landscape: queue.filter((p) => orientationOf(p) === 'landscape').length,
+        portrait: queue.filter((p) => orientationOf(p) === 'portrait').length,
+      });
+      const beforePerOrientation = perOrientation(status().unusedQueue as Array<{ width: number | null; height: number | null }>);
+      const expectedDownloads = (5 - beforePerOrientation.landscape) + (5 - beforePerOrientation.portrait);
+      expect(expectedDownloads, name).toBeGreaterThan(0);
       run(backend);
       const after = status();
-      // Inline BEFORE return: two featured photos downloaded (queue topped
-      // to the 5-per-filter target), counters moved, schedule queue empty.
-      expect(after.downloadsToday, name).toBe(2);
-      expect(after.rateLimitRemaining, name).toBe(before.rateLimitRemaining - 2);
+      const afterPerOrientation = perOrientation(after.unusedQueue as Array<{ width: number | null; height: number | null }>);
+      // Inline BEFORE return: each present orientation topped to 5 unused,
+      // counters moved by exactly that many downloads, schedule queue empty.
+      expect(afterPerOrientation, name).toEqual({ landscape: 5, portrait: 5 });
+      expect(after.downloadsToday, name).toBe(expectedDownloads);
+      expect(after.rateLimitRemaining, name).toBe(before.rateLimitRemaining - expectedDownloads);
       expect(after.cachedBytes, name).toBeGreaterThan(before.cachedBytes);
-      expect(after.unusedQueue, name).toHaveLength(5);
+      expect(after.unusedQueue, name).toHaveLength(before.queueLength + expectedDownloads);
       expect(after.isRefilling, name).toBe(false);
       expect(queued, name).toHaveLength(0);
       const queueEvents = events.filter(([e]) => e === 'photo-queue://updated').map(([, p]) => p as { isRefilling: boolean; downloadsToday: number });
       expect(queueEvents.length, name).toBeGreaterThanOrEqual(2);
       expect(queueEvents[0], name).toMatchObject({ isRefilling: true, downloadsToday: 0 });
-      expect(queueEvents.at(-1), name).toMatchObject({ isRefilling: false, downloadsToday: 2 });
+      expect(queueEvents.at(-1), name).toMatchObject({ isRefilling: false, downloadsToday: expectedDownloads });
       // A later tick changes nothing: the refill already landed.
       await Promise.resolve();
       for (const step of queued.splice(0)) step();
-      expect(status().downloadsToday, name).toBe(2);
-      expect(status().unusedQueue, name).toHaveLength(5);
+      expect(status().downloadsToday, name).toBe(expectedDownloads);
+      expect(perOrientation(status().unusedQueue as Array<{ width: number | null; height: number | null }>), name).toEqual({ landscape: 5, portrait: 5 });
     }
   });
 
@@ -463,6 +576,15 @@ describe('createMockBackend (browser preview)', () => {
     const rejects: Array<[Record<string, unknown>, RegExp]> = [
       [{ ...base, name: 'n'.repeat(129) }, /Playlist name/],
       [{ ...base, name: '   ' }, /Playlist name/],
+      // Serde shape: name/playlistId are Rust Strings — a present non-string
+      // (number/null/object/array) rejects; never String()-coerced.
+      [{ ...base, name: 42 }, /Playlist name/],
+      [{ ...base, name: null }, /Playlist name/],
+      [{ ...base, name: { text: 'x' } }, /Playlist name/],
+      [{ ...base, name: ['x'] }, /Playlist name/],
+      [{ ...base, playlistId: 42 }, /Playlist id/],
+      [{ ...base, playlistId: null }, /Playlist id/],
+      [{ ...base, playlistId: { id: 'x' } }, /Playlist id/],
       [{ ...base, playlistId: 'i'.repeat(513) }, /Playlist id is too long/],
       [{ ...base, items: Array.from({ length: 1001 }, () => ({ kind: 'photo_api_draw' })) }, /too many items/],
       [{ ...base, items: [{ kind: 'workshop', wallpaperId: 'w'.repeat(513) }] }, /Playlist item id is too long/],
@@ -504,6 +626,23 @@ describe('createMockBackend (browser preview)', () => {
       playlist: { ...base, playlistId: 'thousand', items: Array.from({ length: 1000 }, () => ({ kind: 'photo_api_draw' })) },
     }) as { items: unknown[] };
     expect(thousand.items).toHaveLength(1000);
+    // Name/id (and Workshop item ids) are Rust-trimmed before storing: NEL
+    // (U+0085) IS Rust whitespace and trims; U+FEFF is NOT and is retained
+    // verbatim — the reverse of JS trim() on both.
+    const trimmed = backend.handle('playlist_save', {
+      playlist: {
+        ...base, playlistId: '  trim-id  ', name: '\u0085 Trimmed Name \u0085',
+        items: [{ kind: 'workshop', wallpaperId: '  workshop:1  ' }],
+      },
+    }) as { playlistId: string; name: string; items: Array<{ wallpaperId?: string }> };
+    expect(trimmed.playlistId).toBe('trim-id');
+    expect(trimmed.name).toBe('Trimmed Name');
+    expect(trimmed.items).toEqual([{ kind: 'workshop', wallpaperId: 'workshop:1' }]);
+    expect(backend.state().playlists.some((p) => p.playlistId === 'trim-id' && p.name === 'Trimmed Name')).toBe(true);
+    const feff = backend.handle('playlist_save', {
+      playlist: { ...base, playlistId: 'feff-id', name: '\ufeffKeep\ufeff' },
+    }) as { name: string };
+    expect(feff.name).toBe('\ufeffKeep\ufeff');
   });
 
   it('playlist_save transition canonicalization/clamp and interval boundaries mirror the backend', () => {
@@ -538,6 +677,29 @@ describe('createMockBackend (browser preview)', () => {
       expect(save({ transition: { type: 'crossfade', durationSeconds: input } }).transition?.durationSeconds, String(input))
         .toBe(expected);
     }
+    // IPC boundary: NaN/Infinity cannot cross Tauri IPC — the JS serializer
+    // turns them into null, and a null durationSeconds fails
+    // PlaylistTransition deserialization in Rust, rejecting the WHOLE save.
+    // Simulate the wire by JSON round-tripping the payload (what invoke
+    // actually sends), rather than calling the mock with a raw NaN (which
+    // only the direct db-clamp path above ever sees).
+    const countBeforeIpc = backend.state().playlists.length;
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const wire = JSON.parse(JSON.stringify({
+        playlist: { ...base, playlistId: 'ipc-nan', transition: { type: 'crossfade', durationSeconds: bad } },
+      })) as { playlist: { transition: { durationSeconds: unknown } } };
+      expect(wire.playlist.transition.durationSeconds, String(bad)).toBeNull();
+      expect(() => backend.handle('playlist_save', wire), String(bad)).toThrow(/transition/i);
+      expect(backend.state().playlists, String(bad)).toHaveLength(countBeforeIpc);
+    }
+    // transition:null is ACCEPTED (Option<PlaylistTransition> = None) and
+    // stores a playlist with no transition at all.
+    const noTransition = backend.handle('playlist_save', {
+      playlist: { ...base, playlistId: 'ipc-null-transition', transition: null },
+    }) as { transition?: unknown };
+    expect(noTransition.transition).toBeUndefined();
+    expect(backend.state().playlists.some((p) => p.playlistId === 'ipc-null-transition')).toBe(true);
+    expect(backend.state().playlists.find((p) => p.playlistId === 'ipc-null-transition')!.transition).toBeUndefined();
     // Serde shape (`PlaylistTransition` fields are required and typed, no
     // defaults/coercion): a non-object transition, a missing/wrong-typed
     // type or durationSeconds rejects and stores nothing new.
@@ -790,15 +952,28 @@ describe('createMockBackend (browser preview)', () => {
       const before = { ...status(), queueLength: status().unusedQueue.length };
       expect(before.downloadsToday).toBe(0);
       expect(before.queueLength).toBe(3); // featured filter, 3 of the 5 queued are featured
+      // Orientation-aware inline refill (see the toggle/set-filter pin): the
+      // backend's trigger_refill loops the orientations present on the live
+      // displays (landscape + portrait in this fixture), topping EACH to 5
+      // unused. Expected downloads come from the BEFORE per-orientation split.
+      const orientationOf = (p: { width: number | null; height: number | null }) =>
+        (p.width !== null && p.height !== null && p.height > p.width ? 'portrait' : 'landscape');
+      const perOrientation = (queue: Array<{ width: number | null; height: number | null }>) => ({
+        landscape: queue.filter((p) => orientationOf(p) === 'landscape').length,
+        portrait: queue.filter((p) => orientationOf(p) === 'portrait').length,
+      });
+      const beforePerOrientation = perOrientation(status().unusedQueue as Array<{ width: number | null; height: number | null }>);
+      const expectedDownloads = (5 - beforePerOrientation.landscape) + (5 - beforePerOrientation.portrait);
+      expect(expectedDownloads).toBeGreaterThan(0);
       backend.handle('photo_reset_history', args);
-      // Inline BEFORE return: two featured photos were downloaded (queue
-      // topped to the 5-per-filter target), budget counters moved, and the
-      // scheduled queue is empty — no tick is owed.
+      // Inline BEFORE return: each orientation topped to 5 unused, budget
+      // counters moved by exactly that many, scheduled queue empty.
       const after = status();
-      expect(after.downloadsToday, JSON.stringify(args)).toBe(2);
-      expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining - 2);
+      expect(perOrientation(after.unusedQueue as Array<{ width: number | null; height: number | null }>)).toEqual({ landscape: 5, portrait: 5 });
+      expect(after.downloadsToday, JSON.stringify(args)).toBe(expectedDownloads);
+      expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining - expectedDownloads);
       expect(after.cachedBytes).toBeGreaterThan(before.cachedBytes);
-      expect(after.unusedQueue).toHaveLength(5);
+      expect(after.unusedQueue).toHaveLength(before.queueLength + expectedDownloads);
       expect(after.isRefilling).toBe(false);
       expect(queued).toHaveLength(0);
       // Status was emitted around the awaited refill: first the refilling
@@ -806,13 +981,13 @@ describe('createMockBackend (browser preview)', () => {
       const queueEvents = events.filter(([e]) => e === 'photo-queue://updated').map(([, p]) => p as { isRefilling: boolean; downloadsToday: number });
       expect(queueEvents.length).toBeGreaterThanOrEqual(2);
       expect(queueEvents[0]).toMatchObject({ isRefilling: true, downloadsToday: 0 });
-      expect(queueEvents.at(-1)).toMatchObject({ isRefilling: false, downloadsToday: 2 });
+      expect(queueEvents.at(-1)).toMatchObject({ isRefilling: false, downloadsToday: expectedDownloads });
       // A later tick (microtask + any queued step) changes nothing: the
       // refill already landed, there is no second wave behind it.
       await Promise.resolve();
       for (const step of queued.splice(0)) step();
-      expect(status().downloadsToday).toBe(2);
-      expect(status().unusedQueue).toHaveLength(5);
+      expect(status().downloadsToday).toBe(expectedDownloads);
+      expect(perOrientation(status().unusedQueue as Array<{ width: number | null; height: number | null }>)).toEqual({ landscape: 5, portrait: 5 });
     }
   });
 
@@ -1041,7 +1216,16 @@ describe('createMockBackend (browser preview)', () => {
     ]);
     evictableIds.delete(favoriteId);
     const evictableBytes = [...evictableIds].reduce((sum, id) => sum + bytesById.get(id)!, 0);
-    const bytesToFree = evictableBytes - 100 * MBYTES;
+    // Choose the limit from the ACTUAL evictable total so the excess lands
+    // strictly inside the candidate list (past candidate 0, within
+    // candidate 1): `photo_set_filter`'s backend-accurate inline refill is
+    // orientation-aware and tops each orientation up, so a fixed 100 MB
+    // floor no longer lands mid-list (it would evict all three). The
+    // resulting limit stays above the 100 MB clamp floor because the
+    // 100 MB excess already exceeds candidates 0+1.
+    const limitBytes = evictableBytes - (bytesById.get(candidates[0])! + Math.floor(bytesById.get(candidates[1])! / 2));
+    expect(limitBytes).toBeGreaterThanOrEqual(100 * MBYTES);
+    const bytesToFree = evictableBytes - limitBytes;
     const expectedEvicted: string[] = [];
     let remaining = bytesToFree;
     for (const id of candidates) {
@@ -1054,7 +1238,7 @@ describe('createMockBackend (browser preview)', () => {
     expect(expectedEvicted.length).toBeGreaterThanOrEqual(1);
     expect(expectedEvicted.length).toBeLessThan(candidates.length);
     const expectedRetained = candidates.filter((id) => !expectedEvicted.includes(id));
-    backend.handle('photo_set_cache_limit', { maxBytes: 100 * MBYTES });
+    backend.handle('photo_set_cache_limit', { maxBytes: limitBytes });
     // Evicted oldest-first: exactly the simulated prefix is gone (known but
     // no longer downloaded)…
     for (const id of expectedEvicted) {
@@ -1232,6 +1416,40 @@ describe('createMockBackend (browser preview)', () => {
       expect(status().currentPhotoByMonitor['DISPLAY-1']).toBeNull();
       expectPooled(backend, status, displacedId);
     }
+    // (e) Playlist photo runtime: applying a photos playlist reuses the
+    // on-screen photo as the playlist's runtime (null activeWallpaperId);
+    // an explicit rotation from that runtime is allowed and retires the
+    // displaced photo into the pool, like any other rotation.
+    {
+      const { backend, status, displacedId } = setup();
+      backend.handle('playlist_save', {
+        playlist: { playlistId: 'pool-retire-photo-pl', name: 'Pool Retire Photos', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] },
+      });
+      backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'pool-retire-photo-pl' } });
+      // Reused, not displaced yet: the same photo is the playlist runtime now.
+      expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(displacedId);
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+      expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).not.toBe(displacedId);
+      expectPooled(backend, status, displacedId);
+    }
+    // (f) Empty Photo{None} playlist runtime: a none apply clears the
+    // display, applying the photos playlist draws a fresh photo into the
+    // empty runtime, and rotating THAT playlist runtime retires the drawn
+    // photo into the pool.
+    {
+      const { backend, status } = setup();
+      backend.handle('playlist_save', {
+        playlist: { playlistId: 'pool-retire-empty-pl', name: 'Pool Retire Empty', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] },
+      });
+      backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'none' } });
+      expect(status().currentPhotoByMonitor['DISPLAY-1']).toBeNull();
+      backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'pool-retire-empty-pl' } });
+      const drawnId = status().currentPhotoByMonitor['DISPLAY-1']!.id;
+      expect(status().favoritePhotos.map((p) => p.id)).not.toContain(drawnId);
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+      expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).not.toBe(drawnId);
+      expectPooled(backend, status, drawnId);
+    }
   });
 
   it('pool fallback: with the queue exhausted and no download budget, rotation reuses the oldest previously-shown photo BEFORE favorites', () => {
@@ -1239,7 +1457,7 @@ describe('createMockBackend (browser preview)', () => {
     const backend = createMockBackend(() => {}, (fn) => { queued.push(fn); });
     const status = () => backend.handle('photo_get_status') as {
       currentPhotoByMonitor: Record<string, { id: string } | null>; favoritePhotos: Array<{ id: string }>;
-      downloadsToday: number; unusedQueue: Array<{ id: string }>;
+      downloadsToday: number; unusedQueue: Array<{ id: string }>; historyCount: number;
     };
     const favoriteId = status().favoritePhotos[0].id; // demo-photo-0001, DISPLAY-1's initial current
     // Exhaust the daily download budget: 1/day, one triggered refill spends it.
@@ -1260,9 +1478,47 @@ describe('createMockBackend (browser preview)', () => {
     backend.handle('photo_set_favorite', { photoId: favoriteId, favorite: false });
     backend.handle('photo_set_favorite', { photoId: pooledSeq5, favorite: true });
     expect(status().favoritePhotos.map((p) => p.id)).toEqual([pooledSeq5]);
+    const historyBeforePoolReshow = status().historyCount;
     const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }) as { id: string };
     expect(shown.id).toBe(favoriteId);
     expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(favoriteId);
+    // The pool fallback RE-SHOWS favoriteId, which is already in history:
+    // the distinct-photo count must not move for the re-show.
+    expect(status().historyCount).toBe(historyBeforePoolReshow);
+  });
+
+  it('history counts DISTINCT photos: a pool re-show does not increment, and a reset-then-reshow counts exactly once', () => {
+    // Backend photos_history is keyed by photo_id (upsert): showing the same
+    // photo again updates its row, never a second count. Both directions
+    // pinned: (1) re-showing a pooled photo that is already in history
+    // leaves historyCount unchanged; (2) after its album history is reset
+    // (row deleted), the next show counts +1 again — and only once.
+    const backend = createMockBackend(() => {}, (fn) => fn());
+    const status = () => backend.handle('photo_get_status') as {
+      currentPhotoByMonitor: Record<string, { id: string } | null>; favoritePhotos: Array<{ id: string }>; historyCount: number;
+    };
+    const favoriteId = status().favoritePhotos[0].id; // demo-photo-0001 (bald-mountain), seeded in history
+    backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }); // favorite pools; a new photo shows (+1)
+    const afterFirstRotate = status().historyCount;
+    // (1) Pool re-show via apply-favorite: already counted -> no increment.
+    backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: favoriteId });
+    expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(favoriteId);
+    expect(status().historyCount).toBe(afterFirstRotate);
+    // Rotate it away (pools again), then reset its album's history scoped:
+    // the favorite is not on screen, so its history row is deleted.
+    backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+    expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).not.toBe(favoriteId);
+    backend.handle('photo_reset_history', { albumSlug: 'bald-mountain-11-1' });
+    const afterReset = status().historyCount;
+    // (2) Reset-then-reshow: counts exactly once again.
+    backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: favoriteId });
+    expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).toBe(favoriteId);
+    expect(status().historyCount).toBe(afterReset + 1);
+    // …and a further pool re-show does not count a second time.
+    backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+    const afterRerotate = status().historyCount;
+    backend.handle('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: favoriteId });
+    expect(status().historyCount).toBe(afterRerotate);
   });
 
   it('blacklisting a pooled photo removes it (and its favorite) from every pool, once', () => {

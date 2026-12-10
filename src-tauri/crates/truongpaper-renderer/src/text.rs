@@ -512,6 +512,11 @@ pub fn rasterize(
     let style = &scaled_style;
     let metrics = FontMetrics::with_cap_scale(font, base_pointsize, cap_factor);
     let scaled = font.as_scaled(metrics.scale);
+    // Total rasterized-pixel budget for this `rasterize` call, shared by
+    // every glyph blit below (see `blit`): a pathological string (millions
+    // of zero-advance combining marks over one spot) must not rasterize
+    // unboundedly just because each individual glyph is small.
+    let mut raster_budget: u64 = MAX_TOTAL_RASTER_PIXELS;
     for line in layout_text(&metrics, text, (width as f32, height as f32), style) {
         let mut x = line.x;
         let mut prev: Option<ab_glyph::GlyphId> = None;
@@ -523,9 +528,16 @@ pub fn rasterize(
                 let id = fs.glyph_id(c);
                 prev = None;
                 let glyph = id.with_scale_and_position(fscale, point(x, line.baseline));
-                x += fs.h_advance(id);
+                let adv = fs.h_advance(id);
+                x += adv;
+                // Budget exhausted: skip the outline/raster for zero-advance
+                // repeats (the pen does not move, so they would re-rasterize
+                // the same pixels unboundedly).
+                if raster_budget == 0 && adv == 0.0 {
+                    continue;
+                }
                 if let Some(outlined) = fb.outline_glyph(glyph) {
-                    blit(&mut bitmap, &outlined);
+                    blit(&mut bitmap, &outlined, &mut raster_budget);
                 }
                 continue;
             }
@@ -535,25 +547,38 @@ pub fn rasterize(
             }
             prev = Some(id);
             let glyph = id.with_scale_and_position(metrics.scale, point(x, line.baseline));
-            x += scaled.h_advance(id);
+            let adv = scaled.h_advance(id);
+            x += adv;
+            if raster_budget == 0 && adv == 0.0 {
+                continue;
+            }
             let Some(outlined) = font.outline_glyph(glyph) else {
                 continue;
             };
-            blit(&mut bitmap, &outlined);
+            blit(&mut bitmap, &outlined, &mut raster_budget);
         }
     }
     bitmap
 }
 
+/// Total rasterized pixels one [`rasterize`] call may plot across all
+/// glyphs (about 4x the largest bitmap area, for legitimately overlapping
+/// glyphs). Charged per glyph by its *intersection* with the bitmap, so a
+/// glyph mostly outside the bitmap costs only its visible part.
+pub const MAX_TOTAL_RASTER_PIXELS: u64 = 64_000_000;
+
 /// Adds an outlined glyph's coverage into the bitmap's alpha channel.
-fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph) {
+fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph, budget: &mut u64) {
     let (width, height) = (bitmap.width, bitmap.height);
     let bounds = outlined.px_bounds();
     // Intersect the glyph bounds with the bitmap rect *before* `draw` rasterises:
     // `draw` iterates every pixel of the glyph bounds even when the glyph sits
     // fully outside (or astronomically far out via a huge pen position), and the
     // per-pixel callback skip does not bound that work. Fully-outside glyphs are
-    // dropped here, and absurd bounds areas are capped outright.
+    // dropped here. An over-cap glyph is *clipped to the intersection* and
+    // charged only that area against the total budget — the old per-glyph
+    // area cap dropped the whole glyph even when only a corner was visible
+    // (and a mostly-outside glyph still rasterized its full bounds).
     {
         let (min_x, min_y) = (bounds.min.x as f64, bounds.min.y as f64);
         let (max_x, max_y) = (bounds.max.x as f64, bounds.max.y as f64);
@@ -567,10 +592,11 @@ fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph) {
         if ix1 <= ix0 || iy1 <= iy0 {
             return;
         }
-        const MAX_GLYPH_PIXELS: f64 = 16_000_000.0;
-        if (max_x - min_x) * (max_y - min_y) > MAX_GLYPH_PIXELS {
+        if *budget == 0 {
             return;
         }
+        let area = ((ix1 - ix0).ceil() * (iy1 - iy0).ceil()).min(*budget as f64) as u64;
+        *budget = budget.saturating_sub(area.max(1));
     }
     outlined.draw(|gx, gy, coverage| {
         let px = bounds.min.x as i64 + gx as i64;

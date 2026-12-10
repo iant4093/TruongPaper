@@ -65,6 +65,33 @@ export function Dropdown<T extends string | number>({
         setOpen(false);
         return;
       }
+      // Fully scrolled out of a scroll CONTAINER (drawer, modal, pane) is as
+      // detached as out of the window, even while still inside the viewport:
+      // clip by the intersection of every scrollable ancestor's rect.
+      let clipTop = 0;
+      let clipLeft = 0;
+      let clipBottom = window.innerHeight;
+      let clipRight = window.innerWidth;
+      let ancestor = trigger.current?.parentElement ?? null;
+      while (ancestor) {
+        try {
+          const style = getComputedStyle(ancestor);
+          if (/auto|scroll|overlay/.test(style.overflowY) || /auto|scroll|overlay/.test(style.overflowX)) {
+            const cr = ancestor.getBoundingClientRect();
+            if (cr.width > 0 || cr.height > 0) {
+              clipTop = Math.max(clipTop, cr.top);
+              clipLeft = Math.max(clipLeft, cr.left);
+              clipBottom = Math.min(clipBottom, cr.bottom);
+              clipRight = Math.min(clipRight, cr.right);
+            }
+          }
+        } catch { /* computed style unavailable: window clip only */ }
+        ancestor = ancestor.parentElement;
+      }
+      if ((rect.width > 0 || rect.height > 0) && (rect.bottom <= clipTop || rect.top >= clipBottom || rect.right <= clipLeft || rect.left >= clipRight)) {
+        setOpen(false);
+        return;
+      }
       const inset = 8;
       const gap = 5;
       const below = window.innerHeight - rect.bottom - inset - gap;

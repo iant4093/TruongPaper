@@ -32,12 +32,18 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   class AudioNode {
     static nativeConnect = vi.fn();
     static nativeDisconnect = vi.fn();
+    // Receiver identity of every native call, in order: the preload routes
+    // destination connects through a master gain, and only the
+    // master→destination hookup may receive on the master — every
+    // page-initiated call must keep the originating node as `this`.
+    static connectReceivers: unknown[] = [];
+    static disconnectReceivers: unknown[] = [];
     constructor(readonly context: object, readonly mediaElement?: Media) {}
     // Rest-args forwarding (like the native WebIDL overloads): extra port
     // arguments must reach the native stubs verbatim, and a no-arg
     // disconnect() must arrive with NO arguments (disconnect-all semantics).
-    connect(destination: unknown, ...ports: unknown[]) { AudioNode.nativeConnect(destination, ...ports); return destination; }
-    disconnect(...args: unknown[]) { AudioNode.nativeDisconnect(...args); }
+    connect(destination: unknown, ...ports: unknown[]) { AudioNode.connectReceivers.push(this); AudioNode.nativeConnect(destination, ...ports); return destination; }
+    disconnect(...args: unknown[]) { AudioNode.disconnectReceivers.push(this); AudioNode.nativeDisconnect(...args); }
   }
   const playing = new Media();
   const idle = new Media();
@@ -99,6 +105,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     querySelectorAll() { return this.elements; }
     addEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void) {
       this.handlers.set(type, [...(this.handlers.get(type) ?? []), handler]);
+    }
+    // Real removeEventListener semantics: the preload's prune path removes
+    // its stable handler refs from pruned roots — without this the fake
+    // kept dispatching into a root the preload believes is unwired.
+    removeEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void) {
+      this.handlers.set(type, (this.handlers.get(type) ?? []).filter((h) => h !== handler));
     }
     dispatch(type: string, event: { target: unknown; composedPath?: () => unknown[] }) {
       for (const handler of this.handlers.get(type) ?? []) handler(event);
@@ -424,6 +436,25 @@ it('animations the PAGE paused itself are not resurrected by a host pause/resume
   expect(animation.playState).toBe('running');
 });
 
+it('a pause the PAGE issues DURING the host pause is not overridden at resume (page-pause isolation from the host-paused set)', () => {
+  const { win, animation } = page();
+  // Host pause freezes the running animation and tracks it for replay.
+  win.__truongpaper_set_paused(true);
+  expect(animation.playState).toBe('paused');
+  // DURING the host pause the page drives its own animation lifecycle: it
+  // starts the animation again, then pauses it for its own reasons (e.g. a
+  // visibilitychange handler inside the wallpaper). That later, explicit
+  // page pause must be isolated from the host's replay set — the same
+  // "never override the page's own pause" rule the pre-pause pin above
+  // establishes, applied to pauses issued while the host pause is active.
+  animation.play();
+  expect(animation.playState).toBe('running');
+  animation.pause();
+  expect(animation.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(animation.playState).toBe('paused'); // NOT resurrected by the host resume
+});
+
 it('document sweeps reach untracked autoplay media via querySelectorAll only — volume-synced, but never play()-tracked for resume replay', async () => {
   const { win, playing, idle } = page();
   win.__truongpaper_set_paused(true);
@@ -608,6 +639,80 @@ it('connect/disconnect forward extra port arguments to the native calls (master-
   expect(noResumeNode.connect(noResume.destination, portA)).toBe(noResume.destination);
   expect(AudioNode.nativeConnect.mock.calls).toEqual([[noResume.destination, portA]]);
   expect(noResume.createGain).not.toHaveBeenCalled();
+});
+
+it('AudioNode native calls keep the originating NODE as receiver (only the master→destination hookup receives on the master)', () => {
+  const { win, AudioNode } = page();
+  const master = { gain: { value: 1 } };
+  const context = {
+    destination: {},
+    state: 'running',
+    createGain: vi.fn(() => master),
+    addEventListener: vi.fn(),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  win.__truongpaper_set_volume(0.5);
+  const node = new AudioNode(context);
+  const other = { gain: { value: 1 } };
+  // Destination connect: exactly two native calls — master→destination
+  // (receiver: the MASTER, the one routing hookup) then node→master
+  // (receiver: the page's NODE, master only as the argument).
+  node.connect(context.destination);
+  expect(AudioNode.connectReceivers).toEqual([master, node]);
+  expect(AudioNode.nativeConnect.mock.calls).toEqual([[context.destination], [master]]);
+  // Passthrough connect: receiver stays the node.
+  node.connect(other);
+  expect(AudioNode.connectReceivers).toEqual([master, node, node]);
+  // Master-routed disconnect: master is the ARGUMENT, receiver stays node.
+  node.disconnect(context.destination);
+  expect(AudioNode.disconnectReceivers).toEqual([node]);
+  expect(AudioNode.nativeDisconnect.mock.calls.at(-1)).toEqual([master]);
+  // Passthrough and no-arg disconnects: receiver node, args verbatim.
+  node.disconnect(other);
+  expect(AudioNode.disconnectReceivers).toEqual([node, node]);
+  expect(AudioNode.nativeDisconnect.mock.calls.at(-1)).toEqual([other]);
+  (node as unknown as { disconnect(): void }).disconnect();
+  expect(AudioNode.disconnectReceivers).toEqual([node, node, node]);
+  expect(AudioNode.nativeDisconnect.mock.calls.at(-1)).toEqual([]);
+});
+
+it('a context that closes while paused is pruned and never resumed at thaw (sweep-pruned and direct-thaw alike)', () => {
+  const p = page();
+  const { win, AudioNode, idle } = p;
+  const makeContext = () => {
+    const stateListeners: Array<() => void> = [];
+    const context = {
+      destination: {},
+      state: 'running',
+      createGain: vi.fn(() => ({ gain: { value: 1 } })),
+      addEventListener: vi.fn((_type: string, cb: () => void) => { stateListeners.push(cb); }),
+      suspend: vi.fn(async () => {}),
+      resume: vi.fn(async () => {}),
+    };
+    return { context, close: () => { context.state = 'closed'; for (const cb of stateListeners) cb(); } };
+  };
+  win.__truongpaper_set_volume(0.5);
+  // Phase 1: close while paused, then a sweep (animationstart → prune)
+  // runs before thaw: the closed context is pruned from the suspended set
+  // and thaw must not resume it.
+  const first = makeContext();
+  new AudioNode(first.context).connect(first.context.destination);
+  win.__truongpaper_set_paused(true);
+  expect(first.context.suspend).toHaveBeenCalledTimes(1);
+  first.close();
+  p.fire('animationstart', idle); // sweep: prune drops the closed context
+  win.__truongpaper_set_paused(false);
+  expect(first.context.resume).toHaveBeenCalledTimes(0);
+  // Phase 2: close while paused and thaw with NO intervening sweep: the
+  // thaw itself must prune closed contexts rather than resuming them.
+  const second = makeContext();
+  new AudioNode(second.context).connect(second.context.destination);
+  win.__truongpaper_set_paused(true);
+  expect(second.context.suspend).toHaveBeenCalledTimes(1);
+  second.close();
+  win.__truongpaper_set_paused(false);
+  expect(second.context.resume).toHaveBeenCalledTimes(0);
 });
 
 it('applies playback speed to media, animations and the frame clock, and the picture controls to the page', async () => {
@@ -940,6 +1045,17 @@ it('webkitAudioContext wrapper forwards new.target to subclasses and throws Type
   win.__truongpaper_set_paused(false);
   expect(ctx.resume).toHaveBeenCalledTimes(1);
   expect(ctx.state).toBe('running');
+  // Multi-arg forwarding through the VENDOR name too (mirroring the standard
+  // AudioContext pin): every constructor argument arrives verbatim, by
+  // identity — the wrapper is a generic Reflect.construct forward over both
+  // names, not a single-options-parameter shim on either.
+  const wkOptions = { latencyHint: 'interactive' };
+  const wkExtra = { marker: 'webkit-second-arg' };
+  const subMulti = new (SubWK as unknown as new (...args: unknown[]) => InstanceType<typeof SubWK>)(wkOptions, wkExtra);
+  expect(subMulti).toBeInstanceOf(SubWK);
+  expect(subMulti.receivedArgs).toHaveLength(2);
+  expect(subMulti.receivedArgs[0]).toBe(wkOptions);
+  expect(subMulti.receivedArgs[1]).toBe(wkExtra);
 });
 
 it('a context BORN suspended (state !== running at construction) while paused is neither suspended nor resumed by the host', () => {
@@ -1681,6 +1797,99 @@ it('prunes a shadow root when its host disconnects, and rewires it when the host
   p.mutationObservers[0].cb([{ addedNodes: [host] }]);
   win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
   expect(shadowAnim.playbackRate).toBe(2);
+});
+
+it('prune REMOVES a shadow root\'s listeners (dispatch through a pruned root is inert) and rewire restores exactly one set', () => {
+  const p = page();
+  const { win, idle } = p;
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  p.mutationObservers[0].cb([{ addedNodes: [host] }]);
+  win.__truongpaper_set_paused(true);
+  // Wired: exactly one handler per type, and a play dispatched through the
+  // root drives the preload (pauses the playing media while host-paused).
+  expect(shadow.handlers.get('play')).toHaveLength(1);
+  expect(shadow.handlers.get('animationstart')).toHaveLength(1);
+  idle.paused = false;
+  shadow.dispatch('play', { target: host, composedPath: () => [idle, shadow, host] });
+  expect(idle.paused).toBe(true);
+  // Disconnect + prune: the preload removes its stable handler refs from
+  // the root (the fake now implements removeEventListener for real).
+  host.isConnected = false;
+  p.mutationObservers[0].cb([]);
+  expect(shadow.handlers.get('play') ?? []).toHaveLength(0);
+  expect(shadow.handlers.get('animationstart') ?? []).toHaveLength(0);
+  expect(shadow.handlers.get('transitionrun') ?? []).toHaveLength(0);
+  // Dispatching through the pruned root must NOT reach the preload: a
+  // root the page keeps alive cannot keep driving handlers after prune.
+  idle.paused = false;
+  shadow.dispatch('play', { target: host, composedPath: () => [idle, shadow, host] });
+  expect(idle.paused).toBe(false);
+  // Reinsert + rewire: exactly one fresh handler set (no stacking), and
+  // dispatch drives the preload again.
+  host.isConnected = true;
+  p.mutationObservers[0].cb([{ addedNodes: [host] }]);
+  expect(shadow.handlers.get('play')).toHaveLength(1);
+  expect(shadow.handlers.get('animationstart')).toHaveLength(1);
+  idle.paused = false;
+  shadow.dispatch('play', { target: host, composedPath: () => [idle, shadow, host] });
+  expect(idle.paused).toBe(true);
+  win.__truongpaper_set_paused(false);
+});
+
+it('prune climbs parentNode/host backlinks: disconnecting only the INNER host unmarks its ancestors so reinsertion through them rewires it', () => {
+  const p = page();
+  const { win } = p;
+  const asNode = (o: object) => o as unknown as Record<string, unknown>;
+  // ancestor -> outerHost -> outerShadow -> innerHost -> innerShadow,
+  // with the parentNode/host backlinks a real document carries (the prune's
+  // ancestor climb follows innerHost.parentNode (the outer shadow root),
+  // hops that root to its .host (outerHost), then outerHost.parentNode
+  // (ancestor) — deleting every scan mark on the way).
+  const ancestor = new p.FakeElement();
+  const outerHost = new p.FakeElement();
+  const outerShadow = new p.FakeShadowRoot(outerHost);
+  outerHost.shadowRoot = outerShadow;
+  const innerHost = new p.FakeElement();
+  const innerShadow = new p.FakeShadowRoot(innerHost);
+  innerHost.shadowRoot = innerShadow;
+  const innerAnim = {
+    id: 'inner-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  innerShadow.animations.push(innerAnim);
+  ancestor.children.push(outerHost);
+  asNode(outerHost).parentNode = ancestor;
+  outerShadow.elements.push(innerHost);
+  asNode(innerHost).parentNode = outerShadow;
+  asNode(outerShadow).parentNode = null; // hop to .host instead
+  // Insert the whole subtree through the ancestor: recursive scan marks
+  // every node and wires both roots.
+  p.mutationObservers[0].cb([{ addedNodes: [ancestor] }]);
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(innerAnim.playbackRate).toBe(2);
+  // Disconnect ONLY the inner host (outer tree stays connected): its root
+  // prunes; the outer root stays wired.
+  innerHost.isConnected = false;
+  p.mutationObservers[0].cb([]);
+  innerAnim.playbackRate = 1;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
+  expect(innerAnim.playbackRate).toBe(1); // pruned: no longer walked
+  // REINSERT through the ANCESTOR (not the inner host directly): the scan
+  // must descend ancestor -> outerHost -> outerShadow -> innerHost and
+  // rewire the inner root. That descent only happens if the prune unmarked
+  // every ancestor via the parentNode/host climb — a marked ancestor
+  // would skip its whole subtree.
+  const observeInnerBefore = p.mutationObservers[0].observe.mock.calls.filter(([target]) => target === innerShadow).length;
+  innerHost.isConnected = true;
+  p.mutationObservers[0].cb([{ addedNodes: [ancestor] }]);
+  expect(p.mutationObservers[0].observe.mock.calls.filter(([target]) => target === innerShadow).length).toBe(observeInnerBefore + 1);
+  innerAnim.playbackRate = 1;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  expect(innerAnim.playbackRate).toBe(2); // rewired through the ancestor climb
 });
 
 it('nested prune + reinsert: disconnecting the OUTER host prunes inner roots too, and reinsertion redescends to rewire them', () => {

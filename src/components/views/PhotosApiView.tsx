@@ -172,7 +172,7 @@ export const PhotoSchemeColorControls: React.FC<{
       <span>Windows color</span>
       <Dropdown<string> label="Windows color for photos" value={mode}
         options={[['', 'Don’t change'], ['auto', 'Match each photo'], ['custom', 'Custom color']]}
-        onChange={(next) => onChange({ photoSchemeColor: next === 'custom' ? custom ?? DEFAULT_PHOTO_SCHEME_COLOR : next })} />
+        onChange={(next) => onChange({ photoSchemeColor: next === 'custom' ? (isSixDigitHex ? custom ?? DEFAULT_PHOTO_SCHEME_COLOR : DEFAULT_PHOTO_SCHEME_COLOR) : next })} />
       {mode === 'custom' && (
         <ColorPicker label="Color" value={custom ?? DEFAULT_PHOTO_SCHEME_COLOR}
           onChange={(hex) => onChange({ photoSchemeColor: hex })} />
@@ -546,8 +546,8 @@ export const PhotosApiView: React.FC = () => {
           label="Photo source"
           value={mode}
           options={PHOTO_POOL_OPTIONS}
-          disabled={photoStatus?.isRefilling}
-          onChange={(next) => void runPhotoAction(() => setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly))}
+          disabled={!photoStatus || photoStatus?.isRefilling}
+          onChange={(next) => { if (!photoStatus) return; void runPhotoAction(() => setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly)); }}
         />
         {mode === 'albums' && (
           <div style={{ marginTop: 12 }}>

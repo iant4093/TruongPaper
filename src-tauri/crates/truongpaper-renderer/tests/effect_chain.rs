@@ -537,7 +537,9 @@ fn self_copy_is_a_noop_and_full_frame_copy_sets_the_flag() {
     );
     assert_eq!(p.passes().count(), 1, "following pass still planned");
 
-    // Writing INTO the full-frame buffer also counts as using it.
+    // Writing INTO the full-frame buffer no longer lands there: the write
+    // falls back to the ping-pong swap (read/write asymmetry), so the
+    // full-frame flag is not set by the write alone…
     let t = TempDir::new("fx-copy-ff-write");
     setup(&t);
     t.write(
@@ -546,7 +548,29 @@ fn self_copy_is_a_noop_and_full_frame_copy_sets_the_flag() {
                           { "material": "materials/fx/a1.json" } ] }"#,
     );
     let p = plan(&t, r#"[ { "file": "effects/ffwrite/effect.json" } ]"#, None);
-    assert!(p.uses_full_frame_buffer);
+    assert!(
+        p.steps.iter().any(|s| matches!(
+            s,
+            EffectStep::Copy {
+                target: RenderTargetId::FboB,
+                ..
+            }
+        )),
+        "{:?}",
+        p.steps
+    );
+    assert!(!p.uses_full_frame_buffer);
+
+    // …but reading it as the copy *source* still counts as using it.
+    let t = TempDir::new("fx-copy-ff-read");
+    setup(&t);
+    t.write(
+        "effects/ffread/effect.json",
+        r#"{ "passes": [ { "command": "copy", "source": "_rt_FullFrameBuffer", "target": "previous" },
+                          { "material": "materials/fx/a1.json" } ] }"#,
+    );
+    let p = plan(&t, r#"[ { "file": "effects/ffread/effect.json" } ]"#, None);
+    assert!(p.uses_full_frame_buffer, "{:?}", p.steps);
 }
 
 #[test]
@@ -612,4 +636,141 @@ fn spaced_command_and_fbo_names_trim_and_override_caps_at_eight_slots() {
         "{:?}",
         p.steps
     );
+}
+
+#[test]
+fn write_targets_to_full_frame_and_composite_fall_back_to_ping_pong() {
+    let t = TempDir::new("fx-write-fallback");
+    let (vfs, g) = load(&t, r#"[ { "file": "effects/wf/effect.json" } ]"#, None);
+    t.write(
+        "effects/wf/effect.json",
+        r#"{ "passes": [
+            { "material": "materials/fx/a1.json", "target": "_rt_FullFrameBuffer" },
+            { "material": "materials/fx/a2.json", "target": "_rt_imageLayerComposite_999_a" },
+            { "command": "copy", "source": "previous", "target": "_rt_FullFrameBuffer" }
+        ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    // Writes never land in FullFrame/LayerOutput: both passes swap ping-pong.
+    let targets: Vec<(RenderTargetId, bool)> =
+        p.passes().map(|x| (x.target.clone(), x.swaps)).collect();
+    assert_eq!(
+        targets,
+        vec![(RenderTargetId::FboB, true), (RenderTargetId::FboA, true),],
+        "{:?}",
+        p.steps
+    );
+    assert!(
+        p.steps.iter().all(|s| !matches!(
+            s,
+            EffectStep::Copy {
+                target: RenderTargetId::FullFrame | RenderTargetId::LayerOutput(_),
+                ..
+            }
+        )),
+        "{:?}",
+        p.steps
+    );
+}
+
+#[test]
+fn trailing_swap_after_steps_restores_last_written_before_composite() {
+    let t = TempDir::new("fx-swap-restore");
+    let (vfs, g) = load(&t, r#"[ { "file": "effects/sw/effect.json" } ]"#, None);
+    t.write(
+        "effects/sw/effect.json",
+        r#"{ "passes": [
+            { "material": "materials/fx/a1.json" },
+            { "command": "swap" }
+        ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    // The pass wrote FboB; the trailing swap toggled current to FboA, which
+    // no pass wrote. The composite must read the last written buffer (FboB),
+    // even though the effect produced steps (not only for zero-step effects).
+    assert_eq!(p.passes().count(), 1);
+    assert_eq!(p.final_source(), &RenderTargetId::FboB);
+}
+
+#[test]
+fn unique_fbo_spelling_requires_declared_unique_and_no_exact_match() {
+    let t = TempDir::new("fx-unique-flag");
+    let (vfs, g) = load(&t, r#"[ { "file": "effects/uq/effect.json" } ]"#, None);
+    // Non-unique FBO: the `<fbo>_<kind>_<id>` spelling is NOT an alias.
+    t.write(
+        "effects/uq/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_U" } ],
+             "passes": [ { "material": "materials/fx/a1.json",
+               "bind": [ { "name": "_rt_U_fullscreen_90", "index": 1 } ] } ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    assert_eq!(p.passes().count(), 0, "{:?}", p.diagnostics);
+
+    // Declared unique: the spelling resolves to the FBO.
+    t.write(
+        "effects/uq/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_U", "unique": true } ],
+             "passes": [ { "material": "materials/fx/a1.json",
+               "bind": [ { "name": "_rt_U_fullscreen_90", "index": 1 } ] } ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    let pass = p.passes().next().expect("unique spelling binds");
+    assert_eq!(
+        pass.textures[&1],
+        TextureBinding::Target(RenderTargetId::Named {
+            effect: 0,
+            name: "_rt_U".into(),
+        })
+    );
+}
+
+#[test]
+fn fbo_condition_context_includes_material_texture_references() {
+    let t = TempDir::new("fx-fbo-material-ref");
+    let (vfs, g) = load(
+        &t,
+        r#"[ { "file": "effects/gated/effect.json",
+              "passes": [ {}, { "combos": { "GG": 0 } } ] } ]"#,
+        None,
+    );
+    t.write(
+        "materials/fx/gated.json",
+        r#"{ "passes": [ { "shader": "effects/gated", "combos": { "GG": 1 },
+            "textures": [null, "_rt_Gated"] } ] }"#,
+    );
+    t.write(
+        "effects/gated/effect.json",
+        r#"{ "fbos": [ { "name": "_rt_Gated", "conditions": [ { "GG": 1 } ] } ],
+             "passes": [
+                 { "material": "materials/fx/gated.json" },
+                 { "material": "materials/fx/a1.json",
+                   "bind": [ { "name": "_rt_Gated", "index": 1 } ] }
+             ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    // Pass 0 references _rt_Gated only through its material texture list,
+    // with merged GG=1: the FBO must allocate (the later pass's GG=0
+    // override context must not gate it out via the union fallback).
+    assert!(
+        p.fbos.iter().any(|f| f.id
+            == RenderTargetId::Named {
+                effect: 0,
+                name: "_rt_Gated".into(),
+            }),
+        "{:?}",
+        p.fbos.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+    assert_eq!(p.passes().count(), 2, "{:?}", p.diagnostics);
+}
+
+#[test]
+fn integral_float_combo_strings_parse_like_numbers() {
+    let m = truongpaper_renderer::scene_assets::MaterialFile::from_json_str(
+        r#"{ "passes": [ { "shader": "x", "combos": { "A": "1.0", "B": "2", "C": "1.5" } } ] }"#,
+    )
+    .unwrap();
+    let combos = &m.passes[0].combos;
+    assert_eq!(combos.get("A"), Some(&1));
+    assert_eq!(combos.get("B"), Some(&2));
+    assert!(!combos.contains_key("C"), "{combos:?}");
 }

@@ -331,6 +331,10 @@ pub struct SceneRuntime {
     /// The most recent real inputs seen by [`Self::step`], replayed by the settle step
     /// instead of fabricated cursor/silence values.
     last_inputs: Option<LastInputs>,
+    /// Discrete cursor events whose dispatch failed at the layer push
+    /// (sync trap): buffered for redelivery after the sync recovers on a
+    /// later dispatch/frame instead of being dropped silently.
+    pending_cursor_events: std::collections::VecDeque<(CursorEventKind, [f32; 2])>,
     /// `render_epoch` seen at the last apply.
     applied_epoch: u64,
     elapsed: f32,
@@ -425,6 +429,7 @@ impl SceneRuntime {
             effect_visibility: HashMap::new(),
             effect_epoch: 0,
             last_inputs: None,
+            pending_cursor_events: std::collections::VecDeque::new(),
             applied_epoch: 0,
             registered_slots: Vec::new(),
             skipped_slots: Vec::new(),
@@ -562,8 +567,18 @@ impl SceneRuntime {
         }
         // Scripts only exist now: give each its `applyUserProperties(all values)` call, as
         // Wallpaper Engine does at load, so saved origin/scale/... settings take effect.
+        // Push first: the init outputs applied above changed the graph after
+        // the last sync, so the handler must see the pushed (current) layer
+        // state, not the init-time snapshot — collect+push, then apply.
         if let Some(json) = &initial_props {
             if !rt.registered_slots.is_empty() && json != "{}" {
+                if let Err(err) = rt.push_layers() {
+                    tracing::warn!(
+                        "scene {scene_path}: pushing init outputs before \
+                         applyUserProperties at load: {err}"
+                    );
+                    rt.drop_disabled_slots(DisableContext::Frame);
+                }
                 if let Err(err) = rt.engine.apply_user_properties(json) {
                     tracing::warn!("scene {scene_path}: applyUserProperties at load: {err}");
                 }
@@ -778,6 +793,11 @@ impl SceneRuntime {
         if let Err(err) = self.push_layers() {
             self.accrue_disable_idle(dt, false);
             return Err(err);
+        }
+        // The sync recovered this frame: redeliver any cursor events an
+        // earlier push failure buffered, before the frame step runs.
+        if !self.pending_cursor_events.is_empty() {
+            self.drain_pending_cursor_events();
         }
         let screen = cursor_screen_position(cursor_norm, self.graph.monitor_size.to_array());
         let stepped = self.engine.step_frame_diff(&FrameInput {
@@ -998,6 +1018,43 @@ impl SceneRuntime {
         self.effect_epoch
     }
 
+    /// Buffers a discrete cursor event whose layer push failed, for
+    /// redelivery after the sync recovers. Bounded: the oldest event is
+    /// dropped (and logged) past the cap rather than growing without limit
+    /// behind a permanently trapping sync.
+    fn buffer_cursor_event(&mut self, kind: CursorEventKind, cursor_norm: [f32; 2]) {
+        const MAX_PENDING_CURSOR_EVENTS: usize = 32;
+        if self.pending_cursor_events.len() >= MAX_PENDING_CURSOR_EVENTS {
+            let dropped = self.pending_cursor_events.pop_front();
+            tracing::warn!(
+                "scene {}: dropping buffered cursor event {dropped:?} past the pending cap",
+                self.graph.scene_path
+            );
+        }
+        self.pending_cursor_events.push_back((kind, cursor_norm));
+    }
+
+    /// Redelivers buffered cursor events after a successful layer push.
+    /// Each event is consumed by its dispatch attempt: a handler error is
+    /// logged and the next event still runs, so one trapping handler
+    /// cannot poison the buffer forever.
+    fn drain_pending_cursor_events(&mut self) {
+        while let Some((kind, cursor_norm)) = self.pending_cursor_events.pop_front() {
+            let world = cursor_world_position(cursor_norm, self.scene_size());
+            match self.engine.dispatch_cursor_event(kind, world[0], world[1]) {
+                Ok(()) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "scene {}: buffered cursor event redelivery failed: {err}",
+                        self.graph.scene_path
+                    );
+                }
+            }
+            self.drop_disabled_slots(DisableContext::Cursor);
+            self.pull_layers_best_effort("buffered cursor event");
+        }
+    }
+
     /// Forwards a desktop cursor event (`cursorMove/Down/Up/Click`) to every script.
     pub fn dispatch_cursor(
         &mut self,
@@ -1006,6 +1063,19 @@ impl SceneRuntime {
     ) -> anyhow::Result<()> {
         if self.registered_slots.is_empty() {
             return Ok(());
+        }
+        // Redeliver events buffered by an earlier sync failure first: the
+        // push they failed on is retried here, and only a recovered sync
+        // (strike already recorded inside `push_layers`) dispatches them,
+        // in order, ahead of the new event.
+        if !self.pending_cursor_events.is_empty() {
+            match self.push_layers() {
+                Ok(()) => self.drain_pending_cursor_events(),
+                Err(err) => {
+                    self.buffer_cursor_event(kind, cursor_norm);
+                    return Err(err);
+                }
+            }
         }
         let world = cursor_world_position(cursor_norm, self.scene_size());
         if !self.engine.has_cursor_handler(kind) {
@@ -1016,7 +1086,13 @@ impl SceneRuntime {
             self.drop_disabled_slots(DisableContext::Probe);
             return result;
         }
-        self.push_layers()?;
+        // A push failure (sync trap, already struck inside `push_layers`)
+        // must not silently drop this discrete event: buffer it for
+        // redelivery after the sync recovers and propagate the error.
+        if let Err(err) = self.push_layers() {
+            self.buffer_cursor_event(kind, cursor_norm);
+            return Err(err);
+        }
         let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
         // A handler that overran its budget is disabled by the engine during dispatch:
         // drop it here too, not only in the frame step (timer-active, as above).

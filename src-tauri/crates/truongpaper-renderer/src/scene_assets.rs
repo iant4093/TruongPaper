@@ -169,7 +169,24 @@ fn parse_combos(v: &Value) -> HashMap<String, i32> {
                     Some(*n as i32)
                 }
                 Value::Bool(b) => Some(i32::from(*b)),
-                Value::String(s) => s.trim().parse::<i32>().ok(),
+                // Integral float strings (`"1.0"`) count like numeric 1.0:
+                // WE writes combo values through float formatting sometimes.
+                Value::String(s) => {
+                    s.trim()
+                        .parse::<i32>()
+                        .ok()
+                        .or_else(|| match s.trim().parse::<f64>() {
+                            Ok(v)
+                                if v.is_finite()
+                                    && v.fract() == 0.0
+                                    && v >= i32::MIN as f64
+                                    && v <= i32::MAX as f64 =>
+                            {
+                                Some(v as i32)
+                            }
+                            _ => None,
+                        })
+                }
                 _ => None,
             };
             if let Some(n) = n {

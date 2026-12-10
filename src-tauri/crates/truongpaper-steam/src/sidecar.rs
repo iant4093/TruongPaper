@@ -900,11 +900,83 @@ fn macos_precise_start_stamp(pid: u32) -> Option<String> {
     ))
 }
 
-/// Precise stamp when `proc_pidinfo` answers, else the caller-provided
-/// `ps` `lstart` fallback stamp.
+/// Days-from-civil (Howard Hinnant's algorithm): days since 1970-01-01 for
+/// a proleptic Gregorian date. Used to normalize `ps` lstart text to epoch
+/// seconds comparable with `proc_pidinfo` stamps.
 #[cfg(target_os = "macos")]
-fn macos_stamp_for(pid: u32, fallback: &str) -> String {
-    macos_precise_start_stamp(pid).unwrap_or_else(|| fallback.to_string())
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Epoch seconds for a `ps` lstart value (`Wed Dec 10 12:34:56 2026`),
+/// parsed as UTC — callers run `ps` with `TZ=UTC0` (via `env`) so the
+/// wall-clock text is UTC and comparable with `proc_pidinfo`'s epoch
+/// `pbi_start_tvsec`. `None` on any unrecognized shape.
+#[cfg(target_os = "macos")]
+fn parse_lstart_epoch(text: &str) -> Option<u64> {
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    if toks.len() != 5 {
+        return None;
+    }
+    let month: i64 = match toks[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let day: i64 = toks[2].parse().ok()?;
+    let year: i64 = toks[4].parse().ok()?;
+    let mut hms = toks[3].split(':');
+    let hh: i64 = hms.next()?.parse().ok()?;
+    let mm: i64 = hms.next()?.parse().ok()?;
+    let ss: i64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let epoch = days_from_civil(year, month, day) * 86_400 + hh * 3_600 + mm * 60 + ss;
+    u64::try_from(epoch).ok()
+}
+
+/// Normalized `lstart`-derived stamp (`"<epoch sec>.000000"`, the same
+/// sec.usec shape as a precise stamp), or the raw text when it does not
+/// parse (exact-text comparisons then still apply between two such raw
+/// stamps from the same source).
+#[cfg(target_os = "macos")]
+fn macos_lstart_stamp(text: &str) -> String {
+    parse_lstart_epoch(text).map_or_else(|| text.to_string(), |sec| format!("{sec}.000000"))
+}
+
+/// Stamp equality across precisions: exact match, or same epoch second
+/// where one side is an `lstart`-derived stamp (microsecond part
+/// `000000`, i.e. unknown below one second). This is what makes a zombie's
+/// `lstart` fallback (proc_pidinfo refuses zombies) compare equal to the
+/// precise stamp captured while it was alive.
+#[cfg(target_os = "macos")]
+fn macos_stamp_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (sec_a, usec_a) = a.split_once('.').unwrap_or((a, ""));
+    let (sec_b, usec_b) = b.split_once('.').unwrap_or((b, ""));
+    sec_a == sec_b
+        && !sec_a.is_empty()
+        && sec_a.bytes().all(|c| c.is_ascii_digit())
+        && (usec_a == "000000" || usec_b == "000000")
 }
 
 /// Creation stamp of `pid` right now: precise `proc_pidinfo` stamp,
@@ -916,6 +988,11 @@ fn macos_creation_stamp(pid: u32) -> Option<String> {
     }
     let output = std::process::Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "lstart="])
+        // UTC so the lstart text parses (in `macos_lstart_stamp`) to the
+        // same epoch seconds `proc_pidinfo` reports: for a zombie (where
+        // proc_pidinfo fails) the fallback stamp must still compare equal
+        // to the precise stamp captured at spawn.
+        .env("TZ", "UTC0")
         .output()
         .ok()?;
     if !output.status.success() {
@@ -923,18 +1000,22 @@ fn macos_creation_stamp(pid: u32) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let stamp = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!stamp.is_empty()).then_some(stamp)
+    (!stamp.is_empty()).then(|| macos_lstart_stamp(&stamp))
 }
 
 /// Descendant pids of `root` on macOS from `ps` parent links (no /proc; `ps` is a
 /// fast bounded local snapshot, unlike the seconds-long Windows CIM query).
-/// Each pid's creation stamp is its precise `proc_pidinfo` start time
-/// when available (microsecond precision), else its `lstart` from the
-/// same snapshot.
+/// Stamp and parent for each pid come from the SAME `ps` row (one atomic
+/// snapshot per pid): re-querying `proc_pidinfo` per pid after the snapshot
+/// could pair this row's ppid with a recycled pid's newer precise stamp,
+/// minting a mismatched identity. The snapshot `lstart` (normalized to
+/// epoch sec.usec) is therefore the stamp; kill-time re-verification
+/// compares across precision via `macos_stamp_eq`.
 #[cfg(target_os = "macos")]
 fn unix_descendant_pids(root: u32) -> Vec<DescendantPid> {
     let Ok(output) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid=,lstart="])
+        .env("TZ", "UTC0")
         .output()
     else {
         return Vec::new();
@@ -951,7 +1032,7 @@ fn unix_descendant_pids(root: u32) -> Vec<DescendantPid> {
             continue;
         };
         children.entry(ppid).or_default().push(pid);
-        stamps.insert(pid, macos_stamp_for(pid, &toks[2..].join(" ")));
+        stamps.insert(pid, macos_lstart_stamp(&toks[2..].join(" ")));
     }
     descendants_from_map(root, &children, &stamps)
 }
@@ -983,8 +1064,10 @@ fn pid_stamp_matches(pid: u32, stamp: &str) -> bool {
         return true;
     }
     // Precise microsecond stamp when available (same-second pid reuse
-    // differs), else the second-resolution `ps` fallback is compared.
-    macos_creation_stamp(pid).is_some_and(|current| current == stamp)
+    // differs), else the second-resolution `ps` fallback; comparison is
+    // precision-aware (`macos_stamp_eq`) so a zombie's lstart-derived
+    // stamp still matches the precise stamp captured while it lived.
+    macos_creation_stamp(pid).is_some_and(|current| macos_stamp_eq(&current, stamp))
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -1082,6 +1165,7 @@ fn unix_group_members(pgid: u32) -> Vec<DescendantPid> {
 fn unix_group_members(pgid: u32) -> Vec<DescendantPid> {
     let Ok(output) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,pgid=,lstart="])
+        .env("TZ", "UTC0")
         .output()
     else {
         return Vec::new();
@@ -1097,7 +1181,9 @@ fn unix_group_members(pgid: u32) -> Vec<DescendantPid> {
             continue;
         };
         if member_pgid == pgid {
-            members.push((pid, macos_stamp_for(pid, &toks[2..].join(" "))));
+            // Snapshot-row stamp (no per-pid re-query; see
+            // `unix_descendant_pids`): pgid and stamp from the same row.
+            members.push((pid, macos_lstart_stamp(&toks[2..].join(" "))));
         }
     }
     members
@@ -1153,6 +1239,16 @@ fn kill_process_group(
 ) {
     #[cfg(unix)]
     {
+        // Deadline gate BEFORE any `ps` snapshot (descendants/member
+        // verification below can spawn `ps`): past the shared budget no
+        // snapshot work starts at all — every later step would skip its
+        // kill anyway, and the snapshot spawn itself would blow the budget.
+        if Instant::now() >= deadline {
+            tracing::warn!(
+                "sidecar tree kill exceeded its shared budget; skipping Unix snapshot and group kill"
+            );
+            return;
+        }
         // Snapshot descendants BEFORE killing anything (best effort; callers that
         // reaped the leader pass accumulated pre-reap snapshots as
         // `extra_descendants`): a descendant that escaped the group via setsid is
@@ -1200,12 +1296,21 @@ fn kill_process_group(
         if let Some(group) = pgid {
             let leader_verified =
                 leader_stamp.is_some_and(|stamp| leader_stamp_matches(group, stamp));
-            let member_verified = unix_group_members(group).iter().any(|(mpid, mstamp)| {
-                !mstamp.is_empty()
-                    && descendants
-                        .iter()
-                        .any(|(d, s)| d == mpid && !s.is_empty() && s == mstamp)
-            });
+            // Deadline gate before the member `ps` snapshot as well: the
+            // fresh-snapshot union above may itself have consumed the budget.
+            let member_verified = if Instant::now() >= deadline {
+                tracing::warn!(
+                    "sidecar tree kill exceeded its shared budget; skipping process-group member check for pgid {group}"
+                );
+                false
+            } else {
+                unix_group_members(group).iter().any(|(mpid, mstamp)| {
+                    !mstamp.is_empty()
+                        && descendants
+                            .iter()
+                            .any(|(d, s)| d == mpid && !s.is_empty() && s == mstamp)
+                })
+            };
             // Caller verification must not bypass a present-but-mismatched
             // spawn stamp here either (see `caller_verified_root` above):
             // with a stamp on record the group kill needs the stamp match
@@ -1670,27 +1775,55 @@ fn register_pending_kill(handle: tokio::task::JoinHandle<()>) {
 }
 
 async fn await_pending_kills() {
-    // Drain in a loop: kills registered WHILE this await was running (an aborted
-    // run dropping its guard, an explicit kill timing out on another task) land
-    // in the vec after the mem-take below, and a single take would miss them —
-    // losing those handles exactly when the next spawn is about to happen.
+    // Peek-and-drain loop that PRESERVES handles until complete: unfinished
+    // handles stay in the static vec (only finished ones are removed and
+    // awaited by value to surface their result), so cancelling THIS future
+    // mid-await loses nothing — the next call resumes polling the same
+    // handles. (The previous mem-take drain dropped the taken handles'
+    // ownership on cancellation, detaching kills the next spawn was meant
+    // to await.) Kills registered WHILE this await runs are picked up by
+    // the next poll iteration. Handles run concurrently, so one shared
+    // budget window from entry bounds the whole drain; past it the
+    // remainder is detached with a warning (their internal shared kill
+    // deadline has already stopped further kills).
+    let budget = KILL_BUDGET + KILL_ASYNC_GRACE;
+    let started = Instant::now();
     loop {
-        let pending = match PENDING_KILLS.lock() {
-            Ok(mut pending) => std::mem::take(&mut *pending),
-            Err(_) => Vec::new(),
-        };
-        if pending.is_empty() {
-            break;
+        let mut finished = Vec::new();
+        let mut any_pending: bool;
+        match PENDING_KILLS.lock() {
+            Ok(mut pending) => {
+                let mut i = 0;
+                while i < pending.len() {
+                    if pending[i].is_finished() {
+                        finished.push(pending.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                any_pending = !pending.is_empty();
+            }
+            Err(_) => return,
         }
-        for handle in pending {
-            match tokio::time::timeout(KILL_BUDGET + KILL_ASYNC_GRACE, handle).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => tracing::warn!("pending sidecar kill from an aborted run failed: {err}"),
-                Err(_) => tracing::warn!(
-                    "pending sidecar kill from an aborted run exceeded its budget; detached (its shared deadline has stopped further kills)"
-                ),
+        for handle in finished {
+            if let Err(err) = handle.await {
+                tracing::warn!("pending sidecar kill from an aborted run failed: {err}");
             }
         }
+        if !any_pending {
+            return;
+        }
+        if started.elapsed() >= budget {
+            if let Ok(mut pending) = PENDING_KILLS.lock() {
+                let detached = pending.len();
+                pending.clear();
+                tracing::warn!(
+                    "pending sidecar kill(s) exceeded its budget; detached {detached} handle(s) (their shared deadline has stopped further kills)"
+                );
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -2269,6 +2402,35 @@ mod tests {
 
     fn sink() -> Mutex<Option<tokio::io::Sink>> {
         Mutex::new(Some(tokio::io::sink()))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn lstart_parses_to_epoch_and_stamp_eq_spans_precision() {
+        // 2026-12-10 12:34:56 UTC.
+        let epoch = parse_lstart_epoch("Thu Dec 10 12:34:56 2026").unwrap();
+        assert_eq!(
+            epoch,
+            days_from_civil(2026, 12, 10) as u64 * 86_400 + 45_296
+        );
+        assert_eq!(
+            macos_lstart_stamp("Thu Dec 10 12:34:56 2026"),
+            format!("{epoch}.000000")
+        );
+        // A zombie's lstart-derived stamp matches the precise stamp from
+        // when it was alive; a different second does not.
+        assert!(macos_stamp_eq(
+            &format!("{epoch}.483920"),
+            &format!("{epoch}.000000")
+        ));
+        assert!(!macos_stamp_eq(
+            &format!("{}.483920", epoch + 1),
+            &format!("{epoch}.000000")
+        ));
+        assert!(!macos_stamp_eq(
+            &format!("{epoch}.483920"),
+            &format!("{epoch}.111111")
+        ));
     }
 
     const TOTP: &str =

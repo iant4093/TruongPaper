@@ -181,11 +181,29 @@ fn home_dir_candidates() -> Vec<PathBuf> {
         // UID yields no passwd match at all; the conventional
         // `/Users/<USER>` / `/home/<USER>` fallback below still applies
         // when no passwd home was found.
-        let uid_raw = std::env::var("UID").ok().filter(|u| !u.is_empty());
-        let uid = uid_raw
+        // Non-UTF8 env values are PRESENT-unparseable, never unset:
+        // `std::env::var` Err(NotUnicode) must not silently drop a UID/USER
+        // that actually exists and would disagree with the passwd entry.
+        // Presence is tracked on the OsString; parsing/agreement require
+        // valid UTF-8 (os_str compare via `to_str()`).
+        let uid_os = std::env::var_os("UID").filter(|v| !v.is_empty());
+        let uid_present = uid_os.is_some();
+        let uid = uid_os
             .as_deref()
+            .and_then(|v| v.to_str())
             .and_then(|u| u.trim().parse::<u32>().ok());
-        let user = std::env::var("USER").ok().filter(|u| !u.is_empty());
+        let user_os = std::env::var_os("USER").filter(|v| !v.is_empty());
+        let user_present = user_os.is_some();
+        let user = user_os
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
+        // Positive passwd mismatch: the UID's own passwd entry exists but
+        // its name differs from a present USER — agreement is impossible,
+        // so the conventional `/Users/<USER>` fallback below (which would
+        // return the WRONG user's home) is skipped entirely.
+        let mut passwd_uid_mismatch = false;
         if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
             for line in passwd.lines() {
                 let fields: Vec<&str> = line.split(':').collect();
@@ -194,12 +212,17 @@ fn home_dir_candidates() -> Vec<PathBuf> {
                 }
                 let (name, entry_uid, home) = (fields[0], fields[2], fields[5]);
                 let entry_uid_parsed = entry_uid.trim().parse::<u32>().ok();
+                if let (Some(uid), Some(user)) = (uid, &user) {
+                    if entry_uid_parsed == Some(uid) && name != user.as_str() {
+                        passwd_uid_mismatch = true;
+                    }
+                }
                 let matches = match (uid, &user) {
                     (Some(uid), Some(user)) => {
                         entry_uid_parsed == Some(uid) && name == user.as_str()
                     }
-                    (Some(uid), None) => entry_uid_parsed == Some(uid),
-                    (None, Some(user)) if uid_raw.is_none() => name == user.as_str(),
+                    (Some(uid), None) if !user_present => entry_uid_parsed == Some(uid),
+                    (None, Some(user)) if !uid_present => name == user.as_str(),
                     _ => false,
                 };
                 if matches && home.starts_with('/') {
@@ -207,6 +230,9 @@ fn home_dir_candidates() -> Vec<PathBuf> {
                     return out;
                 }
             }
+        }
+        if passwd_uid_mismatch {
+            return out;
         }
         if let Some(user) = user {
             // Single-component sanity: the conventional path is built by
@@ -294,12 +320,26 @@ fn store_files(root: &Path) -> Vec<PathBuf> {
 /// unresolvable symlink, or a directory skipped at the depth cap), so a store
 /// may hide in the unscanned remainder. Fail-closed callers
 /// ([`has_login_token`]) treat an incomplete scan as "token present".
+/// Whether `path`'s existence must be treated as UNPROVEN for completeness
+/// purposes: `exists()` returns false both for genuinely missing paths and
+/// for metadata errors (EACCES on a parent, symlink loop, …), which would
+/// silently mark an unscannable tree complete. Classify via
+/// `symlink_metadata`: `Ok` (present, incl. a dangling link) or any error
+/// OTHER than `NotFound` (PermissionDenied, FilesystemLoop, …) counts as
+/// incomplete; only a clean `NotFound` is proven missing.
+fn existence_unproven(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
     const TMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
     let mut found = Vec::new();
     let mut complete = true;
     let canonical_root = root.canonicalize().ok();
-    if canonical_root.is_none() && root.exists() {
+    if canonical_root.is_none() && existence_unproven(root) {
         complete = false;
     }
     let mut stack = vec![(root.to_path_buf(), 0usize)];
@@ -307,7 +347,7 @@ fn store_files_scan(root: &Path) -> (Vec<PathBuf>, bool) {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
-                if dir.exists() {
+                if existence_unproven(&dir) {
                     complete = false;
                     tracing::warn!(
                         "skipping unreadable isolated storage dir {}: {err}",

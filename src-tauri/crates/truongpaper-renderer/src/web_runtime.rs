@@ -27,6 +27,16 @@ pub const WEB_AUDIO_BINS_PER_CHANNEL: usize = WEB_AUDIO_FRAME_LEN / 2;
 /// predicate for that check; this crate only builds the URL and cannot enforce it.
 pub const VIDEO_HOST_PAGE: &str = "__video_host__.html";
 
+/// The VFS Unicode fold, shared via `truongpaper_we_formats::fold_case`
+/// (exposed by truongpaper-we-formats for exactly this predicate):
+/// decomposed dotted-I sequence, fullwidth ASCII, super/subscript digits,
+/// dot forms U+3002/U+2024/U+2025/U+FE52/U+FF61, small presentation forms
+/// U+FE55/U+FE13/U+FE68/U+FE4D/U+FE69, Zs spaces, and one-char
+/// compatibility letters/digits — identical tables, no drift.
+fn compat_fold_str(s: &str) -> String {
+    truongpaper_we_formats::fold_case(s)
+}
+
 /// `true` when a request path (query/fragment allowed) is exactly the reserved
 /// [`VIDEO_HOST_PAGE`] at the root, for the protocol/VFS layer to serve from the
 /// built-in copy before any wallpaper file of the same name.
@@ -62,59 +72,29 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
     // `i` + combining dot and would never equal plain `i`) to `i`, and the
     // Kelvin sign (U+212A) to `k` — the way case-insensitive
     // filesystems/protocol handlers compare, so a differently-spelled
-    // reserved name cannot slip past.
-    let fold = |s: &str| -> String {
-        s.chars()
-            .flat_map(|c| match c {
-                'ſ' => 's'.to_lowercase().collect::<Vec<_>>(),
-                // Fullwidth ASCII (U+FF01–FF5E) folds to its ASCII form, mirroring
-                // the VFS fold: `＿＿ｖｉｄｅｏ＿ｈｏｓｔ＿＿．ｈｔｍｌ` is the reserved page.
-                '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0)
-                    .unwrap_or(c)
-                    .to_lowercase()
-                    .collect::<Vec<_>>(),
-                '\u{0131}' => 'i'.to_lowercase().collect::<Vec<_>>(),
-                '\u{0130}' => 'i'.to_lowercase().collect::<Vec<_>>(),
-                '\u{212A}' => 'k'.to_lowercase().collect::<Vec<_>>(),
-                // Superscript/subscript digits fold to ASCII digits, mirroring
-                // the VFS fold (`__VIDE~₁.HTM`, `~²` aliases are reserved).
-                '\u{2070}' | '\u{2080}'..='\u{2089}' => {
-                    let d = if c == '\u{2070}' {
-                        0
-                    } else {
-                        c as u32 - 0x2080
-                    };
-                    char::from_digit(d, 10)
-                        .unwrap_or(c)
-                        .to_lowercase()
-                        .collect::<Vec<_>>()
-                }
-                '\u{00B9}' => '1'.to_lowercase().collect::<Vec<_>>(),
-                '\u{00B2}' => '2'.to_lowercase().collect::<Vec<_>>(),
-                '\u{00B3}' => '3'.to_lowercase().collect::<Vec<_>>(),
-                '\u{2074}'..='\u{2079}' => char::from_digit(c as u32 - 0x2070, 10)
-                    .unwrap_or(c)
-                    .to_lowercase()
-                    .collect::<Vec<_>>(),
-                // Ideographic / one-dot-leader full stops fold to ASCII '.'
-                // (`__video_host__。html` is the reserved page name).
-                '\u{3002}' | '\u{2024}' => '.'.to_lowercase().collect::<Vec<_>>(),
-                _ => c.to_lowercase().collect::<Vec<_>>(),
-            })
-            .collect()
-    };
+    // reserved name cannot slip past. `compat_fold_str` delegates to the
+    // shared we-formats `fold_case` (full per-char table incl. compat
+    // letters/digits, dot/colon/underscore presentation forms and Zs
+    // spaces, plus the decomposed dotted-I sequence).
+    let fold = compat_fold_str;
     if segments.len() != 1 {
         return false;
     }
     // Strip ADS on the *folded* segment too (a fullwidth colon folds to ':'
-    // only now), and apply the per-segment trailing trim (spaces/dots are
-    // stripped by DOS-style layers at open time).
+    // only now), then mirror the VFS reserved-candidate trims: leading DOS
+    // junk (dot/comma/space/tab — Zs spaces folded to plain space above —
+    // plus a leading `./` produced by a folded fullwidth slash inside the
+    // segment) comes off, and trailing dot/space/tab/comma junk comes off,
+    // exactly as DOS-style layers strip it at open time.
     let folded_raw = fold(&segments[0]);
-    let folded = folded_raw
-        .split(':')
-        .next()
-        .unwrap_or(&folded_raw)
-        .trim_end_matches([' ', '\t', '.'])
+    let no_ads = folded_raw.split(':').next().unwrap_or(&folded_raw);
+    let mut no_ads = no_ads;
+    while let Some(rest) = no_ads.strip_prefix("./") {
+        no_ads = rest;
+    }
+    let folded = no_ads
+        .trim_start_matches(['.', ',', ' ', '\t', '/'])
+        .trim_end_matches(['.', ' ', '\t', ','])
         .to_string();
     if folded == fold(VIDEO_HOST_PAGE) {
         return true;
@@ -127,8 +107,10 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
             return false;
         };
         let (digits, ext) = rest.split_at(dot);
+        // Alphanumeric, like the VFS `suffix_then_ht`: Windows continues
+        // 8.3 counters in base36 (`~A`, `~10`, …), not decimal only.
         !digits.is_empty()
-            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.bytes().all(|b| b.is_ascii_alphanumeric())
             && ext[1..].starts_with("ht")
     };
     // Every truncated-stem spelling the VFS resolves to the builtin
@@ -364,13 +346,31 @@ pub fn encode_uri_component(s: &str) -> String {
 
 /// Splits a project-relative file path into segments: `\` is treated as `/`, empty and `.`
 /// segments are dropped, and any `..` segment rejects the whole path.
+///
+/// The rejection runs on the *folded* segment (mirroring the VFS
+/// `sanitize_virtual_path`): a raw `..` check misses spellings other layers
+/// fold to `..` at open time — fullwidth dots (`．．`), a trailing space/tab/
+/// comma/dot (`.. `, `..,`, `...` after DOS stripping), a folded colon
+/// (ADS/drive forms, incl. small-form `﹕`), a folded separator inside the
+/// segment (fullwidth `／`, small-form `﹨`), or a whitespace-only segment.
 fn project_path_segments(project_file: &str) -> Option<Vec<&str>> {
     let mut segments = Vec::new();
     for seg in project_file.split(['/', '\\']) {
         match seg {
             "" | "." => continue,
             ".." => return None,
-            s => segments.push(s),
+            s => {
+                let folded = compat_fold_str(s);
+                if folded == ".."
+                    || folded.contains(':')
+                    || folded.contains(['/', '\\'])
+                    || folded.trim().is_empty()
+                    || (folded.len() > 1 && folded.ends_with([' ', '\t', ',', '.']))
+                {
+                    return None;
+                }
+                segments.push(s);
+            }
         }
     }
     if segments.is_empty() {

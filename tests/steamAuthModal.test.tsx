@@ -645,6 +645,67 @@ describe('<SteamAuthModal />', () => {
     }
   });
 
+  it('credentials path: a credentials attempt SUPERSEDED during the cancel window returns null at its guard — it never publishes or invokes when the cancel settles', async () => {
+    // Null-guard variant of the cancel-window pin above (mirroring the QR
+    // supersede pin): attempt 2 is submitted while the previous attempt's
+    // cancellation is still pending, then attempt 3 supersedes it BEFORE
+    // the cancel settles. When the cancel finally settles, attempt 2's
+    // beginSteamLoginAttempt must come back null (run moved) and the
+    // credentials path must return silently — publishing attempt 2 (or
+    // invoking with its pw2 password) would resurrect a dead attempt.
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_credentials')).toHaveLength(1);
+      // Hold the backend cancellation pending, then close and reopen.
+      let releaseCancel!: () => void;
+      const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'steam_cancel_login') { await cancelGate; return null; }
+        if (cmd === 'steam_login_credentials') return new Promise<string>(() => {});
+        return null;
+      });
+      fireEvent.click(screen.getByText('Close'));
+      expect(invokeMock).toHaveBeenCalledWith('steam_cancel_login', undefined);
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw2' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      // Attempt 2 is awaiting the cancel: unpublished, no invoke yet.
+      expect(useAppStore.getState().steamSigningIn).toBe(false);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_credentials')).toHaveLength(1);
+      const attempt2Token = useAppStore.getState().steamLoginAttempt;
+      // SUPERSEDE attempt 2 while it awaits: the form is live again
+      // (signingIn reads false), so a fresh submit with pw3 starts attempt 3
+      // and bumps the run past attempt 2's token.
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw3' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      expect(useAppStore.getState().steamLoginAttempt).not.toBe(attempt2Token);
+      expect(useAppStore.getState().steamSigningIn).toBe(false);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_credentials')).toHaveLength(1);
+      // The cancel settles: attempt 2 must return null at its guard (no
+      // publish, no pw2 invoke); only attempt 3 publishes and invokes.
+      await act(async () => { releaseCancel(); });
+      await vi.waitFor(() => expect(useAppStore.getState().steamSigningIn).toBe(true));
+      const credentialPasswords = invokeMock.mock.calls
+        .filter(([cmd]) => cmd === 'steam_login_credentials')
+        .map(([, args]) => (args as { password?: string }).password);
+      expect(credentialPasswords).toEqual(['pw', 'pw3']);
+      expect(useAppStore.getState().steamAccount).toBeNull();
+    } finally {
+      unlisten();
+    }
+  });
+
   it('a REJECTED steam_cancel_login during reopen is swallowed: the new attempt still publishes and starts (no stale auth error)', async () => {
     const unlisten = await initStoreListeners();
     try {

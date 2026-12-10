@@ -9,7 +9,7 @@ use truongpaper_renderer::scene_renderer::{
     downsample_spectrum, json_value_floats, layer_vertex_attributes, map_material_constants,
     plan_video_upload, reflect_texture_slots, vertex_attribute_locations,
     vertex_wants_pixel_positions, video_frame_to_rgba, VideoUpload, EMBEDDED_VIDEO_FORMAT,
-    QUAD_INDICES, SCENE_COMPOSITE_WGSL, SCENE_PARTICLE_WGSL,
+    QUAD_INDICES, SCENE_COMPOSITE_WGSL, SCENE_PARTICLE_REFRACT_WGSL, SCENE_PARTICLE_WGSL,
 };
 use truongpaper_renderer::{
     layer_quad_vertices, pack_uniform_block, parse_uniform_comment_metadata, preprocess_we_shader,
@@ -304,6 +304,7 @@ fn built_in_scene_wgsl_validates_with_naga() {
     for (name, src) in [
         ("composite", SCENE_COMPOSITE_WGSL),
         ("particle", SCENE_PARTICLE_WGSL),
+        ("refract", SCENE_PARTICLE_REFRACT_WGSL),
     ] {
         let module = naga::front::wgsl::parse_str(src)
             .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(src)));
@@ -318,7 +319,11 @@ fn built_in_scene_wgsl_validates_with_naga() {
             .iter()
             .find(|e| e.name == "vs_main")
             .expect("vs_main");
-        let expected_inputs = if name == "particle" { 5 } else { 2 };
+        let expected_inputs = if name == "particle" || name == "refract" {
+            5
+        } else {
+            2
+        };
         assert_eq!(vs.function.arguments.len(), 1);
         let ty = &module.types[vs.function.arguments[0].ty];
         match &ty.inner {

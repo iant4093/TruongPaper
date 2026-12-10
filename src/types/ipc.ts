@@ -82,7 +82,7 @@ export interface ProjectJsonComboOption {
 }
 
 export interface ProjectJsonProperty {
-  type: 'slider' | 'bool' | 'color' | 'combo' | 'text' | 'file' | 'scenetexture' | 'directory' | 'group' | 'groupend' | 'title' | 'textinput';
+  type: 'slider' | 'bool' | 'color' | 'combo' | 'text' | 'file' | 'scenetexture' | 'directory' | 'group' | 'groupend' | 'title' | 'textinput' | 'divider' | 'image' | 'usershortcut';
   text?: string;
   value?: string | number | boolean;
   order?: number;
@@ -90,8 +90,22 @@ export interface ProjectJsonProperty {
   max?: number;
   step?: number;
   fraction?: boolean;
+  precision?: number;
   options?: ProjectJsonComboOption[];
   condition?: string;
+  /** `image` entries: the image path/URL and its alignment. */
+  image?: string;
+  url?: string;
+  alignment?: string;
+  /** `divider` entries: rule style and tint. */
+  style?: string;
+  color?: string;
+  hue?: number;
+  /** `text` entries: alert style. */
+  alerttype?: string;
+  /** `file`/`directory` entries: picker file filter / mode. */
+  fileType?: string;
+  mode?: string;
 }
 
 /**

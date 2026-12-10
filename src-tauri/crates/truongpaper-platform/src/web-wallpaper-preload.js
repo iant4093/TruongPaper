@@ -160,8 +160,20 @@
         // not break delivery of the other.
         const fn = listener[name];
         if (typeof fn !== 'function') continue;
-        if (consultDelivered && (deliveredMatches(listener, name, fn, deliveredPayload)
-          || watcherReplayMatches(listener, name, deliveredPayload))) continue;
+        if (consultDelivered && deliveredMatches(listener, name, fn, deliveredPayload)) continue;
+        if (consultDelivered && watcherReplayMatches(listener, name, deliveredPayload)) {
+          // Fn-agnostic suppression is only sound for an unstable method
+          // identity (a getter returning a fresh bound fn per access, whose
+          // per-fn delivered record can never match). A STABLE fn that has
+          // not received this payload — e.g. a replacement installed while
+          // this listener was inactive and its watcher stopped — must still
+          // receive the buffered payload on reassignment: the earlier fn's
+          // delivery does not count for it. Detect fresh-per-access by
+          // re-resolving; identical identity means stable, so fall through.
+          let freshPerAccess = false;
+          try { freshPerAccess = listener[name] !== fn; } catch (err) { freshPerAccess = false; }
+          if (freshPerAccess) continue;
+        }
         fn.call(listener, payload);
         recordDelivery(listener, name, fn, deliveredPayload);
         // Also record the watcher-replay marker (shared dedupe): a getter
@@ -270,6 +282,23 @@
     }
     return undefined;
   };
+  // The setter a plain assignment on this listener would invoke from the
+  // prototype chain: the first `name` descriptor up the chain wins (mirrors
+  // [[Set]]), and only an accessor descriptor there carries a setter worth
+  // preserving. Used when instrumentation installs an own accessor that
+  // would otherwise shadow a prototype setter-only (or getter+setter)
+  // foreign setter and silently discard its side effects.
+  const findPrototypeSetter = (listener, name) => {
+    try {
+      let proto = Object.getPrototypeOf(listener);
+      while (proto) {
+        const desc = Object.getOwnPropertyDescriptor(proto, name);
+        if (desc) return typeof desc.set === 'function' ? desc.set : undefined;
+        proto = Object.getPrototypeOf(proto);
+      }
+    } catch (err) { /* exotic prototype chain: no setter to preserve */ }
+    return undefined;
+  };
   // Polls the *resolved* identity of one listener method. This covers the
   // two late-appearance paths no assignment-time hook can see: a method
   // appearing on the prototype after the listener was assigned (instance
@@ -371,7 +400,7 @@
         own = boxes && boxes[name];
       } catch (err) { own = undefined; }
       if (!own) {
-        own = { hasOwn: false, value: undefined, getter: undefined, sourceGetter: undefined };
+        own = { hasOwn: false, value: undefined, getter: undefined, sourceGetter: undefined, sourceSetter: undefined, setter: undefined, callingSourceSetter: false };
         try {
           let boxes = listenerMethodOwn.get(listener);
           if (!boxes) {
@@ -403,8 +432,17 @@
           own.hasOwn = true;
           own.value = unwrapFallbackWrapper(existing.value);
           own.sourceGetter = undefined;
+          // An own data property shadows any prototype setter (assignment
+          // never calls it), so there is no foreign setter to preserve.
+          own.sourceSetter = undefined;
         } else if (existing && existing.get && existing.get !== own.getter) {
           own.sourceGetter = existing.get;
+          // Getter+setter foreign accessor: installing our accessor below
+          // would discard the foreign setter. Capture it (unless it is a
+          // setter of ours left behind by a mixed redefinition) so our
+          // setter can still run its side effects on assignment.
+          own.sourceSetter = (typeof existing.set === 'function' && existing.set !== own.setter)
+            ? existing.set : undefined;
           own.hasOwn = false;
           own.value = undefined;
         } else if (existing && !existing.get && existing.set) {
@@ -415,11 +453,18 @@
           own.hasOwn = false;
           own.value = undefined;
           own.sourceGetter = undefined;
+          own.sourceSetter = undefined;
           preserveForeignSetter = true;
         } else if (!existing) {
           own.hasOwn = false;
           own.value = undefined;
           own.sourceGetter = undefined;
+          // No own descriptor: our accessor shadows any prototype setter
+          // (setter-only or getter+setter). Capture the nearest one so
+          // assignments through our setter still run its side effects;
+          // delivery itself stays via the own-value box. A prototype
+          // getter is not captured: resolve walks the chain live.
+          own.sourceSetter = findPrototypeSetter(listener, name);
         }
       } catch (err) { /* unreadable descriptor: resolve dynamically below */ }
       const replay = (fn) => {
@@ -443,7 +488,14 @@
           recordDelivery(listener, name, fn, payload);
           recordWatcherReplay(listener, name, payload);
         } catch (err) {
-          if (payload) recordWatcherReplay(listener, name, payload);
+          // Record the attempt per-fn as well as fn-agnostically: a stable
+          // throwing fn resolved by the watcher on its next tick must not be
+          // invoked a second time with the same payload (its `lastSeen`
+          // change would otherwise replay it, duplicating partial init).
+          if (payload) {
+            recordDelivery(listener, name, fn, payload);
+            recordWatcherReplay(listener, name, payload);
+          }
           console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
         }
       };
@@ -463,10 +515,28 @@
         const listenerSetter = function (fn) {
           own.hasOwn = true;
           own.value = fn;
+          // Run the shadowed foreign setter (own getter+setter's setter, or
+          // the nearest prototype setter) for its side effects: without
+          // this, installing our accessor would silently discard them.
+          // Delivery stays via the box above, so a side-effect-only foreign
+          // setter cannot break it. The reentry guard covers a foreign
+          // setter that assigns this same property. A throwing foreign
+          // setter is logged, not allowed to break replay below.
+          if (own.sourceSetter && own.sourceSetter !== listenerSetter && !own.callingSourceSetter) {
+            own.callingSourceSetter = true;
+            try {
+              own.sourceSetter.call(listener, fn);
+            } catch (err) {
+              console.error('[TruongPaper WebBridge] ' + name + ' setter error:', err);
+            } finally {
+              own.callingSourceSetter = false;
+            }
+          }
           if (typeof fn !== 'function') return;
           replay(fn);
         };
         own.getter = listenerGetter;
+        own.setter = listenerSetter;
         Object.defineProperty(listener, name, {
           configurable: true,
           enumerable: true,

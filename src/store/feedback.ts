@@ -92,7 +92,12 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
     // head would show a phantom prompt whose answer can never settle its promise again.
     const { confirm, confirmQueue } = get();
     const queue = (confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
-    if (confirm) set({ confirmQueue: [...queue, entry] });
+    // A visible confirm that has already settled is a phantom: queueing behind
+    // it would strand this question (and the already-queued ones) behind a
+    // prompt nobody can answer. Treat it as no visible confirm and promote the
+    // oldest queued question instead.
+    const visible = confirm && !settledConfirmIds.has(confirm.id) ? confirm : null;
+    if (visible) set({ confirmQueue: [...queue, entry] });
     else if (queue.length > 0) {
       // A partial external reset cleared `confirm` but left the queue: promote the
       // oldest queued question rather than stranding it behind this new one.
@@ -135,6 +140,11 @@ useFeedback.subscribe((state, prev) => {
   // dropped visible request (which would make this check see it as settled):
   // visible cleared, queue left behind, no promotion — see the branch below.
   const clearedWithoutPromotion = !state.confirm && !!prev.confirm && !settledConfirmIds.has(prev.confirm.id);
+  // A cleared visible confirm that had ALREADY settled (its answer landed, but
+  // the promotion was dropped by the same reset) is also a clear without
+  // promotion — except its queued questions must be PROMOTED, not resolved
+  // false: the visible answer already settled the head of the line.
+  const clearedSettledWithoutPromotion = !state.confirm && !!prev.confirm && settledConfirmIds.has(prev.confirm.id);
   for (const request of [prev.confirm, ...(prev.confirmQueue ?? [])]) {
     if (request && !settledConfirmIds.has(request.id) && !present.has(request.id)) {
       request.resolve(false);
@@ -145,6 +155,19 @@ useFeedback.subscribe((state, prev) => {
   // them `false` instead of leaving their promises pending forever. A promotion
   // (new `confirm` present) or a genuine `answer` (visible id already settled, and
   // the next question promoted) must not trigger this.
+  if (clearedSettledWithoutPromotion) {
+    // Promote the oldest unsettled queued question (dropping any settled heads
+    // a reset left queued) so the queue keeps moving instead of stranding
+    // behind the cleared, already-settled visible confirm. The nested `set`
+    // re-runs this subscription with `prev.confirm` already null, so this
+    // cannot loop.
+    const liveQueue = (state.confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
+    if (liveQueue.length > 0) {
+      useFeedback.setState({ confirm: liveQueue[0], confirmQueue: liveQueue.slice(1) });
+    } else if (liveQueue.length !== (state.confirmQueue ?? []).length) {
+      useFeedback.setState({ confirmQueue: liveQueue });
+    }
+  }
   if (clearedWithoutPromotion) {
     for (const queued of state.confirmQueue ?? []) {
       if (!settledConfirmIds.has(queued.id)) queued.resolve(false);

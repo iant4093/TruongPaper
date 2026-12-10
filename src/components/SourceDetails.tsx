@@ -8,6 +8,7 @@ import { confirmAction, toast } from '../store/feedback';
 import type { FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
 import { Dropdown } from './Dropdown';
 import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid } from './PlaylistEditor';
+import { isAnyPlaylistsBusy, setPlaylistsBusy } from './playlistsBusy';
 import { ToggleRow } from './ui';
 
 const saved = (action: Promise<unknown>) => action.then(() => toast.success('Saved'), (err) => toast.error(err));
@@ -175,6 +176,8 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const [draft, setDraft] = useState<Playlist>(playlist);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
+  const [deleting, setDeleting] = useState(false);
+  const deletingRef = useRef(false);
   const playlistRef = useRef(playlist);
   playlistRef.current = playlist;
   // The playlist id the deferred reset belongs to: a bare boolean would pair
@@ -220,13 +223,30 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     }
   };
   const remove = async () => {
-    if (savingRef.current) return;
+    // Shared with the Playlists view's module busy registry: a save/import/
+    // delete in flight there blocks this delete (and this delete registers in
+    // the same registry while it runs, so the view's writes wait it out).
+    if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
     if (!(await confirmAction(`Delete the playlist “${playlist.name}”?`, 'Delete playlist'))) return;
+    if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    setPlaylistsBusy({ deletingPlaylist: true });
     try {
       await deletePlaylist(playlist.playlistId);
       onClose();
-      toast.info(`Deleted “${playlist.name}”`, async () => { await savePlaylist(playlist); });
+      toast.info(`Deleted “${playlist.name}”`, async () => {
+        if (isAnyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
+        setPlaylistsBusy({ deletingPlaylist: true });
+        try { await savePlaylist(playlist); }
+        finally { setPlaylistsBusy({ deletingPlaylist: false }); }
+      });
     } catch (err) { toast.error(err, 'Could not delete'); }
+    finally {
+      deletingRef.current = false;
+      setDeleting(false);
+      setPlaylistsBusy({ deletingPlaylist: false });
+    }
   };
 
   return (
@@ -245,7 +265,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
       </div>
       <button type="button" className="button" onClick={onMore}>All playlists…</button>
       <div className="inspector-danger">
-        <button type="button" className="button button-danger-quiet" disabled={saving} onClick={() => void remove()}>
+        <button type="button" className="button button-danger-quiet" disabled={saving || deleting} onClick={() => void remove()}>
           <Trash2 size={14} /> Delete playlist…
         </button>
       </div>

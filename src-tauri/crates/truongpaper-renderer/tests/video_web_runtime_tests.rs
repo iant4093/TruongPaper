@@ -615,7 +615,9 @@ fn reserved_video_host_fold_covers_dotted_i_and_83_aliases() {
     assert!(is_reserved_video_host_path("__VIDE~1.HTM"));
     assert!(is_reserved_video_host_path("__vide~42.html"));
     assert!(is_reserved_video_host_path("__VIDE~3.HT"));
-    assert!(!is_reserved_video_host_path("__VIDE~X.HTM"));
+    // Alphanumeric (base36) 8.3 counters, mirroring the VFS suffix check.
+    assert!(is_reserved_video_host_path("__VIDE~X.HTM"));
+    assert!(is_reserved_video_host_path("__VIDE~10.HTML"));
     assert!(!is_reserved_video_host_path("__VIDE~1.PNG"));
     assert!(!is_reserved_video_host_path("__VIDE~1HTM"));
     // Shorter truncated-stem spellings the VFS also resolves to the builtin.
@@ -624,6 +626,34 @@ fn reserved_video_host_fold_covers_dotted_i_and_83_aliases() {
     // Decoded paths are trimmed before the predicate (VFS sanitize trim).
     assert!(is_reserved_video_host_path("  /__video_host__.html  "));
     assert!(is_reserved_video_host_path("%20__video_host__.html%20"));
+    // Decomposed dotted i (i + U+0307) folds as a sequence, like the VFS.
+    assert!(is_reserved_video_host_path("__vi\u{0307}deo_host__.html"));
+    assert!(is_reserved_video_host_path("__VI\u{0307}DEO_HOST__.HTML"));
+    // Dot folds: two-dot leader, small full stop, halfwidth ideographic stop.
+    assert!(is_reserved_video_host_path("__video_host__\u{2025}html"));
+    assert!(is_reserved_video_host_path("__video_host__\u{FE52}html"));
+    assert!(is_reserved_video_host_path("__video_host__\u{FF61}html"));
+    // Presentation forms: FE4D underscore, FE55 colon (ADS suffix stripped).
+    assert!(is_reserved_video_host_path("__video\u{FE4D}host__.html"));
+    assert!(is_reserved_video_host_path(
+        "__video_host__.html\u{FE55}stream"
+    ));
+    // Leading ./ (folded fullwidth slash) and trailing comma / Zs trims.
+    assert!(is_reserved_video_host_path(".\u{FF0F}__video_host__.html"));
+    assert!(is_reserved_video_host_path("__video_host__.html,"));
+    assert!(is_reserved_video_host_path("__video_host__.html\u{3000}"));
+}
+
+#[test]
+fn project_paths_reject_folded_traversal_variants() {
+    assert!(web_wallpaper_url("index.html").is_some());
+    assert!(web_wallpaper_url("sub dir/index.html").is_some());
+    // Trailing-space / fullwidth / colon folded `..` variants (mirror sanitize).
+    assert_eq!(web_wallpaper_url(".. /index.html"), None);
+    assert_eq!(web_wallpaper_url("\u{FF0E}\u{FF0E}/index.html"), None);
+    assert_eq!(web_wallpaper_url("a:b/index.html"), None);
+    assert_eq!(web_wallpaper_url("a\u{FF0F}../index.html"), None);
+    assert_eq!(web_wallpaper_url("index.html\u{3000}/x.html"), None);
 }
 
 #[test]

@@ -201,6 +201,20 @@ const UntrustedApplicationPromptContent: React.FC<{
       ? (dialogRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? null)
       : cancelRef.current;
   }, [busy]);
+  // A busy prompt remounted after a generic-confirm interruption settles
+  // through the WRAPPER's externalConfirming flag, not through this (new)
+  // instance's run() finally — that finally belonged to the unmounted
+  // instance and its dialogRef is detached. So when busy clears here, if
+  // focus was stranded on <body>, land it on the dialog's primary button.
+  const prevBusyRef = useRef(busy);
+  useEffect(() => {
+    const wasBusy = prevBusyRef.current;
+    prevBusyRef.current = busy;
+    if (!wasBusy || busy) return;
+    if (document.activeElement !== document.body) return;
+    (dialogRef.current?.querySelector<HTMLButtonElement>('.button-primary:not(:disabled)')
+      ?? dialogRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)'))?.focus();
+  }, [busy]);
   // Dismiss only this prompt: clear the wrapper-held copy, and clear the store slot only
   // when it still holds this item (a newer park must not be dropped by an old cancel).
   const handleDismiss = () => {
@@ -387,6 +401,28 @@ export const StatusBanner: React.FC = () => {
   const focusPausedRef = useRef(false);
   const bannerUndoRef = useRef<HTMLButtonElement>(null);
   const bannerElRef = useRef<HTMLDivElement>(null);
+  // Whether focus was inside the banner when it last had focus, shared across
+  // a supersession remount: the keyed inner div unmounts the focused
+  // Undo/Close (focus drops to <body>), so the successor banner must refocus
+  // its own Undo/Close. Tracked on focusin/pointerdown only — neither a
+  // remount's focus drop to <body> nor its blur clears it, while a real
+  // focus/pointer move elsewhere does.
+  const bannerFocusHeldRef = useRef(false);
+  useEffect(() => {
+    const slot = () => document.querySelector('.status-banner-slot');
+    const onFocusIn = (event: FocusEvent) => {
+      bannerFocusHeldRef.current = !!(event.target instanceof Node && slot()?.contains(event.target));
+    };
+    const onPointerDown = (event: Event) => {
+      if (!(event.target instanceof Node && slot()?.contains(event.target))) bannerFocusHeldRef.current = false;
+    };
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
+  }, []);
   // Last known pointer position (window-level, so a cursor already resting
   // over the banner slot when a replacement mounts is still known) plus
   // whether pointer enter/leave last said it was inside the banner.
@@ -440,6 +476,19 @@ export const StatusBanner: React.FC = () => {
     }
     hoverPausedRef.current = hover;
     focusPausedRef.current = !!(el && document.activeElement && el.contains(document.activeElement));
+    // Supersession remount: if the predecessor held focus (shared ref above),
+    // its Undo/Close unmounted and focus fell to <body> — hand focus to the
+    // successor's Undo (or Close), only from that stranded <body> state.
+    if (bannerFocusHeldRef.current) {
+      if (el && document.activeElement === document.body) {
+        const successor = el.querySelector<HTMLButtonElement>('.status-banner-undo:not(:disabled)')
+          ?? el.querySelector<HTMLButtonElement>('.status-banner-close:not(:disabled)');
+        successor?.focus();
+        focusPausedRef.current = !!successor;
+      } else if (!el) {
+        bannerFocusHeldRef.current = false;
+      }
+    }
   }, [shown?.id]);
   useEffect(() => {
     // Pause dismissal while an Undo is in flight (see ToastItem), while hovered,

@@ -394,28 +394,34 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
             if !creation_parent_bound_ok(created_100ns, parent_created_100ns) {
                 continue;
             }
-            // Transitive bound (round-10 slice 66): the direct-parent check
-            // alone admits a child through a rejected intermediate link.
-            // Walk the whole known ancestor chain; an ancestor with a known
-            // creation `0` (unreadable/absent from captures) passes its hop.
-            let mut reject = false;
-            let mut cur = parent_pid;
-            let mut seen = std::collections::HashSet::new();
-            for _ in 0..64 {
-                let Some(&(_, pp)) = parents2.iter().find(|&&(p, _)| p == cur) else {
-                    break;
-                };
-                if !seen.insert(pp) {
-                    break;
-                }
-                let anc = created_by_pid.get(&pp).copied().unwrap_or(0);
-                if !creation_parent_bound_ok(created_100ns, anc) {
-                    reject = true;
-                    break;
-                }
-                cur = pp;
-            }
-            if reject {
+            // Transitive bound: the direct-parent check alone admits a
+            // child through a rejected intermediate link (child 150 under
+            // intermediate 50 under root 100 passes both child-vs-ancestor
+            // comparisons, yet the intermediate link itself is impossible).
+            // Walk the ancestor chain to `root`, comparing EACH link
+            // against its own parent (`ancestor_chain_bound_ok`). Ancestor
+            // creations not captured yet (absent from `created_by_pid`
+            // because in-loop capture only covered pass-1 descendants, or
+            // because the ancestor appears later in `parents2`) are
+            // captured on demand here, exactly like the direct-parent path
+            // above; an ancestor present in `parents2` whose creation
+            // still cannot be read fails closed (see the helper).
+            if !ancestor_chain_bound_ok(
+                &parents2,
+                &mut created_by_pid,
+                root,
+                parent_pid,
+                &mut |pid| match unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                } {
+                    Ok(h) => {
+                        let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
+                        let _ = unsafe { CloseHandle(h) };
+                        created
+                    }
+                    Err(_) => 0,
+                },
+            ) {
                 continue;
             }
         }
@@ -457,6 +463,89 @@ fn creation_parent_bound_ok(child_created_100ns: u64, parent_created_100ns: u64)
     child_created_100ns == 0
         || parent_created_100ns == 0
         || child_created_100ns >= parent_created_100ns
+}
+
+/// Transitive ancestor bound: every link of the chain from `parent_pid`
+/// up to `root` must satisfy `creation_parent_bound_ok` against ITS OWN
+/// parent (per-link ordering) — comparing the descendant candidate itself
+/// against each ancestor would admit a child through an impossible
+/// intermediate link. The walk stops at `root` (links above it are not
+/// this admission's concern) or at an ancestor absent from `parents`
+/// (exited before the snapshot: the legitimate-orphan case, which the
+/// direct-parent check also passes unchecked).
+///
+/// Creations are taken from `created_by_pid`; a missing/`0` creation for
+/// a pid that IS present in `parents` is captured on demand via
+/// `capture` (memoised into the map, `0` included) — mirroring the
+/// direct-parent capture. If the capture still yields `0` for such a
+/// load-bearing ancestor, the walk FAILS CLOSED (returns `false`):
+/// unlike the direct check (which passes on `0` by design, see
+/// `creation_parent_bound_ok`), a transitive link whose ancestor
+/// incarnation is known in the snapshot but unreadable cannot be
+/// verified at all, and admitting the descendant would let every higher
+/// link pass vacuously. The walk is capped at 64 hops and cycles are
+/// rejected — neither can terminate at `root`, so neither is admitted.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn ancestor_chain_bound_ok(
+    parents: &[(u32, u32)],
+    created_by_pid: &mut std::collections::HashMap<u32, u64>,
+    root: u32,
+    parent_pid: u32,
+    capture: &mut dyn FnMut(u32) -> u64,
+) -> bool {
+    // Creation of `pid`, capturing on demand when missing or `0`.
+    fn creation(
+        created_by_pid: &mut std::collections::HashMap<u32, u64>,
+        capture: &mut dyn FnMut(u32) -> u64,
+        pid: u32,
+    ) -> u64 {
+        match created_by_pid.get(&pid) {
+            Some(&created) if created != 0 => created,
+            _ => {
+                let created = capture(pid);
+                created_by_pid.insert(pid, created);
+                created
+            }
+        }
+    }
+    let mut cur = parent_pid;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..64 {
+        if cur == root {
+            return true;
+        }
+        if !seen.insert(cur) {
+            return false;
+        }
+        let Some(&(_, pp)) = parents.iter().find(|&&(p, _)| p == cur) else {
+            // Ancestor chain top absent from the snapshot (exited): stop,
+            // as the direct-parent orphan case does.
+            return true;
+        };
+        let cur_created = creation(created_by_pid, capture, cur);
+        if cur_created == 0 {
+            return false;
+        }
+        if pp != root && !parents.iter().any(|&(p, _)| p == pp) {
+            // The claimed parent itself is absent from the snapshot, so
+            // its creation cannot be captured and this link cannot be
+            // checked; the next iteration terminates the walk there
+            // (orphan case above).
+            cur = pp;
+            continue;
+        }
+        let pp_created = creation(created_by_pid, capture, pp);
+        if pp_created == 0 {
+            return false;
+        }
+        if !creation_parent_bound_ok(cur_created, pp_created) {
+            return false;
+        }
+        cur = pp;
+    }
+    // 64 hops without reaching `root` or an absent ancestor: the chain
+    // cannot be verified within the cap, so reject rather than admit.
+    false
 }
 
 /// Every pid below `root` in the `(pid, parent)` tree. Windows reuses pids, so a parent that
@@ -513,6 +602,122 @@ mod tree_tests {
         assert!(super::creation_parent_bound_ok(0, 10));
         assert!(super::creation_parent_bound_ok(9, 0));
         assert!(super::creation_parent_bound_ok(0, 0));
+    }
+
+    #[test]
+    fn ancestor_chain_compares_each_link_against_its_own_parent() {
+        // root=100, intermediate=50, child=150: the child passes against
+        // every ancestor, but the intermediate link (50 >= 100) fails, so
+        // the descendant must be rejected (per-link ordering).
+        let parents = [(3, 2), (2, 1), (1, 0)];
+        let mut created: std::collections::HashMap<u32, u64> =
+            [(1, 100), (2, 50), (3, 150)].into_iter().collect();
+        assert!(!super::ancestor_chain_bound_ok(
+            &parents,
+            &mut created,
+            1,
+            2,
+            &mut |_| 0
+        ));
+        // Same shape with a sound intermediate link (150 >= 100) passes.
+        let mut created: std::collections::HashMap<u32, u64> =
+            [(1, 100), (2, 150), (3, 200)].into_iter().collect();
+        assert!(super::ancestor_chain_bound_ok(
+            &parents,
+            &mut created,
+            1,
+            2,
+            &mut |_| 0
+        ));
+        // Links above root are not this admission's concern: root's own
+        // parent link may be anything without rejecting the descendant.
+        let parents = [(3, 2), (2, 1), (1, 9)];
+        let mut created: std::collections::HashMap<u32, u64> =
+            [(1, 100), (2, 150), (3, 200), (9, 9999)]
+                .into_iter()
+                .collect();
+        assert!(super::ancestor_chain_bound_ok(
+            &parents,
+            &mut created,
+            1,
+            2,
+            &mut |_| 0
+        ));
+        // Direct child of root: no transitive links to check.
+        let mut created: std::collections::HashMap<u32, u64> = [(1, 100)].into_iter().collect();
+        assert!(super::ancestor_chain_bound_ok(
+            &[(3, 1), (1, 0)],
+            &mut created,
+            1,
+            1,
+            &mut |_| 0
+        ));
+    }
+
+    #[test]
+    fn ancestor_chain_captures_missing_creations_on_demand_and_fails_closed() {
+        // Intermediate not yet in the map (captured on demand like the
+        // direct-parent path): the captured value decides the link and is
+        // memoised back into the map.
+        let parents = [(3, 2), (2, 1), (1, 0)];
+        let mut created: std::collections::HashMap<u32, u64> =
+            [(1, 100), (3, 150)].into_iter().collect();
+        assert!(!super::ancestor_chain_bound_ok(
+            &parents,
+            &mut created,
+            1,
+            2,
+            &mut |pid| if pid == 2 { 50 } else { 0 }
+        ));
+        assert_eq!(created.get(&2), Some(&50));
+        // Capture unavailable (`0`) for a load-bearing ancestor present
+        // in the snapshot: fail closed instead of passing vacuously.
+        let mut created: std::collections::HashMap<u32, u64> = [(1, 100)].into_iter().collect();
+        assert!(!super::ancestor_chain_bound_ok(
+            &parents,
+            &mut created,
+            1,
+            2,
+            &mut |_| 0
+        ));
+        // An ancestor absent from the snapshot entirely (exited orphan
+        // chain top) terminates the walk unchecked, like the direct
+        // absent-parent case.
+        let mut created: std::collections::HashMap<u32, u64> = [(2, 150)].into_iter().collect();
+        assert!(super::ancestor_chain_bound_ok(
+            &[(3, 2), (2, 77)],
+            &mut created,
+            1,
+            2,
+            &mut |_| 0
+        ));
+    }
+
+    #[test]
+    fn ancestor_chain_rejects_overlong_and_cyclic_chains() {
+        // 70-hop chain that never reaches root within the 64-hop cap:
+        // reject instead of silently admitting.
+        let mut parents: Vec<(u32, u32)> = (1..=70).map(|p| (p, p + 1)).collect();
+        parents.push((71, 0));
+        let mut created: std::collections::HashMap<u32, u64> =
+            (1..=71).map(|p| (p, 100 + u64::from(p))).collect();
+        assert!(!super::ancestor_chain_bound_ok(
+            &parents,
+            &mut created,
+            999,
+            1,
+            &mut |_| 0
+        ));
+        // A cycle in the ancestor chain never terminates at root: reject.
+        let mut created: std::collections::HashMap<u32, u64> =
+            [(1, 10), (2, 10)].into_iter().collect();
+        assert!(!super::ancestor_chain_bound_ok(
+            &[(1, 2), (2, 1)],
+            &mut created,
+            999,
+            1,
+            &mut |_| 0
+        ));
     }
 }
 

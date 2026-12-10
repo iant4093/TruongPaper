@@ -628,6 +628,33 @@ describe('evaluatePropertyCondition edge cases', () => {
     // results above are evaluations, not a blanket false for the syntax.
     expect(evaluatePropertyCondition("(a.value == 1 ? b.value : 'nope').length == 4", vals)).toBe(true);
     expect(evaluatePropertyCondition("(z.value || b.value).endsWith('ay')", vals)).toBe(true);
+    // A true companion for EVERY false shape above, so each false is pinned
+    // against its own syntax path (a blanket-false or blanket-fail-open
+    // regression in any one shape fails here, not just in aggregate).
+    const trueCompanions: Array<[string, boolean]> = [
+      ["(a.value == 1 ? b.value : 'nope').length == 4", true],
+      ["(a.value == 1 ? b.value : 'nope').startsWith('xr')", true],
+      ["(a.value == 2 ? b.value : '').length == 0", true],
+      ["(z.value || b.value).endsWith('ay')", true],
+      ["(b.value || empty.value).includes('ra')", true],
+      ["((a.value == 1 ? b.value : 'nope')).length == 4", true],
+      ['(a.value > z.value).length == 4', true],
+      // Literal bases: members after a parenthesized LITERAL (and after a
+      // compound paren whose branches are literals) evaluate as values too,
+      // exactly like literal bases without parens.
+      ["('xray').length == 4", true],
+      ["('xray').length == 3", false],
+      ["('xray').startsWith('xr')", true],
+      ["('xray').startsWith('zz')", false],
+      ["('xray' || 'zz').length == 4", true],
+      ["('' || 'xray').endsWith('ay')", true],
+      ["('zz' || 'xray').endsWith('ay')", false],
+      ['(42).length == 2', true],
+      ['(true).length == 4', true],
+    ];
+    for (const [cond, expected] of trueCompanions) {
+      expect(evaluatePropertyCondition(cond, vals), cond).toBe(expected);
+    }
   });
 
   it('prototype keys (constructor/toString) are missing values in the evaluator, while own entries win', () => {

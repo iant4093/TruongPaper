@@ -8,6 +8,7 @@ import { WorkshopBrowser } from '../src/components/WorkshopBrowser';
 import { WorkshopPreviewModal } from '../src/components/WorkshopPreviewModal';
 import { ResourceUsage } from '../src/components/ResourceUsage';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 import type { WorkshopBrowsePage } from '../src/types/ipc';
 const item = { workshopId: '1234567890', title: 'Test mountain', author: 'Artist', subscribers: 2000, rating: 4, tags: ['Scene'], previewUrl: '', description: '', fileSizeBytes: 1, timeUpdated: 0 };
 const page: WorkshopBrowsePage = { items: [item], page: 1, totalPages: 3, totalItems: 90, tagGroups: [{name:'Type',tags:[{tag:'Scene',label:'Scene'}]}] };
@@ -109,6 +110,56 @@ it('keeps a GGNetwork availability error in the preview', async () => {
   // are usable again (a stuck `starting` would strand the preview inert).
   expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false);
   expect((screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement).disabled).toBe(false);
+});
+it('modal cancel: a found-running ack (true) keeps Cancelling… until the download finishes; false/reject clear it', async () => {
+  // The modal's requestCancel mirrors the Library card semantics: the ack
+  // resolving `found=true` must NOT clear the mark (the download is still
+  // running until the downloading→finished transition lands); only the
+  // not-found (false) and rejection paths clear it locally.
+  useFeedback.setState({ toasts: [] });
+  let mode: 'true' | 'false' | 'reject' = 'true';
+  let releaseCancel!: () => void;
+  const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+  const cancelCalls: string[] = [];
+  const downloading = { workshopId: '1234567890', title: item.title, progressPercent: 40, state: 'downloading' } as const;
+  useAppStore.setState({
+    inspectedWorkshop: item,
+    guestAvailability: { '1234567890': 'available' },
+    downloadsById: { '1234567890': { ...downloading } },
+    cancelWorkshopDownload: async (id: string) => {
+      cancelCalls.push(id);
+      await cancelGate;
+      if (mode === 'reject') throw new Error('backend down');
+      return mode === 'true';
+    },
+  });
+  invokeMock.mockImplementation(async (cmd: string) => cmd === 'steam_guest_availability' ? { '1234567890': 'available' } : {});
+  render(<WorkshopPreviewModal />);
+  await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Cancel download' })); });
+  expect(cancelCalls).toEqual(['1234567890']);
+  // Found-running ack: the mark STANDS (still Cancelling…, still disabled,
+  // no "not running yet" toast) even though the RPC has settled.
+  await act(async () => { releaseCancel(); });
+  await act(async () => {});
+  const still = screen.getByRole('button', { name: 'Cancelling…' }) as HTMLButtonElement;
+  expect(still.disabled).toBe(true);
+  expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
+  // The downloading→finished transition is what clears it.
+  await act(async () => {
+    useAppStore.setState({ downloadsById: { '1234567890': { workshopId: '1234567890', title: item.title, progressPercent: 40, state: 'error', error: 'cancelled' } } });
+  });
+  expect(screen.queryByRole('button', { name: 'Cancelling…' })).toBeNull();
+  // Not-found (false): clears locally and tells the user.
+  mode = 'false';
+  await act(async () => { useAppStore.setState({ downloadsById: { '1234567890': { ...downloading } } }); });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel download' })); });
+  await vi.waitFor(() => expect((screen.getByRole('button', { name: 'Cancel download' }) as HTMLButtonElement).disabled).toBe(false));
+  expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(true);
+  // Rejection: clears locally and surfaces the error toast.
+  mode = 'reject';
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Cancel download' })); });
+  await vi.waitFor(() => expect((screen.getByRole('button', { name: 'Cancel download' }) as HTMLButtonElement).disabled).toBe(false));
+  expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('Could not cancel the download') && t.message.includes('backend down'))).toBe(true);
 });
 it('supports a direct Workshop link inside Discover and keyword search', async () => {
   render(<WorkshopBrowser />);
@@ -353,6 +404,43 @@ it('does not reopen a preview whose inspect resolves after WorkshopBrowser becom
   expect(useAppStore.getState().inspectedWorkshop).toBeNull();
 });
 
+it('a keyword held behind the preview re-arms when the view becomes inactive (active=false) and fires exactly once, with no duplicate on reactivation', async () => {
+  const view = render(<><WorkshopBrowser active /><WorkshopPreviewModal /></>);
+  const input = screen.getByLabelText('Search Steam Workshop');
+  await screen.findByRole('button', { name: 'Preview Test mountain' });
+  invokeMock.mockClear();
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(input, { target: { value: 'mountain' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    // Open the preview inside the debounce window, then let the debounce
+    // expire behind the modal: the typed search is HELD (pending slot, no
+    // timer) — firing it would close the preview being shown.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Preview Test mountain' })); });
+    expect(screen.getByRole('dialog', { name: 'Workshop Preview' })).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    // Tab switch: the view hides (active=false), which bumps the preview
+    // token and closes the preview. That bump supersedes any debounce armed
+    // under the old token — the held search must RE-ARM under the new token
+    // instead of being lost while this tab is hidden.
+    await act(async () => { view.rerender(<><WorkshopBrowser active={false} /><WorkshopPreviewModal /></>); });
+    expect(useAppStore.getState().inspectedWorkshop).toBeNull();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(1);
+    expectLastBrowse({ query: expect.objectContaining({ search: 'mountain', page: 1 }) });
+    // Reactivation: focus returns to the search box, and the already-applied
+    // held search does not fire a second time for the same keyword.
+    invokeMock.mockClear();
+    await act(async () => { view.rerender(<><WorkshopBrowser active /><WorkshopPreviewModal /></>); });
+    expect(document.activeElement).toBe(input);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('reports offline errors and retries without showing fake catalog entries', async () => {
   invokeMock.mockRejectedValueOnce(new Error('Cannot reach Steam Workshop'));
   render(<WorkshopBrowser />);
@@ -431,6 +519,53 @@ it('keeps the stale GGNetwork status and disables its button while a recheck pro
   await act(async () => { probeResolvers[1]({ '1234567890': 'available' }); });
   await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Download via GGNetwork' })).toBeTruthy());
   expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it('guest recheck after a REAL unmount/remount (App boundary key): the stale status survives while its probe is still in flight', async () => {
+  // The close/reopen pins above simulate reopening on the SAME mounted
+  // instance. In the app the modal sits behind a keyed error boundary
+  // (`preview:<id>` → `preview:closed` → `preview:<id>`), so closing
+  // UNMOUNTS it and reopening REMOUNTS a fresh instance. The retained stale
+  // status and the in-flight probe bookkeeping live in module stores
+  // precisely so they survive that remount — pin the real lifecycle here:
+  // unmount() then a fresh render(), not a store toggle on a live instance.
+  useAppStore.setState({ inspectedWorkshop: item, guestAvailability: { '1234567890': 'unavailable' } });
+  const probeResolvers: Array<(v: Record<string, string>) => void> = [];
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return new Promise<Record<string, string>>((resolve) => { probeResolvers.push(resolve); });
+    return {};
+  });
+  const boundary = (
+    <WorkshopPreviewModal key={`preview:${item.workshopId}`} />
+  );
+  const first = render(boundary);
+  const firstButton = await screen.findByRole('button', { name: 'Not on GGNetwork' });
+  expect((firstButton as HTMLButtonElement).disabled).toBe(true);
+  await vi.waitFor(() => expect(probeResolvers).toHaveLength(1));
+  // REAL unmount (boundary key flips to closed), then a genuine remount.
+  first.unmount();
+  await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+  await act(async () => { useAppStore.setState({ inspectedWorkshop: item }); });
+  render(<WorkshopPreviewModal key={`preview:${item.workshopId}`} />);
+  // The remount starts probe 2; the stale unavailable from the dead
+  // instance is retained (its probe is still in flight) and GG stays disabled.
+  await vi.waitFor(() => expect(probeResolvers).toHaveLength(2));
+  const remounted = screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement;
+  expect(remounted.disabled).toBe(true);
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  // Probe 1 (from the dead instance) resolves LATE claiming available: it is
+  // superseded — it may update the DISPLAYED stale (→ Checking…) while probe
+  // 2 is unsettled, but it must never publish into the store.
+  await act(async () => { probeResolvers[0]({ '1234567890': 'available' }); });
+  await act(async () => {});
+  const checking = screen.getByRole('button', { name: 'Checking GGNetwork…' }) as HTMLButtonElement;
+  expect(checking.disabled).toBe(true);
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBeUndefined();
+  // Probe 2 (the remounted instance's own) settles: publishes and enables.
+  await act(async () => { probeResolvers[1]({ '1234567890': 'available' }); });
+  const enabled = await screen.findByRole('button', { name: 'Download via GGNetwork' });
+  expect((enabled as HTMLButtonElement).disabled).toBe(false);
+  expect(useAppStore.getState().guestAvailability['1234567890']).toBe('available');
 });
 
 it('keeps refreshing until probe 2 settles when probe 1 resolves AFTER probe 2 started, and stays disabled when probe 2 FAILS (stale probe)', async () => {

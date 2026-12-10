@@ -134,15 +134,18 @@ export const PlaybackBar: React.FC = () => {
         // "could not go to the next one" over a successful advance.
         if (info.kind === 'photo_api') {
           try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the identity check */ }
-          const fresh = useAppStore.getState();
-          const freshMonitor = fresh.monitors.find((m) => m.monitorId === snap.monitorId);
-          const freshItem = freshMonitor?.activeWallpaperId
-            ?? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null;
-          if (freshItem !== snap.itemId) {
-            console.warn('Photo advanced but its status refresh failed', err);
-            clearIfSnap();
-            return;
-          }
+        }
+        // Non-photo advances (playlist Next) can likewise land before the
+        // enqueue reports failure: re-read live state and, if the item
+        // identity moved, the next worked — no false error toast over it.
+        const fresh = useAppStore.getState();
+        const freshMonitor = fresh.monitors.find((m) => m.monitorId === snap.monitorId);
+        const freshItem = freshMonitor?.activeWallpaperId
+          ?? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null;
+        if (freshMonitor && freshItem !== snap.itemId) {
+          console.warn('Advanced but the next-item report failed', err);
+          clearIfSnap();
+          return;
         }
         toast.error(err, 'Could not go to the next one');
         clearIfSnap();
@@ -197,7 +200,10 @@ export const PlaybackBar: React.FC = () => {
       const target = event.target;
       pointerAwayRef.current = !!(target instanceof Node && footerRef.current && !footerRef.current.contains(target));
     };
-    const onPointerUp = () => { pointerAwayRef.current = false; };
+    // No pointerup clear: an away-press is consumed at the busy settle below
+    // (if the user clicked away during the flight, the settle must not steal
+    // focus back). Clearing on pointerup would lose exactly that record when
+    // focus was already on <body> (no focusout to consume it against).
     const onFocusOut = (event: FocusEvent) => {
       const target = event.target;
       if (!(target instanceof Node) || !footerRef.current?.contains(target)) return;
@@ -213,14 +219,10 @@ export const PlaybackBar: React.FC = () => {
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('focusout', onFocusOut);
     document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('pointerup', onPointerUp, true);
-    document.addEventListener('pointercancel', onPointerUp, true);
     return () => {
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('focusout', onFocusOut);
       document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('pointerup', onPointerUp, true);
-      document.removeEventListener('pointercancel', onPointerUp, true);
     };
   }, []);
   const busy = pending || nextPending || retryingIds.size > 0;
@@ -235,10 +237,15 @@ export const PlaybackBar: React.FC = () => {
       // Focus is on a real control (the action itself, or wherever the user
       // deliberately put it): never steal it back.
       hadFocusActionRef.current = null;
+      pointerAwayRef.current = false;
       return;
     }
     if (!wasBusy || busy) return;
     hadFocusActionRef.current = null;
+    // Consume an away-press registered during the flight: the user clicked
+    // away (possibly on a non-focusable element, which only drops focus to
+    // <body>), so the settle must not steal focus back to the footer.
+    if (pointerAwayRef.current) { pointerAwayRef.current = false; return; }
     const target = footerRef.current?.querySelector<HTMLElement>(`[data-playback-action="${action}"]:not(:disabled)`);
     if (target) {
       // Tag this restore so its own focus event does not re-set the stale action.

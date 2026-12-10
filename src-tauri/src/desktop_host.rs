@@ -617,8 +617,16 @@ pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::Li
             return list.clone();
         }
     }
+    // Timestamped by query *start*, stored only when no newer-started
+    // query has landed meanwhile: two concurrent queries could otherwise
+    // store out of order (the slower, older query overwriting the fresher
+    // list with a later timestamp and extending its TTL).
+    let started = Instant::now();
     let list = live_monitors(app);
-    *LIVE_CACHE.lock() = Some((Instant::now(), list.clone()));
+    let mut cache = LIVE_CACHE.lock();
+    if cache.as_ref().is_none_or(|(at, _)| *at <= started) {
+        *cache = Some((started, list.clone()));
+    }
     list
 }
 
@@ -1033,9 +1041,13 @@ mod platform {
     /// no-ops instead of creating desktop windows nobody owns (the caller already
     /// returned empty surfaces and may have torn down / retried without them).
     static CREATE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    /// The dispatch generation whose caller timed out and abandoned its (already
-    /// sent) surfaces. Distinguishes a timeout bump of `CREATE_GENERATION` from a
-    /// newer dispatch's bump: only the former means nobody took the surfaces.
+    /// The dispatch generation currently armed as "abandoned unless the
+    /// caller receives": set to the generation before the caller waits,
+    /// cleared back to 0 only when the caller actually receives the
+    /// surfaces. A closure that already sent therefore decides ownership
+    /// deterministically in the wake window instead of racing the
+    /// timeout path's store, and a timeout (token left set) is
+    /// distinguished from a newer dispatch's generation bump.
     static CREATE_ABANDONED_GENERATION: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
     static SCREENS_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -1267,14 +1279,37 @@ mod platform {
                 let send_failed = tx.send(out).is_err();
                 // Close the staged windows only when nobody took the
                 // surfaces: the send failed (receiver gone), or this
-                // dispatch's own caller timed out and abandoned them
-                // (`CREATE_ABANDONED_GENERATION`, set by the timeout path).
+                // dispatch's own caller timed out and abandoned them.
+                // The abandonment token is armed *before* the caller waits
+                // (`CREATE_ABANDONED_GENERATION` = this generation, set
+                // pre-wait below) and cleared by the caller only when it
+                // actually receives the surfaces, so the wake window
+                // between this send and the caller's timeout is decided
+                // deterministically: poll the token until the caller
+                // either takes the surfaces (token cleared) or times out
+                // (generation bumped by the timeout path, token left set).
                 // A *newer dispatch's* generation bump alone must not close
-                // them: the send succeeded, the render thread owns the
-                // surfaces now, and closing their windows under it leaves it
-                // drawing into closed windows (the next create/teardown
-                // drains the registry and closes them in order).
-                if send_failed || CREATE_ABANDONED_GENERATION.load(Ordering::SeqCst) == generation {
+                // them: the send succeeded and the waiting caller takes
+                // them (clearing the token) before any newer dispatch can
+                // run on the same (render) thread.
+                let abandoned = if send_failed {
+                    true
+                } else {
+                    let poll_deadline = std::time::Instant::now() + Duration::from_secs(12);
+                    loop {
+                        if CREATE_ABANDONED_GENERATION.load(Ordering::SeqCst) != generation {
+                            break false; // caller received and cleared it
+                        }
+                        if CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                            break true; // caller timed out (past the 10 s wait)
+                        }
+                        if std::time::Instant::now() >= poll_deadline {
+                            break true; // caller never took them
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                };
+                if abandoned {
                     WINDOWS.with(|w| {
                         let mut slot = w.borrow_mut();
                         let mut kept = Vec::new();
@@ -1294,16 +1329,32 @@ mod platform {
                 tracing::warn!("could not reach the main thread for desktop windows: {err}");
                 return Vec::new();
             }
+            // Arm the abandonment token *before* waiting: the closure's
+            // post-send check polls it (see above), so it must already
+            // name this generation while the send is in flight. Receiving
+            // clears it; timing out leaves it set.
+            CREATE_ABANDONED_GENERATION.store(generation, Ordering::SeqCst);
             match rx.recv_timeout(Duration::from_secs(10)) {
-                Ok(out) => out,
+                Ok(out) => {
+                    // Took the surfaces: disarm the token for this
+                    // generation so the closure's wake-window poll sees
+                    // ownership transferred and keeps the windows.
+                    let _ = CREATE_ABANDONED_GENERATION.compare_exchange(
+                        generation,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    out
+                }
                 Err(_) => {
                     // Invalidate the still-queued closure (generation token above):
                     // it must not create desktop windows after this timeout.
-                    // Record the abandonment so a closure that already sent
-                    // its surfaces (into the channel buffer) knows this
-                    // caller never took them — unlike a newer dispatch's
-                    // bump, which leaves ownership with the render thread.
-                    CREATE_ABANDONED_GENERATION.store(generation, Ordering::SeqCst);
+                    // The abandonment token stays armed (set pre-wait) so a
+                    // closure that already sent its surfaces (into the channel
+                    // buffer) knows this caller never took them — unlike a
+                    // newer dispatch's bump, which leaves ownership with the
+                    // render thread.
                     CREATE_GENERATION.fetch_add(1, Ordering::SeqCst);
                     Vec::new()
                 }
@@ -1691,7 +1742,7 @@ mod platform {
             &mut self,
             _app: &AppHandle,
             instance: &Arc<wgpu::Instance>,
-            _geoms: &[MonitorGeometry],
+            geoms: &[MonitorGeometry],
             keep: &[String],
         ) -> Vec<SurfaceTarget> {
             let mut out = Vec::new();
@@ -1714,14 +1765,35 @@ mod platform {
                 };
                 // Fails harmlessly when the class is already registered (re-creation).
                 RegisterClassExW(&wc);
-                for m in win_desktop::enumerate_monitors_win32() {
-                    let r = m.monitor_rect;
-                    if keep.contains(&m.monitor_id) {
+                // Caller geoms are authoritative (ids + rects): enumerate
+                // only to reconcile each caller display with its GDI
+                // device (by stable id, else by physical rect — the
+                // enumerated `monitor_id` is the GDI device name, which
+                // renumbers on reconnect). Re-enumerating as the source
+                // of truth created surfaces for displays the caller did
+                // not ask for (and missed ones it did).
+                let enumerated = win_desktop::enumerate_monitors_win32();
+                for geom in geoms {
+                    let r = RECT {
+                        left: geom.physical.0,
+                        top: geom.physical.1,
+                        right: geom.physical.0 + geom.physical.2 as i32,
+                        bottom: geom.physical.1 + geom.physical.3 as i32,
+                    };
+                    let Some(m) = enumerated.iter().find(|m| {
+                        m.monitor_id == geom.id
+                            || (m.monitor_rect.left == r.left
+                                && m.monitor_rect.top == r.top
+                                && m.monitor_rect.right == r.right
+                                && m.monitor_rect.bottom == r.bottom)
+                    }) else {
+                        continue;
+                    };
+                    let m_id = &geom.id;
+                    if keep.contains(m_id) {
                         // Still drawing: only follow the desktop layer if it moved.
-                        if let Some(index) = self
-                            .hwnds
-                            .iter()
-                            .position(|(id, _, _, _)| *id == m.monitor_id)
+                        if let Some(index) =
+                            self.hwnds.iter().position(|(id, _, _, _)| *id == *m_id)
                         {
                             let hwnd = self.hwnds[index].1;
                             let hidden = self.hwnds[index].3;
@@ -1733,7 +1805,7 @@ mod platform {
                             let collides_with_surface = self
                                 .hwnds
                                 .iter()
-                                .any(|(id, h, _, _)| id != &m.monitor_id && h.0 == hwnd.0);
+                                .any(|(id, h, _, _)| id != m_id && h.0 == hwnd.0);
                             if !window_is_ours(hwnd) || collides_with_surface {
                                 // Dead (or recycled/colliding) handle: never reparent
                                 // it. Force a full rebuild, whose recreation drops
@@ -1835,9 +1907,9 @@ mod platform {
                             }
                             // Only windows with a live surface are retained: an orphaned
                             // visible desktop window with no owner must never survive.
-                            self.hwnds.push((m.monitor_id.clone(), hwnd, r, false));
+                            self.hwnds.push((m_id.clone(), hwnd, r, false));
                             out.push(SurfaceTarget {
-                                monitor_id: m.monitor_id.clone(),
+                                monitor_id: m_id.clone(),
                                 surface,
                                 width: width as u32,
                                 height: height as u32,
@@ -1962,6 +2034,27 @@ mod platform {
             if self.desktop_handles_stale() {
                 self.refresh_desktop_handles();
             }
+            // Raised-layer (24H2) sibling order under Progman must be
+            // DefView -> ... -> hwnd -> ... -> WorkerW (mirrors the platform
+            // crate's verify in `attach_hwnd_to_desktop`, which is crate-private).
+            unsafe fn raised_order_ok(defview: HWND, hwnd: HWND, worker_w: HWND) -> bool {
+                let mut seen_self = false;
+                let mut cur = GetWindow(defview, GW_HWNDNEXT).ok();
+                let mut hops = 0;
+                while let Some(h) = cur {
+                    if h.0.is_null() || hops > 64 {
+                        return false;
+                    }
+                    if h == hwnd {
+                        seen_self = true;
+                    } else if h == worker_w {
+                        return seen_self;
+                    }
+                    hops += 1;
+                    cur = GetWindow(h, GW_HWNDNEXT).ok();
+                }
+                false
+            }
             let mut repair_failed = false;
             for (id, hwnd, rect, hidden) in &self.hwnds {
                 // Never reparent/move a handle that is no longer ours (dead, or
@@ -1970,7 +2063,9 @@ mod platform {
                     continue;
                 }
                 // SAFETY: windows created by this thread in `create`.
-                if unsafe { win_desktop::keep_over_monitor(*hwnd, self.desktop.as_ref(), *rect) } {
+                let moved =
+                    unsafe { win_desktop::keep_over_monitor(*hwnd, self.desktop.as_ref(), *rect) };
+                if moved {
                     tracing::info!(
                         "wallpaper window of {id} had moved off its display; moved back"
                     );
@@ -1981,17 +2076,32 @@ mod platform {
                     if *hidden {
                         let _ = ShowWindow(*hwnd, SW_HIDE);
                     }
-                } else if self.desktop.as_ref().is_some_and(|d| {
-                    let target = if d.is_raised_layered_desktop {
-                        d.progman
-                    } else {
-                        d.worker_w
-                    };
-                    // SAFETY: read-only parent lookup of our own window. A repair that
-                    // returned false with the wrong parent failed verification (a plain
-                    // "already in place" false has the right parent).
-                    unsafe { GetParent(*hwnd).is_ok_and(|p| p != target) }
-                }) {
+                }
+                // Verify the final state against the expected rect/parent/
+                // order, whichever way the repair returned: a rollback that
+                // restored the parent but left the wrong rect (or wrong
+                // sibling order on the raised layer) previously read as
+                // "already in place" and drifted forever with no rebuild.
+                // SAFETY: read-only queries of our own window.
+                let mismatch = unsafe {
+                    use windows::Win32::Graphics::Gdi::GetWindowRect;
+                    let mut now = RECT::default();
+                    let rect_bad = GetWindowRect(*hwnd, &mut now).is_err() || now != *rect;
+                    let parent_bad = self.desktop.as_ref().is_some_and(|d| {
+                        let target = if d.is_raised_layered_desktop {
+                            d.progman
+                        } else {
+                            d.worker_w
+                        };
+                        GetParent(*hwnd).is_ok_and(|p| p != target)
+                    });
+                    let order_bad = self.desktop.as_ref().is_some_and(|d| {
+                        d.is_raised_layered_desktop
+                            && !raised_order_ok(d.shell_dll_defview, *hwnd, d.worker_w)
+                    });
+                    rect_bad || parent_bad || order_bad
+                };
+                if mismatch {
                     repair_failed = true;
                 }
             }
@@ -2861,6 +2971,12 @@ struct DiagState {
     last_sent: Vec<String>,
     /// 0 = nothing emitted yet, 1 = waiting for the settle time, 2 = done.
     stage: u8,
+    /// Wall-clock moment stage 1 began: the settle gate also accepts
+    /// wall-clock elapsed, because the engine elapsed behind
+    /// `runtime.elapsed()` freezes while the scene is paused (a paused
+    /// scene's settle — and the idle-skip release that keys off the stage
+    /// — would otherwise never happen).
+    stage_started: Option<Instant>,
 }
 
 impl SceneState {
@@ -3293,12 +3409,18 @@ impl MonitorRenderer {
                 .as_ref()
                 .is_some_and(|id| running_elsewhere.get(id).is_some_and(|&n| n > 0))
         });
+        // Settle reached this call (stage 0 emits immediately; stage 1
+        // settles by engine elapsed *or* wall-clock since stage 1 began —
+        // the engine clock freezes while paused, the wall clock does not).
+        let mut settle_reached = false;
         let scene_payload = match &mut self.content {
             Content::Scene(scene) => {
                 let current = scene.diagnostics();
                 match scene.diag.stage {
                     0 => {
                         scene.diag.stage = 1;
+                        scene.diag.stage_started = Some(Instant::now());
+                        settle_reached = true;
                         // Every new load replaces the UI's list (an empty list
                         // clears the previous scene's messages).
                         scene.diag.last_sent = current.clone();
@@ -3308,8 +3430,13 @@ impl MonitorRenderer {
                             messages: current,
                         })
                     }
-                    1 if scene.runtime.elapsed() >= DIAGNOSTICS_SETTLE_SECS => {
+                    1 if scene.runtime.elapsed() >= DIAGNOSTICS_SETTLE_SECS
+                        || scene.diag.stage_started.is_some_and(|at| {
+                            at.elapsed().as_secs_f32() >= DIAGNOSTICS_SETTLE_SECS
+                        }) =>
+                    {
                         scene.diag.stage = 2;
+                        settle_reached = true;
                         // The settle snapshot only adds when something new showed up.
                         diagnostics_to_emit(&current, &scene.diag.last_sent).map(|messages| {
                             scene.diag.last_sent = messages.clone();
@@ -3320,20 +3447,28 @@ impl MonitorRenderer {
                             }
                         })
                     }
-                    1 => None,
+                    1 => {
+                        // Arm the wall-clock settle timer for scenes that
+                        // entered stage 1 before it existed (carried state).
+                        scene.diag.stage_started.get_or_insert_with(Instant::now);
+                        None
+                    }
                     // Post-settle: a later property reload (`flush_pending_reload`)
                     // replaces the load warnings, and new runtime diagnostics can
                     // appear — emit when something new showed up instead of stranding
                     // the reload warnings (returning nothing forever after stage 2
                     // kept them from ever reaching the UI).
-                    _ => diagnostics_to_emit(&current, &scene.diag.last_sent).map(|messages| {
-                        scene.diag.last_sent = messages.clone();
-                        WallpaperDiagnosticsPayload {
-                            monitor_id: self.monitor_id.clone(),
-                            wallpaper_id: scene.wallpaper_id.clone(),
-                            messages,
-                        }
-                    }),
+                    _ => {
+                        settle_reached = true;
+                        diagnostics_to_emit(&current, &scene.diag.last_sent).map(|messages| {
+                            scene.diag.last_sent = messages.clone();
+                            WallpaperDiagnosticsPayload {
+                                monitor_id: self.monitor_id.clone(),
+                                wallpaper_id: scene.wallpaper_id.clone(),
+                                messages,
+                            }
+                        })
+                    }
                 }
             }
             _ => None,
@@ -3350,6 +3485,20 @@ impl MonitorRenderer {
             }
             out.push(payload);
         } else if !matches!(self.content, Content::Scene(_)) {
+            // No scene installed: the clear emits alone and is consumed.
+            if let Some(wallpaper_id) = clear_id {
+                self.diag_clear.take();
+                out.push(WallpaperDiagnosticsPayload {
+                    monitor_id: self.monitor_id.clone(),
+                    wallpaper_id,
+                    messages: Vec::new(),
+                });
+            }
+        } else if settle_reached {
+            // The replacement settled unchanged (no new messages to emit):
+            // consume the deferred clear with this emission anyway —
+            // waiting for a *changed* payload stranded the previous
+            // scene's diagnostics in the UI forever.
             if let Some(wallpaper_id) = clear_id {
                 self.diag_clear.take();
                 out.push(WallpaperDiagnosticsPayload {
@@ -4390,6 +4539,25 @@ fn render_main(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<App
                 if let Some(key) = with_faults(FaultLedger::note_panic) {
                     tracing::error!("scene {key} panicked the render thread twice; disabling it");
                 }
+                // The unwind dropped every monitor without the teardown
+                // clears above: emit them from the host snapshot (live
+                // scenes by wallpaper id) so the UI does not keep the dead
+                // scenes' messages until the restarted renderer reloads.
+                for (monitor_id, rt) in host.monitors_snapshot() {
+                    if rt.active.is_scene() {
+                        if let Some(wallpaper_id) = &rt.wallpaper_id {
+                            emit_json(
+                                &app,
+                                EVENT_WALLPAPER_DIAGNOSTICS,
+                                WallpaperDiagnosticsPayload {
+                                    monitor_id,
+                                    wallpaper_id: Some(wallpaper_id.clone()),
+                                    messages: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
             }
         }
         if started.elapsed() >= MAX_BACKOFF {
@@ -4557,6 +4725,11 @@ fn run_renderer(
         // same rebuild below; a refresh that only swaps rects under live surfaces (the old
         // behavior) left added displays black and removed ones drawing to dead surfaces.
         let mut pending_geoms: Option<Vec<MonitorGeometry>> = None;
+        // A periodic refresh landing while a partial retry is still backing
+        // off only *records* the queried geoms: it must not preempt the
+        // backoff by recreating the missing displays early (the subset
+        // comparison would otherwise always differ and rebuild now).
+        let mut refresh_only = false;
         if desktop.take_changed() {
             platform_event = true;
             invalidate_live_monitors();
@@ -4564,6 +4737,7 @@ fn run_renderer(
         } else if geoms_at.elapsed() >= GEOMETRY_REFRESH
             || partial_retry_at.is_some_and(|at| Instant::now() >= at)
         {
+            refresh_only = partial_retry_at.is_some_and(|at| Instant::now() < at);
             invalidate_live_monitors();
             pending_geoms = Some(monitor_geometries(app));
         }
@@ -4572,7 +4746,9 @@ fn run_renderer(
             // unchanged. Other notifications (a fullscreen game changing display mode on
             // Alt+Tab, work area updates) must not tear down live windows: that showed the
             // system wallpaper for a moment.
-            let rebuild_all = desktop.take_rebuild_required();
+            // Short-circuits on a refresh-only pass: the rebuild-required
+            // flag must not be consumed by a pass that only records geoms.
+            let rebuild_all = !refresh_only && desktop.take_rebuild_required();
             // Present-mode class change between the previous *target* set and the
             // new one (e.g. shrinking 2 -> 1 where the sole survivor's surface
             // already equals the target because the removed display never came
@@ -4582,9 +4758,10 @@ fn run_renderer(
             // which recreates it in the correct (`Fifo`) mode.
             let present_class_changed =
                 !surface_geoms.is_empty() && (geoms.len() > 1) != (next.len() > 1);
-            if rebuild_all
-                || present_class_changed
-                || surface_geometry_changed(&surface_geoms, &next)
+            if !refresh_only
+                && (rebuild_all
+                    || present_class_changed
+                    || surface_geometry_changed(&surface_geoms, &next))
             {
                 platform_event = true;
                 let diff = GeometryDiff::between(&surface_geoms, &next);
@@ -4828,7 +5005,11 @@ fn run_renderer(
                     !target_restore_ids.is_empty() || surface_geometry_changed(&geoms, &next);
                 geoms = next;
                 geoms_at = Instant::now();
-                if target_changed {
+                // Refresh-only pass (partial retry still backing off): the
+                // target geoms are recorded above, nothing else — no
+                // notifications, and the pending retry below stays intact
+                // for its due time.
+                if target_changed && !refresh_only {
                     // A target-only change (a display that never came up vanished,
                     // or appeared displays the surface subset already reflected)
                     // is still a platform event: without it the idle-pass skip
@@ -4844,11 +5025,11 @@ fn run_renderer(
                     }
                     let _ = app.emit(EVENT_MONITORS_CHANGED, ());
                 }
-                if !geoms.is_empty() {
+                if !geoms.is_empty() && !refresh_only {
                     // Surfaces cover the target set: no partial retry pending.
                     partial_retry_at = None;
                     partial_retry_delay = PARTIAL_RETRY_INITIAL;
-                } else if partial_retry_at.is_some() {
+                } else if partial_retry_at.is_some() && !refresh_only {
                     // Empty target with a partial retry pending: the due time
                     // that triggered this query stays in the past, so leaving
                     // it re-queries on every pass. Respect the backoff instead:
@@ -4918,7 +5099,10 @@ fn run_renderer(
             photo_ready,
             clock_ticked: clock_minute != last_clock_minute,
             // A deferred diagnostics clear or an un-emitted scene settle must
-            // not be stranded by the idle skip (see `take_diagnostics`).
+            // not be stranded by the idle skip (see `take_diagnostics`):
+            // the settle releases on wall-clock time there (`stage_started`),
+            // not the paused-frozen engine elapsed, so a paused scene's
+            // pending stage still completes and this gate opens.
             diagnostics_pending: monitors.iter().any(|m| {
                 m.diag_clear.is_some()
                     || matches!(&m.content, Content::Scene(scene) if scene.diag.stage < 2)
@@ -5253,11 +5437,17 @@ fn run_renderer(
     if end != RunEnd::DeviceLost {
         let _ = gpu.device.poll(wgpu::Maintain::Wait);
     }
-    if end == RunEnd::DeviceLost {
-        // The monitors are dropped without a carry (a rebuilt device starts
-        // from fresh renderers): queue diagnostics clears for every dropped
-        // monitor first, or the UI keeps the dead scenes' messages forever.
-        // Both a pending clear and a live scene's list are cleared.
+    if matches!(
+        end,
+        RunEnd::DeviceLost | RunEnd::GpuChanged | RunEnd::SetupFailed
+    ) {
+        // Every non-shutdown drop path (device lost, GPU rebuilt, setup
+        // failure with live monitors): the monitors are dropped without a
+        // carry (a rebuilt device starts from fresh renderers), so queue
+        // diagnostics clears for every dropped monitor first, or the UI
+        // keeps the dead scenes' messages forever. Both a pending clear
+        // and a live scene's list are cleared. (Shutdown is excluded:
+        // the UI is going away with the process.)
         let mut clears: Vec<(String, Option<String>)> = Vec::new();
         for m in &monitors {
             if let Some(wallpaper_id) = &m.diag_clear {

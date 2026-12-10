@@ -215,6 +215,26 @@ it('reports a rejected file dialog through onError, not as a status message', as
   expect(onImported).not.toHaveBeenCalled();
 });
 
+it('reports a rejected VIDEO file dialog through onError and does not call onImported (both menu kinds)', async () => {
+  // The folder-kind rejection pin above; this is the missing matrix cell —
+  // the VIDEO menu kind's dialog rejecting must behave identically:
+  // onError channel, no status error text, no backend import, and crucially
+  // no onImported (the Library reset callback must not fire for a dialog
+  // that never produced a file).
+  const status = vi.fn();
+  const onError = vi.fn();
+  const onImported = vi.fn();
+  openMock.mockRejectedValue(new Error('Dialog unavailable'));
+  render(<LocalImport onStatus={status} onError={onError} onImported={onImported} />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(openMock).toHaveBeenCalledWith(expect.objectContaining({ directory: false }));
+  expect(onError).toHaveBeenCalledWith('Dialog unavailable');
+  expect(status.mock.calls.map((c) => String(c[0]))).not.toContain('Dialog unavailable');
+  expect(invokeMock).not.toHaveBeenCalled();
+  expect(onImported).not.toHaveBeenCalled();
+});
+
 it('does not call onImported when the folder dialog is cancelled either', async () => {
   const onImported = vi.fn();
   openMock.mockResolvedValue(null);

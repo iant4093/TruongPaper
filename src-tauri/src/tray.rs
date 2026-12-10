@@ -613,15 +613,29 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
                     )
                 }
             };
-            (
-                p.x as f64,
-                p.y as f64,
-                // The icon display's scale from the physical center pick
-                // (never the primary/popover fallback scale, which is wrong
-                // on scaled multi-monitor setups when the icon sits on
-                // another display).
-                physical_monitor_for_point(&monitors, cx, cy).map(|m| m.scale),
-            )
+            // The icon display's scale from the physical center pick
+            // (never the primary/popover fallback scale, which is wrong
+            // on scaled multi-monitor setups when the icon sits on
+            // another display). For a logical size the center itself was
+            // computed with the provisional (top-left) scale: when the
+            // center pick's scale differs, recompute the center with it
+            // and re-pick once, so the scale used is the CENTER's, not
+            // the top-left provisional's.
+            let mut scale = physical_monitor_for_point(&monitors, cx, cy).map(|m| m.scale);
+            if matches!(tray_rect.size, tauri::Size::Logical(_)) {
+                if let Some(center_scale) = scale {
+                    let (cx2, cy2) = (
+                        p.x as f64 + logical_size.0 * center_scale / 2.0,
+                        p.y as f64 + logical_size.1 * center_scale / 2.0,
+                    );
+                    if (cx2 - cx).abs() > 0.5 || (cy2 - cy).abs() > 0.5 {
+                        scale = physical_monitor_for_point(&monitors, cx2, cy2)
+                            .map(|m| m.scale)
+                            .or(scale);
+                    }
+                }
+            }
+            (p.x as f64, p.y as f64, scale)
         }
         Position::Logical(l) => {
             // Pick by the logical *center* (the top-left can sit on a

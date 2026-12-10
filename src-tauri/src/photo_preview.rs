@@ -386,16 +386,41 @@ fn final_path_of_handle(file: &std::fs::File) -> io::Result<PathBuf> {
 /// is the capture, so a by-path re-canonicalization later cannot redefine
 /// it); elsewhere the canonical parent. Any failure is an error the caller
 /// propagates — there is no write-time derivation fallback.
-fn capture_expected_parent(parent: &Path) -> io::Result<PathBuf> {
+fn capture_expected_parent(parent: &Path, root: &Path) -> io::Result<PathBuf> {
+    // Pin the *confirmed* parent: the capture must stay inside the
+    // confined canonical root the caller revalidated the source against.
+    // A parent component swapped for a symlink after that revalidation
+    // would otherwise canonicalize outside the root and redefine the
+    // expected parent at write time.
     #[cfg(windows)]
     {
         let canon = std::fs::canonicalize(parent)?;
+        if !canon.starts_with(root) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "preview parent is outside the pinned photos root",
+            ));
+        }
         let handle = open_windows_no_follow(&canon)?;
-        final_path_of_handle(&handle)
+        let captured = final_path_of_handle(&handle)?;
+        if captured != canon || !captured.starts_with(root) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "preview parent changed while being pinned",
+            ));
+        }
+        Ok(captured)
     }
     #[cfg(not(windows))]
     {
-        std::fs::canonicalize(parent)
+        let canon = std::fs::canonicalize(parent)?;
+        if !canon.starts_with(root) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "preview parent is outside the pinned photos root",
+            ));
+        }
+        Ok(canon)
     }
 }
 
@@ -841,6 +866,7 @@ async fn load_preview(
         preview
             .parent()
             .ok_or_else(|| anyhow::anyhow!("preview file has no parent directory"))?,
+        &root,
     )?;
     let original_for_encode = original.clone();
     let fingerprint_for_encode = fingerprint.clone();

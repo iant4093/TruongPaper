@@ -585,7 +585,12 @@ globalThis.__WEColor = {
             if (t.repeat) t.due = now + __MathMax(t.delay, 0.001); else __mapDelete(timers, id);
             setCurSlot(t.slot);
             const started = __now();
-            try { t.fn(); } catch (e) { failed.push(t.slot); __log('error', `[timer] ${safeStr(e)}`); }
+            // Invoke via the captured Function.prototype.call with the
+            // global as `this` (setTimeout semantics: this = window/global),
+            // NEVER as a method on the timer record — `t.fn()` would hand
+            // the callback the live record {fn, delay, due, slot, …} as
+            // `this`, letting it read/mutate host timer state.
+            try { __callVia(t.fn, globalThis, []); } catch (e) { failed.push(t.slot); __log('error', `[timer] ${safeStr(e)}`); }
             finally { curSlot = undefined; }
             if (t.slot !== undefined && __now() - started > (globalThis.__slowMs ?? 100)) slow.push(t.slot);
         }
@@ -802,7 +807,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // `Function.prototype.call`) and never look a method up on the
     // script-replaceable `Object`/`Map`/`Set`/`Array`/`String` objects.
     // The captured prototypes are frozen at lockdown (below).
-    const __objDefineProperty = g.Object.defineProperty, __objGetOwnPropertyDescriptor = g.Object.getOwnPropertyDescriptor, __objGetOwnPropertyDescriptors = g.Object.getOwnPropertyDescriptors, __objDefineProperties = g.Object.defineProperties, __objKeys = g.Object.keys, __objCreate = g.Object.create, __objGetPrototypeOf = g.Object.getPrototypeOf, __objFreeze = g.Object.freeze;
+    const __objDefineProperty = g.Object.defineProperty, __objGetOwnPropertyDescriptor = g.Object.getOwnPropertyDescriptor, __objGetOwnPropertyDescriptors = g.Object.getOwnPropertyDescriptors, __objDefineProperties = g.Object.defineProperties, __objKeys = g.Object.keys, __objCreate = g.Object.create, __objGetPrototypeOf = g.Object.getPrototypeOf, __objFreeze = g.Object.freeze, __objGetOwnPropertyNames = g.Object.getOwnPropertyNames, __objGetOwnPropertySymbols = g.Object.getOwnPropertySymbols;
     const __objectProto = g.Object.prototype, __functionProto = g.Function.prototype, __mapProto = g.Map.prototype, __setProto = g.Set.prototype, __arrayProto = g.Array.prototype, __stringProto = g.String.prototype;
     const __numberProto = g.Number.prototype, __regexpProto = g.RegExp.prototype;
     const __promiseCtor = g.Promise, __promiseProto = g.Promise ? g.Promise.prototype : undefined;
@@ -1001,6 +1006,44 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         for (let i = 0; i < 16; i++) sn.a[i] = tmp[i];
         sn.text = textOf(l);
     };
+    // Host layer-object construction from a packed 16-number state (shared by
+    // registration and by sync/collect entry repair) and the locked-entry
+    // registry write: `__layers` entries are created NON-CONFIGURABLE, so a
+    // script cannot delete an entry or convert it into an accessor; the host
+    // can still re-register by redefining the (writable) value.
+    const makeLayerFrom16 = (name, a, text) => {
+        const stubsFn = own(g, '__layerStubs');
+        return {
+            name,
+            origin: new __Vec3(a[0], a[1], a[2]),
+            scale: new __Vec3(a[3], a[4], a[5]),
+            angles: new __Vec3(a[6], a[7], a[8]),
+            size: new __Vec2(a[9], a[10]),
+            color: new __Vec3(a[11], a[12], a[13]),
+            alpha: a[14],
+            visible: a[15] !== 0,
+            text,
+            getEffect() { return { visible: true }; },
+            ...(typeof stubsFn === 'function' ? stubsFn() : {}),
+        };
+    };
+    const defineLayerEntry = (name, layer) =>
+        __objDefineProperty(g.__layers, name, { value: layer, writable: true, configurable: false, enumerable: true });
+    // Replace a missing/accessor host entry with a fresh layer object built
+    // from the last exchanged state. Returns the fresh layer, or undefined
+    // when the entry is wedged non-configurable (nothing can replace it).
+    const repairLayerEntry = (name, a, text) => {
+        try {
+            const fresh = makeLayerFrom16(name, a, text);
+            defineLayerEntry(name, fresh);
+            return fresh;
+        } catch { return undefined; }
+    };
+    const slice16 = (nums, b) => {
+        const a = new __Arr(16);
+        for (let j = 0; j < 16; j++) a[j] = nums[b + j];
+        return a;
+    };
     // Appends every layer whose state differs from the last exchanged one. `keys` is
     // Rust's registered-slot snapshot: a layer's owning slot (by `thisLayer` identity,
     // else the `<layer>/…` slot-key prefix) is made current before the layer is read,
@@ -1018,8 +1061,20 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         g.__setCurSlot(__tk, undefined);
         for (const k of __objKeys(g.__layers)) {
             // Descriptor-safe fetch: never invoke a getter installed on `__layers`.
-            const desc = __objGetOwnPropertyDescriptor(g.__layers, k);
-            if (!desc || !('value' in desc)) continue;
+            let desc = __objGetOwnPropertyDescriptor(g.__layers, k);
+            if (!desc || !('value' in desc)) {
+                // Accessor/missing HOST entry (a script replaced the entry
+                // object before entries were locked, or via a writable
+                // value swap): repair by replacing the entry object with a
+                // fresh layer built from the last exchanged state, then
+                // re-read the descriptor. Ghost (non-host) entries are
+                // skipped untouched as before.
+                if (!__setHas(hostLayerNames, k)) continue;
+                const sn0 = __mapGet(snaps, k);
+                if (repairLayerEntry(k, sn0 ? sn0.a : new __Arr(16).fill(0), sn0 ? sn0.text : '') === undefined) continue;
+                desc = __objGetOwnPropertyDescriptor(g.__layers, k);
+                if (!desc || !('value' in desc)) continue;
+            }
             const l = desc.value;
             // Resolve the owner BEFORE touching the layer object (its own() reads can
             // trigger Proxy traps): per-layer prefix slots from Rust's snapshot
@@ -1119,7 +1174,23 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             return holder;
         } catch {
             const fresh = __objCreate(__objGetPrototypeOf(holder) ?? null);
-            __objDefineProperties(fresh, __objGetOwnPropertyDescriptors(holder));
+            // Copy descriptors per key, SKIPPING wedged ones: a bulk
+            // `defineProperties` would propagate a frozen/non-configurable
+            // descriptor (above all the target key's own wedged accessor)
+            // onto the fresh holder, where it would block the field write
+            // below and wedge every later frame exactly like the original.
+            // Non-configurable DATA descriptors are re-created as plain
+            // writable/configurable values holding the re-read primitive;
+            // non-configurable accessors are dropped entirely.
+            for (const k of [...__objGetOwnPropertyNames(holder), ...__objGetOwnPropertySymbols(holder)]) {
+                if (k === key) continue;
+                const d = __objGetOwnPropertyDescriptor(holder, k);
+                if (!d) continue;
+                try {
+                    if (d.configurable) __objDefineProperty(fresh, k, d);
+                    else if ('value' in d) __objDefineProperty(fresh, k, { value: d.value, writable: true, configurable: true, enumerable: d.enumerable });
+                } catch {}
+            }
             __objDefineProperty(fresh, key, { value, writable: true, configurable: true, enumerable: true });
             __objDefineProperty(g, globalName, { value: fresh, writable: true, configurable: true, enumerable: true });
             if (globalName === 'engine') {
@@ -1153,8 +1224,18 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         for (let i = 0, n = strs.length / 2; i < n; i++) {
             const name = strs[2 * i];
             __setAdd(hostLayerNames, name);
-            const desc = __objGetOwnPropertyDescriptor(g.__layers, name);
-            if (!desc || !('value' in desc)) continue;
+            let desc = __objGetOwnPropertyDescriptor(g.__layers, name);
+            if (!desc) continue; // unknown name: sync stays a no-op for it
+            if (!('value' in desc)) {
+                // Repair an ACCESSOR host entry by replacing the entry
+                // object with a fresh layer built from THIS sync's packed
+                // state (the setField writes below then land on it exactly
+                // as on the original registration object).
+                const fresh = repairLayerEntry(name, slice16(nums, i * 16), strs[2 * i + 1]);
+                if (fresh === undefined) continue;
+                desc = __objGetOwnPropertyDescriptor(g.__layers, name);
+                if (!desc || !('value' in desc)) continue;
+            }
             const l = desc.value;
             if (!l || (typeof l !== 'object' && typeof l !== 'function')) continue;
             const prefixOwner = slotKeys.find((sk) => __strStartsWith(sk, name + '/') && !__setHas(disabledSet, sk));
@@ -1183,25 +1264,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     g.__register = function (tk, nums, strs) {
         if (tk !== __tk) return;
         for (let i = 0, n = strs.length / 2; i < n; i++) {
-            const b = i * 16, name = strs[2 * i];
+            const name = strs[2 * i];
             __setAdd(hostLayerNames, name);
-            const stubsFn = own(g, '__layerStubs');
-            const layer = {
-                name,
-                origin: new __Vec3(nums[b], nums[b + 1], nums[b + 2]),
-                scale: new __Vec3(nums[b + 3], nums[b + 4], nums[b + 5]),
-                angles: new __Vec3(nums[b + 6], nums[b + 7], nums[b + 8]),
-                size: new __Vec2(nums[b + 9], nums[b + 10]),
-                color: new __Vec3(nums[b + 11], nums[b + 12], nums[b + 13]),
-                alpha: nums[b + 14],
-                visible: nums[b + 15] !== 0,
-                text: strs[2 * i + 1],
-                getEffect() { return { visible: true }; },
-                ...(typeof stubsFn === 'function' ? stubsFn() : {}),
-            };
-            // Descriptor-safe registry write (never plain assignment, which a
-            // script-installed setter on `__layers` could intercept).
-            setField(g.__layers, name, layer);
+            const layer = makeLayerFrom16(name, slice16(nums, i * 16), strs[2 * i + 1]);
+            // Descriptor-safe, locked registry write (never plain assignment,
+            // which a script-installed setter on `__layers` could intercept;
+            // non-configurable so the entry can neither be deleted nor
+            // converted to an accessor afterwards).
+            defineLayerEntry(name, layer);
             remember(name, layer);
         }
     };
@@ -1509,7 +1579,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             getEffect() { return { visible: true }; },
             ...(typeof stubsFn === 'function' ? stubsFn() : {}),
         };
-        setField(layersObj, name, layer);
+        // Locked entry (non-configurable), same as `__register` above.
+        __objDefineProperty(layersObj, name, { value: layer, writable: true, configurable: false, enumerable: true });
         __setAdd(hostLayerNames, name);
         // No `remember()` snapshot here (unlike `__register`): a layer registered
         // through this path must be reported once by the next collect.
@@ -1536,8 +1607,16 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         if (!isObjectLike(layersObj)) return '[]';
         const out = [];
         for (const k of __objKeys(layersObj)) {
-            const desc = __objGetOwnPropertyDescriptor(layersObj, k);
-            if (!desc || !('value' in desc)) continue;
+            let desc = __objGetOwnPropertyDescriptor(layersObj, k);
+            if (!desc || !('value' in desc)) {
+                // Same repair as collect: replace the entry object of a
+                // missing/accessor HOST entry from the last exchanged state.
+                if (!__setHas(hostLayerNames, k)) continue;
+                const sn0 = __mapGet(snaps, k);
+                if (repairLayerEntry(k, sn0 ? sn0.a : new __Arr(16).fill(0), sn0 ? sn0.text : '') === undefined) continue;
+                desc = __objGetOwnPropertyDescriptor(layersObj, k);
+                if (!desc || !('value' in desc)) continue;
+            }
             const l = desc.value;
             if (!isObjectLike(l)) continue;
             const { active, anyOwner } = resolveLayerOwner(k, l, keys);
@@ -1755,7 +1834,13 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__peekPendingRegistration', '__clearPendingRegistration', '__finishRegistration',
         '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__applyUserPropsHost',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers',
-        'Array', 'queueMicrotask']) {
+        // Intrinsic bindings are locked too (non-writable/non-configurable
+        // where the global-object property spec allows redefinition, which
+        // it does for every name here): a script must not be able to shadow
+        // `Object`/`Map`/`Promise`/… for later host paths that read the
+        // bare global. Public non-intrinsic globals stay writable above.
+        'Array', 'Object', 'Map', 'Set', 'String', 'Number', 'Promise', 'Date',
+        'Error', 'JSON', 'Math', 'Reflect', 'Symbol', 'Function', 'queueMicrotask']) {
         const d = __objGetOwnPropertyDescriptor(g, n);
         if (d) __objDefineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
     }
@@ -1770,6 +1855,56 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     for (const __proto of [__objectProto, __functionProto, __mapProto, __setProto, __arrayProto, __stringProto, __numberProto, __regexpProto, __promiseProto, __dateProto]) {
         try { __objFreeze(__proto); } catch {}
     }
+    // Remaining intrinsic prototypes: Boolean/Symbol, Error and its
+    // subclasses, WeakMap/WeakSet, ArrayBuffer/DataView, the
+    // %TypedArray% prototype plus every typed-array prototype. Each is
+    // frozen in isolation; absent constructors are skipped.
+    const __extraProtos = [];
+    for (const __ctor of [g.Boolean, g.Symbol, __errorCtor, g.EvalError, g.RangeError, g.ReferenceError, g.SyntaxError, g.TypeError, g.URIError, g.AggregateError, g.WeakMap, g.WeakSet, g.ArrayBuffer, g.DataView]) {
+        try { if (__ctor && __ctor.prototype) __extraProtos.push(__ctor.prototype); } catch {}
+    }
+    const __typedArrayCtors = [g.Int8Array, g.Uint8Array, g.Uint8ClampedArray, g.Int16Array, g.Uint16Array, g.Int32Array, g.Uint32Array, g.Float32Array, g.Float64Array, g.BigInt64Array, g.BigUint64Array];
+    for (const __ctor of __typedArrayCtors) {
+        try { if (__ctor && __ctor.prototype) __extraProtos.push(__ctor.prototype); } catch {}
+    }
+    // %TypedArray% is the constructor-prototype of every typed array ctor.
+    const __typedArrayCtor = g.Uint8Array ? __objGetPrototypeOf(g.Uint8Array) : undefined;
+    try { if (__typedArrayCtor && __typedArrayCtor.prototype) __extraProtos.push(__typedArrayCtor.prototype); } catch {}
+    for (const __proto of __extraProtos) {
+        try { __objFreeze(__proto); } catch {}
+    }
+    // %TypedArray%[Symbol.species] keeps its captured getter, locked
+    // (mirrors the Array/Promise/RegExp species lockdowns below).
+    try {
+        if (__typedArrayCtor && __symbolSpecies) {
+            const __taSpeciesGet = __objGetOwnPropertyDescriptor(__typedArrayCtor, __symbolSpecies)?.get;
+            if (__taSpeciesGet) {
+                __objDefineProperty(__typedArrayCtor, __symbolSpecies, { get: __taSpeciesGet, configurable: false, enumerable: false });
+                try { __objFreeze(__taSpeciesGet); } catch {}
+            }
+        }
+    } catch {}
+    // Generator / async-generator iterator prototypes: freeze the
+    // prototype chain of a fresh generator object (two levels: the
+    // generator-function prototype object and %GeneratorPrototype% /
+    // %AsyncGeneratorPrototype%), so `next`/`return`/`throw` lookups on
+    // host-iterated generators cannot be redirected.
+    try {
+        const __genObj = (function* () {})();
+        let __p = __objGetPrototypeOf(__genObj);
+        for (let __d = 0; __p && __d < 2; __d++) {
+            __objFreeze(__p);
+            __p = __objGetPrototypeOf(__p);
+        }
+    } catch {}
+    try {
+        const __agenObj = (async function* () {})();
+        let __p = __objGetPrototypeOf(__agenObj);
+        for (let __d = 0; __p && __d < 2; __d++) {
+            __objFreeze(__p);
+            __p = __objGetPrototypeOf(__p);
+        }
+    } catch {}
     // Iterator prototypes: freeze the %ArrayIteratorPrototype% / Map / Set
     // iterator prototypes (the objects whose own `next` scripts would
     // replace to corrupt host iteration over its own arrays/maps/sets).
@@ -4166,6 +4301,22 @@ mod tests {
         assert_eq!(at(0.1), "0");
         assert_eq!(at(0.6), "10");
         assert_eq!(at(1.2), "11");
+    }
+
+    #[test]
+    fn timer_callback_this_is_the_global_not_the_timer_record() {
+        let e = engine();
+        e.register_property_script(
+            "t",
+            "L",
+            "let seen = 'unset';\
+             engine.setTimeout(function () { seen = (this === globalThis) ? 'global' : typeof this; }, 0);\
+             export function update() { return seen; }",
+            "0",
+        )
+        .unwrap();
+        let out = e.step_frame(0.016, 0.1, [0.0; 3], &Z64, &Z64).unwrap();
+        assert_eq!(out["t"], "global");
     }
 
     #[test]

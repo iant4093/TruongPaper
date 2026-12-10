@@ -1185,11 +1185,13 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
 ) -> Result<PhotoItem, String> {
     let host = app.try_state::<AppState>().map(|s| Arc::clone(&s.host));
     let mut _routed_apply: Option<tokio::sync::OwnedMutexGuard<()>> = None;
+    let mut settled_routed: Option<String> = None;
     if let Some(host) = host.as_ref() {
         let mut settled = false;
         for _attempt in 0..4 {
             let routed = host.route_apply(monitor_id, true);
             if routed == monitor_id {
+                settled_routed = Some(routed);
                 settled = true;
                 break;
             }
@@ -1202,6 +1204,7 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
                 Ok(guard) => {
                     if host.route_apply(monitor_id, true) == routed {
                         _routed_apply = Some(guard);
+                        settled_routed = Some(routed);
                         settled = true;
                         break;
                     }
@@ -1217,6 +1220,26 @@ pub(crate) async fn rotate_photo_for_locked_monitor(
         if !settled {
             return Err(format!(
                 "photo routing for {monitor_id} kept changing; rotation skipped"
+            ));
+        }
+        // Pinned guard (mirroring the target filter in `rotate_photo_next`):
+        // when this monitor keeps its own per-display Web/Application
+        // runtime and the draw would land on a *different* routed span
+        // entry, rotating here would clobber the span source's runtime
+        // while this display keeps showing its pinned wallpaper — refuse
+        // instead. When routing lands on this monitor itself (no span, or
+        // the source is pinned/ineligible), the draw replaces its own
+        // runtime, which is exactly what an explicit apply asks for, so it
+        // proceeds.
+        let routed = settled_routed.as_deref().unwrap_or(monitor_id);
+        if routed != monitor_id
+            && host
+                .monitor(monitor_id)
+                .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+        {
+            return Err(format!(
+                "display {monitor_id} is showing a Web, video or application wallpaper; \
+                 photo rotation would land on the span source instead"
             ));
         }
     }
@@ -1306,7 +1329,46 @@ async fn rotate_photo_targets(
     // rotation: reported only when nothing applied.
     let mut first_recording_error: Option<String> = None;
 
+    // Group targets by their routed entry and draw once per routed entry:
+    // span siblings share one drawn runtime on the routed source, so
+    // drawing per target would decode/refill repeatedly and let the last
+    // sibling's photo silently overwrite the earlier ones on the source
+    // (each still recorded as applied). The first target per routed entry
+    // (in caller order) carries the draw; sibling logical monitors sharing
+    // the runtime are covered by the callers' manual-note expansion. A
+    // target pinned to its own per-display runtime whose draw would land
+    // on a different routed entry is skipped (same guard as in
+    // `rotate_photo_for_locked_monitor`/`rotate_photo_next`): the draw
+    // would clobber the span source while the pinned display never changes.
+    let mut grouped_targets: Vec<(String, bool)> = Vec::new();
+    let mut seen_routed: Vec<String> = Vec::new();
     for (mid, is_portrait) in &target_monitors {
+        let routed = host
+            .as_ref()
+            .map(|h| h.route_apply(mid, true))
+            .unwrap_or_else(|| mid.clone());
+        if seen_routed.contains(&routed) {
+            continue;
+        }
+        seen_routed.push(routed.clone());
+        let pinned_elsewhere = routed != *mid
+            && host.as_ref().is_some_and(|h| {
+                h.monitor(mid)
+                    .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+            });
+        if pinned_elsewhere {
+            if first_recording_error.is_none() {
+                first_recording_error = Some(format!(
+                    "display {mid} is showing a Web, video or application wallpaper; \
+                     photo rotation would land on the span source instead"
+                ));
+            }
+            continue;
+        }
+        grouped_targets.push((mid.clone(), *is_portrait));
+    }
+
+    for (mid, is_portrait) in &grouped_targets {
         // Register this monitor's whole refill/decode/show span as an in-flight photo
         // apply and bump the host epoch, so the updater drain observes the apply even
         // while it awaits a refill/decode that installs nothing yet.
@@ -1863,14 +1925,28 @@ fn empty_photo_displays(app: &AppHandle) -> Vec<String> {
         .host
         .monitors_snapshot()
         .into_iter()
-        .filter(|(_, rt)| {
+        .filter(|(id, rt)| {
             // A playlist showing photos keeps its `Playlist` source after a clear to an
             // empty runtime (see `photo_blacklist_and_skip`), so matching only `PhotoApi`
             // would never refill those displays.
-            matches!(
+            let stranded_empty = matches!(
                 rt.source,
                 WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
-            ) && rt.active == crate::host::ActiveRuntime::Photo { path: None }
+            ) && rt.active == crate::host::ActiveRuntime::Photo { path: None };
+            if !stranded_empty {
+                return false;
+            }
+            // Exclude stranded entries: a `Photo { None }` entry whose own
+            // display no longer draws it. When this entry routes to a
+            // *different, existing* span-source entry, its display draws
+            // that entry's runtime (another photo, or the source's own
+            // empty runtime — which is listed under the source's id), so
+            // this entry is stale leftovers that must not keep the empty
+            // retry loop alive or attract a recovery note. An entryless
+            // span source still draws this entry on its own display, so
+            // it stays listed.
+            let routed = state.host.route_apply(id, true);
+            routed == *id || state.host.monitor(&routed).is_none()
         })
         .map(|(id, _)| id)
         .collect()
@@ -1885,8 +1961,9 @@ fn show_photos_on_empty_displays(app: &AppHandle) {
     // is the span source, not the logical display(s) left empty. The scheduler
     // tracks logical monitors, so note one logical monitor per empty routed
     // entry — the first (in candidate order) whose drawn runtime is that
-    // entry and which is not pinned to a per-display window — never the
-    // routed entry id as if it were the disconnected display, and never
+    // entry, whose own source shows photos, and which is not pinned to a
+    // per-display window — never the routed entry id as if it were the
+    // disconnected display, and never
     // every sibling sharing the entry (they share one drawn runtime, so one
     // recovery note/draw covers them). An unrouted empty entry is its own
     // logical monitor, so it is noted as itself through the same mapping.
@@ -1906,17 +1983,39 @@ fn show_photos_on_empty_displays(app: &AppHandle) {
             candidates.push(id);
         }
     }
+    // The candidate's *own* source decides whether it may be noted: only a
+    // monitor whose own source shows photos (PhotoApi/Playlist) and which
+    // is not pinned to its own per-display runtime gets the recovery note.
+    // A sibling routed to the empty span source but showing its own
+    // Workshop/Web runtime must not be noted as an empty photo display —
+    // the scheduler would plan a photo draw for a display that is not
+    // supposed to show photos. Candidates have no host entry yet fall back
+    // to their persisted source (the scheduler plans from that).
+    let own_db_sources = {
+        let conn = state.db.lock();
+        crate::db::monitor_sources(&conn).unwrap_or_default()
+    };
     let mut noted_entries: Vec<String> = Vec::new();
     for logical_id in candidates {
         let routed = state.host.route_apply(&logical_id, true);
         if !empty_entries.contains(&routed) || noted_entries.contains(&routed) {
             continue;
         }
-        let pinned = state
-            .host
-            .monitor(&logical_id)
-            .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
-        if !pinned {
+        let shows_photos = match state.host.monitor(&logical_id) {
+            Some(rt) => {
+                matches!(
+                    rt.source,
+                    WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
+                ) && !crate::desktop_host::span_unsupported(&rt.active)
+            }
+            None => own_db_sources.get(&logical_id).is_some_and(|source| {
+                matches!(
+                    source,
+                    WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
+                )
+            }),
+        };
+        if shows_photos {
             crate::scheduler::note_monitor_disconnected(&logical_id);
             noted_entries.push(routed);
         }

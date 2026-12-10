@@ -1174,33 +1174,13 @@ fn windows_final_path(file: &std::fs::File) -> Option<String> {
     windows_final_path_raw(file).map(|raw| normalize_windows_path(&raw))
 }
 
-/// `dir` as a Win32 path argument: an existing `\\?\`/`\\.\` verbatim prefix
-/// is kept, one is added for paths longer than `MAX_PATH` (260) — without it
-/// `FindFirstFileExW` and friends refuse/truncate long paths — and short
-/// paths are returned unchanged.
-#[cfg(windows)]
-fn windows_verbatim_path(dir: &str) -> String {
-    const MAX_PATH: usize = 260;
-    if dir.starts_with(r"\\?\") || dir.starts_with(r"\\.\") {
-        return dir.to_string();
-    }
-    if dir.len() <= MAX_PATH {
-        return dir.to_string();
-    }
-    if let Some(rest) = dir.strip_prefix(r"\\") {
-        format!(r"\\?\UNC\{rest}")
-    } else {
-        format!(r"\\?\{dir}")
-    }
-}
-
 /// File names inside the directory `handle` was opened on, enumerated *through the
 /// held handle* (never by re-resolving the path while a swap could redirect it):
 /// Unix via `fdopendir`/`readdir` on a dup of the dir fd (std has no fd-based
 /// `read_dir`, and `/dev/fd/N` cannot reopen a directory on macOS), Windows via
-/// `NtQueryDirectoryFile` on the held handle (path-based `FindFirstFileExW`
-/// only as a documented fallback when the NT query is unavailable, between
-/// identity verifies).
+/// `NtQueryDirectoryFile` on the held handle only — there is no path-based
+/// fallback, whose re-resolution between identity verifies a
+/// swap-and-restore during enumeration could slip past both verifies).
 /// `None` when the directory cannot be enumerated as the verified one.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Option<Vec<String>> {
@@ -1325,126 +1305,17 @@ fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Optio
     }
 }
 
-/// Regular-file names under `canon_dir` via `FindFirstFileExW`/`FindNextFileW`
-/// (declared directly: no std fd-based listing on Windows). `Some(vec![])`
-/// for an empty directory (`ERROR_FILE_NOT_FOUND` from `FindFirstFileExW` on
-/// an empty dir); `None` on any other enumeration error. Directories and
-/// reparse points are excluded, matching the Unix `DT_REG`-only listing.
-#[cfg(windows)]
-fn enumerate_windows_dir_file_names(canon_dir: &Path) -> Option<Vec<String>> {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-
-    #[repr(C)]
-    struct Win32FindDataW {
-        file_attributes: u32,
-        creation_time: [u32; 2],
-        last_access_time: [u32; 2],
-        last_write_time: [u32; 2],
-        file_size_high: u32,
-        file_size_low: u32,
-        reserved0: u32,
-        reserved1: u32,
-        file_name: [u16; 260],
-        // `WIN32_FIND_DATAW.cAlternateFileName` is `WCHAR[14]` (the 8.3 name),
-        // not 260: the API fills exactly this 592-byte struct, so an oversized
-        // tail field would misstate the buffer the calls write into.
-        alternate_file_name: [u16; 14],
-    }
-    const _: () = assert!(std::mem::size_of::<Win32FindDataW>() == 592);
-    extern "system" {
-        fn FindFirstFileExW(
-            file_name: *const u16,
-            info_level_id: u32,
-            find_data: *mut Win32FindDataW,
-            search_op: u32,
-            search_filter: *mut c_void,
-            additional_flags: u32,
-        ) -> *mut c_void;
-        fn FindNextFileW(handle: *mut c_void, find_data: *mut Win32FindDataW) -> i32;
-        fn FindClose(handle: *mut c_void) -> i32;
-    }
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    const ERROR_FILE_NOT_FOUND: i32 = 2;
-
-    // Verbatim (`\\?\`) paths stay verbatim and long paths gain the prefix
-    // (see `windows_verbatim_path`): stripping it for a >`MAX_PATH` directory
-    // would make this pattern unusable. Trailing separators are trimmed
-    // without eating a drive/volume root (`\\?\C:\` must keep its `\`).
-    let verbatim = windows_verbatim_path(&canon_dir.to_string_lossy());
-    let mut directory = verbatim.as_str();
-    while directory.len() > 3 && directory.ends_with(['\\', '/']) {
-        directory = &directory[..directory.len() - 1];
-    }
-    let pattern = format!("{directory}\\*");
-    let wide: Vec<u16> = std::ffi::OsStr::new(&pattern)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut data = Win32FindDataW {
-        file_attributes: 0,
-        creation_time: [0; 2],
-        last_access_time: [0; 2],
-        last_write_time: [0; 2],
-        file_size_high: 0,
-        file_size_low: 0,
-        reserved0: 0,
-        reserved1: 0,
-        file_name: [0; 260],
-        alternate_file_name: [0; 14],
-    };
-    // SAFETY: `wide` is a valid NUL-terminated pattern and `data` a valid
-    // out-pointer for both calls; the find handle is closed on every path.
-    unsafe {
-        let find = FindFirstFileExW(
-            wide.as_ptr(),
-            0, // FindExInfoStandard
-            &mut data,
-            0, // FindExSearchNameMatch (1 would be FindExSearchLimitToDirectories)
-            std::ptr::null_mut(),
-            0,
-        );
-        if find.is_null() || find as isize == -1 {
-            let err = std::io::Error::last_os_error();
-            // An empty directory answers ERROR_FILE_NOT_FOUND: a valid,
-            // complete (empty) listing, not an enumeration failure.
-            return (err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)).then_some(Vec::new());
-        }
-        let mut names = Vec::new();
-        let failed = loop {
-            if data.file_attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) == 0
-            {
-                let end = data
-                    .file_name
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(data.file_name.len());
-                let name = String::from_utf16_lossy(&data.file_name[..end]);
-                if name != "." && name != ".." {
-                    names.push(name);
-                }
-            }
-            if FindNextFileW(find, &mut data) == 0 {
-                // ERROR_NO_MORE_FILES ends a complete listing; anything else
-                // truncated it and the partial names must be discarded.
-                break std::io::Error::last_os_error().raw_os_error() != Some(18);
-            }
-        };
-        FindClose(find);
-        (!failed).then_some(names)
-    }
-}
-
 /// Regular-file names inside the directory `handle` was opened on, via
 /// `NtQueryDirectoryFile` (ntdll) *on the held handle* with
 /// `FileDirectoryInformation` (class 1): genuinely handle-relative — no path
 /// is re-resolved at any point, so a component swapped after the handle was
-/// opened/verified cannot redirect the listing. `None` when the NT query is
-/// unavailable or errors (the caller then falls back to the pre/post-verified
-/// `FindFirstFileExW` enumeration, documented there); an empty directory is
-/// `Some(vec![])` (`STATUS_NO_MORE_FILES` with no entries on the first call).
-/// Directories and reparse points are excluded, matching the other listings.
+/// opened/verified cannot redirect the listing. This is the *only* Windows
+/// enumeration (no path-based `FindFirstFileExW` fallback: re-resolving the
+/// path between pre/post identity verifies would still trust a directory
+/// swapped in — and restored — *during* the enumeration). `None` when the NT
+/// query is unavailable or errors; an empty directory is `Some(vec![])`
+/// (`STATUS_NO_MORE_FILES` with no entries on the first call). Directories
+/// and reparse points are excluded, matching the other listings.
 #[cfg(windows)]
 fn enumerate_windows_dir_file_names_nt(handle: &std::fs::File) -> Option<Vec<String>> {
     use std::ffi::c_void;
@@ -1594,26 +1465,22 @@ fn enumerate_windows_dir_file_names_nt(handle: &std::fs::File) -> Option<Vec<Str
 fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
     // No std fd-based listing on Windows, and a plain `read_dir(canon_dir)`
     // between final-path verifies would re-resolve the path while a swap
-    // could redirect it: enumerate through the held handle only. Primary
-    // path: `NtQueryDirectoryFile` on the held handle (genuinely
-    // handle-relative, no path resolution at all). Fallback, only when the
-    // NT query is unavailable/errors: derive the `FindFirstFileExW` pattern
-    // from the held handle's own *raw* final path (verbatim prefix intact,
-    // never the lexical `canon_dir` path) while the handle is held, then
-    // re-verify the held handle (final path + volume/file index from a
-    // fresh no-follow open equals the held handle's). Any identity change
-    // discards the listing outright: no retry by path, which would just
-    // re-resolve (and trust) whatever the swap now points at.
+    // could redirect it: enumerate through the held handle only, via
+    // `NtQueryDirectoryFile` (genuinely handle-relative, no path resolution
+    // at all). There is deliberately no path-based fallback when the NT
+    // query is unavailable: deriving a `FindFirstFileExW` pattern between
+    // the pre/post identity verifies below would still trust a directory
+    // swapped in and restored again *during* the enumeration (both verifies
+    // pass, the names are the attacker's) — discarding the listing (`None`)
+    // is the safe failure. The verifies still run around the NT listing so
+    // a handle whose identity changed at any point is never trusted.
     let expected = normalize_windows_path(&canon_dir.to_string_lossy());
     let raw_final_path = windows_final_path_raw(handle)?;
     if normalize_windows_path(&raw_final_path) != expected {
         return None;
     }
     let handle_index = windows_file_index(handle).ok()?;
-    let names = match enumerate_windows_dir_file_names_nt(handle) {
-        Some(names) => names,
-        None => enumerate_windows_dir_file_names(Path::new(&raw_final_path))?,
-    };
+    let names = enumerate_windows_dir_file_names_nt(handle)?;
     if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
         return None;
     }

@@ -25,6 +25,38 @@ macro_rules! re {
     }};
 }
 
+/// Strips brace-less substatement headers (`else`, `do`, `if (…)` —
+/// including `else if (…)` chains) from the front of `s`, leaving the
+/// substatement itself. Used wherever a statement/declaration is read
+/// after an optional header: without it the header token (`else`,
+/// `if(c)`) masquerades as the statement's first token and typed
+/// analyses (declaration types, target typing) miss the statement.
+pub(crate) fn strip_braceless_prefix(mut s: &str) -> &str {
+    loop {
+        let t = s.trim_start();
+        let word_end = t
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(t.len());
+        let word = &t[..word_end];
+        if matches!(word, "else" | "do") {
+            s = &t[word_end..];
+            continue;
+        }
+        if matches!(word, "if" | "for" | "while" | "switch") {
+            let after = t[word_end..].trim_start();
+            if let Some(rest) = after.strip_prefix('(') {
+                let open = t.len() - rest.len() - 1;
+                if let Some(close) = matching_close_paren(t, open) {
+                    let _ = rest;
+                    s = &t[close + 1..];
+                    continue;
+                }
+            }
+        }
+        return t;
+    }
+}
+
 /// Preamble macros that a shader may legitimately re-define as functions.
 const PREAMBLE_NAMES: &[&str] = &[
     "log10", "saturate", "fmod", "mul", "ddx", "ddy", "atan2", "frac", "lerp",
@@ -122,6 +154,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 .next()
                 .unwrap_or("")
                 .trim()
+                .trim_end_matches(',')
         }
         let record_decl = |decl_types: &mut HashMap<String, &'static str>, ty: &str, name: &str| {
             if !name.is_empty()
@@ -132,10 +165,19 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                 decl_types.insert(name.to_string(), conv_of_type(ty));
             }
         };
-        for line in body.lines() {
-            let code = line.split("//").next().unwrap_or(line);
-            for segment in code.split([';', '{', '}']) {
-                let rest = strip_qualifiers(segment);
+        // Scan the whole (comment-stripped) body segment by segment, not
+        // per line: a grouped declaration split across lines
+        // (`int a,\n b = …;`) is one declarator list, and a brace-less
+        // substatement header (`else int a, b;`, `if (c) int a, b;`) must
+        // not masquerade as the declaration's type token.
+        let joined: String = body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        {
+            for segment in joined.split([';', '{', '}']) {
+                let rest = strip_qualifiers(strip_braceless_prefix(segment));
                 let Some((ty, declarators)) = rest.split_once(char::is_whitespace) else {
                     continue;
                 };
@@ -272,21 +314,47 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         let current_fn_is_bool = fn_stack.last().map(|&(_, b, _)| b);
         let current_fn_ret_conv = fn_stack.last().map(|&(_, _, c)| c).unwrap_or("float");
         let mut l = line.to_string();
-        if let Some(c) =
-            re!(r"^(\s*)float\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;(.*)$").captures(&l.clone())
         {
-            macro_converted.insert(c[2].to_string());
-            // Preserve any trailing text after the first `;` on its own line
-            // (a converted `#define` would otherwise swallow it, and dropping
-            // it lost following statements on a compact line entirely).
-            let define = format!("{}#define {} {}", &c[1], &c[2], &c[3]);
-            let trailing = &c[4];
-            l = if trailing.trim().is_empty() {
-                define
-            } else {
-                format!("{define}\n{trailing}")
-            };
-        } else if let Some(c) =
+            // Unsized-array alias rewrite, mid-line aware (like the const
+            // fix below): the alias may follow a `{`/`;`/`}` boundary or a
+            // brace-less substatement header, and several aliases (or an
+            // alias plus trailing statements) may share one line. Each
+            // conversion emits the prefix on its own segment (a brace-less
+            // header gets an empty-block body so it cannot capture the
+            // following statement once the declaration is gone), the
+            // `#define` on its own line, and the remainder is re-scanned —
+            // trailing text after the first `;` is preserved, never
+            // dropped or swallowed by the define.
+            let mut pieces: Vec<String> = Vec::new();
+            let mut rest = l.clone();
+            loop {
+                let Some(c) = re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b)??\s*)float\s+(\w+)\s*\[\s*\]\s*=\s*(\w+)\s*;(.*)$")
+                    .captures(&rest)
+                else {
+                    pieces.push(rest);
+                    break;
+                };
+                macro_converted.insert(c[2].to_string());
+                let prefix = c[1].trim_end();
+                if !prefix.trim().is_empty() {
+                    // A prefix ending in `;`/`{`/`}` is a complete segment;
+                    // anything else (a brace-less header ending in `)` or
+                    // `else`/`do`) needs a body statement of its own.
+                    if prefix.ends_with([';', '{', '}']) {
+                        pieces.push(prefix.to_string());
+                    } else {
+                        pieces.push(format!("{prefix} {{}}"));
+                    }
+                }
+                pieces.push(format!("#define {} {}", &c[2], &c[3]));
+                rest = c[4].to_string();
+                if rest.trim().is_empty() {
+                    break;
+                }
+            }
+            l = pieces.join("\n");
+        }
+        if let Some(c) =
             re!(r"^(\s*#\s*define\s+\w+\s+[-+]?[0-9.]+f?)\s*;(.*)$").captures(&l.clone())
         {
             l = format!("{}{}", &c[1], &c[2]);
@@ -306,7 +374,10 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             let mut last = 0usize;
             for m in re!(r"\bmain\b").find_iter(&l) {
                 renamed.push_str(&l[last..m.start()]);
-                if Some(m.range()) == sig_main {
+                // A member named `main` (`obj.main`) is not the local
+                // variable: renaming it would corrupt the member access.
+                let member_main = l[..m.start()].trim_end().ends_with('.');
+                if Some(m.range()) == sig_main || member_main {
                     renamed.push_str("main");
                 } else {
                     renamed.push_str("tp_main_var");
@@ -1032,16 +1103,19 @@ fn bool_rvalue_conversion(
                     .map(|x| x + 1)
                     .unwrap_or(0);
                 let stmt_prefix = &code[stmt_start..op_start];
-                let mut toks: Vec<&str> = stmt_prefix.split_whitespace().collect();
-                while toks.first().is_some_and(|t| matches!(*t, "else" | "do")) {
-                    toks.remove(0);
-                }
-                let type_tok = if toks.first() == Some(&"const") {
-                    toks.get(1).copied()
-                } else {
-                    toks.first().copied()
-                };
-                let declaration = toks.len() >= 2 && type_tok.is_some_and(|t| is_decl_type(t));
+                // Brace-less headers and precision/const qualifiers are
+                // not the type: `else int x = …`, `if (c) uint y = …` and
+                // `highp int z = …` are int/uint declarations and must
+                // target-type through `int(…)`/`uint(…)`, not `float(…)`.
+                let stripped = strip_braceless_prefix(stmt_prefix);
+                let toks: Vec<&str> = stripped.split_whitespace().collect();
+                let type_idx = toks
+                    .iter()
+                    .position(|t| !matches!(*t, "const" | "highp" | "mediump" | "lowp"))
+                    .unwrap_or(toks.len());
+                let type_tok = toks.get(type_idx).copied();
+                let declaration =
+                    toks.len() - type_idx >= 2 && type_tok.is_some_and(|t| is_decl_type(t));
                 let (bool_target, conv) = if declaration {
                     (
                         type_tok.is_some_and(|t| is_bool_type(t)),
@@ -1065,23 +1139,7 @@ fn bool_rvalue_conversion(
                         }
                         seg = seg[cut..].trim_start();
                     }
-                    loop {
-                        let t = seg.trim_start();
-                        if let Some(rest) = t.strip_prefix("else") {
-                            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                                seg = rest.trim_start();
-                                continue;
-                            }
-                        }
-                        if let Some(rest) = t.strip_prefix("do") {
-                            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                                seg = rest.trim_start();
-                                continue;
-                            }
-                        }
-                        seg = t;
-                        break;
-                    }
+                    seg = strip_braceless_prefix(seg);
                     let base: String = seg
                         .chars()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -1919,12 +1977,17 @@ fn negate_non_bool(
             let trimmed = stmt_prefix.trim();
             if let Some(eq) = eq_at.filter(|&eq| direct(eq + 1)) {
                 let lhs = stmt_prefix[..eq].trim();
-                let tokens: Vec<&str> = lhs.split_whitespace().collect();
-                let type_tok = if tokens.first() == Some(&"const") {
-                    tokens.get(1)
-                } else {
-                    tokens.first()
-                };
+                // Brace-less headers (`if (c) int x = !h`, `else uint y =
+                // !h`) and precision/`const` qualifiers are not the type:
+                // skip them all so an int/uint declaration target-types
+                // the negation as `int(!bool(…))`/`uint(!bool(…))`.
+                let lhs_stripped = strip_braceless_prefix(lhs);
+                let tokens: Vec<&str> = lhs_stripped.split_whitespace().collect();
+                let type_idx = tokens
+                    .iter()
+                    .position(|t| !matches!(*t, "const" | "highp" | "mediump" | "lowp"))
+                    .unwrap_or(tokens.len());
+                let type_tok = tokens.get(type_idx).copied();
                 let is_decl_type = |t: &str| {
                     matches!(
                         t,
@@ -1962,13 +2025,13 @@ fn negate_non_bool(
                             | "mat4"
                     )
                 };
-                if tokens.len() >= 2 && type_tok.is_some_and(|t| is_decl_type(t)) {
+                if tokens.len() - type_idx >= 2 && type_tok.is_some_and(|t| is_decl_type(t)) {
                     // Declaration: `bool b = …` / `const bool b = …` / `float x = …`.
                     // An `int`/`uint` declaration takes `int(!bool(h))` /
                     // `uint(!bool(h))`, not the float form (naga rejects a
                     // float store into an integer target).
                     let is_bool_ty = type_tok == Some(&"bool");
-                    let conv = match type_tok.copied().unwrap_or("float") {
+                    let conv = match type_tok.unwrap_or("float") {
                         t if t == "int" || t.starts_with("ivec") || t.starts_with("int") => "int",
                         t if t == "uint" || t.starts_with("uvec") || t.starts_with("uint") => {
                             "uint"
@@ -1993,7 +2056,7 @@ fn negate_non_bool(
                             }
                         }
                     }
-                    let seg = lhs[seg_start..].trim();
+                    let seg = strip_braceless_prefix(lhs[seg_start..].trim());
                     let base: String = seg
                         .trim_start_matches("const ")
                         .chars()
@@ -3072,6 +3135,20 @@ fn comparison_arithmetic(line: &str) -> String {
         }
         false
     };
+    // `((a && b))`: the logical sits at depth 1 of the outer group, so the
+    // depth-0 check on the raw inner text misses it — unwrap whole-paren
+    // layers (grouping only, never call arguments) before re-testing.
+    let has_logical_unwrapped = |s: &str| -> bool {
+        let mut t = s.trim();
+        loop {
+            if t.starts_with('(') && matching_close_paren(t, 0).is_some_and(|c| c == t.len() - 1) {
+                t = t[1..t.len() - 1].trim();
+                continue;
+            }
+            break;
+        }
+        has_top_level_logical(t)
+    };
     let is_arith = |c: char| matches!(c, '*' | '+' | '-' | '/' | '%');
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len() + 8);
@@ -3122,7 +3199,9 @@ fn comparison_arithmetic(line: &str) -> String {
                         }
                         ternary
                     };
-                    if (has_comparison(inner) || has_top_level_logical(inner))
+                    if (has_comparison(inner)
+                        || has_top_level_logical(inner)
+                        || has_logical_unwrapped(inner))
                         && !inner_depth
                         && (before_op || next.is_some_and(is_arith))
                         && !inner.trim_start().starts_with(&format!("{conv}("))
@@ -3746,5 +3825,59 @@ mod tests {
             "varying vec4 color;\nfloat v;\nvoid main() { if (c) v = texture(t, uv); }\n",
         );
         assert!(out.contains("v = texture(t, uv).x;"), "{out}");
+    }
+
+    #[test]
+    fn round11_alias_midline_braceless_decl_types_and_member_main() {
+        // Alias after a `{` boundary, with trailing statements preserved.
+        let out = fixup_hlsl_source("void main() { float spectrum[] = g_S; float y = 1.0; }\n");
+        assert!(out.contains("#define spectrum g_S"), "{out}");
+        assert!(out.contains("float y = 1.0;"), "{out}");
+        // Two aliases on one line both convert.
+        let out = fixup_hlsl_source("float a[] = g_A; float b[] = g_B;\n");
+        assert!(out.contains("#define a g_A"), "{out}");
+        assert!(out.contains("#define b g_B"), "{out}");
+        // Brace-less alias: the header keeps its own (empty) body.
+        let out = fixup_hlsl_source("void m() { if (c) float s[] = g_S; y = 1.0; }\n");
+        assert!(out.contains("if (c) {}"), "{out}");
+        assert!(out.contains("#define s g_S"), "{out}");
+        assert!(out.contains("y = 1.0;"), "{out}");
+        // Grouped continuators split across lines + brace-less decls carry
+        // their declared int type into bool/negation target typing.
+        let out = fixup_hlsl_source("bool flag;\nint a,\n b;\nb = flag * 2;\n");
+        assert!(out.contains("b = int(flag) * 2;"), "{out}");
+        let out = fixup_hlsl_source("bool flag;\nvoid m() { if (c) int q = flag * 2; }\n");
+        assert!(out.contains("int q = int(flag) * 2;"), "{out}");
+        let out = fixup_hlsl_source("void m() { if (c) int q = !h; }\n");
+        assert!(out.contains("int q = int(!bool(h));"), "{out}");
+        let out = fixup_hlsl_source("void m() { else_dummy = 0; }\nint r = !h;\n");
+        assert!(out.contains("int r = int(!bool(h));"), "{out}");
+        // Double-parenthesised &&-only group is bool-producing.
+        let out = fixup_hlsl_source("x = ((a && b)) * 2.0;\n");
+        assert!(
+            out.contains("float((a && b))") || out.contains("float(a && b)"),
+            "{out}"
+        );
+        // Brace-less const after `else` / `for (…)` headers.
+        let out = fixup_hlsl_source(
+            "uniform float u;\nvoid main() { if (c) x = 1.0; else const float k = u; }\n",
+        );
+        assert!(out.contains("float k = u;"), "{out}");
+        let out = fixup_hlsl_source(
+            "uniform float u;\nvoid main() { for (i = 0; i < 3; i++) const float k = u; }\n",
+        );
+        assert!(out.contains("float k = u;"), "{out}");
+        // Sampled `.x` after `else` too.
+        let out = fixup_hlsl_source(
+            "float v;\nvoid main() { if (c) x = 1.0; else v = texture(t, uv); }\n",
+        );
+        assert!(out.contains("v = texture(t, uv).x;"), "{out}");
+        // Member named `main` is not the renamed local.
+        let out = fixup_hlsl_source(
+            "void main() { vec2 main = uv; float d = obj.main + length(main); }\n",
+        );
+        assert!(out.contains("obj.main"), "{out}");
+        assert!(out.contains("length(tp_main_var)"), "{out}");
+        assert!(out.contains("void main()"), "{out}");
     }
 }

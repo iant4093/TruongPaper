@@ -1149,11 +1149,21 @@ fn sibling_dir(workshop_root: &Path, name: &str) -> PathBuf {
 /// Cleans up after an install that did not finish: a `workshop-backup/<id>` whose item is gone
 /// is moved back (the app stopped mid-swap), any other backup is deleted, and staging folders
 /// no running download owns are deleted. Errors are ignored; the next download tries again.
+///
+/// A backup is *never* restored when the user deleted the item: a
+/// pending-delete tombstone covering the target (`pending_delete_dirs`,
+/// snapshotted by the caller under the DB lock), a library deleting-set
+/// registration, or a completed-delete generation newer than the backup's
+/// marker (see `backup_generation_marker_path`, recorded at swap time)
+/// each mean the folder's absence is the user's delete taking effect, not
+/// a crashed swap — restoring it would resurrect the deleted wallpaper.
+/// Such backups (and their stale siblings) are deleted instead.
 fn recover_install_leftovers<F: Fn(&str) -> bool>(
     workshop_root: &Path,
     is_active: F,
     active_downloads: Option<&Mutex<HashMap<String, Arc<Notify>>>>,
     deleting_folders: Option<&Mutex<HashMap<String, u64>>>,
+    pending_delete_dirs: Option<&[String]>,
 ) {
     // The active set is re-checked under the registry lock immediately before each
     // folder delete/restore (per entry): a snapshot taken once at entry goes stale
@@ -1222,6 +1232,37 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             .filter(|e| e.path().is_dir())
             .collect::<Vec<_>>()
     };
+    // Whether the user deleted `target` since the backup at `backup_path`
+    // was taken aside: in-flight removal, a tombstone, or a completed
+    // delete newer than the backup's generation marker. A markerless
+    // backup (pre-marker legacy) falls back to "any completed delete of
+    // this folder in this process" — generations reset on restart, so a
+    // non-zero generation here can only come from this process, where a
+    // markerless backup can only be one this process's own preserved
+    // sole-copy retry path took over without a marker of its own writing
+    // having been possible then (see `install_staged`).
+    let user_deleted = |target: &Path, backup_path: &Path| -> bool {
+        let target_string = target.to_string_lossy();
+        if crate::commands::library::wallpaper_deleting_contains(&target_string) {
+            return true;
+        }
+        if let Some(pending) = pending_delete_dirs {
+            if crate::commands::library::tombstone_covers(pending, &target_string) {
+                return true;
+            }
+        }
+        match read_backup_completed_generation(backup_path) {
+            Some(generation_at_backup) => {
+                crate::commands::library::wallpaper_completed_delete_changed_since(
+                    &target_string,
+                    generation_at_backup,
+                )
+            }
+            None => {
+                crate::commands::library::wallpaper_completed_delete_generation(&target_string) != 0
+            }
+        }
+    };
     for entry in entries(sibling_dir(workshop_root, "workshop-backup")) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let target = workshop_root.join(entry.file_name());
@@ -1235,7 +1276,21 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         };
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
         if let Some(token) = claim_deleting(&name) {
-            recover(&entry.path());
+            if user_deleted(&target, &entry.path()) {
+                // The user deleted this wallpaper: the backup must not come
+                // back (nor may stale siblings of it), marker included.
+                let _ = std::fs::remove_dir_all(entry.path());
+                remove_backup_generation_marker(&entry.path());
+                cleanup_stale_backup_siblings(&entry.path());
+            } else {
+                recover(&entry.path());
+                if std::fs::symlink_metadata(entry.path()).is_err() {
+                    // Backup consumed (restored or discarded): its marker
+                    // and any stale siblings are superseded too.
+                    remove_backup_generation_marker(&entry.path());
+                    cleanup_stale_backup_siblings(&entry.path());
+                }
+            }
             release_deleting(&name, token);
         }
     }
@@ -1252,31 +1307,299 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     }
 }
 
+/// Sibling marker file recording the *completed-delete generation* of the
+/// install target at the moment its previous copy was moved aside to
+/// `backup` (one decimal line). `recover_install_leftovers` compares it
+/// against the live generation: a delete completing after the swap bumps
+/// the generation, which is how recovery tells "user deleted it" apart
+/// from "app stopped mid-swap" even after the tombstone has been cleared.
+fn backup_generation_marker_path(backup: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.deleted-generation", backup.display()))
+}
+
+fn read_backup_completed_generation(backup: &Path) -> Option<u64> {
+    std::fs::read_to_string(backup_generation_marker_path(backup))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn write_backup_completed_generation(backup: &Path, target: &Path) {
+    let generation =
+        crate::commands::library::wallpaper_completed_delete_generation(&target.to_string_lossy());
+    if let Err(err) = std::fs::write(
+        backup_generation_marker_path(backup),
+        format!("{generation}\n"),
+    ) {
+        tracing::warn!(
+            "could not record the completed-delete generation for backup {}: {err}",
+            backup.display()
+        );
+    }
+}
+
+fn remove_backup_generation_marker(backup: &Path) {
+    let _ = std::fs::remove_file(backup_generation_marker_path(backup));
+}
+
+/// Moves a stale sibling's generation marker back to `backup`'s marker
+/// name (after the stale folder itself was renamed back there).
+fn restore_stale_backup_marker(stale: &Path, backup: &Path) {
+    let stale_marker = backup_generation_marker_path(stale);
+    if std::fs::symlink_metadata(&stale_marker).is_ok() {
+        let _ = std::fs::rename(&stale_marker, backup_generation_marker_path(backup));
+    }
+}
+
+fn remove_stale_backup_marker(stale: &Path) {
+    let _ = std::fs::remove_file(backup_generation_marker_path(stale));
+}
+
+/// Unique sibling path a pre-existing backup is preserved at while a swap
+/// that needs the `backup` path itself is attempted (see [`install_staged`]).
+fn stale_backup_path(backup: &Path) -> PathBuf {
+    static STALE_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = backup
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stale_name = format!(
+        ".{name}.stale-{}-{}",
+        std::process::id(),
+        STALE_COUNTER.fetch_add(1, Ordering::SeqCst)
+    );
+    match backup.parent() {
+        Some(parent) => parent.join(stale_name),
+        None => PathBuf::from(stale_name),
+    }
+}
+
+fn stale_backup_prefix(backup: &Path) -> String {
+    let name = backup
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!(".{name}.stale-")
+}
+
+/// All preserved-stale siblings of `backup` (see [`stale_backup_path`]),
+/// sorted for determinism.
+fn stale_backup_siblings(backup: &Path) -> Vec<PathBuf> {
+    let Some(parent) = backup.parent() else {
+        return Vec::new();
+    };
+    let prefix = stale_backup_prefix(backup);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut siblings: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .collect();
+    siblings.sort();
+    siblings
+}
+
+fn cleanup_stale_backup_siblings(backup: &Path) {
+    for sibling in stale_backup_siblings(backup) {
+        // Siblings are preserved folders; their generation-marker files
+        // share the prefix and are removed as plain files.
+        let _ = std::fs::remove_dir_all(&sibling);
+        let _ = std::fs::remove_file(sibling);
+    }
+}
+
+/// Puts one preserved stale sibling back at `backup` (which must currently
+/// be free) and drops any others: used after a verified restore, where the
+/// stale copy is again the backup of record for the restored target.
+fn restore_first_stale_sibling(backup: &Path) {
+    let mut siblings = stale_backup_siblings(backup).into_iter();
+    if let Some(first) = siblings.next() {
+        match std::fs::rename(&first, backup) {
+            Ok(()) => restore_stale_backup_marker(&first, backup),
+            Err(err) => {
+                tracing::warn!(
+                    "could not restore the preserved backup {} to {}: {err}",
+                    first.display(),
+                    backup.display()
+                );
+            }
+        }
+    }
+    for sibling in siblings {
+        let _ = std::fs::remove_dir_all(&sibling);
+        let _ = std::fs::remove_file(sibling);
+    }
+}
+
 /// Replaces `target` with the finished `staged` folder. The old `target` is kept in
 /// `backup` across the swap (restored in place if the swap rename itself fails) and
 /// deliberately *not* deleted here: the caller deletes it only after its
 /// scan/commit succeeds, and restores it on rollback (cancelled/refused commit), so a
 /// commit failure after the swap cannot strand the item with no previous copy. A
 /// crash in between leaves the backup for `recover_install_leftovers`.
+///
+/// Backup deletion ordering: a pre-existing `backup` folder is never
+/// deleted before the swap succeeds. When the target also exists, the
+/// pre-existing backup is first preserved at a unique stale sibling (and
+/// put back if the swap fails and the restore verifies), so the sole older
+/// copy survives every failure path; it is deleted only once the new copy
+/// is in place. When only the backup exists (an earlier attempt already
+/// moved the old copy aside but its restore rename failed, or a crash
+/// landed mid-swap), that backup *is* the previous copy: the staged folder
+/// is swapped in beside it without touching it, and a failed swap tries to
+/// restore it — with the restore result checked (propagated/logged, backup
+/// preserved) so the caller's retry re-enters this same sole-copy state
+/// instead of deleting the only copy of the previous install.
 fn install_staged(staged: &Path, target: &Path, backup: &Path) -> std::io::Result<()> {
     if let Some(parent) = target.parent().filter(|p| !p.exists()) {
         std::fs::create_dir_all(parent)?;
     }
-    let _ = std::fs::remove_dir_all(backup);
     let had_old = target.exists();
+    let backup_exists = std::fs::symlink_metadata(backup).is_ok();
+
+    if backup_exists && !had_old {
+        // Sole-copy state: the previous copy is already aside at `backup`.
+        // Never delete it here; swap the staged copy in beside it.
+        if read_backup_completed_generation(backup).is_none() {
+            write_backup_completed_generation(backup, target);
+        }
+        return match std::fs::rename(staged, target) {
+            Ok(()) => {
+                // Swap verified: older preserved siblings are superseded
+                // (the aside backup itself stays for the caller's commit).
+                cleanup_stale_backup_siblings(backup);
+                Ok(())
+            }
+            Err(err) => {
+                match std::fs::rename(backup, target) {
+                    Ok(()) => {
+                        // Restore verified: target holds the previous copy
+                        // again, so this backup (and its marker) are done.
+                        remove_backup_generation_marker(backup);
+                        restore_first_stale_sibling(backup);
+                    }
+                    Err(restore_err) => {
+                        // Preserve the sole copy for the caller's retry:
+                        // the next attempt re-enters this branch.
+                        tracing::warn!(
+                            "install swap for {} failed ({err}) and restoring the \
+                             previous copy {} also failed ({restore_err}); \
+                             preserving the backup for retry",
+                            target.display(),
+                            backup.display()
+                        );
+                    }
+                }
+                Err(err)
+            }
+        };
+    }
+
+    // Preserve a pre-existing backup at a stale sibling rather than
+    // deleting it before the swap: it may be the sole older copy. Its
+    // generation marker moves with it (to the stale path's marker name),
+    // so putting the stale copy back on a failure path also puts its
+    // marker back; the new backup writes its own marker below.
+    let stale_backup = if backup_exists {
+        let stale = stale_backup_path(backup);
+        std::fs::rename(backup, &stale)?;
+        let marker = backup_generation_marker_path(backup);
+        if std::fs::symlink_metadata(&marker).is_ok() {
+            let stale_marker = backup_generation_marker_path(&stale);
+            let _ = std::fs::rename(&marker, &stale_marker);
+        }
+        Some(stale)
+    } else {
+        None
+    };
+    if stale_backup.is_none() {
+        // A stray marker from a previous backup at this path: the new
+        // backup writes its own below. (A marker file is not a copy.)
+        remove_backup_generation_marker(backup);
+    }
+
     if had_old {
         if let Some(parent) = backup.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::rename(target, backup)?;
-    }
-    if let Err(err) = std::fs::rename(staged, target) {
-        if had_old {
-            let _ = std::fs::rename(backup, target);
+        if let Err(err) = std::fs::rename(target, backup) {
+            if let Some(stale) = &stale_backup {
+                if let Err(restore_err) = std::fs::rename(stale, backup) {
+                    tracing::warn!(
+                        "could not move the preserved backup {} back to {}: {restore_err}",
+                        stale.display(),
+                        backup.display()
+                    );
+                } else {
+                    restore_stale_backup_marker(stale, backup);
+                }
+            }
+            return Err(err);
         }
-        return Err(err);
+        write_backup_completed_generation(backup, target);
     }
-    Ok(())
+    match std::fs::rename(staged, target) {
+        Ok(()) => {
+            // Swap verified: only now may the preserved older backup go.
+            if let Some(stale) = &stale_backup {
+                let _ = std::fs::remove_dir_all(stale);
+                remove_stale_backup_marker(stale);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if had_old {
+                match std::fs::rename(backup, target) {
+                    Ok(()) => {
+                        // Restore verified: the previous copy is back at
+                        // `target`; put the preserved older backup back at
+                        // `backup` instead of deleting it.
+                        remove_backup_generation_marker(backup);
+                        if let Some(stale) = &stale_backup {
+                            if let Err(restore_err) = std::fs::rename(stale, backup) {
+                                tracing::warn!(
+                                    "could not restore the preserved backup {} to {}: {restore_err}",
+                                    stale.display(),
+                                    backup.display()
+                                );
+                            } else {
+                                restore_stale_backup_marker(stale, backup);
+                            }
+                        }
+                    }
+                    Err(restore_err) => {
+                        // Check-and-preserve: leave the sole backup (and any
+                        // stale sibling) in place for the caller's retry,
+                        // which re-enters the sole-copy branch above.
+                        tracing::warn!(
+                            "install swap for {} failed ({err}) and restoring the \
+                             previous copy {} also failed ({restore_err}); \
+                             preserving the backup for retry",
+                            target.display(),
+                            backup.display()
+                        );
+                    }
+                }
+            } else if let Some(stale) = &stale_backup {
+                // Unreachable today (a pre-existing backup with no old
+                // target takes the sole-copy branch above), but never
+                // strand the preserved copy if that changes.
+                if let Err(restore_err) = std::fs::rename(stale, backup) {
+                    tracing::warn!(
+                        "could not restore the preserved backup {} to {}: {restore_err}",
+                        stale.display(),
+                        backup.display()
+                    );
+                } else {
+                    restore_stale_backup_marker(stale, backup);
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Undoes a completed [`install_staged`] swap whose commit was cancelled,
@@ -1287,12 +1610,18 @@ fn rollback_installed_target(target: &Path, backup: &Path) {
     let had_backup = std::fs::symlink_metadata(backup).is_ok();
     let _ = std::fs::remove_dir_all(target);
     if had_backup {
-        if let Err(err) = std::fs::rename(backup, target) {
-            tracing::warn!(
-                "could not restore the previous copy {} to {}: {err}",
-                backup.display(),
-                target.display()
-            );
+        match std::fs::rename(backup, target) {
+            Ok(()) => {
+                remove_backup_generation_marker(backup);
+                cleanup_stale_backup_siblings(backup);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "could not restore the previous copy {} to {}: {err}",
+                    backup.display(),
+                    target.display()
+                );
+            }
         }
     }
 }
@@ -1530,12 +1859,22 @@ pub async fn steam_download_workshop_item(
     // after this call must not have its staging/backup deleted from under it.
     let root = state.workshop_dir();
     let session = Arc::clone(&state.steam);
+    // Pending-delete snapshot for recovery's never-restore-a-user-delete
+    // check (see `recover_install_leftovers`): taken under the DB lock
+    // here, before the blocking pass; the deleting-set and
+    // completed-generation checks inside the pass freshness-cover deletes
+    // registering/completing after this snapshot.
+    let pending_snapshot = {
+        let conn = state.db.lock();
+        db::pending_delete_dirs(&conn).unwrap_or_default()
+    };
     let _ = tokio::task::spawn_blocking(move || {
         recover_install_leftovers(
             &root,
             |name| session.downloads.lock().contains_key(name),
             Some(&session.downloads),
             Some(&session.deleting_folders),
+            Some(&pending_snapshot),
         )
     })
     .await;
@@ -1652,7 +1991,7 @@ pub async fn steam_download_workshop_item(
                 return Err(DOWNLOAD_CANCELLED.to_string());
             }
             if crate::commands::library::wallpaper_deleting_contains(&target.to_string_lossy())
-                || crate::commands::library::wallpaper_delete_changed_since(
+                || crate::commands::library::wallpaper_completed_delete_changed_since(
                     &target.to_string_lossy(),
                     generation_snapshot,
                 )
@@ -1678,8 +2017,22 @@ pub async fn steam_download_workshop_item(
             .map_err(|e| e.to_string())?;
             Ok(swapped)
         })
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+        // Join error (the blocking install closure panicked): abort the
+        // cancel watcher (it would otherwise leak pending on the download's
+        // `Notify` forever) and put the released monitors back on the
+        // previous wallpaper before propagating — the early `?` this
+        // replaces skipped both, stranding the watcher task and leaving
+        // monitors switched to photos.
+        let installed: Result<bool, String> = match installed {
+            Ok(installed) => installed,
+            Err(join_err) => {
+                cancel_watcher.abort();
+                crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                    .await;
+                return Err(join_err.to_string());
+            }
+        };
         // Undo a completed swap whenever cancellation is observed at any post-install
         // checkpoint (after the join, after the tombstone clear, after the sync):
         // leaving the new folder (and, after sync, its library row) behind would make a
@@ -1721,7 +2074,7 @@ pub async fn steam_download_workshop_item(
                 if installed.is_ok()
                     && (crate::commands::library::wallpaper_deleting_contains(
                         &out_dir.to_string_lossy(),
-                    ) || crate::commands::library::wallpaper_delete_changed_since(
+                    ) || crate::commands::library::wallpaper_completed_delete_changed_since(
                         &out_dir.to_string_lossy(),
                         import_generation,
                     ))
@@ -1757,6 +2110,8 @@ pub async fn steam_download_workshop_item(
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = std::fs::remove_dir_all(&rollback_dir);
                 let _ = std::fs::remove_dir_all(&rollback_backup);
+                remove_backup_generation_marker(&rollback_backup);
+                cleanup_stale_backup_siblings(&rollback_backup);
             })
             .await;
             crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
@@ -1787,16 +2142,28 @@ pub async fn steam_download_workshop_item(
                 .await;
             return Err(DOWNLOAD_CANCELLED.to_string());
         }
-        crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing).await;
+        // Reapply only now that the commit outcome is known — never before
+        // it: reapplying earlier showed the just-swapped folder on the
+        // released monitors even when the commit then failed and the swap
+        // was rolled back underneath them. On failure the rollback runs
+        // first and the monitors are restored onto the previous copy.
         cancel_watcher.abort();
         let was_swapped = matches!(installed, Ok(true));
-        installed?;
+        if let Err(err) = installed {
+            // The swap never committed (`install_staged` restores the
+            // previous copy on failure), so the folder on disk is the old
+            // one: put the released monitors back on it, then propagate.
+            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                .await;
+            return Err(err);
+        }
         let items = match items {
             Ok(items) => items,
             Err(err) => {
                 // The scan/commit/listing failed after the swap: restore the
                 // previous copy from the backup kept by `install_staged`
-                // instead of stranding the uncommitted new folder.
+                // instead of stranding the uncommitted new folder, and only
+                // then reapply (onto the restored previous copy).
                 if was_swapped {
                     let (rollback_dir, rollback_backup) =
                         (out_dir.clone(), backup_dir.clone());
@@ -1805,26 +2172,36 @@ pub async fn steam_download_workshop_item(
                     })
                     .await;
                 }
+                crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                    .await;
                 return Err(err);
             }
         };
         if !items.iter().any(|w| w.wallpaper_id == wallpaper_id) {
             // Not committed (e.g. hidden by a tombstone): restore the
-            // previous copy where there was one, else remove the new folder.
+            // previous copy where there was one, else remove the new folder,
+            // then put the released monitors back on the restored copy.
             let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
             let _ = tokio::task::spawn_blocking(move || {
                 rollback_installed_target(&rollback_dir, &rollback_backup)
             })
             .await;
+            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                .await;
             return Err("Download finished but the item has no readable project.json".to_string());
         }
         // Committed: the backup `install_staged` kept is finally deletable.
         // A failure here only leaves it for `recover_install_leftovers`.
         let committed_backup = backup_dir.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = std::fs::remove_dir_all(committed_backup);
+            let _ = std::fs::remove_dir_all(&committed_backup);
+            remove_backup_generation_marker(&committed_backup);
+            cleanup_stale_backup_siblings(&committed_backup);
         })
         .await;
+        // Commit succeeded: only now do the released monitors go back on
+        // (the new copy of) the wallpaper.
+        crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing).await;
         Ok(wallpaper_id)
     }
     .await;
@@ -1959,6 +2336,15 @@ pub async fn steam_login_credentials(
             .fetch_add(1, Ordering::SeqCst)
             + 1;
         if !signed_in {
+            // Quiesce downloads before forgetting/verifying the token
+            // (mirroring `save_signed_in_account`/`steam_logout`): a running
+            // download sidecar authenticated as this account could rewrite
+            // its remembered token after the forget was verified, silently
+            // turning this password check back into a token check. The
+            // guard is held across the forget+verify and dropped with this
+            // block (before `run_sidecar`); a quiesce timeout propagates
+            // instead of forgetting against still-registered downloads.
+            let _quiesce_guard = state.steam.quiesce_downloads().await?;
             let acc = account.clone();
             let still_present = tokio::task::spawn_blocking(move || {
                 truongpaper_steam::account_store::forget_login_token(&acc);
@@ -2147,7 +2533,11 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     // save can land between this read and the bump/cancel below. A vault *read*
     // failure fails closed here only when no account file names the account
     // either — see the pre-check below.)
-    let mut account = state.steam.account();
+    // Every observed account name is forgotten below: the file account and
+    // (when it differs) the vault/legacy name. They can disagree after an
+    // account switch that landed only in the file, and forgetting only one
+    // would strand the other's DepotDownloader token usable.
+    let mut accounts: Vec<String> = state.steam.account().into_iter().collect();
     // The vault read is pre-checked in ALL cases (also with a file account)
     // to discover a legacy-only account name. With a file account in hand a
     // read *failure* must not abort the sign-out: `VAULT.clear_all` below
@@ -2164,13 +2554,14 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     // vault API returns no partial name on error to forget the
     // DepotDownloader token by — clearing the vault and reporting success
     // would strand that token usable while claiming a sign-out that never
-    // named its account. (A *successful* read with a name sets `account`
-    // above, and the forget/verify below then runs for it as usual.)
+    // named its account. (A *successful* read with a name adds it to
+    // `accounts` above, and the forget/verify below then runs for it too.)
     let mut vault_read_failed = false;
     match VAULT.get(SECRET_STEAM_USERNAME) {
         Ok(Some(name)) if !name.trim().is_empty() => {
-            if account.is_none() {
-                account = Some(name.trim().to_string());
+            let vault_name = name.trim().to_string();
+            if !accounts.contains(&vault_name) {
+                accounts.push(vault_name);
             }
         }
         Ok(_) => {}
@@ -2182,7 +2573,7 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
             );
         }
     }
-    if vault_read_failed && account.is_none() {
+    if vault_read_failed && accounts.is_empty() {
         return Err(
             "Could not read the saved Steam account before signing out; \
              you are still signed in"
@@ -2220,7 +2611,10 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     // removing it, the account stayed usable (any password worked) after signing out.
     // Verify, mirroring the credentials path: if a store still holds the token, fail and
     // leave the account name in place instead of claiming a sign-out that did not happen.
-    if let Some(account) = account {
+    // Every observed name (file account and vault account, when they differ)
+    // is forgotten and verified in turn; a failure for any one aborts the
+    // sign-out with the account file still in place.
+    for account in &accounts {
         for attempt in 0..2 {
             let forget_account = account.clone();
             let (removed, still_present) = tokio::task::spawn_blocking(move || {
@@ -2373,7 +2767,7 @@ mod tests {
         ] {
             std::fs::create_dir_all(base.join(d)).unwrap();
         }
-        recover_install_leftovers(&root, |name| name == "live", None, None);
+        recover_install_leftovers(&root, |name| name == "live", None, None, None);
         assert!(
             root.join("lost").is_dir(),
             "a backup whose item vanished comes back"

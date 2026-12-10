@@ -37,6 +37,87 @@ const KEPT_ORPHAN_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_LOCAL_FAILURES: usize = 12;
 const MAX_REJECTED: usize = 512;
 
+/// Downloads charged against today's budget whose `record_photo_download`
+/// persistence FAILED in this process: `(day, count)`. The in-memory charge
+/// is authoritative for the rest of the day — refill entry points subtract
+/// it from the caller's DB-derived remaining budget, and the next
+/// successful persistence flushes the backlog best-effort — so a transient
+/// DB failure can never silently refund spent download budget.
+static UNPERSISTED_DOWNLOADS: Mutex<(String, u32)> = parking_lot::const_mutex((String::new(), 0));
+
+fn unpersisted_downloads_for(day: &str) -> u32 {
+    let (pending_day, count) = &*UNPERSISTED_DOWNLOADS.lock();
+    if pending_day == day {
+        *count
+    } else {
+        0
+    }
+}
+
+/// The caller's DB-derived remaining budget minus this process's
+/// authoritative unpersisted charges for today.
+fn effective_max_downloads(max_downloads: usize) -> usize {
+    max_downloads.saturating_sub(unpersisted_downloads_for(&local_day()) as usize)
+}
+
+fn note_unpersisted_download(day: &str) {
+    let (pending_day, count) = &mut *UNPERSISTED_DOWNLOADS.lock();
+    if pending_day != day {
+        *pending_day = day.to_string();
+        *count = 0;
+    }
+    *count = count.saturating_add(1);
+}
+
+/// Charges one successful network fetch against the daily budget: persists
+/// via [`record_photo_download`] (one retry), and on persistent failure
+/// records the charge in [`UNPERSISTED_DOWNLOADS`] instead of dropping it.
+/// A later success flushes any unpersisted backlog best-effort.
+fn charge_photo_download(db: &Arc<Mutex<Connection>>) {
+    let day = local_day();
+    let mut last_err: Option<truongpaper_core::CoreError> = None;
+    let mut persisted = false;
+    for _ in 0..2 {
+        match record_photo_download(&db.lock(), &day) {
+            Ok(()) => {
+                persisted = true;
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if !persisted {
+        tracing::warn!("could not count the photo download ({last_err:?}); charging it in-memory");
+        note_unpersisted_download(&day);
+        return;
+    }
+    // Flush charges an earlier failure left unpersisted (best-effort: any
+    // remainder goes back to the in-memory ledger).
+    let pending = {
+        let (pending_day, count) = &mut *UNPERSISTED_DOWNLOADS.lock();
+        if pending_day == &day {
+            let n = *count;
+            *count = 0;
+            n
+        } else {
+            0
+        }
+    };
+    let mut flushed = 0u32;
+    while flushed < pending {
+        match record_photo_download(&db.lock(), &day) {
+            Ok(()) => flushed += 1,
+            Err(err) => {
+                tracing::warn!("could not flush unpersisted photo download charges: {err}");
+                break;
+            }
+        }
+    }
+    for _ in flushed..pending {
+        note_unpersisted_download(&day);
+    }
+}
+
 /// Entries are keyed by data folder and photo id (one data folder per app; tests use many).
 fn rejection_key(app_data_dir: &Path, id: &str) -> String {
     format!("{}|{id}", app_data_dir.display())
@@ -244,7 +325,11 @@ async fn sweep_kept_files(
                             .is_some_and(|req| row.orientation != req)
                         || (!filter.album_slugs.is_empty()
                             && !valid_slugs.iter().any(|s| s == &row.album_slug));
-                    if filtered_out {
+                    if currently_displayed_ids.contains(id) {
+                        // Displayed guard (mirrors the no-row arm below): a
+                        // currently-displayed photo's kept copies are never
+                        // swept, however aged or filtered-out its row is.
+                    } else if filtered_out {
                         delete.insert(id.clone());
                     } else if !row.file_present || aged_out {
                         // Evicted rows (`file_present = 0`) and aged kept
@@ -551,6 +636,12 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     sweep_stale_parts(&photos_dir).await;
     sweep_kept_files(&photos_dir, db, filter, currently_displayed_ids).await;
 
+    // Effective fresh-download budget for THIS deck loop: the caller's
+    // DB-derived remaining budget minus authoritative in-memory charges
+    // whose persistence failed earlier today. (The random-path fallback
+    // below receives the caller's original budget and applies the same
+    // reduction itself, so it is not subtracted twice.)
+    let budget = effective_max_downloads(max_downloads);
     let deck_key = filter.deck_key();
     let (deck_count, needs_refresh) = {
         let conn = db.lock();
@@ -660,6 +751,7 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 
         let mut progressed = false;
         let mut all_ready = true;
+        let mut hit_daily_limit = false;
         for cand in &candidates {
             if cand.already_on_disk {
                 // No download needed, but the cached row's album/featured metadata must
@@ -674,18 +766,13 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 )?;
                 continue;
             }
-            if downloads >= max_downloads {
-                let unused = unused_count(db, filter)?;
-                return Ok(if did_reset {
-                    RefillOutcome::FilterExhaustedAndReset {
-                        unused_count: unused,
-                    }
-                } else {
-                    RefillOutcome::DailyLimitReached {
-                        unused_count: unused,
-                    }
-                });
-            }
+            // No daily-budget gate here: kept/reusable candidates are
+            // checked BEFORE the budget gate inside
+            // `download_and_cache_photo` (a verified kept copy or a usable
+            // final on disk costs no download), and only a FRESH network
+            // fetch is gated by `downloads >= budget` there. Returning on
+            // the budget here would skip free promotions later in the deck
+            // and report the limit even when the queue could still fill.
             if api_rejections >= MAX_API_REJECTIONS {
                 let unused = unused_count(db, filter)?;
                 return Ok(RefillOutcome::RetryCapReached {
@@ -724,6 +811,7 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 max_cache_bytes,
                 currently_displayed_ids,
                 &mut downloads,
+                budget,
             )
             .await?
             {
@@ -756,6 +844,13 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     progressed = true;
                     break;
                 }
+                DownloadStep::BudgetExhausted => {
+                    // Fresh download needed but the daily budget is spent:
+                    // record it and keep scanning — a later candidate may
+                    // still be reusable/kept at zero download cost.
+                    hit_daily_limit = true;
+                    all_ready = false;
+                }
                 DownloadStep::LocalFailure => {
                     // Local promotion/filesystem failure for this candidate only:
                     // skip it for the rest of this refill and try the next deck
@@ -785,6 +880,20 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 }
             } else {
                 RefillOutcome::TargetReached {
+                    unused_count: unused,
+                }
+            });
+        }
+        if hit_daily_limit && !progressed {
+            // Nothing could be promoted for free and every fresh fetch is
+            // over budget: report the limit (not the generic retry cap).
+            let unused = unused_count(db, filter)?;
+            return Ok(if did_reset {
+                RefillOutcome::FilterExhaustedAndReset {
+                    unused_count: unused,
+                }
+            } else {
+                RefillOutcome::DailyLimitReached {
                     unused_count: unused,
                 }
             });
@@ -933,6 +1042,11 @@ enum DownloadStep {
     /// skipped for this refill instead of aborting the whole refill, and the secured
     /// copy (if any) stays on disk for a later attempt.
     LocalFailure,
+    /// A fresh network fetch would be needed but the daily download budget
+    /// is spent (`downloads >= max_downloads` at the fetch gate). Kept /
+    /// reusable candidates never reach this (they cost no download and are
+    /// resolved before the gate).
+    BudgetExhausted,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -946,6 +1060,7 @@ async fn download_and_cache_photo<T: PhotoTransport>(
     max_cache_bytes: u64,
     currently_displayed_ids: &[String],
     downloads: &mut usize,
+    max_downloads: usize,
 ) -> PhotoApiResult<DownloadStep> {
     let rel_path = format!("wallpapers/photos/{}.jpg", meta.id);
     let final_path = app_data_dir.join(&rel_path);
@@ -1096,6 +1211,12 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         }
     }
     if !reusable && !reused_kept && !skip_rename {
+        // Daily-budget gate, AFTER the kept/reusable checks above: only a
+        // fresh network fetch is gated, so a spent budget never blocks a
+        // free kept-copy promotion or a usable final already on disk.
+        if *downloads >= max_downloads {
+            return Ok(DownloadStep::BudgetExhausted);
+        }
         // Take the token right before the request.
         if !limiter.try_acquire() {
             return Ok(DownloadStep::RateLimited);
@@ -1113,9 +1234,7 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                 // is counted exactly once across attempts — never double-
                 // charged on reuse, never free on an insert failure.
                 *downloads += 1;
-                if let Err(err) = record_photo_download(&db.lock(), &local_day()) {
-                    tracing::warn!("could not count the photo download: {err}");
-                }
+                charge_photo_download(db);
                 bytes
             }
             Err(e) if e.is_throttle() => {
@@ -1358,6 +1477,9 @@ async fn refill_queue_limited<T: PhotoTransport>(
     if filter.matches_nothing() {
         return Ok(RefillOutcome::SmallPoolFullyQueued { unused_count: 0 });
     }
+    // In-memory charges whose persistence failed earlier today are
+    // authoritative: spend the caller's DB-derived budget only after them.
+    let max_downloads = effective_max_downloads(max_downloads);
     let slugs: Vec<String> = filter
         .album_slugs
         .iter()
@@ -1525,6 +1647,7 @@ async fn refill_queue_limited<T: PhotoTransport>(
             max_cache_bytes,
             currently_displayed_ids,
             &mut downloads,
+            max_downloads,
         )
         .await?
         {
@@ -1538,6 +1661,11 @@ async fn refill_queue_limited<T: PhotoTransport>(
                 skipped_ids.insert(meta.id.clone());
                 api_rejections += 1;
                 continue;
+            }
+            DownloadStep::BudgetExhausted => {
+                return Ok(RefillOutcome::DailyLimitReached {
+                    unused_count: unused,
+                });
             }
             DownloadStep::LocalFailure => {
                 // Local promotion/filesystem failure for this candidate only: skip
@@ -1779,6 +1907,7 @@ mod tests {
             1 << 30,
             &[],
             &mut downloads,
+            usize::MAX,
         )
         .await
         .unwrap();

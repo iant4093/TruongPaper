@@ -117,7 +117,12 @@ fn compat_fold(c: char) -> Option<char> {
         0x24B6..=0x24CF => char::from_u32(cp - 0x24B6 + 'a' as u32)?,
         0x24D0..=0x24E9 => char::from_u32(cp - 0x24D0 + 'a' as u32)?,
         0x2460..=0x2468 => char::from_digit(cp - 0x2460 + 1, 10)?,
-        0x24FF => '0',
+        // Parenthesized digits (⑴-⑼) and digit full stops (⒈-⒐).
+        0x2474..=0x247C => char::from_digit(cp - 0x2474 + 1, 10)?,
+        0x2488..=0x2490 => char::from_digit(cp - 0x2488 + 1, 10)?,
+        // Parenthesized latin small letters (⒜-⒵).
+        0x249C..=0x24B5 => char::from_u32(cp - 0x249C + 'a' as u32)?,
+        0x24EA | 0x24FF => '0',
         _ => match c {
             '\u{1D2C}' => 'a',
             '\u{1D2E}' => 'b',
@@ -176,13 +181,34 @@ fn compat_fold(c: char) -> Option<char> {
             '\u{02E1}' => 'l',
             '\u{02E2}' => 's',
             '\u{02E3}' => 'x',
+            '\u{1DBB}' => 'z',
+            // Feminine/masculine ordinal indicators (ª/º).
+            '\u{00AA}' => 'a',
+            '\u{00BA}' => 'o',
+            // Single-letter roman numerals (upper + small): the only
+            // roman forms with a one-letter compatibility decomposition
+            // (multi-letter forms like Ⅻ cannot fold to one char).
+            '\u{2160}' | '\u{2170}' => 'i',
+            '\u{2164}' | '\u{2174}' => 'v',
+            '\u{2169}' | '\u{2179}' => 'x',
+            '\u{216C}' | '\u{217C}' => 'l',
+            '\u{216D}' | '\u{217D}' => 'c',
+            '\u{216E}' | '\u{217E}' => 'd',
+            '\u{216F}' | '\u{217F}' => 'm',
             _ => return None,
         },
     };
     Some(folded)
 }
 
-fn fold_case(s: &str) -> String {
+/// Unicode case-fold for reserved-name matching (see the `compat_fold`
+/// note above): full lowercase plus the folds `to_lowercase` misses
+/// (ſ→s, K→k, ı→i, İ→i incl. the decomposed sequence, fullwidth ASCII,
+/// super/subscript digits, dot-like full stops, small presentation
+/// forms, Zs spaces, and one-char compatibility letters/digits).
+/// Public so other crates (the renderer's reserved-name predicate) can
+/// share exactly this fold instead of drifting.
+pub fn fold_case(s: &str) -> String {
     // Decomposed dotted capital I (`i` + U+0307 combining dot above, the
     // canonical decomposition of `İ`) folds to plain `i` before the
     // per-char mapping, which cannot see the sequence.
@@ -252,7 +278,12 @@ fn fold_case(s: &str) -> String {
 /// mapped back to ASCII) folded to ASCII. Windows does not fold them, but other
 /// layers/consumers might, so `COM²`, `COM₁`, or `ＣＯＭ１` must not slip past
 /// the reserved-stem rejection only to be treated as COM1/COM2 elsewhere.
-fn fold_dos_char(c: char) -> char {
+/// Per-char DOS fold (see the note above): superscript/subscript and
+/// fullwidth alphanumerics, dot-like full stops, small presentation
+/// forms, dotted/dotless I, Kelvin sign, Zs spaces, and one-char
+/// compatibility letters/digits fold to their ASCII forms. Public for
+/// the same sharing reason as [`fold_case`].
+pub fn fold_dos_char(c: char) -> char {
     match c {
         '\u{2070}' => '0',
         '\u{00b9}' => '1',
@@ -1147,6 +1178,17 @@ mod tests {
         assert_eq!(vfs.read_bytes("__VIDE~2.HTM").unwrap(), builtin);
         assert_eq!(vfs.read_bytes("__video_hoſt__.html").unwrap(), builtin);
         assert_eq!(vfs.read_bytes("__vıdeo_host__.html").unwrap(), builtin);
+        // Decomposed dotted I (i + U+0307) folds to plain i in the reserved fold.
+        assert_eq!(
+            vfs.read_bytes("__vi\u{0307}deo_host__.html").unwrap(),
+            builtin
+        );
+        // Roman-numeral / parenthesized-digit / ordinal compatibility folds.
+        assert_eq!(fold_dos_char('\u{216D}'), 'c');
+        assert_eq!(fold_dos_char('\u{2474}'), '1');
+        assert_eq!(fold_dos_char('\u{2488}'), '1');
+        assert_eq!(fold_dos_char('\u{00AA}'), 'a');
+        assert_eq!(fold_dos_char('\u{1DBB}'), 'z');
         // DOS stem forms: trailing space before the dot, console devices, and
         // superscript/subscript/fullwidth-folded device numbers are all reserved.
         for p in [
@@ -1156,6 +1198,9 @@ mod tests {
             "COM².txt",
             "COM₁.txt",
             "ＣＯＭ１.txt",
+            "ⅭOM1.txt",
+            "COM⑴.txt",
+            "COM⒈.txt",
             "con,",
         ] {
             assert!(

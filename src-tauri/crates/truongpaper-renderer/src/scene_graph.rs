@@ -2428,6 +2428,7 @@ impl SceneGraph {
             model_inverse: finite_inverse(&model),
             view_projection,
             view,
+            capture: base.capture,
         }
     }
 

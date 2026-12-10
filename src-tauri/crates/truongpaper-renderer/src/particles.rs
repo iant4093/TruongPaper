@@ -806,7 +806,14 @@ impl ParticleSystemInstance {
                 deaths.push(if worldspace {
                     p.position
                 } else {
-                    anchor + p.position
+                    // Anchor + position in f64, clamped (like the spawn
+                    // anchor above): the f32 add overflowed to infinity for
+                    // huge finite anchor/position pairs.
+                    Vec3::new(
+                        clamp_f64_to_f32(anchor.x as f64 + p.position.x as f64),
+                        clamp_f64_to_f32(anchor.y as f64 + p.position.y as f64),
+                        clamp_f64_to_f32(anchor.z as f64 + p.position.z as f64),
+                    )
                 });
                 return false;
             }
@@ -1387,17 +1394,15 @@ impl Operator {
                 // poisoned the velocity), and `q + t` in f32 lost the small
                 // time term entirely beside a huge clamped q.
                 let t = phase as f64 + wrap_turbulence_time(time_scale, time) as f64;
-                // q in f64, clamped: `position * scale` in f32 overflowed to
-                // infinity for huge scales/positions, and sin(inf) = NaN poisoned
-                // the velocity permanently.
-                let qx = clamp_f64_to_f32(p.position.x as f64 * scale as f64 * 2.0);
-                let qy = clamp_f64_to_f32(p.position.y as f64 * scale as f64 * 2.0);
-                let nx = ((qy as f64 + t + p.noise_seed as f64).sin()
-                    + (qx as f64 * 0.7 - t).cos())
-                    * 0.5;
-                let ny = ((qx as f64 + t * 1.3 + p.noise_seed as f64).cos()
-                    - (qy as f64 * 0.7 + t).sin())
-                    * 0.5;
+                // q in f64 (not clamped through f32): `position * scale` in
+                // f32 overflowed to infinity for huge scales/positions, and
+                // sin(inf) = NaN poisoned the velocity permanently. Keeping
+                // q in f64 also preserves the `+ t` terms beside large q
+                // values that an f32 saturation would have flattened.
+                let qx = p.position.x as f64 * scale as f64 * 2.0;
+                let qy = p.position.y as f64 * scale as f64 * 2.0;
+                let nx = ((qy + t + p.noise_seed as f64).sin() + (qx * 0.7 - t).cos()) * 0.5;
+                let ny = ((qx + t * 1.3 + p.noise_seed as f64).cos() - (qy * 0.7 + t).sin()) * 0.5;
                 let (nx, ny) = (nx as f32, ny as f32);
                 let dir = Vec3::new(nx, ny, 0.0).normalize_or_zero();
                 // Accumulate in f64 clamped: dir*speed*dt in f32 overflowed the
@@ -1450,12 +1455,26 @@ impl Operator {
                 let t = ((dist - inner as f64) / (outer as f64 - inner as f64).max(0.001))
                     .clamp(0.0, 1.0) as f32;
                 let speed = lerp(speed_inner, speed_outer, t);
-                let unit = Vec3::new(
-                    (r64[0] / dist) as f32,
-                    (r64[1] / dist) as f32,
-                    (r64[2] / dist) as f32,
-                );
-                let tangent = axis.cross(unit).normalize_or_zero();
+                // Tangent in f64: cross + normalise without the f32 casts
+                // (the f32 unit/axis products are bounded, but a degenerate
+                // axis or a near-parallel unit must normalise exactly here
+                // rather than underflow through `normalize_or_zero`).
+                let unit64 = [r64[0] / dist, r64[1] / dist, r64[2] / dist];
+                let cross64 = [
+                    axis.y as f64 * unit64[2] - axis.z as f64 * unit64[1],
+                    axis.z as f64 * unit64[0] - axis.x as f64 * unit64[2],
+                    axis.x as f64 * unit64[1] - axis.y as f64 * unit64[0],
+                ];
+                let clen = (cross64[0].powi(2) + cross64[1].powi(2) + cross64[2].powi(2)).sqrt();
+                let tangent = if clen > 0.0 && clen.is_finite() {
+                    Vec3::new(
+                        (cross64[0] / clen) as f32,
+                        (cross64[1] / clen) as f32,
+                        (cross64[2] / clen) as f32,
+                    )
+                } else {
+                    Vec3::ZERO
+                };
                 p.velocity = Vec3::new(
                     clamp_f64_to_f32(
                         p.velocity.x as f64 + tangent.x as f64 * speed as f64 * dt as f64,
@@ -1498,9 +1517,16 @@ impl Operator {
 }
 
 pub fn parse_vec3_str(s: &str, default: Vec3) -> Vec3 {
-    let mut it = s
-        .split_whitespace()
-        .filter_map(|p| p.parse::<f32>().ok().filter(|v| v.is_finite()));
+    // Parse in f64 and saturate to the f32 range (like
+    // `parse_vec3_json_saturating`): a huge-but-finite token (`1e300`)
+    // parsed as f32 becomes infinity and was *dropped*, shifting every
+    // later component into the wrong axis.
+    let mut it = s.split_whitespace().filter_map(|p| {
+        p.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(clamp_f64_to_f32)
+    });
     match (it.next(), it.next(), it.next()) {
         (Some(x), Some(y), Some(z)) => Vec3::new(x, y, z),
         (Some(x), Some(y), None) => Vec3::new(x, y, 0.0),
@@ -1720,6 +1746,27 @@ mod override_tests {
     }
 
     #[test]
+    fn death_events_anchor_add_saturates_in_f64() {
+        let mut sys = system();
+        sys.worldspace = false;
+        sys.anchor = Vec3::new(3e38, 0.0, 0.0);
+        sys.particles.clear();
+        let mut p = particle();
+        p.position = Vec3::new(3e38, 0.0, 0.0);
+        p.lifetime = 0.05;
+        sys.particles.push(p);
+        // `step_self` directly: `step` would clear `death_events` in
+        // `step_children` (no child groups consume them in this system).
+        sys.step_self(0.1, Vec3::ZERO);
+        assert_eq!(sys.death_events.len(), 1);
+        assert!(
+            sys.death_events[0].is_finite() && sys.death_events[0].x == f32::MAX,
+            "{:?}",
+            sys.death_events[0]
+        );
+    }
+
+    #[test]
     fn operators_compile_with_wallpaper_engine_defaults() {
         assert_eq!(
             compile(r#"{"name":"alphafade"}"#),
@@ -1890,6 +1937,20 @@ mod round13_tests {
         assert_eq!(wrap_turbulence_time(0.0, 5.0), 0.0);
         assert_eq!(wrap_turbulence_time(-1.5, 3.0), -4.5);
         assert_eq!(wrap_turbulence_time(1.0, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn vec3_str_parser_saturates_huge_finite_tokens_without_shifting() {
+        // `1e300` parsed as f32 is infinity and used to be dropped, shifting
+        // `2`/`3` into the x/y axes; it saturates to the f32 max instead.
+        assert_eq!(
+            parse_vec3_str("1e300 2 3", Vec3::ZERO),
+            Vec3::new(f32::MAX, 2.0, 3.0)
+        );
+        assert_eq!(
+            parse_vec3_str("-1e300 2 3", Vec3::ZERO),
+            Vec3::new(f32::MIN, 2.0, 3.0)
+        );
     }
 
     #[test]

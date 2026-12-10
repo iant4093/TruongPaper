@@ -400,18 +400,54 @@ impl Resolver<'_> {
         }
     }
 
+    /// Resolves a *write* target (explicit pass/copy `target`), with the
+    /// read/write asymmetry `target` alone cannot express: a write to
+    /// another layer's composite output (`_rt_imageLayerComposite_<id>_*`
+    /// for a different layer) or to the scene-wide `_rt_FullFrameBuffer`
+    /// must never land there — it would corrupt the other layer's finished
+    /// image (or the shared full-frame copy every later pass samples).
+    /// Reads (`texture()`, copy sources) resolve those names normally.
+    ///
+    /// `Some(Some(id))` = write to `id`; `Some(None)` = ping-pong fallback
+    /// (the caller draws into the other ping-pong buffer and swaps, as for
+    /// an omitted target); `None` = unknown name (caller rolls back).
+    fn target_for_write(
+        &self,
+        name: &str,
+        current: &RenderTargetId,
+    ) -> Option<Option<RenderTargetId>> {
+        let n = name.trim();
+        if n.is_empty() || n.eq_ignore_ascii_case(RT_PREVIOUS) {
+            return Some(Some(current.clone()));
+        }
+        if composite_layer_id(n).is_some() || n == RT_FULL_FRAME_BUFFER {
+            return Some(None);
+        }
+        self.target(n, current).map(Some)
+    }
+
     /// The editor writes a `unique` effect FBO bound in a pass override as
     /// `<fbo>_<layer kind>_<id>` (`_rt_FullCompoBuffer1_fullscreen_90` for motionblur's
     /// persistent accumulation buffer); map it back to the effect's own FBO.
+    ///
+    /// Exact match wins first: a declared FBO literally named
+    /// `<base>_<kind>_<id>` must resolve to itself, never to `<base>`. And
+    /// the mapping only applies when the base FBO actually declares
+    /// `unique` — a non-unique FBO spelled `<base>_<kind>_<id>` is an
+    /// unknown target (or an exact name), not an alias of `<base>`.
     fn unique_fbo_name<'n>(&self, name: &'n str) -> Option<&'n str> {
-        let (rest, id) = name.rsplit_once('_')?;
+        let trimmed = name.trim();
+        if self.fbos.iter().any(|f| f.name.trim() == trimmed) {
+            return None;
+        }
+        let (rest, id) = trimmed.rsplit_once('_')?;
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         let (fbo, _kind) = rest.rsplit_once('_')?;
         self.fbos
             .iter()
-            .any(|f| f.name.trim() == fbo)
+            .any(|f| f.unique && f.name.trim() == fbo)
             .then_some(fbo)
     }
 
@@ -492,6 +528,12 @@ impl EffectChainPlan {
             diagnostics: Vec::new(),
         };
         let mut current = RenderTargetId::FboA;
+        // Last ping-pong buffer actually written (DrawBase wrote FboA): a
+        // bare `swap` pass toggles `current` without writing, so at the end
+        // of the chain `current` can point at a buffer no pass ever wrote.
+        // Restored before Composite when no later ping-pong-writing pass in
+        // any successor effect overwrote it (see the Composite push below).
+        let mut last_written_pingpong = RenderTargetId::FboA;
         // Only effects that are visible and actually load count against the cap:
         // an invisible or broken effect must not starve a later runnable one.
         let mut runnable_effects = 0usize;
@@ -569,35 +611,48 @@ impl EffectChainPlan {
                 };
                 let mut any_ref = false;
                 for (pass_index, pass) in effect.passes.iter().enumerate() {
-                    let referenced = pass.target.as_deref().is_some_and(|s| references(s))
-                        || pass.source.as_deref().is_some_and(|s| references(s))
-                        || pass.bind.iter().any(|b| references(&b.name));
-                    if !referenced {
-                        continue;
-                    }
-                    any_ref = true;
                     let over = effect_ref.passes.get(pass_index);
-                    let merged = (|| -> HashMap<String, i32> {
-                        if let Some(material_path) = pass
-                            .material
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|m| !m.is_empty())
-                        {
-                            if let Ok(material) = vfs
-                                .read_string(material_path)
+                    // The pass's material (first pass) is loaded once here:
+                    // its texture list and shader-default textures are
+                    // `texture()` bindings just like `bind` — an FBO named
+                    // only there (or only in the scene override's texture
+                    // list) is referenced by this pass, and this pass's
+                    // merged combo context decides its conditions. Missing
+                    // any of those sources let the union-context fallback
+                    // (or a gated-out allocation) judge an FBO this pass
+                    // actually samples.
+                    let material_first: Option<MaterialPassSpec> = pass
+                        .material
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .and_then(|material_path| {
+                            vfs.read_string(material_path)
                                 .map_err(|e| e.to_string())
                                 .and_then(|s| {
                                     MaterialFile::from_json_str(&s).map_err(|e| e.to_string())
                                 })
-                            {
-                                if let Some(first) = material.passes.first() {
-                                    return merge_combos(&first.combos, over);
-                                }
-                            }
-                        }
-                        over.map(|o| o.combos.clone()).unwrap_or_default()
-                    })();
+                                .ok()
+                        })
+                        .and_then(|material| material.passes.into_iter().next());
+                    let referenced = pass.target.as_deref().is_some_and(|s| references(s))
+                        || pass.source.as_deref().is_some_and(|s| references(s))
+                        || pass.bind.iter().any(|b| references(&b.name))
+                        || over.is_some_and(|o| o.textures.iter().flatten().any(|s| references(s)))
+                        || material_first.as_ref().is_some_and(|first| {
+                            first.textures.iter().flatten().any(|s| references(s))
+                                || shader_default_textures(vfs, &first.shader)
+                                    .iter()
+                                    .any(|(_, s)| references(s))
+                        });
+                    if !referenced {
+                        continue;
+                    }
+                    any_ref = true;
+                    let merged = match &material_first {
+                        Some(first) => merge_combos(&first.combos, over),
+                        None => over.map(|o| o.combos.clone()).unwrap_or_default(),
+                    };
                     if conditions_met(&fbo.conditions, &merged, user_props) {
                         return true;
                     }
@@ -649,6 +704,7 @@ impl EffectChainPlan {
                 fbos_before,
                 plan.diagnostics.len(),
                 plan.warnings.len(),
+                last_written_pingpong.clone(),
             );
             let mut bad_target: Option<String> = None;
 
@@ -699,16 +755,31 @@ impl EffectChainPlan {
                     // empty-means-current: filter it out up front so the
                     // match falls through to the swap like a material pass.
                     let copy_target = pass.target.as_deref().filter(|t| !t.trim().is_empty());
-                    if let Some(t) = copy_target.filter(|t| resolver.target(t, &current).is_none())
-                    {
-                        bad_target = Some(t.to_string());
-                        break;
+                    // A copy onto its own source (`previous`→`previous`,
+                    // `_rt_FullFrameBuffer`→itself) is a no-op in WE —
+                    // checked on the *read* resolution before write
+                    // fallback, so the self-copy stays a no-op instead of
+                    // becoming a ping-pong copy.
+                    if let Some(t) = copy_target {
+                        if resolver.target(t, &current).as_ref() == Some(&source) {
+                            continue;
+                        }
                     }
-                    let (target, swaps) =
-                        match copy_target.and_then(|t| resolver.target(t, &current)) {
-                            Some(target) => (target, false),
-                            None => (current.other_ping_pong(), true),
-                        };
+                    // Write-resolution (`target_for_write`): a composite /
+                    // full-frame copy target falls back to the ping-pong
+                    // swap instead of overwriting that target; an unknown
+                    // target still rolls the effect back.
+                    let (target, swaps) = match copy_target {
+                        Some(t) => match resolver.target_for_write(t, &current) {
+                            Some(Some(id)) => (id, false),
+                            Some(None) => (current.other_ping_pong(), true),
+                            None => {
+                                bad_target = Some(t.to_string());
+                                break;
+                            }
+                        },
+                        None => (current.other_ping_pong(), true),
+                    };
                     // Copying a target onto itself is a no-op in WE; executing it would
                     // clear the target and then sample it back (feedback).
                     if target == source {
@@ -722,7 +793,8 @@ impl EffectChainPlan {
                         target: target.clone(),
                     });
                     if swaps {
-                        current = target;
+                        current = target.clone();
+                        last_written_pingpong = target;
                     }
                     continue;
                 }
@@ -835,10 +907,14 @@ impl EffectChainPlan {
                     bad_target = Some(name);
                     break;
                 }
+                // Write-resolution: a composite/full-frame explicit target
+                // falls back to the ping-pong swap below (`None` here)
+                // instead of drawing into that target; unknown names roll
+                // the effect back as before.
                 let explicit_target = match pass.target.as_deref().filter(|t| !t.trim().is_empty())
                 {
-                    Some(t) => match resolver.target(t, &current) {
-                        Some(id) => Some(id),
+                    Some(t) => match resolver.target_for_write(t, &current) {
+                        Some(id) => id,
                         None => {
                             bad_target = Some(t.to_string());
                             break;
@@ -885,7 +961,8 @@ impl EffectChainPlan {
                     swaps,
                 })));
                 if swaps {
-                    current = target;
+                    current = target.clone();
+                    last_written_pingpong = target;
                 }
             }
             if let Some(name) = bad_target {
@@ -894,6 +971,7 @@ impl EffectChainPlan {
                 runnable_effects = runnable_effects.saturating_sub(1);
                 plan.steps.truncate(rollback.0);
                 current = rollback.1;
+                last_written_pingpong = rollback.6;
                 plan.uses_full_frame_buffer = rollback.2;
                 plan.fbos.truncate(rollback.3);
                 plan.diagnostics.truncate(rollback.4);
@@ -914,12 +992,27 @@ impl EffectChainPlan {
                 // current, or the composite would read the other (empty)
                 // ping-pong buffer instead of the base image.
                 current = rollback.1;
+                last_written_pingpong = rollback.6;
                 runnable_effects = runnable_effects.saturating_sub(1);
                 // Its FBO declarations were pushed before the passes ran: truncate
                 // them back to the pre-effect length like the rollback above, or
                 // unused named targets stay allocated for every later layer.
                 plan.fbos.truncate(rollback.3);
             }
+        }
+
+        // Swap restore for the general case (not only zero-step effects):
+        // a trailing bare `swap` in some effect — after that effect (or a
+        // successor) already produced steps — toggled `current` to the
+        // other buffer, and no later ping-pong-writing pass in any
+        // successor effect wrote it. The composite must read the last
+        // buffer actually written, not the swapped-to empty one. (When a
+        // successor did write ping-pong afterwards, `current` already
+        // equals `last_written_pingpong` and this is a no-op.)
+        if matches!(current, RenderTargetId::FboA | RenderTargetId::FboB)
+            && current != last_written_pingpong
+        {
+            current = last_written_pingpong;
         }
 
         let blending = layer

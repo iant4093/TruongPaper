@@ -489,6 +489,30 @@ pub fn try_remove_cached_photo_files(path: &Path) -> bool {
     true
 }
 
+/// Total bytes of derived preview thumbnails (`*.preview-v1.jpg`) in the
+/// photos directory, counted toward the cache budget like kept replacements:
+/// they are real disk bytes the DB rows never account for, and eviction
+/// (`try_remove_cached_photo_files`) deletes them alongside every final file
+/// it frees, so both the budget total and the per-eviction credit must
+/// include them or previews permanently squat outside the budget.
+fn preview_files_bytes(app_data_dir: &Path) -> u64 {
+    let dir = app_data_dir.join("wallpapers").join("photos");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.ends_with(".preview-v1.jpg") {
+            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    total
+}
+
 /// Total bytes of kept replacements (`*.jpg.kept` / `*.jpg.kept-*`) in the photos
 /// directory, counted toward the cache budget: they are real disk bytes the DB
 /// rows never account for.
@@ -1045,9 +1069,33 @@ pub fn sync_photo_deck(
                 sort_order,
             ],
         )?;
+        // The deck entry is the API's current classification, so it must reach
+        // the cached row too — not just `photo_deck`: shown photos are never
+        // candidates for the queue's metadata refresh, and the history reset
+        // re-derives its filter columns from `photos_cache`. Without this a
+        // reclassified (featured/album/orientation) shown photo would stay
+        // stranded in history under its old classification. Orientation is
+        // derived from the entry's dimensions when both are known (zero or
+        // missing dimensions keep the cached row's existing value); the
+        // cached file's own width/height columns are deliberately untouched.
+        let orientation = match (entry.width, entry.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => {
+                Some(Orientation::from_dimensions(w, h).as_str())
+            }
+            _ => None,
+        };
         tx.execute(
-            "UPDATE photos_cache SET shuffle_order = ?1 WHERE id = ?2",
-            params![sort_order, entry.id],
+            "UPDATE photos_cache SET shuffle_order = ?1, featured = ?2, album_slug = ?3,
+                album_url = ?4, orientation = COALESCE(?5, orientation)
+             WHERE id = ?6",
+            params![
+                sort_order,
+                i32::from(entry.featured),
+                entry.album_slug,
+                entry.album_url,
+                orientation,
+                entry.id,
+            ],
         )?;
     }
 
@@ -1262,8 +1310,12 @@ pub fn plan_cache_eviction(
     currently_displayed_ids: &[String],
 ) -> CoreResult<Vec<(String, PathBuf)>> {
     // Kept replacements hold real bytes no DB row accounts for: count them toward
-    // the budget so they cannot squat outside it.
-    let current_bytes = evictable_cache_bytes(conn)?.saturating_add(kept_files_bytes(app_data_dir));
+    // the budget so they cannot squat outside it. Preview thumbnails likewise:
+    // `try_remove_cached_photo_files` deletes them with every evicted final,
+    // so they count in the total here and in the per-eviction credit below.
+    let current_bytes = evictable_cache_bytes(conn)?
+        .saturating_add(kept_files_bytes(app_data_dir))
+        .saturating_add(preview_files_bytes(app_data_dir));
     if current_bytes.saturating_add(incoming_bytes) <= max_cache_bytes {
         return Ok(Vec::new());
     }
@@ -1299,16 +1351,20 @@ pub fn plan_cache_eviction(
         }
         let full_path = app_data_dir.join(&rel_path);
         // Removing this photo also removes its kept siblings (canonical plus
-        // every `.kept-<pid>-<n>` alternate), so all of their bytes count
-        // toward what this eviction frees.
+        // every `.kept-<pid>-<n>` alternate) and its preview thumbnail, so
+        // all of their bytes count toward what this eviction frees.
         let kept_bytes: u64 = photo_kept_sibling_paths(&full_path)
             .iter()
             .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
             .sum();
+        let preview_bytes = std::fs::metadata(photo_preview_path(&full_path))
+            .map(|m| m.len())
+            .unwrap_or(0);
         selected.push((id, full_path));
         bytes_to_free = bytes_to_free
             .saturating_sub(file_bytes)
-            .saturating_sub(kept_bytes);
+            .saturating_sub(kept_bytes)
+            .saturating_sub(preview_bytes);
     }
     Ok(selected)
 }
@@ -2164,6 +2220,54 @@ mod tests {
         assert!(
             get_history_entry(&conn, "b").unwrap().is_some(),
             "a photo the cache does not match is not reset by this filter"
+        );
+    }
+
+    #[test]
+    fn sync_photo_deck_reclassifies_shown_cached_photos_for_history_reset() {
+        let mut conn = db();
+        let dir = TempDir::new();
+        // Shown while landscape, unfeatured, in album-x.
+        add(&conn, &dir, &photo("a", "album-x", 4000, 3000, 10, 1));
+        mark_photo_shown(&mut conn, "a").unwrap();
+
+        let mut entry = deck_entry("a");
+        entry.album_slug = "album-y".into();
+        entry.album_url = "https://iantruongphotography.com/album/album-y".into();
+        entry.featured = true;
+        entry.width = Some(3000);
+        entry.height = Some(4000);
+        sync_photo_deck(&mut conn, "f=0;a=", &[entry], 7).unwrap();
+
+        let row = get_cached_photo(&conn, "a").unwrap().unwrap();
+        assert!(
+            row.featured,
+            "featured reclassification reaches the cache row"
+        );
+        assert_eq!(row.album_slug, "album-y");
+        assert!(row.album_url.ends_with("album-y"));
+        assert_eq!(row.orientation, "portrait");
+
+        // The history reset re-derives its filter from the cache row, so the
+        // new classification must let this photo be requeued.
+        let mut f = filter();
+        f.featured_only = true;
+        f.album_slugs = vec!["album-y".into()];
+        f.required_orientation = Some("portrait".into());
+        let requeued = reset_exhausted_filter_history(&mut conn, &f, &[]).unwrap();
+        assert_eq!(requeued, 1);
+        assert!(get_history_entry(&conn, "a").unwrap().is_none());
+
+        // Unknown dimensions keep the cached orientation (COALESCE branch).
+        let mut entry = deck_entry("a");
+        entry.album_slug = "album-y".into();
+        entry.featured = true;
+        entry.width = None;
+        entry.height = None;
+        sync_photo_deck(&mut conn, "f=0;a=", &[entry], 8).unwrap();
+        assert_eq!(
+            get_cached_photo(&conn, "a").unwrap().unwrap().orientation,
+            "portrait"
         );
     }
 

@@ -4,9 +4,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { open } from '@tauri-apps/plugin-shell';
 import { Thumb } from '../components/ui';
-import { OFFLINE_NOTICE, formatBytes, photoAlbumTitle, photoPreviewSrc, safeAlbumUrl, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
+import { OFFLINE_NOTICE, formatBytes, photoAlbumTitle, photoPreviewSrc, safeAlbumUrl, sourceKey, WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../lib/format';
 import { currentWallpaperForMonitor, useAppStore } from '../store/useAppStore';
-import type { WallpaperSource } from '../types/ipc';
+import type { MonitorInfo, PhotoStatus, WallpaperSource } from '../types/ipc';
 import { LoadErrorCard } from '../components/LoadErrorCard';
 import { FeedbackHost } from '../components/Feedback';
 import { CancelledError } from '../store/feedback';
@@ -30,7 +30,14 @@ export const TrayApp: React.FC = () => {
   const nextRef = useRef<HTMLButtonElement>(null);
   // Per-monitor in-flight marks: switching displays mid-action must not show
   // (or clear) another display's busy state.
-  const [switchingMonitorId, setSwitchingMonitorId] = useState<string | null>(null);
+  const [switchingMonitorIds, setSwitchingMonitorIds] = useState<ReadonlySet<string>>(new Set());
+  // For playbackNext (Next photo / Next in playlist): the busy mark is NOT
+  // cleared when the command settles — the item change lands afterwards via
+  // wallpaper://changed. Remember the active-item tuple at click time; the
+  // watcher below clears the mark only when that monitor's item changes.
+  const pendingSwitchTuplesRef = useRef(new Map<string, string>());
+  const itemTuple = (m: MonitorInfo | undefined, ps: PhotoStatus | null | undefined): string =>
+    m ? `${sourceKey(m.activeSource)}|${m.activeWallpaperId ?? ''}|${ps?.currentPhotoByMonitor?.[m.monitorId]?.id ?? ''}` : '';
   const [pausingMonitorIds, setPausingMonitorIds] = useState<ReadonlySet<string>>(new Set());
   const [actionError, setActionError] = useState<string | null>(null);
   // Focus-refresh sequence: a refresh started on focus may only clear/set the
@@ -134,11 +141,14 @@ export const TrayApp: React.FC = () => {
   // other's "Trying…" mark.
   const [retryingMonitorIds, setRetryingMonitorIds] = useState<ReadonlySet<string>>(new Set());
   const retryingLoad = !!activeMonitorId && retryingMonitorIds.has(activeMonitorId);
+  const switching = !!activeMonitorId && switchingMonitorIds.has(activeMonitorId);
   const retryLoad = () => {
     if (!activeMonitor || !loadFailure || retryingLoad) return;
     // The display's own source (a playlist stays a playlist), not only the item that failed.
     const source: WallpaperSource = activeMonitor.activeSource;
     const monitorId = activeMonitor.monitorId;
+    // Mutually exclusive with an in-flight Next/switch on this display.
+    if (switchingMonitorIds.has(monitorId)) return;
     // Keep the card until the retry settles so a failure doesn't lose it (and its error).
     const failureAtStart = loadFailure;
     const seq = ++refreshSeqRef.current;
@@ -160,22 +170,64 @@ export const TrayApp: React.FC = () => {
     selectMonitor(monitorId);
   };
 
-  const switching = switchingMonitorId !== null && switchingMonitorId === activeMonitorId;
   const showPhotos = async () => {
-    if (!activeMonitorId || switching) return;
+    // Next is ignored while a load retry is in flight on this display
+    // (mutual exclusion with Retry), and while a switch is already running.
+    if (!activeMonitorId || switching || retryingLoad) return;
     const monitorId = activeMonitorId;
     const seq = ++refreshSeqRef.current;
-    setSwitchingMonitorId(monitorId);
+    const beforeTuple = itemTuple(activeMonitor, photoStatus);
+    setSwitchingMonitorIds((set) => new Set(set).add(monitorId));
     setActionError(null);
+    if (canRotate) {
+      // playbackNext: keep the mark until the monitor's active item
+      // actually changes (watcher below) — clearing on command settle
+      // would re-enable Next before wallpaper://changed lands and invite
+      // a double-advance. A rejection clears it in the catch instead.
+      pendingSwitchTuplesRef.current.set(monitorId, beforeTuple);
+      try {
+        await playbackNext(monitorId);
+      } catch (error) {
+        if (pendingSwitchTuplesRef.current.get(monitorId) === beforeTuple) {
+          pendingSwitchTuplesRef.current.delete(monitorId);
+          setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
+        }
+        if (seq === refreshSeqRef.current) setActionError(String(error));
+      }
+      return;
+    }
     try {
-      if (canRotate) await playbackNext(monitorId);
-      else await applyMonitorSource(monitorId, { kind: 'photo_api' });
+      await applyMonitorSource(monitorId, { kind: 'photo_api' });
     } catch (error) {
       if (seq === refreshSeqRef.current) setActionError(String(error));
     } finally {
-      setSwitchingMonitorId((cur) => (cur === monitorId ? null : cur));
+      setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
     }
   };
+
+  // Clear a playbackNext switching mark only when that monitor's active
+  // item actually changes (source / wallpaper id / current photo id) —
+  // the store update behind wallpaper://changed — or when the monitor
+  // goes away.
+  useEffect(() => {
+    const pending = pendingSwitchTuplesRef.current;
+    if (pending.size === 0) return;
+    const cleared: string[] = [];
+    pending.forEach((before, monitorId) => {
+      const monitor = monitors.find((m) => m.monitorId === monitorId);
+      if (!monitor || itemTuple(monitor, photoStatus) !== before) cleared.push(monitorId);
+    });
+    if (cleared.length === 0) return;
+    cleared.forEach((monitorId) => pending.delete(monitorId));
+    setSwitchingMonitorIds((set) => {
+      const next = new Set(set);
+      cleared.forEach((monitorId) => next.delete(monitorId));
+      return next;
+    });
+    // itemTuple is a pure function of monitors/photoStatus (recreated each
+    // render), so monitors+photoStatus are the real triggers.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [monitors, photoStatus]);
   const pausing = !!activeMonitorId && pausingMonitorIds.has(activeMonitorId);
   const togglePause = async () => {
     if (!activeMonitorId || pausing) return;
@@ -253,7 +305,7 @@ export const TrayApp: React.FC = () => {
               ref={nextRef}
               className="button button-primary"
               style={{ flex: 1 }}
-              disabled={!activeMonitorId || switching}
+              disabled={!activeMonitorId || switching || retryingLoad}
               onClick={() => void showPhotos()}
             >
               {switching ? 'Loading…' : isPlaylist ? 'Next in playlist' : canRotate ? 'Next photo' : 'Use photos'}
@@ -292,6 +344,7 @@ export const TrayApp: React.FC = () => {
             <LoadErrorCard className="tray-load-error" title={failedTitle} message={loadFailure.message}
               monitorName={monitors.length > 1 ? activeMonitor?.name : undefined}
               retrying={retryingLoad}
+              actionsDisabled={switching}
               onRetry={retryLoad} onDismiss={() => dismissWallpaperError(activeMonitorId)} />
           )}
           {actionError && <div className="tray-wallpaper-error" role="alert" title={actionError}>{actionError}</div>}

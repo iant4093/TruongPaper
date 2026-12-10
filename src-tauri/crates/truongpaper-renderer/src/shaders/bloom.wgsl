@@ -14,6 +14,12 @@ struct BloomUniforms {
 @group(0) @binding(0) var<uniform> u: BloomUniforms;
 @group(0) @binding(1) var src_tex: texture_2d<f32>;
 @group(0) @binding(2) var src_sampler: sampler;
+// Pre-bloom scene snapshot (a copy of the scene target taken before the
+// bloom passes run): fs_combine clamps its additive output to the f16
+// headroom left above this, so scene + bloom cannot overflow to infinity
+// in the half-float scene target. Sampling the scene target itself here
+// would be a feedback hazard (it is also the combine attachment).
+@group(0) @binding(3) var scene_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -58,7 +64,11 @@ fn fs_threshold_downsample(in: VsOut) -> @location(0) vec4<f32> {
     } else if (l != l) {
         knee = 0.0;
     }
-    return vec4<f32>(c * knee, 1.0);
+    // NaN tap components survive `c * 0` as NaN: suppress them per-component
+    // instead of poisoning the whole bloom chain.
+    let scaled = c * knee;
+    let safe = select(vec3<f32>(0.0), scaled, scaled == scaled);
+    return vec4<f32>(safe, 1.0);
 }
 
 @fragment
@@ -92,6 +102,21 @@ fn fs_combine(in: VsOut) -> @location(0) vec4<f32> {
     let bloom = textureSample(src_tex, src_sampler, in.uv).rgb;
     // Saturate to the f16 range: a huge strength (or bloom) product would
     // otherwise store infinity into the scene target.
-    let scaled = clamp(bloom * u.strength, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-    return vec4<f32>(scaled, 1.0);
+    let clamped = clamp(bloom * u.strength, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let scaled = select(vec3<f32>(0.0), clamped, clamped == clamped);
+    // Clamp *after* the addition the additive blend performs: limit the
+    // bloom contribution to the headroom left in the f16 range above (and
+    // below) the pre-bloom scene, so scene + bloom saturates at ±65504
+    // instead of overflowing to infinity. The scene snapshot is sanitised
+    // the same way (non-finite backdrop pixels leave no headroom claim).
+    let scene_raw = textureSample(scene_tex, src_sampler, in.uv).rgb;
+    let scene_clamped = clamp(scene_raw, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let scene =
+        select(vec3<f32>(0.0), scene_clamped, scene_clamped == scene_clamped);
+    let headroom_scaled = clamp(
+        scaled,
+        vec3<f32>(-65504.0) - scene,
+        vec3<f32>(65504.0) - scene,
+    );
+    return vec4<f32>(headroom_scaled, 1.0);
 }

@@ -159,8 +159,14 @@ fn is_video_host_alias(folded: &str) -> bool {
             && digits.bytes().all(|b| b.is_ascii_digit())
             && ext[1..].starts_with("ht")
     }
-    if let Some(rest) = folded.strip_prefix("__vide~") {
-        return digits_then_ht(rest);
+    // Truncated-stem VFAT aliases of `__video_host__`: different alias generators
+    // truncate the cleaned stem differently (`__VIDE~n` first-6, but `__VID~n` /
+    // `__VI~n` from shorter-prefix generators), and Windows resolves any of them
+    // to the same directory entry when the lookalike file exists on disk.
+    for prefix in ["__vide~", "__vid~", "__vi~"] {
+        if let Some(rest) = folded.strip_prefix(prefix) {
+            return digits_then_ht(rest);
+        }
     }
     // NTFS 8.3 hash aliases: Windows also generates `__<4 hex>~<n>.HTM` short names
     // for files whose long name cannot be losslessly shortened (the stem is a hash of
@@ -234,17 +240,19 @@ fn fd_matches_path(file: &File, path: &Path) -> bool {
 /// component between the pre-open link check and the open is likewise caught here,
 /// because the canonical forms are recomputed after it.
 fn verified_opened(file: &File, path: &Path, root: &Path, pinned_root: Option<&Path>) -> bool {
+    // No cached mount root: DENY. Falling back to canonicalizing the current (public,
+    // mutable) root field would let a swapped/repointed root quietly become the new
+    // containment root — exactly what the mount-time pin exists to prevent.
+    let Some(pinned) = pinned_root else {
+        return false;
+    };
     let (Ok(real), Ok(real_root)) = (path.canonicalize(), root.canonicalize()) else {
         return false;
     };
-    if let Some(pinned) = pinned_root {
-        if real_root != pinned {
-            return false;
-        }
-        real.starts_with(pinned) && fd_matches_path(file, &real)
-    } else {
-        real.starts_with(&real_root) && fd_matches_path(file, &real)
+    if real_root != pinned {
+        return false;
     }
+    real.starts_with(pinned) && fd_matches_path(file, &real)
 }
 
 /// Opens a regular file without ever blocking on a FIFO/device. On Unix the file is
@@ -413,6 +421,13 @@ fn open_contained(
     canonical_root: Option<&Path>,
     rel: &str,
 ) -> IoResult<Option<VfsAsset<'static>>> {
+    // No cached mount root for this layer (root path mutated since mount, or the root
+    // did not exist/canonicalize at mount): deny this layer instead of canonicalizing
+    // the current root field as a fallback. `Ok(None)` keeps the fall-through to the
+    // next VFS layer (and the final NotFound) intact.
+    if canonical_root.is_none() {
+        return Ok(None);
+    }
     let candidate = root.join(rel);
     match path_has_link(root, rel) {
         Ok(false) => {
@@ -446,13 +461,10 @@ fn open_contained(
     let Ok(real) = candidate.canonicalize() else {
         return Ok(None);
     };
-    let real_root = match canonical_root {
-        Some(r) => r.to_path_buf(),
-        None => match root.canonicalize() {
-            Ok(r) => r,
-            Err(_) => return Ok(None),
-        },
-    };
+    // `canonical_root` is `Some` here (denied above otherwise).
+    let real_root = canonical_root
+        .expect("canonical root checked above")
+        .to_path_buf();
     if !real.starts_with(&real_root) {
         return Err(Error::new(
             ErrorKind::PermissionDenied,

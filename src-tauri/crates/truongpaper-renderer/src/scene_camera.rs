@@ -155,11 +155,24 @@ pub fn camera_basis(origin: Vec3, angles: Vec3) -> (Vec3, Vec3, Vec3) {
 
 fn fov_value(v: &Value, props: &UserPropertyMap) -> Option<f32> {
     let raw: serde_json::Value = serde_json::from_str(&v.to_json_string()).ok()?;
-    match resolve_json_binding(&raw, props) {
-        serde_json::Value::Number(n) => n.as_f64().map(|n| n as f32),
-        serde_json::Value::String(s) => s.trim().parse().ok(),
-        _ => None,
+    // Mirror the general binding unwrap (`raw_number` in scene_graph): a
+    // script-bound fov (`{"script": ..., "value": 50}`) carries its number
+    // under `value`, and `resolve_json_binding` only unwraps `user` objects,
+    // so unwrap `value` objects here (recursively, for nested bindings, with
+    // a bounded number of unwrap rounds so a cyclic nesting cannot spin).
+    let mut current = raw;
+    for _ in 0..32 {
+        match resolve_json_binding(&current, props) {
+            serde_json::Value::Number(n) => return n.as_f64().map(|n| n as f32),
+            serde_json::Value::String(s) => return s.trim().parse().ok(),
+            serde_json::Value::Object(obj) => match obj.get("value") {
+                Some(inner) => current = inner.clone(),
+                None => return None,
+            },
+            _ => return None,
+        }
     }
+    None
 }
 
 /// The camera Wallpaper Engine uses: the last (bottom-most) visible camera object.

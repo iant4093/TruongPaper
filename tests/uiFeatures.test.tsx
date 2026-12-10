@@ -137,28 +137,42 @@ describe('Library cards', () => {
   it('stars a wallpaper from a tile and filters the Library to favorites', async () => {
     await openApp();
     expect(screen.getByText('Favorites')).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Add Neon Rain City to favorites' })); });
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(true);
-    expect(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' }).getAttribute('aria-pressed')).toBe('true');
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Add Neon Rain City to favorites' })); });
+      expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(true);
+      expect(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' }).getAttribute('aria-pressed')).toBe('true');
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Favorites/ })); });
-    const names = tileEls().map((b) => b.getAttribute('aria-label'));
-    expect(names).toEqual(['Neon Rain City']);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Favorites/ })); });
+      const names = tileEls().map((b) => b.getAttribute('aria-label'));
+      expect(names).toEqual(['Neon Rain City']);
 
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' })); });
-    expect(screen.getByText(/No favorites yet/)).toBeTruthy();
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(false);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Neon Rain City from favorites' })); });
+      expect(screen.getByText(/No favorites yet/)).toBeTruthy();
+      expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite).toBe(false);
+    } finally {
+      // Unstar in finally: a failed assertion above must not leak Neon as a
+      // favorite into the shared preview backend for later tests.
+      if (useAppStore.getState().wallpapers.find((w) => w.wallpaperId === NEON)?.isFavorite) {
+        await act(async () => { await useAppStore.getState().setWallpaperFavorite(NEON, false); });
+      }
+    }
   });
 
   it('stars from the details drawer', async () => {
     await openApp();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })); });
-    const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Add to favorites/ })); });
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(true);
-    expect(drawer.getByRole('button', { name: /Favorited/ })).toBeTruthy();
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Favorited/ })); });
-    expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(false);
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Lo-fi Train Window' })); });
+      const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
+      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Add to favorites/ })); });
+      expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(true);
+      expect(drawer.getByRole('button', { name: /Favorited/ })).toBeTruthy();
+      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Favorited/ })); });
+      expect(useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite).toBe(false);
+    } finally {
+      if (useAppStore.getState().wallpapers.find((w) => w.wallpaperId === LOFI)?.isFavorite) {
+        await act(async () => { await useAppStore.getState().setWallpaperFavorite(LOFI, false); });
+      }
+    }
   });
 
   it('shows a helpful message and a way out when a search matches nothing', async () => {
@@ -237,12 +251,18 @@ describe('VirtualGrid windowing', () => {
     Object.defineProperty(HTMLElement.prototype, 'scrollTop', { configurable: true, get: () => scrollTop, set: (v: number) => { scrollTop = v; } });
     Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => sizes.w });
     Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => sizes.h });
+    // The scroller's content (200 rows) overflows its 600px viewport in a
+    // real browser; jsdom reports scrollHeight 0, which the grid's
+    // scroll-parent walk now (correctly) reads as "cannot scroll". Stub it
+    // tall so the harness scroller is the scroll parent, as laid out.
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', { configurable: true, get: () => 100000 });
   };
   const restoreSize = () => {
     HTMLElement.prototype.getBoundingClientRect = realRect;
     delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollTop;
     delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientWidth;
     delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight;
+    delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollHeight;
   };
   const items = Array.from({ length: 200 }, (_, i) => ({ id: `item-${i}`, title: `Item ${i}` }));
   const Harness = () => (
@@ -388,16 +408,22 @@ describe('Playlists', () => {
       await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'workshop', wallpaperId: NEON });
     });
     } finally {
-      // Shared-backend cleanup, whatever failed above: re-delete the
-      // Undo-restored playlist, re-save Evening Mix if the flow deleted it,
-      // restore DISPLAY-2's original source, and restore the captured rotation.
+      // Shared-backend cleanup, whatever failed above. Every op gets its OWN
+      // try/catch: a throwing delete (Calmer, or Calm if the rename never
+      // landed) must not skip the other delete, the Evening Mix re-save,
+      // the DISPLAY-2 restore, or the rotation restore below.
+      const cleanupOp = async (op: () => Promise<void>) => {
+        try { await act(async () => { await op(); }); } catch { /* keep cleaning up the rest */ }
+      };
       const calmer = useAppStore.getState().playlists.find((p) => p.name === 'Calmer');
-      if (calmer) await act(async () => { await useAppStore.getState().deletePlaylist(calmer.playlistId); });
+      if (calmer) await cleanupOp(async () => { await useAppStore.getState().deletePlaylist(calmer.playlistId); });
+      const calm = useAppStore.getState().playlists.find((p) => p.name === 'Calm');
+      if (calm) await cleanupOp(async () => { await useAppStore.getState().deletePlaylist(calm.playlistId); });
       if (eveningBefore && !useAppStore.getState().playlists.some((p) => p.playlistId === eveningBefore.playlistId)) {
-        await act(async () => { await useAppStore.getState().savePlaylist(eveningBefore); });
+        await cleanupOp(async () => { await useAppStore.getState().savePlaylist(eveningBefore); });
       }
-      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2Before); });
-      await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
+      await cleanupOp(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2Before); });
+      await cleanupOp(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
     }
   }, 15000);
 
@@ -571,15 +597,23 @@ describe('Photography page', () => {
     // Register the album in the backend first (the mock refuses to remove an
     // album it does not hold), then install it as the store's only album.
     await act(async () => { await invoke('photo_add_album', { urlOrSlug: 'cape-horn-11-7', displayName: 'Cape Horn' }); });
-    await act(async () => { useAppStore.setState({ savedAlbums: [{ albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://x', isEnabled: true, addedAt: 0 }] }); });
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Remove Cape Horn' })); });
-    expect(screen.getByRole('alertdialog')).toBeTruthy();
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
-    expect(useAppStore.getState().savedAlbums.length).toBe(1);
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Cape Horn' })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove album' })); });
-    await waitFor(() => expect(useAppStore.getState().savedAlbums).toEqual([]));
-    expect(await screen.findByText('Removed Cape Horn')).toBeTruthy();
+    try {
+      await act(async () => { useAppStore.setState({ savedAlbums: [{ albumSlug: 'cape-horn-11-7', displayName: 'Cape Horn', albumUrl: 'https://x', isEnabled: true, addedAt: 0 }] }); });
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Remove Cape Horn' })); });
+      expect(screen.getByRole('alertdialog')).toBeTruthy();
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+      expect(useAppStore.getState().savedAlbums.length).toBe(1);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove Cape Horn' })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove album' })); });
+      await waitFor(() => expect(useAppStore.getState().savedAlbums).toEqual([]));
+      expect(await screen.findByText('Removed Cape Horn')).toBeTruthy();
+    } finally {
+      // Remove the registered album if the flow above failed before the UI
+      // removal ran, so it cannot leak into later tests.
+      if (useAppStore.getState().savedAlbums.some((a) => a.albumSlug === 'cape-horn-11-7')) {
+        await act(async () => { await useAppStore.getState().removeAlbum('cape-horn-11-7'); });
+      }
+    }
   });
 });
 
@@ -658,32 +692,57 @@ describe('Workshop page', () => {
     useAppStore.setState({
       downloadWorkshopItem: async (id) => { attempts.push(id); return realDownload(id); },
     });
-    await act(async () => { useAppStore.setState({ downloadsById: { '77': { workshopId: '77', title: 'Broken', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
+    // A VALID 6-12 digit id: the retry must actually start a download in the
+    // mock backend (progress events on timers, then completion) — the old
+    // '77' was rejected by the workshop-id parser before any download began,
+    // so its progress/completion path was never exercised here.
+    const RETRY_ID = '3770000001';
+    await act(async () => { useAppStore.setState({ downloadsById: { [RETRY_ID]: { workshopId: RETRY_ID, title: 'Broken', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     expect(screen.getByText('Disk full')).toBeTruthy();
     try {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
-      expect(attempts).toEqual(['77']);
+      expect(attempts).toEqual([RETRY_ID]);
       // Retry keeps the failed card until the new attempt reports progress (the mock's
       // progress steps arrive later, on timers), so a retry that fails before its first
       // progress event does not lose the error.
-      expect(useAppStore.getState().downloadsById['77']).toMatchObject({ state: 'error', error: 'Disk full' });
+      expect(useAppStore.getState().downloadsById[RETRY_ID]).toMatchObject({ state: 'error', error: 'Disk full' });
       // …and the rendered card (not just the store entry) is still there with Retry.
       const retryCard = screen.getByText('Broken').closest('.download-card')! as HTMLElement;
       expect(within(retryCard).getByRole('button', { name: 'Retry' })).toBeTruthy();
       expect(within(retryCard).getByText('Disk full')).toBeTruthy();
+      // The retry really runs: progress events move it out of the error state
+      // (downloading — asserted as started-or-completed so a fast final step
+      // cannot race past the observation), with percents advancing over time.
+      const seenPercents = new Set<number>();
+      await waitFor(() => {
+        const entry = useAppStore.getState().downloadsById[RETRY_ID];
+        if (entry) seenPercents.add(entry.progressPercent);
+        expect(['downloading', 'completed']).toContain(entry?.state);
+      }, { timeout: 5000 });
+      // …and the mock's steps (350ms apart) run to completion.
+      await waitFor(() => {
+        const entry = useAppStore.getState().downloadsById[RETRY_ID];
+        if (entry) seenPercents.add(entry.progressPercent);
+        expect(entry).toMatchObject({ state: 'completed', progressPercent: 100 });
+      }, { timeout: 10000 });
+      expect(seenPercents.size).toBeGreaterThan(1);
+      expect(useAppStore.getState().wallpapers.some((w) => w.workshopId === RETRY_ID)).toBe(true);
     } finally {
-      // The retry above started a real (mock) download for 77 whose progress
-      // steps are still pending on timers: cancel and await it settled so no
+      // The retry above started a real (mock) download whose progress steps
+      // may still be pending on timers: cancel and AWAIT it settled so no
       // progress events land after this test (or into a later test's store).
-      await act(async () => { await useAppStore.getState().cancelWorkshopDownload('77').catch(() => false); });
+      await act(async () => { await useAppStore.getState().cancelWorkshopDownload(RETRY_ID).catch(() => false); });
       useAppStore.setState({ downloadWorkshopItem: realDownload });
+      // If it completed, remove the downloaded sample from the shared backend.
+      const added = useAppStore.getState().wallpapers.find((w) => w.workshopId === RETRY_ID);
+      if (added) await act(async () => { await useAppStore.getState().deleteWallpaper(added.wallpaperId); });
     }
     await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;
     await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: 'Dismiss' })); });
     // Mock downloads started by earlier tests can still report progress, so check only this one.
     expect(useAppStore.getState().downloadsById['78']).toBeUndefined();
-  });
+  }, 15000);
 });
 
 describe('shell', () => {
@@ -820,16 +879,24 @@ describe('status banner and photo timer', () => {
   it('downloads 48 new photos a day by default and keeps Unlimited as a choice', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
-    const picker = screen.getByRole('combobox', { name: 'New photos' });
-    expect(picker.textContent).toContain('48 a day');
-    expect(screen.getByText(/Full-resolution originals are on iantruongphotography\.com/)).toBeTruthy();
-    fireEvent.click(picker);
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Unlimited' })); });
-    expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(0);
-    expect(screen.getByText(/Unlimited uses more of the photographer’s bandwidth/)).toBeTruthy();
-    fireEvent.click(screen.getByRole('combobox', { name: 'New photos' }));
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '48 a day' })); });
-    expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(48);
+    // Capture whatever the shared backend holds now (not a hardcoded 48):
+    // the finally below restores exactly that, even if an assertion fails
+    // while Unlimited (0) is the stored value.
+    const downloadsPerDayBefore = useAppStore.getState().settings!.photoDownloadsPerDay;
+    try {
+      const picker = screen.getByRole('combobox', { name: 'New photos' });
+      expect(picker.textContent).toContain('48 a day');
+      expect(screen.getByText(/Full-resolution originals are on iantruongphotography\.com/)).toBeTruthy();
+      fireEvent.click(picker);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Unlimited' })); });
+      expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(0);
+      expect(screen.getByText(/Unlimited uses more of the photographer’s bandwidth/)).toBeTruthy();
+      fireEvent.click(screen.getByRole('combobox', { name: 'New photos' }));
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: '48 a day' })); });
+      expect(useAppStore.getState().settings!.photoDownloadsPerDay).toBe(48);
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ photoDownloadsPerDay: downloadsPerDayBefore }); });
+    }
   });
 });
 

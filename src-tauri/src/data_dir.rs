@@ -21,6 +21,12 @@ use std::path::{Path, PathBuf};
 /// pending. Its first line is the old folder the stored paths still point at.
 const MIGRATION_MARKER: &str = ".truongpaper-data-migration";
 
+/// `<app_data_dir>/wallpapers/photos`: the Photos API cache root every consumer
+/// (preview server, EXIF captions) confines its opens to.
+pub fn photos_root(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("wallpapers").join("photos")
+}
+
 fn marker_path(new_dir: &Path) -> PathBuf {
     new_dir.join(MIGRATION_MARKER)
 }
@@ -49,28 +55,56 @@ fn clear_marker(new_dir: &Path) {
     let _ = std::fs::remove_file(marker_path(new_dir));
 }
 
-/// Strips a Windows verbatim prefix (`\\?\`, `\\?\UNC\`, `//?/`) so stored paths
-/// written in verbatim form match plain old/new folder paths.
-fn strip_verbatim_prefix(value: &str) -> String {
-    if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = value.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else if let Some(rest) = value.strip_prefix("//?/UNC/") {
-        format!("//{rest}")
-    } else if let Some(rest) = value.strip_prefix("//?/") {
-        rest.to_string()
-    } else {
-        value.to_string()
+/// Folds one char for case-insensitive comparison the way Unicode case folding
+/// does for the chars `char::to_lowercase` misses: long-s `ſ` folds to `s` and
+/// dotless `ı` folds to `i` (both lowercase to themselves). Returns the folded
+/// string (a char can expand, e.g. `İ` -> `i` + combining dot above).
+fn fold_case_char(c: char, out: &mut String) {
+    match c {
+        '\u{017F}' => out.push('s'),
+        '\u{0131}' => out.push('i'),
+        _ => out.extend(c.to_lowercase()),
     }
 }
 
-/// Char-wise Unicode lowercase equality (SQLite `lower()` and ASCII-only folding
-/// miss non-ASCII case, e.g. Turkish/German folder names on Windows).
+fn fold_case(value: &str) -> String {
+    let mut folded = String::with_capacity(value.len());
+    for c in value.chars() {
+        fold_case_char(c, &mut folded);
+    }
+    folded
+}
+
+/// Strips a Windows verbatim prefix (`\\?\`, `\\?\UNC\`, `//?/`, any case,
+/// either separator — `\\?/unc\` included) so stored paths written in verbatim
+/// form match plain old/new folder paths. Separators are unified to `\` first:
+/// a verbatim path may mix `/` and `\`, and the plain forms it must match
+/// against use `\`.
+fn strip_verbatim_prefix(value: &str) -> String {
+    let unified: String = value
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect();
+    let prefix8: String = unified.chars().take(8).collect();
+    if eq_ignore_case_unicode(&prefix8, r"\\?\UNC\") {
+        let rest: String = unified.chars().skip(8).collect();
+        format!(r"\\{rest}")
+    } else {
+        let prefix4: String = unified.chars().take(4).collect();
+        if eq_ignore_case_unicode(&prefix4, r"\\?\") {
+            unified.chars().skip(4).collect()
+        } else {
+            unified
+        }
+    }
+}
+
+/// Folded-string Unicode case equality (SQLite `lower()` and ASCII-only folding
+/// miss non-ASCII case, e.g. Turkish/German folder names on Windows). Compares
+/// the *full* folded strings: slicing by the un-folded side's char count breaks
+/// when a fold expands (one char becoming two), misaligning the boundary.
 fn eq_ignore_case_unicode(a: &str, b: &str) -> bool {
-    a.chars()
-        .flat_map(|c| c.to_lowercase())
-        .eq(b.chars().flat_map(|c| c.to_lowercase()))
+    fold_case(a) == fold_case(b)
 }
 
 /// `value` with a leading `old` folder prefix (verbatim-normalized,
@@ -78,26 +112,73 @@ fn eq_ignore_case_unicode(a: &str, b: &str) -> bool {
 /// original value untouched when it does not match.
 fn path_with_new_prefix(value: &str, old: &str, new: &str) -> String {
     let normalized = strip_verbatim_prefix(value);
-    let old_chars = old.chars().count();
-    let prefix: String = normalized.chars().take(old_chars).collect();
-    let rest: String = normalized.chars().skip(old_chars).collect();
-    if eq_ignore_case_unicode(&prefix, old) && (rest.is_empty() || rest.starts_with(['\\', '/'])) {
-        format!("{new}{rest}")
-    } else {
-        value.to_string()
+    let old_normalized = strip_verbatim_prefix(old);
+    let new_normalized = strip_verbatim_prefix(new);
+    if old_normalized.is_empty() {
+        return value.to_string();
     }
+    // Fold both sides in full and match the folded prefix; slicing the value by
+    // the old side's char count misaligns when a fold expands or contracts
+    // (`İ`, `ſ`, `ı` folds change lengths). The folded->original index map
+    // recovers the untouched remainder of the value past the matched prefix.
+    let mut folded_value = String::with_capacity(normalized.len());
+    let mut folded_origins: Vec<usize> = Vec::new();
+    for (index, c) in normalized.chars().enumerate() {
+        let start = folded_value.len();
+        fold_case_char(c, &mut folded_value);
+        for _ in folded_value[start..].chars() {
+            folded_origins.push(index);
+        }
+    }
+    let folded_old = fold_case(&old_normalized);
+    let Some(rest_folded) = folded_value.strip_prefix(&folded_old) else {
+        return value.to_string();
+    };
+    // Separator boundary on the *folded* remainder (separators were unified).
+    if let Some(boundary) = rest_folded.chars().next() {
+        if boundary != '\\' {
+            return value.to_string();
+        }
+    }
+    let consumed = folded_old.chars().count();
+    let rest_start = if consumed == 0 {
+        0
+    } else {
+        folded_origins[consumed - 1] + 1
+    };
+    let rest: String = normalized.chars().skip(rest_start).collect();
+    format!("{new_normalized}{rest}")
 }
 
 /// Whether two regular files have identical bytes (bounded by the caller paths
-/// being the migration's database/sidecar files).
+/// being the migration's database/sidecar files). Streamed in chunks instead of
+/// whole-file loads, and any open/read failure is *not identical*: the caller
+/// drops the old file when this says identical, so two failed reads comparing
+/// equal (`None == None`) would delete the only copy of a database.
 fn files_identical(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
     let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
         return false;
     };
-    ma.is_file()
-        && mb.is_file()
-        && ma.len() == mb.len()
-        && std::fs::read(a).ok().as_deref() == std::fs::read(b).ok().as_deref()
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut bufa = [0u8; 64 * 1024];
+    let mut bufb = [0u8; 64 * 1024];
+    loop {
+        let (Ok(na), Ok(nb)) = (fa.read(&mut bufa), fb.read(&mut bufb)) else {
+            return false;
+        };
+        if na != nb || bufa[..na] != bufb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
 }
 
 /// Whether a marker's recorded old folder is the one this launch expects to migrate from.
@@ -127,11 +208,33 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
 /// webview profile are never overwritten), and counting it would retain the marker (and
 /// re-run the rewrite) forever.
 fn has_leftover_entries(old_dir: &Path, new_dir: &Path) -> bool {
-    std::fs::read_dir(old_dir).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|entry| !new_dir.join(entry.file_name()).exists())
-    })
+    // Recursive: a colliding directory's *nested* entries are leftovers too (the
+    // merge moves them on retry), so a top-level-only check cleared the marker
+    // while unmoved files still sat in a merged subtree. Symlinked dirs are
+    // leaves here — the merge never recurses into them, so their relative path
+    // existing in the new folder is the whole question.
+    let mut pending: Vec<PathBuf> = vec![old_dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(relative) = path.strip_prefix(old_dir) else {
+                continue;
+            };
+            if std::fs::symlink_metadata(new_dir.join(relative)).is_err() {
+                return true;
+            }
+            if entry
+                .file_type()
+                .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+            {
+                pending.push(path);
+            }
+        }
+    }
+    false
 }
 
 /// Folds the WAL into the main database file (`wal_checkpoint(TRUNCATE)`), so the `.db` file
@@ -365,11 +468,17 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
             continue;
         }
         if to.exists() {
-            if kind == EntryKind::Other && from.is_dir() && to.is_dir() {
+            // `symlink_metadata`: a symlinked dir is never merged through (the
+            // merge would move the *target's* entries); the link itself is left
+            // in place as a leftover for the marker-retaining retry to report.
+            let from_real_dir = std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_dir());
+            let to_real_dir = std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir());
+            if kind == EntryKind::Other && from_real_dir && to_real_dir {
                 // A colliding directory (e.g. a wallpaper folder): merge it
                 // recursively, moving only entries that do not exist yet,
                 // instead of skipping the whole subtree in the old folder.
-                if let Err(err) = merge_dir_recursive(&from, &to, &mut done) {
+                let mut visited = std::collections::HashSet::new();
+                if let Err(err) = merge_dir_recursive(&from, &to, &mut done, &mut visited) {
                     rollback(&done);
                     return Err(std::io::Error::new(
                         err.kind(),
@@ -414,16 +523,32 @@ fn merge_dir_recursive(
     from: &Path,
     to: &Path,
     done: &mut Vec<(PathBuf, PathBuf)>,
+    visited: &mut std::collections::HashSet<PathBuf>,
 ) -> std::io::Result<()> {
+    // Cycle safety: never merge the same canonical directory twice (bind mounts
+    // or junctions below it could otherwise loop forever). Symlinked dirs are
+    // excluded by the `symlink_metadata` checks below, so this is belt-and-braces
+    // for non-symlink cycles.
+    if let Ok(canon) = std::fs::canonicalize(from) {
+        if !visited.insert(canon) {
+            return Ok(());
+        }
+    }
     // Collect first: renaming entries while iterating the same directory can
     // skip unvisited entries on some filesystems.
     let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(from)?.collect::<Result<_, _>>()?;
     for entry in entries {
         let src = entry.path();
         let dst = to.join(entry.file_name());
-        if dst.exists() {
-            if src.is_dir() && dst.is_dir() {
-                merge_dir_recursive(&src, &dst, done)?;
+        // `symlink_metadata` existence: a broken symlink at `dst` still occupies
+        // the name (renaming over it would fail or replace the link), and only
+        // real (non-symlink) dirs recurse — a symlinked dir is a leaf that stays
+        // behind as a leftover instead of being merged through its target.
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            let src_real_dir = std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir());
+            let dst_real_dir = std::fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir());
+            if src_real_dir && dst_real_dir {
+                merge_dir_recursive(&src, &dst, done, visited)?;
             }
             continue;
         }

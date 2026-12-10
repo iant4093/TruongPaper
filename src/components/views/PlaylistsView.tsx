@@ -1,6 +1,6 @@
 // src/components/views/PlaylistsView.tsx
 // View 3: "Unified Playlists & Rotation" View
-import React, { useRef, useState } from 'react';
+import React, { useRef, useState, useSyncExternalStore } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { Download, Pencil, Plus, Save, Trash2, Upload } from 'lucide-react';
@@ -71,9 +71,12 @@ const isValidPropertyValue = (key: string, v: unknown): boolean => {
 };
 
 /** Mirror the backend `u64` interval: an integer in u64 range (serde rejects
- *  fractions, negatives and out-of-range values at deserialize). */
+ *  fractions, negatives and out-of-range values at deserialize). The bound
+ *  must reject >= 2^64 exactly: the nearest double below 2^64 rounds to
+ *  2^64 itself, so a float comparison against 2^64-1 would let 2^64 through
+ *  — compare in BigInt instead. */
 const isValidIntervalSeconds = (v: unknown): boolean =>
-  typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 1.8446744073709552e19;
+  typeof v === 'number' && Number.isInteger(v) && v >= 0 && BigInt(v) < (1n << 64n);
 
 const isValidPlaylist = (p: unknown): p is Playlist =>
   isPlainRecord(p) &&
@@ -166,6 +169,31 @@ export interface PlaylistsDraftState { draft: Playlist | null; original: Playlis
  */
 const livePlaylistsDraftRef: { current: Playlist | null } = { current: null };
 
+/**
+ * Saving/importing flags in a module-level registry (like SettingsView's
+ * busy registry), held as an external store: this view unmounts on a tab
+ * switch, and per-instance useState would reset both flags on remount —
+ * re-enabling Save/Import (and allowing a duplicate save/import) while the
+ * still-running async work from the dead instance is mid-flight. The
+ * module snapshot is read synchronously for re-entry guards and subscribed
+ * for rendering, so a remounted instance reflects flags cleared (or set)
+ * while it was gone.
+ */
+interface PlaylistsBusyState { savingDraft: boolean; importingPlaylists: boolean }
+let playlistsBusyState: PlaylistsBusyState = { savingDraft: false, importingPlaylists: false };
+const playlistsBusyListeners = new Set<() => void>();
+const subscribePlaylistsBusy = (listener: () => void): (() => void) => {
+  playlistsBusyListeners.add(listener);
+  return () => { playlistsBusyListeners.delete(listener); };
+};
+const getPlaylistsBusySnapshot = (): PlaylistsBusyState => playlistsBusyState;
+const setPlaylistsBusy = (patch: Partial<PlaylistsBusyState>): void => {
+  playlistsBusyState = { ...playlistsBusyState, ...patch };
+  playlistsBusyListeners.forEach((listener) => listener());
+};
+const usePlaylistsBusy = (): PlaylistsBusyState =>
+  useSyncExternalStore(subscribePlaylistsBusy, getPlaylistsBusySnapshot, getPlaylistsBusySnapshot);
+
 export const PlaylistsView: React.FC<{
   /** Draft lifted into App, so leaving this tab does not discard a dirty draft. */
   draftState?: PlaylistsDraftState | null;
@@ -198,11 +226,15 @@ export const PlaylistsView: React.FC<{
   // opened (vs brand-new): a missing store copy at save means "deleted elsewhere"
   // only for the former — a new playlist legitimately has no store copy yet.
   const [draftExisted, setDraftExisted] = useState<boolean>(() => draftState?.existed ?? (draftState?.original ? useAppStore.getState().playlists.some((p) => p.playlistId === draftState.original?.playlistId) : false));
-  const [savingDraft, setSavingDraft] = useState(false);
+  // Saving/importing flags live in the module registry above, surviving a
+  // tab-switch remount mid-flight instead of resetting to false on return.
+  const playlistsBusy = usePlaylistsBusy();
+  const savingDraft = playlistsBusy.savingDraft;
+  const setSavingDraft = (value: boolean) => setPlaylistsBusy({ savingDraft: value });
   // An import in flight: the trigger stays disabled and re-entry is refused,
   // so a second file picked mid-import cannot interleave its writes.
-  const [importingPlaylists, setImportingPlaylists] = useState(false);
-  const importingPlaylistsRef = useRef(false);
+  const importingPlaylists = playlistsBusy.importingPlaylists;
+  const setImportingPlaylists = (value: boolean) => setPlaylistsBusy({ importingPlaylists: value });
   // Latest-value mirrors for async completions (save/import/remove) that must not
   // act on the draft captured when they started.
   const draftRef = useRef(draft);
@@ -276,7 +308,8 @@ export const PlaylistsView: React.FC<{
   };
 
   const saveDraft = async () => {
-    if (!draft || savingDraft) return;
+    // Mutual exclusion with an import: neither may write while the other runs.
+    if (!draft || playlistsBusyState.savingDraft || playlistsBusyState.importingPlaylists) return;
     // Reconcile with the store first: the same playlist may have been edited in the
     // details drawer (or elsewhere) since this draft was opened. If the store copy no
     // longer matches the draft's base, refresh the draft from the store and abort —
@@ -321,7 +354,7 @@ export const PlaylistsView: React.FC<{
     if (!ok) return;
     try {
       await deletePlaylist(p.playlistId);
-      if (draftRef.current?.playlistId === p.playlistId) closeDraft();
+      if (livePlaylistsDraftRef.current?.playlistId === p.playlistId) closeDraft();
       toast.info(`Deleted “${p.name}”`, async () => { await savePlaylist(p); });
     } catch (err) { toast.error(err, 'Could not delete'); }
   };
@@ -373,9 +406,11 @@ export const PlaylistsView: React.FC<{
     if ((state.presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0 };
     // Trim keys everywhere: lookups, writes and rollback all use the trimmed form the
     // backend stores, so a padded key can't miss its prior value or default.
-    const importedProps: Record<string, string | number | boolean> = {};
+    // Null-prototype objects: a "__proto__" key must assign as an own
+    // property, not mutate the prototype (and vanish from Object.entries).
+    const importedProps: Record<string, string | number | boolean> = Object.create(null);
     for (const [rawKey, value] of Object.entries(preset.properties)) importedProps[rawKey.trim()] = value;
-    const rollbackProps: Record<string, string | number | boolean> = {};
+    const rollbackProps: Record<string, string | number | boolean> = Object.create(null);
     let missingKeys = 0;
     for (const key of Object.keys(importedProps)) {
       const prior = wallpaper.userProperties[key];
@@ -421,8 +456,8 @@ export const PlaylistsView: React.FC<{
 
   const importPlaylists = async (fileList: FileList | null) => {
     const file = fileList?.[0];
-    if (!file || importingPlaylistsRef.current) return;
-    importingPlaylistsRef.current = true;
+    // Mutual exclusion with a save: neither may write while the other runs.
+    if (!file || playlistsBusyState.importingPlaylists || playlistsBusyState.savingDraft) return;
     setImportingPlaylists(true);
     try {
     if (file.size > MAX_PLAYLIST_IMPORT_BYTES) {
@@ -508,7 +543,6 @@ export const PlaylistsView: React.FC<{
       if (fileRef.current) fileRef.current.value = '';
     }
     } finally {
-      importingPlaylistsRef.current = false;
       setImportingPlaylists(false);
       if (fileRef.current) fileRef.current.value = '';
     }
@@ -527,7 +561,7 @@ export const PlaylistsView: React.FC<{
             <button type="button" className="button" onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
-            <button type="button" className="button" disabled={importingPlaylists} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
+            <button type="button" className="button" disabled={importingPlaylists || savingDraft} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
               <Upload size={14} /> {importingPlaylists ? 'Loading…' : 'Load playlists from a file'}
             </button>
             <input
@@ -535,7 +569,7 @@ export const PlaylistsView: React.FC<{
               type="file"
               accept="application/json,.json"
               aria-label="Import playlist file"
-              disabled={importingPlaylists}
+              disabled={importingPlaylists || savingDraft}
               style={{ display: 'none' }}
               onChange={(e) => void importPlaylists(e.target.files)}
             />
@@ -558,7 +592,7 @@ export const PlaylistsView: React.FC<{
                   {users.length ? `Playing on: ${users.join(', ')}` : 'Not used by any display'}
                 </div>
               </div>
-              <button type="button" className="button" aria-label={`Edit ${p.name}`} onClick={() => void editPlaylist(p)}>
+              <button type="button" className="button" aria-label={`Edit ${p.name}`} disabled={savingDraft} onClick={() => void editPlaylist(p)}>
                 <Pencil size={13} /> Edit
               </button>
               <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={savingDraft} onClick={() => void removePlaylist(p)}>
@@ -598,7 +632,7 @@ export const PlaylistsView: React.FC<{
             <button
               type="button"
               className="button button-primary"
-              disabled={!playlistIsValid(draft) || savingDraft}
+              disabled={!playlistIsValid(draft) || savingDraft || importingPlaylists}
               onClick={() => void saveDraft()}
             >
               <Save size={14} /> {savingDraft ? 'Saving…' : 'Save playlist'}

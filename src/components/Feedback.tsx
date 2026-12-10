@@ -51,7 +51,14 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
               feedbackToast.error(err, 'Undo failed');
               // Disabling Undo dropped its focus to <body>; a failure leaves
               // the toast here to retry, so give the button its focus back.
-              if (hadFocus) requestAnimationFrame(() => undoRef.current?.focus());
+              // The failure toast may have superseded this one, so fall back
+              // to a stable query for the successor Undo (or its dismiss).
+              if (hadFocus) requestAnimationFrame(() => {
+                const mine = undoRef.current?.isConnected ? undoRef.current : null;
+                const successor = document.querySelector<HTMLButtonElement>('.toast-stack .toast-undo:not(:disabled)')
+                  ?? document.querySelector<HTMLButtonElement>('.toast-stack .toast-close:not(:disabled)');
+                (mine ?? successor)?.focus();
+              });
             }
           }}>
           {undoing ? 'Undoing…' : 'Undo'}
@@ -318,6 +325,17 @@ export const StatusBanner: React.FC = () => {
   const hoverPausedRef = useRef(false);
   const focusPausedRef = useRef(false);
   const bannerUndoRef = useRef<HTMLButtonElement>(null);
+  const bannerElRef = useRef<HTMLDivElement>(null);
+  // Last known pointer position (window-level, so a cursor already resting
+  // over the banner slot when a replacement mounts is still known) plus
+  // whether pointer enter/leave last said it was inside the banner.
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const pointerInsideBannerRef = useRef(false);
+  useEffect(() => {
+    const track = (event: MouseEvent) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; };
+    window.addEventListener('mousemove', track, { passive: true });
+    return () => window.removeEventListener('mousemove', track);
+  }, []);
   // Each plain toast is shown here at most once: only an id newer than every id already
   // shown may become the banner, and a superseded plain predecessor must not resurrect
   // with a fresh timer when its successor is dismissed. A retained Undo toast is the
@@ -338,12 +356,29 @@ export const StatusBanner: React.FC = () => {
   }, [toasts, latest, shownId]);
   const shown = shownId !== null ? (toasts.find((t) => t.id === shownId) ?? null) : null;
   const undoing = shown !== null && undoingId === shown.id;
-  // A new banner message gets fresh pause state: the keyed remount alone does
-  // not reset refs held by this component, and a stale pause from the
-  // previous message would keep the new one from ever dismissing.
+  // A new banner message gets fresh pause state — but recomputed, not
+  // blanket-reset: under a stationary cursor the replacement banner mounts
+  // beneath the pointer without any mouseenter, and clearing hover would
+  // let the timer dismiss a banner the pointer is still over. Recompute
+  // from the last pointer position (elementFromPoint / bounds) and the
+  // enter/leave record, and likewise for focus actually inside the new
+  // banner, instead of losing a still-valid pause.
   useEffect(() => {
-    hoverPausedRef.current = false;
-    focusPausedRef.current = false;
+    const el = bannerElRef.current;
+    let hover = pointerInsideBannerRef.current;
+    if (!hover && el && lastPointerRef.current) {
+      const { x, y } = lastPointerRef.current;
+      try {
+        const at = document.elementFromPoint?.(x, y);
+        if (at && el.contains(at)) hover = true;
+      } catch { /* elementFromPoint unavailable: bounds check below */ }
+      if (!hover) {
+        const rect = el.getBoundingClientRect?.();
+        if (rect && (rect.width > 0 || rect.height > 0) && x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) hover = true;
+      }
+    }
+    hoverPausedRef.current = hover;
+    focusPausedRef.current = !!(el && document.activeElement && el.contains(document.activeElement));
   }, [shown?.id]);
   useEffect(() => {
     // Pause dismissal while an Undo is in flight (see ToastItem), while hovered,
@@ -363,9 +398,11 @@ export const StatusBanner: React.FC = () => {
   return (
     <div className="status-banner-slot" aria-live="polite">
       {shown && (
-        <div key={shown.id} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
+        <div key={shown.id} ref={bannerElRef} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
           title={shown.message}
-          onMouseEnter={() => { hoverPausedRef.current = true; }} onMouseLeave={() => { hoverPausedRef.current = false; }}
+          onMouseMove={(event) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; }}
+          onMouseEnter={() => { hoverPausedRef.current = true; pointerInsideBannerRef.current = true; }}
+          onMouseLeave={() => { hoverPausedRef.current = false; pointerInsideBannerRef.current = false; }}
           onFocusCapture={() => { focusPausedRef.current = true; }}
           onBlurCapture={(event) => {
             if (!event.currentTarget.contains(event.relatedTarget as Node)) focusPausedRef.current = false;
@@ -386,8 +423,18 @@ export const StatusBanner: React.FC = () => {
                   setUndoingId((cur) => (cur === myId ? null : cur));
                   feedbackToast.error(err, 'Undo failed');
                   // Re-enabling Undo must hand its dropped focus back, so the
-                  // failure stays keyboard-retryable in place.
-                  if (hadFocus) requestAnimationFrame(() => bannerUndoRef.current?.focus());
+                  // failure stays keyboard-retryable in place. The failure
+                  // toast supersedes this banner (newest toast wins), which
+                  // unmounts this Undo button — refocusing the stale ref
+                  // would no-op, so query the successor banner stably for
+                  // its Undo (or Close) and focus that instead.
+                  if (hadFocus) requestAnimationFrame(() => {
+                    const mine = bannerUndoRef.current?.isConnected ? bannerUndoRef.current : null;
+                    const slot = document.querySelector('.status-banner-slot');
+                    const successor = slot?.querySelector<HTMLButtonElement>('.status-banner-undo:not(:disabled)')
+                      ?? slot?.querySelector<HTMLButtonElement>('.status-banner-close:not(:disabled)');
+                    (mine ?? successor)?.focus();
+                  });
                 }
               }}>
               {undoing ? 'Undoing…' : 'Undo'}

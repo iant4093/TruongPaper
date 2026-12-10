@@ -250,7 +250,10 @@ pub const TEXT_UNITS_PER_POINT: f32 = 300.0 / 72.0;
 pub struct FontMetrics<'a> {
     font: &'a FontVec,
     scale: PxScale,
-    pointsize: f32,
+    /// Pointsize before any cap scaling (the value `text_px_scale` clamped).
+    base_pointsize: f32,
+    /// Cap shrink applied *outside* the [`text_px_scale`] clamp (1.0 normally).
+    scale_factor: f32,
 }
 
 impl<'a> FontMetrics<'a> {
@@ -258,7 +261,27 @@ impl<'a> FontMetrics<'a> {
         Self {
             font,
             scale: PxScale::from(text_px_scale(font, pointsize)),
-            pointsize,
+            base_pointsize: pointsize,
+            scale_factor: 1.0,
+        }
+    }
+
+    /// Measurements at `pointsize` shrunk by `cap_scale`, applied outside the
+    /// [`text_px_scale`] clamp: scaling the pointsize first let the clamp
+    /// `[1, 4096]` swallow the shrink for out-of-range pointsizes (a huge
+    /// pointsize stayed at the 4096 ceiling however far it was scaled down,
+    /// a tiny one stayed at the 1.0 floor), so layout and glyphs never moved.
+    pub fn with_cap_scale(font: &'a FontVec, pointsize: f32, cap_scale: f32) -> Self {
+        let factor = if cap_scale.is_finite() {
+            cap_scale.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            font,
+            scale: PxScale::from(text_px_scale(font, pointsize) * factor),
+            base_pointsize: pointsize,
+            scale_factor: factor,
         }
     }
 }
@@ -284,7 +307,9 @@ impl TextMetrics for FontMetrics<'_> {
     fn advance(&self, c: char) -> f32 {
         let f = self.font.as_scaled(self.scale);
         if let Some(fb) = fallback_font_for(self.font, c) {
-            let fs = fb.as_scaled(PxScale::from(text_px_scale(fb, self.pointsize)));
+            let fs = fb.as_scaled(PxScale::from(
+                text_px_scale(fb, self.base_pointsize) * self.scale_factor,
+            ));
             return fs.h_advance(fs.glyph_id(c));
         }
         f.h_advance(f.glyph_id(c))
@@ -365,17 +390,49 @@ pub fn grow_text_box(
     ((w, h), (dx, dy))
 }
 
+/// Native (pre-cap) bitmap box for a layer: the grown layer box, or the
+/// measured text when the layer has none. [`bitmap_size`] caps this into
+/// the allocatable bitmap; [`rasterize`] takes this native box and caps
+/// the bitmap itself, so layout starts from the pre-cap layer box instead
+/// of the already-shrunk one.
+pub fn native_bitmap_size(
+    font: &FontVec,
+    text: &str,
+    style: &TextStyle,
+    layer: (f32, f32),
+) -> (u32, u32) {
+    // Saturate into u32 range before the cast: a >u32::MAX magnitude `as u32`
+    // would wrap to a tiny side and distort the bitmap (the caps in
+    // `bitmap_size` would then see the wrapped value, not the real one).
+    let raw = |v: f32| (v.ceil().max(1.0) as u64).max(1).min(u32::MAX as u64) as u32;
+    let valid = |v: f32| v.is_finite() && v >= 1.0;
+    let (mut w, mut h) = layer;
+    if valid(w) && valid(h) {
+        let ((gw, gh), _) =
+            grow_text_box(&FontMetrics::new(font, style.pointsize), text, style, layer);
+        return (raw(gw), raw(gh));
+    }
+    let (mw, mh) = measure_text(
+        &FontMetrics::new(font, style.pointsize),
+        text,
+        style.padding,
+    );
+    if !valid(w) {
+        w = mw;
+    }
+    if !valid(h) {
+        h = mh;
+    }
+    (raw(w), raw(h))
+}
+
 /// Bitmap size for a layer: the layer size, or the measured text when the layer has none.
 pub fn bitmap_size(font: &FontVec, text: &str, style: &TextStyle, layer: (f32, f32)) -> (u32, u32) {
     // Area cap first (proportional), then the per-side cap (also proportional):
     // clamping each side independently first distorts the aspect ratio before
     // the area cap ever sees the real shape.
-    let sized = |w: f32, h: f32| -> (u32, u32) {
-        // Saturate into u32 range before the cast: a >u32::MAX magnitude `as u32`
-        // would wrap to a tiny side and distort the bitmap (the caps below then see
-        // the wrapped value, not the real one).
-        let raw = |v: f32| (v.ceil().max(1.0) as u64).max(1).min(u32::MAX as u64);
-        let (w, h) = cap_bitmap_dims(raw(w) as u32, raw(h) as u32);
+    let sized = |nw: u32, nh: u32| -> (u32, u32) {
+        let (w, h) = cap_bitmap_dims(nw, nh);
         let (mut w, mut h) = (w as u64, h as u64);
         let side_scale = (MAX_TEXT_BITMAP_DIMENSION as f64 / w as f64)
             .min(MAX_TEXT_BITMAP_DIMENSION as f64 / h as f64)
@@ -386,27 +443,8 @@ pub fn bitmap_size(font: &FontVec, text: &str, style: &TextStyle, layer: (f32, f
         }
         (w as u32, h as u32)
     };
-    let valid = |v: f32| v.is_finite() && v >= 1.0;
-    let (mut w, mut h) = layer;
-    if valid(w) && valid(h) {
-        let ((gw, gh), _) =
-            grow_text_box(&FontMetrics::new(font, style.pointsize), text, style, layer);
-        return sized(gw, gh);
-    }
-    if !valid(w) || !valid(h) {
-        let (mw, mh) = measure_text(
-            &FontMetrics::new(font, style.pointsize),
-            text,
-            style.padding,
-        );
-        if !valid(w) {
-            w = mw;
-        }
-        if !valid(h) {
-            h = mh;
-        }
-    }
-    sized(w, h)
+    let (nw, nh) = native_bitmap_size(font, text, style, layer);
+    sized(nw, nh)
 }
 
 /// Draws `text` into a `width` x `height` bitmap.
@@ -426,11 +464,11 @@ pub fn rasterize(
     // bitmap, scale the pointsize (and padding) by the same factor so layout and
     // glyphs shrink together into the capped box.
     //
-    // In production `bitmap_size` caps the dims *before* `rasterize` is
-    // called, so the native-vs-capped comparison above is always 1.0 there
-    // and the shrink never happened. Derive the scale from the native
-    // layout instead: grow the box the text needs at the native pointsize
-    // (as `bitmap_size` did pre-cap) and scale by capped-box / layout-box.
+    // Callers pass the *native* (pre-cap) box (`native_bitmap_size`) and the
+    // cap is applied here, so the layout below grows from the pre-cap layer
+    // box: deriving it from the already-capped dims made any text measured
+    // at the native pointsize look oversized and shrink twice. Scale by
+    // capped-box / layout-box from that native layout.
     let native_scale =
         ((width as f64 / native_w as f64).min(height as f64 / native_h as f64)).clamp(0.0, 1.0);
     let mut scaled_style = style.clone();
@@ -444,7 +482,7 @@ pub fn rasterize(
         &FontMetrics::new(font, scaled_style.pointsize),
         text,
         &scaled_style,
-        (width as f32, height as f32),
+        (native_w as f32, native_h as f32),
     );
     let layout_scale =
         if layout_w.is_finite() && layout_h.is_finite() && layout_w > 0.0 && layout_h > 0.0 {
@@ -453,12 +491,18 @@ pub fn rasterize(
             1.0
         };
     let cap_scale = native_scale.min(layout_scale) as f32;
+    // Apply the shrink outside the `text_px_scale` clamp (see
+    // `FontMetrics::with_cap_scale`): the style pointsize is still scaled
+    // for padding/layout bookkeeping, but the actual glyph scale is the
+    // clamped native scale times this factor.
+    let base_pointsize = scaled_style.pointsize;
+    let cap_factor = if cap_scale < 1.0 { cap_scale } else { 1.0 };
     if cap_scale < 1.0 && scaled_style.pointsize.is_finite() && scaled_style.pointsize > 0.0 {
         scaled_style.pointsize *= cap_scale;
         scaled_style.padding *= cap_scale;
     }
     let style = &scaled_style;
-    let metrics = FontMetrics::new(font, style.pointsize);
+    let metrics = FontMetrics::with_cap_scale(font, base_pointsize, cap_factor);
     let scaled = font.as_scaled(metrics.scale);
     for line in layout_text(&metrics, text, (width as f32, height as f32), style) {
         let mut x = line.x;
@@ -466,7 +510,7 @@ pub fn rasterize(
         for c in line.text.chars() {
             if let Some(fb) = fallback_font_for(font, c) {
                 // The scene's font lacks this glyph (CJK): draw it from a system font.
-                let fscale = PxScale::from(text_px_scale(fb, style.pointsize));
+                let fscale = PxScale::from(text_px_scale(fb, base_pointsize) * cap_factor);
                 let fs = fb.as_scaled(fscale);
                 let id = fs.glyph_id(c);
                 prev = None;

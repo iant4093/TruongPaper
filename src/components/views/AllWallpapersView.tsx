@@ -1,5 +1,4 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { Images, Search, X } from 'lucide-react';
 import { isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
@@ -252,7 +251,9 @@ export const AllWallpapersView: React.FC<{
         if (seq === applySeq.current) toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`);
         return;
       }
-      // A newer click may have won while the trust check was in flight.
+      // A newer click may have won while the trust check was in flight:
+      // re-read the sequence immediately before invoking the apply (the
+      // backend call inside the store), so only the newest click applies.
       if (seq !== applySeq.current) return;
       await applyMonitorSource(activeMonitorId, source);
       if (seq === applySeq.current) toast.success(`Now showing ${title}`);
@@ -312,16 +313,12 @@ export const AllWallpapersView: React.FC<{
   // `loaded && !loadFailed` is not proof the playlist list actually arrived:
   // the store loads playlist_list soft (a failure lands as null → the prior,
   // possibly empty, list), so a stored 'playlists' filter could be normalized
-  // away over a failed playlist load. Gate on our own playlist_list success
-  // (the store exposes no playlistsLoaded flag; see the integration note).
-  const [playlistsLoaded, setPlaylistsLoaded] = useState(false);
-  useEffect(() => {
-    let alive = true;
-    invoke<Playlist[]>('playlist_list')
-      .then(() => { if (alive) setPlaylistsLoaded(true); })
-      .catch(() => { if (alive) setPlaylistsLoaded(false); });
-    return () => { alive = false; };
-  }, []);
+  // away over a failed playlist load. Gate on the store's playlistsLoaded
+  // flag instead of a local probe. Subscribing to the flag doubles as the
+  // Retry re-probe: the load-error Retry calls refreshAll, and when its
+  // playlist fetch lands the flag flips true and the normalization effect
+  // below re-runs against the fresh flag.
+  const playlistsLoaded = useAppStore((s) => s.playlistsLoaded);
   // A stored type/playlist filter whose entries no longer exist displays as
   // "all" (see `filter` above) without updating state: normalize the stored
   // selection (persisting 'all') once the library has actually loaded, so a

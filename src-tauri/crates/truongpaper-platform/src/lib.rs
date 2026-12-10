@@ -36,6 +36,7 @@ pub use application::{
     application_launch_args, application_wallpapers_supported,
     is_wallpaper_type_supported_on_this_os,
 };
+pub use display_identity::stable_id_for_gdi_name;
 pub use geometry::ScreenRect;
 pub use policy::{
     apply_system_policy, decide_occlusion_by_coverage, decide_occlusion_snapshot,

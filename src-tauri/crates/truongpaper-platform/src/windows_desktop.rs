@@ -515,12 +515,34 @@ pub unsafe fn attach_hwnd_to_desktop(
         // Restore the original parent (or detach back to a top-level window when it
         // had none — leaving it parented to the desktop layer with top-level styles
         // restored would strand it invisibly), then the original styles and rect.
-        // A failed parent restore is logged: proceeding silently would leave the
-        // window somewhere neither the caller nor this rollback expects.
+        // The restore is retried with backoff and verified by reading the
+        // parent back (the windows crate maps a previous NULL parent to
+        // `Err` even on success, so its result alone cannot prove failure):
+        // a single failed `SetParent` must not strand the window under the
+        // desktop layer. If every retry fails, the failure is logged loudly
+        // and this attach still reports failure, so the caller's
+        // re-attach/refresh path (which re-derives parentage from scratch)
+        // is forced instead of the window being believed rolled back.
+        let restore_parent = |target: Option<HWND>| -> bool {
+            for attempt in 0..3u32 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt) * 10));
+                }
+                let _ = SetParent(hwnd, target);
+                let actual = GetParent(hwnd).ok().filter(|p| !p.0.is_null());
+                if actual == target {
+                    return true;
+                }
+            }
+            false
+        };
         let (pos_x, pos_y) = match orig_parent {
             Some(parent) => {
-                if let Err(err) = SetParent(hwnd, Some(parent)) {
-                    tracing::warn!("attach rollback: restoring parent failed: {err}");
+                if !restore_parent(Some(parent)) {
+                    tracing::warn!(
+                        "attach rollback: restoring parent failed after retries; \
+                         window left with unexpected parent (attach reported failed)"
+                    );
                 }
                 let mut pts = [POINT {
                     x: orig_rect.left,
@@ -530,8 +552,12 @@ pub unsafe fn attach_hwnd_to_desktop(
                 (pts[0].x, pts[0].y)
             }
             None => {
-                if let Err(err) = SetParent(hwnd, None) {
-                    tracing::warn!("attach rollback: detaching to top-level failed: {err}");
+                if !restore_parent(None) {
+                    tracing::warn!(
+                        "attach rollback: detaching to top-level failed after \
+                         retries; window left with unexpected parent (attach \
+                         reported failed)"
+                    );
                 }
                 (orig_rect.left, orig_rect.top)
             }
@@ -1153,13 +1179,21 @@ fn spawn_desktop_lifecycle_watcher_impl(
                     // never fires for other monitors' DPI changes.
                     let (_initial_monitors, initial_fingerprint, initial_complete) =
                         monitor_topology_snapshot();
-                    let mut last_fingerprint =
-                        if fingerprint_complete(&initial_fingerprint, initial_complete) {
-                            *TOPOLOGY_BASELINE.lock() = Some(initial_fingerprint.clone());
-                            initial_fingerprint
-                        } else {
-                            Vec::new()
-                        };
+                    let initial_is_complete =
+                        fingerprint_complete(&initial_fingerprint, initial_complete);
+                    let mut last_fingerprint = if initial_is_complete {
+                        *TOPOLOGY_BASELINE.lock() = Some(initial_fingerprint.clone());
+                        initial_fingerprint
+                    } else {
+                        Vec::new()
+                    };
+                    // An incomplete initial snapshot leaves no baseline to
+                    // compare the first complete poll against: the first
+                    // complete fingerprint then seeds the baseline silently
+                    // instead of emitting a spurious topology change at
+                    // startup (a shared baseline installed by the wndproc
+                    // before that poll counts as seeded — see the poll).
+                    let mut baseline_seeded = initial_is_complete;
                     let mut last_check = std::time::Instant::now();
                     loop {
                         // Recheck abandonment every iteration (the pump wakes
@@ -1210,9 +1244,20 @@ fn spawn_desktop_lifecycle_watcher_impl(
                                 if *shared != last_fingerprint && fingerprint_complete(shared, true)
                                 {
                                     last_fingerprint = shared.clone();
+                                    baseline_seeded = true;
                                 }
                             }
                             if fingerprint_complete(&fingerprint, enumeration_complete)
+                                && !baseline_seeded
+                            {
+                                // Seed silently (see `baseline_seeded`): store
+                                // this first complete fingerprint as the
+                                // baseline without emitting, so an unchanged
+                                // topology is not reported as a change.
+                                last_fingerprint = fingerprint.clone();
+                                *TOPOLOGY_BASELINE.lock() = Some(fingerprint);
+                                baseline_seeded = true;
+                            } else if fingerprint_complete(&fingerprint, enumeration_complete)
                                 && fingerprint != last_fingerprint
                             {
                                 // Refresh stable ids *before* they are
@@ -1226,12 +1271,25 @@ fn spawn_desktop_lifecycle_watcher_impl(
                                 let mut monitors = monitors;
                                 refresh_monitor_ids(&mut monitors);
                                 let fingerprint = topology_fingerprint(&monitors);
-                                last_fingerprint = fingerprint.clone();
-                                *TOPOLOGY_BASELINE.lock() = Some(fingerprint);
-                                if !lifecycle_send(DesktopLifecycleEvent::DisplayTopologyChanged(
-                                    monitors,
-                                )) {
-                                    break; // receiver gone/slot cleared: exit watcher
+                                // Recheck completeness/inequality on the
+                                // recomputed fingerprint before storing or
+                                // sending: the refresh/recompute above is a
+                                // new generation (a monitor may have vanished
+                                // or its DPI read may now fail), and it must
+                                // never store/send a fingerprint that is
+                                // incomplete or no longer differs from the
+                                // baseline. A failed recheck simply leaves
+                                // the baseline untouched for the next poll.
+                                if fingerprint_complete(&fingerprint, enumeration_complete)
+                                    && fingerprint != last_fingerprint
+                                {
+                                    last_fingerprint = fingerprint.clone();
+                                    *TOPOLOGY_BASELINE.lock() = Some(fingerprint);
+                                    if !lifecycle_send(
+                                        DesktopLifecycleEvent::DisplayTopologyChanged(monitors),
+                                    ) {
+                                        break; // receiver gone/slot cleared: exit watcher
+                                    }
                                 }
                             }
                         }
@@ -1315,8 +1373,18 @@ pub fn display_gpu_names() -> Vec<String> {
             let name = String::from_utf16_lossy(&desc.Description[..len])
                 .trim()
                 .to_string();
-            if !name.is_empty() && !found.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
-                found.push((name, outputs));
+            if !name.is_empty() {
+                // Merge counts per name: two adapters reporting the same
+                // description (e.g. identical GPUs) must rank by their
+                // combined attached-display count, not the first one's.
+                if let Some(entry) = found
+                    .iter_mut()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&name))
+                {
+                    entry.1 = entry.1.saturating_add(outputs);
+                } else {
+                    found.push((name, outputs));
+                }
             }
         }
         // Stable: equal counts keep DXGI's order.

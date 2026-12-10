@@ -240,21 +240,58 @@ export const MonitorsView: React.FC = () => {
     try {
       await pickerInFlightRef.current?.catch(() => {});
       if (seq !== showsSeq.current) return;
-      // Snapshot the source and target list at click time; neither may drift mid-clone.
+      // Read the source at apply time, not from the click-time render
+      // snapshot: the picker/trust awaits above can outlive a source change
+      // on the active display, and cloning the stale source would overwrite
+      // what it now shows. Re-read after every trust await too, and trust
+      // whatever source is current when the applies actually start.
       const activeId = active.monitorId;
-      const activeSource = active.activeSource;
-      const targets = monitors.map((m) => m.monitorId);
-      if (activeSource.kind === 'workshop') {
-        const wallpaper = wallpapers.find((w) => w.wallpaperId === activeSource.wallpaperId);
-        if (wallpaper?.type === 'application') {
-          let trusted = false;
-          try { trusted = await ensureApplicationTrusted(wallpaper); }
-          catch (err) { toast.error(err, `Could not check trust for ${wallpaper.title}`); return; }
-          if (!trusted) { toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`); return; }
-          forgetUntrusted(wallpaper.wallpaperId);
+      const readActiveSource = (): WallpaperSource | undefined =>
+        useAppStore.getState().monitors.find((m) => m.monitorId === activeId)?.activeSource;
+      let activeSource = readActiveSource();
+      if (!activeSource) return;
+      for (;;) {
+        const sourceNow = activeSource;
+        if (sourceNow.kind === 'workshop') {
+          const wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === sourceNow.wallpaperId);
+          if (wallpaper?.type === 'application') {
+            let trusted = false;
+            try { trusted = await ensureApplicationTrusted(wallpaper); }
+            catch (err) { toast.error(err, `Could not check trust for ${wallpaper.title}`); return; }
+            if (!trusted) { toast.info(`“${wallpaper.title}” was not run — it needs your trust first.`); return; }
+            forgetUntrusted(wallpaper.wallpaperId);
+          }
         }
+        if (seq !== showsSeq.current) return;
+        const reread = readActiveSource();
+        if (!reread) return;
+        if (sourceKey(reread) === sourceKey(activeSource)) break;
+        activeSource = reread;
       }
-      if (seq !== showsSeq.current) return;
+      const targets = useAppStore.getState().monitors.map((m) => m.monitorId);
+      if (!targets.includes(activeId)) return;
+      // Landed verification: a secondary in span mode renders the routed
+      // span (primary) source, so compare that entry — not the secondary's
+      // own activeSource, which the backend leaves as its pinned/own state.
+      const matchesExpected = (monitorId: string, expected: WallpaperSource): boolean => {
+        const state = useAppStore.getState();
+        const landed = state.monitors.find((m) => m.monitorId === monitorId);
+        if (!landed) return false;
+        if (sourceKey(landed.activeSource) === sourceKey(expected)) return true;
+        if (state.settings?.multiMonitorMode === 'span') {
+          const primary = state.monitors.find((m) => m.isPrimary) ?? state.monitors[0];
+          if (primary && primary.monitorId !== monitorId) {
+            const landedItem = currentWallpaperForMonitor(landed, state.wallpapers, state.photoStatus).wallpaper;
+            const pinnedNative = !!landedItem && (landedItem.type === 'video' || landedItem.type === 'web' || landedItem.type === 'application');
+            const primaryResolved = currentWallpaperForMonitor(primary, state.wallpapers, state.photoStatus);
+            const spanEligible = primary.activeSource.kind === 'photo_api'
+              || primaryResolved.wallpaper?.type === 'scene'
+              || (!!primaryResolved.photo && !primaryResolved.wallpaper);
+            if (!pinnedNative && spanEligible) return sourceKey(primary.activeSource) === sourceKey(expected);
+          }
+        }
+        return false;
+      };
       // Continue past a single display's failure and report the partial result,
       // instead of aborting the remaining displays on the first error.
       // CancelledError is a parked trust prompt, not a failure to toast: it
@@ -275,10 +312,10 @@ export const MonitorsView: React.FC = () => {
           // A resolved apply whose result never landed (superseded in the
           // store, or a backend no-op) must not count as cloned: verify the
           // display actually ended up showing the cloned source.
-          const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
-          if (!landed || sourceKey(landed.activeSource) !== sourceKey(activeSource)) {
+          if (!matchesExpected(monitorId, activeSource)) {
             failed += 1;
-            firstError ??= new Error(`${monitorLabel(landed ?? (monitors.find((m) => m.monitorId === monitorId) ?? active))} did not change`);
+            const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+            firstError ??= new Error(`${monitorLabel(landed ?? (useAppStore.getState().monitors.find((m) => m.monitorId === monitorId) ?? active))} did not change`);
           } else cloned += 1;
         }
         catch (err) {
@@ -286,9 +323,20 @@ export const MonitorsView: React.FC = () => {
           else { failed += 1; firstError ??= err; }
         }
       }
+      // Include the active display itself in verification: if its source
+      // changed under the clone (rotation, another window), the targets got
+      // a source the origin no longer shows and "all displays" must not
+      // report success.
+      const activeMatches = matchesExpected(activeId, activeSource);
+      if (!activeMatches) {
+        failed += 1;
+        const landedActive = useAppStore.getState().monitors.find((m) => m.monitorId === activeId);
+        firstError ??= new Error(`${monitorLabel(landedActive ?? active)} did not change`);
+      }
+      const shownCount = cloned + (activeMatches ? 1 : 0);
       const parkedNote = parked > 0 ? ` ${parked} display${parked === 1 ? '' : 's'} ${parked === 1 ? 'is' : 'are'} waiting on the trust confirmation shown — confirm it, then show on all displays again for the rest.` : '';
       if (failed === 0 && parked === 0) toast.success(`Showing ${describeSource(activeSource, lookup)} on all displays`);
-      else if (cloned > 0) toast.error(firstError ?? new Error('some displays could not be changed'), `Showed it on ${cloned + 1} of ${targets.length} displays — the rest could not be changed.${parkedNote}`);
+      else if (cloned > 0) toast.error(firstError ?? new Error('some displays could not be changed'), `Showed it on ${shownCount} of ${targets.length} displays — the rest could not be changed.${parkedNote}`);
       else if (firstError !== null) toast.error(firstError, `Could not show it on every display.${parkedNote}`);
       else if (parked > 0) toast.info(`Could not show it on every display yet.${parkedNote}`);
     } catch (err) {
@@ -427,7 +475,11 @@ export const MonitorsView: React.FC = () => {
             onChange={(syncLockScreen) => {
               // Bump at capture: this save supersedes any in-flight lock-screen
               // settlement, whose late result must not overwrite this toggle's.
+              // The bump also supersedes an in-flight capture: reset its
+              // pending flag here, since that capture's finally (seq-guarded)
+              // will no longer clear it and the button would stick disabled.
               const seq = ++lockScreenSeq.current;
+              setLockScreenPending(false);
               setLockScreenStatus(null);
               void updateSettings({ syncLockScreen }).catch((error) => {
                 if (seq === lockScreenSeq.current) setLockScreenStatus(String(error));

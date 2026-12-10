@@ -98,13 +98,39 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
       if (event.key !== 'Escape') return;
       // A picker left open inside a drawer that has since been hidden/inert
       // (the details drawer closes over it) must not consume Escape: close
-      // silently and let the key reach its real owner.
+      // silently and let the key reach its real owner. Hidden detection
+      // walks the ancestor chain (the anchor's own style does not reflect
+      // an ancestor's display:none/[hidden]/visibility collapse/
+      // content-visibility — same walk useModalFocus applies), and the
+      // escape layer is popped synchronously BEFORE the silent close so a
+      // newer layer's handler later in this same keypress already sees
+      // itself as top (effect cleanup would pop only after this dispatch).
       const anchor = panel.current ?? document.getElementById(`${id}-trigger`);
       let hiddenOrInert = !!anchor?.closest?.('[inert]');
       if (!hiddenOrInert && anchor) {
-        try { hiddenOrInert = getComputedStyle(anchor).visibility === 'hidden'; } catch { /* keep false */ }
+        try {
+          let node: HTMLElement | null = anchor;
+          let childOnPath: HTMLElement | null = null;
+          let visibilityDecided = false;
+          while (node && !hiddenOrInert) {
+            if (childOnPath && node.tagName === 'DETAILS' && !node.hasAttribute('open')) {
+              const firstSummary = [...node.children].find((child) => child.tagName === 'SUMMARY');
+              if (firstSummary !== childOnPath) hiddenOrInert = true;
+            }
+            const style = getComputedStyle(node) as CSSStyleDeclaration & { contentVisibility?: string };
+            if (style.contentVisibility === 'hidden') hiddenOrInert = true;
+            else if (style.display === 'none') hiddenOrInert = true;
+            else if (node.hasAttribute('hidden') && style.display === '') hiddenOrInert = true;
+            else if (!visibilityDecided && style.visibility) {
+              if (style.visibility === 'hidden' || style.visibility === 'collapse') hiddenOrInert = true;
+              visibilityDecided = true;
+            }
+            childOnPath = node;
+            node = node.parentElement;
+          }
+        } catch { /* keep the computed verdict so far */ }
       }
-      if (hiddenOrInert) { setOpen(false); return; }
+      if (hiddenOrInert) { popEscapeLayer(layer); setOpen(false); return; }
       if (!isTopEscapeLayer(layer)) return;
       event.preventDefault();
       event.stopPropagation();

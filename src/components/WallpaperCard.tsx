@@ -66,12 +66,31 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     {badge && <span className="wallpaper-badge">{badge}</span>}
   </>;
   const tileRef = useRef<HTMLDivElement>(null);
+  const cardRef = useRef<HTMLElement>(null);
   const applyRef = useRef<HTMLButtonElement>(null);
   const applyHadFocusRef = useRef(false);
   const wasApplyDisabledRef = useRef(false);
+  // Recovery rights end when focus leaves this card entirely for a real
+  // control: Apply's own blur only sees the first hop (often to an in-card
+  // control), so listen at the document level for focus landing outside.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (target instanceof Node && cardRef.current && !cardRef.current.contains(target)) {
+        applyHadFocusRef.current = false;
+      }
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return () => document.removeEventListener('focusin', onFocusIn);
+  }, []);
   // Disabling Apply (applying, or becoming the current wallpaper) drops focus
   // to <body>: when the action settles, give focus back to the tile instead of
   // stranding it — but only if focus was actually lost, never stealing it.
+  // Recovery must not require a prior disabled render: a single transition
+  // straight to disabled (becoming current, losing its display) drops focus
+  // the same way, so any transition that leaves Apply disabled while focus
+  // is on <body> recovers — as does the re-enable settle after a disabled
+  // spell (applying flips off), which the prior-disabled flag still covers.
   useEffect(() => {
     const applyDisabled = !canApply || !!active || !!applying;
     const wasDisabled = wasApplyDisabledRef.current;
@@ -86,13 +105,26 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       applyHadFocusRef.current = false;
       return;
     }
-    if (wasDisabled && !applying && activeEl === document.body) {
+    if ((applyDisabled || wasDisabled) && !applying && activeEl === document.body) {
       applyHadFocusRef.current = false;
       tileRef.current?.focus();
     }
   }, [canApply, active, applying]);
   return (
-    <article className={`wallpaper-card${active ? ' is-current' : ''}`}>
+    <article ref={cardRef} className={`wallpaper-card${active ? ' is-current' : ''}`}
+      onBlurCapture={(event) => {
+        // Focus leaving the card entirely (to a real outside control, or to
+        // <body> from an in-card control other than Apply itself — Apply's
+        // own disable-loss to <body> keeps recovery rights) ends them, even
+        // when the first hop was Apply -> in-card control.
+        const next = event.relatedTarget as Node | null;
+        const fromApply = event.target === applyRef.current;
+        if (next) {
+          if (cardRef.current && !cardRef.current.contains(next)) applyHadFocusRef.current = false;
+        } else if (!fromApply && document.activeElement === document.body) {
+          applyHadFocusRef.current = false;
+        }
+      }}>
       <div className="wallpaper-media">
         {/* Clicking a tile does nothing: the highlight always marks what is on screen. It stays
             focusable for arrow-key moves, and Enter/Space set it as the wallpaper. */}

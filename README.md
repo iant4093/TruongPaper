@@ -183,7 +183,11 @@ npm run app:build
 
 Desktop dev/build commands automatically prepare the checksum-verified `DepotDownloader` sidecar and its license files. Run `npm run bundle:depotdownloader` before running Rust tests directly.
 
-`app:build` signs updates with `~/.tauri/truongpaper.key` or `$TAURI_SIGNING_PRIVATE_KEY`. Generate a key once with `npx tauri signer generate -w ~/.tauri/truongpaper.key`. Without it, use `npx tauri build` for an unsigned local build.
+`app:build` signs updates with `~/.tauri/truongpaper.key` or `$TAURI_SIGNING_PRIVATE_KEY`. Generate a key once with `npx tauri signer generate -w ~/.tauri/truongpaper.key`. Without a signing key, a plain `npx tauri build` fails: `tauri.conf.json` enables updater artifacts (`bundle.createUpdaterArtifacts`) for release builds, and signing those artifacts requires the private key. For an unsigned local build, disable updater artifacts with a `--config` override (the same override CI uses for pull-request builds):
+
+```bash
+npx tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
 
 ## Tests
 

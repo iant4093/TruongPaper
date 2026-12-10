@@ -8,11 +8,11 @@ use crate::{
     ApiPhotoResponse, PhotoListPage, API_PHOTOS_URL, API_RANDOM_URL, MAX_PHOTO_LIST_PAGES,
     PUBLIC_CATALOG_URL,
 };
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use truongpaper_core::{parse_album_slug, CatalogPage, PublicCatalogAlbum};
 use url::Url;
 
@@ -496,75 +496,155 @@ fn is_route_not_found(body: &[u8]) -> bool {
         return v.get("error").and_then(|e| e.as_str()) == Some("not_found");
     }
     // Oversized/truncated error bodies (the transport keeps only a prefix): the route
-    // error field near the start still classifies the 404, so scan the lossy prefix for
-    // an `"error"` KEY whose string value contains `not_found` instead of misreading it
-    // as no-photos. Every occurrence is tried (an earlier quoted `"error"` — e.g. inside
-    // another string value — must not shadow a later real key), and an occurrence whose
-    // opening quote is escaped (`\"error\"` inside a string) is skipped.
+    // error field near the start still classifies the 404, so scan the lossy prefix
+    // for a TOP-LEVEL `"error"` KEY whose decoded string value is exactly
+    // `not_found`, instead of misreading it as no-photos. The scan is depth-aware
+    // (object/array nesting, string state) so a nested `{"detail":{"error":…}}` or an
+    // `"error"` mentioned inside another string value never classifies, and it runs
+    // to the closing quote of the value (bounded only by the body end) rather than a
+    // fixed window that could cut a long value in half. JSON escapes (`\uXXXX`
+    // included) are decoded in keys and values before comparison.
     let text = String::from_utf8_lossy(body);
+    route_not_found_in_truncated(&text)
+}
+
+/// Parses one JSON string token starting at `start` (which must index a `"`),
+/// returning the decoded contents and the index just past the closing quote.
+/// `None` on an unterminated/invalid token (truncation).
+fn parse_json_string_token(text: &str, start: usize) -> Option<(String, usize)> {
     let bytes = text.as_bytes();
-    let mut search_from = 0usize;
-    while let Some(rel) = text[search_from..].find("\"error\"") {
-        let at = search_from + rel;
-        search_from = at + 1;
-        // Escaped quote inside a string literal: count preceding backslashes; an odd
-        // run means this quote is escaped content, not a key delimiter.
-        let mut backslashes = 0usize;
-        let mut j = at;
-        while j > 0 && bytes[j - 1] == b'\\' {
-            backslashes += 1;
-            j -= 1;
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let hex4 = |at: usize| -> Option<u32> {
+        let digits = text.get(at..at.checked_add(4)?)?;
+        if digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            u32::from_str_radix(digits, 16).ok()
+        } else {
+            None
         }
-        if backslashes % 2 == 1 {
-            continue;
-        }
-        // Bounded window after the key, floored to a char boundary (a byte-index cut
-        // through a multi-byte UTF-8 char would panic on slicing).
-        let window_end = {
-            let mut end = (at + 7).saturating_add(256).min(text.len());
-            while end > at && !text.is_char_boundary(end) {
-                end -= 1;
+    };
+    let mut out = String::new();
+    let mut i = start + 1;
+    while i < text.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                i += 1;
+                match esc {
+                    b'u' => {
+                        let code = hex4(i)?;
+                        i += 4;
+                        if (0xD800..0xDC00).contains(&code) {
+                            // High surrogate: combine with a following `\uDC00-\uDFFF`
+                            // low surrogate when present; a lone surrogate never
+                            // equals our ASCII targets, so decode it as U+FFFD.
+                            let paired = if text[i..].starts_with("\\u") {
+                                hex4(i + 2).filter(|low| (0xDC00..0xE000).contains(low))
+                            } else {
+                                None
+                            };
+                            match paired {
+                                Some(low) => {
+                                    let c = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                    out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                                    i += 6;
+                                }
+                                None => out.push('\u{FFFD}'),
+                            }
+                        } else {
+                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                        }
+                    }
+                    b'n' => out.push('\n'),
+                    b't' => out.push('\t'),
+                    b'r' => out.push('\r'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    other => out.push(other as char),
+                }
             }
-            end
-        };
-        let window = &text[at + 7..window_end];
-        if error_value_is_not_found(window) {
-            return true;
+            _ => {
+                let ch = text[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Fallback scan for bodies serde_json could not parse (truncated/oversized):
+/// depth-aware search for a top-level `"error": "not_found"` pair, exact value.
+fn route_not_found_in_truncated(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<u8> = Vec::new();
+    // Next string token is a key of the ROOT object (just after its `{` or a
+    // top-level `,`).
+    let mut expect_root_key = false;
+    let mut i = 0usize;
+    while i < text.len() {
+        match bytes[i] {
+            b'"' => {
+                let Some((decoded, next)) = parse_json_string_token(text, i) else {
+                    return false;
+                };
+                if expect_root_key && stack == [b'{'] && decoded == "error" {
+                    let mut j = next;
+                    while j < text.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b':') {
+                        j += 1;
+                        while j < text.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'"') {
+                            if let Some((value, value_end)) = parse_json_string_token(text, j) {
+                                if value == "not_found" {
+                                    return true;
+                                }
+                                expect_root_key = false;
+                                i = value_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                expect_root_key = false;
+                i = next;
+            }
+            b'{' => {
+                stack.push(b'{');
+                expect_root_key = stack.len() == 1;
+                i += 1;
+            }
+            b'[' => {
+                stack.push(b'[');
+                expect_root_key = false;
+                i += 1;
+            }
+            b'}' | b']' => {
+                stack.pop();
+                expect_root_key = false;
+                i += 1;
+            }
+            b',' => {
+                expect_root_key = stack == [b'{'];
+                i += 1;
+            }
+            b':' => {
+                expect_root_key = false;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
         }
     }
     false
-}
-
-/// Whether a JSON-ish window following an `"error"` key (`: "value"…`) carries a string
-/// value containing `not_found`. Whitespace around the colon is skipped; the value must
-/// be a quoted string (escapes are skipped over, not decoded — `not_found` is plain
-/// ASCII in every spelling that reaches us).
-fn error_value_is_not_found(window: &str) -> bool {
-    let mut chars = window.chars();
-    // Skip whitespace, expect ':', skip whitespace, expect opening quote.
-    let mut next_significant = || chars.by_ref().find(|c| !c.is_whitespace());
-    if next_significant() != Some(':') {
-        return false;
-    }
-    if next_significant() != Some('"') {
-        return false;
-    }
-    let mut value = String::new();
-    let mut escaped = false;
-    for c in chars {
-        if escaped {
-            value.push(c);
-            escaped = false;
-        } else if c == '\\' {
-            escaped = true;
-        } else if c == '"' {
-            break;
-        } else {
-            value.push(c);
-        }
-        // The window itself is bounded (256 bytes), so the collected value is too.
-    }
-    value.contains("not_found")
 }
 
 /// Client for the Ian Truong Photography public API.
@@ -574,11 +654,18 @@ pub struct PhotoApiClient<T> {
     random_url: String,
     catalog_url: String,
     list_url: String,
-    /// Set once the API answered `400` to a `width=` request (deployments before the JPEG tiers
-    /// only accept `width` together with `preview`): later requests from this client leave
-    /// `width` out instead of failing.
-    width_unsupported: Arc<AtomicBool>,
+    /// Per-(endpoint, width tier) latches set once that endpoint answered `400` to a
+    /// `width=` request whose width-less retry succeeded (deployments before the JPEG
+    /// tiers only accept `width` together with `preview`): later requests to the SAME
+    /// endpoint at the SAME tier leave `width` out instead of failing. Scoped and
+    /// decaying (not a lifetime latch): another endpoint/tier still probes `width`,
+    /// latches expire after [`WIDTH_LATCH_TTL`], and any successful width request to
+    /// an endpoint clears that endpoint's latches.
+    width_unsupported: Arc<Mutex<HashMap<(String, u32), Instant>>>,
 }
+
+/// How long a per-endpoint width latch is honoured before the tier is probed again.
+const WIDTH_LATCH_TTL: Duration = Duration::from_secs(600);
 
 impl<T: PhotoTransport> PhotoApiClient<T> {
     /// Client pointed at the production endpoints.
@@ -612,13 +699,43 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
             random_url: random_url.into(),
             catalog_url: catalog_url.into(),
             list_url: list_url.into(),
-            width_unsupported: Arc::default(),
+            width_unsupported: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Whether the API rejected the `width` parameter (an older deployment).
+    /// Whether any (endpoint, tier) width latch is currently live.
     pub fn width_unsupported(&self) -> bool {
-        self.width_unsupported.load(Ordering::Relaxed)
+        let mut map = self
+            .width_unsupported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, at| at.elapsed() < WIDTH_LATCH_TTL);
+        !map.is_empty()
+    }
+
+    fn width_latched(&self, url: &str, width: u32) -> bool {
+        let mut map = self
+            .width_unsupported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, at| at.elapsed() < WIDTH_LATCH_TTL);
+        map.contains_key(&(url.to_string(), width))
+    }
+
+    fn latch_width(&self, url: &str, width: u32) {
+        let mut map = self
+            .width_unsupported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert((url.to_string(), width), Instant::now());
+    }
+
+    fn clear_width_latches(&self, url: &str) {
+        let mut map = self
+            .width_unsupported
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|(endpoint, _), _| endpoint != url);
     }
 
     /// GET with `pairs`; when a request with `width` is answered `400`, remembers that and asks
@@ -628,7 +745,10 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
         url: &str,
         pairs: &[(&'static str, String)],
     ) -> PhotoApiResult<HttpResponse> {
-        let has_width = pairs.iter().any(|(k, _)| *k == "width");
+        let width_value = pairs
+            .iter()
+            .find(|(k, _)| *k == "width")
+            .map(|(_, v)| v.parse::<u32>().unwrap_or(0));
         let send = |with_width: bool| {
             let borrowed: Vec<(&str, &str)> = pairs
                 .iter()
@@ -637,19 +757,30 @@ impl<T: PhotoTransport> PhotoApiClient<T> {
                 .collect();
             async move { self.transport.fetch(url, &borrowed).await }
         };
-        if !has_width || self.width_unsupported() {
+        let Some(width) = width_value else {
+            return send(false).await;
+        };
+        if self.width_latched(url, width) {
             return send(false).await;
         }
         let resp = send(true).await?;
         if resp.status != 400 {
+            // The width parameter was accepted at this endpoint (the response may be
+            // an error for unrelated reasons, but it was not a width rejection):
+            // reset any latches for the endpoint so later tiers probe fresh.
+            self.clear_width_latches(url);
             return Ok(resp);
         }
         tracing::info!("photo API does not accept a width tier yet; asking without it");
         // Only a successful width-less retry proves the width parameter is unsupported; a 400
         // from an invalid cursor/slug must stay an error instead of poisoning width for good.
+        // The latch is scoped to this (endpoint, tier) and decays after
+        // [`WIDTH_LATCH_TTL`]; a 400 body does not distinguish an unsupported-width
+        // variant from a generic invalid-parameters one, so the retry success is the
+        // evidence, scoped per endpoint-probe rather than for the client's lifetime.
         let retry = send(false).await?;
         if (200..=299).contains(&retry.status) {
-            self.width_unsupported.store(true, Ordering::Relaxed);
+            self.latch_width(url, width);
         }
         Ok(retry)
     }
@@ -1292,8 +1423,10 @@ mod tests {
             .iter()
             .map(|(_, q)| q.iter().any(|(k, _)| k == "width"))
             .collect();
-        // One rejected request, then the rest of the pages and the random call without width.
-        assert_eq!(widths, [true, false, false, false]);
+        // One rejected request at the list endpoint, then the rest of the pages without
+        // width. The latch is scoped per (endpoint, tier): the random endpoint probes
+        // width once itself (rejected, then retried without it).
+        assert_eq!(widths, [true, false, false, true, false]);
         assert_eq!(calls[2].1, vec![("cursor".to_string(), "1".to_string())]);
     }
 
@@ -1342,11 +1475,23 @@ mod tests {
         assert!(!is_route_not_found(
             b"{\"error\":\"no_photos\",\"detail\":\"not_found\"}"
         ));
-        // Multi-byte chars straddling the old 64-byte window cut must not panic.
+        // Multi-byte chars anywhere in the body must not panic the scanner, and a
+        // value that merely CONTAINS `not_found` is not an exact match.
         let mut body = Vec::new();
         body.extend_from_slice(b"{\"error\":\"");
         body.extend_from_slice("\u{00e9}\u{20ac}".repeat(40).as_bytes());
         body.extend_from_slice(b"not_found\"");
+        assert!(!is_route_not_found(&body));
+        // A nested error key is not the top-level route error.
+        assert!(!is_route_not_found(br#"{"detail":{"error":"not_found"}"#));
+        // JSON escapes are decoded before comparison (key and value).
+        assert!(is_route_not_found(br#"{"err\u006fr":"not\u005ffound""#));
+        // The scan reaches the value's closing quote however far past the key it
+        // sits (no fixed 256-byte window cut).
+        let mut body = Vec::new();
+        body.extend_from_slice(b"{\"error\":");
+        body.extend(std::iter::repeat(b' ').take(300));
+        body.extend_from_slice(b"\"not_found\"");
         assert!(is_route_not_found(&body));
     }
 }

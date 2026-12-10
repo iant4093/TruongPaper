@@ -116,6 +116,10 @@ export function useModalFocus(
     const onKey = (event: KeyboardEvent) => {
       // Capture phase + stopImmediatePropagation: one Escape closes only the top layer.
       if (event.key === 'Escape') {
+        // An Escape that ends (or is swallowed by) an IME composition must not
+        // close the dialog out from under the composing user (keyCode 229 is the
+        // composition keydown in engines that do not set isComposing).
+        if (event.isComposing || event.keyCode === 229) return;
         if (!isTopEscapeLayer(layer)) return; // a newer layer (a confirm dialog) owns this key press
         event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); closeRef.current(); return;
       }

@@ -412,9 +412,41 @@ pub fn photo_preview_path(path: &Path) -> PathBuf {
     path.with_extension("preview-v1.jpg")
 }
 
+/// A secured replacement kept beside its cached final (`{id}.jpg.kept`, see the
+/// photo-api queue): it holds real bytes on disk, so eviction/clear-cache/blacklist
+/// removal of the final must take it too, or it would squat outside every budget
+/// and sweep forever.
+pub fn photo_kept_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_owned();
+    os.push(".kept");
+    PathBuf::from(os)
+}
+
 pub fn remove_cached_photo_files(path: &Path) {
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(photo_preview_path(path));
+    let _ = std::fs::remove_file(photo_kept_path(path));
+}
+
+/// Total bytes of kept replacements (`*.jpg.kept` / `*.jpg.kept-*`) in the photos
+/// directory, counted toward the cache budget: they are real disk bytes the DB
+/// rows never account for.
+fn kept_files_bytes(app_data_dir: &Path) -> u64 {
+    let dir = app_data_dir.join("wallpapers").join("photos");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.contains(".jpg.kept") {
+            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    total
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1152,7 +1184,9 @@ pub fn plan_cache_eviction(
     max_cache_bytes: u64,
     currently_displayed_ids: &[String],
 ) -> CoreResult<Vec<(String, PathBuf)>> {
-    let current_bytes = evictable_cache_bytes(conn)?;
+    // Kept replacements hold real bytes no DB row accounts for: count them toward
+    // the budget so they cannot squat outside it.
+    let current_bytes = evictable_cache_bytes(conn)?.saturating_add(kept_files_bytes(app_data_dir));
     if current_bytes.saturating_add(incoming_bytes) <= max_cache_bytes {
         return Ok(Vec::new());
     }
@@ -1186,8 +1220,16 @@ pub fn plan_cache_eviction(
         if currently_displayed_ids.contains(&id) {
             continue;
         }
-        selected.push((id, app_data_dir.join(rel_path)));
-        bytes_to_free = bytes_to_free.saturating_sub(file_bytes);
+        let full_path = app_data_dir.join(&rel_path);
+        // Removing this photo also removes its kept sibling, so its kept bytes
+        // count toward what this eviction frees.
+        let kept_bytes = std::fs::metadata(photo_kept_path(&full_path))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        selected.push((id, full_path));
+        bytes_to_free = bytes_to_free
+            .saturating_sub(file_bytes)
+            .saturating_sub(kept_bytes);
     }
     Ok(selected)
 }

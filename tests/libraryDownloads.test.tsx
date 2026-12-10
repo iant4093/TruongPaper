@@ -112,7 +112,21 @@ describe('Library downloads', () => {
       downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
     });
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
-    fireEvent.click(within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }));
+    // Establish focus on the Cancel button FIRST (as a real click would):
+    // disabling it mid-flight drops focus to <body>, and only then may the
+    // settle-time recovery reclaim it to Search (asserted below).
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+    fireEvent.click(cancelBtn);
+    // A real browser drops focus to <body> when the focused button disables;
+    // jsdom keeps it on the disabled element, so simulate the spec drop.
+    // (jsdom blur() is a no-op on the now-disabled button, so drop focus
+    // via an enabled control to reach the same <body> state.)
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
     // Optimistic: the card shows Cancelling… (inert) before the backend answers.
     const cancelling = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
     expect(cancelling.textContent).toBe('Cancelling…');
@@ -130,6 +144,37 @@ describe('Library downloads', () => {
     // cancel settles (not-found path), focus recovery lands on the Search box
     // instead of staying lost.
     await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' })));
+  });
+
+  it('cancel settle does NOT steal focus when the user tabbed away mid-flight', async () => {
+    await openApp();
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+    useAppStore.setState({
+      cancelWorkshopDownload: async () => { await cancelGate; return false; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+    await act(async () => { fireEvent.click(cancelBtn); });
+    expect(cancelBtn.disabled).toBe(true);
+    // Mid-flight, the user tabs away to a real control (the All filter).
+    const allFilter = screen.getByRole('button', { name: 'All' });
+    allFilter.focus();
+    expect(document.activeElement).toBe(allFilter);
+    await act(async () => { releaseCancel(); });
+    // Settle (not-found reset) processed…
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+      expect(btn.textContent).toBe('Cancel download');
+      expect(btn.disabled).toBe(false);
+    });
+    await act(async () => {});
+    // …but focus recovery only reclaims focus lost to <body>: it must NOT
+    // steal from the control the user moved to during the flight.
+    expect(document.activeElement).toBe(allFilter);
   });
 
   it('keeps the Cancelling… mark when the backend confirms the download was running (resolve true)', async () => {
@@ -162,12 +207,23 @@ describe('Library downloads', () => {
       downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 5, state: 'downloading' } },
     });
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
-    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' })); });
+    // Establish focus on Cancel first, as in the not-found path: the reject
+    // settle must recover focus to Search the same way.
+    const cancelBtn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
+    cancelBtn.focus();
+    expect(document.activeElement).toBe(cancelBtn);
+    await act(async () => { fireEvent.click(cancelBtn); });
+    // Simulate the real-browser drop to <body> (jsdom keeps focus on the
+    // disabled button and blur() there is a no-op): via an enabled control.
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
     await vi.waitFor(() => {
       const btn = within(card).getByRole('button', { name: 'Cancel download: Aurora Peaks' }) as HTMLButtonElement;
       expect(btn.textContent).toBe('Cancel download');
       expect(btn.disabled).toBe(false);
     });
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' })));
     expect(useFeedback.getState().toasts.some((t) => t.tone === 'error' && t.message.includes('Could not cancel the download') && t.message.includes('backend down'))).toBe(true);
     expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(false);
   });
@@ -182,7 +238,17 @@ describe('Library downloads', () => {
       downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
     });
     const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
-    await act(async () => { fireEvent.click(within(card).getByRole('button', { name: 'Retry' })); });
+    // Establish focus on Retry first: the retrying state disables it (focus
+    // drops to <body>), and the retry SETTLE must recover focus to Search.
+    const retryBtn = within(card).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+    retryBtn.focus();
+    expect(document.activeElement).toBe(retryBtn);
+    await act(async () => { fireEvent.click(retryBtn); });
+    // Simulate the real-browser drop to <body> when Retry disables (jsdom
+    // keeps focus on the disabled button): via an enabled control.
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
     // While the retry runs the button shows Retrying… and ignores more clicks.
     await vi.waitFor(() => expect(within(card).getByRole('button', { name: /Retrying/ })).toBeTruthy());
     fireEvent.click(within(card).getByRole('button', { name: /Retrying/ }));
@@ -190,6 +256,7 @@ describe('Library downloads', () => {
     await act(async () => { releaseRetry(); });
     await vi.waitFor(() => expect(within(card).getByRole('button', { name: 'Retry' })).toBeTruthy());
     expect(attempts).toEqual(['123']);
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' })));
   });
 
 describe('DownloadCard', () => {

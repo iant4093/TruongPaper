@@ -247,12 +247,28 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
     let mut ctx = EnumCtx {
         windows: Vec::new(),
     };
-    // SAFETY: `ctx` outlives the synchronous enumeration.
-    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize)) };
+    // SAFETY: `ctx` outlives the synchronous enumeration. Enumeration
+    // failure is a failure, not an empty desktop: the `HWND_BROADCAST`
+    // fallback's per-window timeouts are applied by the system inside that
+    // one call and stack without bound across windows, defeating the
+    // shared budget — so a failed enumeration must not fall back to it.
+    // (A successful enumeration that found no windows keeps the fallback,
+    // with its timeout clamped to the remaining budget below.)
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    if let Err(err) =
+        unsafe { EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize)) }
+    {
+        // SAFETY: reads the error set by the failed call above.
+        let error = unsafe { GetLastError() }.0;
+        return Err(format!(
+            "EnumWindows failed ({err}; GetLastError {error}); \
+             refusing HWND_BROADCAST fallback"
+        ));
+    }
 
     if ctx.windows.is_empty() {
-        // No top-level windows enumerated (or enumeration failed): fall back
-        // to one broadcast call with whatever budget remains.
+        // Successful enumeration found no top-level windows: fall back to
+        // one broadcast call with whatever budget remains.
         return send_setting_change(HWND_BROADCAST, remaining_ms(deadline)?);
     }
 

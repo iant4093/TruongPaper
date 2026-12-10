@@ -60,6 +60,12 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
         s.chars()
             .flat_map(|c| match c {
                 'ſ' => 's'.to_lowercase().collect::<Vec<_>>(),
+                // Fullwidth ASCII (U+FF01–FF5E) folds to its ASCII form, mirroring
+                // the VFS fold: `＿＿ｖｉｄｅｏ＿ｈｏｓｔ＿＿．ｈｔｍｌ` is the reserved page.
+                '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0)
+                    .unwrap_or(c)
+                    .to_lowercase()
+                    .collect::<Vec<_>>(),
                 '\u{0131}' => 'i'.to_lowercase().collect::<Vec<_>>(),
                 '\u{0130}' => 'i'.to_lowercase().collect::<Vec<_>>(),
                 '\u{212A}' => 'k'.to_lowercase().collect::<Vec<_>>(),
@@ -77,14 +83,30 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
     // 8.3 aliases of the reserved page (`__VIDE~<digits>.HT…`, any digit run —
     // Windows generates ~2, ~3, … alongside ~1): the VFS resolves these to
     // the builtin too, so the protocol predicate must claim them as well.
-    let Some(rest) = folded.strip_prefix("__vide~") else {
+    let digits_then_ht = |rest: &str| -> bool {
+        let Some(dot) = rest.find('.') else {
+            return false;
+        };
+        let (digits, ext) = rest.split_at(dot);
+        !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && ext[1..].starts_with("ht")
+    };
+    if let Some(rest) = folded.strip_prefix("__vide~") {
+        return digits_then_ht(rest);
+    }
+    // NTFS 8.3 hash aliases (`__<4 hex>~<n>.HT…`): Windows also generates a
+    // hash-stem short name when the long name cannot be losslessly shortened,
+    // and the VFS resolves those to the builtin too (mirrors
+    // truongpaper-we-formats' `is_video_host_alias`).
+    let Some(rest) = folded.strip_prefix("__") else {
         return false;
     };
-    let Some(dot) = rest.find('.') else {
-        return false;
-    };
-    let (digits, ext) = rest.split_at(dot);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && ext[1..].starts_with("ht")
+    let bytes = rest.as_bytes();
+    bytes.len() > 5
+        && bytes[..4].iter().all(|b| b.is_ascii_hexdigit())
+        && bytes[4] == b'~'
+        && digits_then_ht(&rest[5..])
 }
 
 /// Percent-decodes `%XX` sequences (invalid sequences stay literal); the result

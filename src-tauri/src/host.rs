@@ -656,16 +656,20 @@ impl WallpaperHost {
     /// `affected` carries `(source, pre-mutation snapshot, post-mutation snapshot)`
     /// captured by the mutators under the monitors lock at write time (no separate
     /// `monitor()` snapshot after lock release, which could race a newer write).
-    /// Callers must not hold the monitors lock (lock order here is stash -> monitors,
-    /// like the routed writes).
-    fn refresh_clobbered_written(
-        &self,
+    ///
+    /// Lock order is stash -> monitors, like the routed writes: mutators acquire
+    /// the stash lock *before* the monitors lock and hold both across the
+    /// mutation and this refresh, so a routed write cannot interleave between
+    /// the snapshot and the refresh (releasing the monitors lock first let a
+    /// routed `set_source` land in between and strand the refreshed snapshot
+    /// against fields it no longer described).
+    fn refresh_clobbered_written_locked(
+        stash: &mut HashMap<(String, String), ClobberedSpanSource>,
         affected: &[(String, SpanSourceSnapshot, SpanSourceSnapshot)],
     ) {
         if affected.is_empty() {
             return;
         }
-        let mut stash = self.clobbered_span_source.lock();
         for (source_id, pre, post) in affected {
             for ((src, _), entry) in stash.iter_mut() {
                 if src == source_id && entry.written.matches_snapshot(pre) {
@@ -681,27 +685,104 @@ impl WallpaperHost {
     /// (just-refreshed) `written` uniforms — but only when the source entry is unchanged
     /// since the stash was taken (`previous` generation/active still equal `written`'s,
     /// refreshed above): when a direct apply landed meanwhile the `previous` snapshot
-    /// belongs to that apply, not to these settings. Callers must not hold the monitors lock.
-    fn refresh_clobbered_photo_defaults(&self, affected: &[String]) {
+    /// belongs to that apply, not to these settings. Callers hold the stash lock (see
+    /// [`Self::refresh_clobbered_written_locked`] for the lock order).
+    ///
+    /// Chain predecessors: when the standing entry restores, its `previous` becomes
+    /// the source state and the cascade next is the predecessor whose `written`
+    /// matched that `previous` before this refresh. Updating only the standing
+    /// entry's `previous` to the new fit left the predecessor's `written` at the
+    /// old fit, so its restore guard missed against the just-restored fields and
+    /// the unwind stranded there. Refresh the whole cascade chain (transitively:
+    /// every entry whose `written` matches a refreshed entry's pre-refresh
+    /// `previous`) to the new global fit as well.
+    fn refresh_clobbered_photo_defaults_locked(
+        stash: &mut HashMap<(String, String), ClobberedSpanSource>,
+        affected: &[String],
+    ) {
         if affected.is_empty() {
             return;
         }
-        let mut stash = self.clobbered_span_source.lock();
-        for ((source_id, _), entry) in stash.iter_mut() {
-            if !affected.contains(source_id) {
+        // Pre-mutation snapshots, for the qualified-entry test and the chain walk.
+        let snaps: Vec<(
+            (String, String),
+            SpanSourceSnapshot,
+            Option<SpanSourceSnapshot>,
+        )> = stash
+            .iter()
+            .filter(|((source_id, _), _)| affected.contains(source_id))
+            .map(|(key, entry)| (key.clone(), entry.written.clone(), entry.previous.clone()))
+            .collect();
+        // New global fit per source, from a qualified (standing, unchanged-source)
+        // entry's just-refreshed `written`.
+        let mut new_fit: HashMap<String, (u32, u32, u32, crate::models::IpcFitMode)> =
+            HashMap::new();
+        let mut chain: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for (key, written, previous) in &snaps {
+            if let Some(previous) = previous {
+                if previous.generation == written.generation && previous.active == written.active {
+                    new_fit.entry(key.0.clone()).or_insert((
+                        written.uniforms.from_fit_mode,
+                        written.uniforms.to_fit_mode,
+                        written.uniforms.transition_mode,
+                        written.adjustments.fit_mode,
+                    ));
+                    chain.insert(key.clone());
+                }
+            }
+        }
+        // Transitive cascade predecessors: an entry whose `written` matches a
+        // chain entry's pre-refresh `previous` is that entry's cascade next.
+        loop {
+            let mut grew = false;
+            for (key, written, _) in &snaps {
+                if chain.contains(key) {
+                    continue;
+                }
+                let is_predecessor = snaps.iter().any(|(other_key, _, other_previous)| {
+                    other_key.0 == key.0
+                        && chain.contains(other_key)
+                        && other_previous
+                            .as_ref()
+                            .is_some_and(|prev| written.matches_snapshot(prev))
+                });
+                if is_predecessor {
+                    chain.insert(key.clone());
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        for (key, entry) in stash.iter_mut() {
+            if !chain.contains(key) {
                 continue;
             }
-            if let Some(previous) = &mut entry.previous {
-                if previous.generation == entry.written.generation
+            let Some(&(from_fit, to_fit, transition, fit_mode)) = new_fit.get(&key.0) else {
+                continue;
+            };
+            let previous_qualifies = entry.previous.as_ref().is_some_and(|previous| {
+                previous.generation == entry.written.generation
                     && previous.active == entry.written.active
-                {
-                    previous.uniforms.from_fit_mode = entry.written.uniforms.from_fit_mode;
-                    previous.uniforms.to_fit_mode = entry.written.uniforms.to_fit_mode;
-                    previous.uniforms.transition_mode = entry.written.uniforms.transition_mode;
+            });
+            // The fit/transition globals on the `written` snapshot too: for a
+            // predecessor this is the refresh its restore guard needs (see above);
+            // for the standing entry it is already the new fit (idempotent).
+            entry.written.uniforms.from_fit_mode = from_fit;
+            entry.written.uniforms.to_fit_mode = to_fit;
+            entry.written.uniforms.transition_mode = transition;
+            entry.written.adjustments.fit_mode = fit_mode;
+            if let Some(previous) = &mut entry.previous {
+                if previous_qualifies {
+                    previous.uniforms.from_fit_mode = from_fit;
+                    previous.uniforms.to_fit_mode = to_fit;
+                    previous.uniforms.transition_mode = transition;
                     // The fit mode also lives in `adjustments`, which a restore now
                     // carries back: keep the global fit there too, or the restored
                     // entry would undo the photo-defaults change it just refreshed.
-                    previous.adjustments.fit_mode = entry.written.adjustments.fit_mode;
+                    previous.adjustments.fit_mode = fit_mode;
                 }
             }
         }
@@ -816,6 +897,10 @@ impl WallpaperHost {
         // Only span-eligible runtimes (photos / scenes) are routed to the span source; every
         // other runtime lands on the monitor it was applied to.
         let routed = self.route_apply(monitor_id, active.span_eligible());
+        // Paired source fields to (re)install on the routed runtime when another
+        // target's routed write interleaved between this apply's `set_source` and
+        // the runtime install below (see the routed branch).
+        let mut paired_fields: Option<SpanSourceSnapshot> = None;
         if routed == monitor_id {
             // The paired `set_source` may have routed this apply's source fields to the span
             // source before the runtime kind was known; undo that clobber (this target's
@@ -832,9 +917,25 @@ impl WallpaperHost {
             // The routed source fields stand; this target's stash entry is drained. Other
             // targets' entries against the same source stay (their `written` no longer
             // matches once this runtime installs, so their restore gives up cleanly).
-            self.clobbered_span_source
-                .lock()
-                .remove(&(routed.clone(), monitor_id.to_string()));
+            // Revalidate the guard before removing: if another target's routed write
+            // interleaved, this entry is no longer the standing write and removing
+            // it blindly would strand the source fields the other write installed
+            // (wallpaper_id/uniforms of a different wallpaper) under this runtime.
+            // Capture this apply's paired source fields from the snapshot instead,
+            // and reinstall them on the routed runtime below, so the installed
+            // runtime and its source fields stay coherent (the other target's
+            // entry then gives up cleanly against the new generation).
+            // Lock order stash -> monitors, like the routed writes.
+            let mut stash = self.clobbered_span_source.lock();
+            let monitors = self.monitors.lock();
+            if let Some(entry) = stash.remove(&(routed.clone(), monitor_id.to_string())) {
+                let standing = monitors
+                    .get(&routed)
+                    .is_some_and(|rt| entry.written.matches(rt));
+                if !standing {
+                    paired_fields = Some(entry.written.clone());
+                }
+            }
         }
         let monitor_id = routed.as_str();
         #[cfg(target_os = "windows")]
@@ -867,6 +968,15 @@ impl WallpaperHost {
                 user_paused: global,
                 ..MonitorRuntime::default()
             });
+        if let Some(fields) = &paired_fields {
+            // Another target's write interleaved (see above): reinstall this
+            // apply's paired source fields so they match the runtime installed
+            // here, instead of leaving the interleaved write's fields under it.
+            rt.source = fields.source.clone();
+            rt.wallpaper_id = fields.wallpaper_id.clone();
+            rt.uniforms = fields.uniforms;
+            rt.transition_secs = fields.transition_secs;
+        }
         rt.generation = generation;
         rt.adjustments = adjustments;
         rt.audio_reactive = audio_reactive;
@@ -1002,7 +1112,7 @@ impl WallpaperHost {
                     // re-stashing over the standing fields.
                     let mut stash = self.clobbered_span_source.lock();
                     let mut monitors = self.monitors.lock();
-                    for (key, entry) in drained {
+                    for (key, mut entry) in drained {
                         if stash.contains_key(&key) {
                             continue;
                         }
@@ -1012,6 +1122,10 @@ impl WallpaperHost {
                         if matches_now {
                             restore_clobbered_entry(&mut monitors, &key.0, entry);
                         } else {
+                            // Landed by disconnect: the target never lands its paired
+                            // runtime, so a later cascade must treat this entry as
+                            // landed (its restore was deferred, not pending).
+                            entry.landed = true;
                             stash.insert(key, entry);
                         }
                     }
@@ -1066,21 +1180,23 @@ impl WallpaperHost {
         adjustments: UniversalAdjustments,
         uniforms: CompositorUniforms,
     ) {
-        let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
-            let mut monitors = self.monitors.lock();
-            let mut affected = Vec::new();
-            for (id, rt) in monitors.iter_mut() {
-                if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
-                    let pre = SpanSourceSnapshot::of(rt);
-                    rt.adjustments = adjustments;
-                    rt.uniforms = uniforms;
-                    let post = SpanSourceSnapshot::of(rt);
-                    affected.push((id.clone(), pre, post));
-                }
+        // Stash -> monitors (see `refresh_clobbered_written_locked`): held across
+        // the mutation and the refresh so no routed write interleaves between.
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let mut affected = Vec::new();
+        for (id, rt) in monitors.iter_mut() {
+            if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
+                let pre = SpanSourceSnapshot::of(rt);
+                rt.adjustments = adjustments;
+                rt.uniforms = uniforms;
+                let post = SpanSourceSnapshot::of(rt);
+                affected.push((id.clone(), pre, post));
             }
-            affected
-        };
-        self.refresh_clobbered_written(&affected);
+        }
+        Self::refresh_clobbered_written_locked(&mut stash, &affected);
+        drop(monitors);
+        drop(stash);
         self.bump();
     }
 
@@ -1188,28 +1304,28 @@ impl WallpaperHost {
         wallpaper_id: &str,
         changed: &serde_json::Map<String, serde_json::Value>,
     ) {
-        let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
-            let mut monitors = self.monitors.lock();
-            let mut affected = Vec::new();
-            for (id, rt) in monitors.iter_mut() {
-                if rt.wallpaper_id.as_deref() != Some(wallpaper_id) {
-                    continue;
-                }
-                let pre = SpanSourceSnapshot::of(rt);
-                if let ActiveRuntime::Scene(desc) = &mut rt.active {
-                    let mut props: serde_json::Map<String, serde_json::Value> =
-                        serde_json::from_str(&desc.user_properties_json).unwrap_or_default();
-                    for (k, v) in changed {
-                        props.insert(k.clone(), v.clone());
-                    }
-                    desc.user_properties_json = serde_json::Value::Object(props).to_string();
-                    let post = SpanSourceSnapshot::of(rt);
-                    affected.push((id.clone(), pre, post));
-                }
+        // Stash -> monitors across mutation + refresh (see
+        // `refresh_clobbered_written_locked`).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let mut affected = Vec::new();
+        for (id, rt) in monitors.iter_mut() {
+            if rt.wallpaper_id.as_deref() != Some(wallpaper_id) {
+                continue;
             }
-            affected
-        };
-        self.refresh_clobbered_written(&affected);
+            let pre = SpanSourceSnapshot::of(rt);
+            if let ActiveRuntime::Scene(desc) = &mut rt.active {
+                let mut props: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(&desc.user_properties_json).unwrap_or_default();
+                for (k, v) in changed {
+                    props.insert(k.clone(), v.clone());
+                }
+                desc.user_properties_json = serde_json::Value::Object(props).to_string();
+                let post = SpanSourceSnapshot::of(rt);
+                affected.push((id.clone(), pre, post));
+            }
+        }
+        Self::refresh_clobbered_written_locked(&mut stash, &affected);
     }
 
     /// Keeps the running Application wallpaper process of `monitor_id` (killed when the monitor
@@ -1407,43 +1523,47 @@ impl WallpaperHost {
         fit: crate::models::IpcFitMode,
         transition: crate::models::IpcTransitionType,
     ) {
-        let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
-            let mut monitors = self.monitors.lock();
-            let mut affected = Vec::new();
-            for (id, rt) in monitors.iter_mut() {
-                if matches!(rt.active, ActiveRuntime::Photo { .. }) {
-                    let pre = SpanSourceSnapshot::of(rt);
-                    rt.adjustments.fit_mode = fit;
-                    rt.uniforms = rt.adjustments.compositor_uniforms(transition);
-                    let post = SpanSourceSnapshot::of(rt);
-                    affected.push((id.clone(), pre, post));
-                }
+        // Stash -> monitors across mutation + both refreshes (see
+        // `refresh_clobbered_written_locked`).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let mut affected = Vec::new();
+        for (id, rt) in monitors.iter_mut() {
+            if matches!(rt.active, ActiveRuntime::Photo { .. }) {
+                let pre = SpanSourceSnapshot::of(rt);
+                rt.adjustments.fit_mode = fit;
+                rt.uniforms = rt.adjustments.compositor_uniforms(transition);
+                let post = SpanSourceSnapshot::of(rt);
+                affected.push((id.clone(), pre, post));
             }
-            affected
-        };
-        self.refresh_clobbered_written(&affected);
+        }
+        Self::refresh_clobbered_written_locked(&mut stash, &affected);
         // Restore must not revert the fit/transition globals just refreshed.
-        let affected_ids: Vec<String> = affected.into_iter().map(|(id, _, _)| id).collect();
-        self.refresh_clobbered_photo_defaults(&affected_ids);
+        let affected_ids: Vec<String> = affected.iter().map(|(id, _, _)| id.clone()).collect();
+        Self::refresh_clobbered_photo_defaults_locked(&mut stash, &affected_ids);
+        drop(monitors);
+        drop(stash);
         self.bump();
     }
 
     /// Updates compositor uniforms on every monitor currently showing `wallpaper_id`.
     pub fn update_uniforms_for_wallpaper(&self, wallpaper_id: &str, uniforms: CompositorUniforms) {
-        let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
-            let mut monitors = self.monitors.lock();
-            let mut affected = Vec::new();
-            for (id, rt) in monitors.iter_mut() {
-                if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
-                    let pre = SpanSourceSnapshot::of(rt);
-                    rt.uniforms = uniforms;
-                    let post = SpanSourceSnapshot::of(rt);
-                    affected.push((id.clone(), pre, post));
-                }
+        // Stash -> monitors across mutation + refresh (see
+        // `refresh_clobbered_written_locked`).
+        let mut stash = self.clobbered_span_source.lock();
+        let mut monitors = self.monitors.lock();
+        let mut affected = Vec::new();
+        for (id, rt) in monitors.iter_mut() {
+            if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
+                let pre = SpanSourceSnapshot::of(rt);
+                rt.uniforms = uniforms;
+                let post = SpanSourceSnapshot::of(rt);
+                affected.push((id.clone(), pre, post));
             }
-            affected
-        };
-        self.refresh_clobbered_written(&affected);
+        }
+        Self::refresh_clobbered_written_locked(&mut stash, &affected);
+        drop(monitors);
+        drop(stash);
         self.bump();
     }
 
@@ -1523,8 +1643,11 @@ impl WallpaperHost {
                 }
             }
         } else {
-            let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
-                let mut monitors = self.monitors.lock();
+            // Stash -> monitors across mutation + refresh (see
+            // `refresh_clobbered_written_locked`).
+            let mut stash = self.clobbered_span_source.lock();
+            let mut monitors = self.monitors.lock();
+            let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> =
                 match monitors.get_mut(monitor_id) {
                     Some(rt) => {
                         let pre = SpanSourceSnapshot::of(rt);
@@ -1533,13 +1656,12 @@ impl WallpaperHost {
                         vec![(monitor_id.to_string(), pre, post)]
                     }
                     None => Vec::new(),
-                }
-            };
+                };
             // A stash entry recorded against this monitor as a span source (from another
             // target's routed write) must recognise the new transition as its `written`
             // snapshot, like the other live mutators — otherwise the restore guard
             // compares stale and gives up, dangling the entry.
-            self.refresh_clobbered_written(&affected);
+            Self::refresh_clobbered_written_locked(&mut stash, &affected);
         }
         self.bump();
     }

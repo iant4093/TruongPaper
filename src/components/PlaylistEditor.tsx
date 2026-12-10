@@ -114,13 +114,17 @@ export const PlaylistEditor: React.FC<{
     ? stashProp
     : stashRef.current;
   // The draft's single photos_only draw is the synthetic one switchMode
-  // forced in when no real photo pick (and no explicit zero) is stashed: it
-  // must never be captured as a real pick on the way out. Derived from the
-  // stash rather than an editor-local ref, so it survives the host view
-  // unmounting (tab switch) and remounting with only draft+stash lifted.
+  // forced in when no real photo pick is stashed: it must never be captured
+  // as a real pick on the way out. Derived purely from stash+mode — whenever
+  // the stash holds no photo pick, the lone draw on screen was forced in by
+  // entering photos_only (including over an explicit-zero stash, whose
+  // photosExplicit flag must not reclassify the forced draw as a pick and
+  // thereby clobber the explicit zero on the way back to mixed). Derived
+  // from the stash rather than an editor-local ref, so it survives the host
+  // view unmounting (tab switch) and remounting with only draft+stash lifted.
   const isSyntheticForcedDraw = draft.mode === 'photos_only'
     && draft.items.length === 1 && draft.items[0].kind === 'photo_api_draw'
-    && stash.photos.length === 0 && stash.photosExplicit !== true;
+    && stash.photos.length === 0;
   const commitStash = (workshop: PlaylistItem[], photos: PlaylistItem[], photosExplicit?: boolean) => {
     const next: PlaylistModeStash = { playlistId: draft.playlistId, workshop, photos, photosExplicit: photosExplicit ?? photos.length > 0 };
     stashRef.current = next;

@@ -177,27 +177,27 @@ pub fn rasterize_overlay(
     if let Some(exif) = &text.exif {
         // The camera-settings line is clamped to the room with an ellipsis
         // (one line via `wrap_words`, like the album text below) instead of
-        // running unwrapped over the clock column.
-        let max_width = if room.is_finite() && room > 0.0 {
-            room
-        } else {
-            width as f32 * 0.25
-        };
-        let lines = wrap_words(exif, max_width, 1, |s| {
-            line_width(&fonts.sans, layout.exif_px, s)
-        });
-        if let Some(line) = lines.first() {
-            draw_line(
-                &mut cover,
-                w,
-                h,
-                &fonts.sans,
-                layout.exif_px,
-                line,
-                right,
-                y,
-                true,
-            );
+        // running unwrapped over the clock column. With no room beside the
+        // clock the line is skipped entirely: substituting a fraction of
+        // the display width drew it straight over the clock column.
+        let max_width = if room.is_finite() { room.max(0.0) } else { 0.0 };
+        if max_width > 0.0 {
+            let lines = wrap_words(exif, max_width, 1, |s| {
+                line_width(&fonts.sans, layout.exif_px, s)
+            });
+            if let Some(line) = lines.first() {
+                draw_line(
+                    &mut cover,
+                    w,
+                    h,
+                    &fonts.sans,
+                    layout.exif_px,
+                    line,
+                    right,
+                    y,
+                    true,
+                );
+            }
         }
         y -= layout.exif_px * 1.9;
     }
@@ -282,22 +282,35 @@ fn album_wrap_width(display_width: f32, exif_width: f32, room: f32) -> f32 {
 
 /// Splits one over-wide word into chunks that each fit `max_width` (by `measure`),
 /// breaking at char boundaries. A single char wider than the limit stays its own chunk.
+/// The break point is binary-searched (measure is monotone in prefix length for
+/// glyph advances) rather than grown char by char re-measuring the whole
+/// candidate each time, which was O(n²) in the word length.
 fn hard_break_word(word: &str, max_width: f32, measure: &impl Fn(&str) -> f32) -> Vec<String> {
+    // Char-boundary byte offsets of `word` (plus its end).
+    let mut bounds: Vec<usize> = word.char_indices().map(|(i, _)| i).collect();
+    bounds.push(word.len());
+    let char_count = bounds.len() - 1;
     let mut chunks = Vec::new();
-    let mut chunk = String::new();
-    for c in word.chars() {
-        let mut candidate = chunk.clone();
-        candidate.push(c);
-        if !chunk.is_empty() && measure(&candidate) > max_width {
-            chunks.push(chunk);
-            chunk = String::new();
-            chunk.push(c);
-        } else {
-            chunk = candidate;
+    let mut start = 0usize; // char index into `bounds`
+    while start < char_count {
+        let remaining = char_count - start;
+        // Widest fitting prefix in (1..=remaining], binary search over char counts.
+        // `lo` is a known-fitting count (0 = empty), `hi` an exclusive bound.
+        let mut lo = 0usize;
+        let mut hi = remaining + 1;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let prefix = &word[bounds[start]..bounds[start + mid]];
+            if measure(prefix) <= max_width {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
-    }
-    if !chunk.is_empty() {
-        chunks.push(chunk);
+        // Nothing fit (even one char is over-wide): the single char is its own chunk.
+        let take = lo.max(1);
+        chunks.push(word[bounds[start]..bounds[start + take]].to_string());
+        start += take;
     }
     chunks
 }
@@ -305,12 +318,25 @@ fn hard_break_word(word: &str, max_width: f32, measure: &impl Fn(&str) -> f32) -
 /// Splits `text` at spaces into lines no wider than `max_width` (by `measure`). A single
 /// word wider than that is hard-broken at the measure boundary instead of keeping a line
 /// of its own that overruns the column. Past `max_lines`, the last line ends with `…`.
+/// Most input bytes [`wrap_words`] scans: album/exif strings come from file
+/// metadata and a pathological megabyte string would otherwise be measured
+/// word by word long after the output lines have been truncated away.
+const MAX_WRAP_SCAN_BYTES: usize = 8192;
+
 fn wrap_words(
     text: &str,
     max_width: f32,
     max_lines: usize,
     measure: impl Fn(&str) -> f32,
 ) -> Vec<String> {
+    // Bound the scan (at a char boundary): past the cap the text is treated
+    // as truncated, which the ellipsis pass below marks.
+    let mut scan_len = text.len().min(MAX_WRAP_SCAN_BYTES);
+    while scan_len > 0 && !text.is_char_boundary(scan_len) {
+        scan_len -= 1;
+    }
+    let scan_truncated = scan_len < text.len();
+    let text = &text[..scan_len];
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
     for word in text.split_whitespace() {
@@ -338,7 +364,7 @@ fn wrap_words(
         lines.push(current);
     }
     let max_lines = max_lines.max(1);
-    if lines.len() > max_lines {
+    if lines.len() > max_lines || (scan_truncated && !lines.is_empty()) {
         lines.truncate(max_lines);
         let Some(last) = lines.last_mut() else {
             return lines;

@@ -16,7 +16,10 @@ const SCROLL_STEP = 64;
 function scrollParent(node: HTMLElement | null): HTMLElement | null {
   for (let el = node?.parentElement ?? null; el; el = el.parentElement) {
     const overflowY = getComputedStyle(el).overflowY;
-    if (overflowY === 'auto' || overflowY === 'scroll') return el;
+    // An overflow:auto/scroll ancestor that cannot actually scroll right
+    // now (content fits) is not the scroller — keep walking to an ancestor
+    // that is scrollable, or the window-scroll fallback.
+    if ((overflowY === 'auto' || overflowY === 'scroll') && el.scrollHeight > el.clientHeight) return el;
   }
   return null;
 }
@@ -70,7 +73,11 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       // must survive this measure instead of being reset to the top.
       const windowTop = Math.floor(Math.max(0, -node.getBoundingClientRect().top) / SCROLL_STEP) * SCROLL_STEP;
       const top = jumpTopRef.current ?? windowTop;
-      setViewport((v) => (v.height === 0 && v.top === top ? v : { top, height: 0 }));
+      // Include height in the change comparison (the window height, which
+      // resize can change): bailing on top alone would strand a stale
+      // effective height after a resize in the no-scroller case.
+      const height = typeof window !== 'undefined' ? window.innerHeight : 0;
+      setViewport((v) => (v.top === top && v.height === height ? v : { top, height }));
       return;
     }
     const offset = node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
@@ -144,6 +151,23 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     return active instanceof HTMLElement && !!active.closest?.('[data-grid-select]') && !!ref.current?.contains(active);
   };
 
+  // Recovery rights end when focus settles anywhere that is not a select
+  // tile: a focusin outside the grid, or on a non-select in-grid control
+  // (star/Apply), clears hadFocusInGrid — otherwise a later unmount of that
+  // non-select control to <body> would leave a stale had-focus that a
+  // rewindow could steal back to a tile.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node) || !ref.current) return;
+      if (!ref.current.contains(target)) { hadFocusInGridRef.current = false; return; }
+      const el = target as HTMLElement;
+      if (!el.closest?.('[data-grid-select]')) hadFocusInGridRef.current = false;
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return () => document.removeEventListener('focusin', onFocusIn);
+  }, []);
+
   // After a keyboard jump into an unrendered row, focus the tile once it exists.
   useEffect(() => {
     const wanted = pendingFocus.current;
@@ -189,7 +213,14 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     const rewindowed = prevColsRef.current !== cols || prevRowHeightRef.current !== rowHeight
       || prevHeightRef.current !== effectiveHeight;
     const nowKeys = new Set(visible.map((item) => getKey(item)));
-    if (focusKey && prevVisibleKeysRef.current.has(focusKey) && !nowKeys.has(focusKey) && !rewindowed) {
+    // A focusKey whose item left the filtered set entirely is stale even if
+    // it was never rendered (a pending jump target filtered before it
+    // mounted): clear it on the filter change instead of letting it linger
+    // as the roving tab stop or resurrect on a later rewindow.
+    if (focusKey && !items.some((item) => getKey(item) === focusKey)) {
+      if (pendingFocus.current === focusKey) pendingFocus.current = null;
+      setFocusKey(null);
+    } else if (focusKey && prevVisibleKeysRef.current.has(focusKey) && !nowKeys.has(focusKey) && !rewindowed) {
       if (pendingFocus.current === focusKey) pendingFocus.current = null;
       setFocusKey(null);
     }
@@ -287,6 +318,11 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
         if (target.matches?.('[data-grid-select]') && cell) {
           const item = items[Number(cell.dataset.gridIndex)];
           if (item) { clearPendingFocus(); hadFocusInGridRef.current = true; setFocusKey(getKey(item)); }
+        } else if (cell) {
+          // Focus on a non-select control in the grid (star, Apply, …):
+          // tile recovery rights end here, so its later unmount-to-<body>
+          // cannot resurrect them (see the focusin listener above).
+          hadFocusInGridRef.current = false;
         }
       }}
       onBlurCapture={(event) => {

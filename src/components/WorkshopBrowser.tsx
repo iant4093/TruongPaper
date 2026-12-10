@@ -65,7 +65,14 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   }, [active, query.search, query.sort, query.days, query.tags, query.page]);
 
   useEffect(() => {
+    // Capture the preview request token this debounce was scheduled under:
+    // a tile click within the debounce window starts a preview (bumping
+    // the token), and this timer firing afterwards must not push the new
+    // search through setQuery — the query-change effect would bump the
+    // token and close the preview that was just opened.
+    const scheduledForPreviewRequest = previewRequest.current;
     const timer = setTimeout(() => {
+      if (previewRequest.current !== scheduledForPreviewRequest) return;
       if (parseImportLink(input)?.kind === 'steam_workshop') return;
       setQuery((q) => q.search === input.trim() ? q : { ...q, search: input.trim(), page: 1 });
     }, 450);
@@ -251,7 +258,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
           error banner's Retry refetches the failed page itself. Forward
           navigation stays disabled while errored. */}
       <button className="button" aria-label="Previous Workshop page" disabled={loading || (error ? query.page <= 1 : data.page <= 1)} onClick={() => changePage(error ? Math.max(1, query.page - 1) : data.page - 1)}><ChevronLeft size={15} />Previous</button>
-      <PageJump page={error ? query.page : data.page} totalPages={data.totalPages} disabled={loading} onGo={changePage} />
+      <PageJump page={error ? query.page : data.page} totalPages={data.totalPages} disabled={loading || !!error} onGo={changePage} />
       <button className="button" aria-label="Next Workshop page" disabled={loading || !!error || data.page >= data.totalPages} onClick={() => changePage(data.page + 1)}>Next<ChevronRight size={15} /></button>
     </div>}
   </div>;

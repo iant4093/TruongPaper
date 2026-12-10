@@ -33,6 +33,23 @@ use truongpaper_we_formats::WeVirtualFileSystem;
 /// in the engine, so an idle record must not keep stepping forever).
 const TIMER_ACTIVE_IDLE_CAP_SECS: f32 = 30.0;
 
+/// Context a [`SceneRuntime::drop_disabled_slots`] call observed a disable in,
+/// recorded per slot for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisableContext {
+    /// Frame step (`update`): engine separates throwers (`failed_slots`) from
+    /// frame-budget slow slots here.
+    Frame,
+    /// Cursor dispatch with no registered cursor handler (the engine's probe).
+    Probe,
+    /// A registered cursor handler.
+    Cursor,
+    /// `scriptProperties` update handler.
+    ScriptProps,
+    /// `applyUserProperties` handler.
+    ApplyUserProperties,
+}
+
 /// `input.cursorWorldPosition` for a cursor in `[0,1]` with a top-left origin:
 /// `(x * scene_w, (1 - y) * scene_h, 0)`.
 pub fn cursor_world_position(cursor_norm: [f32; 2], scene_size: [f32; 2]) -> [f32; 3] {
@@ -285,7 +302,15 @@ pub struct SceneRuntime {
     timer_active_slots: Vec<String>,
     /// Scene-time stepped with only timer-active slots left and no output from
     /// them (see `timer_active_slots`); resets on any output, caps the record.
+    /// The same clock caps `failed_slots` holding the engine open (below).
     timer_active_idle_secs: f32,
+    /// Why each disabled slot was dropped, recorded at drop time from the call
+    /// context that observed the disable (frame update throw / frame-budget
+    /// slow, cursor probe, cursor handler, `scriptProperties` handler,
+    /// `applyUserProperties` handler). Diagnostics reads this instead of
+    /// inferring the cause from timer-active membership, which mislabeled
+    /// cursor/scriptProps disables as `applyUserProperties` throws.
+    disable_reasons: HashMap<String, &'static str>,
     /// Something other than a slot result may have written graph properties since the slots
     /// were last applied (user properties, script layer writes, animations, load).
     reapply_all: bool,
@@ -389,6 +414,7 @@ impl SceneRuntime {
             failed_slots: Vec::new(),
             timer_active_slots: Vec::new(),
             timer_active_idle_secs: 0.0,
+            disable_reasons: HashMap::new(),
             reapply_all: true,
             script_owned_fields: HashSet::new(),
             effect_visibility: HashMap::new(),
@@ -640,18 +666,19 @@ impl SceneRuntime {
             ));
         }
         for slot in &self.disabled_slots {
-            if self.failed_slots.contains(slot) {
-                log.push(format!(
-                    "SceneScript {slot} disabled: its update threw on every frame"
-                ));
-            } else if self.timer_active_slots.contains(slot) {
-                log.push(format!(
-                    "SceneScript {slot} disabled: its applyUserProperties handler threw on every change"
-                ));
-            } else {
-                log.push(format!(
-                    "SceneScript {slot} disabled: repeatedly exceeded its time budget"
-                ));
+            // Recorded cause first (see `disable_reasons`); the membership
+            // inference is only a fallback for a slot dropped without one.
+            let reason = self.disable_reasons.get(slot).copied().or_else(|| {
+                if self.failed_slots.contains(slot) {
+                    Some("its update threw on every frame")
+                } else if self.timer_active_slots.contains(slot) {
+                    Some("its applyUserProperties handler repeatedly exceeded its time budget or threw")
+                } else {
+                    Some("repeatedly exceeded its time budget")
+                }
+            });
+            if let Some(reason) = reason {
+                log.push(format!("SceneScript {slot} disabled: {reason}"));
             }
         }
         log.extend(self.extra_diagnostics.to_vec());
@@ -745,24 +772,19 @@ impl SceneRuntime {
             left_64,
             right_64,
         });
-        self.drop_disabled_slots(false);
+        self.drop_disabled_slots(DisableContext::Frame);
+        // Idle cap for timer-active/failed-only stepping (see
+        // `timer_active_slots`): output from the stepped frame proves a timer
+        // fired; a long output-free stretch means the tracked disables were
+        // slow ones whose timers the engine stopped, so drop the holding
+        // record instead of stepping forever. Accrued on the *result* before
+        // `?` propagation: an errored frame produced no output either, and
+        // bailing first froze the clock while the error repeated every step.
+        let produced_output = stepped
+            .as_ref()
+            .is_ok_and(|out| !out.slots.is_empty() || !out.layers.is_empty());
+        self.accrue_disable_idle(dt, produced_output);
         let out = stepped?;
-        // Idle cap for timer-active-only stepping (see `timer_active_slots`):
-        // output from the stepped frame proves a timer fired; a long output-free
-        // stretch means the tracked disables were slow ones whose timers the
-        // engine stopped, so drop the record instead of stepping forever.
-        let produced_output = !out.slots.is_empty() || !out.layers.is_empty();
-        if self.registered_slots.is_empty() && !self.timer_active_slots.is_empty() {
-            if produced_output {
-                self.timer_active_idle_secs = 0.0;
-            } else {
-                self.timer_active_idle_secs += dt;
-                if self.timer_active_idle_secs >= TIMER_ACTIVE_IDLE_CAP_SECS {
-                    self.timer_active_slots.clear();
-                    self.timer_active_idle_secs = 0.0;
-                }
-            }
-        }
         let mut changed: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(out.slots.len());
         for (slot, value) in out.slots {
@@ -794,14 +816,38 @@ impl SceneRuntime {
         Ok(())
     }
 
+    /// Accrues one stepped frame toward the no-output cap that drops the
+    /// timer-active *and* failed holding records (both keep
+    /// [`Self::wants_script_frames`] open with no registered slot; neither may
+    /// hold the engine stepping forever when its timers produce nothing).
+    /// Any output resets the clock.
+    fn accrue_disable_idle(&mut self, dt: f32, produced_output: bool) {
+        if !self.registered_slots.is_empty()
+            || (self.timer_active_slots.is_empty() && self.failed_slots.is_empty())
+        {
+            return;
+        }
+        if produced_output {
+            self.timer_active_idle_secs = 0.0;
+        } else {
+            self.timer_active_idle_secs += dt;
+            if self.timer_active_idle_secs >= TIMER_ACTIVE_IDLE_CAP_SECS {
+                self.timer_active_slots.clear();
+                self.failed_slots.clear();
+                self.timer_active_idle_secs = 0.0;
+            }
+        }
+    }
+
     /// Forgets slots the engine disabled (frame-budget circuit breaker).
-    /// `record_timer_active` marks slots disabled from a handler context
-    /// (`applyUserProperties`, cursor dispatch, `scriptProperties` updates —
-    /// handler throws keep their timers running in the engine) as timer-active,
-    /// so `wants_script_frames` keeps stepping for them. Frame-step disables
-    /// pass `false` (throwers are already in `failed_slots`; slow ones stop
-    /// their timers in the engine).
-    fn drop_disabled_slots(&mut self, record_timer_active: bool) {
+    /// Handler contexts (`applyUserProperties`, cursor dispatch/probe,
+    /// `scriptProperties` updates — handler throws keep their timers running
+    /// in the engine) are recorded timer-active, so `wants_script_frames`
+    /// keeps stepping for them. Frame-step disables are not (throwers are
+    /// already in `failed_slots`; slow ones stop their timers in the engine).
+    /// The observing context is recorded per slot for diagnostics.
+    fn drop_disabled_slots(&mut self, context: DisableContext) {
+        let record_timer_active = context != DisableContext::Frame;
         let failed = self.engine.take_failed_slots();
         self.failed_slots.extend(failed.iter().cloned());
         for slot in self.engine.take_disabled_slots() {
@@ -817,6 +863,26 @@ impl SceneRuntime {
             {
                 self.timer_active_slots.push(slot.clone());
             }
+            let reason = if failed.contains(&slot) {
+                "its update threw on every frame"
+            } else {
+                match context {
+                    DisableContext::Frame => "repeatedly exceeded its time budget",
+                    DisableContext::Probe => {
+                        "disabled while probing cursor handlers (time budget or error)"
+                    }
+                    DisableContext::Cursor => {
+                        "its cursor handler repeatedly exceeded its time budget or threw"
+                    }
+                    DisableContext::ScriptProps => {
+                        "its scriptProperties handler repeatedly exceeded its time budget or threw"
+                    }
+                    DisableContext::ApplyUserProperties => {
+                        "its applyUserProperties handler repeatedly exceeded its time budget or threw"
+                    }
+                }
+            };
+            self.disable_reasons.insert(slot.clone(), reason);
             self.disabled_slots.push(slot);
         }
     }
@@ -829,6 +895,7 @@ impl SceneRuntime {
             self.disabled_slots.retain(|s| *s != slot);
             self.failed_slots.retain(|s| *s != slot);
             self.timer_active_slots.retain(|s| *s != slot);
+            self.disable_reasons.remove(&slot);
             if !self.registered_slots.contains(&slot) {
                 self.registered_slots.push(slot.clone());
             }
@@ -901,14 +968,14 @@ impl SceneRuntime {
             // Slots the cursor probe/handler disabled keep their timers when they
             // threw, so record them timer-active (the idle cap drops slow ones).
             let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
-            self.drop_disabled_slots(true);
+            self.drop_disabled_slots(DisableContext::Probe);
             return result;
         }
         self.push_layers()?;
         let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
         // A handler that overran its budget is disabled by the engine during dispatch:
         // drop it here too, not only in the frame step (timer-active, as above).
-        self.drop_disabled_slots(true);
+        self.drop_disabled_slots(DisableContext::Cursor);
         result?;
         self.pull_layers()?;
         Ok(())
@@ -1014,7 +1081,7 @@ impl SceneRuntime {
                         self.graph.scene_path,
                         slot.slot_key
                     );
-                    self.drop_disabled_slots(true);
+                    self.drop_disabled_slots(DisableContext::ScriptProps);
                 }
             }
         }
@@ -1024,7 +1091,7 @@ impl SceneRuntime {
         // are recorded host-side here: throwing ones keep their timers running in the
         // engine (tracked timer-active), or `wants_script_frames` would drop a sole
         // such slot and stop stepping — timers included — for good.
-        self.drop_disabled_slots(true);
+        self.drop_disabled_slots(DisableContext::ApplyUserProperties);
         applied?;
         self.pull_layers()?;
         self.settle_scripts();

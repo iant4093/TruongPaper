@@ -92,9 +92,13 @@ describe('WindowsCaptionButtons', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Maximize window' })); });
     expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole('button', { name: 'Restore window' })).toBeTruthy();
-    // Reopenable confirmed: the label flips to 'Hide window' and the click hides.
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Hide window' })); });
-    expect(invokeMock).toHaveBeenCalledWith('tray_is_reopenable');
+    // Reopenable confirmed by the MOUNT query: the label flips to 'Hide window'.
+    const hideButton = await screen.findByRole('button', { name: 'Hide window' });
+    // Clear between mount and click so the assertion below pins the
+    // CLICK-path query (name + exact count), not the mount-time label query.
+    invokeMock.mockClear();
+    await act(async () => { fireEvent.click(hideButton); });
+    expect(invokeMock.mock.calls).toEqual([['tray_is_reopenable']]);
     expect(win.hide).toHaveBeenCalledTimes(1);
     expect(win.close).not.toHaveBeenCalled();
   });

@@ -26,7 +26,7 @@ import { Badge, SectionTitle, SegmentedControl, Thumb, ToggleRow, ViewHeader, ca
 import { Dropdown } from '../Dropdown';
 import { ColorPicker, normalizeHex } from '../ColorPicker';
 import { isWindowsPlatform } from '../WindowControls';
-import { PhotoTransitionControls } from '../SourceDetails';
+import { PhotoTransitionControls, rememberAlbumsFeaturedOnly, storedAlbumsFeaturedOnly } from '../SourceDetails';
 
 const MIN_CACHE = 100 * MB;
 const MAX_CACHE = 10 * GB;
@@ -234,7 +234,9 @@ export const PhotosApiView: React.FC = () => {
   const catalogSection = useRef<HTMLDivElement>(null);
   // The albums-mode "featured only" preference, remembered while the derived status flag
   // (forced false in All mode, true in Featured mode) must not overwrite it.
-  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState(false);
+  // Seeded from the persisted, mode-independent preference (see SourceDetails),
+  // not from a hardcoded false or the mode-derived status flag.
+  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState<boolean>(() => storedAlbumsFeaturedOnly() ?? false);
   const [albumSubmitting, setAlbumSubmitting] = useState(false);
   const catalogSeq = useRef(0);
   const pendingCacheWrite = useRef<number | null>(null);
@@ -295,13 +297,21 @@ export const PhotosApiView: React.FC = () => {
   const prevModeRef = useRef(mode);
   const seenStatusRef = useRef(false);
   useEffect(() => {
-    // Status arriving after mount (mode was the 'all' fallback until then): seed
-    // the remembered preference from it when we first land in albums mode.
-    if (photoStatus && !seenStatusRef.current) {
-      seenStatusRef.current = true;
-      if (mode === 'albums') setAlbumsFeaturedOnly(featuredOnly);
+    if (mode === 'albums') {
+      // In albums mode the derived flag is the persisted preference: remember it.
+      if (photoStatus) rememberAlbumsFeaturedOnly(featuredOnly);
+      // Status arriving after mount (mode was the 'all' fallback until then): seed
+      // the remembered preference from it when we first land in albums mode.
+      if (photoStatus && !seenStatusRef.current) {
+        seenStatusRef.current = true;
+        setAlbumsFeaturedOnly(featuredOnly);
+      }
+      if (prevModeRef.current === 'albums') setAlbumsFeaturedOnly(featuredOnly);
+    } else if (photoStatus) {
+      // Outside albums mode only a mode-independent stored preference may seed.
+      const stored = storedAlbumsFeaturedOnly();
+      if (stored !== null) setAlbumsFeaturedOnly(stored);
     }
-    if (mode === 'albums' && prevModeRef.current === 'albums') setAlbumsFeaturedOnly(featuredOnly);
     prevModeRef.current = mode;
   }, [mode, featuredOnly, photoStatus]);
   const maxCache = photoStatus?.maxCacheBytes ?? settings?.maxPhotoCacheBytes ?? 250 * MB;
@@ -544,7 +554,10 @@ export const PhotosApiView: React.FC = () => {
                 const previous = albumsFeaturedOnly;
                 setAlbumsFeaturedOnly(next);
                 void runPhotoAction(() => setPhotoFilter('albums', next))
-                  .then((ok) => { if (!ok) setAlbumsFeaturedOnly(previous); });
+                  .then((ok) => {
+                    if (ok) rememberAlbumsFeaturedOnly(next);
+                    else setAlbumsFeaturedOnly(previous);
+                  });
               }}
             />
           </div>

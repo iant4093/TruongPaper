@@ -362,6 +362,7 @@ fn sane_perspective_params(
     eye: Vec3,
     center: Vec3,
     up: Vec3,
+    forward_dir: Option<Vec3>,
 ) -> (f32, f32, f32, f32, Vec3, Vec3, Vec3) {
     // Tiny positive values are floored: a subnormal fov makes the cotangent in the
     // projection overflow to infinity (and a subnormal aspect divides by ~0).
@@ -400,7 +401,14 @@ fn sane_perspective_params(
     };
     let eye = finite_or_vec3(eye, Vec3::new(0.0, 0.0, 1.0));
     let center = finite_or_vec3(center, Vec3::ZERO);
-    let center = if diff_length_squared_f64(center, eye) <= f32::EPSILON as f64 {
+    // A caller-supplied f64 direction (from `shifted_eye_center_f64`) wins
+    // over the eye/center pair: at huge eye magnitudes the pair cast back
+    // through f32 collapses the delta to zero, so the direction must travel
+    // alongside the eye instead of being re-derived from the cast pair.
+    let valid_dir = forward_dir.filter(|d| d.is_finite() && d.length_squared() > 0.0);
+    let center = if let Some(dir) = valid_dir {
+        point_along(eye, dir, surviving_distance(eye))
+    } else if diff_length_squared_f64(center, eye) <= f32::EPSILON as f64 {
         point_along(eye, Vec3::NEG_Z, surviving_distance(eye))
     } else {
         center
@@ -410,9 +418,13 @@ fn sane_perspective_params(
     // the center a surviving distance from the eye along the f64-normalised direction
     // (same direction, representable baseline); the new fallback guarantees the
     // point is finite and differs from the eye.
-    let center = match normalized_diff_f64(center, eye) {
-        Some(dir) => point_along(eye, dir, surviving_distance(eye)),
-        None => center,
+    let center = if valid_dir.is_some() {
+        center
+    } else {
+        match normalized_diff_f64(center, eye) {
+            Some(dir) => point_along(eye, dir, surviving_distance(eye)),
+            None => center,
+        }
     };
     let up = sane_up(eye, center, up);
     (fov_degrees, aspect, nearz, farz, eye, center, up)
@@ -439,16 +451,28 @@ fn add_vec3_clamped(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(comp(a.x, b.x), comp(a.y, b.y), comp(a.z, b.z))
 }
 
-/// Shifts an eye/center pair by `off` while preserving the eye→center delta:
-/// the delta is clamped first (uniformly scaled into the finite f32 component
-/// range so its direction survives), then the shifted pair is clamped into
-/// range by moving *both* points by the same per-component overflow, so the
-/// delta is unchanged. Clamping eye and center independently (the old
-/// behaviour) silently collapsed the delta component whenever either point
-/// saturated, rotating the view direction.
-fn shifted_eye_center(eye: Vec3, center: Vec3, off: Vec3) -> (Vec3, Vec3) {
+/// Shifts an eye/center pair by `off` while preserving the eye→center delta,
+/// entirely in f64: the delta is clamped first (uniformly scaled into the
+/// finite f32 component range so its direction survives), then the shifted
+/// eye is clamped into range by moving *both* points by the same
+/// per-component overflow, so the delta is unchanged. Returns the shifted
+/// eye and the delta as f64 arrays: casting the pair back through f32 (the
+/// old behaviour) collapsed the delta whenever it was smaller than the f32
+/// spacing at the eye's magnitude, even though the f64 delta was intact.
+/// Clamping eye and center independently also collapsed the delta component
+/// whenever either point saturated, rotating the view direction.
+fn shifted_eye_center_f64(eye: Vec3, center: Vec3, off: Vec3) -> ([f64; 3], [f64; 3]) {
     if !eye.is_finite() || !center.is_finite() || !off.is_finite() {
-        return (add_vec3_clamped(eye, off), add_vec3_clamped(center, off));
+        let e = add_vec3_clamped(eye, off);
+        let c = add_vec3_clamped(center, off);
+        return (
+            e.to_array().map(|v| v as f64),
+            [
+                c.x as f64 - e.x as f64,
+                c.y as f64 - e.y as f64,
+                c.z as f64 - e.z as f64,
+            ],
+        );
     }
     let mut delta = [
         center.x as f64 - eye.x as f64,
@@ -464,26 +488,40 @@ fn shifted_eye_center(eye: Vec3, center: Vec3, off: Vec3) -> (Vec3, Vec3) {
     }
     let eye = eye.to_array();
     let off = off.to_array();
-    let (mut new_eye, mut new_center) = ([0f32; 3], [0f32; 3]);
+    let mut new_eye = [0f64; 3];
     for i in 0..3 {
         let mut e = eye[i] as f64 + off[i] as f64;
-        let mut c = e + delta[i];
-        // Move both points by the same overflow so `c - e == delta[i]` exactly.
+        let c = e + delta[i];
+        // Move both points by the same overflow so `c - e == delta[i]` exactly
+        // (only `e` is returned; the delta itself is returned untouched).
         let hi = f32::MAX as f64;
         let lo = f32::MIN as f64;
         if c > hi || e > hi {
-            let shift = e.max(c) - hi;
-            e -= shift;
-            c -= shift;
+            e -= e.max(c) - hi;
         } else if c < lo || e < lo {
-            let shift = lo - e.min(c);
-            e += shift;
-            c += shift;
+            e += lo - e.min(c);
         }
-        new_eye[i] = e.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
-        new_center[i] = c.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+        new_eye[i] = e.clamp(f32::MIN as f64, f32::MAX as f64);
+        // `c` differs from `e` by exactly `delta[i]` (the shift moved both);
+        // the delta is returned untouched rather than re-derived from a
+        // pair cast through f32, which is where it used to collapse.
     }
-    (Vec3::from(new_eye), Vec3::from(new_center))
+    (new_eye, delta)
+}
+
+/// Unit direction of an f64 delta (components are f32-range at most, so the
+/// squared length cannot overflow f64 for the deltas produced here).
+fn normalized_delta_f64(delta: [f64; 3]) -> Option<Vec3> {
+    let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    if len > 0.0 && len.is_finite() {
+        Some(Vec3::new(
+            (delta[0] / len) as f32,
+            (delta[1] / len) as f32,
+            (delta[2] / len) as f32,
+        ))
+    } else {
+        None
+    }
 }
 
 /// `Mat4::look_at_rh` built manually from an f64-normalised basis: glam's
@@ -493,7 +531,19 @@ fn shifted_eye_center(eye: Vec3, center: Vec3, off: Vec3) -> (Vec3, Vec3) {
 /// the basis vectors are unit by construction (f64 normalisation, cast to f32)
 /// and the translation dot products are f64 eye dots clamped to finite f32.
 fn look_at_rh_sane(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
-    let forward = normalized_diff_f64(center, eye).unwrap_or(Vec3::NEG_Z);
+    look_at_rh_sane_dir(eye, center, up, None)
+}
+
+/// As [`look_at_rh_sane`], but the forward basis comes from a caller-supplied
+/// f64-normalised direction when present: at huge eye magnitudes the
+/// eye/center pair cast through f32 has already collapsed the delta, so the
+/// basis must be built from the f64 delta's direction directly.
+fn look_at_rh_sane_dir(eye: Vec3, center: Vec3, up: Vec3, forward_dir: Option<Vec3>) -> Mat4 {
+    let forward = forward_dir
+        .filter(|d| d.is_finite() && d.length_squared() > 0.0)
+        .map(|d| normalized_f64(d).unwrap_or(d))
+        .or_else(|| normalized_diff_f64(center, eye))
+        .unwrap_or(Vec3::NEG_Z);
     let cross = |a: Vec3, b: Vec3| {
         Vec3::new(
             a.y * b.z - a.z * b.y,
@@ -547,8 +597,16 @@ impl SceneProjection {
                 center,
                 up,
             } => {
-                let (fov_degrees, aspect, nearz, farz, eye, center, up) =
-                    sane_perspective_params(fov_degrees, aspect, nearz, farz, eye, center, up);
+                let (fov_degrees, aspect, nearz, farz, eye, center, up) = sane_perspective_params(
+                    fov_degrees,
+                    aspect,
+                    nearz,
+                    farz,
+                    eye,
+                    center,
+                    up,
+                    None,
+                );
                 mat4_mul_sane(
                     Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz),
                     look_at_rh_sane(eye, center, up),
@@ -2247,20 +2305,27 @@ impl SceneGraph {
                 let off = Vec3::new(eye_offset.x, eye_offset.y, 0.0);
                 // Eye/center + offset in f64 (clamped), *then* sanitised: adding
                 // in f32 first overflowed a huge eye to infinity before the
-                // sanitiser ever saw it.
-                let (shifted_eye, shifted_center) = shifted_eye_center(eye, center, off);
+                // sanitiser ever saw it. The shifted eye goes back through
+                // f32 (its own magnitude is representable), but the view
+                // direction travels as the f64 delta's normalised direction:
+                // a shifted center cast through f32 at a huge eye magnitude
+                // collapses `center - eye` to zero and loses the direction.
+                let (eye64, delta64) = shifted_eye_center_f64(eye, center, off);
+                let forward_dir = normalized_delta_f64(delta64);
+                let shifted_eye = Vec3::new(eye64[0] as f32, eye64[1] as f32, eye64[2] as f32);
                 let (fov_degrees, aspect, nearz, farz, eye, center, up) = sane_perspective_params(
                     fov_degrees,
                     aspect,
                     nearz,
                     farz,
                     shifted_eye,
-                    shifted_center,
+                    shifted_eye,
                     up,
+                    forward_dir,
                 );
                 mat4_mul_sane(
                     Mat4::perspective_rh(fov_degrees.to_radians(), aspect, nearz, farz),
-                    look_at_rh_sane(eye, center, up),
+                    look_at_rh_sane_dir(eye, center, up, forward_dir),
                 )
             }
         }

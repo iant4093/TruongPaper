@@ -167,10 +167,55 @@ impl PhysicalMonitor {
 /// old fallback — picks the wrong point whenever the popover was last shown on a display
 /// with a different scaling.)
 fn logical_point_to_physical(lx: f64, ly: f64, monitors: &[PhysicalMonitor]) -> Option<(f64, f64)> {
-    monitors.iter().find_map(|m| {
-        let (x, y) = (lx * m.scale, ly * m.scale);
-        m.contains(x, y).then_some((x, y))
-    })
+    // Scale-consistent pick, like `scale_consistent_monitor_for_point`: every
+    // candidate whose scaled point lands inside it is scored by the logical
+    // point's normalized distance to that candidate's logical center (then
+    // smallest logical area), instead of first-match — a point scaled by a
+    // smaller display's factor can land inside that display too, and list
+    // order (primary-first) would keep the wrong conversion.
+    let mut best: Option<((f64, f64), f64, f64)> = None;
+    for m in monitors {
+        let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+        let (x, y) = (lx * scale, ly * scale);
+        if !m.contains(x, y) {
+            continue;
+        }
+        let (bw, bh) = (m.w / scale, m.h / scale);
+        let dx = (lx - (m.x / scale + bw / 2.0)) / (bw / 2.0).max(f64::MIN_POSITIVE);
+        let dy = (ly - (m.y / scale + bh / 2.0)) / (bh / 2.0).max(f64::MIN_POSITIVE);
+        let center_distance = (dx * dx + dy * dy).sqrt();
+        let area = bw * bh;
+        let better = match best {
+            None => true,
+            Some((_, best_distance, best_area)) => {
+                center_distance < best_distance
+                    || (center_distance == best_distance && area < best_area)
+            }
+        };
+        if better {
+            best = Some(((x, y), center_distance, area));
+        }
+    }
+    best.map(|(point, _, _)| point)
+}
+
+/// The collected monitor a physical point sits on, scale-consistently where
+/// rects are per-monitor-scaled and can overlap (non-Windows; see
+/// [`scale_consistent_monitor_for_point`]). Windows compares physical rects
+/// natively and they do not overlap, so first-match is exact there.
+fn physical_monitor_for_point<'a>(
+    monitors: &'a [PhysicalMonitor],
+    x: f64,
+    y: f64,
+) -> Option<&'a PhysicalMonitor> {
+    #[cfg(target_os = "windows")]
+    {
+        monitors.iter().find(|m| m.contains(x, y))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        scale_consistent_monitor_for_point(monitors, x, y)
+    }
 }
 
 /// The collected monitor whose rect contains a physical point, scale-consistently
@@ -513,9 +558,7 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         tauri::Size::Logical(l) => {
             // Convert with the scale of the display the (physical) icon center is on, if
             // any; the monitor lookup below then selects that same display.
-            let center_scale = monitors
-                .iter()
-                .find(|m| m.contains(icon_x, icon_y))
+            let center_scale = physical_monitor_for_point(&monitors, icon_x, icon_y)
                 .map(|m| m.scale)
                 .unwrap_or(fallback_scale);
             (l.width * center_scale, l.height * center_scale)
@@ -552,9 +595,7 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         .ok()
         .flatten()
         .or_else(|| {
-            monitors
-                .iter()
-                .find(|m| m.contains(icon_x + icon_w / 2.0, icon_y + icon_h / 2.0))
+            physical_monitor_for_point(&monitors, icon_x + icon_w / 2.0, icon_y + icon_h / 2.0)
                 .and_then(|target| {
                     app.available_monitors().ok().and_then(|list| {
                         list.into_iter().find(|m| {

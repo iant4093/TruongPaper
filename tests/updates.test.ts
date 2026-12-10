@@ -233,6 +233,22 @@ describe('services/updates', () => {
     expect(order.indexOf('message')).toBeLessThan(order.indexOf('restart_app_after_update'));
   });
 
+  it('still relaunches when the failure dialog message() itself rejects', async () => {
+    const m = await freshModule();
+    const update = fakeUpdate();
+    checkMock.mockResolvedValue(update);
+    await m.checkForUpdate();
+    // The dialog fails (e.g. the dialog plugin is unavailable): the relaunch
+    // in the catch branch must still happen — a rejected message() that
+    // skipped the awaited restart invoke would strand the desktop without
+    // wallpapers — and the ORIGINAL install error is what propagates.
+    messageMock.mockRejectedValueOnce(new Error('dialog down'));
+    update.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
+    await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
+    expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'restart_app_after_update')).toHaveLength(1);
+  });
+
   it('can retry the same pending update after a failed install in the same module', async () => {
     const m = await freshModule();
     const update = fakeUpdate();

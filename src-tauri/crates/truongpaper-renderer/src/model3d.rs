@@ -320,8 +320,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tex = textureSample(diffuse_tex, samp, in.uv);
     var rgb = tex.rgb * u.tint.rgb;
     if (u.emissive.w > 0.5) {
-        let n = normalize(in.normal);
-        let lambert = max(dot(n, -normalize(u.light_dir.xyz)), 0.0);
+        // Normalising a zero vector yields NaN normals (a degenerate model
+        // normal would poison the lighting term): fall back to +Z for a
+        // zero normal and to straight-down for a zero light direction, by
+        // scaling with the (clamped-away-from-zero) length instead.
+        let n_len = length(in.normal);
+        let n = select(
+            vec3<f32>(0.0, 0.0, 1.0),
+            in.normal / max(n_len, 1e-12),
+            n_len > 1e-12,
+        );
+        let l_len = length(u.light_dir.xyz);
+        let light_dir = select(
+            vec3<f32>(0.0, 1.0, 0.0),
+            u.light_dir.xyz / max(l_len, 1e-12),
+            l_len > 1e-12,
+        );
+        let lambert = max(dot(n, -light_dir), 0.0);
         let mask = textureSample(mask_tex, samp, in.uv).r;
         rgb = rgb * (u.ambient.rgb + lambert * u.light_color.rgb) + u.emissive.rgb * mask;
     }
@@ -490,6 +505,13 @@ impl ModelResources {
         let key: DepthKey = (color as *const wgpu::TextureView as usize, size.0, size.1);
         let mut cache = self.depth_cache.try_borrow_mut().ok()?;
         let created = if cache.targets.contains_key(&key) {
+            // LRU: a hit promotes the target to most-recently-used so the
+            // eviction below takes genuinely stale targets first, not the
+            // one being drawn with every frame.
+            if let Some(at) = cache.order.iter().position(|k| *k == key) {
+                let hit = cache.order.remove(at);
+                cache.order.push(hit);
+            }
             false
         } else if size == self.initial_depth_size
             && cache.targets.contains_key(&(0, size.0, size.1))
@@ -499,35 +521,30 @@ impl ModelResources {
             let target = cache.targets.remove(&(0, size.0, size.1))?;
             cache.cleared.remove(&(0, size.0, size.1));
             if let Some(at) = cache.order.iter().position(|k| *k == (0, size.0, size.1)) {
-                cache.order[at] = key;
-            } else {
-                cache.order.push(key);
+                cache.order.remove(at);
             }
+            cache.order.push(key);
             cache.targets.insert(key, target);
             false
         } else {
             let device = device?;
-            // Charge before allocating: an extra depth target the budget cannot cover
-            // makes this draw skip instead of allocating past the cap every frame.
-            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
-            {
-                let mut budget = self.depth_budget.try_borrow_mut().ok()?;
-                if *budget < bytes {
-                    return None;
-                }
-                *budget -= bytes;
-            }
-            // Evict FIFO to bound retained memory. Exempt only the
+            // Evict *before* charging: an evicted target's refund may be
+            // exactly what covers this allocation, and charging first
+            // rejected draws the budget could have afforded after eviction.
+            // FIFO/LRU to bound retained memory. Exempt only the
             // pre-created initial target under its adopted `(0, …)` key —
             // testing the *size* instead kept the adopted scene-size target
             // (renamed to a real colour key at the same size) exempt
-            // forever. Refund each evicted target's bytes to the depth
-            // budget: the charge at allocation was never returned, so the
-            // budget drained monotonically even though settled memory was
-            // bounded by the FIFO.
+            // forever — and skip targets already cleared (drawn with) this
+            // frame, whose depth contents this frame still needs. Refund
+            // each evicted target's bytes to the depth budget: the charge
+            // at allocation was never returned, so the budget drained
+            // monotonically even though settled memory was bounded.
             while cache.order.len() >= MAX_DEPTH_TARGETS {
                 let Some(at) = cache.order.iter().position(|k| {
-                    *k != (0, self.initial_depth_size.0, self.initial_depth_size.1) && *k != key
+                    *k != (0, self.initial_depth_size.0, self.initial_depth_size.1)
+                        && *k != key
+                        && !cache.cleared.contains(k)
                 }) else {
                     break;
                 };
@@ -538,6 +555,17 @@ impl ModelResources {
                 if let Ok(mut budget) = self.depth_budget.try_borrow_mut() {
                     *budget = budget.saturating_add(refund);
                 }
+            }
+            // Charge before allocating: an extra depth target the budget
+            // still cannot cover after eviction makes this draw skip
+            // instead of allocating past the cap every frame.
+            let bytes = u64::from(size.0) * u64::from(size.1) * 4;
+            {
+                let mut budget = self.depth_budget.try_borrow_mut().ok()?;
+                if *budget < bytes {
+                    return None;
+                }
+                *budget -= bytes;
             }
             cache
                 .targets

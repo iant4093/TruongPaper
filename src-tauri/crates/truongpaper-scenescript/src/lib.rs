@@ -65,15 +65,29 @@ pub const LOG_WINDOW: Duration = Duration::from_secs(1);
 const LAYER_STRIDE: usize = 16;
 
 pub const SCENESCRIPT_BOOTSTRAP_JS: &str = r#"
+(function () {
+    // Lock the `globalThis` self-binding FIRST: it is writable/configurable per
+    // spec initially, so a script could otherwise reassign the bare `globalThis`
+    // identifier to a fake object and redirect every host snippet that resolves
+    // state (`__curSlot`, `__makeVec`, …) through it.
+    Object.defineProperty(globalThis, 'globalThis', { value: globalThis, writable: false, configurable: false, enumerable: false });
+    // Captured intrinsics (function references, taken before any script runs):
+    // bootstrap helpers below use ONLY these closure-private references, never the
+    // script-replaceable bare globals (`Math`/`Number`/`String`/`Object`/`Array`),
+    // whose bindings — and, for the objects, method slots — a script can replace.
+    const __NumberFn = Number, __StringFn = String, __NumberIsFinite = Number.isFinite;
+    const __MathAbs = Math.abs, __MathCeil = Math.ceil, __MathFloor = Math.floor, __MathMax = Math.max, __MathMin = Math.min, __MathRound = Math.round, __MathSign = Math.sign, __MathHypot = Math.hypot, __MathAtan2 = Math.atan2, __MathCos = Math.cos, __MathSin = Math.sin, __MathPI = Math.PI;
+    const __ObjectFreeze = Object.freeze, __ObjectDefineProperty = Object.defineProperty, __ObjectAssign = Object.assign, __ObjectKeys = Object.keys, __ObjectValues = Object.values;
+    const __ArrayCtor = Array, __ArrayFrom = Array.from;
 class Vec2 {
     constructor(x = 0, y = x) {
         if (typeof x === 'string') {
-            const p = x.trim().split(/\s+/).map(Number);
+            const p = x.trim().split(/\s+/).map(__NumberFn);
             this.x = p[0] || 0; this.y = p[1] ?? this.x;
         } else if (x && typeof x === 'object') {
             this.x = x.x || 0; this.y = x.y || 0;
         } else {
-            this.x = Number(x) || 0; this.y = Number(y) || 0;
+            this.x = __NumberFn(x) || 0; this.y = __NumberFn(y) || 0;
         }
     }
     add(v) { return new Vec2(this.x + (v.x ?? v), this.y + (v.y ?? v)); }
@@ -81,7 +95,7 @@ class Vec2 {
     multiply(v) { return new Vec2(this.x * (v.x ?? v), this.y * (v.y ?? v)); }
     divide(v) { return new Vec2(this.x / (v.x ?? v), this.y / (v.y ?? v)); }
     dot(v) { return this.x * v.x + this.y * v.y; }
-    length() { return Math.hypot(this.x, this.y); }
+    length() { return __MathHypot(this.x, this.y); }
     lengthSqr() { return this.x * this.x + this.y * this.y; }
     normalize() { const l = this.length() || 1; return new Vec2(this.x / l, this.y / l); }
     mix(v, t) { return new Vec2(this.x + (v.x - this.x) * t, this.y + (v.y - this.y) * t); }
@@ -92,12 +106,12 @@ class Vec2 {
 class Vec3 {
     constructor(x = 0, y = x, z = x) {
         if (typeof x === 'string') {
-            const p = x.trim().split(/\s+/).map(Number);
+            const p = x.trim().split(/\s+/).map(__NumberFn);
             this.x = p[0] || 0; this.y = p[1] ?? this.x; this.z = p[2] ?? 0;
         } else if (x && typeof x === 'object') {
             this.x = x.x || 0; this.y = x.y || 0; this.z = x.z || 0;
         } else {
-            this.x = Number(x) || 0; this.y = Number(y) || 0; this.z = Number(z) || 0;
+            this.x = __NumberFn(x) || 0; this.y = __NumberFn(y) || 0; this.z = __NumberFn(z) || 0;
         }
     }
     add(v) { return new Vec3(this.x + (v.x ?? v), this.y + (v.y ?? v), this.z + (v.z ?? v)); }
@@ -112,7 +126,7 @@ class Vec3 {
             this.x * v.y - this.y * v.x
         );
     }
-    length() { return Math.hypot(this.x, this.y, this.z); }
+    length() { return __MathHypot(this.x, this.y, this.z); }
     lengthSqr() { return this.x * this.x + this.y * this.y + this.z * this.z; }
     normalize() { const l = this.length() || 1; return new Vec3(this.x / l, this.y / l, this.z / l); }
     mix(v, t) {
@@ -129,13 +143,13 @@ class Vec3 {
 class Vec4 {
     constructor(x = 0, y = x, z = x, w = 1) {
         if (typeof x === 'string') {
-            const p = x.trim().split(/\s+/).map(Number);
+            const p = x.trim().split(/\s+/).map(__NumberFn);
             this.x = p[0] || 0; this.y = p[1] ?? this.x; this.z = p[2] ?? 0; this.w = p[3] ?? 1;
         } else if (x && typeof x === 'object') {
             this.x = x.x || 0; this.y = x.y || 0; this.z = x.z || 0; this.w = x.w ?? 1;
         } else {
-            this.x = Number(x) || 0; this.y = Number(y) || 0;
-            this.z = Number(z) || 0; this.w = Number(w) || 0;
+            this.x = __NumberFn(x) || 0; this.y = __NumberFn(y) || 0;
+            this.z = __NumberFn(z) || 0; this.w = __NumberFn(w) || 0;
         }
     }
     add(v) { return new Vec4(this.x + (v.x ?? v), this.y + (v.y ?? v), this.z + (v.z ?? v), this.w + (v.w ?? v)); }
@@ -143,7 +157,7 @@ class Vec4 {
     multiply(v) { return new Vec4(this.x * (v.x ?? v), this.y * (v.y ?? v), this.z * (v.z ?? v), this.w * (v.w ?? v)); }
     divide(v) { return new Vec4(this.x / (v.x ?? v), this.y / (v.y ?? v), this.z / (v.z ?? v), this.w / (v.w ?? v)); }
     dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z + this.w * v.w; }
-    length() { return Math.hypot(this.x, this.y, this.z, this.w); }
+    length() { return __MathHypot(this.x, this.y, this.z, this.w); }
     lengthSqr() { return this.dot(this); }
     normalize() { const l = this.length() || 1; return new Vec4(this.x / l, this.y / l, this.z / l, this.w / l); }
     mix(v, t) {
@@ -172,8 +186,8 @@ globalThis.__audioBuffers = {
 // Freeze the descriptor objects AND their parent registry (typed-array contents stay
 // writable, the slots and the entries themselves cannot be swapped for proxies): the
 // per-frame audio write path must never invoke script accessors.
-for (const r of [16, 32, 64]) Object.freeze(globalThis.__audioBuffers[r]);
-Object.freeze(globalThis.__audioBuffers);
+for (const r of [16, 32, 64]) __ObjectFreeze(globalThis.__audioBuffers[r]);
+__ObjectFreeze(globalThis.__audioBuffers);
 
 globalThis.engine = {
     frametime: 0.0166,
@@ -201,18 +215,23 @@ globalThis.thisScene = {
         return l === undefined ? null : l;
     },
     getLayerByID(id) {
-        for (const l of Object.values(globalThis.__layers)) if (l.id === id) return l;
+        for (const l of __ObjectValues(globalThis.__layers)) if (l.id === id) return l;
         return null;
     },
-    enumerateLayers() { return Object.values(globalThis.__layers).filter((l) => !l.__group); },
+    enumerateLayers() { return __ObjectValues(globalThis.__layers).filter((l) => !l.__group); },
 };
 
 // Safe stringification for host-side logging: never invokes a script-controlled
 // toString/Symbol.toPrimitive unguarded, and never throws into a host catch block.
 const __tpSafeStr = (v) => {
-    try { return typeof v === 'string' ? v : String(v); }
+    try { return typeof v === 'string' ? v : __StringFn(v); }
     catch { return '<unprintable>'; }
 };
+// The runtime script (evaluated right after this bootstrap, before any user
+// script) reads `__tpSafeStr` as a bare global to capture it into its closure;
+// publishing it as a global property here is what makes that work now that the
+// definition itself is wrapper-scoped. Runtime lockdown then locks the property.
+globalThis.__tpSafeStr = __tpSafeStr;
 
 globalThis.console = {
     log(...a) { __log('info', a.map((v) => __tpSafeStr(v).slice(0, 512)).join(' ').slice(0, 4096)); },
@@ -226,20 +245,20 @@ for (const C of [Vec2, Vec3, Vec4]) {
     const keys = C === Vec2 ? ['x', 'y'] : C === Vec3 ? ['x', 'y', 'z'] : ['x', 'y', 'z', 'w'];
     const map = (self, f) => new C(...keys.map(k => f(self[k], k)));
     C.prototype.negate = function () { return map(this, v => -v); };
-    C.prototype.abs = function () { return map(this, Math.abs); };
-    C.prototype.round = function () { return map(this, Math.round); };
-    C.prototype.floor = function () { return map(this, Math.floor); };
-    C.prototype.ceil = function () { return map(this, Math.ceil); };
-    C.prototype.sign = function () { return map(this, Math.sign); };
-    C.prototype.min = function (o) { return map(this, (v, k) => Math.min(v, o[k] ?? o)); };
-    C.prototype.max = function (o) { return map(this, (v, k) => Math.max(v, o[k] ?? o)); };
+    C.prototype.abs = function () { return map(this, __MathAbs); };
+    C.prototype.round = function () { return map(this, __MathRound); };
+    C.prototype.floor = function () { return map(this, __MathFloor); };
+    C.prototype.ceil = function () { return map(this, __MathCeil); };
+    C.prototype.sign = function () { return map(this, __MathSign); };
+    C.prototype.min = function (o) { return map(this, (v, k) => __MathMin(v, o[k] ?? o)); };
+    C.prototype.max = function (o) { return map(this, (v, k) => __MathMax(v, o[k] ?? o)); };
     C.prototype.equals = function (o) { return keys.every(k => this[k] === o[k]); };
     C.prototype.distance = function (o) { return this.subtract(o).length(); };
     C.prototype.toJSON = function () { return this.toString(); };
 }
 Vec3.prototype.xy = function () { return new Vec2(this.x, this.y); };
-Object.defineProperty(Vec2.prototype, 'xy', { get() { return this.copy(); } });
-Vec2.prototype.angle = function () { return Math.atan2(this.y, this.x); };
+__ObjectDefineProperty(Vec2.prototype, 'xy', { get() { return this.copy(); } });
+Vec2.prototype.angle = function () { return __MathAtan2(this.y, this.x); };
 Vec3.prototype.reflect = function (n) { return this.subtract(n.multiply(2 * this.dot(n))); };
 // Lock the vector constructors: the global bindings become non-writable/
 // non-configurable and the prototypes are frozen (every method above, class methods
@@ -248,27 +267,27 @@ Vec3.prototype.reflect = function (n) { return this.subtract(n.multiply(2 * this
 // Host paths do NOT use the bare globals anyway: they construct vectors through
 // constructors captured into closure-private references at bootstrap (`__Vec2` etc.
 // in the timers/runtime closures, `__makeVec` for Rust-evaluated snippets).
-for (const C of [Vec2, Vec3, Vec4]) Object.freeze(C.prototype);
+for (const C of [Vec2, Vec3, Vec4]) __ObjectFreeze(C.prototype);
 for (const [name, C] of [['Vec2', Vec2], ['Vec3', Vec3], ['Vec4', Vec4]]) {
-    Object.defineProperty(globalThis, name, { value: C, writable: false, configurable: false, enumerable: true });
+    __ObjectDefineProperty(globalThis, name, { value: C, writable: false, configurable: false, enumerable: true });
 }
 
 globalThis.__WEMath = {
-    PI: Math.PI,
-    TWO_PI: Math.PI * 2,
+    PI: __MathPI,
+    TWO_PI: __MathPI * 2,
     mix: (a, b, t) => a + (b - a) * t,
-    clamp: (v, lo, hi) => Math.min(Math.max(v, lo), hi),
-    saturate: v => Math.min(Math.max(v, 0), 1),
-    smoothStep: (lo, hi, v) => { const t = Math.min(Math.max((v - lo) / ((hi - lo) || 1), 0), 1); return t * t * (3 - 2 * t); },
-    deg2rad: d => d * Math.PI / 180,
-    rad2deg: r => r * 180 / Math.PI,
-    sign: Math.sign,
-    fract: v => v - Math.floor(v),
+    clamp: (v, lo, hi) => __MathMin(__MathMax(v, lo), hi),
+    saturate: v => __MathMin(__MathMax(v, 0), 1),
+    smoothStep: (lo, hi, v) => { const t = __MathMin(__MathMax((v - lo) / ((hi - lo) || 1), 0), 1); return t * t * (3 - 2 * t); },
+    deg2rad: d => d * __MathPI / 180,
+    rad2deg: r => r * 180 / __MathPI,
+    sign: __MathSign,
+    fract: v => v - __MathFloor(v),
     step: (e, v) => (v < e ? 0 : 1),
 };
 globalThis.__WEColor = {
     rgb2hsv(c) {
-        const r = c.x, g = c.y, b = c.z, mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+        const r = c.x, g = c.y, b = c.z, mx = __MathMax(r, g, b), mn = __MathMin(r, g, b), d = mx - mn;
         let h = 0;
         if (d > 0) {
             if (mx === r) h = ((g - b) / d) % 6; else if (mx === g) h = (b - r) / d + 2; else h = (r - g) / d + 4;
@@ -277,7 +296,7 @@ globalThis.__WEColor = {
         return new Vec3(h, mx === 0 ? 0 : d / mx, mx);
     },
     hsv2rgb(c) {
-        const h = ((c.x % 1) + 1) % 1 * 6, s = c.y, v = c.z, i = Math.floor(h), f = h - i;
+        const h = ((c.x % 1) + 1) % 1 * 6, s = c.y, v = c.z, i = __MathFloor(h), f = h - i;
         const p = v * (1 - s), q = v * (1 - f * s), t = v * (1 - (1 - f) * s);
         const t3 = [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6];
         return new Vec3(t3[0], t3[1], t3[2]);
@@ -285,7 +304,7 @@ globalThis.__WEColor = {
     normalizeColor(c) { return new Vec3(c.x / 255, c.y / 255, c.z / 255); },
     expandColor(c) { return new Vec3(c.x * 255, c.y * 255, c.z * 255); },
     rgb2hex(c) {
-        const h = v => Math.round(Math.min(Math.max(v, 0), 1) * 255).toString(16).padStart(2, '0');
+        const h = v => __MathRound(__MathMin(__MathMax(v, 0), 1) * 255).toString(16).padStart(2, '0');
         return '#' + h(c.x) + h(c.y) + h(c.z);
     },
     hsv2hex(c) { return globalThis.__WEColor.rgb2hex(globalThis.__WEColor.hsv2rgb(c)); },
@@ -310,7 +329,7 @@ globalThis.__WEColor = {
         get(k) { return store[k]; },
         set(k, v) { store[k] = v; },
         getItem(k) { return k in store ? store[k] : null; },
-        setItem(k, v) { store[k] = String(v); },
+        setItem(k, v) { store[k] = __StringFn(v); },
         removeItem(k) { delete store[k]; },
         clear() { for (const k of __Object.keys(store)) delete store[k]; },
     };
@@ -378,6 +397,22 @@ globalThis.__WEColor = {
     });
     __Object.defineProperty(globalThis, '__clearDrainStamp', {
         value: (tk) => { if (tk === __tk) drainStamp = undefined; },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Token-guarded attribution readers: Rust host paths fetch these through the
+    // real global object (`ctx.globals()`) instead of evaluating
+    // `globalThis.__curSlot` snippets, so a replaced `globalThis` binding or a
+    // script getter on those accessor properties can never redirect them.
+    __Object.defineProperty(globalThis, '__getCurSlot', {
+        value: (tk) => (tk === __tk ? curSlot : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    __Object.defineProperty(globalThis, '__getLastSlot', {
+        value: (tk) => (tk === __tk ? lastSlot : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    __Object.defineProperty(globalThis, '__getDrainStamp', {
+        value: (tk) => (tk === __tk ? drainStamp : undefined),
         writable: false, configurable: false, enumerable: false,
     });
     const stampContinuation = (cb) => {
@@ -451,13 +486,22 @@ globalThis.__WEColor = {
         return d !== undefined && 'value' in d ? d.value : undefined;
     };
     const safeStr = __tpSafeStr;
+    // Descriptor-safe `engine.runtime` read: a script-replaced `engine` object
+    // (getter/Proxy/accessor-scripted runtime) must not run getters or `valueOf`
+    // conversions here. Attribution is already established by callers: a timer
+    // is created from script code running under its slot (update/module/drain),
+    // and `__fireTimers` runs under `__step`'s last-slot attribution.
+    const engineRuntimeNow = () => {
+        const v = ownSlot(ownSlot(globalThis, 'engine'), 'runtime');
+        return typeof v === 'number' && __NumberIsFinite(v) ? v : 0;
+    };
     let nextTimer = 1;
     const addTimer = (fn, ms, repeat) => {
         if (typeof fn !== 'function') return -1;
-        const delay = Math.max(0, Number(ms) || 0) / 1000;
+        const delay = __MathMax(0, __NumberFn(ms) || 0) / 1000;
         const id = nextTimer++;
         // The owning script is blamed (and disabled) when its timer overruns the frame budget.
-        timers.set(id, { fn, delay, repeat, due: globalThis.engine.runtime + delay, slot: curSlot });
+        timers.set(id, { fn, delay, repeat, due: engineRuntimeNow() + delay, slot: curSlot });
         return id;
     };
     // Like Wallpaper Engine, the returned handle is a function that cancels the timer.
@@ -472,7 +516,7 @@ globalThis.__WEColor = {
     globalThis.__fireTimers = function (tk, keys) {
         if (tk !== __tk) return [[], []];
         const slow = [], failed = [];
-        const now = globalThis.engine.runtime;
+        const now = engineRuntimeNow();
         for (const [id, t] of [...timers]) {
             if (!timers.has(id) || t.due > now) continue;
             // The script that set it was disabled for hanging or being slow: its timers stop
@@ -480,7 +524,7 @@ globalThis.__WEColor = {
             if (t.slot !== undefined && timersOff.has(t.slot)) { timers.delete(id); continue; }
             // Timers attributed to a slot Rust never registered are dropped, not fired.
             if (t.slot !== undefined && __Arr.isArray(keys) && !keys.includes(t.slot)) { timers.delete(id); continue; }
-            if (t.repeat) t.due = now + Math.max(t.delay, 0.001); else timers.delete(id);
+            if (t.repeat) t.due = now + __MathMax(t.delay, 0.001); else timers.delete(id);
             setCurSlot(t.slot);
             const started = __now();
             try { t.fn(); } catch (e) { failed.push(t.slot); __log('error', `[timer] ${safeStr(e)}`); }
@@ -565,7 +609,7 @@ globalThis.__WEColor = {
 globalThis.MediaPlaybackEvent = class MediaPlaybackEvent {
     constructor(state) { this.state = state === undefined ? MediaPlaybackEvent.PLAYBACK_STOPPED : state; }
 };
-Object.assign(globalThis.MediaPlaybackEvent, { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 });
+__ObjectAssign(globalThis.MediaPlaybackEvent, { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 });
 globalThis.MediaPropertiesEvent = class MediaPropertiesEvent {
     constructor() { this.title = ''; this.artist = ''; this.subTitle = ''; this.albumTitle = ''; this.albumArtist = ''; this.genres = []; this.contentType = ''; }
 };
@@ -588,25 +632,28 @@ globalThis.__animStub = function () {
 globalThis.__parents = {};
 // 4x4 matrix, column-major like the engine's (`m[12..14]` is the translation).
 globalThis.Mat4 = class Mat4 {
-    constructor(m) { this.m = m ? Array.from(m) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
+    constructor(m) { this.m = m ? __ArrayFrom(m) : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]; }
     static identity() { return new Mat4(); }
     copy() { return new Mat4(this.m); }
     identity() { this.m = new Mat4().m; return this; }
     multiply(o) {
-        const a = this.m, b = o.m, r = new Array(16).fill(0);
+        const a = this.m, b = o.m, r = new __ArrayCtor(16).fill(0);
         for (let c = 0; c < 4; c++) for (let rw = 0; rw < 4; rw++) {
             for (let k = 0; k < 4; k++) r[c * 4 + rw] += a[k * 4 + rw] * b[c * 4 + k];
         }
         return new Mat4(r);
     }
     translation(v) { if (v === undefined) return new Vec3(this.m[12], this.m[13], this.m[14]); const r = this.copy(); r.m[12] += v.x; r.m[13] += v.y; r.m[14] += v.z; return r; }
-    scale(v) { if (v === undefined) return new Vec3(Math.hypot(this.m[0], this.m[1], this.m[2]), Math.hypot(this.m[4], this.m[5], this.m[6]), Math.hypot(this.m[8], this.m[9], this.m[10])); const s = new Mat4(); s.m[0] = v.x; s.m[5] = v.y; s.m[10] = v.z; return this.multiply(s); }
+    scale(v) { if (v === undefined) return new Vec3(__MathHypot(this.m[0], this.m[1], this.m[2]), __MathHypot(this.m[4], this.m[5], this.m[6]), __MathHypot(this.m[8], this.m[9], this.m[10])); const s = new Mat4(); s.m[0] = v.x; s.m[5] = v.y; s.m[10] = v.z; return this.multiply(s); }
     transformPoint(v) { const m = this.m; return new Vec3(m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12], m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13], m[2] * v.x + m[6] * v.y + m[10] * v.z + m[14]); }
     toString() { return this.m.join(' '); }
 };
+// Lock Mat4 like the vector constructors: frozen prototype, non-writable global.
+__ObjectFreeze(Mat4.prototype);
+__ObjectDefineProperty(globalThis, 'Mat4', { value: Mat4, writable: false, configurable: false, enumerable: true });
 globalThis.__localMatrix = function (l) {
-    const d = Math.PI / 180, a = l.angles || new Vec3(0, 0, 0), s = l.scale || new Vec3(1, 1, 1), o = l.origin || new Vec3(0, 0, 0);
-    const cx = Math.cos(a.x * d), sx = Math.sin(a.x * d), cy = Math.cos(a.y * d), sy = Math.sin(a.y * d), cz = Math.cos(a.z * d), sz = Math.sin(a.z * d);
+    const d = __MathPI / 180, a = l.angles || new Vec3(0, 0, 0), s = l.scale || new Vec3(1, 1, 1), o = l.origin || new Vec3(0, 0, 0);
+    const cx = __MathCos(a.x * d), sx = __MathSin(a.x * d), cy = __MathCos(a.y * d), sy = __MathSin(a.y * d), cz = __MathCos(a.z * d), sz = __MathSin(a.z * d);
     // R = Rz * Ry * Rx
     const r00 = cz * cy, r01 = cz * sy * sx - sz * cx, r02 = cz * sy * cx + sz * sx;
     const r10 = sz * cy, r11 = sz * sy * sx + cz * cx, r12 = sz * sy * cx - cz * sx;
@@ -645,7 +692,7 @@ globalThis.__layerStubs = function () {
         },
         getChildren() {
             const me = this.name;
-            return Object.keys(globalThis.__parents)
+            return __ObjectKeys(globalThis.__parents)
                 .filter((k) => globalThis.__parents[k] === me && globalThis.__layers[k])
                 .map((k) => globalThis.__layers[k]);
         },
@@ -658,7 +705,7 @@ globalThis.__layerStubs = function () {
     };
 };
 {
-    const stubLayer = (name) => Object.assign({
+    const stubLayer = (name) => __ObjectAssign({
         name, origin: new Vec3(0, 0, 0), scale: new Vec3(1, 1, 1), angles: new Vec3(0, 0, 0),
         size: new Vec2(0, 0), color: new Vec3(1, 1, 1), alpha: 1, visible: true, text: '',
         getEffect() { return { visible: true }; },
@@ -672,6 +719,7 @@ globalThis.__layerStubs = function () {
     globalThis.thisScene.clearColor = new Vec3(0, 0, 0);
 }
 // (`__callAll` is defined in the timers IIFE above, next to the private slot state it owns.)
+})();
 "#;
 
 /// Host entry points compiled once after [`SCENESCRIPT_BOOTSTRAP_JS`]: the per-frame step, the
@@ -691,6 +739,16 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const __Vec2 = g.Vec2, __Vec3 = g.Vec3, __Vec4 = g.Vec4;
     const __Object = g.Object;
     const __Map = g.Map, __Set = g.Set, __Arr = g.Array;
+    // Captured intrinsic FUNCTIONS (not just objects): a script replacing
+    // `Math.min`/`Number.isFinite`/… method slots or the bare globals afterwards
+    // cannot redirect host paths (`__step`, collect, layer reads) through them.
+    const __NumberFn = g.Number, __StringFn = g.String, __NumberIsFinite = g.Number.isFinite;
+    const __MathMax = g.Math.max, __MathMin = g.Math.min;
+    const __DateCtor = g.Date;
+    const __DateGetHours = g.Date.prototype.getHours, __DateGetMinutes = g.Date.prototype.getMinutes, __DateGetSeconds = g.Date.prototype.getSeconds;
+    const __JSONStringify = g.JSON.stringify, __JSONParse = g.JSON.parse;
+    const __FunctionCall = g.Function.prototype.call;
+    const __ObjectProtoHasOwn = g.Object.prototype.hasOwnProperty;
     const __makeVecImpl = (v) => {
         if (__Arr.isArray(v)) {
             if (v.length === 2) return new __Vec2(v[0], v[1]);
@@ -712,10 +770,10 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     }
     g.__setLimits = function (tk, vals) {
         if (tk !== __tk || !vals) return;
-        if (typeof vals.errLogMs === 'number' && Number.isFinite(vals.errLogMs)) errLogMs = vals.errLogMs;
-        if (typeof vals.errDisableMs === 'number' && Number.isFinite(vals.errDisableMs)) errDisableMs = vals.errDisableMs;
-        if (typeof vals.errFrames === 'number' && Number.isFinite(vals.errFrames)) errFrames = vals.errFrames;
-        if (typeof vals.slowMs === 'number' && Number.isFinite(vals.slowMs)) slowMs = vals.slowMs;
+        if (typeof vals.errLogMs === 'number' && __NumberIsFinite(vals.errLogMs)) errLogMs = vals.errLogMs;
+        if (typeof vals.errDisableMs === 'number' && __NumberIsFinite(vals.errDisableMs)) errDisableMs = vals.errDisableMs;
+        if (typeof vals.errFrames === 'number' && __NumberIsFinite(vals.errFrames)) errFrames = vals.errFrames;
+        if (typeof vals.slowMs === 'number' && __NumberIsFinite(vals.slowMs)) slowMs = vals.slowMs;
     };
     // Tombstones that do not depend on mutating script-visible slot objects (a script
     // can freeze its slot): membership here is authoritative for skipping handlers.
@@ -812,9 +870,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         },
         writable: false, configurable: false, enumerable: false,
     });
+    // Primitive-only numeric coercion: `Number()` is called ONLY on captured
+    // string/number primitives, never on a script object (whose valueOf could
+    // run unattributed here); every other type reads as 0.
     const f = (n) => {
-        if (typeof n === 'string') n = Number(n);
-        return typeof n === 'number' && Number.isFinite(n) ? n : 0;
+        const t = typeof n;
+        if (t === 'number') return __NumberIsFinite(n) ? n : 0;
+        if (t === 'string') { const v = __NumberFn(n); return __NumberIsFinite(v) ? v : 0; }
+        return 0;
     };
     // Layer state last exchanged with the host (sent or received), keyed by layer name.
     const snaps = new __Map();
@@ -833,7 +896,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const textOf = (l) => {
         const t = own(l, 'text');
         return typeof t === 'string' ? t
-            : typeof t === 'number' || typeof t === 'boolean' ? String(t) : '';
+            : typeof t === 'number' || typeof t === 'boolean' ? __StringFn(t) : '';
     };
     const remember = (name, l) => {
         readLayer(l, tmp);
@@ -1020,7 +1083,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         for (let i = 0, n = strs.length / 2; i < n; i++) {
             const b = i * 16, name = strs[2 * i];
             hostLayerNames.add(name);
-            g.__layers[name] = {
+            const stubsFn = own(g, '__layerStubs');
+            const layer = {
                 name,
                 origin: new __Vec3(nums[b], nums[b + 1], nums[b + 2]),
                 scale: new __Vec3(nums[b + 3], nums[b + 4], nums[b + 5]),
@@ -1031,9 +1095,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 visible: nums[b + 15] !== 0,
                 text: strs[2 * i + 1],
                 getEffect() { return { visible: true }; },
-                ...g.__layerStubs(),
+                ...(typeof stubsFn === 'function' ? stubsFn() : {}),
             };
-            remember(name, g.__layers[name]);
+            // Descriptor-safe registry write (never plain assignment, which a
+            // script-installed setter on `__layers` could intercept).
+            setField(g.__layers, name, layer);
+            remember(name, layer);
         }
     };
     const LAST = new __Map(), PENDING = [], ERR = new __Map();
@@ -1044,7 +1111,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         if (tk !== __tk) return [[], [], [], [], []];
         PENDING.length = 0;
         let e = engineObj, inp = inputObj;
-        const dt = Math.min(Math.max(p[0] || 0, 0), 0.1);
+        const dt = __MathMin(__MathMax(p[0] || 0, 0), 0.1);
         const out = [], slow = [], failed = [];
         const noteErr = (k, err) => {
             const now = __now();
@@ -1095,8 +1162,8 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             setupStep('time of day', () => {
                 let t = p[8];
                 if (t < 0) {
-                    const d = new Date();
-                    t = (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
+                    const d = new __DateCtor();
+                    t = (__FunctionCall.call(__DateGetHours, d) * 3600 + __FunctionCall.call(__DateGetMinutes, d) * 60 + __FunctionCall.call(__DateGetSeconds, d)) / 86400;
                 }
                 e = setPrimitiveField('engine', e, 'timeOfDay', t);
             });
@@ -1155,12 +1222,12 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                     }
                     ERR.delete(k);
                 }
-                str = String(slotCurrentValue(k, slot));
+                str = __StringFn(slotCurrentValue(k, slot));
             } catch (err) {
                 noteErr(k, err);
                 // Keep the slot's last committed value visible (a throwing update does not
                 // retract it); if even that cannot be stringified, keep the last sent text.
-                try { str = String(slotCurrentValue(k, slot)); }
+                try { str = __StringFn(slotCurrentValue(k, slot)); }
                 catch { str = LAST.get(k) || ''; }
             }
             // Committed at the end of the frame: see __resetDiff.
@@ -1246,6 +1313,315 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         }
         return [slow, []];
     };
+    // ---- Token-guarded host helpers for Rust entry points ----
+    // Every Rust-side operation that used to be an evaluated snippet resolving
+    // `globalThis.__x` / bare intrinsics now calls one of these closure functions
+    // (fetched via `ctx.globals()`, with typed arguments), so no host path ever
+    // resolves state through the script-replaceable `globalThis` binding or bare
+    // `Object`/`Number`/`String`/`Math`/`Date` globals. All state reads are
+    // descriptor-safe (`own`), all writes go through `defineProperty`, and
+    // numeric/text coercions run ONLY on captured primitives.
+    const numPrimitive = (v) => {
+        const t = typeof v;
+        if (t === 'number') return __NumberIsFinite(v) ? v : 0;
+        if (t === 'string') { const n = __NumberFn(v); return __NumberIsFinite(n) ? n : 0; }
+        if (t === 'boolean') return v ? 1 : 0;
+        return 0;
+    };
+    const textPrimitive = (v) => {
+        const t = typeof v;
+        return t === 'string' ? v : (t === 'number' || t === 'boolean') ? __StringFn(v) : '';
+    };
+    const layerStateObject = (key, l) => ({
+        name: typeof own(l, 'name') === 'string' ? own(l, 'name') : key,
+        origin: [numPrimitive(own(own(l, 'origin'), 'x')), numPrimitive(own(own(l, 'origin'), 'y')), numPrimitive(own(own(l, 'origin'), 'z'))],
+        scale: [numPrimitive(own(own(l, 'scale'), 'x')), numPrimitive(own(own(l, 'scale'), 'y')), numPrimitive(own(own(l, 'scale'), 'z'))],
+        angles: [numPrimitive(own(own(l, 'angles'), 'x')), numPrimitive(own(own(l, 'angles'), 'y')), numPrimitive(own(own(l, 'angles'), 'z'))],
+        size: [numPrimitive(own(own(l, 'size'), 'x')), numPrimitive(own(own(l, 'size'), 'y'))],
+        color: [numPrimitive(own(own(l, 'color'), 'x')), numPrimitive(own(own(l, 'color'), 'y')), numPrimitive(own(own(l, 'color'), 'z'))],
+        alpha: numPrimitive(own(l, 'alpha')),
+        visible: !!own(l, 'visible'),
+        text: textPrimitive(own(l, 'text')),
+    });
+    // Owner resolution like `collect`: prefix slots (`<layer>/…`) or thisLayer
+    // identity, attributing candidate slots before any descriptor read on them.
+    const resolveLayerOwner = (key, l, keys) => {
+        let identityOwner = undefined;
+        for (const sk of keys || []) {
+            g.__setCurSlot(__tk, sk);
+            const slot = getSlot(sk);
+            const tl = slot ? own(slot, 'thisLayer') : undefined;
+            if (tl !== undefined && tl === l) { identityOwner = sk; break; }
+        }
+        g.__setCurSlot(__tk, undefined);
+        const prefixOwners = (keys || []).filter((sk) => sk.startsWith(key + '/'));
+        const enabledPrefix = prefixOwners.find((sk) => !disabledSet.has(sk));
+        const active = enabledPrefix
+            ?? (identityOwner !== undefined && !disabledSet.has(identityOwner) ? identityOwner : undefined);
+        return { active, anyOwner: prefixOwners[0] ?? identityOwner };
+    };
+    const isObjectLike = (v) => v !== null && v !== undefined && (typeof v === 'object' || typeof v === 'function');
+    g.__setHierarchy = function (tk, parentsJson, idsJson, groupsJson) {
+        if (tk !== __tk) return false;
+        const parents = __JSONParse(parentsJson);
+        const ids = __JSONParse(idsJson);
+        const groups = __JSONParse(groupsJson);
+        const parentsObj = own(g, '__parents');
+        if (!isObjectLike(parentsObj)) return false;
+        for (const k of __Object.keys(parentsObj)) delete parentsObj[k];
+        for (const k of __Object.keys(parents)) {
+            __Object.defineProperty(parentsObj, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
+        }
+        const layersObj = own(g, '__layers');
+        if (isObjectLike(layersObj)) {
+            for (const pair of ids || []) {
+                const l = own(layersObj, pair[0]);
+                if (isObjectLike(l)) {
+                    try { __Object.defineProperty(l, 'id', { value: pair[1], writable: true, configurable: true, enumerable: true }); } catch {}
+                }
+            }
+            for (const name of groups || []) {
+                const l = own(layersObj, name);
+                if (isObjectLike(l)) {
+                    try { __Object.defineProperty(l, '__group', { value: true, writable: true, configurable: true, enumerable: true }); } catch {}
+                }
+            }
+        }
+        return true;
+    };
+    g.__registerOneLayer = function (tk, name, nums) {
+        if (tk !== __tk) return false;
+        const layersObj = own(g, '__layers');
+        if (!isObjectLike(layersObj)) return false;
+        const stubsFn = own(g, '__layerStubs');
+        const layer = {
+            name,
+            origin: new __Vec3(nums[0], nums[1], nums[2]),
+            scale: new __Vec3(nums[3], nums[4], nums[5]),
+            angles: new __Vec3(nums[6], nums[7], nums[8]),
+            size: new __Vec2(0, 0),
+            color: new __Vec3(1, 1, 1),
+            alpha: nums[9],
+            visible: nums[10] !== 0,
+            text: '',
+            getEffect() { return { visible: true }; },
+            ...(typeof stubsFn === 'function' ? stubsFn() : {}),
+        };
+        setField(layersObj, name, layer);
+        hostLayerNames.add(name);
+        // No `remember()` snapshot here (unlike `__register`): a layer registered
+        // through this path must be reported once by the next collect.
+        return true;
+    };
+    g.__layerStateOne = function (tk, name, keys) {
+        if (tk !== __tk) return 'null';
+        const layersObj = own(g, '__layers');
+        if (!isObjectLike(layersObj)) return 'null';
+        const l = own(layersObj, name);
+        if (!isObjectLike(l)) return 'null';
+        const { active, anyOwner } = resolveLayerOwner(name, l, keys);
+        const attrOwner = active ?? anyOwner ?? g.__lastSlot;
+        if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
+        try {
+            return __JSONStringify(layerStateObject(name, l));
+        } finally {
+            if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
+        }
+    };
+    g.__layerStatesJson = function (tk, keys) {
+        if (tk !== __tk) return '[]';
+        const layersObj = own(g, '__layers');
+        if (!isObjectLike(layersObj)) return '[]';
+        const out = [];
+        for (const k of __Object.keys(layersObj)) {
+            const desc = __Object.getOwnPropertyDescriptor(layersObj, k);
+            if (!desc || !('value' in desc)) continue;
+            const l = desc.value;
+            if (!isObjectLike(l)) continue;
+            const { active, anyOwner } = resolveLayerOwner(k, l, keys);
+            if (anyOwner !== undefined && active === undefined) continue;
+            if (anyOwner === undefined && active === undefined && !hostLayerNames.has(k) && !snaps.has(k)) continue;
+            const attrOwner = active ?? anyOwner ?? g.__lastSlot;
+            if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
+            try {
+                out.push(layerStateObject(k, l));
+            } finally {
+                if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
+            }
+        }
+        return __JSONStringify(out);
+    };
+    g.__setInputState = function (tk, sx, sy, down, tod) {
+        if (tk !== __tk) return;
+        const inputOwner = g.__lastSlot;
+        if (inputOwner !== undefined) g.__setCurSlot(__tk, inputOwner);
+        try {
+            setVecField(inputObj, 'cursorScreenPosition', () => new __Vec2(sx, sy), [['x', sx], ['y', sy]]);
+            setPrimitiveField('input', inputObj, 'cursorLeftDown', down);
+            setPrimitiveField('engine', engineObj, 'timeOfDay', tod);
+        } finally {
+            if (inputOwner !== undefined) g.__setCurSlot(__tk, undefined);
+        }
+    };
+    g.__localTimeOfDay = function (tk) {
+        if (tk !== __tk) return 0;
+        const d = new __DateCtor();
+        return (__FunctionCall.call(__DateGetHours, d) * 3600 + __FunctionCall.call(__DateGetMinutes, d) * 60 + __FunctionCall.call(__DateGetSeconds, d)) / 86400;
+    };
+    // Registration context lives ONLY in this closure variable (never a plain
+    // `globalThis.__cur`/`__ns` global a script could read, replace, or poison
+    // between module load and slot registration).
+    let pendingRegistration = undefined;
+    g.__beginRegistration = function (tk, slotKey, layerName, propsJson) {
+        if (tk !== __tk) return false;
+        const props = __JSONParse(propsJson);
+        const layersObj = own(g, '__layers');
+        const layerVal = isObjectLike(layersObj) ? own(layersObj, layerName) : undefined;
+        const spStore = {};
+        const pick = (o, fallback) => {
+            const nm = own(o, 'name');
+            return typeof nm === 'string' && __FunctionCall.call(__ObjectProtoHasOwn, props, nm) ? own(props, nm) : fallback;
+        };
+        const optVal = (o) => own(o, 'value');
+        const builder = {
+            addSlider(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            addCheckbox(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            addColor(o) { spStore[own(o, 'name')] = __makeVecImpl(pick(o, optVal(o))); return builder; },
+            addText(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            addCombo(o) {
+                let fb = optVal(o);
+                if (fb === undefined || fb === null) {
+                    const opts = own(o, 'options');
+                    const first = isObjectLike(opts) ? own(opts, '0') : undefined;
+                    const fv = isObjectLike(first) ? own(first, 'value') : undefined;
+                    fb = fv === undefined || fv === null ? 0 : fv;
+                }
+                spStore[own(o, 'name')] = pick(o, fb);
+                return builder;
+            },
+            addFile(o) { spStore[own(o, 'name')] = pick(o, optVal(o)); return builder; },
+            finish() { return spStore; },
+        };
+        pendingRegistration = {
+            thisLayer: layerVal === undefined ? {} : layerVal,
+            createScriptProperties() { return builder; },
+            store: spStore,
+        };
+        g.__setCurSlot(__tk, slotKey);
+        return true;
+    };
+    g.__peekPendingRegistration = function (tk) {
+        return tk === __tk ? pendingRegistration : undefined;
+    };
+    g.__clearPendingRegistration = function (tk) {
+        if (tk !== __tk) return;
+        pendingRegistration = undefined;
+        g.__setCurSlot(__tk, undefined);
+    };
+    g.__finishRegistration = function (tk, slotKey, ns, val) {
+        if (tk !== __tk) return '';
+        try {
+            const exports = ns;
+            const cur = pendingRegistration;
+            if (!cur || !isObjectLike(exports)) throw new Error('registration context missing');
+            let curVal = val;
+            const initFn = exports.init;
+            if (typeof initFn === 'function') {
+                const r = __FunctionCall.call(initFn, exports, curVal);
+                if (r !== undefined) curVal = r;
+            }
+            const slotObj = {};
+            __Object.defineProperties(slotObj, {
+                exports: { value: exports, writable: false, configurable: false, enumerable: true },
+                thisLayer: { value: own(cur, 'thisLayer'), writable: false, configurable: false, enumerable: true },
+                currentValue: { value: curVal, writable: false, configurable: false, enumerable: true },
+                scriptProperties: { value: own(cur, 'store'), writable: false, configurable: false, enumerable: true },
+            });
+            __Object.freeze(slotObj);
+            // Stringify BEFORE inserting the slot: a throwing toString must fail
+            // registration atomically (see the catch below).
+            const strVal = __StringFn(curVal);
+            const registerFn = own(g, '__registerSlot');
+            if (typeof registerFn !== 'function') throw new Error('slot registry unavailable');
+            __FunctionCall.call(registerFn, undefined, __tk, slotKey, slotObj);
+            setSlotValueField(slotKey, slotObj, curVal);
+            disabledSet.delete(slotKey);
+            try { setField(slotObj, 'disabled', false); } catch {}
+            g.__setCurSlot(__tk, undefined);
+            pendingRegistration = undefined;
+            return strVal;
+        } catch (e) {
+            pendingRegistration = undefined;
+            throw e;
+        }
+    };
+    g.__writeSlotValue = function (tk, slotKey, value) {
+        if (tk !== __tk) return;
+        g.__setCurSlot(__tk, slotKey);
+        try {
+            const s = getSlot(slotKey);
+            if (!s) return;
+            let v = value;
+            if (__Arr.isArray(v) && (v.length === 2 || v.length === 3 || v.length === 4)) {
+                let allNumbers = true;
+                for (let i = 0; i < v.length; i++) {
+                    if (typeof v[i] !== 'number') { allNumbers = false; break; }
+                }
+                if (allNumbers) v = __makeVecImpl(v);
+            }
+            setSlotValueField(slotKey, s, v);
+        } finally {
+            g.__setCurSlot(__tk, undefined);
+        }
+    };
+    g.__updateScriptProps = function (tk, slotKey, propsJson) {
+        if (tk !== __tk) return;
+        const props = __JSONParse(propsJson);
+        g.__setCurSlot(__tk, slotKey);
+        try {
+            const s = getSlot(slotKey);
+            if (!s) return;
+            const propsObj = own(s, 'scriptProperties');
+            if (!isObjectLike(propsObj)) return;
+            for (const k of __Object.keys(props)) {
+                const cur = own(propsObj, k);
+                const isVec = isObjectLike(cur) && own(cur, 'z') !== undefined;
+                const v = own(props, k);
+                __Object.defineProperty(propsObj, k, { value: isVec ? __makeVecImpl(v) : v, writable: true, configurable: true, enumerable: true });
+            }
+        } finally {
+            g.__setCurSlot(__tk, undefined);
+        }
+    };
+    g.__dispatchMediaIdle = function (tk, keys) {
+        if (tk !== __tk) return;
+        const callAllFn = own(g, '__callAll');
+        if (typeof callAllFn !== 'function') return;
+        const callAll = (fname, arg) => __FunctionCall.call(callAllFn, undefined, __tk, fname, arg, keys);
+        const black = () => __makeVecImpl([0, 0, 0]);
+        callAll('mediaStatusChanged', { enabled: false });
+        callAll('mediaPlaybackChanged', { state: 0 });
+        callAll('mediaPropertiesChanged', {
+            title: '', artist: '', subTitle: '', albumTitle: '',
+            albumArtist: '', genres: '', contentType: 0,
+        });
+        callAll('mediaThumbnailChanged', {
+            hasThumbnail: false, primaryColor: black(), secondaryColor: black(),
+            tertiaryColor: black(), textColor: black(), highContrastColor: black(),
+        });
+        callAll('mediaTimelineChanged', { position: 0, duration: 0 });
+    };
+    g.__applyUserPropsHost = function (tk, propsJson, keys) {
+        if (tk !== __tk) return [[], []];
+        const props = __JSONParse(propsJson);
+        const preSlot = g.__lastSlot;
+        const mergeFn = own(g, '__mergeUserProps');
+        const merged = typeof mergeFn === 'function' ? __FunctionCall.call(mergeFn, undefined, __tk, props) : false;
+        const callAllFn = own(g, '__callAll');
+        const res = __FunctionCall.call(callAllFn, undefined, __tk, 'applyUserProperties', props, keys);
+        if (!merged && preSlot !== undefined) res[1].push(preSlot);
+        return res;
+    };
     // Lock the host internals (`__*`) only. Public globals (`shared`, `console`,
     // `engine`, ...) stay writable: real Workshop scripts reassign them at module
     // top level (`shared = shared || {}`, `console = {...}`), which Wallpaper
@@ -1259,13 +1635,23 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         '__hasHandler', '__cursor', '__sync', '__register', '__isDisabled',
         '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp',
         '__registerSlot', '__getSlot', '__stampContinuation', '__ownProp', '__makeVec',
-        '__vecOrValue', '__mergeUserProps', '__defineOwnProp']);
+        '__vecOrValue', '__mergeUserProps', '__defineOwnProp',
+        '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__tpSafeStr',
+        '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
+        '__setInputState', '__localTimeOfDay', '__beginRegistration',
+        '__peekPendingRegistration', '__clearPendingRegistration', '__finishRegistration',
+        '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__applyUserPropsHost']);
     for (const n of [
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
         '__disable', '__reenable', '__timersOffAdd', '__setCurSlot', '__setLimits', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
         '__isDisabled', '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp',
         '__registerSlot', '__getSlot', '__stampContinuation', '__ownProp', '__makeVec',
         '__vecOrValue', '__mergeUserProps', '__defineOwnProp',
+        '__getCurSlot', '__getLastSlot', '__getDrainStamp', '__tpSafeStr',
+        '__setHierarchy', '__registerOneLayer', '__layerStateOne', '__layerStatesJson',
+        '__setInputState', '__localTimeOfDay', '__beginRegistration',
+        '__peekPendingRegistration', '__clearPendingRegistration', '__finishRegistration',
+        '__writeSlotValue', '__updateScriptProps', '__dispatchMediaIdle', '__applyUserPropsHost',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
         const d = __Object.getOwnPropertyDescriptor(g, n);
         if (d) __Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
@@ -1605,6 +1991,7 @@ const LOCAL_TIME_JS: &str = r#"
 (() => {
     const D = Date, P = D.prototype, g = globalThis, off = g.__tzOffset;
     delete g.__tzOffset;
+    const __MathAbs = Math.abs, __MathFloor = Math.floor, __StringFn = String;
     const now = D.now();
     if (new D(now).getTimezoneOffset() === off(now)) return;
     const getTime = P.getTime, setTime = P.setTime, engineOff = P.getTimezoneOffset;
@@ -1637,8 +2024,8 @@ const LOCAL_TIME_JS: &str = r#"
     // Formatting: run the engine's own formatter on an instant shifted so that its (wrong)
     // local fields come out as the real ones, then fix the zone it prints.
     const zone = (t) => {
-        const m = -off(t), a = Math.abs(m);
-        return (m < 0 ? '-' : '+') + String(Math.floor(a / 60)).padStart(2, '0') + String(a % 60).padStart(2, '0');
+        const m = -off(t), a = __MathAbs(m);
+        return (m < 0 ? '-' : '+') + __StringFn(__MathFloor(a / 60)).padStart(2, '0') + __StringFn(a % 60).padStart(2, '0');
     };
     for (const name of ['toString', 'toDateString', 'toTimeString', 'toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
         const orig = P[name];
@@ -1717,38 +2104,25 @@ fn we_module_source(name: &str) -> Option<&'static str> {
 
 /// Loads `source` as a real ES module (so `export`, `import`, arrow functions, classes, ... all
 /// work) and returns its namespace object. Per-slot globals are provided through a preamble that
-/// reads `globalThis.__cur`, which the caller sets right before.
+/// peeks the closure-private pending registration (set by `__beginRegistration`
+/// right before) via the token-guarded `__peekPendingRegistration` — never a
+/// plain `globalThis.__cur` global a script could poison between load and
+/// registration. The namespace object stays in Rust hands (never a `__ns`
+/// global) and is handed straight to `__finishRegistration`.
 fn load_script_module<'js>(
     ctx: &Ctx<'js>,
     unique: usize,
     source: &str,
+    token_js: &str,
 ) -> anyhow::Result<rquickjs::Object<'js>> {
     let full = format!(
-        "let thisObject = globalThis.__cur.thisLayer, thisLayer = thisObject;\nconst createScriptProperties = globalThis.__cur.createScriptProperties;\n{source}"
+        "let __pendingReg = globalThis.__peekPendingRegistration({token_js});\nlet thisObject = __pendingReg.thisLayer, thisLayer = thisObject;\nconst createScriptProperties = __pendingReg.createScriptProperties;\n{source}"
     );
     let module = Module::declare(ctx.clone(), format!("__slot{unique}"), full)
         .map_err(|e| js_err(ctx, e))?;
     let (module, promise) = module.eval().map_err(|e| js_err(ctx, e))?;
     promise.finish::<()>().map_err(|e| js_err(ctx, e))?;
     module.namespace().map_err(|e| js_err(ctx, e))
-}
-
-/// Formats a float as a JS numeric literal (`NaN`/`inf` become `0`).
-fn js_num(v: f32) -> String {
-    if v.is_finite() {
-        format!("{v}")
-    } else {
-        "0".to_string()
-    }
-}
-
-/// Formats an f64 as a JS numeric literal (`NaN`/`inf` become `0`).
-fn js_num_f64(v: f64) -> String {
-    if v.is_finite() {
-        format!("{v}")
-    } else {
-        "0".to_string()
-    }
 }
 
 fn js_str(s: &str) -> String {
@@ -1765,6 +2139,15 @@ where
     T: rquickjs::FromJs<'js>,
 {
     ctx.eval::<T, _>(src).map_err(|e| js_err(ctx, e))
+}
+
+/// Fetches a token-guarded host entry point from the REAL global object
+/// (`ctx.globals()`), never by evaluating a `globalThis.<name>` snippet: host
+/// paths must not resolve state through the script-replaceable `globalThis`
+/// binding. The named properties are locked non-writable/non-configurable at
+/// runtime lockdown, and every helper additionally checks the host token.
+fn host_fn<'js>(ctx: &Ctx<'js>, name: &str) -> anyhow::Result<Function<'js>> {
+    ctx.globals().get(name).map_err(|e| js_err(ctx, e))
 }
 
 /// What is needed to register a property script again.
@@ -1882,17 +2265,34 @@ impl SceneScriptEngine {
                 .set("__hostTokenTmp", host_token_for_init.clone())
                 .map_err(|e| js_err(&ctx, e))?;
             eval_js::<()>(&ctx, SCENESCRIPT_BOOTSTRAP_JS)?;
-            eval_js::<()>(
-                &ctx,
-                format!(
-                    "engine.canvasSize = new Vec2({}, {});
-                     engine.screenResolution = new Vec2({}, {});",
-                    js_num(scene_w),
-                    js_num(scene_h),
-                    js_num(monitor_w),
-                    js_num(monitor_h)
-                ),
-            )?;
+            {
+                // No evaluated snippet: construct through the locked Vec2 global
+                // fetched from the real global object and set fields on the
+                // bootstrap engine object directly.
+                let vec2: Function = ctx
+                    .globals()
+                    .get("Vec2")
+                    .map_err(|e| js_err(&ctx, e))?;
+                let engine_obj: rquickjs::Object = ctx
+                    .globals()
+                    .get("engine")
+                    .map_err(|e| js_err(&ctx, e))?;
+                let vec2_ctor = vec2
+                    .as_constructor()
+                    .ok_or_else(|| anyhow::anyhow!("Vec2 global is not a constructor"))?;
+                let canvas: rquickjs::Value = vec2_ctor
+                    .construct((num(scene_w), num(scene_h)))
+                    .map_err(|e| js_err(&ctx, e))?;
+                engine_obj
+                    .set("canvasSize", canvas)
+                    .map_err(|e| js_err(&ctx, e))?;
+                let screen: rquickjs::Value = vec2_ctor
+                    .construct((num(monitor_w), num(monitor_h)))
+                    .map_err(|e| js_err(&ctx, e))?;
+                engine_obj
+                    .set("screenResolution", screen)
+                    .map_err(|e| js_err(&ctx, e))?;
+            }
             ctx.globals()
                 .set("__hostTokenTmp", host_token_for_init)
                 .map_err(|e| js_err(&ctx, e))?;
@@ -1978,31 +2378,27 @@ impl SceneScriptEngine {
     /// Overrides how long a slot may throw on every frame (tests).
     pub fn set_error_disable_after(&self, after: Duration) {
         self.error_disable_after.set(after);
-        let token = self.token_js();
+        let token = self.host_token.clone();
         let _ = self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "globalThis.__setLimits({}, {{ errDisableMs: {} }});",
-                    token,
-                    js_num_f64(after.as_secs_f64() * 1000.0)
-                ),
-            )
+            let vals = rquickjs::Object::new(ctx.clone()).map_err(|e| js_err(ctx, e))?;
+            vals.set("errDisableMs", after.as_secs_f64() * 1000.0)
+                .map_err(|e| js_err(ctx, e))?;
+            host_fn(ctx, "__setLimits")?
+                .call::<_, ()>((token, vals))
+                .map_err(|e| js_err(ctx, e))
         });
     }
 
     /// Overrides the minimum number of consecutive throwing frames (tests).
     pub fn set_error_disable_min_frames(&self, frames: u32) {
-        let token = self.token_js();
+        let token = self.host_token.clone();
         let _ = self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "globalThis.__setLimits({}, {{ errFrames: {} }});",
-                    token,
-                    f64::from(frames)
-                ),
-            )
+            let vals = rquickjs::Object::new(ctx.clone()).map_err(|e| js_err(ctx, e))?;
+            vals.set("errFrames", f64::from(frames))
+                .map_err(|e| js_err(ctx, e))?;
+            host_fn(ctx, "__setLimits")?
+                .call::<_, ()>((token, vals))
+                .map_err(|e| js_err(ctx, e))
         });
     }
 
@@ -2054,31 +2450,29 @@ impl SceneScriptEngine {
                 // run (and set timers) with slot undefined — unattributed. Restore
                 // the last-running slot for the drain; timers they create then blame
                 // that slot, and a hang leaves it current for `blamed_slot`.
-                let cur = eval_js::<Option<String>>(&ctx, "globalThis.__curSlot")
+                let cur = host_fn(&ctx, "__getCurSlot")
                     .ok()
+                    .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
                     .flatten();
                 let mut restored_for_drain = false;
                 if cur.is_none() {
-                    if let Ok(Some(last)) = eval_js::<Option<String>>(&ctx, "globalThis.__lastSlot")
-                    {
-                        let _ = eval_js::<()>(
-                            &ctx,
-                            format!(
-                                "globalThis.__setCurSlot({}, {});",
-                                js_str(token),
-                                js_str(&last)
-                            ),
-                        );
+                    let last = host_fn(&ctx, "__getLastSlot")
+                        .ok()
+                        .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
+                        .flatten();
+                    if let Some(last) = last {
+                        let _ = host_fn(&ctx, "__setCurSlot")
+                            .ok()
+                            .and_then(|f| f.call::<_, ()>((token.clone(), last)).ok());
                         restored_for_drain = true;
                     }
                 }
                 // Clear any stamp from an earlier drain: a stamp recorded during THIS
                 // drain (by a `then`/`queueMicrotask`-wrapped continuation, stamped
                 // with its creator slot at queue time) is what attributes a hang.
-                let _ = eval_js::<()>(
-                    &ctx,
-                    format!("globalThis.__clearDrainStamp({});", js_str(token)),
-                );
+                let _ = host_fn(&ctx, "__clearDrainStamp")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
                 if Self::drain_jobs(&ctx, until) {
                     // Backoff: a hanging continuation stays queued and would burn the
                     // whole remaining budget again on the very next host call. Skip
@@ -2090,37 +2484,31 @@ impl SceneScriptEngine {
                     // above, so no slot is struck for an untrackable job.
                     self.drain_skip_until
                         .set(Instant::now() + DRAIN_RETRY_BACKOFF);
-                    let stamped = eval_js::<Option<String>>(&ctx, "globalThis.__drainStamp")
+                    let stamped = host_fn(&ctx, "__getDrainStamp")
                         .ok()
+                        .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
                         .flatten();
                     if let Some(stamped) = stamped {
                         // Leave the creator current so `blamed_slot` strikes it (the
                         // interrupted wrapper's `finally` restored the outer slot,
                         // but `__drainStamp` still names the creator).
-                        let _ = eval_js::<()>(
-                            &ctx,
-                            format!(
-                                "globalThis.__setCurSlot({}, {});",
-                                js_str(token),
-                                js_str(&stamped)
-                            ),
-                        );
+                        let _ = host_fn(&ctx, "__setCurSlot")
+                            .ok()
+                            .and_then(|f| f.call::<_, ()>((token.clone(), stamped)).ok());
                     } else if restored_for_drain {
                         // The queued job's owning slot is not trackable (QuickJS jobs
                         // carry no creator stamp), so blaming the last-running slot for
                         // a drained hang would strike an arbitrary script. Clear both
                         // attributions: this overrun is neutral (no strike).
-                        let _ = eval_js::<()>(
-                            &ctx,
-                            format!("globalThis.__clearLastSlot({});", js_str(token)),
-                        );
+                        let _ = host_fn(&ctx, "__clearLastSlot")
+                            .ok()
+                            .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
                     }
                     // The stamp has been consumed for attribution: clear it now so it
                     // can never leak into a later drain's attribution.
-                    let _ = eval_js::<()>(
-                        &ctx,
-                        format!("globalThis.__clearDrainStamp({});", js_str(token)),
-                    );
+                    let _ = host_fn(&ctx, "__clearDrainStamp")
+                        .ok()
+                        .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
                     // A hanging continuation is an overrun, not a success: propagate
                     // Err so callers record a strike against the attributed slot
                     // instead of clearing strikes with a swallowed Ok.
@@ -2129,14 +2517,12 @@ impl SceneScriptEngine {
                 // Drain completed: clear any stamp recorded by continuations that
                 // ran during it, so a successful drain never leaves attribution
                 // behind for the next one.
-                let _ = eval_js::<()>(
-                    &ctx,
-                    format!("globalThis.__clearDrainStamp({});", js_str(token)),
-                );
-                let _ = eval_js::<()>(
-                    &ctx,
-                    format!("globalThis.__setCurSlot({}, undefined);", js_str(token)),
-                );
+                let _ = host_fn(&ctx, "__clearDrainStamp")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(),)).ok());
+                let _ = host_fn(&ctx, "__setCurSlot")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((token.clone(), ())).ok());
             }
             out
         });
@@ -2177,26 +2563,22 @@ impl SceneScriptEngine {
         group_keys: &[String],
         ids: &[(String, i32)],
     ) -> anyhow::Result<()> {
-        let ids_json = serde_json::to_string(ids)?;
+        let token = self.host_token.clone();
         let map: std::collections::BTreeMap<&str, &str> = parents
             .iter()
             .map(|(c, p)| (c.as_str(), p.as_str()))
             .collect();
-        let map_json = serde_json::to_string(&map)?;
+        let parents_json = serde_json::to_string(&map)?;
+        let ids_json = serde_json::to_string(ids)?;
         let groups_json = serde_json::to_string(group_keys)?;
         self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const P = globalThis.__parents;
-                        for (const k of Object.keys(P)) delete P[k];
-                        Object.assign(P, {map_json});
-                     }})();
-                     for (const [k, id] of {ids_json}) if (globalThis.__layers[k]) globalThis.__layers[k].id = id;
-                     for (const g of {groups_json}) if (globalThis.__layers[g]) globalThis.__layers[g].__group = true;"
-                ),
-            )
+            let ok = host_fn(ctx, "__setHierarchy")?
+                .call::<_, bool>((token, parents_json, ids_json, groups_json))
+                .map_err(|e| js_err(ctx, e))?;
+            if !ok {
+                anyhow::bail!("could not set layer hierarchy");
+            }
+            Ok(())
         })
     }
 
@@ -2205,13 +2587,13 @@ impl SceneScriptEngine {
     /// call per layer.
     pub fn register_scene_layers(&self, scene: &SceneLayers<'_>) -> anyhow::Result<()> {
         let (nums, strs) = pack_layers(scene.layers);
-        let ids_json = serde_json::to_string(scene.ids)?;
         let map: std::collections::BTreeMap<&str, &str> = scene
             .parents
             .iter()
             .map(|(c, p)| (c.as_str(), p.as_str()))
             .collect();
-        let map_json = serde_json::to_string(&map)?;
+        let parents_json = serde_json::to_string(&map)?;
+        let ids_json = serde_json::to_string(scene.ids)?;
         let groups_json = serde_json::to_string(scene.group_keys)?;
         let token = self.host_token.clone();
         self.guarded(INIT_BUDGET, |ctx| {
@@ -2220,20 +2602,15 @@ impl SceneScriptEngine {
                 .get("__register")
                 .map_err(|e| js_err(ctx, e))?;
             register
-                .call::<_, ()>((token, nums, strs))
+                .call::<_, ()>((token.clone(), nums, strs))
                 .map_err(|e| js_err(ctx, e))?;
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const P = globalThis.__parents;
-                        for (const k of Object.keys(P)) delete P[k];
-                        Object.assign(P, {map_json});
-                     }})();
-                     for (const [k, id] of {ids_json}) if (globalThis.__layers[k]) globalThis.__layers[k].id = id;
-                     for (const g of {groups_json}) if (globalThis.__layers[g]) globalThis.__layers[g].__group = true;"
-                ),
-            )
+            let ok = host_fn(ctx, "__setHierarchy")?
+                .call::<_, bool>((token, parents_json, ids_json, groups_json))
+                .map_err(|e| js_err(ctx, e))?;
+            if !ok {
+                anyhow::bail!("could not set layer hierarchy");
+            }
+            Ok(())
         })
     }
 
@@ -2247,73 +2624,56 @@ impl SceneScriptEngine {
         visible: bool,
     ) -> anyhow::Result<()> {
         let token = self.host_token.clone();
+        let nums: Vec<f64> = [
+            origin[0], origin[1], origin[2], scale[0], scale[1], scale[2], angles[0], angles[1],
+            angles[2], alpha,
+        ]
+        .iter()
+        .map(|v| num(*v))
+        .chain(std::iter::once(if visible { 1.0 } else { 0.0 }))
+        .collect();
+        let name = layer_name.to_string();
         self.guarded(INIT_BUDGET, |ctx| {
-            let js = format!(
-                "globalThis.__layers[{name}] = {{
-                    name: {name},
-                    origin: globalThis.__makeVec({token}, [{}, {}, {}]),
-                    scale: globalThis.__makeVec({token}, [{}, {}, {}]),
-                    angles: globalThis.__makeVec({token}, [{}, {}, {}]),
-                    size: globalThis.__makeVec({token}, [0, 0]),
-                    color: globalThis.__makeVec({token}, [1, 1, 1]),
-                    alpha: {},
-                    visible: {},
-                    text: '',
-                    getEffect() {{ return {{ visible: true }}; }},
-                    ...__layerStubs()
-                }};
-                globalThis.__noteHostLayer({token}, {name});",
-                js_num(origin[0]),
-                js_num(origin[1]),
-                js_num(origin[2]),
-                js_num(scale[0]),
-                js_num(scale[1]),
-                js_num(scale[2]),
-                js_num(angles[0]),
-                js_num(angles[1]),
-                js_num(angles[2]),
-                js_num(alpha),
-                visible,
-                name = js_str(layer_name),
-                token = js_str(&token),
-            );
-            eval_js::<()>(ctx, js)
+            let ok = host_fn(ctx, "__registerOneLayer")?
+                .call::<_, bool>((token, name, nums))
+                .map_err(|e| js_err(ctx, e))?;
+            if !ok {
+                anyhow::bail!("could not register layer");
+            }
+            Ok(())
         })
     }
 
     /// Reads a layer's current state (after scripts ran) for the renderer.
     pub fn layer_state(&self, layer_name: &str) -> anyhow::Result<Option<LayerState>> {
-        self.guarded(INIT_BUDGET, |ctx| {
-            let js = format!(
-                "(function() {{
-                    const l = globalThis.__layers[{name}];
-                    if (!l) return 'null';
-                    // Own data properties only (like the runtime's readLayer): a script
-                    // getter/toString on the layer must never run in this host read, and
-                    // JSON.stringify only ever sees the primitives built below.
-                    const own = (o, k) => {{
-                        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
-                        const d = Object.getOwnPropertyDescriptor(o, k);
-                        return d !== undefined && 'value' in d ? d.value : undefined;
-                    }};
-                    const num = (v) => {{ const n = Number(v); return Number.isFinite(n) ? n : 0; }};
-                    const v3 = (v) => [num(own(v, 'x')), num(own(v, 'y')), num(own(v, 'z'))];
-                    const nm = own(l, 'name');
-                    const tx = own(l, 'text');
-                    return JSON.stringify({{
-                        name: typeof nm === 'string' ? nm : {fallback},
-                        origin: v3(own(l, 'origin')), scale: v3(own(l, 'scale')), angles: v3(own(l, 'angles')),
-                        size: [num(own(own(l, 'size'), 'x')), num(own(own(l, 'size'), 'y'))], color: v3(own(l, 'color')),
-                        alpha: num(own(l, 'alpha')), visible: !!own(l, 'visible'),
-                        text: typeof tx === 'string' ? tx : (typeof tx === 'number' || typeof tx === 'boolean' ? String(tx) : ''),
-                    }});
-                }})()",
-                name = js_str(layer_name),
-                fallback = js_str(layer_name)
-            );
-            let json: String = eval_js(ctx, js)?;
-            Ok(serde_json::from_str::<Option<LayerState>>(&json)?)
-        })
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
+        let name = layer_name.to_string();
+        let started = Instant::now();
+        let res = self.guarded(INIT_BUDGET, |ctx| {
+            host_fn(ctx, "__layerStateOne")?
+                .call::<_, String>((token, name, keys))
+                .map_err(|e| js_err(ctx, e))
+        });
+        match res {
+            Ok(json) => Ok(serde_json::from_str::<Option<LayerState>>(&json)?),
+            Err(err) => {
+                // Strike the attributed owner (the helper attributes before
+                // touching the layer, so a hanging trap/valueOf blames it).
+                if started.elapsed() >= INIT_BUDGET {
+                    self.record_overrun();
+                } else if let Some(slot) = self.blamed_slot() {
+                    if self.breaker.borrow_mut().handler_failed(&slot) {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' layer_state read threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                        );
+                        self.disable_slot(&slot, false);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Layers whose script-side state differs from the last state exchanged with the host
@@ -2336,32 +2696,31 @@ impl SceneScriptEngine {
 
     /// Reads every registered layer's state in one call (registration order).
     pub fn layer_states(&self) -> anyhow::Result<Vec<LayerState>> {
-        self.guarded(FRAME_BUDGET, |ctx| {
-            let json: String = eval_js(
-                ctx,
-                "(function() {
-                    const own = (o, k) => {
-                        if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
-                        const d = Object.getOwnPropertyDescriptor(o, k);
-                        return d !== undefined && 'value' in d ? d.value : undefined;
-                    };
-                    const f = (n) => { n = Number(n); return Number.isFinite(n) ? n : 0; };
-                    const v3 = (v) => [f(own(v, 'x')), f(own(v, 'y')), f(own(v, 'z'))];
-                    return JSON.stringify(Object.entries(globalThis.__layers).map(([key, l]) => {
-                        const nm = own(l, 'name');
-                        const tx = own(l, 'text');
-                        return {
-                            name: typeof nm === 'string' ? nm : key,
-                            origin: v3(own(l, 'origin')), scale: v3(own(l, 'scale')), angles: v3(own(l, 'angles')),
-                            size: [f(own(own(l, 'size'), 'x')), f(own(own(l, 'size'), 'y'))], color: v3(own(l, 'color')),
-                            alpha: f(own(l, 'alpha')), visible: !!own(l, 'visible'),
-                            text: typeof tx === 'string' ? tx : (typeof tx === 'number' || typeof tx === 'boolean' ? String(tx) : ''),
-                        };
-                    }));
-                })()",
-            )?;
-            Ok(serde_json::from_str::<Vec<LayerState>>(&json)?)
-        })
+        let token = self.host_token.clone();
+        let keys = self.registered_slot_keys();
+        let started = Instant::now();
+        let res = self.guarded(FRAME_BUDGET, |ctx| {
+            host_fn(ctx, "__layerStatesJson")?
+                .call::<_, String>((token, keys))
+                .map_err(|e| js_err(ctx, e))
+        });
+        match res {
+            Ok(json) => Ok(serde_json::from_str::<Vec<LayerState>>(&json)?),
+            Err(err) => {
+                if started.elapsed() >= FRAME_BUDGET {
+                    self.record_overrun();
+                } else if let Some(slot) = self.blamed_slot() {
+                    if self.breaker.borrow_mut().handler_failed(&slot) {
+                        tracing::warn!(
+                            target: "scenescript",
+                            "script '{slot}' layer_states read threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                        );
+                        self.disable_slot(&slot, false);
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Writes host-side layer state into the existing `thisLayer` / `thisScene.getLayer()`
@@ -2439,87 +2798,57 @@ impl SceneScriptEngine {
         };
         self.handlers.set([None; 4]);
         let token_js = self.token_js();
+        let host_token = self.host_token.clone();
         let res = self.guarded(budget, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const __spStore = {{}};
-                        const __sp = {script_props};
-                        const __pick = function(o, fallback) {{
-                            return Object.prototype.hasOwnProperty.call(__sp, o.name) ? __sp[o.name] : fallback;
-                        }};
-                        const builder = {{
-                            addSlider(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
-                            addCheckbox(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
-                            addColor(o) {{ __spStore[o.name] = globalThis.__makeVec({token}, __pick(o, o.value)); return builder; }},
-                            addText(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
-                            addCombo(o) {{ __spStore[o.name] = __pick(o, o.value ?? o.options?.[0]?.value ?? 0); return builder; }},
-                            addFile(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
-                            finish() {{ return __spStore; }}
-                        }};
-                        globalThis.__setCurSlot({token}, {slot_key});
-                        globalThis.__cur = {{
-                            thisLayer: globalThis.__layers[{layer_name}] || {{}},
-                            createScriptProperties() {{ return builder; }},
-                            store: __spStore,
-                        }};
-                    }})()",
-                    layer_name = js_str(layer_name),
-                    slot_key = js_str(slot_key),
-                    token = token_js,
-                ),
-            )?;
-            let ns = load_script_module(ctx, unique, raw_es_script)?;
-            ctx.globals()
-                .set("__ns", ns)
+            // Pending registration (builder/store/thisLayer + attribution) lives
+            // only in the runtime closure — never a plain global a script module
+            // could poison between load and slot registration.
+            let clear_pending = |ctx: &Ctx<'_>| {
+                let _ = host_fn(ctx, "__clearPendingRegistration")
+                    .ok()
+                    .and_then(|f| f.call::<_, ()>((host_token.clone(),)).ok());
+            };
+            let began = host_fn(ctx, "__beginRegistration")?
+                .call::<_, bool>((
+                    host_token.clone(),
+                    slot_key.to_string(),
+                    layer_name.to_string(),
+                    script_props.clone(),
+                ))
                 .map_err(|e| js_err(ctx, e))?;
-            eval_js::<String>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const exports = globalThis.__ns, cur = globalThis.__cur;
-                        globalThis.__ns = undefined; globalThis.__cur = undefined;
-                        let val = {initial_value_expr};
-                        if (typeof exports.init === 'function') {{
-                            const r = exports.init(val);
-                            if (r !== undefined) val = r;
-                        }}
-                        // Slot fields are locked non-configurable/non-writable after
-                        // registration — including `currentValue`: a script reaching the
-                        // slot cannot swap `exports`/`thisLayer`/`scriptProperties` to
-                        // redirect host dispatch or blame, nor assign another slot's
-                        // `currentValue`. The authoritative value lives in the runtime's
-                        // closure-private map (seeded below via the token-guarded
-                        // internal setter); host writes (`__step` returns,
-                        // `set_slot_value`) update that map, not this locked descriptor.
-                        // The slot OBJECT itself is then frozen, and it is registered
-                        // ONLY in the timers closure's private registry map
-                        // (`__registerSlot`): the visible `__scripts` object is frozen
-                        // empty, so no entry can be added, deleted, or replaced there.
-                        // Re-registration replaces the private-map entry atomically.
-                        const __slotObj = {{}};
-                        Object.defineProperties(__slotObj, {{
-                            exports: {{ value: exports, writable: false, configurable: false, enumerable: true }},
-                            thisLayer: {{ value: cur.thisLayer, writable: false, configurable: false, enumerable: true }},
-                            currentValue: {{ value: val, writable: false, configurable: false, enumerable: true }},
-                            scriptProperties: {{ value: cur.store, writable: false, configurable: false, enumerable: true }},
-                        }});
-                        Object.freeze(__slotObj);
-                        // Stringify BEFORE inserting/mutating the slot: a throwing
-                        // toString must fail registration atomically, not leave a live
-                        // slot behind with no Rust registration behind it.
-                        const __strVal = String(val);
-                        globalThis.__registerSlot({token}, {slot_key}, __slotObj);
-                        globalThis.__setSlotValueInternal({token}, {slot_key}, val);
-                        globalThis.__reenable({token}, {slot_key});
-                        globalThis.__setCurSlot({token}, undefined);
-                        return __strVal;
-                    }})()",
-                    slot_key = js_str(slot_key),
-                    token = token_js,
-                ),
-            )
+            if !began {
+                anyhow::bail!("could not begin script registration");
+            }
+            let ns = match load_script_module(ctx, unique, raw_es_script, &token_js) {
+                Ok(ns) => ns,
+                Err(e) => {
+                    clear_pending(ctx);
+                    return Err(e);
+                }
+            };
+            // Initial value: a host-built literal expression (numbers/strings/
+            // `new Vec*` from parsed scene values), evaluated to a typed JS
+            // value, then handed with the namespace object (kept in Rust, never
+            // a global) to the closure-private finisher.
+            let val: rquickjs::Value = match eval_js(ctx, format!("({initial_value_expr})")) {
+                Ok(v) => v,
+                Err(e) => {
+                    clear_pending(ctx);
+                    return Err(e);
+                }
+            };
+            match host_fn(ctx, "__finishRegistration")?.call::<_, String>((
+                host_token.clone(),
+                slot_key.to_string(),
+                ns,
+                val,
+            )) {
+                Ok(s) => Ok(s),
+                Err(e) => {
+                    clear_pending(ctx);
+                    Err(js_err(ctx, e))
+                }
+            }
         });
         if res.is_ok() {
             let mut regs = self.registrations.borrow_mut();
@@ -2553,14 +2882,13 @@ impl SceneScriptEngine {
     /// Local wall-clock time of day in `[0, 1)` as the script runtime's `Date` sees it
     /// (`engine.timeOfDay` is local time in Wallpaper Engine, not UTC).
     pub fn local_time_of_day(&self) -> anyhow::Result<f32> {
-        self.guarded(INIT_BUDGET, |ctx| {
-            let t: f64 = eval_js(
-                ctx,
-                "(function() { const d = new Date(); return (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400; })()"
-                    .to_string(),
-            )?;
-            Ok(t as f32)
-        })
+        let token = self.host_token.clone();
+        let t = self.guarded(INIT_BUDGET, |ctx| {
+            host_fn(ctx, "__localTimeOfDay")?
+                .call::<_, f64>((token,))
+                .map_err(|e| js_err(ctx, e))
+        })?;
+        Ok(t as f32)
     }
 
     /// Overwrites a registered slot's current value with a *typed* JSON value. The host
@@ -2631,30 +2959,17 @@ impl SceneScriptEngine {
     /// token-guarded internal-map setter, under this slot's attribution, so a
     /// hang/throw while touching the slot strikes it via the usual breaker paths.
     fn write_slot_value(&self, slot_key: &str, expr: &str) -> anyhow::Result<()> {
-        let token = self.token_js();
+        let token = self.host_token.clone();
         let started = Instant::now();
         let res = self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const slotKey = {slot};
-                        __setCurSlot({token}, slotKey);
-                        try {{
-                            const s = globalThis.__getSlot({token}, slotKey);
-                            if (!s) return;
-                            // `currentValue` is locked non-writable on the slot object;
-                            // the authoritative store is the runtime's internal map.
-                            // Vec-shaped arrays convert via the captured constructors
-                            // (`__vecOrValue`), never the bare Vec globals.
-                            globalThis.__setSlotValueInternal({token}, slotKey, globalThis.__vecOrValue({token}, {expr}));
-                        }} finally {{
-                            __setCurSlot({token}, undefined);
-                        }}
-                    }})()",
-                    slot = js_str(slot_key),
-                ),
-            )
+            // `expr` is a host-built literal (JSON / number array from parsed
+            // scene values); evaluate it to a typed value, then hand it to the
+            // closure-private writer (attribution + descriptor-safe store +
+            // captured Vec conversion all inside).
+            let value: rquickjs::Value = eval_js(ctx, format!("({expr})"))?;
+            host_fn(ctx, "__writeSlotValue")?
+                .call::<_, ()>((token, slot_key.to_string(), value))
+                .map_err(|e| js_err(ctx, e))
         });
         if res.is_err() {
             if started.elapsed() >= INIT_BUDGET {
@@ -2679,38 +2994,12 @@ impl SceneScriptEngine {
     ) -> anyhow::Result<()> {
         let parsed: serde_json::Value = serde_json::from_str(script_props_json)?;
         let canonical = serde_json::to_string(&parsed)?;
-        let token = self.token_js();
+        let token = self.host_token.clone();
         let started = Instant::now();
         let res = self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                        const slotKey = {slot};
-                        // Attribute BEFORE touching the slot/scriptProperties objects:
-                        // hangs or throws from script-installed accessors/Proxies on
-                        // them blame THIS slot (curSlot + lastSlot), and the Rust side
-                        // strikes it below on hang/throw.
-                        __setCurSlot({token}, slotKey);
-                        try {{
-                            const own = (o, k) => globalThis.__ownProp({token}, o, k);
-                            const s = globalThis.__getSlot({token}, slotKey);
-                            if (!s) return;
-                            const propsObj = own(s, 'scriptProperties');
-                            if (!propsObj || (typeof propsObj !== 'object' && typeof propsObj !== 'function')) return;
-                            const props = {canonical};
-                            for (const k in props) {{
-                                const cur = own(propsObj, k);
-                                const isVec = cur !== undefined && cur !== null && typeof cur === 'object' && 'z' in cur;
-                                globalThis.__defineOwnProp({token}, propsObj, k, isVec ? globalThis.__makeVec({token}, props[k]) : props[k]);
-                            }}
-                        }} finally {{
-                            __setCurSlot({token}, undefined);
-                        }}
-                    }})()",
-                    slot = js_str(slot_key),
-                ),
-            )
+            host_fn(ctx, "__updateScriptProps")?
+                .call::<_, ()>((token, slot_key.to_string(), canonical))
+                .map_err(|e| js_err(ctx, e))
         });
         if res.is_err() {
             if started.elapsed() >= INIT_BUDGET {
@@ -2735,19 +3024,36 @@ impl SceneScriptEngine {
         cursor_left_down: bool,
         time_of_day: f32,
     ) -> anyhow::Result<()> {
-        self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "input.cursorScreenPosition.x = {}; input.cursorScreenPosition.y = {};
-                     input.cursorLeftDown = {}; engine.timeOfDay = {};",
-                    js_num(cursor_screen[0]),
-                    js_num(cursor_screen[1]),
+        let token = self.host_token.clone();
+        let started = Instant::now();
+        let res = self.guarded(INIT_BUDGET, |ctx| {
+            host_fn(ctx, "__setInputState")?
+                .call::<_, ()>((
+                    token,
+                    num(cursor_screen[0]),
+                    num(cursor_screen[1]),
                     cursor_left_down,
-                    js_num(time_of_day)
-                ),
-            )
-        })
+                    num(time_of_day),
+                ))
+                .map_err(|e| js_err(ctx, e))
+        });
+        if res.is_err() {
+            // Mirror `setPrimitiveField` handling in `__step`: attribute to the
+            // last-running slot (the helper attributes before touching
+            // input/engine) and strike it via the usual breaker paths.
+            if started.elapsed() >= INIT_BUDGET {
+                self.record_overrun();
+            } else if let Some(slot) = self.blamed_slot() {
+                if self.breaker.borrow_mut().handler_failed(&slot) {
+                    tracing::warn!(
+                        target: "scenescript",
+                        "script '{slot}' set_input_state threw {HANDLER_ERROR_STRIKES} calls in a row; disabled"
+                    );
+                    self.disable_slot(&slot, false);
+                }
+            }
+        }
+        res
     }
 
     /// Whether any script defines the callback of this cursor event kind (cached).
@@ -2876,28 +3182,12 @@ impl SceneScriptEngine {
     /// `mediaPropertiesChanged`, `mediaThumbnailChanged` (`hasThumbnail: false`, black colors)
     /// and `mediaTimelineChanged`. Scripts use these to hide album-art layers.
     pub fn dispatch_media_idle(&self) -> anyhow::Result<()> {
-        let token = self.token_js();
-        let keys = serde_json::to_string(&self.dispatch_slot_keys())?;
+        let token = self.host_token.clone();
+        let keys = self.dispatch_slot_keys();
         self.guarded(INIT_BUDGET, |ctx| {
-            eval_js::<()>(
-                ctx,
-                format!(
-                    "(function() {{
-                    const black = () => globalThis.__makeVec({token}, [0, 0, 0]);
-                    __callAll({token}, 'mediaStatusChanged', {{ enabled: false }}, {keys});
-                    __callAll({token}, 'mediaPlaybackChanged', {{ state: 0 }}, {keys});
-                    __callAll({token}, 'mediaPropertiesChanged', {{
-                        title: '', artist: '', subTitle: '', albumTitle: '',
-                        albumArtist: '', genres: '', contentType: 0,
-                    }}, {keys});
-                    __callAll({token}, 'mediaThumbnailChanged', {{
-                        hasThumbnail: false, primaryColor: black(), secondaryColor: black(),
-                        tertiaryColor: black(), textColor: black(), highContrastColor: black(),
-                    }}, {keys});
-                    __callAll({token}, 'mediaTimelineChanged', {{ position: 0, duration: 0 }}, {keys});
-                }})()"
-                ),
-            )
+            host_fn(ctx, "__dispatchMediaIdle")?
+                .call::<_, ()>((token, keys))
+                .map_err(|e| js_err(ctx, e))
         })
     }
 
@@ -2906,28 +3196,13 @@ impl SceneScriptEngine {
     pub fn apply_user_properties(&self, changed_props_json: &str) -> anyhow::Result<()> {
         let parsed: serde_json::Value = serde_json::from_str(changed_props_json)?;
         let canonical = serde_json::to_string(&parsed)?;
-        let token = self.token_js();
-        let keys = serde_json::to_string(&self.dispatch_slot_keys())?;
+        let token = self.host_token.clone();
+        let keys = self.dispatch_slot_keys();
         let started = Instant::now();
         let res = self.guarded(INIT_BUDGET, |ctx| {
-            let arr: rquickjs::Array = eval_js(
-                ctx,
-                format!(
-                    "(function() {{
-                        const props = {canonical};
-                        // Descriptor-safe merge onto the CAPTURED engine object (no
-                        // Object.assign on the bare global): a throwing setter or a
-                        // replaced getter on userProperties never runs here; a merge
-                        // that still cannot land strikes the currently applying slot
-                        // (the last-running slot before this call).
-                        const __preSlot = globalThis.__lastSlot;
-                        const __merged = globalThis.__mergeUserProps({token}, props);
-                        const __res = __callAll({token}, 'applyUserProperties', props, {keys});
-                        if (!__merged && __preSlot !== undefined) __res[1].push(__preSlot);
-                        return __res;
-                    }})()"
-                ),
-            )?;
+            let arr: rquickjs::Array = host_fn(ctx, "__applyUserPropsHost")?
+                .call((token, canonical, keys))
+                .map_err(|e| js_err(ctx, e))?;
             let slow: Vec<String> = arr.get(0).map_err(|e| js_err(ctx, e))?;
             let failed: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
             Ok((slow, failed))
@@ -3082,16 +3357,21 @@ impl SceneScriptEngine {
     /// setup/collect hangs attribute there. Clears the current slot after reading so
     /// the attribution does not leak into the next host call.
     fn blamed_slot(&self) -> Option<String> {
-        let token = self.token_js();
+        let token = self.host_token.clone();
         self.guarded(INIT_BUDGET, |ctx| {
-            let cur = eval_js::<Option<String>>(ctx, "globalThis.__curSlot")?;
+            let cur = host_fn(ctx, "__getCurSlot")?
+                .call::<_, Option<String>>((token.clone(),))
+                .map_err(|e| js_err(ctx, e))?;
             let blamed = match cur {
                 Some(slot) => Some(slot),
-                None => eval_js::<Option<String>>(ctx, "globalThis.__lastSlot")
+                None => host_fn(ctx, "__getLastSlot")
                     .ok()
+                    .and_then(|f| f.call::<_, Option<String>>((token.clone(),)).ok())
                     .flatten(),
             };
-            let _ = eval_js::<()>(ctx, format!("globalThis.__setCurSlot({token}, undefined);"));
+            let _ = host_fn(ctx, "__setCurSlot")
+                .ok()
+                .and_then(|f| f.call::<_, ()>((token, ())).ok());
             Ok(blamed)
         })
         .ok()
@@ -3134,7 +3414,7 @@ impl SceneScriptEngine {
         // object so neither the JS `disabled` mutation nor `exports` clearing sticks.
         self.rust_disabled.borrow_mut().insert(slot.to_string());
         let token = self.host_token.clone();
-        let token_check = js_str(&token);
+        let token_check = token.clone();
         let _ = self.guarded(INIT_BUDGET, |ctx| {
             let f: Function = ctx.globals().get("__disable").map_err(|e| js_err(ctx, e))?;
             f.call::<_, ()>((token, slot, stop_timers))
@@ -3148,14 +3428,9 @@ impl SceneScriptEngine {
         // tombstone is worth a loud log.
         let disabled = self
             .guarded(INIT_BUDGET, |ctx| {
-                eval_js::<bool>(
-                    ctx,
-                    format!(
-                        "globalThis.__isDisabled({token}, {slot}) === true",
-                        token = token_check,
-                        slot = js_str(slot)
-                    ),
-                )
+                host_fn(ctx, "__isDisabled")?
+                    .call::<_, bool>((token_check, slot.to_string()))
+                    .map_err(|e| js_err(ctx, e))
             })
             .unwrap_or(false);
         if !disabled {

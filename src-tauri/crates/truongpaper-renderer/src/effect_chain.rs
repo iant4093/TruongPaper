@@ -246,6 +246,7 @@ pub struct EffectChainPlan {
 pub fn fbo_texture_format(format: &str) -> wgpu::TextureFormat {
     match format.trim().to_ascii_lowercase().as_str() {
         "" | "rgba8888" | "rgba_backbuffer" => wgpu::TextureFormat::Rgba8Unorm,
+        "rgba16161616f" => wgpu::TextureFormat::Rgba16Float,
         "r8" => wgpu::TextureFormat::R8Unorm,
         "rg88" => wgpu::TextureFormat::Rg8Unorm,
         other => {
@@ -430,15 +431,26 @@ impl EffectChainPlan {
                 break;
             }
             runnable_effects += 1;
+            // Pre-effect FBO count for the rollback below: dedupe can push
+            // fewer descriptors than the effect declares, so the rollback
+            // length cannot be derived from `effect.fbos.len()` any more.
+            let fbos_before = plan.fbos.len();
             for fbo in &effect.fbos {
                 let (w, h) = fbo_size(width, height, fbo.scale);
+                // Trimmed at declaration (parser) and here, so the id
+                // matches the trimmed name `Resolver::target` builds.
+                let id = RenderTargetId::Named {
+                    effect: effect_index,
+                    name: fbo.name.trim().to_string(),
+                };
+                // Duplicate trimmed names within one effect collapse to a
+                // single descriptor (one per Named id): pushing both would
+                // allocate the same target twice under one key.
+                if plan.fbos.iter().any(|f| f.id == id) {
+                    continue;
+                }
                 plan.fbos.push(FboDesc {
-                    id: RenderTargetId::Named {
-                        effect: effect_index,
-                        // Trimmed at declaration (parser) and here, so the id
-                        // matches the trimmed name `Resolver::target` builds.
-                        name: fbo.name.trim().to_string(),
-                    },
+                    id,
                     width: w,
                     height: h,
                     format: fbo_texture_format(&fbo.format),
@@ -456,7 +468,7 @@ impl EffectChainPlan {
                 plan.steps.len(),
                 current.clone(),
                 plan.uses_full_frame_buffer,
-                plan.fbos.len() - effect.fbos.len(),
+                fbos_before,
                 plan.diagnostics.len(),
                 plan.warnings.len(),
             );
@@ -481,9 +493,12 @@ impl EffectChainPlan {
                         },
                         None => current.clone(),
                     };
-                    let copy_target = pass.target.as_deref();
-                    if let Some(t) = copy_target
-                        .filter(|t| !t.trim().is_empty() && resolver.target(t, &current).is_none())
+                    // An empty/whitespace copy target is an *omitted* target
+                    // (the ping-pong swap below), not `resolver.target`'s
+                    // empty-means-current: filter it out up front so the
+                    // match falls through to the swap like a material pass.
+                    let copy_target = pass.target.as_deref().filter(|t| !t.trim().is_empty());
+                    if let Some(t) = copy_target.filter(|t| resolver.target(t, &current).is_none())
                     {
                         bad_target = Some(t.to_string());
                         break;
@@ -563,6 +578,12 @@ impl EffectChainPlan {
                     }
                 }
                 for bind in &pass.bind {
+                    // Whitespace-only bind names are no binding (trim-skip,
+                    // like the texture lists above): resolving one would
+                    // bind the current target over the slot.
+                    if bind.name.trim().is_empty() {
+                        continue;
+                    }
                     textures.insert(
                         bind.index as u32,
                         resolver.texture(&bind.name, &current, bind.index as u32),

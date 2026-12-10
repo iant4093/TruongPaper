@@ -24,8 +24,9 @@ afterEach(cleanup);
 
 it('imports a chosen video and selects it', async () => {
   const status = vi.fn();
+  const onImported = vi.fn();
   openMock.mockResolvedValue('/Users/me/clip.mp4');
-  render(<LocalImport onStatus={status} />);
+  render(<LocalImport onStatus={status} onImported={onImported} />);
   fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
   await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
   expect(openMock).toHaveBeenCalledWith(expect.objectContaining({ directory: false, filters: [{ name: 'Video', extensions: ['mp4', 'webm', 'mov', 'mkv'] }] }));
@@ -34,6 +35,37 @@ it('imports a chosen video and selects it', async () => {
   expect(state.selectedWallpaperId).toBe('local:clip-1234abcd');
   expect(state.wallpapers.map((w) => w.wallpaperId)).toContain('local:clip-1234abcd');
   expect(status).toHaveBeenLastCalledWith('Imported “clip”.');
+  // onImported receives the imported item itself (the Library's reset
+  // callback depends on this firing exactly once per successful import).
+  expect(onImported).toHaveBeenCalledTimes(1);
+  expect(onImported).toHaveBeenCalledWith(item);
+});
+
+it('resets the Library search and filter when an import lands through the Library view', async () => {
+  const { AllWallpapersView } = await import('../src/components/views/AllWallpapersView');
+  const existing = { wallpaperId: 'workshop:111', title: 'Existing Scene', type: 'scene', userProperties: {}, adjustments: {}, isFavorite: false } as unknown as WallpaperItem;
+  useAppStore.setState({ wallpapers: [existing], playlists: [], loaded: true, loadFailed: false, monitors: [], downloadsById: {} });
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  // invokeMock resolves `item` (title 'clip', NOT a favorite) for the import.
+  render(<AllWallpapersView onOpenDetails={() => {}} onNavigate={() => {}} />);
+  const search = await screen.findByRole('textbox', { name: 'Search library' });
+  // Hide everything imported: a non-matching search AND the Favorites filter
+  // (the imported item is not a favorite, so it must be filtered out by both).
+  fireEvent.change(search, { target: { value: 'zzzz-nothing' } });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /^Favorites/ })); });
+  expect(screen.queryByRole('button', { name: 'Details for clip' })).toBeNull();
+  // Import through the Library header control (its onImported resets the
+  // search text and the filter to 'all').
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  // Reset effect: search cleared and filter back to All, so BOTH the
+  // pre-existing wallpaper and the new import are visible again.
+  await vi.waitFor(() => expect((search as HTMLInputElement).value).toBe(''));
+  expect(await screen.findByRole('button', { name: 'Details for clip' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Details for Existing Scene' })).toBeTruthy();
+  expect(document.querySelector('[data-segment-value="all"]')?.getAttribute('aria-pressed')).toBe('true');
+  expect(document.querySelector('[data-segment-value="favorites"]')?.getAttribute('aria-pressed')).toBe('false');
 });
 
 it('imports a chosen folder and selects it', async () => {

@@ -133,21 +133,42 @@ fn default_fit(state: &AppState) -> IpcFitMode {
 
 /// Lists library rows whose folder still has a readable `project.json`.
 pub async fn list_items(state: &AppState) -> Result<Vec<WallpaperItem>, String> {
-    let rows: Vec<db::WallpaperRow> = {
+    // Snapshot rows, tombstones and live-row-override dirs under the DB lock, then do
+    // the canonicalized comparisons *outside* it: `tombstone_covers` canonicalizes
+    // (filesystem syscalls) per row/pending pair, and holding the SQLite mutex across
+    // that stalls every other DB user for the whole library.
+    let (rows, pending, override_dirs): (Vec<db::WallpaperRow>, Vec<String>, Vec<String>) = {
         let conn = state.db.lock();
         let pending = db::pending_delete_dirs(&conn)?;
-        db::list_wallpapers(&conn)?
-            .into_iter()
-            // A folder whose deletion is still pending must not resurrect via a sync.
-            // Canonicalized comparison: a verbatim tombstone path must still match. A
-            // live-row override (a failed delete rollback that could not clear its
-            // tombstone) exempts the still-live row from hiding.
-            .filter(|r| {
-                !tombstone_covers(&pending, &r.install_dir)
-                    || has_live_row_override(&conn, &r.install_dir)
-            })
-            .collect()
+        let override_dirs = live_row_override_dirs_snapshot(&conn);
+        let rows = db::list_wallpapers(&conn)?;
+        (rows, pending, override_dirs)
     };
+    // A folder whose deletion is still pending must not resurrect via a sync.
+    // Canonicalized comparison: a verbatim tombstone path must still match. A
+    // live-row override (a failed delete rollback that could not clear its
+    // tombstone) exempts the still-live row from hiding.
+    let mut rows: Vec<db::WallpaperRow> = rows
+        .into_iter()
+        .filter(|r| {
+            !tombstone_covers(&pending, &r.install_dir)
+                || override_dirs
+                    .iter()
+                    .any(|dir| same_install_dir(dir, &r.install_dir))
+        })
+        .collect();
+    // Re-check liveness by dir after releasing the snapshot lock: a row deleted (or a
+    // folder re-imported under a different dir) while the canonicalization above ran
+    // must not be listed from the stale snapshot. Exact-dir membership only — no
+    // canonicalization under this second lock either.
+    {
+        let conn = state.db.lock();
+        let live_dirs: HashSet<String> = db::list_wallpapers(&conn)?
+            .into_iter()
+            .map(|row| row.install_dir)
+            .collect();
+        rows.retain(|r| live_dirs.contains(&r.install_dir));
+    }
     let fit = default_fit(state);
     let cache = state.library.clone();
     tokio::task::spawn_blocking(move || {
@@ -310,6 +331,17 @@ fn live_row_override_key(dir: &str) -> String {
 /// checks live-row existence directly (defense in depth); this scan keeps listings and
 /// the marker check itself spelling-insensitive.
 fn live_row_override_keys_covering(conn: &rusqlite::Connection, dir: &str) -> Vec<String> {
+    live_row_override_entries(conn)
+        .into_iter()
+        .filter(|(_, suffix)| same_install_dir(suffix, dir))
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// `(setting key, dir suffix)` for every live-row-override marker currently set
+/// (`true`), under any spelling. Empty on any read failure (callers treat a missing
+/// marker as "no override", the pre-existing behaviour of the per-dir check).
+fn live_row_override_entries(conn: &rusqlite::Connection) -> Vec<(String, String)> {
     let mut stmt = match conn
         .prepare("SELECT key, value_json FROM settings WHERE substr(key, 1, length(?1)) = ?1")
     {
@@ -325,25 +357,29 @@ fn live_row_override_keys_covering(conn: &rusqlite::Connection, dir: &str) -> Ve
         return Vec::new();
     };
     rows.flatten()
-        .filter(|(key, value_json)| {
-            serde_json::from_str::<Value>(value_json)
+        .filter_map(|(key, value_json)| {
+            let is_true = serde_json::from_str::<Value>(&value_json)
                 .ok()
                 .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-                && key
-                    .strip_prefix(LIVE_ROW_OVERRIDE_PREFIX)
-                    .is_some_and(|suffix| same_install_dir(suffix, dir))
+                .unwrap_or(false);
+            is_true
+                .then(|| {
+                    key.strip_prefix(LIVE_ROW_OVERRIDE_PREFIX)
+                        .map(str::to_string)
+                })
+                .flatten()
+                .map(|suffix| (key, suffix))
         })
-        .map(|(key, _)| key)
         .collect()
 }
 
-fn has_live_row_override(conn: &rusqlite::Connection, dir: &str) -> bool {
-    truongpaper_core::get_setting::<bool>(conn, &live_row_override_key(dir))
-        .ok()
-        .flatten()
-        .unwrap_or(false)
-        || !live_row_override_keys_covering(conn, dir).is_empty()
+/// Dir suffixes of every live-row-override marker currently set — the snapshot
+/// [`list_items`] canonicalizes against outside the DB lock.
+fn live_row_override_dirs_snapshot(conn: &rusqlite::Connection) -> Vec<String> {
+    live_row_override_entries(conn)
+        .into_iter()
+        .map(|(_, suffix)| suffix)
+        .collect()
 }
 
 /// Clears every live-row-override marker denoting `dir`, under any spelling.
@@ -356,14 +392,15 @@ fn clear_live_row_overrides_canonical(conn: &rusqlite::Connection, dir: &str) {
 
 /// Live `wallpaper_configs` rows whose `install_dir` denotes `dir` (canonically).
 /// The sweep uses this as defense in depth: a still-live row must never have its
-/// folder deleted, whatever happened to its marker key.
-fn live_row_dirs_covering(conn: &rusqlite::Connection, dir: &str) -> Vec<String> {
-    db::list_wallpapers(conn)
-        .unwrap_or_default()
+/// folder deleted, whatever happened to its marker key. Errors propagate (fail
+/// closed): an unreadable row list must never be read as "no live row", which would
+/// license deleting a live folder (sweep) or clearing its tombstone (rollback).
+fn live_row_dirs_covering(conn: &rusqlite::Connection, dir: &str) -> Result<Vec<String>, String> {
+    Ok(db::list_wallpapers(conn)?
         .into_iter()
         .map(|row| row.install_dir)
         .filter(|row_dir| same_install_dir(row_dir, dir))
-        .collect()
+        .collect())
 }
 
 fn set_live_row_override(conn: &rusqlite::Connection, dir: &str) -> Result<(), String> {
@@ -425,9 +462,29 @@ fn rollback_pending_delete(
 ) -> Result<(), String> {
     // Nothing to restore when no live row denotes the folder (a concurrent winner
     // deleted it and owns the tombstone) — clearing or marking then would cancel
-    // the winner's pending deletion.
-    if live_row_dirs_covering(conn, pending_dir).is_empty() {
-        return Ok(());
+    // the winner's pending deletion. A list failure proves nothing either way:
+    // fail closed — keep the tombstone, protect the possibly-live row with the
+    // marker (best effort), and surface the error instead of clearing anything.
+    match live_row_dirs_covering(conn, pending_dir) {
+        Ok(rows) if rows.is_empty() => return Ok(()),
+        Ok(_) => {}
+        Err(err) => {
+            let marker_note = match set_live_row_override(conn, pending_dir) {
+                Ok(()) => {
+                    "the folder is marked so a live row stays visible and unswept".to_string()
+                }
+                Err(marker_err) => {
+                    format!("could not even record the live-row marker ({marker_err})")
+                }
+            };
+            tracing::error!(
+                "could not verify live rows for {pending_dir} while rolling back its \
+                 pending delete: {err}; {marker_note}"
+            );
+            return Err(format!(
+                "could not verify whether {pending_dir} still has a live row ({err}); {marker_note}"
+            ));
+        }
     }
     let own = match pending_delete_owner_token(conn, pending_dir).as_deref() {
         Some(token) => token == delete_token,
@@ -647,11 +704,6 @@ pub async fn library_delete_wallpaper(
         let conn = state.db.lock();
         let row = db::get_wallpaper(&conn, &wallpaper_id)?
             .ok_or_else(|| format!("Wallpaper '{wallpaper_id}' is not in the library"))?;
-        // A fresh attempt supersedes any live-row override an earlier failed rollback
-        // left behind: from here on the tombstone must hide/sweep normally again.
-        // Cleared canonically: an exact-spelling clear would miss a marker stored
-        // under a pre-move spelling (the sweep/listings detect markers canonically).
-        clear_live_row_overrides_canonical(&conn, &row.install_dir);
         // Claim ownership when this call creates the tombstone (the token is stored
         // *before* the tombstone is added, so a token-write failure aborts with
         // everything intact, and a concurrent duplicate that finds the tombstone
@@ -676,6 +728,14 @@ pub async fn library_delete_wallpaper(
                 row.install_dir
             )
         })?;
+        // Only now that the token and tombstone writes have succeeded may a fresh
+        // attempt supersede any live-row override an earlier failed rollback left
+        // behind: from here on the tombstone must hide/sweep normally again.
+        // Cleared canonically: an exact-spelling clear would miss a marker stored
+        // under a pre-move spelling (the sweep/listings detect markers canonically).
+        // Clearing it before the fallible writes above would, on their failure,
+        // strip the protection from a still-live row whose delete just aborted.
+        clear_live_row_overrides_canonical(&conn, &row.install_dir);
         row.install_dir.clone()
     };
     // Delete the row *first*, before switching monitors off or scrubbing playlists:
@@ -768,28 +828,48 @@ pub async fn library_delete_wallpaper(
     let removed = tokio::task::spawn_blocking(move || {
         if owned {
             std::thread::sleep(first_delay);
-            // Re-check immediately before deleting files: this call must still own the
-            // tombstone and no live row may denote the folder again (a recreate /
-            // re-import during the settle+switch window). Ownership or liveness
-            // changed underneath us → do not delete; the new owner (or the startup
-            // sweep, which re-checks live rows itself) handles the files.
-            let still_allowed = {
-                let conn = db_for_removal.lock();
-                pending_delete_owner_token(&conn, &pending_dir_for_removal).as_deref()
-                    == Some(delete_token_for_removal.as_str())
-                    && live_row_dirs_covering(&conn, &pending_dir_for_removal).is_empty()
-            };
-            if !still_allowed {
-                return Err(
-                    "Removed from library but deleting files was skipped: the pending \
-                     delete is no longer owned by this call or the folder is live again"
-                        .to_string(),
-                );
-            }
-            remove_dir_all_with_retry(&install_dir, DELETE_RETRY_DELAYS, |p| {
-                std::fs::remove_dir_all(p)
+            // Re-verify ownership + liveness before *every* removal attempt (the
+            // guard runs inside the retry loop, including after each backoff sleep):
+            // this call must still own the tombstone and no live row may denote the
+            // folder again (a recreate / re-import during the settle+switch window,
+            // or during the retries themselves while Windows holds a file). Ownership
+            // or liveness changed underneath us → do not delete; the new owner (or
+            // the startup sweep, which re-checks live rows itself) handles the files.
+            // A live-row read failure also aborts (fail closed).
+            remove_dir_all_with_retry_guarded(
+                &install_dir,
+                DELETE_RETRY_DELAYS,
+                |p| std::fs::remove_dir_all(p),
+                || {
+                    let conn = db_for_removal.lock();
+                    if pending_delete_owner_token(&conn, &pending_dir_for_removal).as_deref()
+                        != Some(delete_token_for_removal.as_str())
+                    {
+                        return Err(
+                            "Removed from library but deleting files was skipped: the pending \
+                             delete is no longer owned by this call"
+                                .to_string(),
+                        );
+                    }
+                    match live_row_dirs_covering(&conn, &pending_dir_for_removal) {
+                        Ok(rows) if rows.is_empty() => Ok(()),
+                        Ok(_) => Err("Removed from library but deleting files was skipped: the \
+                             folder is live again"
+                            .to_string()),
+                        Err(err) => Err(format!(
+                            "Removed from library but deleting files was skipped: \
+                             could not verify the folder has no live row: {err}"
+                        )),
+                    }
+                },
+            )
+            .map_err(|e| {
+                if e.starts_with("Removed from library but deleting files was skipped") {
+                    e
+                } else {
+                    format!("Removed from library but deleting files failed: {e}")
+                }
             })
-            .map_err(|e| format!("Removed from library but deleting files failed: {e}"))
         } else {
             Ok(())
         }
@@ -835,7 +915,19 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
         // tombstone (letting a sync resurrect the folder) and skip its deletion
         // forever. With a verified live row, retry clearing the tombstone (and the
         // marker, on success) and move on.
-        let live_rows = live_row_dirs_covering(conn, &dir);
+        // Fail closed on a list error: keep the tombstone for a later sweep instead
+        // of reading "unreadable" as "no live row" and deleting a live folder (or
+        // clearing a real tombstone below).
+        let live_rows = match live_row_dirs_covering(conn, &dir) {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!(
+                    "startup sweep could not verify live rows for '{dir}' ({err}); \
+                     keeping its pending delete for a later retry"
+                );
+                continue;
+            }
+        };
         if !live_rows.is_empty() {
             match clear_pending_delete_dir(conn, &dir) {
                 Ok(()) => {
@@ -889,12 +981,29 @@ pub fn sweep_pending_deletes(conn: &rusqlite::Connection, app_data_dir: &Path) {
             continue;
         }
         // Re-check immediately before deleting: a live row denoting this folder (by
-        // canonical path) always wins over a tombstone.
-        if !live_row_dirs_covering(conn, &dir).is_empty() {
-            continue;
+        // canonical path) always wins over a tombstone. The guarded retry below
+        // re-verifies before every attempt as well; a list error fails closed.
+        match live_row_dirs_covering(conn, &dir) {
+            Ok(rows) if rows.is_empty() => {}
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::warn!(
+                    "startup sweep could not re-verify live rows for '{dir}' ({err}); \
+                     keeping its pending delete for a later retry"
+                );
+                continue;
+            }
         }
-        match remove_dir_all_with_retry(&path, DELETE_RETRY_DELAYS, |p| std::fs::remove_dir_all(p))
-        {
+        match remove_dir_all_with_retry_guarded(
+            &path,
+            DELETE_RETRY_DELAYS,
+            |p| std::fs::remove_dir_all(p),
+            || match live_row_dirs_covering(conn, &dir) {
+                Ok(rows) if rows.is_empty() => Ok(()),
+                Ok(_) => Err(format!("live row denotes '{dir}' again")),
+                Err(err) => Err(err),
+            },
+        ) {
             Ok(()) => {
                 let _ = clear_pending_delete_dir(conn, &dir);
                 clear_live_row_overrides_canonical(conn, &dir);
@@ -1009,7 +1118,41 @@ pub(crate) fn with_io_retry<T>(mut op: impl FnMut() -> std::io::Result<T>) -> st
     }
 }
 
+/// Like [`remove_dir_all_with_retry`], but `guard` is re-run before *every* attempt
+/// (including the first and every retry after a backoff sleep): an `Err` aborts the
+/// removal immediately with that message instead of deleting. Used where a folder
+/// must not be deleted once its ownership/live-row state changes underneath the
+/// delete — the state can change during the retry sleeps themselves.
+fn remove_dir_all_with_retry_guarded<F, G>(
+    path: &Path,
+    delays: &[Duration],
+    remove: F,
+    mut guard: G,
+) -> Result<(), String>
+where
+    F: Fn(&Path) -> std::io::Result<()>,
+    G: FnMut() -> Result<(), String>,
+{
+    let mut attempt = 0;
+    loop {
+        guard()?;
+        match remove(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => match delays.get(attempt) {
+                Some(delay) => {
+                    std::thread::sleep(*delay);
+                    attempt += 1;
+                }
+                None => return Err(err.to_string()),
+            },
+        }
+    }
+}
+
 /// Retries `remove` on failure after each delay; a folder that is already gone counts as done.
+/// Production callers use the guarded variant; this plain form remains for the retry tests.
+#[cfg(test)]
 fn remove_dir_all_with_retry<F>(path: &Path, delays: &[Duration], remove: F) -> std::io::Result<()>
 where
     F: Fn(&Path) -> std::io::Result<()>,

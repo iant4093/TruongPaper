@@ -12,6 +12,34 @@ import { ToggleRow } from './ui';
 
 const saved = (action: Promise<unknown>) => action.then(() => toast.success('Saved'), (err) => toast.error(err));
 
+/**
+ * The persisted albums-mode "featured only" preference, independent of the
+ * current filter mode. PhotoStatus.featuredOnly cannot seed it directly:
+ * the backend derives that flag per mode (forced false in All, true in
+ * Featured), so seeding from it outside albums mode would clobber the
+ * remembered preference. Preference order: an independent store/status
+ * field if one is exposed, otherwise the albums-mode value remembered here
+ * (module state across unmounts, localStorage across restarts — the
+ * frontend mirror of the backend-persisted albums preference) whenever an
+ * albums-mode status/toggle is observed.
+ */
+const ALBUMS_FEATURED_ONLY_KEY = 'truongpaper.albumsFeaturedOnly';
+let rememberedAlbumsFeaturedOnly: boolean | null = (() => {
+  try {
+    const raw = localStorage.getItem(ALBUMS_FEATURED_ONLY_KEY);
+    return raw === '1' ? true : raw === '0' ? false : null;
+  } catch { return null; }
+})();
+export const rememberAlbumsFeaturedOnly = (value: boolean): void => {
+  rememberedAlbumsFeaturedOnly = value;
+  try { localStorage.setItem(ALBUMS_FEATURED_ONLY_KEY, value ? '1' : '0'); } catch { /* storage unavailable: module memory still applies */ }
+};
+export const storedAlbumsFeaturedOnly = (): boolean | null => {
+  const status = useAppStore.getState().photoStatus as unknown as { albumsFeaturedOnly?: unknown } | null;
+  if (typeof status?.albumsFeaturedOnly === 'boolean') return status.albumsFeaturedOnly;
+  return rememberedAlbumsFeaturedOnly;
+};
+
 /** The Photography transition (playlists can pick their own). */
 export const PhotoTransitionControls: React.FC = () => {
   const rawType = useAppStore((s) => s.settings?.transitionType ?? 'liquid_glass');
@@ -52,17 +80,27 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
   // preference so switching modes does not overwrite it with the derived value. Only
   // sync while already in albums mode: entering albums from All/Featured would
   // otherwise overwrite the remembered preference with that mode's derived flag.
-  // Seed only from albums mode: PhotoStatus.featuredOnly is a derived flag forced
-  // true in Featured mode (and false in All), so seeding from it in those modes
-  // would clobber the remembered albums preference. (No separate
-  // albumsFeaturedOnly field exists on PhotoStatus to seed from directly.)
-  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState(() => (mode === 'albums' ? featuredOnly : false));
+  // Seed from the persisted preference (mode-independent, see
+  // storedAlbumsFeaturedOnly above) rather than the mode-derived status flag:
+  // outside albums mode the derived flag says nothing about the albums
+  // preference, and seeding from it (or from a hardcoded false) loses a
+  // preference set in a previous session.
+  const [albumsFeaturedOnly, setAlbumsFeaturedOnly] = useState<boolean>(() =>
+    storedAlbumsFeaturedOnly() ?? (mode === 'albums' ? featuredOnly : false));
   const prevModeRef = useRef(mode);
   const seenStatusRef = useRef(mode === 'albums');
   useEffect(() => {
-    // Status arriving after mount while already in albums mode seeds once.
-    if (!seenStatusRef.current && mode === 'albums') { seenStatusRef.current = true; setAlbumsFeaturedOnly(featuredOnly); }
-    if (mode === 'albums' && prevModeRef.current === 'albums') { seenStatusRef.current = true; setAlbumsFeaturedOnly(featuredOnly); }
+    if (mode === 'albums') {
+      // In albums mode the derived flag IS the persisted preference: remember it.
+      rememberAlbumsFeaturedOnly(featuredOnly);
+      // Status arriving after mount while already in albums mode seeds once.
+      if (!seenStatusRef.current) { seenStatusRef.current = true; setAlbumsFeaturedOnly(featuredOnly); }
+      if (prevModeRef.current === 'albums') { seenStatusRef.current = true; setAlbumsFeaturedOnly(featuredOnly); }
+    } else {
+      // Outside albums mode, follow only a mode-independent stored preference.
+      const stored = storedAlbumsFeaturedOnly();
+      if (stored !== null) setAlbumsFeaturedOnly(stored);
+    }
     prevModeRef.current = mode;
   }, [mode, featuredOnly]);
   const fit = settings?.defaultFitMode && FIT_MODE_LABEL[settings.defaultFitMode] ? settings.defaultFitMode : 'fill';

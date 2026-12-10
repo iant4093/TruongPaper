@@ -314,9 +314,11 @@ pub fn pick_present_mode(
     wgpu::PresentMode::Fifo
 }
 
-/// `Some(current)` when there are diagnostics and they differ from what was last emitted.
+/// `Some(current)` when diagnostics differ from what was last emitted — including an
+/// empty `current` when `last_sent` was non-empty: the empty list is the clear signal,
+/// and suppressing it stranded the previous scene's messages in the UI forever.
 pub fn diagnostics_to_emit(current: &[String], last_sent: &[String]) -> Option<Vec<String>> {
-    (!current.is_empty() && current != last_sent).then(|| current.to_vec())
+    (current != last_sent).then(|| current.to_vec())
 }
 
 /// Next restart delay: 1s, 2s, 4s ... capped at [`MAX_BACKOFF`].
@@ -1021,6 +1023,11 @@ mod platform {
         static WINDOWS: RefCell<Vec<(String, Retained<NSWindow>)>> = const { RefCell::new(Vec::new()) };
     }
     static OBSERVER_STARTED: AtomicBool = AtomicBool::new(false);
+    /// Bumped on every `create_except` dispatch and again when its caller times out
+    /// waiting: a dispatched-but-unrun closure whose token no longer matches
+    /// no-ops instead of creating desktop windows nobody owns (the caller already
+    /// returned empty surfaces and may have torn down / retried without them).
+    static CREATE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static SCREENS_CHANGED: AtomicBool = AtomicBool::new(false);
     static SPACE_CHANGED: AtomicBool = AtomicBool::new(false);
 
@@ -1104,7 +1111,14 @@ mod platform {
             let keep_ids: Vec<String> = keep.to_vec();
             let monitors: Vec<(String, ScreenRect)> =
                 geoms.iter().map(|g| (g.id.clone(), g.logical)).collect();
+            let generation = CREATE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
             let dispatched = app.run_on_main_thread(move || {
+                // Timed out (or superseded by a newer dispatch) before running:
+                // create nothing — unstaged windows would leak on the desktop.
+                if CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                    let _ = tx.send(Vec::new());
+                    return;
+                }
                 let Some(mtm) = MainThreadMarker::new() else {
                     let _ = tx.send(Vec::new());
                     return;
@@ -1194,6 +1208,21 @@ mod platform {
                         }
                     }
                 }
+                if CREATE_GENERATION.load(Ordering::SeqCst) != generation {
+                    // Superseded while creating: close what was made and put the
+                    // retained (kept) windows back, instead of staging surfaces
+                    // for a caller that already timed out and moved on.
+                    for (_, window) in created {
+                        window.orderOut(None);
+                        window.close();
+                    }
+                    WINDOWS.with(|w| {
+                        let mut slot = w.borrow_mut();
+                        slot.extend(retained);
+                    });
+                    let _ = tx.send(Vec::new());
+                    return;
+                }
                 WINDOWS.with(|w| {
                     let mut slot = w.borrow_mut();
                     slot.extend(retained);
@@ -1205,7 +1234,15 @@ mod platform {
                 tracing::warn!("could not reach the main thread for desktop windows: {err}");
                 return Vec::new();
             }
-            rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default()
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(out) => out,
+                Err(_) => {
+                    // Invalidate the still-queued closure (generation token above):
+                    // it must not create desktop windows after this timeout.
+                    CREATE_GENERATION.fetch_add(1, Ordering::SeqCst);
+                    Vec::new()
+                }
+            }
         }
 
         /// `true` once after display hotplug / resolution / scale changes.
@@ -1508,17 +1545,64 @@ mod platform {
                 !IsWindow(Some(*hwnd)).as_bool()
                     || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
             });
-            restarted || lost || foreign
+            let rebuild = restarted || lost || foreign;
+            if rebuild {
+                // Consumed: the caller recreates every window from this verdict, so
+                // a sticky `lost_found` must not fire a second spurious rebuild on
+                // the next pass. Losses found *during* that recreation (`create_except`
+                // sets it again for kept windows it could not attach) still surface.
+                self.lost_found = false;
+            }
+            rebuild
         }
 
         /// Whether the handles cached at creation no longer name live windows (Explorer
         /// recreated its desktop layer — on 24H2 a fresh `WorkerW` — under our windows).
+        /// `IsWindow` alone is not enough: a destroyed desktop handle can be recycled
+        /// by an unrelated window, which reads as live while naming the wrong window.
+        /// Each non-null handle must still be a window of its expected class
+        /// (`Progman` / `WorkerW` / `SHELLDLL_DefView`) owned by the same process as
+        /// the others (Explorer's pid — the three desktop windows are siblings there,
+        /// never ours), so a recycled foreign handle and a mixed-generation set both
+        /// read as stale instead of verifying repairs against the wrong windows.
         fn desktop_handles_stale(&self) -> bool {
-            self.desktop.as_ref().is_some_and(|d| {
-                [d.progman, d.worker_w, d.shell_dll_defview]
-                    .iter()
-                    .any(|h| !h.0.is_null() && unsafe { !IsWindow(Some(*h)).as_bool() })
-            })
+            let Some(d) = self.desktop.as_ref() else {
+                return false;
+            };
+            // SAFETY: read-only handle queries; any handle value is accepted.
+            unsafe {
+                let handles: [(HWND, &str); 3] = [
+                    (d.progman, "Progman"),
+                    (d.worker_w, "WorkerW"),
+                    (d.shell_dll_defview, "SHELLDLL_DefView"),
+                ];
+                let mut owner_pid: u32 = 0;
+                for (hwnd, class) in handles {
+                    if hwnd.0.is_null() {
+                        continue;
+                    }
+                    if !IsWindow(Some(hwnd)).as_bool() {
+                        return true;
+                    }
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == 0 || (owner_pid != 0 && pid != owner_pid) {
+                        return true;
+                    }
+                    owner_pid = pid;
+                    let mut class_buf = [0u16; 64];
+                    let len = GetClassNameW(hwnd, &mut class_buf);
+                    if len <= 0 {
+                        return true;
+                    }
+                    let len = (len as usize).min(class_buf.len());
+                    let expected: Vec<u16> = class.encode_utf16().collect();
+                    if &class_buf[..len] != expected.as_slice() {
+                        return true;
+                    }
+                }
+                false
+            }
         }
 
         /// Re-looks-up Explorer's desktop handles (throttled): repairs in `pump` verify
@@ -2574,7 +2658,18 @@ struct SceneState {
     sounds: Option<truongpaper_audio::SceneSoundPlayer>,
     sound_owner: bool,
     sound_unavailable: bool,
+    /// When the audio-output construction last failed (the retry clock for a
+    /// permanent owner, whose ownership never lapses to clear the latch).
+    sound_unavailable_at: Option<Instant>,
     sound_volume: Option<f32>,
+    /// Plans the player is currently playing (last `play_plans` argument), so a
+    /// reload replays only when the new plans actually differ instead of
+    /// restarting every layer from its first sample on every GPU reload.
+    sound_plans: Vec<truongpaper_audio::SoundLayerPlan>,
+    /// A property change may have altered sound-layer visibility/volume since
+    /// the last plan check. Such changes bump neither GPU epoch, so the flush
+    /// below cannot key off the epochs alone.
+    sound_dirty: bool,
     videos: Vec<EmbeddedVideo>,
     video_settings: Option<VideoPlaybackSettings>,
     /// Details panel playback speed: scales scene time (animations, particles, scripts).
@@ -2598,6 +2693,38 @@ struct SceneState {
 
 /// Minimum gap between property-triggered scene reloads.
 const PROPERTY_RELOAD_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// How long a failed audio-output construction stays latched for a scene that
+/// keeps ownership: a permanent owner (sole display, always the owner) never
+/// lapses ownership to clear the latch, so without a timed retry a transient
+/// failure (output unplugged at scene load, device busy) silenced the scene
+/// for its whole life.
+const SOUND_UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
+
+/// Whether two sound-plan sets would play identically: same layers in order,
+/// same files, modes, volumes and delays. Candidate bytes compare by content
+/// (a replan re-reads the VFS, so the `Arc`s are fresh even when unchanged).
+fn sound_plans_equal(
+    a: &[truongpaper_audio::SoundLayerPlan],
+    b: &[truongpaper_audio::SoundLayerPlan],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.object_name == y.object_name
+                && x.path == y.path
+                && x.mode == y.mode
+                && x.volume.to_bits() == y.volume.to_bits()
+                && x.layer_volume.to_bits() == y.layer_volume.to_bits()
+                && x.master_volume.to_bits() == y.master_volume.to_bits()
+                && x.min_delay_s.to_bits() == y.min_delay_s.to_bits()
+                && x.max_delay_s.to_bits() == y.max_delay_s.to_bits()
+                && x.candidates.len() == y.candidates.len()
+                && x.candidates
+                    .iter()
+                    .zip(&y.candidates)
+                    .all(|((px, bx), (py, by))| px == py && bx == by)
+        })
+}
 
 /// True when a property reload may run now.
 fn reload_due(last: Option<Instant>, now: Instant) -> bool {
@@ -2625,6 +2752,11 @@ impl SceneState {
             tracing::warn!("scene {}: property update: {err}", self.desc.scene_file);
             return;
         }
+        // Sound-layer visibility/volume bound to the changed properties (or to
+        // script writes the apply pulled) produces plans the GPU epochs do not
+        // announce: flag it so the flush replans sounds even when no GPU reload
+        // is due.
+        self.sound_dirty = true;
         self.flush_pending_reload(device, queue);
     }
 
@@ -2633,7 +2765,8 @@ impl SceneState {
     fn flush_pending_reload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let epoch = self.runtime.graph().render_epoch();
         let effect_epoch = self.runtime.effect_render_epoch();
-        if epoch == self.loaded_epoch && effect_epoch == self.loaded_effect_epoch {
+        let gpu_changed = epoch != self.loaded_epoch || effect_epoch != self.loaded_effect_epoch;
+        if !gpu_changed && !self.sound_dirty {
             self.reload_pending = false;
             return false;
         }
@@ -2643,30 +2776,41 @@ impl SceneState {
             return true;
         }
         self.reload_pending = false;
-        self.loaded_epoch = epoch;
-        self.loaded_effect_epoch = effect_epoch;
-        self.last_reload = Some(now);
-        let warnings = self
-            .renderer
-            .reload(device, queue, &self.vfs, self.runtime.graph());
-        if std::env::var_os("TRUONGPAPER_PROBE_RELOAD").is_some() {
-            tracing::info!(
-                "scene {}: property reload took {:?}",
-                self.desc.scene_file,
-                now.elapsed()
-            );
+        if gpu_changed {
+            self.loaded_epoch = epoch;
+            self.loaded_effect_epoch = effect_epoch;
+            self.last_reload = Some(now);
+            let warnings = self
+                .renderer
+                .reload(device, queue, &self.vfs, self.runtime.graph());
+            if std::env::var_os("TRUONGPAPER_PROBE_RELOAD").is_some() {
+                tracing::info!(
+                    "scene {}: property reload took {:?}",
+                    self.desc.scene_file,
+                    now.elapsed()
+                );
+            }
+            self.runtime.add_diagnostics(self.renderer.diagnostics());
+            self.diag.load_warnings = warnings;
         }
-        self.runtime.add_diagnostics(self.renderer.diagnostics());
-        self.diag.load_warnings = warnings;
-        // The reload may have changed sound layers (visibility/volume bound to
-        // the changed properties, or script writes): rebuild the sound plans on
-        // the same path as the first-volume build, instead of leaving the old
-        // plans playing. Pause state is applied before the new plans start.
+        // Sound layers may have changed even when the GPU epochs did not
+        // (visibility/volume bound to the changed properties), and a GPU reload
+        // may have changed them too: rebuild the plans on the same path as the
+        // first-volume build instead of leaving the old plans playing — but
+        // replay only when they actually differ, or every property reload
+        // restarted every layer from its first sample. The caller syncs
+        // paused/owner/volume into this state *before* the flush (render loop
+        // does so ahead of the property events), so the plans are computed and
+        // started with fresh state, paused first.
+        self.sound_dirty = false;
         if self.sound_owner {
             if let (Some(sounds), Some(volume)) = (&mut self.sounds, self.sound_volume) {
                 sounds.set_paused(self.paused);
                 let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
-                sounds.play_plans(plans);
+                if !sound_plans_equal(&plans, &self.sound_plans) {
+                    self.sound_plans = plans.clone();
+                    sounds.play_plans(plans);
+                }
             }
         }
         false
@@ -2704,6 +2848,35 @@ impl SceneState {
     /// mute state.
     fn set_sound_owner(&mut self, owner: bool) {
         if self.sound_owner == owner {
+            // Permanent owner whose construction failed keeps ownership forever,
+            // so the loss-clearing below never runs: retry construction once the
+            // latch has aged out instead of staying silent for the scene's life.
+            let retry_due = owner
+                && self.sound_unavailable
+                && self.sounds.is_none()
+                && self
+                    .sound_unavailable_at
+                    .is_some_and(|at| at.elapsed() >= SOUND_UNAVAILABLE_RETRY);
+            if !retry_due {
+                return;
+            }
+            self.sound_unavailable = false;
+            self.sound_unavailable_at = None;
+            match truongpaper_audio::SceneSoundPlayer::new() {
+                Ok(player) => {
+                    self.sounds = Some(player);
+                    self.sound_plans.clear();
+                    // Force the following `apply_adjustments` down its first-volume
+                    // path so the recovered player actually starts the plans.
+                    self.sound_volume = None;
+                    self.video_settings = None;
+                }
+                Err(err) => {
+                    tracing::warn!("scene sounds disabled (audio output unavailable): {err}");
+                    self.sound_unavailable = true;
+                    self.sound_unavailable_at = Some(Instant::now());
+                }
+            }
             return;
         }
         self.sound_owner = owner;
@@ -2714,11 +2887,13 @@ impl SceneState {
                     Err(err) => {
                         tracing::warn!("scene sounds disabled (audio output unavailable): {err}");
                         self.sound_unavailable = true;
+                        self.sound_unavailable_at = Some(Instant::now());
                     }
                 }
             }
         } else if let Some(mut sounds) = self.sounds.take() {
             sounds.stop_all();
+            self.sound_plans.clear();
         }
         if !owner {
             // Ownership loss clears the construction-failure latch: the next
@@ -2726,6 +2901,7 @@ impl SceneState {
             // silent for the rest of the scene's life (recoverable device
             // failures — output unplugged/replugged — must not latch forever).
             self.sound_unavailable = false;
+            self.sound_unavailable_at = None;
         }
         self.sound_volume = None;
         self.video_settings = None;
@@ -2750,6 +2926,7 @@ impl SceneState {
                     // after let a paused scene blip audibly until `set_paused`.
                     sounds.set_paused(self.paused);
                     let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
+                    self.sound_plans = plans.clone();
                     sounds.play_plans(plans);
                 } else {
                     sounds.set_master_volume(volume);
@@ -3762,7 +3939,10 @@ fn finish_scene_gpu(
         sounds: None,
         sound_owner: false,
         sound_unavailable: false,
+        sound_unavailable_at: None,
         sound_volume: None,
+        sound_plans: Vec::new(),
+        sound_dirty: false,
         videos,
         video_settings: None,
         speed: 1.0,
@@ -4009,6 +4189,16 @@ fn run_renderer(
     instance: &Arc<wgpu::Instance>,
     desktop: &mut platform::DesktopSurfaces,
 ) -> RunEnd {
+    // Pin the photos cache root for EXIF-caption confinement from the state's
+    // real app-data dir (first pin wins; the preview server pins the same root).
+    {
+        use tauri::Manager as _;
+        if let Some(state) = app.try_state::<crate::state::AppState>() {
+            crate::photo_caption::pin_photos_root(&crate::data_dir::photos_root(
+                &state.app_data_dir,
+            ));
+        }
+    }
     let mut geoms = monitor_geometries(app);
     let mut geoms_at = Instant::now();
     // Actual primary-display refresh rate for the `display_native` fps cap (refreshed with the
@@ -4157,7 +4347,19 @@ fn run_renderer(
             // Alt+Tab, work area updates) must not tear down live windows: that showed the
             // system wallpaper for a moment.
             let rebuild_all = desktop.take_rebuild_required();
-            if rebuild_all || surface_geometry_changed(&surface_geoms, &next) {
+            // Present-mode class change between the previous *target* set and the
+            // new one (e.g. shrinking 2 -> 1 where the sole survivor's surface
+            // already equals the target because the removed display never came
+            // up): the target-only branch below would clear the partial retry and
+            // keep the survivor's multi-display present mode (`Mailbox` /
+            // `Immediate`) forever on a single display — force the rebuild path,
+            // which recreates it in the correct (`Fifo`) mode.
+            let present_class_changed =
+                !surface_geoms.is_empty() && (geoms.len() > 1) != (next.len() > 1);
+            if rebuild_all
+                || present_class_changed
+                || surface_geometry_changed(&surface_geoms, &next)
+            {
                 platform_event = true;
                 let diff = GeometryDiff::between(&surface_geoms, &next);
                 // Did the *target* geometry change (vs the last target set), or is this a
@@ -4179,8 +4381,13 @@ fn run_renderer(
                 // multi-display `Mailbox`/`Immediate`): a kept surface would keep
                 // the old mode. Keep only when the target count stays in the same
                 // single/multi class as the surfaces already up.
-                let present_mode_class_unchanged = (surface_geoms.len() > 1) == (next.len() > 1);
-                let keep = if partial_retry
+                let present_mode_class_unchanged =
+                    !present_class_changed && (surface_geoms.len() > 1) == (next.len() > 1);
+                let keep = if present_class_changed {
+                    // Recreate every surface in the new present-mode class (the
+                    // survivor's content still carries over below when unchanged).
+                    Vec::new()
+                } else if partial_retry
                     && present_mode_class_unchanged
                     && platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS
                 {
@@ -4502,7 +4709,31 @@ fn run_renderer(
         });
         let playing = |id: &str| !suspended && host.monitor_should_render(id);
         let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
-        for m in &mut monitors {
+        // One monitor per scene plays its sounds. Computed before the per-monitor
+        // pass so paused/owner/volume can be synced into each scene *before* its
+        // property flush below (the flush replans sounds with that fresh state,
+        // not last frame's), and so ownership transitions run two-phase: every
+        // old owner stops in the pre-pass before any new owner starts, whatever
+        // the monitor iteration order — starting the new owner first left two
+        // copies of the same scene audible until the old owner's monitor came
+        // up in the same pass.
+        let owners = sound_owners(
+            &monitors
+                .iter()
+                .map(|m| match &m.content {
+                    Content::Scene(scene) => Some((scene_key(&scene.desc), playing(&m.monitor_id))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+        );
+        for (m, owner) in monitors.iter_mut().zip(&owners) {
+            if let Content::Scene(scene) = &mut m.content {
+                if scene.sound_owner && !*owner {
+                    scene.set_sound_owner(false);
+                }
+            }
+        }
+        for (index, m) in monitors.iter_mut().enumerate() {
             let rt = rt_of(&m.monitor_id);
             if let Content::Scene(scene) = &m.content {
                 if newly_blocked.contains(&scene_key(&scene.desc)) {
@@ -4521,6 +4752,22 @@ fn run_renderer(
             );
             m.finish_scene(&gpu.device, &gpu.queue, rt);
             if let Content::Scene(scene) = &mut m.content {
+                // Sync paused/owner/volume from this pass's runtime *before* the
+                // property flush, so a sound replan triggered by the properties
+                // below starts with fresh state (previously it used last frame's
+                // sync, and `frame()` only caught up after the flush had already
+                // snapshotted the stale volume). Hidden monitors skip `frame()`
+                // and its sync too, so they are skipped here as well; ownership
+                // loss was already applied in the pre-pass above regardless.
+                // `frame()` re-syncs idempotently later in the pass.
+                if !shows_system_wallpaper(rt) {
+                    scene.set_paused(!playing(&m.monitor_id));
+                    scene.set_sound_owner(owners[index]);
+                    scene.apply_adjustments(
+                        &rt.map(MonitorRuntime::effective_adjustments)
+                            .unwrap_or_default(),
+                    );
+                }
                 for RenderEvent::SceneProperties {
                     wallpaper_id,
                     changed_json,
@@ -4539,16 +4786,6 @@ fn run_renderer(
             .then(|| span_source_monitor(&geoms).map(str::to_string))
             .flatten();
         let overlay_now = chrono::Local::now();
-        // One monitor per scene plays its sounds.
-        let owners = sound_owners(
-            &monitors
-                .iter()
-                .map(|m| match &m.content {
-                    Content::Scene(scene) => Some((scene_key(&scene.desc), playing(&m.monitor_id))),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-        );
         // A display absent from the live surfaces left (or failed to come up): forget its
         // presented generation so a return re-announces `wallpaper://loaded` even when the
         // generation is unchanged, instead of matching the stale record forever.

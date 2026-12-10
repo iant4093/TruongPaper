@@ -166,8 +166,17 @@ pub fn sanitize_settings(mut s: AppSettings) -> AppSettings {
     if truongpaper_renderer::FitMode::from_setting_str(&s.default_fit_mode).is_none() {
         s.default_fit_mode = "fill".into();
     }
-    if truongpaper_renderer::TransitionMode::from_setting_str(&s.transition_type).is_none() {
-        s.transition_type = "liquid_glass".into();
+    match s.transition_type.as_str() {
+        // Legacy spellings the renderer still parses: canonicalize instead of
+        // keeping them (mirrors the battery-policy legacy handling below).
+        "smooth_crossfade" => s.transition_type = "crossfade".into(),
+        "liquid_glass_morph" => s.transition_type = "liquid_glass".into(),
+        _ => {
+            if truongpaper_renderer::TransitionMode::from_setting_str(&s.transition_type).is_none()
+            {
+                s.transition_type = "liquid_glass".into();
+            }
+        }
     }
     let fps_ok = s.fps_cap.as_str() == Some("display_native")
         || matches!(s.fps_cap.as_u64(), Some(30 | 60 | 120));
@@ -578,6 +587,21 @@ mod tests {
             ..AppSettings::default()
         });
         assert_eq!(unknown.battery_policy, "pause_animations");
+        // Legacy transition spellings canonicalize (the renderer parses both,
+        // but the stored/UI value is the canonical name).
+        for (raw, expected) in [
+            ("smooth_crossfade", "crossfade"),
+            ("liquid_glass_morph", "liquid_glass"),
+            ("crossfade", "crossfade"),
+            ("blur_dissolve", "blur_dissolve"),
+            ("liquid_glass", "liquid_glass"),
+        ] {
+            let s = sanitize_settings(AppSettings {
+                transition_type: raw.into(),
+                ..AppSettings::default()
+            });
+            assert_eq!(s.transition_type, expected, "{raw}");
+        }
     }
 
     #[test]

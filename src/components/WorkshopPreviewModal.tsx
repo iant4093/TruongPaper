@@ -1,7 +1,7 @@
 // src/components/WorkshopPreviewModal.tsx
 // Floating Liquid Glass "Workshop Preview & Download" modal driven by
 // `steam_inspect_url` + `steam-download://progress` events.
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { MonitorSmartphone, X } from 'lucide-react';
 import { errorMessage, isCancelMessage, useAppStore } from '../store/useAppStore';
@@ -40,9 +40,72 @@ export function safeWorkshopPreviewUrl(url: string | null | undefined): string |
  * (not a per-instance ref): the modal is remounted by its boundary key when
  * the preview changes, and a per-instance map would forget a still-starting
  * download across that remount — re-enabling the buttons and allowing a
- * duplicate download of the same item.
+ * duplicate download of the same item. Held as an external store (immutable
+ * snapshots swapped on every write, subscribers notified) so a deletion by
+ * a since-unmounted instance rerenders the live one: a plain module Map
+ * mutated in place never re-renders, and a remounted local `starting` seed
+ * would then stick at "Starting download…" forever.
  */
-const startingById = new Map<string, WorkshopDownloadSource>();
+let startingSnapshot: ReadonlyMap<string, WorkshopDownloadSource> = new Map();
+const startingListeners = new Set<() => void>();
+const notifyStarting = () => { startingListeners.forEach((listener) => listener()); };
+const subscribeStarting = (listener: () => void): (() => void) => {
+  startingListeners.add(listener);
+  return () => { startingListeners.delete(listener); };
+};
+const getStartingSnapshot = (): ReadonlyMap<string, WorkshopDownloadSource> => startingSnapshot;
+const setStartingEntry = (workshopId: string, source: WorkshopDownloadSource | null): void => {
+  if (source === null) {
+    if (!startingSnapshot.has(workshopId)) return;
+    const next = new Map(startingSnapshot);
+    next.delete(workshopId);
+    startingSnapshot = next;
+  } else {
+    if (startingSnapshot.get(workshopId) === source) return;
+    const next = new Map(startingSnapshot);
+    next.set(workshopId, source);
+    startingSnapshot = next;
+  }
+  notifyStarting();
+};
+const useStartingById = (): ReadonlyMap<string, WorkshopDownloadSource> =>
+  useSyncExternalStore(subscribeStarting, getStartingSnapshot, getStartingSnapshot);
+
+/**
+ * Per-attempt tokens (apply / cancel / guest probe) in a module-level
+ * registry keyed by workshopId + episode, so they survive this component
+ * remounting (boundary key) mid-attempt: per-instance refs restart at 0 on
+ * remount, letting a superseded attempt from the dead instance collide
+ * with — and toast/close over — the live instance's attempt. An episode
+ * bump (preview change or unmount) invalidates every token minted under
+ * the previous episode.
+ */
+type AttemptKind = 'apply' | 'cancel' | 'probe';
+let previewEpisode = 0;
+const attemptRegistry = new Map<string, Record<AttemptKind, number>>();
+const attemptsFor = (workshopId: string): Record<AttemptKind, number> => {
+  const key = `${workshopId}#${previewEpisode}`;
+  let entry = attemptRegistry.get(key);
+  if (!entry) { entry = { apply: 0, cancel: 0, probe: 0 }; attemptRegistry.set(key, entry); }
+  return entry;
+};
+// Tokens are globally monotonic per kind (never reset with the episode):
+// a token minted in a previous episode must never equal the first token
+// minted in the next, or a late settle from the old episode would pass
+// the new episode's currency check.
+const globalAttemptCounters: Record<AttemptKind, number> = { apply: 0, cancel: 0, probe: 0 };
+const nextAttemptToken = (workshopId: string, kind: AttemptKind): number => {
+  const entry = attemptsFor(workshopId);
+  globalAttemptCounters[kind] += 1;
+  entry[kind] = globalAttemptCounters[kind];
+  return entry[kind];
+};
+const isCurrentAttempt = (workshopId: string, kind: AttemptKind, token: number): boolean =>
+  attemptsFor(workshopId)[kind] === token;
+const invalidateAttempts = (): void => {
+  previewEpisode += 1;
+  attemptRegistry.clear();
+};
 
 export const WorkshopPreviewModal: React.FC = () => {
   const preview = useAppStore((s) => s.inspectedWorkshop);
@@ -60,23 +123,23 @@ export const WorkshopPreviewModal: React.FC = () => {
   const cancelDownload = useAppStore((s) => s.cancelWorkshopDownload);
   const [cancelling, setCancelling] = useState(false);
   const openAuth = useAppStore((s) => s.openSteamAuthModal);
-  const [starting, setStarting] = useState<WorkshopDownloadSource | null>(null);
+  // Starting state is fully derived from the module external store above
+  // (no local seed): a deletion by a dead instance rerenders this one, and
+  // an absent map entry can never leave a stale local "starting" behind.
+  const startingById = useStartingById();
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
-  // Per-attempt token for Apply: after the trust await, only the attempt
-  // that is still current may select/apply or clear the busy state.
-  const applyAttemptRef = useRef(0);
-  const cancelAttemptRef = useRef(0);
-  // Close/reopen (even of the same item) must not reset `starting` while the
-  // original download is still pre-progress — the store has no
-  // downloadsById entry for it yet, so a blind reset would re-enable the
-  // buttons and allow a duplicate download. The in-flight map is the
-  // module-level `startingById` above, consulted here on preview change.
+  // Episode change (preview opened/switched/closed) invalidates every
+  // in-flight attempt token from the previous episode; unmount does too.
+  // Close/reopen must not reset the starting download (still pre-progress,
+  // no store entry yet) — that state lives in the module store above, not
+  // in this reset.
   React.useEffect(() => {
+    invalidateAttempts();
     setDownloadError(null);
-    setStarting(preview ? startingById.get(preview.workshopId) ?? null : null);
     setCancelling(false); setApplying(false);
   }, [preview?.workshopId]);
+  useEffect(() => () => { invalidateAttempts(); }, []);
   // Keep the stale guest status on screen (and the GG download disabled) while a
   // recheck is in flight: deleting the cached entry alone re-enabled the button
   // before the probe answered. The entry is still dropped in the store so the loader
@@ -85,14 +148,14 @@ export const WorkshopPreviewModal: React.FC = () => {
   // show on a different preview, and is reset when the id changes.
   const [staleGuest, setStaleGuest] = useState<{ workshopId: string; status: NonNullable<typeof guestStatus> } | null>(null);
   const [guestRefreshing, setGuestRefreshing] = useState(false);
-  // Per-probe token: a workshop-id guard alone cannot tell two probes of the
-  // SAME item (close/reopen) apart — the first probe settling must not clear
-  // the second probe's refreshing state. Only the current token may apply.
-  const probeTokenRef = useRef(0);
+  // Per-probe token (module registry, workshopId+episode): a workshop-id
+  // guard alone cannot tell two probes of the SAME item (close/reopen)
+  // apart — the first probe settling must not clear the second probe's
+  // refreshing state. Only the current token may apply.
   React.useEffect(() => {
     if (!preview) return;
-    const probeToken = ++probeTokenRef.current;
     const workshopId = preview.workshopId;
+    const probeToken = nextAttemptToken(workshopId, 'probe');
     const captured = useAppStore.getState().guestAvailability[workshopId];
     // Don't overwrite a retained stale status with undefined (close/reopen
     // recapture after the store entry was dropped for reprobing).
@@ -117,7 +180,7 @@ export const WorkshopPreviewModal: React.FC = () => {
     void (async () => {
       try {
         const result = await invoke<Record<string, GuestAvailability>>('steam_guest_availability', { workshopIds: [workshopId] });
-        if (probeToken === probeTokenRef.current
+        if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) {
           useAppStore.setState((state) => ({ guestAvailability: { ...state.guestAvailability, ...result } }));
         }
@@ -127,10 +190,13 @@ export const WorkshopPreviewModal: React.FC = () => {
     })()
       // Settling is the probe's end signal either way (failures included).
       .finally(() => {
-        if (probeToken === probeTokenRef.current
+        if (isCurrentAttempt(workshopId, 'probe', probeToken)
           && useAppStore.getState().inspectedWorkshop?.workshopId === workshopId) setGuestRefreshing(false);
       });
-    return () => { if (probeToken === probeTokenRef.current) probeTokenRef.current += 1; };
+    return () => {
+      const entry = attemptsFor(workshopId);
+      if (entry.probe === probeToken) entry.probe += 1;
+    };
   }, [preview?.workshopId]);
   const displayedGuestStatus = guestStatus
     ?? (staleGuest && preview && staleGuest.workshopId === preview.workshopId ? staleGuest.status : undefined);
@@ -143,17 +209,17 @@ export const WorkshopPreviewModal: React.FC = () => {
   // derives it fresh on every downloadsById change instead of trusting the
   // local reset on preview (re)open.
   const startingForPreview: WorkshopDownloadSource | null = preview
-    ? startingById.get(preview.workshopId) ?? starting ?? (progressState === 'downloading' ? 'steam' : null)
+    ? startingById.get(preview.workshopId) ?? (progressState === 'downloading' ? 'steam' : null)
     : null;
   // A finished, failed or cancelled download ends the "Cancelling…" state, so a new download starts clean.
   React.useEffect(() => { if (progressState !== 'downloading') setCancelling(false); }, [progressState]);
   const requestCancel = () => {
     if (!preview || cancelling) return;
     const cancellingFor = preview.workshopId;
-    const attempt = ++cancelAttemptRef.current;
+    const attempt = nextAttemptToken(cancellingFor, 'cancel');
     // A settle from a superseded preview/attempt must not clear the current
     // preview's Cancelling state or toast over it.
-    const stillCurrent = () => attempt === cancelAttemptRef.current
+    const stillCurrent = () => isCurrentAttempt(cancellingFor, 'cancel', attempt)
       && useAppStore.getState().inspectedWorkshop?.workshopId === cancellingFor;
     setCancelling(true);
     cancelDownload(cancellingFor)
@@ -161,11 +227,11 @@ export const WorkshopPreviewModal: React.FC = () => {
       .catch((e) => { if (!stillCurrent()) return; setCancelling(false); toast.error(e, 'Could not cancel the download'); });
   };
   const startDownload = async (source: WorkshopDownloadSource) => {
-    if (!preview || startingById.has(preview.workshopId)) return;
+    if (!preview || startingSnapshot.has(preview.workshopId)) return;
     const startedFor = preview.workshopId;
     const stillCurrent = () => useAppStore.getState().inspectedWorkshop?.workshopId === startedFor;
-    startingById.set(startedFor, source);
-    setStarting(source); setDownloadError(null);
+    setStartingEntry(startedFor, source);
+    setDownloadError(null);
     try { await download(preview.workshopId, source); }
     catch (err) {
       if (!stillCurrent()) return;
@@ -174,8 +240,10 @@ export const WorkshopPreviewModal: React.FC = () => {
       setDownloadError(message);
       if (source === 'steam' && /^(sign in to steam|steam login required)/i.test(message)) openAuth();
     } finally {
-      startingById.delete(startedFor);
-      if (stillCurrent()) { setStarting(null); setCancelling(false); }
+      // Deleting through the external store rerenders whichever instance
+      // is live now, even if this starter instance has since unmounted.
+      setStartingEntry(startedFor, null);
+      if (stillCurrent()) { setCancelling(false); }
     }
   };
 
@@ -297,18 +365,20 @@ export const WorkshopPreviewModal: React.FC = () => {
                       aria-busy={applying}
                       onClick={() => {
                         if (applying) return;
-                        const applyingFor = installed.workshopId;
-                        const attempt = ++applyAttemptRef.current;
+                        const applyingFor = installed.workshopId ?? preview.workshopId;
+                        const attempt = nextAttemptToken(applyingFor, 'apply');
                         setApplying(true);
                         void (async () => {
                           if (installed.type === 'application' && !await ensureApplicationTrusted(installed)) {
-                            toast.info(`“${installed.title}” was not run — it needs your trust first.`);
+                            if (isCurrentAttempt(applyingFor, 'apply', attempt)) {
+                              toast.info(`“${installed.title}” was not run — it needs your trust first.`);
+                            }
                             return;
                           }
                           // Per-attempt recheck after the trust await: a newer
                           // attempt (or a different preview now open) owns the
                           // screen, and this stale attempt must not select/apply.
-                          if (attempt !== applyAttemptRef.current
+                          if (!isCurrentAttempt(applyingFor, 'apply', attempt)
                             || useAppStore.getState().inspectedWorkshop?.workshopId !== applyingFor) return;
                           // Revalidate the target after the trust await: the monitor list
                           // or selection may have changed while the prompt was up. Fall
@@ -326,11 +396,14 @@ export const WorkshopPreviewModal: React.FC = () => {
                           // Close only if this preview is still the open one.
                           if (useAppStore.getState().inspectedWorkshop?.workshopId === applyingFor) closeWorkshopPreview();
                         })()
-                          .catch((err) => toast.error(err, 'Could not set the wallpaper'))
+                          // Guarded by attempt token like cancel/download: a
+                          // superseded attempt settling late (remount, newer
+                          // preview) must not toast over the current one.
+                          .catch((err) => { if (isCurrentAttempt(applyingFor, 'apply', attempt)) toast.error(err, 'Could not set the wallpaper'); })
                           // Only the attempt that owns the busy state clears it:
                           // a superseded attempt settling late must not unbusy
                           // a newer attempt still in flight.
-                          .finally(() => { if (attempt === applyAttemptRef.current) setApplying(false); });
+                          .finally(() => { if (isCurrentAttempt(applyingFor, 'apply', attempt)) setApplying(false); });
                       }}
                     >
                       <MonitorSmartphone size={14} /> {applying ? 'Applying…' : 'Apply Now'}

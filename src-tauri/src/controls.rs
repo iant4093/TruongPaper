@@ -259,14 +259,49 @@ pub async fn next_wallpaper_now(app: &AppHandle) -> Result<(), String> {
 
 /// Whether a playlist item can actually be shown right now. The Workshop check
 /// hashes Application executables and runs via `workshop_playable_async`
-/// (`spawn_blocking` inside `commands/monitor.rs`), never on this async task.
+/// (`spawn_blocking` inside `commands/monitor.rs`), never on this async task —
+/// unless the scheduler's 60 s verdict cache already has a fresh entry for
+/// this Application executable, which is reused instead of re-hashing.
 async fn playlist_item_playable_now(state: &AppState, item: &crate::models::PlaylistItem) -> bool {
     match item {
         crate::models::PlaylistItem::PhotoApiDraw => true,
         crate::models::PlaylistItem::Workshop { wallpaper_id } => {
-            crate::commands::monitor::workshop_playable_async(state, wallpaper_id).await
+            match crate::scheduler::cached_workshop_playable(state, wallpaper_id) {
+                Some(verdict) => verdict,
+                None => {
+                    crate::commands::monitor::workshop_playable_async(state, wallpaper_id).await
+                }
+            }
         }
     }
+}
+
+/// Index of the first allowed+playable item (the scheduler's `first_index`),
+/// computed with the same (cache-aware) checks as the rest of this module.
+async fn first_playable_index(
+    state: &AppState,
+    playlist: &crate::models::Playlist,
+) -> Option<usize> {
+    for (index, item) in playlist.items.iter().enumerate() {
+        if crate::scheduler::playlist_item_allowed(playlist.mode, item)
+            && playlist_item_playable_now(state, item).await
+        {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// A scheduler reset pending for the monitor that re-seeds its playlist index
+/// before a queued forced Next is applied (`RotationScheduler::plan`):
+/// `FirstItem` (source change / playlist restart) resets to the first
+/// allowed+playable item, `RestoreCurrent` (disconnect restore) resumes the
+/// current item when still allowed+playable, else the first such item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingReset {
+    None,
+    FirstItem,
+    RestoreCurrent,
 }
 
 /// Whether the scheduler's forced-Next path will advance `playlist`.
@@ -282,44 +317,87 @@ async fn playlist_item_playable_now(state: &AppState, item: &crate::models::Play
 /// and no persisted position at all seed with the first allowed+playable
 /// item, exactly like schedule creation. From the seeded/live index the
 /// search goes forward (wrapping) for the first allowed+playable item.
+///
+/// A pending scheduler reset (`pending_reset`) supersedes both indexes: the
+/// next tick resets the entry (source change / playlist restart to the first
+/// item, disconnect restore to the current-or-first item) and only then
+/// applies the requeued forced Next from the reset index.
 async fn forced_next_can_advance(
     state: &AppState,
     playlist: &crate::models::Playlist,
     persisted: Option<usize>,
     live_entry: Option<usize>,
+    pending_reset: PendingReset,
 ) -> bool {
     let len = playlist.items.len();
     if len == 0 {
         return false;
     }
-    let seeded = match persisted {
-        Some(raw) if raw < len => {
-            let item = &playlist.items[raw];
-            if crate::scheduler::playlist_item_allowed(playlist.mode, item)
-                && playlist_item_playable_now(state, item).await
-            {
-                Some(raw)
-            } else {
-                None
+    // The persisted-seed gate only matters with no live entry and no pending
+    // reset; elsewhere `plan` never consults it for the forced branch.
+    let seeded = if pending_reset == PendingReset::None && live_entry.is_none() {
+        match persisted {
+            Some(raw) if raw < len => {
+                let item = &playlist.items[raw];
+                if crate::scheduler::playlist_item_allowed(playlist.mode, item)
+                    && playlist_item_playable_now(state, item).await
+                {
+                    Some(raw)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (search_from, unchanged_index) = match pending_reset {
+        PendingReset::FirstItem => {
+            let Some(first) = first_playable_index(state, playlist).await else {
+                return false;
+            };
+            (first, first)
+        }
+        PendingReset::RestoreCurrent => {
+            // `restored_playlist_action`: keep the live raw index when its
+            // item is still allowed+playable, else the first such item.
+            let restored = match live_entry {
+                Some(raw) if raw < len => {
+                    let item = &playlist.items[raw];
+                    if crate::scheduler::playlist_item_allowed(playlist.mode, item)
+                        && playlist_item_playable_now(state, item).await
+                    {
+                        Some(raw)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            match restored {
+                Some(raw) => (raw, raw),
+                None => {
+                    let Some(first) = first_playable_index(state, playlist).await else {
+                        return false;
+                    };
+                    (first, first)
+                }
             }
         }
-        _ => None,
-    };
-    let (search_from, unchanged_index) = match live_entry {
-        // Live entry: mirror `rotation_action`'s raw-index semantics (both
-        // the wrapped search start and the raw unchanged comparison).
-        Some(raw) => (raw % len, raw),
-        None => match seeded {
-            Some(raw) => (raw, raw),
-            None => {
-                let Some(first) =
-                    crate::commands::monitor::first_playable_playlist_index_async(state, playlist)
-                        .await
-                else {
-                    return false;
-                };
-                (first, first)
-            }
+        PendingReset::None => match live_entry {
+            // Live entry: mirror `rotation_action`'s raw-index semantics (both
+            // the wrapped search start and the raw unchanged comparison).
+            Some(raw) => (raw % len, raw),
+            None => match seeded {
+                Some(raw) => (raw, raw),
+                None => {
+                    let Some(first) = first_playable_index(state, playlist).await else {
+                        return false;
+                    };
+                    (first, first)
+                }
+            },
         },
     };
     let mut next = None;
@@ -384,11 +462,32 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             // blocking worker), never synchronously on this async task.
             // `next_on_monitor` is async — its callers are the `playback_next`
             // command and `next_wallpaper_now`.
+            // A scheduler reset pending for this monitor (source change /
+            // playlist restart / restore, or an entry-less deferred restart)
+            // re-seeds the index before the forced Next is applied, so the
+            // simulation must start from the reset index, not the raw one.
+            let live_state = crate::scheduler::live_schedule_state(
+                monitor_id,
+                &WallpaperSource::Playlist {
+                    playlist_id: playlist_id.clone(),
+                },
+            );
+            let pending_reset = match live_state {
+                Some(s) if s.source_changed || s.restart_playlist_pending => {
+                    PendingReset::FirstItem
+                }
+                Some(s) if s.restore_pending => PendingReset::RestoreCurrent,
+                _ if crate::scheduler::live_playlist_restart_pending(monitor_id) => {
+                    PendingReset::FirstItem
+                }
+                _ => PendingReset::None,
+            };
             let can_advance = forced_next_can_advance(
                 &state,
                 &playlist,
                 current,
-                crate::scheduler::live_playlist_index(monitor_id),
+                live_state.map(|s| s.playlist_index),
+                pending_reset,
             )
             .await;
             if !can_advance {
@@ -844,6 +943,11 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 // when every one actually re-registered.
                 let mut rollback_errors = Vec::new();
                 let mut restored_shortcuts: Vec<Shortcut> = Vec::new();
+                // This swap's failed previous re-registers, tracked here so
+                // the partial-rollback error below counts only these — not
+                // every not-registered orphan accumulated in `ORPHANED`
+                // across earlier swaps.
+                let mut failed_previous: Vec<Shortcut> = Vec::new();
                 for s in [previous.next, previous.pause].into_iter().flatten() {
                     match manager.register(s) {
                         Ok(()) => restored_shortcuts.push(s),
@@ -852,6 +956,7 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                             // track it as a not-registered orphan so the next swap
                             // re-registers it when wanted, instead of losing it.
                             track_orphan_not_registered(s);
+                            failed_previous.push(s);
                             rollback_errors.push(e.to_string());
                         }
                     }
@@ -896,7 +1001,13 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                 // failed ones tracked as not-registered orphans, so nothing is
                 // tracked as active — the empty mapping is accurate.
                 *REGISTERED.lock() = Registered::default();
-                let (zombies, not_registered) = orphan_kind_counts();
+                // Zombies are reported globally (they genuinely remain
+                // OS-registered untracked, whenever they were orphaned);
+                // the not-registered count is this swap's failed previous
+                // re-registers only — the global orphan count would inflate
+                // it with leftovers from earlier swaps.
+                let (zombies, _) = orphan_kind_counts();
+                let not_registered = failed_previous.len();
                 return Err(if zombies == 0 && not_registered == 0 {
                     format!(
                         "{original}; additionally the previous hotkeys could not be restored ({}), so no global hotkeys are active now",
@@ -1194,17 +1305,19 @@ mod tests {
         let results = {
             let pair = mk(vec![workshop("workshop:ok"), workshop("workshop:missing")]);
             let two_ok = mk(vec![workshop("workshop:ok"), workshop("workshop:ok2")]);
-            (
+            // Array, not tuple: 15 results exceed the 12-element tuple
+            // `PartialEq`/`Debug` impls.
+            [
                 // Persisted index points at the unplayable item: the scheduler's
                 // seeding rejects it (not allowed+playable) and fresh-seeds the
                 // first playable item — unchanged single Workshop, dead Next.
-                forced_next_can_advance(&state, &pair, Some(1), None).await,
+                forced_next_can_advance(&state, &pair, Some(1), None, PendingReset::None).await,
                 // Persisted index is the only playable Workshop item: dead.
-                forced_next_can_advance(&state, &pair, Some(0), None).await,
+                forced_next_can_advance(&state, &pair, Some(0), None, PendingReset::None).await,
                 // No persisted position seeds the first playable item: dead.
-                forced_next_can_advance(&state, &pair, None, None).await,
+                forced_next_can_advance(&state, &pair, None, None, PendingReset::None).await,
                 // Out-of-range persisted index also fresh-seeds: dead here.
-                forced_next_can_advance(&state, &pair, Some(99), None).await,
+                forced_next_can_advance(&state, &pair, Some(99), None, PendingReset::None).await,
                 // Photo draws always advance (redraw), even wrapping to self;
                 // the invalid persisted index fresh-seeds the PhotoApiDraw.
                 forced_next_can_advance(
@@ -1215,26 +1328,60 @@ mod tests {
                     ]),
                     Some(1),
                     None,
+                    PendingReset::None,
                 )
                 .await,
-                forced_next_can_advance(&state, &mk(vec![]), Some(0), None).await,
+                forced_next_can_advance(&state, &mk(vec![]), Some(0), None, PendingReset::None)
+                    .await,
                 // Valid persisted indexes with a second playable item advance.
-                forced_next_can_advance(&state, &two_ok, Some(0), None).await,
-                forced_next_can_advance(&state, &two_ok, Some(1), None).await,
+                forced_next_can_advance(&state, &two_ok, Some(0), None, PendingReset::None).await,
+                forced_next_can_advance(&state, &two_ok, Some(1), None, PendingReset::None).await,
                 // Live entry exists: its raw index (not the invalid persisted
                 // one) drives `rotation_action` — search wraps from raw % len
                 // and the unchanged rule compares against raw, so the single
                 // playable Workshop item at index 0 *does* advance from raw 1
                 // or 99. The other direction (raw 0) stays dead.
-                forced_next_can_advance(&state, &pair, Some(1), Some(1)).await,
-                forced_next_can_advance(&state, &pair, Some(99), Some(99)).await,
-                forced_next_can_advance(&state, &pair, Some(1), Some(0)).await,
-            )
+                forced_next_can_advance(&state, &pair, Some(1), Some(1), PendingReset::None).await,
+                forced_next_can_advance(&state, &pair, Some(99), Some(99), PendingReset::None)
+                    .await,
+                forced_next_can_advance(&state, &pair, Some(1), Some(0), PendingReset::None).await,
+                // Pending first-item reset (source change / restart): the
+                // forced Next applies from the first playable item (0), so
+                // the raw live index 1 no longer makes the single playable
+                // Workshop item advanceable. With a second playable item
+                // the reset index does advance.
+                forced_next_can_advance(&state, &pair, Some(1), Some(1), PendingReset::FirstItem)
+                    .await,
+                forced_next_can_advance(&state, &two_ok, Some(1), Some(1), PendingReset::FirstItem)
+                    .await,
+                // Pending restore: an out-of-range live index restores to
+                // the first playable item (dead here, unlike raw 99 above);
+                // a valid restored index with another playable item advances.
+                forced_next_can_advance(
+                    &state,
+                    &pair,
+                    Some(99),
+                    Some(99),
+                    PendingReset::RestoreCurrent,
+                )
+                .await,
+                forced_next_can_advance(
+                    &state,
+                    &two_ok,
+                    Some(0),
+                    Some(0),
+                    PendingReset::RestoreCurrent,
+                )
+                .await,
+            ]
         };
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             results,
-            (false, false, false, false, true, false, true, true, true, true, false)
+            [
+                false, false, false, false, true, false, true, true, true, true, false, false,
+                true, false, true
+            ]
         );
     }
 

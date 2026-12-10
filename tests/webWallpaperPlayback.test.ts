@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string } = {}) {
+function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string; withPreExistingShadow?: boolean } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   class Media extends EventTarget {
@@ -21,7 +21,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     set playbackRate(value) { this.rateLevel = value; }
     outputLevel() { return this.level; }
     pause() { this.paused = true; }
-    async play() { this.paused = false; }
+    // Set by the rejected-play() pin: the native play rejects (autoplay
+    // policy style) and leaves the element paused.
+    failPlay = false;
+    async play() {
+      if (this.failPlay) { this.paused = true; throw new Error('NotAllowedError: play() was rejected'); }
+      this.paused = false;
+    }
   }
   class AudioNode {
     static nativeConnect = vi.fn();
@@ -74,6 +80,10 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   // `play` event through the handler the preload wires into the root.
   class FakeShadowRoot {
     handlers = new Map<string, Array<(event: { target: unknown; composedPath?: () => unknown[] }) => void>>();
+    // Elements living directly in this tree (nested-host fixtures): the
+    // preload's recursive scan reaches them via querySelectorAll('*').
+    elements: unknown[] = [];
+    querySelectorAll() { return this.elements; }
     addEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void) {
       this.handlers.set(type, [...(this.handlers.get(type) ?? []), handler]);
     }
@@ -83,6 +93,9 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   }
   class FakeElement {
     shadowRoot: FakeShadowRoot | null = null;
+    style = {} as Record<string, string>;
+    children: FakeElement[] = [];
+    querySelectorAll() { return this.children; }
     animate(_keyframes?: unknown, options?: { id?: string }) { return new FakeAnimation(options?.id); }
     attachShadow(_init?: unknown) {
       const root = new FakeShadowRoot();
@@ -124,7 +137,8 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     AudioNode,
     AudioContext: FakeAudioContext,
   };
-  const root = { style: {} as Record<string, string> };
+  const rootChildren: unknown[] = [];
+  const root = { style: {} as Record<string, string>, querySelectorAll: () => rootChildren };
   // Captured document listeners: tests dispatch real play/animationstart/
   // transitionrun events through the handlers the preload registered.
   const docHandlers = new Map<string, Array<(event: { target: unknown }) => void>>();
@@ -191,6 +205,13 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   // land exactly as they would in a real webview.
   // Seed the injected host token BEFORE the preload evaluates, exactly like
   // the backend prepends it to the init script.
+  let preHost: InstanceType<typeof FakeElement> | undefined;
+  let preShadow: FakeShadowRoot | undefined;
+  if (opts.withPreExistingShadow) {
+    preHost = new FakeElement();
+    preShadow = preHost.attachShadow({ mode: 'open' });
+    rootChildren.push(preHost);
+  }
   if (opts.injectedToken !== undefined) {
     (win as unknown as Record<string, unknown>).__truongpaper_injected_host_token = opts.injectedToken;
   }
@@ -219,7 +240,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     win: (opts.rawWindow ? win : sandboxWindow) as unknown as typeof win, playing, idle, animation, reveal, AudioNode, root, clock, wall, date, timeout, interval,
     nativeRequest, nativeCancel, raw, hostToken, timerHandles, clearTimeoutNative, clearIntervalNative,
     FakeElement, FakeAudioContext, FakeAnimation, FakeDateClass, FakeEventClass,
-    FakeShadowRoot, FakeMutationObserver, mutationObservers,
+    FakeShadowRoot, FakeMutationObserver, mutationObservers, preHost, preShadow,
     latestTimer() {
       return [...timerHandles.entries()].at(-1) as [number, { cb: unknown; delay?: number; args: unknown[] }] | undefined;
     },
@@ -290,6 +311,23 @@ it('suppresses play() while paused and plays it for real on resume', async () =>
   expect(idle.paused).toBe(false); // the deferred play is honoured on resume
 });
 
+it("an element's own pause() after a suppressed play removes it from the resume set", async () => {
+  const { win, idle, playing } = page();
+  win.__truongpaper_set_paused(true);
+  // Both plays are suppressed (deferred onto playingMedia) while paused.
+  await idle.play();
+  await playing.play();
+  expect(idle.paused).toBe(true); // suppressed: native play never ran
+  expect(playing.paused).toBe(true);
+  // The element itself pauses (its own pause() wrapper): that withdrawal
+  // must remove it from the deferred-resume set.
+  idle.pause();
+  win.__truongpaper_set_paused(false);
+  // Resume replays the still-deferred element but NOT the withdrawn one.
+  expect(playing.paused).toBe(false);
+  expect(idle.paused).toBe(true);
+});
+
 it('freezes media and animations that start natively while paused, sparing the reveal', () => {
   const { win, fire, idle, animation, reveal } = page();
   win.__truongpaper_set_paused(true);
@@ -356,6 +394,54 @@ it('scales a wallpaper’s own media mix and Web Audio output without changing p
   expect(master.gain.value).toBe(0);
   node.disconnect(context.destination);
   expect(AudioNode.nativeDisconnect).toHaveBeenCalledWith(master);
+});
+
+it('connect() to a non-destination passes through, disconnect() with no args passes through, and a closed context drops its master node', () => {
+  const p = page();
+  const { win, AudioNode } = p;
+  let gainCreations = 0;
+  const stateListeners: Array<() => void> = [];
+  const context = {
+    destination: {},
+    state: 'running',
+    createGain: vi.fn(() => { gainCreations += 1; return { gain: { value: 1 } }; }),
+    addEventListener: vi.fn((_type: string, cb: () => void) => { stateListeners.push(cb); }),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  win.__truongpaper_set_volume(0.5);
+  const node = new AudioNode(context);
+  const otherDestination = { gain: { value: 1 } };
+  // Non-destination connect: native passthrough to the given node (no master
+  // routing, no gain created), returning that destination.
+  expect(node.connect(otherDestination)).toBe(otherDestination);
+  expect(AudioNode.nativeConnect).toHaveBeenLastCalledWith(otherDestination);
+  expect(gainCreations).toBe(0);
+  // Destination connect creates the master (gain created once, statechange
+  // listener registered for closed-context cleanup).
+  expect(node.connect(context.destination)).toBe(context.destination);
+  expect(gainCreations).toBe(1);
+  expect(stateListeners).toHaveLength(1);
+  // disconnect() with NO argument: native passthrough (disconnect-everything
+  // semantics), NOT a master-targeted disconnect. (The harness's native
+  // stub forwards its single WebIDL-optional parameter as undefined.)
+  AudioNode.nativeDisconnect.mockClear();
+  (node as unknown as { disconnect(): void }).disconnect();
+  expect(AudioNode.nativeDisconnect.mock.calls).toEqual([[undefined]]);
+  // Explicit destination disconnect still routes through the master.
+  AudioNode.nativeDisconnect.mockClear();
+  node.disconnect(context.destination);
+  expect(AudioNode.nativeDisconnect.mock.calls).toHaveLength(1);
+  expect(AudioNode.nativeDisconnect.mock.calls[0][0]).not.toBe(context.destination);
+  // Closed-context cleanup: firing statechange with state 'closed' drops the
+  // master from the registry, so the next destination connect builds a NEW
+  // master (second createGain) instead of reusing the dead context's node.
+  context.state = 'closed';
+  for (const cb of stateListeners) cb();
+  context.state = 'running';
+  const node2 = new AudioNode(context);
+  node2.connect(context.destination);
+  expect(gainCreations).toBe(2);
 });
 
 it('applies playback speed to media, animations and the frame clock, and the picture controls to the page', async () => {
@@ -517,6 +603,27 @@ it('freezes timers while paused, clearTimeout/clearInterval prevent firing, inte
   win.clearInterval(iid);
   staleIntervalCb();
   expect(itick).toHaveBeenCalledTimes(2);
+});
+
+it('a stale native timer callback fired after pause does not run the handler while paused', () => {
+  const p = page();
+  const { win } = p;
+  const tick = vi.fn();
+  win.setTimeout(tick, 1000);
+  const armed = p.latestTimer()!;
+  const staleCb = armed[1].cb as () => void;
+  // Pause clears the native handle (freezeTimers), but a stale copy of the
+  // native callback invoked anyway must be dropped by fireTimer's guard —
+  // the entry is still pending (frozen), so membership alone cannot save it.
+  win.__truongpaper_set_paused(true);
+  expect(p.timerHandles.has(armed[0])).toBe(false); // native handle cleared
+  staleCb();
+  expect(tick).not.toHaveBeenCalled();
+  // And the timer is unharmed: resume re-arms it and it fires exactly once.
+  win.__truongpaper_set_paused(false);
+  const rearmed = p.latestTimer()!;
+  p.fireTimerHandle(rearmed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
 });
 
 it('freezes animations and audio contexts created while paused until resume', () => {
@@ -840,6 +947,42 @@ it('media pause/ended events clean up tracking, and ended media is not replayed 
   expect(playing.paused).toBe(true); // not replayed
 });
 
+it('a rejected native play() removes the element from the active-media set', async () => {
+  const p = page();
+  const { win } = p;
+  // An element NOT in the sandbox querySelectorAll set, so activeMedia
+  // membership is observable through volume syncs (as in the ended test).
+  const MediaCtor = p.playing.constructor as unknown as new () => typeof p.playing;
+  const extra = new MediaCtor();
+  win.__truongpaper_set_volume(0.5);
+  extra.failPlay = true; // native play rejects and leaves it paused
+  await expect(extra.play()).rejects.toThrow('play() was rejected');
+  expect(extra.paused).toBe(true);
+  expect(extra.outputLevel()).toBeCloseTo(0.5); // synced when tracked at play() entry
+  // The rejection cleanup removed it from activeMedia: a later volume
+  // change must not sync it any more (outputLevel stays at the old sync).
+  win.__truongpaper_set_volume(0.25);
+  expect(extra.outputLevel()).toBeCloseTo(0.5);
+});
+
+it('resume skips media that ended WHILE paused (the !ended guard, isolated)', async () => {
+  const { win, playing, idle } = page();
+  await playing.play();
+  await idle.play();
+  expect(playing.paused).toBe(false);
+  expect(idle.paused).toBe(false);
+  // Host pause captures BOTH into the deferred-resume set…
+  win.__truongpaper_set_paused(true);
+  expect(playing.paused).toBe(true);
+  expect(idle.paused).toBe(true);
+  // …then `playing` ends WHILE paused (no 'ended' event dispatched, so no
+  // listener cleanup can explain the outcome — only the resume-time guard).
+  playing.ended = true;
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true); // ended: not replayed
+  expect(idle.paused).toBe(false); // control: still replayed
+});
+
 it('shadow-tree media: play inside a shadow root pauses and rate-syncs (attachShadow wrap, MutationObserver scan, composedPath)', () => {
   const p = page();
   const { win, idle, playing } = p;
@@ -872,6 +1015,50 @@ it('shadow-tree media: play inside a shadow root pauses and rate-syncs (attachSh
   idle.paused = false;
   idle.playbackRate = 1;
   p.fire('play', host, [idle, shadow, host]);
+  expect(idle.paused).toBe(true);
+  expect(idle.playbackRate).toBe(2);
+  // (d) Nested shadow roots: a host INSIDE the outer tree gets its own root
+  // (attachShadow inside a shadow host). Its play — dispatched through the
+  // inner root with the full composed path — pauses and rate-syncs.
+  const innerHost = new p.FakeElement();
+  shadow.elements.push(innerHost);
+  const innerShadow = innerHost.attachShadow({ mode: 'open' });
+  idle.paused = false;
+  idle.playbackRate = 1;
+  innerShadow.dispatch('play', { target: innerHost, composedPath: () => [idle, innerShadow, innerHost, shadow, host] });
+  expect(idle.paused).toBe(true);
+  expect(idle.playbackRate).toBe(2);
+  // (e) Insertion observation inside a WIRED root: the preload observes
+  // wired roots too (a document observer cannot see into them), so a host
+  // inserted into the outer tree carrying a pre-existing (unwrapped) root
+  // gets scanned and wired when the observer callback fires for it.
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(shadow, { childList: true, subtree: true });
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(innerShadow, { childList: true, subtree: true });
+  const lateHost = new p.FakeElement();
+  const lateShadow = new p.FakeShadowRoot();
+  lateHost.shadowRoot = lateShadow; // pre-existing root: attachShadow wrap never saw it
+  shadow.elements.push(lateHost);
+  playing.paused = false;
+  playing.playbackRate = 1;
+  p.mutationObservers[0].cb([{ addedNodes: [lateHost] }]);
+  lateShadow.dispatch('play', { target: lateHost, composedPath: () => [playing, lateShadow, lateHost, shadow, host] });
+  expect(playing.paused).toBe(true);
+  expect(playing.playbackRate).toBe(2);
+  win.__truongpaper_set_paused(false);
+});
+
+it('wires shadow roots that already existed before the preload ran (initial scan)', () => {
+  const p = page(true, { withPreExistingShadow: true });
+  const { win, idle } = p;
+  expect(p.preHost).toBeTruthy();
+  expect(p.preShadow).toBeTruthy();
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  // No attachShadow wrap and no insertion ever fired for this root: only the
+  // preload's initial documentElement scan could have wired it. A play
+  // through it must pause and rate-sync like any wired root.
+  idle.paused = false;
+  p.preShadow!.dispatch('play', { target: p.preHost, composedPath: () => [idle, p.preShadow, p.preHost] });
   expect(idle.paused).toBe(true);
   expect(idle.playbackRate).toBe(2);
   win.__truongpaper_set_paused(false);
@@ -969,9 +1156,15 @@ it('redundant set_paused(true) while paused: no clock jump, and a single resume 
   wall.t = start + 600;
   expect(clock.now()).toBe(1100);
   expect(date.now()).toBe(start + 1100);
-  win.__truongpaper_set_paused(true);
-  win.__truongpaper_set_paused(true);
-  win.__truongpaper_set_paused(true);
+  // Redundant pauses at DIFFERENT clock times: if a re-pause reset the
+  // pause start, the frozen stretch would shrink and resume would jump.
+  win.__truongpaper_set_paused(true); // t=600: the real pause
+  clock.t = 1150;
+  wall.t = start + 1150;
+  win.__truongpaper_set_paused(true); // redundant at t=1150
+  clock.t = 1400;
+  wall.t = start + 1400;
+  win.__truongpaper_set_paused(true); // redundant at t=1400
   expect(animation.playState).toBe('paused');
   expect(playing.paused).toBe(true);
   clock.t = 1600;
@@ -1063,4 +1256,22 @@ it('interval re-arm: rearmed delay encodes duePage (next due) after firing and a
   expect(thawed[1].delay).toBe(500);
   p.fireTimerHandle(thawed[0]);
   expect(tick).toHaveBeenCalledTimes(2);
+});
+
+it('string timer handlers still run via the eval branch in fireTimer', () => {
+  const p = page();
+  const { win } = p;
+  // The preload's fireTimer has an explicit string-handler branch
+  // (`(0, eval)(entry.handler)`): a wallpaper calling setTimeout with a
+  // string (legacy but legal) must see it evaluated on fire, like native.
+  // The eval runs in the sandbox global scope where `window` is the facade,
+  // so the string reaches the spy through window.
+  const mark = vi.fn();
+  (win as unknown as Record<string, unknown>).__tpStringMark = mark;
+  (win.setTimeout as unknown as (handler: string, delay?: number) => number)("window.__tpStringMark('fired')", 100);
+  const armed = p.latestTimer()!;
+  expect(mark).not.toHaveBeenCalled();
+  p.fireTimerHandle(armed[0]);
+  expect(mark).toHaveBeenCalledTimes(1);
+  expect(mark).toHaveBeenCalledWith('fired');
 });

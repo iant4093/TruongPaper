@@ -219,6 +219,10 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         "fr" => Some("FR"),
         "de" => Some("DE"),
         "es" => Some("ES"),
+        // Catalan maximizes to Spain (24-hour), not a 12-hour Latin-American region.
+        "ca" => Some("ES"),
+        // Croatian maximizes to Croatia (24-hour).
+        "hr" => Some("HR"),
         "it" => Some("IT"),
         "pt" => Some("PT"),
         "nl" => Some("NL"),
@@ -445,6 +449,8 @@ mod tests {
         assert!(!locale_defaults_to_12_hour("fr")); // fr_FR
         assert!(!locale_defaults_to_12_hour("de")); // de_DE
         assert!(!locale_defaults_to_12_hour("es")); // es_ES
+        assert!(!locale_defaults_to_12_hour("ca")); // ca_ES (24-hour)
+        assert!(!locale_defaults_to_12_hour("hr")); // hr_HR (24-hour)
         assert!(!locale_defaults_to_12_hour("zh_Hans")); // zh_Hans_CN
         assert!(!locale_defaults_to_12_hour("zh")); // zhHans -> CN
         assert!(locale_defaults_to_12_hour("zh_Hant")); // zh_Hant -> TW (`h`)

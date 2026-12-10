@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 
 /** A wallpaper that failed to load: a plain sentence first, the raw backend message behind "Show details". */
 export const LoadErrorCard: React.FC<{
@@ -16,6 +16,10 @@ export const LoadErrorCard: React.FC<{
   const rootRef = useRef<HTMLDivElement>(null);
   const retryingRef = useRef(retrying);
   retryingRef.current = retrying;
+  // Unmounting must not leave retryingRef frozen at its last (in-flight)
+  // value for a still-running rescue loop in an act() closure: reset it so
+  // the disconnected card rescues immediately instead of deferring ~3s.
+  useEffect(() => () => { retryingRef.current = false; }, []);
   // Either action can unmount this card (a successful retry, or a dismiss): focus must
   // not fall to <body>. Rescue runs once the action has settled — for a retry that
   // means waiting out the in-flight retry (its button is disabled, so focus is
@@ -37,12 +41,13 @@ export const LoadErrorCard: React.FC<{
       if (isRetry) {
         if (retryingRef.current) sawRetrying = true;
         // In flight (or the retrying render has not landed yet): skip rescue and
-        // defer. While connected, retryingRef is live and settles to false; once
-        // disconnected it freezes at its last value, so cap that grace period
-        // (frames ≈ 3s) instead of deferring forever after a success unmount.
+        // defer — but only while this card is still mounted (retrying &&
+        // mounted). Once disconnected, retryingRef is frozen at its last
+        // value and deferring on it would strand focus on <body> for
+        // seconds after a successful retry unmounted the card; rescue to
+        // the successor heading immediately instead.
         const inFlight = retryingRef.current || (!sawRetrying && frames < 30);
-        const disconnectedGrace = !connected && sawRetrying && frames < 180;
-        if ((connected && inFlight) || disconnectedGrace) {
+        if (connected && inFlight) {
           frames += 1;
           requestAnimationFrame(check);
           return;

@@ -63,7 +63,8 @@ use crate::shader_preprocessor::{
 };
 use crate::sprite::{sprite_atlas_count, AtlasPacker, SpriteSheet};
 use crate::text::{
-    bitmap_size, grow_text_box, load_font, rasterize, FontMetrics, TextCache, TextKey, TextStyle,
+    bitmap_size, grow_text_box, load_font, native_bitmap_size, rasterize, FontMetrics, TextCache,
+    TextKey, TextStyle,
 };
 use crate::video_runtime::{tightly_packed_rows, VideoFrame, VideoPixelFormat};
 
@@ -794,7 +795,11 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
     let src = textureSample(src_tex, src_sampler, in.uv);
     let dst = textureLoad(scene_backdrop, vec2<i32>(in.position.xy), 0);
     let alpha = clamp(src.a, 0.0, 1.0);
-    let b = dst.rgb;
+    // Sanitise the backdrop before any blend maths: a non-finite HDR
+    // backdrop pixel (inf/NaN in the half-float scene) would poison every
+    // mode branch and the final mix even at alpha 0.
+    let b_clamped = clamp(dst.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let b = select(vec3<f32>(0.0), b_clamped, b_clamped == b_clamped);
     let l = src.rgb;
     let mode = i32(u.color.x + 0.5);
     var rgb = l;
@@ -867,15 +872,25 @@ fn vs_main(v: VsIn) -> VsOut {
     // `rotation_xy` carries the sampling uv (a sprite-sheet frame remaps it); `uv` only places
     // the quad corner.
     out.uv = v.rotation_xy;
-    out.color = v.color * u.color;
+    // Clamp the vertex colour product here (NaN -> 0): an overflowing
+    // product written into the varying interpolates inf/NaN across the
+    // whole quad before the fragment stage ever runs.
+    let product = v.color * u.color;
+    let clamped = clamp(product, vec4<f32>(-65504.0), vec4<f32>(65504.0));
+    out.color = select(vec4<f32>(0.0), clamped, clamped == clamped);
     return out;
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    // Clamp the colour product (alpha included) to the f16 range: a huge
-    // per-particle colour otherwise multiplies to infinity in the HDR target.
-    return clamp(textureSample(src_tex, src_sampler, in.uv) * in.color, vec4<f32>(-65504.0), vec4<f32>(65504.0));
+    // Clamp the colour product to the f16 range: a huge per-particle colour
+    // otherwise multiplies to infinity in the HDR target. Alpha is a
+    // coverage factor here (as in the model shader): clamp it to [0, 1]
+    // with NaN treated as fully transparent instead of blending NaN.
+    let product = textureSample(src_tex, src_sampler, in.uv) * in.color;
+    let rgb = clamp(product.rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    let a = select(clamp(product.a, 0.0, 1.0), 0.0, product.a != product.a);
+    return vec4<f32>(select(rgb, vec3<f32>(0.0), rgb != rgb), a);
 }
 "#;
 
@@ -1707,13 +1722,25 @@ struct TexHeaderDims {
     /// `tkhd` size — which can disagree with every `.tex` header field.
     payload_width: i32,
     payload_height: i32,
+    /// Total uncompressed payload bytes over every marched mip: the LZ4
+    /// decompressed length where compressed, else the stored byte count.
+    payload_total_bytes: u64,
 }
 
+/// Bounded head read for payload header probes (JPEG SOF scans, PNG IHDR,
+/// MP4 `tkhd` search) and for the LZ4 first-payload sniff: headers can sit
+/// behind megabytes of container preamble (EXIF/app segments, `free`
+/// boxes), so an 8 MiB cap missed large payloads entirely. The bound is a
+/// *memory* bound, not a search bound: the probe slices the first N bytes
+/// of the already-loaded payload (no copy for uncompressed payloads) and
+/// the LZ4 sniff decompresses into at most this many bytes.
+const PROBE_HEAD_BYTES: usize = 64 * 1024 * 1024;
+
 /// First-mip payload bytes for header sniffing. An LZ4-compressed payload is
-/// decompressed first (bounded: never allocates more than 8 MiB for a header
-/// peek) — sniffing the compressed bytes read garbage and routed LZ4 MP4s to
-/// the image path (and vice versa). `None` when the payload is out of range
-/// or over the sniff bound.
+/// decompressed first (bounded: never allocates more than
+/// [`PROBE_HEAD_BYTES`] for a header peek) — sniffing the compressed bytes
+/// read garbage and routed LZ4 MP4s to the image path (and vice versa).
+/// `None` when the payload is out of range or over the sniff bound.
 fn tex_first_payload<'a>(
     bytes: &'a [u8],
     payload_pos: usize,
@@ -1726,8 +1753,7 @@ fn tex_first_payload<'a>(
     }
     let payload = bytes.get(payload_pos..payload_pos.saturating_add(byte_count as usize))?;
     if lz4 {
-        const MAX_SNIFF_BYTES: usize = 8 * 1024 * 1024;
-        if decompressed_len <= 0 || decompressed_len as usize > MAX_SNIFF_BYTES {
+        if decompressed_len <= 0 || decompressed_len as usize > PROBE_HEAD_BYTES {
             return None;
         }
         lz4_flex::block::decompress(payload, decompressed_len as usize)
@@ -1747,7 +1773,7 @@ fn tex_payload_is_mp4(payload: &[u8]) -> bool {
 /// payload (width/height are the box's trailing 16.16 fixed-point fields).
 /// `(0, 0)` when no usable `tkhd` is found.
 fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
-    let scan = &data[..data.len().min(8 * 1024 * 1024)];
+    let scan = &data[..data.len().min(PROBE_HEAD_BYTES)];
     let (mut best, mut area) = ((0i32, 0i32), 0u64);
     let mut from = 0usize;
     while from + 4 <= scan.len() {
@@ -1781,7 +1807,9 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
             let a = w as u64 * h as u64;
             if a > area {
                 area = a;
-                best = (w, h);
+                // Cap like the container-image probe (16384 a side): a bogus
+                // tkhd size must not inflate the reserve past every other dim.
+                best = (w.min(16384), h.min(16384));
             }
         }
     }
@@ -1790,10 +1818,11 @@ fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
 
 /// Dimensions of an embedded container image from its header only (PNG IHDR,
 /// JPEG SOF, WebP/GIF/BMP headers via the `image` crate's dimension probe —
-/// no pixel decode). Bounded to the first 8 MiB of payload.
+/// no pixel decode). Bounded to the first [`PROBE_HEAD_BYTES`] of payload
+/// (a slice of the already-loaded bytes, so the bound costs no allocation).
 fn container_image_dims(data: &[u8]) -> (i32, i32) {
     use image::ImageDecoder as _;
-    let head = &data[..data.len().min(8 * 1024 * 1024)];
+    let head = &data[..data.len().min(PROBE_HEAD_BYTES)];
     let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(head)).with_guessed_format()
     else {
         return (0, 0);
@@ -1905,6 +1934,7 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         mip_total_bytes: 0,
         payload_width: 0,
         payload_height: 0,
+        payload_total_bytes: 0,
     };
     if image_count == 0 {
         return Some(dims);
@@ -1920,6 +1950,7 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
     // the partial total (this is an estimate, not a parse).
     let mut first_payload: Option<(usize, i32, bool, i32)> = None;
     let mut total: u64 = 0;
+    let mut payload_total: u64 = 0;
     'images: for img in 0..image_count {
         let count = if img == 0 {
             mipmap_count
@@ -1975,6 +2006,16 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
                 est = est.max(u64::try_from(decomp).unwrap_or(0));
             }
             total = total.saturating_add(est);
+            // Uncompressed payload size of this mip (decompressed length
+            // for LZ4, stored byte count otherwise), summed over the march.
+            payload_total = payload_total.saturating_add(
+                u64::try_from(if lz4 && decomp > 0 {
+                    decomp
+                } else {
+                    byte_count
+                })
+                .unwrap_or(0),
+            );
             match pos.checked_add(byte_count as usize) {
                 Some(next) if next <= bytes.len() => pos = next,
                 _ => break 'images,
@@ -1982,6 +2023,7 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         }
     }
     dims.mip_total_bytes = total;
+    dims.payload_total_bytes = payload_total;
     if let Some((payload_pos, byte_count, lz4, decomp)) = first_payload {
         if let Some(payload) = tex_first_payload(bytes, payload_pos, byte_count, lz4, decomp) {
             // Embedded-payload dims (bounded header parse) feed the estimate
@@ -2027,7 +2069,11 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
                 .saturating_mul(h)
                 .saturating_mul(4)
                 .max(decompressed)
-                .max(dims.mip_total_bytes);
+                .max(dims.mip_total_bytes)
+                // Floor by the total uncompressed payload bytes: a video
+                // whose header/mip dims are all zero (or bogus-small) still
+                // reserves at least the size of the payload being carried.
+                .max(dims.payload_total_bytes);
         }
         let w = [
             dims.texture_width,
@@ -2260,6 +2306,50 @@ const MAX_EMBEDDED_VIDEO_DIMENSION: u32 = 4096;
 const MAX_IMAGE_DIMENSION: u32 = 16384;
 const MAX_IMAGE_ALLOC: u64 = 512 * 1024 * 1024;
 
+/// WebP decoder-retained buffers beyond the native+RGBA peak, mirroring
+/// `truongpaper_we_formats::binary::sniff_webp_retained`: animated WebP keeps a
+/// full RGBA canvas plus the current frame (≈ +2×RGBA), lossy+alpha keeps YUV
+/// planes plus an alpha plane (≈ +RGBA/2). The `image` WebP decoder retains
+/// these beside the returned buffer, so the plain peak check undercounts them.
+fn webp_retained_extra(bytes: &[u8], rgba_bytes: u64) -> u64 {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return 0;
+    }
+    let (mut animated, mut alpha_flag, mut has_vp8, mut has_alph) = (false, false, false, false);
+    let mut offset = 12usize;
+    while offset.saturating_add(8) <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let payload = offset + 8;
+        match fourcc {
+            b"VP8X" if size >= 1 && payload < bytes.len() => {
+                let flags = bytes[payload];
+                animated = flags & 0x02 != 0;
+                alpha_flag = flags & 0x10 != 0;
+            }
+            b"VP8 " => has_vp8 = true,
+            b"ALPH" => has_alph = true,
+            _ => {}
+        }
+        offset = offset
+            .saturating_add(8)
+            .saturating_add(size)
+            .saturating_add(size & 1);
+    }
+    if animated {
+        rgba_bytes.saturating_mul(2)
+    } else if has_vp8 && (has_alph || alpha_flag) {
+        rgba_bytes / 2
+    } else {
+        0
+    }
+}
+
 /// Decodes a container image with size limits, so a tiny file cannot expand into gigabytes.
 fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     use image::ImageDecoder as _;
@@ -2292,11 +2382,12 @@ fn decode_container_image(bytes: &[u8]) -> Result<image::RgbaImage, String> {
     let rgba_bytes = px.saturating_mul(4);
     // Only a true RGBA8 buffer is consumed in place below; other 4bpp types (LA16…)
     // still convert while the native buffer is alive, so their peak is native + RGBA.
-    let peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
+    let peak_bytes = (if decoder.color_type() == image::ColorType::Rgba8 {
         rgba_bytes
     } else {
         px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
-    };
+    })
+    .saturating_add(webp_retained_extra(bytes, rgba_bytes));
     if peak_bytes > MAX_IMAGE_ALLOC {
         return Err(format!(
             "container image {w}x{h} would peak at {peak_bytes} bytes (native {native_bpp}bpp + RGBA), over the {MAX_IMAGE_ALLOC} byte cap"
@@ -2320,8 +2411,19 @@ fn decode_tex_file(bytes: &[u8]) -> Result<TexDecode, String> {
             let v = if image > 0 { image } else { texture };
             v.clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION)
         };
-        let width = pick(h_.image_width as u32, h_.texture_width as u32);
-        let height = pick(h_.image_height as u32, h_.texture_height as u32);
+        // Size the placeholder from the probed MP4 track dims too (the same
+        // bounded estimator probe `tex_estimated_rgba_bytes` uses): the
+        // `.tex` header fields can disagree with the track's own `tkhd`
+        // size, and the header-only pick under-sized the placeholder then.
+        let probe = parse_tex_header_dims(bytes);
+        let payload_pick = |probe_dim: Option<i32>| match probe_dim {
+            Some(v) if v > 0 => (v as u32).clamp(1, MAX_EMBEDDED_VIDEO_DIMENSION),
+            _ => 0,
+        };
+        let width = pick(h_.image_width as u32, h_.texture_width as u32)
+            .max(payload_pick(probe.as_ref().map(|d| d.payload_width)));
+        let height = pick(h_.image_height as u32, h_.texture_height as u32)
+            .max(payload_pick(probe.as_ref().map(|d| d.payload_height)));
         return Ok(TexDecode::EmbeddedVideo {
             width,
             height,
@@ -3608,10 +3710,11 @@ impl SceneRenderer {
                                         .get(1)
                                         .cloned()
                                         .flatten()
-                                        // Empty slot names take no texture
-                                        // (the model-path filter): they must
-                                        // not become a bogus "" asset path.
-                                        .filter(|t| !t.is_empty())
+                                        // Empty/whitespace slot names take no
+                                        // texture (the model-path filter):
+                                        // they must not become a bogus
+                                        // "materials/.tex" asset path.
+                                        .filter(|t| !t.trim().is_empty())
                                         .map(|t| material_texture_path(&t)),
                                     refract_amount(&p.constantshadervalues),
                                 )
@@ -3622,11 +3725,13 @@ impl SceneRenderer {
                                     .first()
                                     .cloned()
                                     .flatten()
-                                    // Empty-name filter like the model path:
-                                    // no texture slot → `None` below → the
-                                    // soft-dot fallback instead of a missing
-                                    // "" asset bound as transparent black.
-                                    .filter(|t| !t.is_empty())
+                                    // Empty-name filter like the model path
+                                    // (trimmed: a whitespace-only slot is no
+                                    // texture either): no texture slot →
+                                    // `None` below → the soft-dot fallback
+                                    // instead of a missing asset bound as
+                                    // transparent black.
+                                    .filter(|t| !t.trim().is_empty())
                                     .map(|t| material_texture_path(&t)),
                                 BlendMode::parse(&p.blending),
                             )
@@ -4121,6 +4226,13 @@ impl SceneRenderer {
                 .iter()
                 .flatten()
                 .any(|p| p == RT_FULL_FRAME_BUFFER)
+            // A layer-composite slot needs its referenced composite bound
+            // through the FBO/shader path; a direct draw would sample it
+            // as a plain (missing) texture instead.
+            || texture_paths
+                .iter()
+                .flatten()
+                .any(|p| parse_layer_composite(p).is_some())
         {
             return None;
         }
@@ -4266,8 +4378,21 @@ impl SceneRenderer {
                 .is_some_and(|p| p.as_deref().is_some_and(|p| !p.starts_with("_rt_")));
             let slot0_is_full_frame =
                 matches!(texture_paths.first(), Some(Some(p)) if p == RT_FULL_FRAME_BUFFER);
+            // A layer-composite slot 0 binds the referenced layer's finished
+            // composite in the shader path above; the plain-copy fallback
+            // must do the same instead of filling white (its own composite
+            // has no finished image yet, so that one stays white).
+            let slot0_composite = texture_paths
+                .first()
+                .and_then(|p| p.as_deref())
+                .and_then(parse_layer_composite)
+                .filter(|id| Some(*id) != layer.id)
+                .and_then(|id| self.layer_outputs.get(&id))
+                .map(|t| &t.view);
             let fallback = if slot0_is_full_frame {
                 &self.full_frame.view
+            } else if let Some(view) = slot0_composite {
+                view
             } else if named {
                 &self.transparent.view
             } else {
@@ -4572,11 +4697,15 @@ impl SceneRenderer {
         }
         t.last_input = Some((text.to_string(), style.clone(), layer_size));
         let (w, h) = bitmap_size(&t.font, text, style, (layer_size.x, layer_size.y));
+        // Pass the native (pre-cap) box into `rasterize` (which caps the
+        // bitmap itself): capping here first made the rasterizer lay out
+        // from the already-shrunk box and shrink the text a second time.
+        let (nw, nh) = native_bitmap_size(&t.font, text, style, (layer_size.x, layer_size.y));
         let key = TextKey {
             text: text.to_string(),
             style: style.clone(),
-            width: w,
-            height: h,
+            width: nw,
+            height: nh,
         };
         let font = t.font.clone();
         if t.cache.ensure(key, |k| {
@@ -4713,9 +4842,31 @@ impl SceneRenderer {
                 }
             }
         }
+        // Bloom bind-group layout: the simple layout plus binding 3, the
+        // pre-bloom scene snapshot `fs_combine` samples for its headroom
+        // clamp (see shaders/bloom.wgsl). Other stages ignore it.
+        let [entry0, entry1, entry2] = simple_layout_entries();
+        let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene_bloom_bgl"),
+            entries: &[
+                entry0,
+                entry1,
+                entry2,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene_bloom_layout"),
-            bind_group_layouts: &[&self.simple_layout],
+            bind_group_layouts: &[&bloom_layout],
             push_constant_ranges: &[],
         });
         let mut pipelines = HashMap::new();
@@ -4779,7 +4930,7 @@ impl SceneRenderer {
             });
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("scene_bloom_bg"),
-                layout: &self.simple_layout,
+                layout: &bloom_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -4792,6 +4943,10 @@ impl SceneRenderer {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&self.full_frame.view),
                     },
                 ],
             });
@@ -5129,6 +5284,15 @@ impl SceneRenderer {
         }
 
         if let Some(bloom) = &self.bloom {
+            // Refresh the pre-bloom scene snapshot `fs_combine` clamps
+            // against (a copy when the scene changed since the last one).
+            if bloom
+                .passes
+                .iter()
+                .any(|(p, _, _)| p.stage == BloomStage::Combine)
+            {
+                self.copy_scene_to_full_frame(encoder);
+            }
             for (p, _buffer, bind_group) in &bloom.passes {
                 let Some(view) = (if p.target == RT_SCENE {
                     Some(&self.scene.view)

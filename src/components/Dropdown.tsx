@@ -27,10 +27,23 @@ export function Dropdown<T extends string | number>({
   // happens to sit.
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const [open, setOpen] = useState(false);
-  useEffect(() => { if (open) lastPointerRef.current = null; }, [open]);
+  // Seed lastPointerRef with the last known pointer position instead of
+  // clearing it on open: track mousemove continuously so a stationary
+  // cursor (item scrolling under it on reopen/keyboard nav) is recognized.
+  useEffect(() => {
+    const track = (event: MouseEvent) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; };
+    window.addEventListener('mousemove', track, { passive: true });
+    return () => window.removeEventListener('mousemove', track);
+  }, []);
   const [active, setActive] = useState(0);
   const [position, setPosition] = useState<CSSProperties>({});
   const positionRef = useRef<CSSProperties>({});
+  // Reset placement on close: a stale position surviving into the next open
+  // would pass the scroll-into-view guard before fresh placement commits,
+  // scrolling to the previous open's spot.
+  useEffect(() => {
+    if (!open) { positionRef.current = {}; setPosition({}); }
+  }, [open]);
   const selected = options.findIndex(([key]) => key === value);
 
   const choose = (index: number) => {
@@ -112,9 +125,11 @@ export function Dropdown<T extends string | number>({
   // pushes this dropdown's layer after any modal already open, so it closes
   // first; a confirm opened over the dropdown pushes after it and takes the
   // key instead, leaving this dropdown alone.
+  const escapeLayerRef = useRef<symbol | null>(null);
   useEffect(() => {
     if (!open) return;
     const layer = pushEscapeLayer();
+    escapeLayerRef.current = layer;
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       if (!isTopEscapeLayer(layer)) return;
@@ -127,6 +142,7 @@ export function Dropdown<T extends string | number>({
     return () => {
       document.removeEventListener('keydown', onKey, true);
       popEscapeLayer(layer);
+      if (escapeLayerRef.current === layer) escapeLayerRef.current = null;
     };
   }, [open]);
 
@@ -141,6 +157,10 @@ export function Dropdown<T extends string | number>({
     const { key } = event;
     const last = options.length - 1;
     if (key === 'Escape' && open) {
+      // Gated on the shared escape stack like the document handler: a newer
+      // layer (modal/confirm over this dropdown) owns Escape, and this
+      // trigger handler must not close the dropdown underneath it.
+      if (escapeLayerRef.current && !isTopEscapeLayer(escapeLayerRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);

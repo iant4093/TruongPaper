@@ -41,9 +41,18 @@ export const LocalImport: React.FC<{
   const triggerRef = useRef<HTMLButtonElement>(null);
 
   const reportError = (message: string) => { if (onError) onError(message); else onStatus?.(message); };
-  // Focus only once the trigger is enabled again (the busy render disables it).
-  const refocusTrigger = () => {
-    const focus = () => triggerRef.current?.focus();
+  // Focus only once the trigger is enabled again (the busy render disables it),
+  // and only reclaim focus that is still unsettled on <body> (or was on the
+  // trigger when the import started and has not since landed on a real
+  // control): an unconditional refocus would steal focus mid-interaction
+  // from wherever the user has put it while the import ran.
+  const refocusTrigger = (hadTriggerFocusAtStart = false) => {
+    const focus = () => {
+      if (document.activeElement === document.body || (hadTriggerFocusAtStart && document.activeElement === document.body)) {
+        triggerRef.current?.focus();
+      }
+    };
+    if (document.activeElement !== document.body && !hadTriggerFocusAtStart) return;
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(focus);
     else window.setTimeout(focus, 0);
   };
@@ -84,6 +93,7 @@ export const LocalImport: React.FC<{
     }
     const path = Array.isArray(selected) ? selected[0] : selected;
     if (!path) { triggerRef.current?.focus(); return; }
+    const hadTriggerFocusAtStart = document.activeElement === triggerRef.current;
     setSharedBusy(true);
     onStatus?.('Copying into your library…');
     try {
@@ -94,7 +104,7 @@ export const LocalImport: React.FC<{
       reportError(err instanceof Error ? err.message : String(err));
     } finally {
       setSharedBusy(false);
-      refocusTrigger();
+      refocusTrigger(hadTriggerFocusAtStart);
     }
   };
 

@@ -235,7 +235,10 @@ fn system_filetime_100ns() -> u64 {
 ///    creation time no later than the pass-1 snapshot: without it, a pid
 ///    recycled between the passes by an unrelated process (whose pass-2
 ///    parent is not a descendant) would be admitted on the strength of
-///    the dead descendant's pass-1 membership alone.
+///    the dead descendant's pass-1 membership alone. They must also
+///    satisfy the parent lower bound (`creation >= parent creation`, the
+///    parent looked up in the snapshot map): a child predating its claimed
+///    parent is a recycled pid/parent pairing, not a real descent.
 ///
 /// Recycle guard: the ToolHelp snapshot is a frozen point-in-time list, so
 /// every pid in it was created no later than the snapshot moment. The
@@ -327,6 +330,9 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
     descendants.extend(descendants1.iter().copied());
 
     let mut out = Vec::new();
+    // Creation times by pid for the parent lower bound below, seeded with
+    // the in-loop captures and filled on demand for claimed parents.
+    let mut created_by_pid: std::collections::HashMap<u32, u64> = captured.clone();
     for &(pid, parent_pid) in &parents2 {
         if !descendants.contains(&pid) {
             continue;
@@ -348,6 +354,40 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
                 }
             }
         };
+        created_by_pid.insert(pid, created_100ns);
+        if !descendants2.contains(&pid) {
+            // Parent lower bound for union-only admissions: the claimed
+            // parent (from the pass-2 snapshot map) cannot have been
+            // created after this process. The parent's creation comes
+            // from the snapshot captures when available; a parent absent
+            // from the map (exited — the legitimate orphan case) or with
+            // an unreadable creation (`0`) cannot be checked and passes
+            // via `creation_parent_bound_ok`.
+            let parent_created_100ns = if let Some(&known) = created_by_pid.get(&parent_pid) {
+                known
+            } else if parents2.iter().any(|&(p, _)| p == parent_pid) {
+                // SAFETY: parent is in the frozen snapshot list; the
+                // handle is closed below. A process that exited or
+                // was recycled since the snapshot yields `0`/a newer
+                // creation, both handled by the bound.
+                let created =
+                    match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent_pid) {
+                        Ok(h) => {
+                            let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
+                            let _ = CloseHandle(h);
+                            created
+                        }
+                        Err(_) => 0,
+                    };
+                created_by_pid.insert(parent_pid, created);
+                created
+            } else {
+                0
+            };
+            if !creation_parent_bound_ok(created_100ns, parent_created_100ns) {
+                continue;
+            }
+        }
         if !descendants2.contains(&pid)
             && !(created_100ns != 0
                 && pass1_snapshot_100ns != 0
@@ -371,6 +411,21 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
         });
     }
     Ok(out)
+}
+
+/// Parent lower bound for a descendant admission: a process cannot be
+/// created before its parent, so `child_created >= parent_created` must
+/// hold (100ns creation counts from the snapshot map). A `0` on either
+/// side means that creation time was unavailable, in which case the bound
+/// cannot be checked and passes — the other admission checks (snapshot
+/// timestamps) still apply. A recycled parent pid (a newer process than
+/// the child claiming it) or a recycled child pid predating its claimed
+/// parent both fail this bound.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn creation_parent_bound_ok(child_created_100ns: u64, parent_created_100ns: u64) -> bool {
+    child_created_100ns == 0
+        || parent_created_100ns == 0
+        || child_created_100ns >= parent_created_100ns
 }
 
 /// Every pid below `root` in the `(pid, parent)` tree. Windows reuses pids, so a parent that
@@ -414,6 +469,19 @@ mod tree_tests {
         let mut cyc = super::descendant_pids(&tree, 30);
         cyc.sort();
         assert_eq!(cyc, vec![10, 11, 12, 13, 31]);
+    }
+
+    #[test]
+    fn creation_parent_bound_requires_child_not_older_than_parent() {
+        // Equal/child-newer passes; a child predating its claimed parent
+        // (recycled pid or recycled parent pid) is rejected.
+        assert!(super::creation_parent_bound_ok(10, 10));
+        assert!(super::creation_parent_bound_ok(11, 10));
+        assert!(!super::creation_parent_bound_ok(9, 10));
+        // Unknown (`0`) creation on either side cannot be checked: passes.
+        assert!(super::creation_parent_bound_ok(0, 10));
+        assert!(super::creation_parent_bound_ok(9, 0));
+        assert!(super::creation_parent_bound_ok(0, 0));
     }
 }
 

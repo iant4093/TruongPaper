@@ -304,21 +304,35 @@ impl AtlasPacker {
                     v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
                 }
             };
-            let (nx64, ny64) = (nx as f64, ny as f64);
-            let width = floor_div_sum(x, w_comp, 0.0) as f64 - nx64;
-            let width_y = floor_div_sum(y, wy_comp, 0.0) as f64 - ny64;
-            let height_x = floor_div_sum(x, hx_comp, 0.0) as f64 - nx64;
-            let height = floor_div_sum(y, h_comp, 0.0) as f64 - ny64;
+            let (mut nx64, mut ny64) = (nx as f64, ny as f64);
+            let mut width = floor_div_sum(x, w_comp, 0.0) as f64 - nx64;
+            let mut width_y = floor_div_sum(y, wy_comp, 0.0) as f64 - ny64;
+            let mut height_x = floor_div_sum(x, hx_comp, 0.0) as f64 - nx64;
+            let mut height = floor_div_sum(y, h_comp, 0.0) as f64 - ny64;
             let far_x = floor_div_sum(x, w_comp, hx_comp) as f64 - nx64;
             let far_y = floor_div_sum(y, wy_comp, h_comp) as f64 - ny64;
-            let mut height_x = height_x + (far_x - (width + height_x));
-            let mut width_y = width_y + (far_y - (height + width_y));
-            // The residual must not push the far corner outside the slot rect
-            // (local slot spans [0, sw] x [0, sh] before the slot offset).
-            let far_x_abs = (nx64 + width + height_x).clamp(0.0, self.sw as f64);
-            height_x = far_x_abs - nx64 - width;
-            let far_y_abs = (ny64 + width_y + height).clamp(0.0, self.sh as f64);
-            width_y = far_y_abs - ny64 - height;
+            height_x = height_x + (far_x - (width + height_x));
+            width_y = width_y + (far_y - (height + width_y));
+            // Clamp *every* corner into the slot rect (local slot spans
+            // [0, sw] x [0, sh] before the slot offset), origins included:
+            // clamping only the far corner left a frame whose origin fell
+            // outside the slot sampling neighbouring slots. Each component
+            // is clamped to the intersection of its own corner interval
+            // and the far-corner interval given the already-clamped sibling
+            // component (the origin corner itself is clamped first).
+            let (sw, sh) = (self.sw as f64, self.sh as f64);
+            nx64 = nx64.clamp(0.0, sw);
+            ny64 = ny64.clamp(0.0, sh);
+            width = width.clamp(-nx64, sw - nx64);
+            height = height.clamp(-ny64, sh - ny64);
+            height_x = height_x.clamp(
+                (-nx64).max(-nx64 - width),
+                (sw - nx64).min(sw - nx64 - width),
+            );
+            width_y = width_y.clamp(
+                (-ny64).max(-ny64 - height),
+                (sh - ny64).min(sh - ny64 - height),
+            );
             f.x = clamp_f32(nx64 + (id % self.cols * self.sw) as f64);
             f.y = clamp_f32(ny64 + (id / self.cols * self.sh) as f64);
             f.width = clamp_f32(width);

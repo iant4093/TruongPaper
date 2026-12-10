@@ -1,6 +1,6 @@
 //! Auto-updater diagnostic & clean shutdown commands.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Set once an updater shutdown begins (`runtime_shutdown_for_update` /
 /// `restart_app_after_update`) and never cleared: from that moment the install window is
@@ -16,6 +16,38 @@ pub(crate) static UPDATER_SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false
 /// Whether an updater shutdown has been requested (see [`UPDATER_SHUTDOWN_REQUESTED`]).
 pub(crate) fn updater_shutdown_requested() -> bool {
     UPDATER_SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// Non-photo wallpaper applies currently in flight (library runtime builds:
+/// scene hash, WebView build until `activate`, Application spawn), process-wide.
+/// The photo in-flight counter (`commands::photo::photo_applies_in_flight`) cannot
+/// see these, and a built WebView window is not in the hosts' `WINDOWS` registry
+/// until `activate` runs inside its show callback — so without this count the
+/// drain below could tear the hosts down under a build that is about to activate.
+/// Counted for the whole `show_library_wallpaper` span (see `ApplyGuard` there);
+/// the spawn-point gates in `activate` remain the hard stop for builds still in
+/// flight past the drain's bounded wait.
+static APPLIES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of non-photo applies in flight right now (see [`APPLIES_IN_FLIGHT`]).
+pub(crate) fn applies_in_flight() -> usize {
+    APPLIES_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// RAII registration of one in-flight non-photo apply; drops decrement the counter.
+pub(crate) struct ApplyGuard;
+
+impl ApplyGuard {
+    pub(crate) fn new() -> Self {
+        APPLIES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ApplyGuard {
+    fn drop(&mut self) {
+        APPLIES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// `Err` when called during the updater install window: applying a wallpaper then would
@@ -52,7 +84,10 @@ fn begin_updater_shutdown(state: &crate::AppState) {
 /// (`commands::photo::photo_applies_in_flight`, held across each photo apply's
 /// refill/decode/show span, which also bumps the epoch via `host.wake()` at apply
 /// start): an epoch-quiet drain must not return while a photo apply is still in
-/// flight. An apply still in flight past this wait (e.g. hashing an Application
+/// flight. Non-photo applies are counted too ([`APPLIES_IN_FLIGHT`], held across
+/// `show_library_wallpaper`): a WebView build is not in any host registry until
+/// `activate`, so the epoch/photo counters alone could miss it. An apply still in
+/// flight past this wait (e.g. hashing an Application
 /// executable, which bumps no epoch) is stopped at the spawn-point gates in
 /// `commands::monitor`/`commands::photo` (`activate`, the Application spawn,
 /// `show_prepared`) instead of installing a runtime into the install window; the
@@ -74,6 +109,7 @@ async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost) {
         }
         if t.duration_since(last_advance) >= QUIET_WINDOW
             && crate::commands::photo::photo_applies_in_flight() == 0
+            && applies_in_flight() == 0
         {
             break;
         }

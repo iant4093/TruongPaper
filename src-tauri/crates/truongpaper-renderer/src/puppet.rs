@@ -547,6 +547,50 @@ fn first_name_plausible(bytes: &[u8], pos: usize) -> bool {
             .all(|&b| b >= 0x20 && b != 0x7f)
 }
 
+/// Whether the first name field of the header at `pos` consists of plausible
+/// name bytes reaching a NUL at the terminator its own parse expects:
+/// the first NUL from `pos + 8` ends the name, every name byte before it is
+/// plausible, and the very next cstr is an anchored mode (`loop`/`single`/
+/// `mirror`). A shifted candidate whose "name" merely runs into some later
+/// NUL (a suffix of the real name field, or the real field plus a shifted
+/// prefix) without its own terminator landing right before the mode fails.
+fn name_reaches_anchor_terminator(bytes: &[u8], pos: usize) -> bool {
+    if !first_name_plausible(bytes, pos) {
+        return false;
+    }
+    let Some(start) = pos.checked_add(8) else {
+        return false;
+    };
+    let Some(end_rel) = bytes
+        .get(start..)
+        .and_then(|s| s.iter().position(|&b| b == 0))
+    else {
+        return false;
+    };
+    if end_rel == 0
+        || !bytes[start..start + end_rel]
+            .iter()
+            .all(|&b| b >= 0x20 && b != 0x7f)
+    {
+        return false;
+    }
+    let mode_start = start + end_rel + 1;
+    let Some(mode_end) = bytes.get(mode_start..).and_then(|s| {
+        let rel = s.iter().position(|&b| b == 0)?;
+        Some(mode_start + rel)
+    }) else {
+        return false;
+    };
+    let mode = &bytes[mode_start..mode_end];
+    [
+        b"loop".as_slice(),
+        b"single".as_slice(),
+        b"mirror".as_slice(),
+    ]
+    .iter()
+    .any(|a| a.len() == mode.len() && a.eq_ignore_ascii_case(mode))
+}
+
 /// First byte offset at or after `from` where a clip header starts.
 fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     let end = bytes
@@ -598,15 +642,20 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
                 // The walkback above assumes the byte before the name (the
                 // last `unk` byte) is zero: when it is not, the preceding
                 // NUL lies further back and the derived name start (and
-                // every backoff from it) is wrong. When no NUL exists
-                // within 256 bytes before the name terminator, also
-                // generate candidates from every plausible name length:
+                // every backoff from it) is wrong. Generate scan-back
+                // candidates whenever that assumption fails — the derived
+                // name start's preceding byte (its `unk` last byte) is
+                // nonzero — not only when no NUL exists within 256 bytes
+                // before the name terminator (a NUL further back, e.g. in
+                // the preceding field, still leaves the walkback wrong):
                 // scan back over printable name bytes (bounded at 256)
                 // from the terminator and try the header starts 8 (and 9,
                 // for the empty-name second read) bytes before each
                 // possible name start in that run.
                 let window_start = search_end.saturating_sub(256).max(from).min(search_end);
-                if !bytes[window_start..search_end].contains(&0) {
+                let unk_last_nonzero =
+                    name_start > 0 && bytes.get(name_start - 1).is_some_and(|&b| b != 0);
+                if unk_last_nonzero || !bytes[window_start..search_end].contains(&0) {
                     let term = if name_end > 0 && bytes[name_end - 1] == 0 {
                         name_end - 1
                     } else {
@@ -666,7 +715,12 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
         // before.
         let exact_header = |q: usize| -> bool {
             q + 7 < bytes.len()
-                && (bytes[q + 7] == 0 || first_name_plausible(bytes, q))
+                // The printable-name branch additionally requires the
+                // candidate's own name field to reach its NUL terminator
+                // right before an anchored mode (terminator-consistent):
+                // a shifted parse whose name merely runs into a later NUL
+                // is not exact for its own parse.
+                && (bytes[q + 7] == 0 || name_reaches_anchor_terminator(bytes, q))
                 && parsed_first_name_len(bytes, q).is_some_and(|n| n >= 1)
                 && plausible_header(bytes, q)
                 && header_mode_is_anchor(bytes, q)

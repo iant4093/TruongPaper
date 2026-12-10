@@ -510,6 +510,12 @@ where
             let mut health_at = Instant::now() + HEALTH_CHECK_PERIOD;
             let mut next_deadline = Instant::now();
             let mut published_silence = false;
+            // Ring/analyzer reset done for the current pause: tracked separately from
+            // `published_silence`, which is already `true` when the last pre-pause tick
+            // happened to be silent — that must not skip the ring reset (PCM pushed
+            // since that tick, e.g. by an external injector, would otherwise ghost
+            // back on resume).
+            let mut pause_reset_done = false;
             while !stop_for_thread.load(Ordering::Relaxed) {
                 if all_monitors_paused.load(Ordering::Relaxed) {
                     if running {
@@ -523,17 +529,21 @@ where
                     // Reset the analyzer AND the ring buffer too, so neither the stale
                     // pre-pause frame nor the pre-pause PCM can ghost back (decaying)
                     // on the first tick after resume.
-                    if !published_silence {
+                    if !pause_reset_done {
                         ticker.reset();
                         ring_for_thread.lock().reset();
-                        latest_frame.store(Arc::new(AudioSpectrumFrame::default()));
-                        published_silence = true;
+                        pause_reset_done = true;
+                        if !published_silence {
+                            latest_frame.store(Arc::new(AudioSpectrumFrame::default()));
+                            published_silence = true;
+                        }
                     }
                     std::thread::park_timeout(PAUSED_POLL);
                     next_deadline = Instant::now();
                     retry_at = next_deadline;
                     continue;
                 }
+                pause_reset_done = false;
                 let now = Instant::now();
                 if let Some(b) = backend.as_mut() {
                     if running && now >= health_at {

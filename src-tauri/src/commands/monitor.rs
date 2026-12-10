@@ -95,7 +95,9 @@ pub fn assign_monitor_ids(names: &[Option<String>]) -> Vec<String> {
 /// the connected monitor ([`truongpaper_platform::display_identity`]) and names from its EDID
 /// ("DELL U2720Q", else "Display <n>"). Elsewhere the OS name is stable and readable.
 fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, Vec<String>) {
-    use truongpaper_platform::display_identity::{display_identities, display_names};
+    use truongpaper_platform::display_identity::{
+        display_identities, display_names, stable_id_for_gdi_name,
+    };
     let identities = display_identities();
     if cfg!(target_os = "windows") {
         let found: Vec<_> = os_names
@@ -108,10 +110,16 @@ fn monitor_ids_and_names(os_names: &[Option<String>]) -> (Vec<Option<String>>, V
                 })
             })
             .collect();
+        // Ids resolve through the platform's deterministic GDI-name lookup (the
+        // smallest stable id among clone targets sharing one GDI name), never a
+        // first-enumerated match: enumeration order must not rename a display.
         let ids = os_names
             .iter()
-            .zip(&found)
-            .map(|(name, d)| d.map(|d| d.stable_id.clone()).or_else(|| name.clone()))
+            .map(|name| {
+                name.as_deref()
+                    .and_then(|n| stable_id_for_gdi_name(&identities, n).map(str::to_string))
+                    .or_else(|| name.clone())
+            })
             .collect();
         let friendly: Vec<Option<String>> = found
             .iter()
@@ -986,6 +994,280 @@ fn workshop_playable_db(
     row.wallpaper_type != "application" || application_trust_current_for_db(db, wallpaper_id)
 }
 
+/// Opens `canon_dir` (a canonical, contained directory) without following a final
+/// symlink, for enumeration through the held handle. Unix reuses the photo_preview
+/// no-follow walk; Windows needs a *local* helper because
+/// `photo_preview::open_windows_no_follow` lacks `FILE_FLAG_BACKUP_SEMANTICS`, so
+/// `CreateFileW` on a directory fails there (the hosts-side helper is for regular
+/// files and out of this change's scope).
+fn open_directory_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        open_windows_directory_no_follow(path)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::photo_preview::open_no_follow_sync(path)
+    }
+}
+
+/// Windows directory open without following the final symlink: reparse/device
+/// attributes are refused, then `CreateFileW` with
+/// `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` (the latter is what
+/// makes opening a *directory* handle succeed), and the handle's final path is
+/// verified to name exactly the canonical `path`.
+#[cfg(windows)]
+fn open_windows_directory_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+    }
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    const FILE_ATTRIBUTE_DEVICE: u32 = 0x0000_0040;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path for both calls; the
+    // returned handle is owned by the `File` constructed from it.
+    let file = unsafe {
+        let attrs = GetFileAttributesW(wide.as_ptr());
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return Err(std::io::Error::last_os_error());
+        }
+        if attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to open a reparse point or device",
+            ));
+        }
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        );
+        if handle.is_null() || handle as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle)
+    };
+    if windows_final_path(&file).as_deref() != Some(normalize_windows_path(&path.to_string_lossy()))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "opened directory is not at the expected path",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn normalize_windows_path(p: &str) -> String {
+    let stripped = p
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| p.strip_prefix(r"\\?\").unwrap_or(p).to_string());
+    stripped.replace('/', "\\").to_lowercase()
+}
+
+/// Normalized final path of an open Windows handle (`None` on query failure).
+#[cfg(windows)]
+fn windows_final_path(file: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            h_file: *mut std::ffi::c_void,
+            lpsz_file_path: *mut u16,
+            cch_file_path: u32,
+            dw_flags: u32,
+        ) -> u32;
+    }
+    let mut buf = vec![0u16; 1024];
+    let len = loop {
+        // SAFETY: `buf` is a valid writable UTF-16 buffer of `buf.len()` units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as *mut std::ffi::c_void,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0x0000_0002, // VOLUME_NAME_DOS
+            )
+        };
+        if n == 0 {
+            return None;
+        }
+        if (n as usize) < buf.len() {
+            break n as usize;
+        }
+        buf.resize(n as usize + 1, 0);
+    };
+    Some(normalize_windows_path(&String::from_utf16_lossy(
+        &buf[..len],
+    )))
+}
+
+/// File names inside the directory `handle` was opened on, enumerated *through the
+/// held handle* (never by re-resolving the path while a swap could redirect it):
+/// Unix via `fdopendir`/`readdir` on a dup of the dir fd (std has no fd-based
+/// `read_dir`, and `/dev/fd/N` cannot reopen a directory on macOS), Windows via the
+/// handle-verified final path while the handle is held (re-verified afterwards).
+/// `None` when the directory cannot be enumerated as the verified one.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn list_directory_file_names(handle: &std::fs::File, _canon_dir: &Path) -> Option<Vec<String>> {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    extern "C" {
+        fn dup(oldfd: i32) -> i32;
+        fn fdopendir(fd: i32) -> *mut c_void;
+        fn readdir(dir: *mut c_void) -> *mut u8;
+        fn closedir(dir: *mut c_void) -> i32;
+        fn openat(dirfd: i32, pathname: *const c_char, flags: i32, ...) -> i32;
+    }
+    // `struct dirent` field offsets: `d_type` then `d_name` (macOS today:
+    // ino(8) seekoff(8) reclen(2) namlen(2) type(1) name@21; Linux dirent64:
+    // ino(8) off(8) reclen(2) type(1) name@19).
+    #[cfg(target_os = "macos")]
+    const TYPE_OFF: usize = 20;
+    #[cfg(target_os = "macos")]
+    const NAME_OFF: usize = 21;
+    #[cfg(target_os = "linux")]
+    const TYPE_OFF: usize = 18;
+    #[cfg(target_os = "linux")]
+    const NAME_OFF: usize = 19;
+    const DT_UNKNOWN: u8 = 0;
+    const DT_REG: u8 = 8;
+    const O_RDONLY: i32 = 0;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: i32 = 0x0100_0000;
+    #[cfg(target_os = "linux")]
+    const O_NOFOLLOW: i32 = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0x0800;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: i32 = 0x8_0000;
+
+    let dirfd = handle.as_raw_fd();
+    // SAFETY: plain dup/fdopendir/readdir/closedir on a live dir fd; the DIR owns
+    // the dup'd fd (closed by `closedir`), each name is copied out before the next
+    // `readdir`, and any `openat` fd is wrapped in a `File` immediately.
+    unsafe {
+        let dupfd = dup(dirfd);
+        if dupfd < 0 {
+            return None;
+        }
+        let dir = fdopendir(dupfd);
+        if dir.is_null() {
+            drop(std::fs::File::from_raw_fd(dupfd));
+            return None;
+        }
+        let mut names = Vec::new();
+        loop {
+            let entry = readdir(dir);
+            if entry.is_null() {
+                break;
+            }
+            let type_byte = *entry.add(TYPE_OFF);
+            let name_ptr = entry.add(NAME_OFF) as *const c_char;
+            let name_bytes = CStr::from_ptr(name_ptr).to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let is_file = match type_byte {
+                DT_REG => true,
+                DT_UNKNOWN => {
+                    let fd = openat(
+                        dirfd,
+                        name_ptr,
+                        O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                    );
+                    if fd < 0 {
+                        false
+                    } else {
+                        std::fs::File::from_raw_fd(fd)
+                            .metadata()
+                            .is_ok_and(|meta| meta.is_file())
+                    }
+                }
+                _ => false,
+            };
+            if is_file {
+                names.push(
+                    std::ffi::OsString::from_vec(name_bytes.to_vec())
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        closedir(dir);
+        Some(names)
+    }
+}
+
+#[cfg(windows)]
+fn list_directory_file_names(handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
+    // No std fd-based listing on Windows: enumerate the handle-verified final path
+    // while the directory handle is held, then re-verify the handle still names it.
+    let expected = normalize_windows_path(&canon_dir.to_string_lossy());
+    if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
+        return None;
+    }
+    let entries = std::fs::read_dir(canon_dir).ok()?;
+    let names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    if windows_final_path(handle).as_deref() != Some(expected.as_str()) {
+        return None;
+    }
+    Some(names)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn list_directory_file_names(_handle: &std::fs::File, canon_dir: &Path) -> Option<Vec<String>> {
+    let entries = std::fs::read_dir(canon_dir).ok()?;
+    Some(
+        entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect(),
+    )
+}
+
 /// `window.__truongpaper_files_by_prop = {...};` for Web wallpapers: for every
 /// `directory`-typed user property, the files inside its (relative, contained) folder, so
 /// `wallpaperRequestRandomFileForProperty` can answer. `None` when there are none.
@@ -1020,8 +1302,8 @@ fn directory_files_js(
         // re-resolve whatever the components point at *now*, so a symlink swapped in
         // after the check would be enumerated instead. Open the canonical directory
         // no-follow (component-wise `openat` on Unix, final-path-verified handle on
-        // Windows), confirm it is a directory, then re-canonicalize and compare
-        // immediately before reading so a swapped component is refused.
+        // Windows), confirm it is a directory, enumerate *through that held handle*,
+        // and re-canonicalize and compare before trusting the listing.
         let (Ok(canon_dir), Ok(canon_parent)) = (dir.canonicalize(), install_dir.canonicalize())
         else {
             continue;
@@ -1029,24 +1311,26 @@ fn directory_files_js(
         if canon_dir == canon_parent || !canon_dir.starts_with(&canon_parent) {
             continue;
         }
-        let Ok(handle) = crate::photo_preview::open_no_follow_sync(&canon_dir) else {
+        let Ok(handle) = open_directory_no_follow(&canon_dir) else {
             continue;
         };
         if !handle.metadata().is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
-        drop(handle);
+        // Enumerate through the held handle (never drop it and `read_dir` the path
+        // again: a component swapped in after the re-canonicalize check would be
+        // enumerated instead), then re-canonicalize and compare while still holding
+        // it before trusting the listing.
+        let Some(names) = list_directory_file_names(&handle, &canon_dir) else {
+            continue;
+        };
         if canon_dir.canonicalize().ok() != Some(canon_dir.clone()) {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&canon_dir) else {
-            continue;
-        };
         let base = rel.trim_end_matches('/');
-        let files: Vec<Value> = entries
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-            .map(|e| Value::String(format!("{base}/{}", e.file_name().to_string_lossy())))
+        let files: Vec<Value> = names
+            .into_iter()
+            .map(|name| Value::String(format!("{base}/{name}")))
             .collect();
         if !files.is_empty() {
             map.insert(key.clone(), Value::Array(files));
@@ -1213,7 +1497,7 @@ async fn start_wallpaper_runtime(
         #[cfg(target_os = "windows")]
         Ok(WallpaperRuntimeKind::Application) => {
             let exe = application_exe_path(install_dir, &project_file)?;
-            let rect = live_monitors(app)
+            let mut rect = live_monitors(app)
                 .iter()
                 .find(|m| m.id == monitor_id)
                 .map(crate::host::application_rect)
@@ -1281,6 +1565,29 @@ async fn start_wallpaper_runtime(
                 ));
             }
             activate()?;
+            // Final rect recheck after `activate` (its DB/seeding work is another
+            // window for the display to move/resize/disconnect after the pre-activate
+            // recheck above): correct the just-spawned process to the current rect,
+            // or tear it down instead of activating a stale-sized wallpaper.
+            let rect_now = live_monitors(app)
+                .iter()
+                .find(|m| m.id == monitor_id)
+                .map(crate::host::application_rect);
+            match rect_now {
+                None => {
+                    process.stop();
+                    host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
+                    return Err(format!(
+                        "Monitor '{monitor_id}' changed while '{title}' was being checked; not starting it",
+                        title = item.title
+                    ));
+                }
+                Some(new_rect) if new_rect != rect => {
+                    process.reattach(Some(new_rect));
+                    rect = new_rect;
+                }
+                Some(_) => {}
+            }
             host.set_runtime(
                 monitor_id,
                 ActiveRuntime::Application { exe_path: exe },
@@ -1288,6 +1595,28 @@ async fn start_wallpaper_runtime(
                 false,
             );
             host.set_application_process(monitor_id, process);
+            // And once more after `set_runtime`/store: a topology change landing in
+            // that gap is corrected via the host's reattach pass, while a disconnect
+            // tears the runtime down (the `set_runtime(None)` stops the stored
+            // process) instead of leaving an Application runtime for a gone display.
+            let final_live = live_monitors(app);
+            match final_live
+                .iter()
+                .find(|m| m.id == monitor_id)
+                .map(crate::host::application_rect)
+            {
+                None => {
+                    host.set_runtime(monitor_id, ActiveRuntime::None, adjustments, false);
+                    return Err(format!(
+                        "Monitor '{monitor_id}' changed while '{title}' was being checked; not starting it",
+                        title = item.title
+                    ));
+                }
+                Some(new_rect) if new_rect != rect => {
+                    host.reattach_applications(&final_live);
+                }
+                Some(_) => {}
+            }
             Ok(())
         }
         #[cfg(not(target_os = "windows"))]
@@ -1313,6 +1642,11 @@ pub(crate) async fn show_library_wallpaper(
     wallpaper_id: &str,
     source: WallpaperSource,
 ) -> Result<(), String> {
+    // Counted as an in-flight non-photo apply from entry: a WebView window built by
+    // this span is not in the hosts' `WINDOWS` registry until `activate` runs inside
+    // its show callback, so the updater drain must count the whole build span (the
+    // guard the `activate` closure itself cannot hold across `set_runtime`).
+    let _apply_guard = crate::commands::updater::ApplyGuard::new();
     // Registered before the row/`project.json` snapshot below, so property/adjustment
     // writes serialize against this in-flight apply (see `lock_wallpaper_write_targets`).
     let _pending = PendingApplyGuard::register(monitor_id, wallpaper_id);
@@ -1403,6 +1737,47 @@ pub(crate) async fn show_library_wallpaper(
     Ok(())
 }
 
+/// The `__truongpaper_files_by_prop` rebuild script for a property change touching a
+/// `directory`-typed property, or `None` when no changed key is directory-typed (or
+/// the wallpaper/row can no longer be read — the dispatch forward still happens).
+/// The rebuild itself is [`directory_files_js`] over the effective properties, so
+/// every directory prop's snapshot is refreshed together; when it comes back empty
+/// (folder cleared / no files) the snapshot is reset to `{}` explicitly.
+fn directory_property_files_js(
+    state: &AppState,
+    wallpaper_id: &str,
+    changed: &Map<String, Value>,
+) -> Option<String> {
+    let row = {
+        let conn = state.db.lock();
+        db::get_wallpaper(&conn, wallpaper_id).ok().flatten()?
+    };
+    let (default_fit, _) = settings_modes(state);
+    let item = row.to_item(default_fit)?;
+    let general_props = item
+        .project_json
+        .pointer("/general/properties")?
+        .as_object()?;
+    let touches_directory = changed.keys().any(|key| {
+        general_props
+            .get(key)
+            .and_then(|prop| prop.get("type"))
+            .and_then(Value::as_str)
+            == Some("directory")
+    });
+    if !touches_directory {
+        return None;
+    }
+    let mut effective = effective_user_properties(&item.project_json, &row.user_properties());
+    for (key, value) in changed {
+        effective.insert(key.clone(), value.clone());
+    }
+    Some(
+        directory_files_js(&item, Path::new(&row.install_dir), &effective)
+            .unwrap_or_else(|| "window.__truongpaper_files_by_prop = {};".to_string()),
+    )
+}
+
 /// Forwards changed user properties (`{ key: value }`) to the live Web pages and scenes of
 /// `wallpaper_id`.
 pub(crate) fn forward_properties(
@@ -1423,6 +1798,17 @@ pub(crate) fn forward_properties(
             }
         )
     }) {
+        // A directory-typed property change must also rebuild
+        // `window.__truongpaper_files_by_prop` (evaluated at property-update time,
+        // before the dispatch below, mirroring load order): the page's
+        // `wallpaperRequestRandomFileForProperty` serves from that snapshot, so a
+        // folder change would otherwise keep answering with the old folder's files
+        // until reload. Rebuilt over all directory props from the effective values
+        // (stored user props overlaid with `changed`); an empty result resets the
+        // snapshot instead of leaving the previous folder's files behind.
+        if let Some(files_js) = directory_property_files_js(state, wallpaper_id, changed) {
+            wallpaper_webview::eval_for_wallpaper(wallpaper_id, WebviewKind::Web, &files_js);
+        }
         match web_properties_js(changed) {
             Ok(js) => wallpaper_webview::eval_for_wallpaper(wallpaper_id, WebviewKind::Web, &js),
             Err(err) => tracing::warn!("property update for {wallpaper_id}: {err}"),
@@ -1518,7 +1904,11 @@ pub(crate) async fn show_photo(
     match current {
         Some(item) => {
             let path = PathBuf::from(&item.file_path);
-            let on_screen = state.host.monitor(monitor_id).is_some_and(|rt| {
+            // In span mode the photo is drawn from the routed span-source entry, so
+            // "already on screen" must be checked there — the target's own entry
+            // may carry a stale Photo runtime that is not what is drawn.
+            let routed = state.host.route_apply(monitor_id, true);
+            let on_screen = state.host.monitor(&routed).is_some_and(|rt| {
                 rt.active
                     == ActiveRuntime::Photo {
                         path: Some(path.clone()),
@@ -1573,17 +1963,26 @@ pub(crate) async fn show_photo(
                     );
                     return Ok(());
                 }
-                // Look for the previous non-photo runtime on the entry the photo
-                // install actually lands on: in span mode a Scene drawn spanned
-                // lives on the span source's entry, and the target entry's own
-                // runtime (often Photo/None) would miss it, leaving the persisted
-                // PhotoApi source over the scene still on screen.
+                // For the DB-source restore, a *pinned* runtime on the target itself
+                // (its own Web/Video/Application — a per-display window/process that
+                // only ever lives on the target entry) wins when the target has one:
+                // it is this display's own previous wallpaper. Only when the target
+                // has no pinned runtime does the routed entry matter — in span mode
+                // a Scene drawn spanned lives on the span source's entry, and the
+                // target entry's own runtime (often Photo/None) would miss it,
+                // leaving the persisted PhotoApi source over the scene still on screen.
                 let routed = state.host.route_apply(monitor_id, true);
-                let previous = state
-                    .host
-                    .monitor(&routed)
-                    .filter(|rt| {
-                        !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
+                let target_pinned = state.host.monitor(monitor_id).filter(|rt| {
+                    matches!(
+                        rt.active,
+                        ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
+                    )
+                });
+                let previous = target_pinned
+                    .or_else(|| {
+                        state.host.monitor(&routed).filter(|rt| {
+                            !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
+                        })
                     })
                     .or_else(|| {
                         state.host.monitor(monitor_id).filter(|rt| {
@@ -1596,9 +1995,12 @@ pub(crate) async fn show_photo(
                 }
                 let source = set_photo_host_source(state, monitor_id)?;
                 state.host.ensure_photo_runtime(monitor_id);
+                // Completion check on the routed entry (where `ensure_photo_runtime`
+                // installs in span mode), not the target's own entry.
+                let routed = state.host.route_apply(monitor_id, true);
                 if state
                     .host
-                    .monitor(monitor_id)
+                    .monitor(&routed)
                     .is_some_and(|rt| rt.active == (ActiveRuntime::Photo { path: None }))
                 {
                     crate::commands::photo::retry_empty_displays_later(app);
@@ -2076,11 +2478,16 @@ pub(crate) fn apply_user_pause(
         crate::controls::persist_pause(&conn, monitor_id.as_deref(), paused)
             .map_err(|err| err.to_string())?;
         state.host.set_user_paused(monitor_id.as_deref(), paused);
+        // Emit *before releasing the lock*: emitting after the block let two
+        // concurrent writers interleave persist-A, persist-B, emit-B, emit-A, so
+        // listeners ended on A's stale pause. Under the lock, emit order is the
+        // persist order. (`emit` only enqueues to the frontend; it does not call
+        // back into the DB.)
+        let _ = app.emit(
+            EVENT_PLAYBACK_PAUSE_CHANGED,
+            PlaybackPauseChanged { monitor_id, paused },
+        );
     }
-    let _ = app.emit(
-        EVENT_PLAYBACK_PAUSE_CHANGED,
-        PlaybackPauseChanged { monitor_id, paused },
-    );
     Ok(())
 }
 
@@ -2163,6 +2570,27 @@ mod tests {
         };
         assert!(m.is_portrait());
         assert_eq!(m.logical_rect(), (-1440.0, 0.0, 1440.0, 2560.0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_listing_through_handle_lists_only_regular_files() {
+        let root = std::env::temp_dir().join(format!("truongpaper-dirlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"b").unwrap();
+        std::os::unix::fs::symlink(root.join("a.txt"), root.join("link.txt")).unwrap();
+        // Production passes a canonicalized dir (the no-follow walk refuses symlink
+        // components such as macOS's `/var` -> `/private/var`).
+        let root = root.canonicalize().unwrap();
+        let handle = open_directory_no_follow(&root).unwrap();
+        let mut names = list_directory_file_names(&handle, &root).unwrap();
+        names.sort();
+        // Regular files only: no subdirectories, no `.`/`..`, no symlinks.
+        assert_eq!(names, vec!["a.txt".to_string()]);
+        drop(handle);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

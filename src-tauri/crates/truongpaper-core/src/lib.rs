@@ -393,8 +393,26 @@ fn backup_before_migration(conn: &Connection, db_path: &Path, old_version: i64) 
     if backup.exists() {
         return; // Keep the first (oldest) snapshot.
     }
-    if let Err(err) = std::fs::copy(db_path, &backup) {
+    // Copy via a temp sibling + rename: a failed/interrupted `fs::copy` straight to the
+    // `.bak` name would leave a partial file that every later startup treats as the kept
+    // oldest snapshot (the `exists()` check above). The temp file is never mistaken for
+    // a backup, and the rename publishes the snapshot atomically.
+    let mut tmp_name = backup.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = db_path.with_file_name(tmp_name);
+    let _ = std::fs::remove_file(&tmp);
+    if let Err(err) = std::fs::copy(db_path, &tmp) {
         tracing::warn!("could not back up database before migration: {err}");
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if backup.exists() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if let Err(err) = std::fs::rename(&tmp, &backup) {
+        tracing::warn!("could not publish database backup before migration: {err}");
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

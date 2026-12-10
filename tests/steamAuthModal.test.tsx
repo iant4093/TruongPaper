@@ -293,6 +293,132 @@ describe('<SteamAuthModal />', () => {
     expect(screen.getByText('Generating Steam QR session...')).toBeTruthy();
   });
 
+  it('a late CREDENTIALS resolution from a closed attempt does not clobber the reopened attempt', async () => {
+    let resolveFirst!: (account: string) => void;
+    let credentialsCalls = 0;
+    invokeMock.mockImplementation(async (cmd: string, _args?: unknown) => {
+      if (cmd === 'steam_login_credentials') {
+        credentialsCalls += 1;
+        if (credentialsCalls === 1) return new Promise<string>((resolve) => { resolveFirst = resolve; });
+        return new Promise<string>(() => {}); // attempt 2 stays pending
+      }
+      return defaultInvoke(cmd);
+    });
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+    await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true });
+    // Close attempt 1, reopen, and start a SECOND credentials attempt.
+    fireEvent.click(screen.getByText('Close'));
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+    fireEvent.click(screen.getByText('Username and code'));
+    fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw2' } });
+    await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true });
+    // Attempt 1 now resolves late with an account: stale success must not
+    // sign in, close the modal, or clear attempt 2's signing-in state.
+    await act(async () => { resolveFirst('ian'); });
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true, steamAccount: null });
+    expect(useAppStore.getState().steamAuthError).toBeNull();
+  });
+
+  it('a late 2FA submit settle from a closed attempt does not clear the reopened attempt\'s prompt', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      fireEvent.click(screen.getByText('Username and code'));
+      fireEvent.change(screen.getByPlaceholderText('Steam Username'), { target: { value: 'ian' } });
+      fireEvent.change(screen.getByPlaceholderText('Steam Password'), { target: { value: 'pw' } });
+      await act(async () => { fireEvent.click(screen.getByText('Sign In')); });
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Old attempt code' } } as never);
+      });
+      expect(screen.getByText('Old attempt code')).toBeTruthy();
+      // Submit the old attempt's code with its backend call held pending.
+      let resolveSubmit!: () => void;
+      invokeMock.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveSubmit = resolve; }));
+      fireEvent.change(screen.getByPlaceholderText('Authenticator 2FA Code'), { target: { value: 'OLD12' } });
+      await act(async () => { fireEvent.click(screen.getByText('Verify code')); });
+      // Close attempt 1, reopen, start attempt 2 (QR, pending), and let ITS
+      // 2FA prompt arrive.
+      fireEvent.click(screen.getByText('Close'));
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+      fireEvent.click(screen.getByText('Steam app (QR)'));
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true });
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'New attempt code' } } as never);
+      });
+      expect(useAppStore.getState().need2Fa).toMatchObject({ prompt: 'New attempt code' });
+      // The OLD attempt's 2FA submit settles now: success must not clear the
+      // new attempt's prompt (the run guard captured at submit time).
+      await act(async () => { resolveSubmit(); });
+      expect(useAppStore.getState().need2Fa).toMatchObject({ prompt: 'New attempt code' });
+      expect(useAppStore.getState().steamAuthError).toBeNull();
+    } finally {
+      unlisten();
+    }
+  });
+
+  it('events from the old attempt are dropped in the window while steam_cancel_login is still pending on reopen', async () => {
+    const unlisten = await initStoreListeners();
+    try {
+      await act(async () => {
+        useAppStore.setState({ authModalOpen: true });
+        render(<SteamAuthModal />);
+      });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(1);
+      // Hold the backend cancellation pending, then close and reopen.
+      let releaseCancel!: () => void;
+      const cancelGate = new Promise<void>((resolve) => { releaseCancel = resolve; });
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === 'steam_cancel_login') { await cancelGate; return null; }
+        if (cmd === 'steam_login_qr') return new Promise<string>(() => {});
+        return null;
+      });
+      fireEvent.click(screen.getByText('Close'));
+      expect(invokeMock).toHaveBeenCalledWith('steam_cancel_login', undefined);
+      await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+      // The new attempt must NOT publish yet: it awaits the pending cancel,
+      // so no second QR login has started and signing-in is still false.
+      expect(useAppStore.getState().steamSigningIn).toBe(false);
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(1);
+      // Old-attempt events arriving in this window are dropped, not shown.
+      await act(async () => {
+        listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[true]] } } as never);
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'email', prompt: 'Stale window prompt' } } as never);
+      });
+      expect(useAppStore.getState()).toMatchObject({ qrMatrix: null, need2Fa: null });
+      expect(document.querySelector('canvas')).toBeNull();
+      expect(screen.queryByText('Stale window prompt')).toBeNull();
+      // Settle the cancel: the new attempt now publishes and starts its QR
+      // login, and ITS events land normally.
+      await act(async () => { releaseCancel(); });
+      await vi.waitFor(() => expect(useAppStore.getState().steamSigningIn).toBe(true));
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_login_qr')).toHaveLength(2);
+      await act(async () => {
+        listeners.get('steam-auth://qr-matrix')!({ payload: { matrix: [[false, true]] } } as never);
+      });
+      expect(useAppStore.getState().qrMatrix).toEqual([[false, true]]);
+      expect(document.querySelector('canvas')).toBeTruthy();
+    } finally {
+      unlisten();
+    }
+  });
+
   it('shows the QR error alert and offers New QR code retry when the QR session is rejected', async () => {
     invokeMock.mockImplementationOnce(async () => { throw new Error('QR session expired'); });
     await act(async () => {

@@ -12,6 +12,7 @@ import {
   PropertyInspector,
   evaluatePropertyCondition,
   hexToWeColor,
+  relativizeToInstallDir,
   weColorToHex,
 } from '../src/components/PropertyInspector';
 import type { ProjectJsonSchema, UniversalAdjustments } from '../src/types/ipc';
@@ -86,6 +87,20 @@ describe('<PropertyInspector />', () => {
     // slider appears at its own default of 1.
     expect(screen.getByText('Rain Speed')).toBeTruthy();
     expect(screen.getByText('1.00')).toBeTruthy();
+  });
+
+  it('shows defaults (and dependent visibility) for STORED-null values, not just missing ones', () => {
+    // A stored null is distinct from absent in the backend row: the rendered
+    // inspector must fall back to the project.json default for display AND
+    // judge dependent visibility against that default (enable_rain null ->
+    // default true -> Rain Speed visible; mode null -> default 0 -> Caption
+    // hidden). Pinning only the evaluator would miss a render path that
+    // treated null as the value itself.
+    renderInspector({ enable_rain: null, mode: null, caption: null } as never);
+    expect((screen.getByRole('checkbox', { name: 'Enable Rain' }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByText('Rain Speed')).toBeTruthy();
+    expect(screen.getByText('1.00')).toBeTruthy();
+    expect(screen.queryByText('Caption')).toBeNull();
   });
 
   it('fires bool, slider and text change handlers (slider/text writes flush deferred)', async () => {
@@ -271,7 +286,8 @@ describe('<PropertyInspector />', () => {
     dialogOpenMock
       .mockResolvedValueOnce('/walls/scene1/textures/rain.png')
       .mockResolvedValueOnce('/walls/scene1/subfolder')
-      .mockResolvedValueOnce('/elsewhere/outside.png');
+      .mockResolvedValueOnce('/elsewhere/outside.png')
+      .mockResolvedValueOnce('/walls/scene1/logo.png');
     const { onPropertyChange } = renderInspector({}, texProject, '/walls/scene1');
     // scenetexture inside the install dir: stored relative, and written through.
     fireEvent.click(screen.getByRole('button', { name: 'Choose file for Rain Texture' }));
@@ -295,6 +311,15 @@ describe('<PropertyInspector />', () => {
     expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
       wallpaperId: 'workshop:1', propKey: 'logo', propValue: '/elsewhere/outside.png',
     });
+    invokeMock.mockClear();
+    // The type guard pinned from the other side: a plain FILE pick INSIDE the
+    // install dir also stays absolute (only scenetexture/directory relativize).
+    fireEvent.click(screen.getByRole('button', { name: 'Choose file for Logo' }));
+    await vi.waitFor(() => expect(onPropertyChange).toHaveBeenCalledWith('logo', '/walls/scene1/logo.png'));
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'logo', propValue: '/walls/scene1/logo.png',
+    });
+    expect(onPropertyChange).not.toHaveBeenCalledWith('logo', 'logo.png');
   });
 });
 
@@ -414,6 +439,36 @@ describe('evaluatePropertyCondition edge cases', () => {
     const t2 = performance.now();
     expect(evaluatePropertyCondition(negated, v)).toBe(true);
     expect(performance.now() - t2).toBeLessThan(1000);
+  });
+});
+
+describe('relativizeToInstallDir path normalization', () => {
+  it('relativizes backslash and mixed-separator picks inside the install dir', () => {
+    expect(relativizeToInstallDir('C:\\walls\\scene1\\textures\\rain.png', 'C:\\walls\\scene1')).toBe('textures/rain.png');
+    expect(relativizeToInstallDir('/walls/scene1/textures/rain.png', '/walls/scene1/')).toBe('textures/rain.png');
+    expect(relativizeToInstallDir('C:\\walls\\scene1\\textures\\rain.png', 'C:/walls/scene1')).toBe('textures/rain.png');
+    expect(relativizeToInstallDir('/walls/scene1/textures/rain.png', '\\walls\\scene1')).toBe('textures/rain.png');
+    // Case-insensitive prefix match (Windows paths), remainder keeps its case.
+    expect(relativizeToInstallDir('/WALLS/SCENE1/Textures/Rain.PNG', '/walls/scene1')).toBe('Textures/Rain.PNG');
+  });
+
+  it("returns '.' for a pick of the install dir itself (exact-dir)", () => {
+    expect(relativizeToInstallDir('/walls/scene1', '/walls/scene1')).toBe('.');
+    expect(relativizeToInstallDir('/walls/scene1/', '/walls/scene1')).toBe('.');
+    expect(relativizeToInstallDir('C:\\walls\\scene1', 'C:\\walls\\scene1\\')).toBe('.');
+  });
+
+  it('does not relativize sibling-prefix paths (scene12 is not inside scene1)', () => {
+    // The separator-terminated prefix guard: a naive startsWith(base) would
+    // wrongly slice '2/textures/rain.png' off the sibling directory.
+    expect(relativizeToInstallDir('/walls/scene12/textures/rain.png', '/walls/scene1')).toBe('/walls/scene12/textures/rain.png');
+    expect(relativizeToInstallDir('C:\\walls\\scene12\\rain.png', 'C:\\walls\\scene1')).toBe('C:\\walls\\scene12\\rain.png');
+  });
+
+  it('leaves outside picks and missing install dirs untouched (original string)', () => {
+    expect(relativizeToInstallDir('/elsewhere/outside.png', '/walls/scene1')).toBe('/elsewhere/outside.png');
+    expect(relativizeToInstallDir('C:\\elsewhere\\outside.png', 'C:\\walls\\scene1')).toBe('C:\\elsewhere\\outside.png');
+    expect(relativizeToInstallDir('/walls/scene1/textures/rain.png', undefined)).toBe('/walls/scene1/textures/rain.png');
   });
 });
 

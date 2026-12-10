@@ -153,10 +153,22 @@ mod imp {
         APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Whether the accent setting is currently enabled, re-read through the app
+    /// handle (the recheck a background claim can perform long after its caller
+    /// last checked: a handle captured at decode start, queried live here).
+    fn enabled_for_app(app: &AppHandle) -> bool {
+        app.try_state::<AppState>()
+            .is_some_and(|state| enabled(&state))
+    }
+
     /// An apply with an expected photo sequence: the broadcast thread re-checks the photo
     /// generation *inside* the serialized tail (atomically with the apply-sequence claim),
     /// so a slow decode whose photo was superseded cannot land its color afterwards.
-    fn apply_tracked(rgb: [u8; 3], photo_seq: Option<u64>, state: Option<&AppState>) {
+    /// When a photo sequence is expected and an app handle is given, the enabled
+    /// setting is likewise rechecked under the tail — at the claim and again in
+    /// the broadcast thread — so a disable landing while a decode was in flight
+    /// (the old `None` claim on the Auto path) cannot broadcast its color.
+    fn apply_tracked(rgb: [u8; 3], photo_seq: Option<u64>, app: Option<&AppHandle>) {
         if let Some(expected) = photo_seq {
             if PHOTO_SEQ.load(Ordering::Acquire) != expected {
                 return;
@@ -171,9 +183,11 @@ mod imp {
         // caller's check and the claim is not broadcast over.
         let seq = {
             let _tail = APPLY_TAIL.lock();
-            if let Some(state) = state {
-                if !enabled(state) {
-                    return;
+            if photo_seq.is_some() {
+                if let Some(app) = app {
+                    if !enabled_for_app(app) {
+                        return;
+                    }
                 }
             }
             if let Some(expected) = photo_seq {
@@ -191,6 +205,7 @@ mod imp {
             APPLY_SEQ.fetch_add(1, Ordering::AcqRel) + 1
         };
         // The broadcast can wait on slow windows: keep it off the async runtime.
+        let app_handle = app.cloned();
         let spawned = std::thread::Builder::new()
             .name("truongpaper-accent".into())
             .spawn(move || {
@@ -204,6 +219,13 @@ mod imp {
                 if let Some(expected) = photo_seq {
                     if PHOTO_SEQ.load(Ordering::Acquire) != expected {
                         return;
+                    }
+                    // Last recheck before broadcasting: a disable landing between
+                    // the claim and this thread acquiring the tail wins.
+                    if let Some(app) = &app_handle {
+                        if !enabled_for_app(app) {
+                            return;
+                        }
                     }
                 }
                 match truongpaper_platform::win_accent::set_accent_color(rgb) {
@@ -256,7 +278,7 @@ mod imp {
         // below is gated on it still being current.
         let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(rgb) = scheme_color(item) {
-            apply_tracked(rgb, Some(seq), Some(&state));
+            apply_tracked(rgb, Some(seq), Some(app));
         } else {
             // No scheme color to apply: still supersede any queued (tracked) broadcast,
             // or a slow photo decode lands its color over this wallpaper afterwards.
@@ -278,12 +300,17 @@ mod imp {
         if !enabled(&state) || !is_primary(app, monitor_id) {
             return;
         }
-        photo_color(&state, path, decoded);
+        photo_color(app, &state, path, decoded);
     }
 
-    fn photo_color(state: &AppState, path: &Path, decoded: Option<&RgbaImageData>) {
+    fn photo_color(
+        app: &AppHandle,
+        state: &AppState,
+        path: &Path,
+        decoded: Option<&RgbaImageData>,
+    ) {
         let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-        photo_color_tracked(state, path, decoded, seq);
+        photo_color_tracked(app, state, path, decoded, seq);
     }
 
     /// [`photo_color`] against an already-allocated sequence (the caller bumped
@@ -292,6 +319,7 @@ mod imp {
     /// `adjust_windows_color` after the bump (the caller's check may predate a
     /// disable landing in between).
     fn photo_color_tracked(
+        app: &AppHandle,
         state: &AppState,
         path: &Path,
         decoded: Option<&RgbaImageData>,
@@ -307,11 +335,11 @@ mod imp {
                 // photos leave the accent alone, but a queued color must not land now.
                 supersede_queued_broadcasts_gated(Some(seq));
             }
-            PhotoSchemeColor::Fixed(rgb) => apply_tracked(rgb, Some(seq), Some(state)),
+            PhotoSchemeColor::Fixed(rgb) => apply_tracked(rgb, Some(seq), Some(app)),
             PhotoSchemeColor::Auto => {
                 if let Some(image) = decoded {
                     if let Some(rgb) = photo_accent(image.width, image.height, &image.pixels) {
-                        apply_tracked(rgb, Some(seq), Some(state));
+                        apply_tracked(rgb, Some(seq), Some(app));
                     } else {
                         // No color from this photo: supersede queued broadcasts like
                         // the other no-color exits, gated on this claim still current.
@@ -320,7 +348,12 @@ mod imp {
                     return;
                 }
                 // No decoded image at hand: a small decode, off the caller's thread.
+                // The app handle is captured at decode start so the claim at the
+                // end rechecks the *current* enabled setting under the tail (the
+                // old claim passed no state and never rechecked: a disable during
+                // the decode still broadcast the decoded color).
                 let path = path.to_path_buf();
+                let app = app.clone();
                 let spawned = std::thread::Builder::new()
                     .name("truongpaper-photo-accent".into())
                     .spawn(move || {
@@ -341,7 +374,7 @@ mod imp {
                         };
                         if let Some(rgb) = rgb {
                             if PHOTO_SEQ.load(Ordering::Acquire) == seq {
-                                apply_tracked(rgb, Some(seq), None);
+                                apply_tracked(rgb, Some(seq), Some(&app));
                             }
                         } else {
                             // No color from this photo: supersede queued broadcasts
@@ -378,8 +411,14 @@ mod imp {
             // recorded as the on-screen color. (Releasing the tail first let a thread
             // that had already passed its check broadcast over the disable.)
             let _tail = APPLY_TAIL.lock();
-            APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
-            *LAST.lock() = None;
+            // Gated on this refresh's captured photo sequence, like the other
+            // supersedes: a stale disabled refresh must not bump the apply
+            // sequence (killing a newer claim's in-flight broadcast) or clear
+            // `LAST` under a claim taken after the capture.
+            if PHOTO_SEQ.load(Ordering::Acquire) == seq {
+                APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
+                *LAST.lock() = None;
+            }
             return;
         }
         let Some(primary) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
@@ -397,7 +436,7 @@ mod imp {
             return;
         };
         if let ActiveRuntime::Photo { path: Some(path) } = &runtime.active {
-            photo_color_tracked(&state, path, None, seq);
+            photo_color_tracked(app, &state, path, None, seq);
             return;
         }
         let photo_seq = seq;
@@ -418,7 +457,7 @@ mod imp {
             // reads above are this refresh's, but a settings/runtime change landing
             // meanwhile is superseded via the tracked photo sequence at the tail.
             if enabled(&state) {
-                apply_tracked(rgb, Some(photo_seq), Some(&state));
+                apply_tracked(rgb, Some(photo_seq), Some(app));
             } else {
                 supersede_queued_broadcasts_gated(Some(seq));
             }

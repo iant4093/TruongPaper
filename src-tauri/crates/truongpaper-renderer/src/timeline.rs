@@ -334,6 +334,15 @@ impl Timeline {
             0.0
         };
         s.offset = s.frozen;
+        // Invalidate any stale wall-clock frame from an earlier TimeOfDay
+        // sample: a `pause()` after `set_frame` + `play()` with no sample in
+        // between must freeze at the set frame, not jump back to the frame
+        // the wall clock last showed before the jump.
+        s.last_wall_frame = if frame.is_finite() {
+            frame.max(0.0)
+        } else {
+            f32::NAN
+        };
         self.play_state.set(s);
     }
 

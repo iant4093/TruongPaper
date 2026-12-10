@@ -536,6 +536,13 @@ mod platform {
                                     "display-power notification registration still \
                                      failing ({err}); retrying in {delay:?}"
                                 );
+                                // Reseed lock/remote/console like the session loop
+                                // above: transitions landing during this retry
+                                // window must not wait for the next registration
+                                // success to be picked up.
+                                seed_remote_state();
+                                seed_console_state();
+                                seed_locked_state();
                                 let deadline = std::time::Instant::now() + delay;
                                 let mut msg = MSG::default();
                                 while std::time::Instant::now() < deadline {

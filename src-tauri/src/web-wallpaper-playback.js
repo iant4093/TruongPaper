@@ -11,6 +11,10 @@
   const routedMedia = new WeakSet();
   const masterNodes = new Map();
   const suspendedContexts = new Set();
+  // Open shadow roots wired below, held strongly so `collectAnimations` can
+  // walk their animations (a WeakSet cannot be iterated). Bounded by the
+  // page's own shadow roots.
+  const wiredShadowRoots = new Set();
   let masterVolume = 0;
   let nextId = 0;
   let paused = false;
@@ -147,7 +151,11 @@
     if (typeof Ctor !== 'function') continue;
     try {
       const wrapped = function (...args) {
-        const ctx = new Ctor(...args);
+        // `new.target` forwarded: a subclass of the wrapped constructor gets
+        // instances with the subclass prototype (and its fields/methods), not
+        // plain `Ctor` instances with the subclass silently dropped.
+        if (!new.target) throw new TypeError("AudioContext constructor requires 'new'");
+        const ctx = Reflect.construct(Ctor, args, new.target);
         if (paused && ctx.state === 'running') {
           suspendedContexts.add(ctx);
           ctx.suspend().catch(() => {});
@@ -199,8 +207,24 @@
     pause.call(element);
   }
 
+  // `document.getAnimations()` excludes animations targeting shadow-tree
+  // content, so also walk every wired (open) shadow root's own animations.
+  // Closed roots are unreachable here (no script can hold them except through
+  // the `attachShadow` wrap below) — documented residual.
+  function collectAnimations() {
+    const all = new Set(document.getAnimations());
+    for (const root of wiredShadowRoots) {
+      try {
+        if (typeof root.getAnimations === 'function') {
+          for (const animation of root.getAnimations()) all.add(animation);
+        }
+      } catch {}
+    }
+    return [...all];
+  }
+
   function pauseAnimations() {
-    for (const animation of document.getAnimations()) {
+    for (const animation of collectAnimations()) {
       // The host's reveal must still finish when applying a paused wallpaper.
       if (animation.playState !== 'running' || animation.id === 'truongpaper-reveal') continue;
       try {
@@ -269,7 +293,6 @@
   // already exist (open roots only; a closed root no script can reach is unreachable
   // here too, except in the one case the page itself hands the root to `attachShadow`
   // through the wrap).
-  const wiredShadowRoots = new WeakSet();
   let shadowObserver = null;
   function wireShadowRoot(root) {
     if (!root || typeof root.addEventListener !== 'function' || wiredShadowRoots.has(root)) return;
@@ -318,7 +341,7 @@
     scanForShadowRoots(document.documentElement);
   }
   document.addEventListener('animationstart', () => {
-    if (rate !== 1) for (const a of document.getAnimations()) { if (a.id !== 'truongpaper-reveal') a.playbackRate = rate; }
+    if (rate !== 1) for (const a of collectAnimations()) { if (a.id !== 'truongpaper-reveal') a.playbackRate = rate; }
   }, true);
   // Wallpapers animate from the frame timestamp, performance.now(), Date.now() (GSAP, most
   // canvas effects) or timers: all of them run at `rate` and freeze while paused. `new
@@ -410,6 +433,10 @@
   function fireTimer(entry) {
     entry.handle = null;
     if (!pendingTimers.has(entry.id)) return;
+    // A native callback already queued when pause froze timers must not run its
+    // handler while paused (rAF has the same guard): leave the entry pending —
+    // thawTimers() re-arms it on resume with its page-clock due time intact.
+    if (paused) return;
     if (entry.intervalMs === null) {
       pendingTimers.delete(entry.id);
     } else {
@@ -471,7 +498,7 @@
       rate = next;
       document.querySelectorAll('video, audio').forEach(syncRate);
       for (const element of activeMedia) syncRate(element);
-      for (const a of document.getAnimations()) {
+      for (const a of collectAnimations()) {
         if (a.id !== 'truongpaper-reveal') a.playbackRate = rate;
       }
       // Pending native timers were armed with the old rate's remaining time: cancel and

@@ -23,7 +23,7 @@ use crate::desktop_host::{
 use crate::host::{ActiveRuntime, MonitorRuntime, WallpaperHost, WebviewKind};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -478,9 +478,18 @@ pub fn suspend_gate_open(not_before: Option<Instant>, now: Instant) -> bool {
     not_before.is_none_or(|t| now >= t)
 }
 
+/// Per-window outcome of the last queued suspend/resume closure: the closure runs
+/// later on the main thread, so its result cannot be read synchronously after
+/// dispatch — it records into this atomic and the bridge polls it each pass.
+const SUSPEND_PENDING: u8 = 0;
+const SUSPEND_OK: u8 = 1;
+const SUSPEND_FAILED: u8 = 2;
+
 /// Per window: sequence number of the last suspend / resume request (a late completion of an
-/// older request is ignored) and the earliest time the next suspend may be requested.
-type SuspendGate = (u64, Option<Instant>);
+/// older request is ignored), the earliest time the next suspend may be requested, the
+/// queued closure's outcome atomic, and whether that request was a suspend (`true`) or a
+/// resume (`false`).
+type SuspendGate = (u64, Option<Instant>, Arc<AtomicU8>, bool);
 static SUSPEND_GATE: LazyLock<Mutex<HashMap<String, SuspendGate>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -490,15 +499,51 @@ fn suspend_allowed(label: &str) -> bool {
     suspend_gate_open(gate.get(label).and_then(|g| g.1), Instant::now())
 }
 
-/// Registers a new request for `label` and returns its sequence number. A suspend closes the gate
-/// until its completion (or [`SUSPEND_RETRY`]); a resume opens it.
+/// Registers a new request for `label` and returns its sequence number and outcome
+/// atomic. A suspend closes the gate until its completion (or [`SUSPEND_RETRY`]); a
+/// resume opens it.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-fn next_suspend_seq(label: &str, suspend: bool) -> u64 {
+fn next_suspend_request(label: &str, suspend: bool) -> (u64, Arc<AtomicU8>) {
     let mut gate = SUSPEND_GATE.lock();
-    let entry = gate.entry(label.to_string()).or_insert((0, None));
+    let outcome = Arc::new(AtomicU8::new(SUSPEND_PENDING));
+    let entry = gate
+        .entry(label.to_string())
+        .or_insert_with(|| (0, None, Arc::new(AtomicU8::new(SUSPEND_PENDING)), false));
     entry.0 += 1;
     entry.1 = suspend.then(|| Instant::now() + SUSPEND_RETRY);
-    entry.0
+    entry.2 = Arc::clone(&outcome);
+    entry.3 = suspend;
+    (entry.0, outcome)
+}
+
+/// Polls every window's queued suspend/resume outcome and applies confirmed
+/// resumes to the recorded state (`os_suspended = false`): a resume closure only
+/// *records* its result into the outcome atomic, and this sync is what turns it
+/// into bridge state, one pass after the closure ran. A recorded failure leaves
+/// the state untouched and reports `true` ("dirty") so the next pass replans the
+/// retry (the gate still paces suspends). A started suspend (`OK` for a suspend
+/// request) is not applied here — its `TrySuspend` completion callback confirms
+/// the suspended state as before.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn sync_suspend_outcomes() -> bool {
+    let snapshot: Vec<(String, Arc<AtomicU8>, bool)> = SUSPEND_GATE
+        .lock()
+        .iter()
+        .map(|(label, (_, _, outcome, suspend))| (label.clone(), Arc::clone(outcome), *suspend))
+        .collect();
+    let mut dirty = false;
+    for (label, outcome, suspend) in snapshot {
+        match outcome.load(Ordering::Acquire) {
+            SUSPEND_OK if !suspend => {
+                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                    w.os_suspended = false;
+                }
+            }
+            SUSPEND_FAILED => dirty = true,
+            _ => {}
+        }
+    }
+    dirty
 }
 
 /// Whether `seq` is still the newest request for `label`.
@@ -513,31 +558,43 @@ fn is_latest_suspend(label: &str, seq: u64) -> bool {
 /// `TrySuspend` completion cannot overwrite the state of a newer resume. The completion callback
 /// records `os_suspended`. Other platforms: no-op (the JS pause is all that is applied there).
 #[cfg(target_os = "windows")]
-fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) -> bool {
+fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows::core::Interface;
 
-    // Synchronous outcome reported back to the bridge: a failed first suspend
-    // (core/cast/`TrySuspend` error, or a failed `Resume`) must dirty the next
-    // pass for a retry instead of being swallowed with `os_suspended` left to
-    // a completion callback that never fires. A started suspend reports `true`
-    // here; its completion callback records the confirmed state.
-    let started_ok = Arc::new(AtomicBool::new(false));
-    let started_flag = started_ok.clone();
+    // `with_webview` queues the closure on the main thread: its outcome cannot be
+    // read back synchronously (the old `started_ok` read a flag the queued closure
+    // had not set yet, so every call reported failure). The closure records its
+    // result into the gate's outcome atomic instead, wakes the bridge, and the
+    // bridge's per-pass sync (`sync_suspend_outcomes`) derives the recorded state
+    // from it; this function therefore returns nothing.
     let Some(window) = app.get_webview_window(label) else {
-        return false;
+        return;
     };
-    let seq = next_suspend_seq(label, suspend);
+    let (seq, gate_outcome) = next_suspend_request(label, suspend);
+    let outcome_flag = Arc::clone(&gate_outcome);
     let name = label.to_string();
     let result = window.with_webview(move |webview| unsafe {
+        let record = |ok: bool| {
+            if is_latest_suspend(&name, seq) {
+                gate_outcome.store(
+                    if ok { SUSPEND_OK } else { SUSPEND_FAILED },
+                    Ordering::Release,
+                );
+            }
+        };
         let controller = webview.controller();
         let Ok(core) = controller.CoreWebView2() else {
             tracing::debug!("webview {name}: CoreWebView2 unavailable (suspend={suspend})");
+            record(false);
+            wake_bridge();
             return;
         };
         let Ok(core3) = core.cast::<ICoreWebView2_3>() else {
             tracing::debug!("webview {name}: ICoreWebView2_3 unavailable (suspend={suspend})");
+            record(false);
+            wake_bridge();
             return;
         };
         if suspend {
@@ -565,26 +622,30 @@ fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) -> bool {
             tracing::debug!(
                 "webview {name}: SetIsVisible(false)={hidden:?} TrySuspend={started:?}"
             );
-            started_flag.store(started.is_ok(), Ordering::Release);
+            record(started.is_ok());
+            if started.is_err() {
+                wake_bridge();
+            }
         } else {
             let resumed = core3.Resume();
             let shown = controller.SetIsVisible(true);
             tracing::debug!("webview {name}: Resume={resumed:?} SetIsVisible(true)={shown:?}");
-            started_flag.store(resumed.is_ok() && shown.is_ok(), Ordering::Release);
+            let ok = resumed.is_ok() && shown.is_ok();
+            record(ok);
+            // Wake either way: success must reach the bridge's outcome sync (it
+            // clears the recorded suspended state), failure must replan the retry.
+            wake_bridge();
         }
     });
     if let Err(err) = result {
         tracing::debug!("webview suspend on {label} failed: {err}");
+        outcome_flag.store(SUSPEND_FAILED, Ordering::Release);
         wake_bridge();
-        return false;
     }
-    started_ok.load(Ordering::Acquire)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn set_os_suspended(_app: &AppHandle, _label: &str, _suspend: bool) -> bool {
-    true
-}
+fn set_os_suspended(_app: &AppHandle, _label: &str, _suspend: bool) {}
 
 // ---------------------------------------------------------------------------------------------
 // Window registry
@@ -796,7 +857,11 @@ pub async fn show(
             wake_bridge();
             if let Some(window) = app.get_webview_window(&label) {
                 if let Err(err) = window.navigate(url.clone()) {
+                    // No reload is coming to recover this window: surface the
+                    // failure to the caller (the window stays visibly not-loaded
+                    // above) instead of reporting a successful show.
                     tracing::warn!("returning {label} to its wallpaper page: {err}");
+                    return Err(format!("could not reload wallpaper window {label}: {err}"));
                 }
             }
             return Ok(());
@@ -893,7 +958,6 @@ pub async fn show(
                 }
                 return;
             }
-            page_loaded.store(true, Ordering::Release);
             // Hand the page its host token before anything wakes the bridge: bridge scripts
             // are token-gated and would be ignored until the token lands. A token eval
             // that still fails after one retry surfaces as not-loaded (the bridge must
@@ -982,6 +1046,24 @@ pub async fn show(
                     tracing::warn!("returning {} to its wallpaper page: {err}", window.label());
                 }
                 return;
+            }
+            // Ready means token *and* load scripts delivered: only now may the
+            // non-macOS gate in `show` (and anything reading this flag) treat the
+            // page as loaded. Setting it at load-finish, before the token/scripts
+            // below, passed that gate for a page that then failed both.
+            page_loaded.store(true, Ordering::Release);
+            // A recovered load of an already-registered window (the reuse and
+            // token/scripts failure paths above navigate home and land here):
+            // announce it, since the `show` that dispatched the recovery returned
+            // without emitting (or is the original build, which emits itself for
+            // a first load — no registry entry exists yet then, so no duplicate).
+            if let Some((monitor_id, wallpaper_id)) = WINDOWS
+                .lock()
+                .iter()
+                .find(|(_, w)| w.label == load_label)
+                .map(|(id, w)| (id.clone(), w.wallpaper_id.clone()))
+            {
+                emit_loaded(window.app_handle(), &monitor_id, Some(wallpaper_id));
             }
             #[cfg(target_os = "macos")]
             if kind == WebviewKind::Web {
@@ -1193,30 +1275,40 @@ fn attach_to_desktop(
     window: tauri::WebviewWindow,
     _physical: (i32, i32, u32, u32),
 ) -> bool {
-    let attached = Arc::new(AtomicBool::new(false));
-    let attached_flag = attached.clone();
+    // `run_on_main_thread` queues the closure: reading a flag right after dispatch
+    // would always see the pre-closure value. The closure reports its result over
+    // a channel and this waits (bounded) for it instead.
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
     let dispatched = app.run_on_main_thread(move || {
-        let Some(mtm) = objc2::MainThreadMarker::new() else {
-            return;
-        };
-        match window.ns_window() {
-            Ok(ptr) if !ptr.is_null() => {
-                // SAFETY: Tauri returns the live NSWindow of this webview window; we are on the
-                // main thread and only borrow it for the duration of the call.
-                let ns_window: &objc2_app_kit::NSWindow =
-                    unsafe { &*(ptr as *const objc2_app_kit::NSWindow) };
-                truongpaper_platform::mac_desktop::attach_window_to_desktop(mtm, ns_window);
-                attached_flag.store(true, Ordering::Release);
+        let result = (|| {
+            let mtm = objc2::MainThreadMarker::new()?;
+            match window.ns_window() {
+                Ok(ptr) if !ptr.is_null() => {
+                    // SAFETY: Tauri returns the live NSWindow of this webview window; we are on the
+                    // main thread and only borrow it for the duration of the call.
+                    let ns_window: &objc2_app_kit::NSWindow =
+                        unsafe { &*(ptr as *const objc2_app_kit::NSWindow) };
+                    truongpaper_platform::mac_desktop::attach_window_to_desktop(mtm, ns_window);
+                    Some(true)
+                }
+                Ok(_) => {
+                    tracing::warn!("wallpaper window has no NSWindow");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!("wallpaper window NSWindow: {err}");
+                    None
+                }
             }
-            Ok(_) => tracing::warn!("wallpaper window has no NSWindow"),
-            Err(err) => tracing::warn!("wallpaper window NSWindow: {err}"),
-        }
+        })()
+        .unwrap_or(false);
+        let _ = tx.send(result);
     });
     if let Err(err) = dispatched {
         tracing::warn!("could not attach the wallpaper window: {err}");
         return false;
     }
-    attached.load(Ordering::Acquire)
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
 }
 
 #[cfg(target_os = "windows")]
@@ -1226,41 +1318,39 @@ fn attach_to_desktop(
     physical: (i32, i32, u32, u32),
 ) -> bool {
     let (x, y, w, h) = physical;
-    let attached = Arc::new(AtomicBool::new(false));
-    let attached_flag = attached.clone();
+    // Same queued-closure discipline as the macOS twin: wait (bounded) on the
+    // channel the closure reports through instead of reading a flag it has not
+    // had a chance to set.
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
     let dispatched = app.run_on_main_thread(move || {
-        let Ok(tauri_hwnd) = window.hwnd() else {
-            tracing::warn!("wallpaper window has no HWND");
-            return;
-        };
-        let hwnd = windows::Win32::Foundation::HWND(tauri_hwnd.0);
-        let rect = windows::Win32::Foundation::RECT {
-            left: x,
-            top: y,
-            right: x + w as i32,
-            bottom: y + h as i32,
-        };
-        // SAFETY: `hwnd` belongs to this process; desktop handles are freshly queried.
-        unsafe {
-            match truongpaper_platform::win_desktop::setup_desktop_layer() {
-                Some(desktop) => {
-                    if truongpaper_platform::win_desktop::attach_hwnd_to_desktop(
-                        hwnd, &desktop, rect,
-                    ) {
-                        attached_flag.store(true, Ordering::Release);
-                    } else {
-                        tracing::warn!("attaching the wallpaper window to the desktop failed");
-                    }
+        let result = (|| {
+            let tauri_hwnd = window.hwnd().ok()?;
+            let hwnd = windows::Win32::Foundation::HWND(tauri_hwnd.0);
+            let rect = windows::Win32::Foundation::RECT {
+                left: x,
+                top: y,
+                right: x + w as i32,
+                bottom: y + h as i32,
+            };
+            // SAFETY: `hwnd` belongs to this process; desktop handles are freshly queried.
+            unsafe {
+                let desktop = truongpaper_platform::win_desktop::setup_desktop_layer()?;
+                if truongpaper_platform::win_desktop::attach_hwnd_to_desktop(hwnd, &desktop, rect) {
+                    Some(true)
+                } else {
+                    tracing::warn!("attaching the wallpaper window to the desktop failed");
+                    None
                 }
-                None => tracing::warn!("Progman/WorkerW not found for the wallpaper window"),
             }
-        }
+        })()
+        .unwrap_or(false);
+        let _ = tx.send(result);
     });
     if let Err(err) = dispatched {
         tracing::warn!("could not attach the wallpaper window: {err}");
         return false;
     }
-    attached.load(Ordering::Acquire)
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1660,7 +1750,12 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 .collect();
             let playing = |id: &str| !suspended && host.monitor_should_render(id);
             // 3a. Wake pages that are no longer covered / hidden before the JS pause state goes
-            // out, then suspend the covered ones after it.
+            // out, then suspend the covered ones after it. First fold in the queued
+            // suspend/resume closures' recorded outcomes (a confirmed resume clears
+            // `os_suspended` here); a recorded failure dirties this pass for a retry.
+            if sync_suspend_outcomes() {
+                dispatch_dirty = true;
+            }
             let suspend_plan: Vec<(String, bool)> = {
                 // Snapshot under `WINDOWS`, then query the host *after* dropping it:
                 // holding `WINDOWS` while taking the host's monitors lock inverts the
@@ -1684,10 +1779,13 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             };
             let mut resumed_labels: Vec<String> = Vec::new();
             for (label, suspend) in suspend_plan.iter().filter(|(_, s)| !*s) {
-                if set_os_suspended(&app, label, *suspend) {
+                set_os_suspended(&app, label, *suspend);
+                // On Windows the queued closure records into the gate outcome and
+                // the sync at the top of the next pass clears the recorded state
+                // (a failed resume leaves it set so the plan retries); only the
+                // synchronous non-Windows stub records here.
+                if !cfg!(target_os = "windows") {
                     resumed_labels.push(label.clone());
-                } else {
-                    dispatch_dirty = true;
                 }
             }
             for (label, js, paused) in plan_pause_updates(&states, playing) {
@@ -1722,22 +1820,22 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     dispatch_dirty = true;
                     continue;
                 }
-                let suspended_ok = set_os_suspended(&app, label, *suspend);
-                if !suspended_ok {
-                    // First suspend failed synchronously (no completion callback
-                    // will record it): dirty the next pass so the retry runs
-                    // (the gate above still paces it).
-                    dispatch_dirty = true;
-                }
-                if suspended_ok && !cfg!(target_os = "windows") {
+                set_os_suspended(&app, label, *suspend);
+                // A failed start is recorded into the gate outcome by the queued
+                // closure, whose failure wakes the bridge and whose sync above
+                // dirties the retry pass (the gate still paces it). On Windows a
+                // successful start is confirmed by the completion callback; the
+                // non-Windows stub has neither, so record it here.
+                if !cfg!(target_os = "windows") {
                     if let Some(w) = WINDOWS.lock().values_mut().find(|w| &w.label == label) {
                         w.os_suspended = true;
                     }
                 }
             }
-            // A resume is recorded at once — but only on success (a failed resume
-            // keeps `os_suspended` set so the plan retries it); a suspend is
-            // recorded by its completion callback.
+            // A resume is recorded at once on non-Windows (above); on Windows the
+            // outcome sync records it (a failed resume keeps `os_suspended` set so
+            // the plan retries it); a suspend is recorded by its completion
+            // callback.
             for label in &resumed_labels {
                 if let Some(w) = WINDOWS.lock().values_mut().find(|w| &w.label == label) {
                     w.os_suspended = false;
@@ -1815,12 +1913,14 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 })
                 .collect();
             for label in plan_reassert(&windows) {
-                if set_os_suspended(&app, &label, false) {
+                set_os_suspended(&app, &label, false);
+                // Recorded through the gate outcome sync on Windows (a confirmed
+                // resume clears the state; a failure leaves it for the next
+                // reassert and dirties a retry pass) and directly elsewhere.
+                if !cfg!(target_os = "windows") {
                     if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
                         w.os_suspended = false;
                     }
-                } else {
-                    dispatch_dirty = true;
                 }
             }
         }
@@ -2334,10 +2434,10 @@ mod tests {
     #[test]
     fn suspend_requests_are_sequenced_and_retried_after_a_delay() {
         let label = "seq-test-window";
-        let first = next_suspend_seq(label, true);
+        let (first, _) = next_suspend_request(label, true);
         assert!(is_latest_suspend(label, first));
         assert!(!suspend_allowed(label), "a pending suspend closes the gate");
-        let resume = next_suspend_seq(label, false);
+        let (resume, _) = next_suspend_request(label, false);
         assert!(
             !is_latest_suspend(label, first),
             "a late completion is ignored"

@@ -193,8 +193,9 @@ function conditionNumber(value: ConditionValue): number {
 
 type ConditionToken =
   | { kind: 'op'; op: string }
-  | { kind: 'not' | 'and' | 'or' | 'lparen' | 'rparen' }
+  | { kind: 'not' | 'and' | 'or' | 'lparen' | 'rparen' | 'question' | 'colon' }
   | { kind: 'prop'; name: string }
+  | { kind: 'member'; member: 'length' | 'startsWith' | 'endsWith' | 'includes' }
   | { kind: 'value'; value: ConditionValue };
 
 /** Tokenization is memoized per condition string: the same conditions are
@@ -230,6 +231,8 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     if (ch === '!') { tokens.push({ kind: 'not' }); i += 1; continue; }
     if (ch === '(') { tokens.push({ kind: 'lparen' }); i += 1; continue; }
     if (ch === ')') { tokens.push({ kind: 'rparen' }); i += 1; continue; }
+    if (ch === '?') { tokens.push({ kind: 'question' }); i += 1; continue; }
+    if (ch === ':') { tokens.push({ kind: 'colon' }); i += 1; continue; }
     if (ch === '"' || ch === "'") {
       let j = i + 1;
       let text = '';
@@ -247,6 +250,17 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     // exponent form must end at a non-identifier character to count as a number.
     const num = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])/.exec(condition.slice(i));
     if (num) { tokens.push({ kind: 'value', value: Number(num[0]) }); i += num[0].length; continue; }
+    // Documented WE text members: `.value.length`, `.value.startsWith(..)`,
+    // `.endsWith(..)`, `.includes(..)` — the `.value` is consumed by the
+    // word branch below, the member arrives here on the next iteration.
+    if (ch === '.') {
+      const member = /^\.(length|startsWith|endsWith|includes)(?![A-Za-z0-9_])/.exec(condition.slice(i));
+      if (member) {
+        tokens.push({ kind: 'member', member: member[1] as 'length' | 'startsWith' | 'endsWith' | 'includes' });
+        i += member[0].length;
+        continue;
+      }
+    }
     const word = /^(?:[A-Za-z_][A-Za-z0-9_]*|\d+[A-Za-z_][A-Za-z0-9_]*)(?:\.value)?/.exec(condition.slice(i));
     if (word) {
       const raw = word[0];
@@ -289,6 +303,31 @@ export function evaluatePropertyCondition(
   // operand, not to a following comparison: `!a.value > 0` is `(!a.value) > 0`), a
   // parenthesized operand `(a.value)`, or a parenthesized boolean expression used as
   // an operand (e.g. the right side of a chained comparison: `a == (b > 0)`).
+  // Postfix text members (WE syntax): `.length` and the string methods
+  // startsWith/endsWith/includes with a single operand argument, applied
+  // to whatever operand precedes them (prop, literal, or parenthesized).
+  const applyMembers = (base: ConditionValue, depth: number): ConditionValue | typeof PARSE_FAILURE => {
+    let value: ConditionValue = base;
+    while (peek()?.kind === 'member') {
+      const member = (peek() as { member: 'length' | 'startsWith' | 'endsWith' | 'includes' }).member;
+      pos += 1;
+      if (member === 'length') {
+        value = value === undefined || value === null ? 0 : String(value).length;
+        continue;
+      }
+      if (peek()?.kind !== 'lparen') return PARSE_FAILURE;
+      pos += 1;
+      const arg = parseOperand(depth + 1);
+      if (arg === PARSE_FAILURE || peek()?.kind !== 'rparen') return PARSE_FAILURE;
+      pos += 1;
+      const haystack = value === undefined || value === null ? '' : String(value);
+      const needle = arg === undefined || arg === null ? '' : String(arg);
+      value = member === 'startsWith' ? haystack.startsWith(needle)
+        : member === 'endsWith' ? haystack.endsWith(needle)
+          : haystack.includes(needle);
+    }
+    return value;
+  };
   const parseOperand = (depth = 0): ConditionValue | typeof PARSE_FAILURE => {
     if (depth > MAX_DEPTH || ++steps > MAX_STEPS) return PARSE_FAILURE;
     const tok = peek();
@@ -302,21 +341,26 @@ export function evaluatePropertyCondition(
       const saved = pos;
       pos += 1;
       const grouped = parseOperand(depth + 1);
-      if (grouped !== PARSE_FAILURE && peek()?.kind === 'rparen') { pos += 1; return grouped; }
+      if (grouped !== PARSE_FAILURE && peek()?.kind === 'rparen') { pos += 1; return applyMembers(grouped, depth); }
       pos = saved + 1;
-      const inner = parseOr(depth + 1);
+      const inner = parseConditional(depth + 1);
       if (inner === PARSE_FAILURE || peek()?.kind !== 'rparen') return PARSE_FAILURE;
       pos += 1;
-      return inner;
+      return applyMembers(inner, depth);
     }
     // A prop value passes through as-is: undefined stays missing, and a
-    // runtime null stays null — neither is a parse failure.
-    if (tok.kind === 'prop') { pos += 1; return currentValues[tok.name]; }
+    // runtime null stays null — neither is a parse failure. Own-property
+    // lookup only: inherited Object.prototype members (constructor,
+    // toString, __proto__) are missing values, not inherited functions.
+    if (tok.kind === 'prop') {
+      pos += 1;
+      return applyMembers(Object.hasOwn(currentValues, tok.name) ? currentValues[tok.name] : undefined, depth);
+    }
     if (tok.kind !== 'value') return PARSE_FAILURE;
     pos += 1;
-    return tok.value;
+    return applyMembers(tok.value, depth);
   };
-  const parsePrimary = (depth = 0): boolean | typeof PARSE_FAILURE => {
+  const parsePrimaryInternal = (depth = 0, asValue = false): ConditionValue | typeof PARSE_FAILURE => {
     const first = parseOperand(depth);
     if (first === PARSE_FAILURE) return PARSE_FAILURE;
     // Chained comparisons associate left: a < b < c is ((a < b) < c), with the
@@ -338,8 +382,11 @@ export function evaluatePropertyCondition(
       }
       compared = true;
     }
-    return compared ? (lhs as boolean) : conditionTruthy(lhs);
+    // Boolean contexts booleanize a bare operand; ternary branches keep
+    // the operand value itself (so `(a ? n.value : 0) == 3` compares 3).
+    return compared ? lhs : (asValue ? lhs : conditionTruthy(lhs));
   };
+  const parsePrimary = (depth = 0): boolean | typeof PARSE_FAILURE => parsePrimaryInternal(depth) as boolean;
   const parseUnary = (depth = 0): boolean | typeof PARSE_FAILURE => parsePrimary(depth);
   const parseAnd = (depth = 0): boolean | typeof PARSE_FAILURE => {
     let result = parseUnary(depth);
@@ -363,10 +410,63 @@ export function evaluatePropertyCondition(
     }
     return result;
   };
-  try {
-    const result = parseOr();
-    if (result === PARSE_FAILURE || pos !== tokens.length) return true;
+  // Value-mode logical chains for ternary branches: &&/|| select operands
+  // (JS-style) instead of booleanizing, comparisons still yield booleans.
+  const parseAndValue = (depth = 0): ConditionValue | typeof PARSE_FAILURE => {
+    let result = parsePrimaryInternal(depth, true);
+    if (result === PARSE_FAILURE) return PARSE_FAILURE;
+    while (peek()?.kind === 'and') {
+      pos += 1;
+      const rhs = parsePrimaryInternal(depth, true);
+      if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
+      result = conditionTruthy(result) ? rhs : result;
+    }
     return result;
+  };
+  const parseOrValue = (depth = 0): ConditionValue | typeof PARSE_FAILURE => {
+    let result = parseAndValue(depth);
+    if (result === PARSE_FAILURE) return PARSE_FAILURE;
+    while (peek()?.kind === 'or') {
+      pos += 1;
+      const rhs = parseAndValue(depth);
+      if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
+      result = conditionTruthy(result) ? result : rhs;
+    }
+    return result;
+  };
+  const parseConditionalValue = (depth = 0): ConditionValue | typeof PARSE_FAILURE => {
+    if (depth > MAX_DEPTH || ++steps > MAX_STEPS) return PARSE_FAILURE;
+    const cond = parseOrValue(depth);
+    if (cond === PARSE_FAILURE) return PARSE_FAILURE;
+    if (peek()?.kind !== 'question') return cond;
+    pos += 1;
+    const consequent = parseConditionalValue(depth + 1);
+    if (consequent === PARSE_FAILURE || peek()?.kind !== 'colon') return PARSE_FAILURE;
+    pos += 1;
+    const alternate = parseConditionalValue(depth + 1);
+    if (alternate === PARSE_FAILURE) return PARSE_FAILURE;
+    return conditionTruthy(cond) ? consequent : alternate;
+  };
+  // Ternary `cond ? a : b` (documented WE syntax): loosest binding, right
+  // associative; the condition is a boolean expression, the branches are
+  // value expressions (so `(a ? b : c) == x` compares the chosen value).
+  const parseConditional = (depth = 0): ConditionValue | typeof PARSE_FAILURE => {
+    if (depth > MAX_DEPTH || ++steps > MAX_STEPS) return PARSE_FAILURE;
+    const cond = parseOr(depth);
+    if (cond === PARSE_FAILURE) return PARSE_FAILURE;
+    if (peek()?.kind !== 'question') return cond;
+    pos += 1;
+    const consequent = parseConditionalValue(depth + 1);
+    if (consequent === PARSE_FAILURE || peek()?.kind !== 'colon') return PARSE_FAILURE;
+    pos += 1;
+    const alternate = parseConditionalValue(depth + 1);
+    if (alternate === PARSE_FAILURE) return PARSE_FAILURE;
+    return cond ? consequent : alternate;
+  };
+  try {
+    const result = parseConditional();
+    if (result === PARSE_FAILURE || pos !== tokens.length) return true;
+    return conditionTruthy(result);
   } catch {
     return true;
   }
@@ -435,7 +535,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
       // A stored null evaluates to null here while the controls below show
       // the default via `??`: substitute the default for null too, so the
       // visibility conditions judge the value the user actually sees.
-      if ((out[prop.key] === undefined || (out[prop.key] as unknown) === null) && prop.value !== undefined) {
+      // Own-property check: an inherited Object.prototype member under the
+      // prop key must not pose as a stored value and block the default.
+      if ((!Object.hasOwn(out, prop.key) || out[prop.key] === undefined || (out[prop.key] as unknown) === null) && prop.value !== undefined) {
         out[prop.key] = prop.value;
       }
     }
@@ -538,7 +640,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           if (!isVisible) return null;
 
           const label = resolveLocalizedText(prop.text, project) || prop.key;
-          const currentVal = values[prop.key] ?? prop.value;
+          const currentVal = (Object.hasOwn(values, prop.key) ? values[prop.key] : undefined) ?? prop.value;
 
           if (prop.type === 'group') {
             return (
@@ -605,7 +707,9 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           }
 
           if (prop.type === 'combo') {
-            const comboOptions = (prop.options ?? []).filter((option) => option && option.value !== undefined && option.value !== null);
+            // Malformed project.json can put anything in `options`: a
+            // non-array degrades to no options instead of throwing on .filter.
+            const comboOptions = (Array.isArray(prop.options) ? prop.options : []).filter((option) => option && typeof option === 'object' && option.value !== undefined && option.value !== null);
             return (
               <div key={prop.key} className="property-field">
                 <span>{label}</span>

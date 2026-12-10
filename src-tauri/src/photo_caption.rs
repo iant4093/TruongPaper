@@ -176,6 +176,18 @@ pub fn store_album_titles<'a>(
 /// database lock); the file is read here, outside it. Without a known title the album name is
 /// made from the slug.
 pub fn caption_for(album_slug: &str, known_title: Option<String>, file: &Path) -> PhotoCaption {
+    caption_for_in(album_slug, known_title, file, None)
+}
+
+/// [`caption_for`] with the caller-provided cache root: when `photos_root` is
+/// given, the EXIF read is confined to direct children of that root (see
+/// [`read_exif_line_in`]); the album text is unaffected either way.
+pub fn caption_for_in(
+    album_slug: &str,
+    known_title: Option<String>,
+    file: &Path,
+    photos_root: Option<&Path>,
+) -> PhotoCaption {
     // A whitespace-only slug or known title is not a title: trim both, fall back from a
     // blank known title to the slug-derived one, and drop an empty result entirely.
     let slug = album_slug.trim();
@@ -188,7 +200,7 @@ pub fn caption_for(album_slug: &str, known_title: Option<String>, file: &Path) -
     PhotoCaption {
         album_slug: slug.to_string(),
         album,
-        exif: read_exif_line(file),
+        exif: read_exif_line_in(file, photos_root),
     }
 }
 
@@ -311,20 +323,74 @@ fn trim_decimal(v: f64) -> String {
 
 /// The caption line for a photo file, or `None` without EXIF.
 pub fn read_exif_line(path: &Path) -> Option<String> {
+    read_exif_line_in(path, None)
+}
+
+/// [`read_exif_line`] confined to a caller-provided cache root (`<app_data>/
+/// wallpapers/photos`, see [`crate::data_dir::photos_root`]): with a root, only
+/// direct children of that exact root are opened; without one, the root pinned
+/// at first use ([`pin_photos_root`]) applies, and only before any pinning does
+/// the legacy `wallpapers/photos` layout confinement below stand in.
+pub fn read_exif_line_in(path: &Path, photos_root: Option<&Path>) -> Option<String> {
     // Confine to the photo cache layout first (callers only pass cached photos under
     // `<app_data>/wallpapers/photos/…`): a path outside it is never opened. The open
     // itself is no-follow + non-blocking, and the *opened* file is fstat-checked — a
     // path check followed by an open-by-path races a swap (a FIFO/device swapped in
     // after `is_file` would block the open forever; the non-blocking open cannot wedge
     // us, and the fd metadata check rejects anything that is not a regular file).
-    let confined = confined_cache_path(path)?;
+    let confined = match photos_root {
+        Some(root) => confined_cache_path_in(path, root)?,
+        None => match PINNED_PHOTOS_ROOT.get() {
+            Some(root) => confined_cache_path_in(path, root)?,
+            None => confined_cache_path(path)?,
+        },
+    };
     let file = open_nonblocking(&confined)?;
-    if !file.metadata().ok()?.is_file() {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    // A hard link planted inside the cache root passes the path confinement
+    // (it *is* the confined path) while naming a file outside it: refuse
+    // multi-link files, on the opened fd's own metadata/handle.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    if !crate::photo_preview::windows_link_count(&file).is_some_and(|links| links <= 1) {
         return None;
     }
     let mut head = Vec::new();
     file.take(256 * 1024).read_to_end(&mut head).ok()?;
     parse_jpeg_exif(&head).and_then(|s| s.line())
+}
+
+/// The app-data photos root pinned at first use (by the preview server and the
+/// desktop renderer, which know the real app-data dir): EXIF reads confine to
+/// it instead of any directory merely *named* `wallpapers/photos`. First pin
+/// wins; later pins (the same root in practice) are ignored.
+static PINNED_PHOTOS_ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Pins the photos cache root for [`read_exif_line`]'s confinement. Canonicalized
+/// when the directory exists; a not-yet-created root is stored as given (the
+/// per-read confinement canonicalizes both sides again).
+pub fn pin_photos_root(root: &Path) {
+    let pinned = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let _ = PINNED_PHOTOS_ROOT.set(pinned);
+}
+
+/// The canonical form of `path` when it is a direct child of the given cache
+/// `root` (canonicalized here, so a caller passing the un-resolved
+/// `<app_data>/wallpapers/photos` still confines against the real directory),
+/// else `None`.
+fn confined_cache_path_in(path: &Path, root: &Path) -> Option<std::path::PathBuf> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    (canon.parent() == Some(root.as_path())).then_some(canon)
 }
 
 /// The canonical form of `path` when it is a direct child of a `wallpapers/photos/`

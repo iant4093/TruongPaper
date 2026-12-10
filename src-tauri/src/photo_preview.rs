@@ -40,9 +40,13 @@ pub async fn serve(
     let Some(row) = row.filter(|photo| photo.file_present) else {
         return empty_response(StatusCode::NOT_FOUND);
     };
-    let root = state.app_data_dir.join("wallpapers").join("photos");
+    let root = crate::data_dir::photos_root(&state.app_data_dir);
+    // Pin the cache root identity for the EXIF confinement too (first use wins):
+    // `photo_caption` reads photo files outside this server and must confine to
+    // the same root instead of any `wallpapers/photos` suffix anywhere.
+    crate::photo_caption::pin_photos_root(&root);
     let source = state.app_data_dir.join(row.file_path);
-    match load_preview(root, source).await {
+    match load_preview(root, state.app_data_dir.clone(), source).await {
         Ok(loaded) => {
             // `no-cache` + ETag (the `wallpaper_preview` pattern): the fingerprint changes
             // with the source, so the client revalidates instead of trusting a stale
@@ -183,6 +187,8 @@ fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
     const FILE_SHARE_DELETE: u32 = 0x0000_0004;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // Required for directory handles; harmless for files (round-7 commands fix).
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 
     let wide: Vec<u16> = path
         .as_os_str()
@@ -208,7 +214,7 @@ fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null_mut(),
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             std::ptr::null_mut(),
         );
         if handle.is_null() || handle as isize == -1 {
@@ -401,14 +407,21 @@ fn windows_file_info(handle: *mut std::ffi::c_void) -> Option<(u64, u32)> {
         return None;
     }
     let file_index = ((u64::from(info.n_file_index_high)) << 32) | u64::from(info.n_file_index_low);
-    let id =
-        file_index ^ u64::from(info.dw_volume_serial_number).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // Mix the creation FILETIME in: a deleted file's index can be reused by a
+    // same-size/same-mtime replacement, but its creation time cannot match the
+    // predecessor's, so the identity separates them. (An in-place same-length
+    // edit keeps file id, index and creation time — that case is handled by
+    // never trusting the hash cache without a ctime, see `content_hash`.)
+    let creation = (u64::from(info.ft_creation_time.0)) << 32 | u64::from(info.ft_creation_time.1);
+    let id = file_index
+        ^ u64::from(info.dw_volume_serial_number).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ creation.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     Some((id, info.n_number_of_links))
 }
 
 /// Hard-link count of an opened Windows file (`None` where unavailable).
 #[cfg(windows)]
-fn windows_link_count(file: &std::fs::File) -> Option<u32> {
+pub(crate) fn windows_link_count(file: &std::fs::File) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
     windows_file_info(file.as_raw_handle() as *mut std::ffi::c_void).map(|(_, n)| n)
 }
@@ -453,11 +466,21 @@ fn tokio_file_identity(file: &tokio::fs::File, metadata: &std::fs::Metadata) -> 
     }
 }
 
+/// Hard-link count of an opened Windows tokio file (`None` where unavailable).
+#[cfg(windows)]
+fn tokio_windows_link_count(file: &tokio::fs::File) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    windows_file_info(file.as_raw_handle() as *mut std::ffi::c_void).map(|(_, n)| n)
+}
+
 /// `true` for a file with more than one hard link: a planted hard link inside
 /// the cache root passes the `starts_with` confinement (it *is* the path) while
-/// naming a file outside it, so multi-link sources are refused on Unix (Windows
-/// checks the handle link count on the sync generation path; the async path
-/// there has no stable link-count surface — residual).
+/// naming a file outside it, so multi-link sources are refused. This helper is
+/// the Unix (`nlink`) surface; Windows has no stable metadata link count, so
+/// its call sites additionally query the opened handle
+/// (`windows_link_count` / `tokio_windows_link_count`) and fail closed when the
+/// count is unavailable — on the async fingerprint, cached-serve and sync
+/// generation paths alike.
 fn has_multiple_links(metadata: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
@@ -535,15 +558,23 @@ async fn content_hash(
     let pre = file.metadata().await?;
     let inode = tokio_file_identity(file, &pre);
     let ctime = file_ctime_nanos(&pre);
-    if let Some(&(_, _, _, _, hash)) = HASH_CACHE.lock().get(path).filter(
-        |&&(cached_len, cached_nanos, cached_ctime, cached_inode, _)| {
-            cached_len == len
-                && cached_nanos == nanos
-                && cached_ctime == ctime
-                && cached_inode == inode
-        },
-    ) {
-        return Ok(hash);
+    // The cache is only trusted with a ctime: on Windows `ctime` is always 0, and
+    // (path, size, mtime, file-id) cannot distinguish an in-place same-length
+    // edit whose mtime was reset to the cached value — the file identity and
+    // creation time are unchanged too. Rehashing is the sound option there; the
+    // fingerprint then changes with the bytes. (Keying on the handle's creation
+    // time instead would still miss the in-place edit.)
+    if ctime != 0 {
+        if let Some(&(_, _, _, _, hash)) = HASH_CACHE.lock().get(path).filter(
+            |&&(cached_len, cached_nanos, cached_ctime, cached_inode, _)| {
+                cached_len == len
+                    && cached_nanos == nanos
+                    && cached_ctime == ctime
+                    && cached_inode == inode
+            },
+        ) {
+            return Ok(hash);
+        }
     }
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut total: u64 = 0;
@@ -645,6 +676,11 @@ async fn fingerprint_open(path: &Path) -> anyhow::Result<(String, tokio::fs::Fil
         !has_multiple_links(&metadata),
         "photo has multiple hard links"
     );
+    #[cfg(windows)]
+    anyhow::ensure!(
+        tokio_windows_link_count(&file).is_some_and(|links| links <= 1),
+        "photo has multiple hard links or link count unavailable"
+    );
     anyhow::ensure!(
         metadata.len() <= truongpaper_photo_api::queue::MAX_IMAGE_BYTES as u64,
         "photo file exceeds the preview size limit"
@@ -686,8 +722,44 @@ fn encode_preview_from_memory(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
-async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPreview> {
+/// Canonical app-data root pinned at first use: the cache root is derived from
+/// it lexically (`<pinned>/wallpapers/photos`), so a `wallpapers/photos`
+/// symlink swapped in *below* the app-data dir (even before the first request)
+/// cannot redefine the root — canonicalizing the photos dir in isolation
+/// would happily resolve the swap and then confine against the target.
+/// A mismatch between the canonical photos dir and the pinned derivation is
+/// refused rather than served.
+static PINNED_APP_DATA_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+async fn pinned_photos_root(app_data_dir: &Path, root: &Path) -> anyhow::Result<PathBuf> {
     let root = tokio::fs::canonicalize(root).await?;
+    let pinned = match PINNED_APP_DATA_ROOT.get() {
+        Some(pinned) => pinned.clone(),
+        None => {
+            let canonical = tokio::fs::canonicalize(app_data_dir).await?;
+            match PINNED_APP_DATA_ROOT.set(canonical.clone()) {
+                Ok(()) => canonical,
+                Err(_) => PINNED_APP_DATA_ROOT
+                    .get()
+                    .cloned()
+                    .expect("set by the racing initializer"),
+            }
+        }
+    };
+    let expected = crate::data_dir::photos_root(&pinned);
+    anyhow::ensure!(
+        root == expected,
+        "photo cache root is not the pinned app-data photos directory"
+    );
+    Ok(root)
+}
+
+async fn load_preview(
+    root: PathBuf,
+    app_data_dir: PathBuf,
+    source: PathBuf,
+) -> anyhow::Result<LoadedPreview> {
+    let root = pinned_photos_root(&app_data_dir, &root).await?;
     let original = tokio::fs::canonicalize(source).await?;
     anyhow::ensure!(original.starts_with(&root), "photo is outside its cache");
     let (fingerprint, _source_file) = fingerprint_open(&original).await?;
@@ -715,6 +787,13 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
         });
     }
     let root = root.clone();
+    // Captured at generation start (before the decode): the Windows atomic-write
+    // fallback pins the preview's canonical parent against this, so a parent
+    // swapped for a symlink before the *write* cannot redefine the expected
+    // parent the way deriving it at write time would.
+    let expected_parent = preview
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok());
     let original_for_encode = original.clone();
     let fingerprint_for_encode = fingerprint.clone();
     let preview_for_encode = preview.clone();
@@ -732,9 +811,10 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
             "photo has multiple hard links"
         );
         #[cfg(windows)]
-        if let Some(links) = windows_link_count(&opened) {
-            anyhow::ensure!(links <= 1, "photo has multiple hard links");
-        }
+        anyhow::ensure!(
+            windows_link_count(&opened).is_some_and(|links| links <= 1),
+            "photo has multiple hard links or link count unavailable"
+        );
         anyhow::ensure!(
             checked.len() <= truongpaper_photo_api::queue::MAX_IMAGE_BYTES as u64,
             "photo file exceeds the preview size limit"
@@ -798,7 +878,12 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
                 == fingerprint_for_encode,
             "original changed while generating its preview"
         );
-        if let Err(error) = save_preview(&preview_for_encode, &bytes, &fingerprint_for_encode) {
+        if let Err(error) = save_preview(
+            &preview_for_encode,
+            &bytes,
+            &fingerprint_for_encode,
+            expected_parent.as_deref(),
+        ) {
             tracing::debug!("could not cache photo preview: {error}");
         }
         Ok(bytes)
@@ -833,6 +918,10 @@ async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
+    #[cfg(windows)]
+    if !tokio_windows_link_count(&sidecar).is_some_and(|links| links <= 1) {
+        return None;
+    }
     let mut stored = String::new();
     sidecar
         .take(MAX_SIDECAR_BYTES + 1)
@@ -853,6 +942,10 @@ async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
     {
         return None;
     }
+    #[cfg(windows)]
+    if !tokio_windows_link_count(&file).is_some_and(|links| links <= 1) {
+        return None;
+    }
     let mut bytes = Vec::new();
     file.take(MAX_CACHED_PREVIEW_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -871,7 +964,11 @@ async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
 /// the temp or the rename); elsewhere (Windows) the parent is re-canonicalized
 /// immediately before the create and again before the rename, and the created temp's
 /// final path must name the expected canonical parent before it is renamed.
-fn write_atomic_excl(target: &Path, contents: &[u8]) -> io::Result<()> {
+fn write_atomic_excl(
+    target: &Path,
+    contents: &[u8],
+    _expected_parent: Option<&Path>,
+) -> io::Result<()> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = target
         .parent()
@@ -896,7 +993,7 @@ fn write_atomic_excl(target: &Path, contents: &[u8]) -> io::Result<()> {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            match write_atomic_fallback(parent, target, &temp_name, contents) {
+            match write_atomic_fallback(parent, target, &temp_name, contents, _expected_parent) {
                 Ok(()) => return Ok(()),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
@@ -962,7 +1059,35 @@ fn write_atomic_pinned(
     #[cfg(target_os = "linux")]
     const O_CLOEXEC: std::ffi::c_int = 0x8_0000;
 
-    let dir = std::fs::File::open(parent)?;
+    // Opened no-follow, component by component (the round-5 walk): a plain
+    // `File::open` follows a parent swapped for a symlink and would pin the
+    // temp/rename inside the symlink target instead of the real directory.
+    let dir = if parent.is_absolute() {
+        open_walk_no_follow(parent)?
+    } else {
+        // Relative parent (`"."`): one `openat` from the cwd with
+        // `O_DIRECTORY | O_NOFOLLOW` refuses a symlinked final component.
+        #[cfg(target_os = "macos")]
+        const O_DIRECTORY: std::ffi::c_int = 0x0010_0000;
+        #[cfg(target_os = "linux")]
+        const O_DIRECTORY: std::ffi::c_int = 0x1_0000;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const O_DIRECTORY: std::ffi::c_int = 0;
+        let parent_c = std::ffi::CString::new(parent.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "parent contains NUL"))?;
+        // SAFETY: plain openat on a NUL-terminated relative path from the cwd.
+        unsafe {
+            let fd = openat_create(
+                -100,
+                parent_c.as_ptr(),
+                O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            );
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            std::fs::File::from_raw_fd(fd)
+        }
+    };
     let dirfd = dir.as_raw_fd();
     let temp_c = std::ffi::CString::new(temp_name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "temp name contains NUL"))?;
@@ -1010,9 +1135,16 @@ fn write_atomic_fallback(
     target: &Path,
     temp_name: &str,
     contents: &[u8],
+    expected_parent: Option<&Path>,
 ) -> io::Result<()> {
     use std::io::Write;
-    let expected_parent = std::fs::canonicalize(parent)?;
+    // The expected parent is the one captured at generation start when the
+    // caller has one: deriving it here, at write time, would bless a parent
+    // swapped for a symlink since generation began.
+    let expected_parent = match expected_parent {
+        Some(expected) => expected.to_path_buf(),
+        None => std::fs::canonicalize(parent)?,
+    };
     if std::fs::canonicalize(parent)? != expected_parent {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1044,14 +1176,25 @@ fn write_atomic_fallback(
             "preview parent changed while writing",
         ));
     }
-    std::fs::rename(&temp, target).map_err(|err| {
+    // Rename onto the pinned parent's child name, not the by-path target: the
+    // by-path parent could have been swapped since the check above.
+    let dest =
+        expected_parent.join(target.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "target has no file name")
+        })?);
+    std::fs::rename(&temp, &dest).map_err(|err| {
         let _ = std::fs::remove_file(&temp);
         err
     })
 }
 
-fn save_preview(path: &Path, bytes: &[u8], fingerprint: &str) -> io::Result<()> {
-    write_atomic_excl(path, bytes)?;
+fn save_preview(
+    path: &Path,
+    bytes: &[u8],
+    fingerprint: &str,
+    expected_parent: Option<&Path>,
+) -> io::Result<()> {
+    write_atomic_excl(path, bytes, expected_parent)?;
     // The fingerprint sidecar lands last (with the preview's own hash appended): a
     // crash between the two leaves a preview whose fingerprint/preview-hash pairing
     // does not verify, so it is regenerated instead of trusted.
@@ -1059,5 +1202,6 @@ fn save_preview(path: &Path, bytes: &[u8], fingerprint: &str) -> io::Result<()> 
     write_atomic_excl(
         &sidecar,
         format!("{fingerprint}|{:016x}\n", preview_hash(bytes)).as_bytes(),
+        expected_parent,
     )
 }

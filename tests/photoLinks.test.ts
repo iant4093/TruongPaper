@@ -96,16 +96,25 @@ describe('photo album helpers', () => {
       expect(shellOpen.test(url), `fallback ${albumSlug} -> ${url}`).toBe(true);
     }
     // As-is path: a stored albumUrl whose pathname literally equals
-    // /album/<slug> is returned unchecked by safeAlbumUrl. For slugs with
-    // reserved chars the raw href carries them unescaped (; = & + , $ : @,
-    // and a literal / splitting the segment) — characters the conf charset
-    // excludes — so "visit album" would silently fail in the shell plugin.
-    // Correct behaviour: EVERY emitted URL matches the shell regex, as-is
-    // forms included (pin the conf side; a failure here is a format.ts bug).
+    // /album/<slug> is only returned as-is when the slug survives
+    // encodeURIComponent unchanged (format.ts's guard) — reserved-char slugs
+    // fail that guard and take the encoded fallback instead, so their raw
+    // href (with unescaped ; = & + , $ : @ /) is never emitted. EVERY emitted
+    // URL must match the shell regex, as-is forms included.
+    // The empty slug is the degenerate case: the fallback emits the bare
+    // /album/ URL, which the conf charset must still accept (the conf side
+    // allows an empty final segment) or "visit album" silently fails.
     for (const albumSlug of reservedSlugs) {
       const url = safeAlbumUrl({ albumSlug, albumUrl: `https://iantruongphotography.com/album/${albumSlug}` });
       expect(shellOpen.test(url), `as-is ${albumSlug} -> ${url}`).toBe(true);
     }
+    // Empty slug: safeAlbumUrl('') emits the bare /album/ fallback (and the
+    // stored /album/ as-is form likewise) — both must match the shell regex.
+    const emptyFallback = safeAlbumUrl({ albumSlug: '', albumUrl: 'not a url' });
+    expect(emptyFallback).toBe('https://iantruongphotography.com/album/');
+    expect(shellOpen.test(emptyFallback), `empty fallback -> ${emptyFallback}`).toBe(true);
+    const emptyAsIs = safeAlbumUrl({ albumSlug: '', albumUrl: 'https://iantruongphotography.com/album/' });
+    expect(shellOpen.test(emptyAsIs), `empty as-is -> ${emptyAsIs}`).toBe(true);
   });
 
   it('does not report a declined confirmation as an error', () => {

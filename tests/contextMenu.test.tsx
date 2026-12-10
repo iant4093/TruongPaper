@@ -136,6 +136,43 @@ describe('context menu', () => {
     }
   });
 
+  it('mouseEnter highlights a non-disabled item (and clears on a disabled one); mouse-click activation restores opener focus', async () => {
+    const openSettings = vi.fn();
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    render(<ContextMenu onOpenSettings={openSettings} />);
+    try {
+      await act(async () => { fireEvent.contextMenu(opener); });
+      expect(document.activeElement).toBe(screen.getByRole('menu'));
+      const highlightedText = () => screen.getAllByRole('menuitem').find((i) => i.className.includes('is-highlighted'))?.textContent;
+      // Mouse-entering Pause all highlights it and links aria-activedescendant.
+      // (mouseOver is how React synthesizes onMouseEnter from real pointer
+      // events; fireEvent.mouseEnter alone never reaches the handler.)
+      await act(async () => { fireEvent.mouseOver(screen.getByRole('menuitem', { name: 'Pause all' })); });
+      expect(highlightedText()).toContain('Pause all');
+      expect(screen.getByRole('menu').getAttribute('aria-activedescendant'))
+        .toBe(screen.getByRole('menuitem', { name: 'Pause all' }).id);
+      // Entering the disabled Next item clears the highlight (no descendant).
+      const nextItem = screen.getByRole('menuitem', { name: 'Next wallpaper' });
+      expect(nextItem.getAttribute('aria-disabled')).toBe('true');
+      await act(async () => { fireEvent.mouseOver(nextItem); });
+      expect(highlightedText()).toBeUndefined();
+      expect(screen.getByRole('menu').getAttribute('aria-activedescendant')).toBeNull();
+      // Mouse-click activation (not just Enter/Space) runs and restores focus
+      // to the opener, exactly like the keyboard paths.
+      await act(async () => { fireEvent.mouseOver(screen.getByRole('menuitem', { name: 'Settings' })); });
+      expect(highlightedText()).toContain('Settings');
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Settings' })); });
+      expect(openSettings).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
+  });
+
   it('blocks clicks on disabled items via the run() guard (menu stays open, nothing runs)', async () => {
     const openSettings = vi.fn();
     render(<ContextMenu onOpenSettings={openSettings} />);

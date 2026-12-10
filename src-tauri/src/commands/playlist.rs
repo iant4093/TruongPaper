@@ -55,6 +55,14 @@ pub async fn playlist_delete(
         }
         let res = {
             let _apply = lock_monitor_apply(&monitor_id).await;
+            // In-lock updater recheck: the window can open while this delete waits on
+            // the apply lock (the per-iteration gate above ran before the wait), and
+            // the PhotoApi fallback below must not spawn into it. Recorded and
+            // continued: the next iteration's gate then breaks the loop.
+            if let Err(err) = crate::commands::updater::ensure_not_updater_shutdown() {
+                first_error.get_or_insert(err);
+                continue;
+            }
             // Re-check under the lock: a user apply that landed after the DB rewrite (while
             // this delete waited on the lock) must not be clobbered with the Photo API.
             let current = {

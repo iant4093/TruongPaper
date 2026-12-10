@@ -81,11 +81,24 @@ describe('createMockBackend (browser preview)', () => {
   it('applies a saved preset and rejects missing or foreign preset ids (Rust errors)', () => {
     const backend = createMockBackend(() => {}, () => {});
     const scene = 'workshop:2841928371';
-    const saved = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: 'Night' }) as { presetId: string; properties: Record<string, unknown> };
+    // Give the scene a distinctive adjustments blob BEFORE saving, so the
+    // preset must snapshot/restore BOTH blobs (properties AND adjustments),
+    // not only the property the old assertion happened to check.
+    const savedAdjustments = { volume: 0.11, muted: true, audioSensitivity: 0.5, playbackSpeed: 1.5, fitMode: 'fit_blur', zoom: 1.75, offsetX: 0.25, offsetY: -0.25, brightness: 0.3, contrast: 1.2, saturation: 0.7, hueShift: 1.5 };
+    backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: savedAdjustments });
+    const beforeSave = backend.state().wallpapers.find((w) => w.wallpaperId === scene)!;
+    const saved = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: 'Night' }) as { presetId: string; properties: Record<string, unknown>; adjustments: Record<string, unknown> };
+    expect(saved.properties).toEqual(beforeSave.userProperties);
     expect(saved.properties.rain_speed).toBe(1.2);
+    expect(saved.adjustments).toEqual(savedAdjustments);
+    expect(saved.adjustments).toEqual(beforeSave.adjustments);
+    // Mutate BOTH blobs away from the snapshot, then apply: both must restore.
     backend.handle('monitor_update_property', { wallpaperId: scene, propKey: 'rain_speed', propValue: 0.1 });
+    backend.handle('monitor_update_adjustments', { wallpaperId: scene, adjustments: { ...savedAdjustments, volume: 0.99, zoom: 9 } });
     backend.handle('wallpaper_apply_preset', { wallpaperId: scene, presetId: saved.presetId });
-    expect(backend.state().wallpapers.find((w) => w.wallpaperId === scene)?.userProperties.rain_speed).toBe(1.2);
+    const restored = backend.state().wallpapers.find((w) => w.wallpaperId === scene)!;
+    expect(restored.userProperties).toEqual(beforeSave.userProperties);
+    expect(restored.adjustments).toEqual(savedAdjustments);
     // The Rust db::apply_preset errors on an unknown id (and on another wallpaper's preset).
     expect(() => backend.handle('wallpaper_apply_preset', { wallpaperId: scene, presetId: 'missing' })).toThrow(/preset/i);
     expect(() => backend.handle('wallpaper_apply_preset', { wallpaperId: 'workshop:1966389027', presetId: saved.presetId })).toThrow(/preset/i);
@@ -301,6 +314,15 @@ describe('createMockBackend (browser preview)', () => {
     const maxCacheBytes = () => (backend.handle('photo_get_status') as { maxCacheBytes: number }).maxCacheBytes;
     backend.handle('photo_set_cache_limit', { maxBytes: 1 });
     expect(maxCacheBytes()).toBe(100 * 1024 * 1024);
+    // Zero is a valid u64 write: it clamps UP to the floor (it must not
+    // disable eviction, and must not be rejected as a missing value).
+    backend.handle('photo_set_cache_limit', { maxBytes: 0 });
+    expect(maxCacheBytes()).toBe(100 * 1024 * 1024);
+    // The exact bounds are in-range and pass through unchanged.
+    backend.handle('photo_set_cache_limit', { maxBytes: 100 * 1024 * 1024 });
+    expect(maxCacheBytes()).toBe(100 * 1024 * 1024);
+    backend.handle('photo_set_cache_limit', { maxBytes: 10 * 1024 * 1024 * 1024 });
+    expect(maxCacheBytes()).toBe(10 * 1024 * 1024 * 1024);
     backend.handle('photo_set_cache_limit', { maxBytes: 20 * 1024 * 1024 * 1024 });
     expect(maxCacheBytes()).toBe(10 * 1024 * 1024 * 1024);
     // In-range writes pass through unchanged.
@@ -449,6 +471,29 @@ describe('createMockBackend (browser preview)', () => {
     expect(() => backend.handle('application_set_trusted', { wallpaperId: id }))
       .toThrow(/Missing expected executable fingerprint/);
     expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+    // A PADDED valid fingerprint is trimmed by Rust (`expected_fingerprint.trim()`)
+    // and accepted — padding must not turn a reviewed fingerprint into a mismatch.
+    const hex = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
+    for (const expectedFingerprint of [`  ${hex}  `, `\t${hex}\n`]) {
+      const fresh = createMockBackend();
+      expect(fresh.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint })).toBeNull();
+      expect(fresh.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
+    }
+    // Blank/missing wallpaperId fails closed on every trust command, BEFORE
+    // any fingerprint comparison or trust recording (Rust `trim().is_empty()`).
+    for (const args of [{}, { expectedFingerprint: hex }]) {
+      expect(() => backend.handle('application_set_trusted', args)).toThrow(/Invalid wallpaper id/);
+    }
+    for (const wallpaperId of ['', '   ']) {
+      expect(() => backend.handle('application_set_trusted', { wallpaperId, expectedFingerprint: hex }))
+        .toThrow(/Invalid wallpaper id/);
+      expect(() => backend.handle('application_fingerprint', { wallpaperId })).toThrow(/Invalid wallpaper id/);
+      expect(() => backend.handle('application_is_trusted', { wallpaperId })).toThrow(/Invalid wallpaper id/);
+    }
+    // A MISSING wallpaperId on application_fingerprint must fail closed too
+    // (Rust's required String argument cannot deserialize as absent).
+    expect(() => backend.handle('application_fingerprint', {})).toThrow();
+    expect(backend.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
   });
 
   it('errors application_fingerprint for scene and unknown wallpapers, like Rust', () => {
@@ -553,5 +598,26 @@ describe('createMockBackend (browser preview)', () => {
     expect([...exact.name].length).toBe(128);
     const padded = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: '  Night  ' }) as { name: string };
     expect(padded.name).toBe('Night');
+    // Rust trim semantics (char::is_whitespace / Pattern_White_Space): U+0085
+    // NEL IS trimmed, U+FEFF is NOT (the reverse of JS trim on FEFF).
+    const nelPadded = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: '\u0085Night\u0085' }) as { name: string };
+    expect(nelPadded.name).toBe('Night');
+    const feffPadded = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: '\ufeffNight' }) as { name: string };
+    expect(feffPadded.name).toBe('\ufeffNight');
+    // A FEFF-only name is one Rust character (not blank): accepted verbatim,
+    // where a JS-trim mirror would wrongly reject it as empty.
+    const feffOnly = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: '\ufeff' }) as { name: string };
+    expect(feffOnly.name).toBe('\ufeff');
+    // The 1-128 limit counts Unicode scalar values (Rust chars().count()),
+    // not UTF-16 code units: an astral character is ONE.
+    const astral128 = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: '😀'.repeat(128) }) as { name: string };
+    expect([...astral128.name].length).toBe(128);
+    expect(astral128.name.length).toBe(256); // UTF-16 units — a .length mirror would wrongly reject this
+    const astralPadded = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: `  ${'😀'.repeat(128)}  ` }) as { name: string };
+    expect([...astralPadded.name].length).toBe(128);
+    const countBeforeAstral129 = presetCount();
+    expect(() => backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: '😀'.repeat(129) }))
+      .toThrow(/Preset name must be 1-128 characters/);
+    expect(presetCount()).toBe(countBeforeAstral129);
   });
 });

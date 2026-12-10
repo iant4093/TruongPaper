@@ -255,6 +255,16 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
     setWallpaperFavorite(id, next).catch((err) => toast.error(err, 'Could not update favorites'));
   }, [setWallpaperFavorite]);
 
+  // A load-error Retry button (banner or empty state) unmounts on success:
+  // move focus to the search box instead of dropping it on <body>, mirroring
+  // the Library. Only while this tab is the active one — while hidden, the
+  // search box must not steal focus from the Discover tab.
+  const wasLoadFailed = useRef(false);
+  useEffect(() => {
+    if (wasLoadFailed.current && !loadFailed && active && document.activeElement === document.body) searchRef.current?.focus();
+    wasLoadFailed.current = loadFailed;
+  }, [loadFailed, active]);
+
   return (
     <div>
       <div className="workshop-installed-summary">{workshopCount} {workshopCount === 1 ? 'wallpaper' : 'wallpapers'}</div>
@@ -273,7 +283,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         </button>
       </div>
 
-      {loadFailed && items.length > 0 && (
+      {loadFailed && workshopCount > 0 && (
         <div role="alert" className="offline-notice" style={{ marginBottom: 12 }}>
           <span>Could not refresh your installed wallpapers — showing the last loaded list.</span>
           <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>
@@ -294,7 +304,11 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
       )}
       {items.length === 0 && (loaded || loadFailed) && (
         <div className="empty-state" role="alert">
-          {loadFailed
+          {/* Key off the unfiltered count: a stale list exists but the
+              filter/search excludes all of it — that is a no-match state,
+              not a load failure (the banner above carries the refresh
+              failure against the stale list). */}
+          {loadFailed && workshopCount === 0
             ? 'Could not load your installed wallpapers.'
             : workshopCount === 0 ? 'No Workshop wallpapers installed yet.' : 'No installed wallpapers match.'}
           <div className="empty-actions">

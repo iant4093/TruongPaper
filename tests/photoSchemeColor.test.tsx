@@ -56,6 +56,13 @@ describe('PhotoSchemeColorControls', () => {
     rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: ' #1e90ff ' })} onChange={onChange} />);
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
     expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    // A BARE 6-digit hex (no '#') is also a stored custom color: the backend
+    // parse strips an optional '#', and the controls mirror it — shown
+    // normalized with the '#', swatch showing the same RGB.
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '1e90ff' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+    expect((screen.getByRole('button', { name: /^Color(:|$)/ }).querySelector('.color-picker-swatch') as HTMLElement).style.backgroundColor).toBe('rgb(30, 144, 255)');
   });
 
   it('starts a custom color from the Windows blue and shows the picker', async () => {

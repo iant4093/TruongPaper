@@ -85,6 +85,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
   const [highlight, setHighlight] = useState(-1);
   const listRef = useRef<HTMLUListElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
+  const layerRef = useRef<symbol | null>(null);
   const close = useCallback(() => setMenu(null), []);
   /** Close and give keyboard focus back to whatever opened the menu. */
   const closeAndRestore = useCallback(() => {
@@ -148,6 +149,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     // layer, whatever the capture registration order is. Tab still always
     // closes+restores (focus is leaving the menu either way).
     const layer = pushEscapeLayer();
+    layerRef.current = layer;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         if (!isTopEscapeLayer(layer)) return;
@@ -158,6 +160,9 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
         event.stopImmediatePropagation();
         closeAndRestore();
       } else if (event.key === 'Tab') {
+        // Tab is layer-gated like Escape: while a newer layer owns the
+        // keyboard, this menu must not close/restore focus underneath it.
+        if (!isTopEscapeLayer(layer)) return;
         event.preventDefault();
         closeAndRestore();
       }
@@ -169,6 +174,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     document.addEventListener('scroll', close, true);
     return () => {
       popEscapeLayer(layer);
+      if (layerRef.current === layer) layerRef.current = null;
       window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', close);
@@ -187,7 +193,13 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     void item.run();
   };
   const onKeyDown = (event: React.KeyboardEvent) => {
-    if (event.key === 'Escape' || event.key === 'Tab') { event.preventDefault(); closeAndRestore(); return; }
+    if (event.key === 'Escape' || event.key === 'Tab') {
+      // Same layer gate as the window handler: the capture handler already
+      // ran and stood down for a newer layer, so this bubble handler must
+      // not close the menu underneath that layer either.
+      if (layerRef.current && !isTopEscapeLayer(layerRef.current)) return;
+      event.preventDefault(); closeAndRestore(); return;
+    }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'Home' || event.key === 'End') {
       event.preventDefault();
       if (enabled.length === 0) return;

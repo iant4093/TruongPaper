@@ -114,6 +114,12 @@ impl VideoLoopClock {
             return 0;
         }
         if self.paused || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            // Sanitise even on the early return: a poisoned (non-finite or
+            // negative) preset position must not survive paused/invalid-dt
+            // calls forever just because the clock never advances past here.
+            if !self.position_secs.is_finite() || self.position_secs < 0.0 {
+                self.position_secs = 0.0;
+            }
             return 0;
         }
         // Guarded arithmetic: a non-finite/subnormal preset position, a huge

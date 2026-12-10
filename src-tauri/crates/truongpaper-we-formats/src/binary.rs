@@ -118,6 +118,15 @@ pub fn parse_pkg_index<R: Read + Seek>(reader: &mut R) -> IoResult<PkgArchive> {
     }
 
     let entry_count = reader.read_u32_le()? as usize;
+    // Absolute entry cap: a real Wallpaper Engine package holds a handful of files, so
+    // refuse absurd counts outright instead of iterating/allocating against a hostile
+    // index whose remaining-bytes check alone can still permit millions of entries.
+    const MAX_PKG_ENTRIES: usize = 1 << 20;
+    if entry_count > MAX_PKG_ENTRIES {
+        return Err(invalid(format!(
+            "PKG entry count {entry_count} exceeds the {MAX_PKG_ENTRIES}-entry cap"
+        )));
+    }
     // Each entry needs at least 12 bytes (empty path + offset + length); reject counts the
     // remaining input cannot possibly hold, before iterating or allocating anything.
     let entries_start = reader.stream_position()?;
@@ -638,6 +647,44 @@ pub fn decode_parsed_tex_mipmap_to_rgba8(tex: &ParsedTex, mipmap: &TexMipmap) ->
     decode_tex_mipmap_to_rgba8(tex.header.format, tex.free_image_format, mipmap)
 }
 
+/// Sniffs a WebP container's top-level RIFF chunks for the retained-buffer probe:
+/// `(animated, lossy+alpha)`. Animated = VP8X feature flag bit 0x02. Lossy+alpha =
+/// a top-level `VP8 ` (lossy) chunk alongside an `ALPH` chunk (or the VP8X alpha
+/// flag 0x10 with a lossy chunk). Non-WebP input yields `(false, false)`. Chunk
+/// payloads are skipped by declared size (bounds-checked, saturating).
+fn sniff_webp_retained(bytes: &[u8]) -> (bool, bool) {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return (false, false);
+    }
+    let (mut animated, mut alpha_flag, mut has_vp8, mut has_alph) = (false, false, false, false);
+    let mut offset = 12usize;
+    while offset.saturating_add(8) <= bytes.len() {
+        let fourcc = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]) as usize;
+        let payload = offset + 8;
+        match fourcc {
+            b"VP8X" if size >= 1 && payload < bytes.len() => {
+                let flags = bytes[payload];
+                animated = flags & 0x02 != 0;
+                alpha_flag = flags & 0x10 != 0;
+            }
+            b"VP8 " => has_vp8 = true,
+            b"ALPH" => has_alph = true,
+            _ => {}
+        }
+        offset = offset
+            .saturating_add(8)
+            .saturating_add(size)
+            .saturating_add(size & 1);
+    }
+    (animated, has_vp8 && (has_alph || alpha_flag))
+}
+
 pub fn decode_tex_mipmap_to_rgba8(
     format: TexFormat,
     free_image_format: i32,
@@ -680,7 +727,11 @@ pub fn decode_tex_mipmap_to_rgba8(
         // 512 MiB, but the RGBA conversion holds the native buffer alive while the
         // RGBA copy allocates, so native + RGBA together must fit the one budget.
         // A true RGBA8 decode converts in place (no second buffer), so its peak is
-        // the RGBA alone.
+        // the RGBA alone — EXCEPT WebP, whose decoder RETAINS buffers alongside the
+        // output RGBA8 image: an animated WebP keeps a full-canvas buffer plus the
+        // current frame buffer while the output buffer is filled (+2× RGBA), and a
+        // lossy+alpha WebP keeps its VP8 YUV planes and ALPH plane during the
+        // conversion (≈ +50% of RGBA). The sniff below accounts for both.
         {
             use image::ImageDecoder as _;
             let probe = make_reader()?;
@@ -691,11 +742,17 @@ pub fn decode_tex_mipmap_to_rgba8(
             let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
             let px = u64::from(w).saturating_mul(u64::from(h));
             let rgba_bytes = px.saturating_mul(4);
-            let peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
+            let mut peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
                 rgba_bytes
             } else {
                 px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
             };
+            let (webp_animated, webp_lossy_alpha) = sniff_webp_retained(&mipmap.raw_bytes);
+            if webp_animated {
+                peak_bytes = peak_bytes.saturating_add(rgba_bytes.saturating_mul(2));
+            } else if webp_lossy_alpha {
+                peak_bytes = peak_bytes.saturating_add(rgba_bytes / 2);
+            }
             if peak_bytes > MAX_RGBA_BYTES {
                 return Err(invalid(
                     "Decoded image too large to convert to RGBA8 within the size cap",

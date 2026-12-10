@@ -122,6 +122,13 @@ struct FrameSlot {
 struct Shared {
     slot: Mutex<FrameSlot>,
     status: Mutex<WinVideoStatus>,
+    /// Last playback rate whose *default* rate was successfully applied
+    /// on the decode thread (`SetPlaybackRate` + `SetDefaultPlaybackRate`
+    /// both succeeded). `rate()` reports this — the rate that survives the
+    /// engine's internal restart at each loop — not the last requested
+    /// rate, which an async command may not have applied (or may have
+    /// failed to make the default).
+    applied_rate: Mutex<f32>,
 }
 
 enum Command {
@@ -141,7 +148,6 @@ pub struct WinVideoDecoder {
     shared: Arc<Shared>,
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
-    rate: f32,
     paused: bool,
 }
 
@@ -162,6 +168,7 @@ impl WinVideoDecoder {
                 fresh: false,
             }),
             status: Mutex::new(WinVideoStatus::Loading),
+            applied_rate: Mutex::new(1.0),
         });
         let (commands, command_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -191,7 +198,6 @@ impl WinVideoDecoder {
             shared,
             commands,
             thread: Some(thread),
-            rate: 1.0,
             paused: true,
         })
     }
@@ -218,10 +224,12 @@ impl WinVideoDecoder {
         Some((slot.width, slot.height, slot.width as usize * 4))
     }
 
-    /// Sets the playback rate (clamped to `0.1..=2.0`). Applied immediately.
+    /// Requests a playback rate (clamped to `0.1..=2.0`). Applied
+    /// asynchronously on the decode thread; [`Self::rate`] reports the
+    /// last rate fully applied there (playback + default), which is the
+    /// initial `1.0` until the first successful application.
     pub fn set_rate(&mut self, rate: f32) {
-        self.rate = clamp_video_rate(rate);
-        let _ = self.commands.send(Command::Rate(self.rate));
+        let _ = self.commands.send(Command::Rate(clamp_video_rate(rate)));
     }
 
     pub fn set_volume(&mut self, volume: f32) {
@@ -248,8 +256,11 @@ impl WinVideoDecoder {
         self.paused
     }
 
+    /// The last playback rate successfully applied as the engine default
+    /// on the decode thread (see [`Shared::applied_rate`]); `1.0` until
+    /// the first `Rate` command fully applies.
     pub fn rate(&self) -> f32 {
-        self.rate
+        *self.shared.applied_rate.lock()
     }
 
     /// Current load state; lets callers detect files Media Foundation cannot decode.
@@ -560,7 +571,7 @@ impl Engine {
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             while let Some(cmd) = next {
-                if !self.apply(cmd, &mut paused) {
+                if !self.apply(cmd, &mut paused, shared) {
                     return;
                 }
                 next = commands.try_recv().ok();
@@ -638,7 +649,7 @@ impl Engine {
     }
 
     /// Applies one command. Returns `false` on [`Command::Shutdown`].
-    fn apply(&mut self, cmd: Command, paused: &mut bool) -> bool {
+    fn apply(&mut self, cmd: Command, paused: &mut bool, shared: &Shared) -> bool {
         // SAFETY: engine methods called on its own thread.
         let result = unsafe {
             match cmd {
@@ -651,10 +662,44 @@ impl Engine {
                     self.engine.Pause()
                 }
                 Command::Rate(rate) => {
-                    self.engine.SetPlaybackRate(f64::from(rate)).and_then(|()| {
-                        // Keeps the rate across the engine's internal restart at each loop.
-                        self.engine.SetDefaultPlaybackRate(f64::from(rate))
-                    })
+                    match self.engine.SetPlaybackRate(f64::from(rate)) {
+                        Err(err) => Err(err),
+                        Ok(()) => {
+                            // Set the default rate too, so the rate
+                            // survives the engine's internal restart at
+                            // each loop. Retried boundedly: a transient
+                            // failure must not silently lose the rate at
+                            // the next loop restart, and a persistent one
+                            // is propagated (warned here, returned to the
+                            // generic handler) with the previously applied
+                            // default left reported by `rate()`.
+                            let mut default_result =
+                                self.engine.SetDefaultPlaybackRate(f64::from(rate));
+                            let mut attempt = 1;
+                            while default_result.is_err() && attempt < 3 {
+                                std::thread::sleep(Duration::from_millis(10));
+                                attempt += 1;
+                                default_result =
+                                    self.engine.SetDefaultPlaybackRate(f64::from(rate));
+                            }
+                            match default_result {
+                                Ok(()) => {
+                                    *shared.applied_rate.lock() = rate;
+                                    Ok(())
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "media engine default playback rate {rate} \
+                                         failed after {attempt} attempt(s) ({err}); \
+                                         applied default rate remains {} and the \
+                                         requested rate will not survive the next loop",
+                                        *shared.applied_rate.lock()
+                                    );
+                                    Err(err)
+                                }
+                            }
+                        }
+                    }
                 }
                 Command::Volume(volume) => self.engine.SetVolume(f64::from(volume)),
                 Command::Muted(muted) => self.engine.SetMuted(muted),
@@ -1002,6 +1047,12 @@ mod tests {
         if let Ok(mut decoder) = WinVideoDecoder::open(&path) {
             assert!(decoder.is_paused());
             decoder.set_rate(5.0);
+            // `rate()` reports the default rate applied on the decode
+            // thread, so poll briefly for the async command to land.
+            let rate_deadline = Instant::now() + Duration::from_secs(5);
+            while decoder.rate() != 2.0 && Instant::now() < rate_deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             assert_eq!(decoder.rate(), 2.0);
             decoder.set_volume(0.5);
             decoder.set_muted(true);

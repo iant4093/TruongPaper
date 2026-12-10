@@ -96,6 +96,17 @@ function parseSteamWorkshopIdDepth(raw: string, depth: number): string | null {
   return null;
 }
 
+/** Rust `str::trim` whitespace set (Unicode White_Space): includes U+0085 (NEL),
+ *  excludes U+FEFF — the reverse of JS `trim()` on those two. The backend album
+ *  parser (`parse_album_slug`) trims with this set, while the workshop parser
+ *  (`workshop_id.rs`) deliberately uses the JS trim set above. */
+const RUST_TRIM_CLASS = '[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]';
+function rustTrim(value: string): string {
+  return value
+    .replace(new RegExp(`^${RUST_TRIM_CLASS}+`), '')
+    .replace(new RegExp(`${RUST_TRIM_CLASS}+$`), '');
+}
+
 export function parseImportLink(raw: string): ImportTarget | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -105,18 +116,23 @@ export function parseImportLink(raw: string): ImportTarget | null {
     return { kind: 'steam_workshop', workshopId };
   }
 
+  // Album matching uses the Rust trim set (backend `parse_album_slug` parity):
+  // JS trim would leave a U+0085 pad around the slug/host and miss the match.
+  const albumTrimmed = rustTrim(raw);
+  if (!albumTrimmed) return null;
+
   // Anchored to the whole input: the host must be the first thing (after an
   // optional scheme/www), and the slug must run to the end (optional trailing
   // slashes, query or hash) — a longer slug or extra path segments do not match.
-  const albumUrlMatch = trimmed.match(
+  const albumUrlMatch = albumTrimmed.match(
     /^(?:https?:\/\/)?(?:www\.)?iantruongphotography\.com\/album\/([a-z0-9-]+)(?:\/*(?:[?#].*)?)$/i
   );
   if (albumUrlMatch) {
     return { kind: 'photo_album', albumSlug: albumUrlMatch[1].toLowerCase() };
   }
 
-  if (/^[a-z0-9]+(?:-[a-z0-9]+)+$/i.test(trimmed)) {
-    return { kind: 'photo_album', albumSlug: trimmed.toLowerCase() };
+  if (/^[a-z0-9]+(?:-[a-z0-9]+)+$/i.test(albumTrimmed)) {
+    return { kind: 'photo_album', albumSlug: albumTrimmed.toLowerCase() };
   }
 
   return null;

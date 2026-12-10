@@ -436,7 +436,7 @@ fn encode_checked(source: &Path, expected: Option<(u64, SystemTime)>) -> anyhow:
     limits.max_alloc = Some(512 * 1024 * 1024);
     let mut reader = image::ImageReader::open(source)?.with_guessed_format()?;
     reader.limits(limits);
-    encode_decoded(reader.decode()?)
+    encode_decoded(decode_oriented(reader)?)
 }
 
 /// Decodes the preview from an already-open, already-fingerprinted file: re-validates
@@ -472,14 +472,14 @@ fn encode_from_open_file(
         let mut reader =
             image::ImageReader::new(std::io::Cursor::new(contents)).with_guessed_format()?;
         reader.limits(limits.clone());
-        reader.decode()
+        decode_oriented(reader)
     };
     let image = match image::ImageFormat::from_path(source) {
         Ok(format) => {
             let mut reader =
                 image::ImageReader::with_format(std::io::Cursor::new(&contents), format);
             reader.limits(limits.clone());
-            match reader.decode() {
+            match decode_oriented(reader) {
                 Ok(image) => image,
                 // Extension-forced format was wrong (mislabeled preview file):
                 // retry with the format guessed from the bytes.
@@ -489,6 +489,22 @@ fn encode_from_open_file(
         Err(_) => decode_guessed(&contents)?,
     };
     encode_decoded(image)
+}
+
+/// Decodes with the EXIF orientation applied (`ImageReader::decode` ignores it,
+/// so a portrait phone photo's preview came out sideways): the decoder reports
+/// the orientation, the pixels are rotated/flipped to match before scaling.
+fn decode_oriented<R: std::io::BufRead + std::io::Seek>(
+    reader: image::ImageReader<R>,
+) -> anyhow::Result<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 /// First frame, scaled to fit `PREVIEW_EDGE`, as a JPEG (shared decode tail).

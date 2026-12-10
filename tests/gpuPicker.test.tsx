@@ -84,6 +84,10 @@ describe('GpuPicker', () => {
     expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[0].id);
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(combo.getAttribute('aria-activedescendant')).toBe(screen.getAllByRole('option')[1].id);
+    // Blur the trigger first: activation must RETURN focus to it (a choose()
+    // that dropped its focus call would pass while focus stayed put).
+    combo.blur();
+    expect(document.activeElement).not.toBe(combo);
     await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
     // NVIDIA is the recommended GPU, so choosing it stores "auto".
     expect(onChange).toHaveBeenCalledTimes(1);
@@ -123,6 +127,9 @@ describe('GpuPicker', () => {
     // press Space; NVIDIA is recommended, so it stores "auto".
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(activeIndex()).toBe(1);
+    // Blur first: Space activation must return focus to the trigger.
+    combo.blur();
+    expect(document.activeElement).not.toBe(combo);
     await act(async () => { fireEvent.keyDown(combo, { key: ' ' }); });
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith('auto');
@@ -155,12 +162,12 @@ describe('GpuPicker', () => {
     expect(onChange).toHaveBeenCalledWith('alpine');
   });
 
-  it('type-ahead window expiry: a repeat letter after 650ms starts a fresh search instead of cycling', async () => {
+  it('type-ahead window expiry: after 650ms the prefix resets (disambiguated from wrap/cycle)', async () => {
     vi.useFakeTimers();
     try {
       const onChange = vi.fn();
       const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
-      await act(async () => { render(<Dropdown label="Test" value="beta" options={options} onChange={onChange} />); });
+      await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
       const combo = screen.getByRole('combobox', { name: 'Test' });
       combo.focus();
       const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
@@ -170,12 +177,19 @@ describe('GpuPicker', () => {
       // …an immediate repeat cycles to the next A option…
       await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
       expect(highlighted()).toBe(1);
-      // …but after the 650ms window expires, the same letter starts a FRESH
-      // search from the first match (index 0) instead of cycling on to wrap.
-      await act(async () => { await vi.advanceTimersByTimeAsync(651); });
+      // After the window expires, type a DIFFERENT letter. A fresh search
+      // lands on Beta (2); a stale accumulated prefix 'aab' would match
+      // nothing and leave Alpine highlighted — and cycling 'a' here would
+      // wrap to Alpha (0), which is exactly why 'a' cannot disambiguate
+      // expiry from wrap. 'b' can.
+      await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+      await act(async () => { fireEvent.keyDown(combo, { key: 'b' }); });
+      expect(highlighted()).toBe(2);
+      // Inside the NEW window, 'a' after a wait starts fresh at Alpha, and
+      // an immediate repeat cycles again — the reset is repeatable.
+      await act(async () => { await vi.advanceTimersByTimeAsync(700); });
       await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
       expect(highlighted()).toBe(0);
-      // And cycling still works inside the new window.
       await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
       expect(highlighted()).toBe(1);
       await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
@@ -183,6 +197,55 @@ describe('GpuPicker', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('closed combobox exposes no aria-activedescendant and no aria-controls; open ones point at real elements', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
+    await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    // Closed: no active descendant (absent/empty) and no dangling controls
+    // reference — there is no listbox element for either to point at.
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(combo.getAttribute('aria-activedescendant') === null || combo.getAttribute('aria-activedescendant') === '').toBe(true);
+    expect(combo.getAttribute('aria-controls')).toBeNull();
+    expect(screen.queryByRole('listbox')).toBeNull();
+    // Open: both attributes resolve to elements that actually exist.
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    const listbox = screen.getByRole('listbox', { name: 'Test' });
+    expect(combo.getAttribute('aria-controls')).toBe(listbox.id);
+    expect(document.getElementById(combo.getAttribute('aria-controls')!)).toBe(listbox);
+    const activeId = combo.getAttribute('aria-activedescendant');
+    expect(activeId).toBeTruthy();
+    expect(document.getElementById(activeId!)?.getAttribute('role')).toBe('option');
+  });
+
+  it('a stationary pointer does not steal the active option during keyboard navigation (mouseEnter guard)', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
+    await act(async () => { render(<Dropdown label="Test" value="alpha" options={options} onChange={onChange} />); });
+    const combo = screen.getByRole('combobox', { name: 'Test' });
+    combo.focus();
+    const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+    // Open and keyboard-move to Alpine (1).
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(highlighted()).toBe(1);
+    const listbox = screen.getByRole('listbox', { name: 'Test' });
+    // The pointer sits still at (10, 10) while keyboard scrolling moves
+    // Alpha under it: mouseMove records the position, then the mouseEnter
+    // Alpha fires with UNCHANGED coordinates — the guard must keep Alpine.
+    await act(async () => { fireEvent.mouseMove(listbox, { clientX: 10, clientY: 10 }); });
+    await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 10, clientY: 10 }); });
+    expect(highlighted()).toBe(1);
+    // Positive control: a REAL pointer move (changed coordinates) onto Alpha
+    // does highlight it — the guard is coordinate-based, not mouse-off. (No
+    // mouseMove at the new coordinates first: in a real browser the enter
+    // fires before any move over the new item, against the last recorded
+    // position (10,10).)
+    await act(async () => { fireEvent.mouseOver(screen.getAllByRole('option')[0], { clientX: 30, clientY: 10 }); });
+    expect(highlighted()).toBe(0);
   });
 
   it('passes disabled through while saving: trigger inert and no change emitted', async () => {

@@ -39,6 +39,9 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
     let restore = |reader: &mut R| {
         let _ = reader.seek(SeekFrom::Start(start));
     };
+    // All offsets below are RELATIVE to the saved start position: the reader may be
+    // positioned mid-stream (embedded image), and absolute offsets would scan the
+    // wrong bytes (and restore to the wrong place only by luck).
     let mut header = [0u8; 12];
     if reader.read_exact(&mut header).is_err() {
         restore(reader);
@@ -48,29 +51,79 @@ fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
         restore(reader);
         return false;
     }
-    let riff_end = u64::from(u32::from_le_bytes([
+    let mut riff_end = u64::from(u32::from_le_bytes([
         header[4], header[5], header[6], header[7],
     ]))
     .saturating_add(8);
+    let read_chunk_at = |reader: &mut R, rel: u64| -> Option<([u8; 4], u64)> {
+        reader
+            .seek(SeekFrom::Start(start.saturating_add(rel)))
+            .ok()?;
+        let mut chunk = [0u8; 8];
+        reader.read_exact(&mut chunk).ok()?;
+        Some((
+            [chunk[0], chunk[1], chunk[2], chunk[3]],
+            u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]])),
+        ))
+    };
     let mut offset = 12u64;
     while offset.saturating_add(8) <= riff_end {
-        if reader.seek(SeekFrom::Start(offset)).is_err() {
+        let Some((fourcc, size)) = read_chunk_at(reader, offset) else {
             break;
+        };
+        // Mirror the decoder's bound: image-webp's VP8X branch scans up to
+        // `riff_size - 12` bytes past the VP8X payload, i.e. `riff_end` extended by
+        // the VP8X chunk's rounded size. A chunk planted in that extension is
+        // reachable by the decoder, so the prescan must reach it too.
+        if offset == 12 && &fourcc == b"VP8X" {
+            riff_end = riff_end.saturating_add(size + (size & 1));
         }
-        let mut chunk = [0u8; 8];
-        if reader.read_exact(&mut chunk).is_err() {
-            break;
-        }
-        let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
-        if &chunk[0..4] == b"EXIF" && size > MAX_WEBP_EXIF_BYTES {
+        if &fourcc == b"EXIF" && size > MAX_WEBP_EXIF_BYTES {
             restore(reader);
             return true;
+        }
+        // Descend ANMF frames: image-webp registers the first frame's subchunks as
+        // top-level chunks, so an oversized EXIF subchunk inside an ANMF payload
+        // (after its 16-byte frame header) is reachable by `orientation()` exactly
+        // like a top-level EXIF. Scan subchunk headers within this ANMF's bounds.
+        if &fourcc == b"ANMF" && size > 16 {
+            let anmf_end = offset.saturating_add(8 + size).min(riff_end);
+            let mut sub = offset.saturating_add(8 + 16);
+            while sub.saturating_add(8) <= anmf_end {
+                let Some((sub_fourcc, sub_size)) = read_chunk_at(reader, sub) else {
+                    break;
+                };
+                if &sub_fourcc == b"EXIF" && sub_size > MAX_WEBP_EXIF_BYTES {
+                    restore(reader);
+                    return true;
+                }
+                sub = sub.saturating_add(8 + sub_size + (sub_size & 1));
+            }
         }
         offset = offset.saturating_add(8 + size + (size & 1));
     }
     restore(reader);
     false
 }
+
+/// Decoder limits applied BEFORE `into_decoder()` constructs the format decoder.
+/// The limits matter at construction time: the PNG decoder decompresses its `iCCP`
+/// chunk while reading the header (bounded by the `max_alloc` handed to it), so the
+/// reader must carry the caps before `into_decoder()`/`decode()` runs — setting them
+/// afterwards (the old flow) let the default 512 MiB budget bound a decompression
+/// bomb that the inspect path never needed.
+fn decoder_limits(max_alloc: u64) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits.max_alloc = Some(max_alloc);
+    limits
+}
+
+/// Allocation budget for the dimensions/orientation inspect path: header parsing
+/// only, so an oversized ancillary chunk (PNG `iCCP`, WebP EXIF is prescanned
+/// separately) fails fast instead of decompressing up to the full decode budget.
+const INSPECT_MAX_ALLOC_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Rejects a decoder whose header declares absurd dimensions/total_bytes, before
 /// `from_decoder` allocates the full pixel buffer from those untrusted numbers.
@@ -108,7 +161,8 @@ pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
     if webp_exif_chunk_over_limit(&mut reader) {
         return None;
     }
-    let reader = ImageReader::new(reader).with_guessed_format().ok()?;
+    let mut reader = ImageReader::new(reader).with_guessed_format().ok()?;
+    reader.limits(decoder_limits(INSPECT_MAX_ALLOC_BYTES));
     let mut decoder = reader.into_decoder().ok()?;
     // Limits BEFORE orientation(): asking a WebP decoder for its orientation materializes
     // the EXIF chunk, so an oversized header must be rejected without ever reaching it.
@@ -157,9 +211,10 @@ fn decode_oriented<R: BufRead + Seek>(mut reader: R) -> PhotoApiResult<DynamicIm
             "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
         )));
     }
-    let reader = ImageReader::new(reader)
+    let mut reader = ImageReader::new(reader)
         .with_guessed_format()
         .map_err(PhotoApiError::Io)?;
+    reader.limits(decoder_limits(MAX_DECODE_BYTES));
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
@@ -205,9 +260,10 @@ pub fn decode_photo_for_wgpu_fitted(
             "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
         )));
     }
-    let reader = ImageReader::new(buf_reader)
+    let mut reader = ImageReader::new(buf_reader)
         .with_guessed_format()
         .map_err(PhotoApiError::Io)?;
+    reader.limits(decoder_limits(MAX_DECODE_BYTES));
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
@@ -252,9 +308,10 @@ pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
             "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
         )));
     }
-    let reader = ImageReader::new(buf_reader)
+    let mut reader = ImageReader::new(buf_reader)
         .with_guessed_format()
         .map_err(PhotoApiError::Io)?;
+    reader.limits(decoder_limits(MAX_DECODE_BYTES));
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;

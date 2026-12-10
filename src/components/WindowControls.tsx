@@ -29,12 +29,44 @@ const useTrayReopenable = (): boolean => {
   const [reopenable, setReopenable] = useState(false);
   useEffect(() => {
     let alive = true;
-    // Async-wrapped so a synchronously-throwing invoke also fails closed.
-    void Promise.resolve()
-      .then(() => invoke<boolean>('tray_is_reopenable'))
-      .then((v) => { if (alive) setReopenable(v === true); })
-      .catch(() => { if (alive) setReopenable(false); });
-    return () => { alive = false; };
+    let retryTimer: number | undefined;
+    let attempt = 0;
+    const MAX_RETRIES = 5;
+    const query = () => {
+      // Async-wrapped so a synchronously-throwing invoke also fails closed.
+      void Promise.resolve()
+        .then(() => invoke<boolean>('tray_is_reopenable'))
+        .then((v) => {
+          if (!alive) return;
+          attempt = 0;
+          setReopenable(v === true);
+        })
+        .catch(() => {
+          if (!alive) return;
+          setReopenable(false);
+          // Bounded backoff: a transiently failing query must not stick the
+          // label at "Close" forever when the click would actually hide.
+          if (attempt < MAX_RETRIES) {
+            const delay = Math.min(8000, 500 * 2 ** attempt);
+            attempt += 1;
+            retryTimer = window.setTimeout(query, delay);
+          }
+        });
+    };
+    query();
+    // Re-query on window focus: the tray may have become (un)available
+    // while this window was unfocused, and the label must track it.
+    const onFocus = () => {
+      attempt = 0;
+      if (retryTimer !== undefined) { window.clearTimeout(retryTimer); retryTimer = undefined; }
+      query();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      alive = false;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      window.removeEventListener('focus', onFocus);
+    };
   }, []);
   return reopenable;
 };

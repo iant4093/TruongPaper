@@ -41,6 +41,67 @@ fn kept_part_path(photos_dir: &Path, id: &str) -> std::path::PathBuf {
     photos_dir.join(format!("{id}.jpg.kept"))
 }
 
+/// Alternate kept names for a secured replacement whose canonical kept slot could not
+/// be cleared/renamed onto (e.g. a prior kept file locked on Windows): the canonical
+/// `{id}.jpg.kept` plus `{id}.jpg.kept-<pid>-<counter>` siblings, all discoverable by
+/// the reuse check and the sweep via [`kept_candidate_paths`]/[`kept_id_from_name`].
+async fn kept_candidate_paths(photos_dir: &Path, id: &str) -> Vec<std::path::PathBuf> {
+    let mut out = vec![kept_part_path(photos_dir, id)];
+    if let Ok(mut entries) = tokio::fs::read_dir(photos_dir).await {
+        let prefix = format!("{id}.jpg.kept-");
+        let mut alternates = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(prefix.as_str())
+            {
+                alternates.push(entry.path());
+            }
+        }
+        alternates.sort();
+        out.extend(alternates);
+    }
+    out
+}
+
+/// Photo id for a kept file name (`{id}.jpg.kept` / `{id}.jpg.kept-<suffix>`), if the
+/// id portion is one this crate would accept as a photo id.
+fn kept_id_from_name(name: &str) -> Option<String> {
+    let idx = name.find(".jpg.kept")?;
+    let rest = &name[idx + ".jpg.kept".len()..];
+    if !rest.is_empty() && !rest.starts_with('-') {
+        return None;
+    }
+    let id = &name[..idx];
+    is_safe_photo_id(id).then(|| id.to_string())
+}
+
+/// Moves a secured copy at `source` onto a kept name (canonical first, then unique
+/// alternates), returning the destination it landed at, or `source` itself when every
+/// rename failed (the caller must then NOT disarm its `.part` guard before retrying:
+/// the guard stays armed so the copy is never silently orphaned at the `.part` name
+/// where the next refill sweep would delete the only copy).
+async fn secure_kept_copy(source: &Path, photos_dir: &Path, id: &str) -> std::path::PathBuf {
+    static KEPT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let kept_path = kept_part_path(photos_dir, id);
+    let _ = tokio::fs::remove_file(&kept_path).await;
+    if tokio::fs::rename(source, &kept_path).await.is_ok() {
+        return kept_path;
+    }
+    for _ in 0..8 {
+        let alt = photos_dir.join(format!(
+            "{id}.jpg.kept-{}-{}",
+            std::process::id(),
+            KEPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if tokio::fs::rename(source, &alt).await.is_ok() {
+            return alt;
+        }
+    }
+    source.to_path_buf()
+}
+
 /// Removes leftover `*.jpg.part` files from cancelled/failed downloads. Runs at refill start;
 /// refills are serialized by the caller, so no live download can own one of these files.
 /// `*.jpg.kept` replacements are NOT swept here: they are reused (size-verified against the
@@ -59,6 +120,107 @@ async fn sweep_stale_parts(photos_dir: &Path) {
             .is_some_and(|n| n.ends_with(".jpg.part"))
         {
             let _ = tokio::fs::remove_file(&path).await;
+        }
+    }
+}
+
+/// Reconciles kept replacements at refill start. A kept file is only worth keeping
+/// while it is the ONLY copy of a photo a later attempt may still need: it is deleted
+/// when the photo is blacklisted, when a cached row exists and the photo no longer
+/// matches the active filter (album/featured/orientation), when a usable final file
+/// already sits on disk (the kept copy is a duplicate), or when the kept file itself
+/// is unusable (empty/oversized). Kept files with no cache row and no blacklist are
+/// kept: with no row there is nothing to match the filter against, and the file may
+/// be the only copy of its download. Their bytes are additionally counted toward the
+/// cache budget in core's eviction planning, and eviction/clear-cache remove the
+/// kept sibling of every file they delete.
+async fn sweep_kept_files(
+    photos_dir: &Path,
+    db: &Arc<Mutex<Connection>>,
+    filter: &PhotoFilter,
+    currently_displayed_ids: &[String],
+) {
+    // Collect candidates first (no DB lock during directory IO).
+    let mut candidates: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
+    let Ok(mut entries) = tokio::fs::read_dir(photos_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Some(id) = entry
+            .file_name()
+            .to_string_lossy()
+            .rsplit('/')
+            .next()
+            .and_then(kept_id_from_name)
+        else {
+            continue;
+        };
+        let len = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
+        candidates.push((id, entry.path(), len));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let valid_slugs: Vec<String> = filter
+        .album_slugs
+        .iter()
+        .filter_map(|s| parse_album_slug(s))
+        .collect();
+    let delete_ids: HashSet<String> = {
+        let conn = db.lock();
+        let mut delete = HashSet::new();
+        for (id, _, len) in &candidates {
+            if delete.contains(id) {
+                continue;
+            }
+            // Unusable kept copy (empty/oversized): can never be promoted.
+            if *len == 0 || *len > MAX_IMAGE_BYTES as u64 {
+                delete.insert(id.clone());
+                continue;
+            }
+            let row = get_cached_photo(&conn, id).ok().flatten();
+            let blacklisted = classify_candidate(
+                &conn,
+                id,
+                row.as_ref().map(|r| r.width),
+                row.as_ref().map(|r| r.height),
+                filter.required_orientation.as_deref(),
+                currently_displayed_ids,
+            )
+            .map(|status| status == CandidateStatus::Blacklisted)
+            .unwrap_or(false);
+            if blacklisted {
+                delete.insert(id.clone());
+                continue;
+            }
+            // A usable final already on disk makes every kept copy a duplicate.
+            let final_path = photos_dir.join(format!("{id}.jpg"));
+            let final_usable = std::fs::metadata(&final_path)
+                .map(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64)
+                .unwrap_or(false);
+            if final_usable {
+                delete.insert(id.clone());
+                continue;
+            }
+            // Filtered out: only decidable when a cached row carries the metadata.
+            if let Some(row) = &row {
+                let filtered_out = (filter.featured_only && !row.featured)
+                    || filter
+                        .required_orientation
+                        .as_deref()
+                        .is_some_and(|req| row.orientation != req)
+                    || (!filter.album_slugs.is_empty()
+                        && !valid_slugs.iter().any(|s| s == &row.album_slug));
+                if filtered_out {
+                    delete.insert(id.clone());
+                }
+            }
+        }
+        delete
+    };
+    for (id, path, _) in &candidates {
+        if delete_ids.contains(id) {
+            let _ = tokio::fs::remove_file(path).await;
         }
     }
 }
@@ -93,12 +255,12 @@ fn note_rejection(app_data_dir: &Path, id: &str) -> bool {
 }
 use truongpaper_core::{
     classify_candidate, count_eligible_in_deck, count_unused_in_queue,
-    evict_old_cached_files_preserving_history_unlocked, invalidate_photo_deck, local_day,
-    next_deck_candidates, now_ms, parse_album_slug, photo_deck_count, photo_deck_refreshed_at,
-    prune_other_width_decks, record_photo_download, refresh_cached_photo_metadata,
-    reset_exhausted_filter_history, set_cached_photo_shuffle_order, sync_photo_deck,
-    update_deck_photo_dimensions, upsert_cached_photo, CandidateStatus, DeckPhotoEntry,
-    NewCachedPhoto, Orientation, PhotoFilter,
+    evict_old_cached_files_preserving_history_unlocked, get_cached_photo, invalidate_photo_deck,
+    local_day, next_deck_candidates, now_ms, parse_album_slug, photo_deck_count,
+    photo_deck_refreshed_at, prune_other_width_decks, record_photo_download,
+    refresh_cached_photo_metadata, reset_exhausted_filter_history, set_cached_photo_shuffle_order,
+    sync_photo_deck, update_deck_photo_dimensions, upsert_cached_photo, CandidateStatus,
+    DeckPhotoEntry, NewCachedPhoto, Orientation, PhotoFilter,
 };
 
 /// Largest image the refill loop will accept. The API serves display-sized JPEGs (quality 92,
@@ -335,6 +497,7 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     let photos_dir = app_data_dir.join("wallpapers").join("photos");
     tokio::fs::create_dir_all(&photos_dir).await?;
     sweep_stale_parts(&photos_dir).await;
+    sweep_kept_files(&photos_dir, db, filter, currently_displayed_ids).await;
 
     let deck_key = filter.deck_key();
     let (deck_count, needs_refresh) = {
@@ -393,6 +556,7 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 
     let mut downloads = 0_usize;
     let mut api_rejections = 0_usize;
+    let mut local_failures = 0_usize;
     let mut did_reset = false;
     let mut skipped_ids: HashSet<String> = held_rejections(app_data_dir).into_iter().collect();
 
@@ -530,6 +694,20 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                     all_ready = false;
                     progressed = true;
                     break;
+                }
+                DownloadStep::LocalFailure => {
+                    // Local promotion/filesystem failure for this candidate only:
+                    // skip it for the rest of this refill and try the next deck
+                    // candidate instead of aborting the whole refill.
+                    local_failures += 1;
+                    tracing::warn!(
+                        id = %meta.id,
+                        local_failures,
+                        "skipping photo after local promotion failure; continuing refill"
+                    );
+                    skipped_ids.insert(meta.id.clone());
+                    all_ready = false;
+                    progressed = true;
                 }
             }
         }
@@ -680,10 +858,20 @@ async fn fetch_deck_entries<T: PhotoTransport>(
 }
 
 enum DownloadStep {
-    Cached { width: u32, height: u32 },
+    Cached {
+        width: u32,
+        height: u32,
+    },
     RateLimited,
     Offline,
-    Rejected { stale_url: bool },
+    Rejected {
+        stale_url: bool,
+    },
+    /// Local filesystem failure promoting/securing this candidate (final path could
+    /// not be cleared, kept-copy promotion rename failed, …): the candidate is
+    /// skipped for this refill instead of aborting the whole refill, and the secured
+    /// copy (if any) stays on disk for a later attempt.
+    LocalFailure,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -738,74 +926,88 @@ async fn download_and_cache_photo<T: PhotoTransport>(
     // Reuse a secured replacement kept by an earlier attempt whose final-path removal
     // failed: verify it (non-empty, within the size cap, and exactly the API byte count
     // when the API reported one) and promote it onto the final path BEFORE spending a
-    // re-download. The kept file is only deleted when this verification fails or the
-    // promotion replaces it.
-    let kept_path = kept_part_path(photos_dir, &meta.id);
+    // re-download. A kept file that FAILS verification is not deleted yet: like the
+    // non-reusable final leftover above, it is only removed once a replacement has
+    // been secured, so a throttled/offline/rejected re-download leaves it untouched.
+    let mut stale_kept: Vec<std::path::PathBuf> = Vec::new();
     let mut reused_kept = false;
     if !reusable {
-        match tokio::fs::metadata(&kept_path).await {
-            Ok(m)
-                if m.is_file()
-                    && m.len() > 0
-                    && m.len() <= MAX_IMAGE_BYTES as u64
-                    && (meta.bytes == 0 || m.len() == meta.bytes) =>
-            {
-                let remove_final = if final_path.exists() {
-                    tokio::fs::remove_file(&final_path).await
-                } else {
-                    Ok(())
+        let candidates = kept_candidate_paths(photos_dir, &meta.id).await;
+        for (idx, candidate) in candidates.iter().enumerate() {
+            let Ok(m) = tokio::fs::metadata(candidate).await else {
+                continue;
+            };
+            let verified = m.is_file()
+                && m.len() > 0
+                && m.len() <= MAX_IMAGE_BYTES as u64
+                && (meta.bytes == 0 || m.len() == meta.bytes);
+            if !verified {
+                stale_kept.push(candidate.clone());
+                continue;
+            }
+            let remove_final = if final_path.exists() {
+                tokio::fs::remove_file(&final_path).await
+            } else {
+                Ok(())
+            };
+            if let Err(e) = remove_final {
+                let existing_usable = match tokio::fs::metadata(&final_path).await {
+                    Ok(m) => m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64,
+                    Err(_) => false,
                 };
-                if let Err(e) = remove_final {
-                    let existing_usable = match tokio::fs::metadata(&final_path).await {
-                        Ok(m) => m.is_file() && m.len() > 0 && m.len() <= MAX_IMAGE_BYTES as u64,
-                        Err(_) => false,
-                    };
-                    if existing_usable {
-                        // The kept file appeared while a usable final landed: drop the
-                        // duplicate kept copy and cache the existing final as before.
-                        let _ = tokio::fs::remove_file(&kept_path).await;
-                        skip_rename = true;
-                    } else {
-                        // Final still cannot be cleared: keep the secured replacement
-                        // (it survives the next refill sweep) and fail this attempt.
-                        return Err(PhotoApiError::Io(std::io::Error::new(
-                            e.kind(),
-                            format!(
-                                "could not remove leftover photo {}; secured replacement kept at {}: {e}",
-                                final_path.display(),
-                                kept_path.display()
-                            ),
-                        )));
+                if existing_usable {
+                    // The kept file appeared while a usable final landed: drop the
+                    // duplicate kept copies (the replacement — the existing final —
+                    // is already secured on disk) and cache that final as before.
+                    let _ = tokio::fs::remove_file(candidate).await;
+                    for stale in stale_kept.drain(..) {
+                        let _ = tokio::fs::remove_file(&stale).await;
                     }
+                    skip_rename = true;
+                    break;
                 }
-                if !skip_rename {
-                    match tokio::fs::rename(&kept_path, &final_path).await {
-                        Ok(()) => {
-                            reused_kept = true;
-                            did_download = true;
-                        }
-                        Err(e) => {
-                            // Promotion failed: the kept file is still the only copy of
-                            // the download; leave it in place for the next attempt.
-                            return Err(PhotoApiError::Io(std::io::Error::new(
-                                e.kind(),
-                                format!(
-                                    "could not promote kept photo replacement {} onto {}; kept at {}: {e}",
-                                    kept_path.display(),
-                                    final_path.display(),
-                                    kept_path.display()
-                                ),
-                            )));
-                        }
+                // Final still cannot be cleared: the secured replacement stays at
+                // its kept name for the next attempt; skip this candidate instead
+                // of aborting the whole refill.
+                tracing::warn!(
+                    id = %meta.id,
+                    final_path = %final_path.display(),
+                    kept = %candidate.display(),
+                    err = %e,
+                    "could not remove leftover photo; secured replacement kept, skipping candidate"
+                );
+                return Ok(DownloadStep::LocalFailure);
+            }
+            if skip_rename {
+                break;
+            }
+            match tokio::fs::rename(candidate, &final_path).await {
+                Ok(()) => {
+                    reused_kept = true;
+                    did_download = true;
+                    // Replacement secured at the final path: unverified/duplicate
+                    // kept copies may now go (the promoted copy is the final).
+                    for stale in stale_kept.drain(..) {
+                        let _ = tokio::fs::remove_file(&stale).await;
                     }
+                    for rest in &candidates[idx + 1..] {
+                        let _ = tokio::fs::remove_file(rest).await;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    // Promotion failed: the kept file is still the only copy of
+                    // the download; leave it in place, skip this candidate, and
+                    // let the refill continue with others.
+                    tracing::warn!(
+                        id = %meta.id,
+                        kept = %candidate.display(),
+                        err = %e,
+                        "could not promote kept photo replacement; keeping it and skipping candidate"
+                    );
+                    return Ok(DownloadStep::LocalFailure);
                 }
             }
-            Ok(_) => {
-                // Kept file exists but fails verification (size mismatch / oversize /
-                // empty): it can never be promoted, so remove it now and re-download.
-                let _ = tokio::fs::remove_file(&kept_path).await;
-            }
-            Err(_) => {}
         }
     }
     if !reusable && !reused_kept && !skip_rename {
@@ -877,38 +1079,42 @@ async fn download_and_cache_photo<T: PhotoTransport>(
                     // delete it as an orphaned fresh download, nor burn a download slot.
                     did_download = false;
                     let _ = tokio::fs::remove_file(&part_path).await;
+                    // The existing usable final is the secured replacement: stale
+                    // kept copies are duplicates now and may go.
+                    for stale in stale_kept.drain(..) {
+                        let _ = tokio::fs::remove_file(&stale).await;
+                    }
                 } else {
-                    // Move the secured replacement to its sweep-exempt `.jpg.kept` name
-                    // (replacing any older kept copy): a leftover `.jpg.part` would be
-                    // deleted by the next refill's sweep before it could be reused.
-                    let _ = tokio::fs::remove_file(&kept_path).await;
-                    let kept_dest = match tokio::fs::rename(&part_path, &kept_path).await {
-                        Ok(()) => kept_path.clone(),
-                        Err(rename_err) => {
-                            tracing::warn!(
-                                id = %meta.id,
-                                err = %rename_err,
-                                "could not rename secured replacement to its kept name; leaving it at the part path"
-                            );
-                            part_path.clone()
-                        }
-                    };
+                    // Move the secured replacement to a sweep-exempt `.jpg.kept` name:
+                    // a leftover `.jpg.part` would be deleted by the next refill's
+                    // sweep before it could be reused. `secure_kept_copy` tries the
+                    // canonical kept name, then unique alternate kept names when a
+                    // prior kept file cannot be removed/renamed onto. The `.part`
+                    // guard is disarmed ONLY once the copy is secured at a kept
+                    // name; if every rename fails the guard stays armed (its drop
+                    // removes the stranded `.part`) rather than disarming first and
+                    // leaking the only copy at a sweep-deleted name.
+                    let kept_dest = secure_kept_copy(&part_path, photos_dir, &meta.id).await;
+                    let secured = kept_dest != part_path;
                     tracing::warn!(
                         id = %meta.id,
                         path = %final_path.display(),
                         replacement = %kept_dest.display(),
+                        secured,
                         err = %e,
                         "could not remove leftover photo file; keeping secured replacement"
                     );
-                    part_guard.keep();
-                    return Err(PhotoApiError::Io(std::io::Error::new(
-                        e.kind(),
-                        format!(
-                            "could not remove leftover photo {}; secured replacement kept at {}: {e}",
-                            final_path.display(),
-                            kept_dest.display()
-                        ),
-                    )));
+                    if secured {
+                        part_guard.keep();
+                        // Replacement secured at its kept name: stale/unverified
+                        // kept copies from earlier attempts may now go.
+                        for stale in stale_kept.drain(..) {
+                            if stale != kept_dest {
+                                let _ = tokio::fs::remove_file(&stale).await;
+                            }
+                        }
+                    }
+                    return Ok(DownloadStep::LocalFailure);
                 }
             }
         }
@@ -916,9 +1122,34 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         // and charge the budgets — a failed rename/insert must neither burn a daily download
         // slot nor cost the user already-cached photos.
         if !skip_rename {
-            if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(e.into());
+            match tokio::fs::rename(&part_path, &final_path).await {
+                Ok(()) => {
+                    // Replacement secured at the final path: unverified kept
+                    // copies from earlier attempts are duplicates now.
+                    for stale in stale_kept.drain(..) {
+                        let _ = tokio::fs::remove_file(&stale).await;
+                    }
+                }
+                Err(e) => {
+                    // Promotion rename failed: secure the download at a kept name
+                    // (guard disarmed only once secured there) and skip this
+                    // candidate instead of aborting the refill. Stale kept copies
+                    // stay: no replacement was secured at the final path.
+                    let kept_dest = secure_kept_copy(&part_path, photos_dir, &meta.id).await;
+                    let secured = kept_dest != part_path;
+                    tracing::warn!(
+                        id = %meta.id,
+                        final_path = %final_path.display(),
+                        replacement = %kept_dest.display(),
+                        secured,
+                        err = %e,
+                        "could not promote downloaded photo; keeping secured replacement and skipping candidate"
+                    );
+                    if secured {
+                        part_guard.keep();
+                    }
+                    return Ok(DownloadStep::LocalFailure);
+                }
             }
         }
     }
@@ -963,11 +1194,23 @@ async fn download_and_cache_photo<T: PhotoTransport>(
         },
     ) {
         if did_download {
-            // Not committed: remove the orphaned file so the daily budget stays unspent and
-            // the next attempt downloads afresh.
-            let _ = tokio::fs::remove_file(&final_path).await;
+            // Not committed: restore the promoted/downloaded final to its kept name
+            // instead of deleting the only copy, so the daily budget stays unspent
+            // and the next attempt can re-promote it without a re-download. Only
+            // when no kept name could be secured at all does the file go (an
+            // orphaned final with no DB row would burn cache budget forever).
+            let kept_dest = secure_kept_copy(&final_path, photos_dir, &meta.id).await;
+            if kept_dest == final_path {
+                let _ = tokio::fs::remove_file(&final_path).await;
+            }
         }
         return Err(err);
+    }
+    // Committed: any kept copies of this photo are duplicates of the final file
+    // (e.g. left beside a reusable final). The replacement is secured at the final
+    // path, so they may go rather than squatting outside the cache budget.
+    for kept in kept_candidate_paths(photos_dir, &meta.id).await {
+        let _ = tokio::fs::remove_file(&kept).await;
     }
     if did_download {
         *downloads += 1;
@@ -1015,12 +1258,14 @@ async fn refill_queue_limited<T: PhotoTransport>(
     let photos_dir = app_data_dir.join("wallpapers").join("photos");
     tokio::fs::create_dir_all(&photos_dir).await?;
     sweep_stale_parts(&photos_dir).await;
+    sweep_kept_files(&photos_dir, db, filter, currently_displayed_ids).await;
 
     let mut attempts = 0_usize;
     let mut consecutive_queue_dups = 0_usize;
     let mut queue_dups_total = 0_usize;
     let mut history_dups = 0_usize;
     let mut api_rejections = 0_usize;
+    let mut local_failures = 0_usize;
     let mut downloads = 0_usize;
     // Held rejections (recorded by the deck path and by this path) must also keep the
     // random fallback from re-downloading a photo whose signed link keeps failing.
@@ -1175,6 +1420,19 @@ async fn refill_queue_limited<T: PhotoTransport>(
                 let _ = note_rejection(app_data_dir, &meta.id);
                 skipped_ids.insert(meta.id.clone());
                 api_rejections += 1;
+                continue;
+            }
+            DownloadStep::LocalFailure => {
+                // Local promotion/filesystem failure for this candidate only: skip
+                // it for the rest of this refill and keep refilling others instead
+                // of aborting via `?`. Attempts already counted bound the loop.
+                local_failures += 1;
+                tracing::warn!(
+                    id = %meta.id,
+                    local_failures,
+                    "skipping photo after local promotion failure; continuing refill"
+                );
+                skipped_ids.insert(meta.id.clone());
                 continue;
             }
         }

@@ -178,6 +178,88 @@ impl<T> SendRetained<T> {
     }
 }
 
+/// Retained AVFoundation objects whose on-main release timed out and must
+/// never be dropped on an arbitrary thread: releasing an `AVPlayer` graph
+/// off the main queue can crash, whereas parking the references here (and
+/// retrying on the next decoder drop) at worst leaks the objects. Statics
+/// are never dropped, so an entry that never gets retried is an intentional
+/// leak, not an off-main dealloc.
+type PendingAvRelease = (
+    SendRetained<AnyObject>,
+    SendRetained<AnyObject>,
+    SendRetained<AnyObject>,
+    Option<SendRetained<AnyObject>>,
+);
+static PENDING_AV_RELEASES: parking_lot::Mutex<Vec<PendingAvRelease>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// Releases `pending` on the main queue, reclaiming it (undropped) when the
+/// dispatch times out unrun instead of losing it to the timed-out closure:
+/// the fields live in a shared cell the closure takes from, so a dropped
+/// closure leaves them in the cell for the caller. `Err(pending)` means
+/// "not released, still owned by the caller"; `Ok` means the main-queue
+/// block claimed (and released) them there.
+fn release_retained_on_main_reclaimable(
+    pending: PendingAvRelease,
+    timeout: Option<Duration>,
+) -> std::result::Result<(), PendingAvRelease> {
+    let cell = std::sync::Arc::new(std::sync::Mutex::new(Some(pending)));
+    let cell_in_block = std::sync::Arc::clone(&cell);
+    let ran = on_main_impl(
+        move || {
+            if let Some((player, item, output, token)) = cell_in_block.lock().unwrap().take() {
+                let player = player.into_inner();
+                let item = item.into_inner();
+                let output = output.into_inner();
+                let token = token.map(|t| t.into_inner());
+                // Dropping on the main queue (via these bindings going out
+                // of scope at the end of the block) is the point.
+                drop(player);
+                drop(item);
+                drop(output);
+                drop(token);
+            }
+        },
+        timeout,
+    )
+    .is_some();
+    if ran {
+        return Ok(());
+    }
+    let reclaimed = cell.lock().unwrap().take();
+    match reclaimed {
+        Some(pending) => Err(pending),
+        // The main-queue block claimed the cell (it ran, or panicked there
+        // after taking the fields): they were handled on the main queue.
+        None => Ok(()),
+    }
+}
+
+/// Best-effort retry of parked releases (bounded short budget per entry);
+/// entries that still cannot run are re-parked undropped.
+fn flush_pending_av_releases() {
+    let entries: Vec<PendingAvRelease> = PENDING_AV_RELEASES.lock().drain(..).collect();
+    if entries.is_empty() {
+        return;
+    }
+    let mut failed = Vec::new();
+    for entry in entries {
+        if let Err(entry) =
+            release_retained_on_main_reclaimable(entry, Some(Duration::from_millis(250)))
+        {
+            failed.push(entry);
+        }
+    }
+    if !failed.is_empty() {
+        tracing::warn!(
+            "{} pending AVFoundation release(s) still could not run on the main \
+             queue; keeping them parked (never released off-main)",
+            failed.len()
+        );
+        PENDING_AV_RELEASES.lock().extend(failed);
+    }
+}
+
 /// Runs `f` on the main queue (AVPlayer is `@MainActor`-isolated): inline when already on
 /// the main thread, otherwise dispatched there and awaited. If the main queue does not
 /// service the block within 500 ms (e.g. unit tests, whose harness thread never spins a
@@ -964,29 +1046,49 @@ impl MacVideoDecoder {
     /// Releases the retained fields (and the observer token) on the main
     /// queue after a successful cleanup, so the final release of the
     /// main-actor-isolated AVPlayer graph happens there instead of on
-    /// whatever thread drops this struct. A timed-out release dispatch
-    /// drops the work unrun on this thread (the degraded pre-existing
-    /// behavior for a wedged main queue) and is logged.
+    /// whatever thread drops this struct. A timed-out dispatch would drop
+    /// its closure unrun on this thread — releasing the AVFoundation refs
+    /// off-main, which can crash — so the fields are held in a reclaimable
+    /// cell, retried a bounded number of times, and finally parked in the
+    /// pending-release list (retried on the next decoder drop, otherwise
+    /// intentionally leaked): a leaked player is safer than an off-main
+    /// dealloc.
     fn release_taken_fields(
         &mut self,
         token: Option<SendRetained<AnyObject>>,
         timeout: Option<Duration>,
     ) {
+        flush_pending_av_releases();
         let Some((player, item, output)) = self.take_retained_fields() else {
             return;
         };
-        if !release_retained_on_main(
+        let mut pending: PendingAvRelease = (
             SendRetained(player),
             SendRetained(item),
             SendRetained(output),
             token,
-            timeout,
-        ) {
-            tracing::warn!(
-                "macOS video decoder: retained AVFoundation objects could not be \
-                 released on the main queue within budget; released on the drop thread"
-            );
+        );
+        for attempt in 0..3 {
+            let attempt_timeout = if attempt == 0 {
+                timeout
+            } else {
+                // Bounded retries: the first attempt already waited the
+                // caller's budget; later ones only need a short window for
+                // a busy (not wedged) main queue to service the block.
+                timeout.map(|_| Duration::from_millis(500))
+            };
+            match release_retained_on_main_reclaimable(pending, attempt_timeout) {
+                Ok(()) => return,
+                Err(fields) => pending = fields,
+            }
         }
+        tracing::warn!(
+            "macOS video decoder: retained AVFoundation objects could not be \
+             released on the main queue after bounded retries; parking them in \
+             the pending-release list (intentionally leaked if never retried, \
+             never released off-main)"
+        );
+        PENDING_AV_RELEASES.lock().push(pending);
     }
 
     /// Hands the retained fields to a detached thread that releases them on
@@ -1033,12 +1135,17 @@ impl MacVideoDecoder {
             }
         }
         if !spawned_ok {
-            // The cell (and the retained objects in it) drops here, on the
-            // drop thread: degraded, but only when no thread could spawn.
-            tracing::warn!(
-                "detached video release thread unavailable; retained \
-                 AVFoundation objects will be released on the drop thread"
-            );
+            // No thread could spawn: park the fields in the pending-release
+            // list (retried on the next decoder drop) instead of letting the
+            // cell drop them on this thread — never release off-main.
+            if let Some(pending) = cell.lock().unwrap().take() {
+                tracing::warn!(
+                    "detached video release thread unavailable; parking retained \
+                     AVFoundation objects in the pending-release list (intentionally \
+                     leaked if never retried, never released off-main)"
+                );
+                PENDING_AV_RELEASES.lock().push(pending);
+            }
         }
     }
 }
@@ -1200,6 +1307,14 @@ impl Drop for MacVideoDecoder {
                 "macOS video decoder cleanup still timed out; \
                  loop observer may leak"
             );
+            // Still release this struct's own retained refs on the main
+            // queue (bounded retries, then the pending-release list)
+            // rather than letting the fields drop off-main at the end of
+            // `drop`. The observer block keeps the player alive until it
+            // is removed, so releasing our refs here cannot deallocate a
+            // player the observer still references.
+            drop(token_clone);
+            self.release_taken_fields(token, Some(Duration::from_secs(2)));
         }
     }
 }

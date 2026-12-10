@@ -72,6 +72,10 @@ interface SettingsBusyState {
    *  the draft adoption can tell our own echo (settle) and a rejected save's
    *  revert (keep the attempted draft) from a genuine external replacement. */
   hotkeyProtection: { kind: 'self' | 'failed'; nextHotkey: string; pauseHotkey: string } | null;
+  /** Last props the hotkey form reconciled against, registry-stored like the
+   *  draft: a per-instance ref re-initializes on remount and would miss an
+   *  external replacement that landed while the form was unmounted. */
+  hotkeyPrevProps: { nextHotkey: string; pauseHotkey: string } | null;
   /** Update check/install progress, lifted for the same remount reason. */
   updateMsg: string | null;
   checking: boolean;
@@ -87,6 +91,7 @@ let settingsBusyState: SettingsBusyState = {
   hotkeySaving: false,
   hotkeyStatus: null,
   hotkeyProtection: null,
+  hotkeyPrevProps: null,
   updateMsg: null,
   checking: false,
   progress: null,
@@ -120,16 +125,22 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
   const status = registry.hotkeyStatus;
   const saving = registry.hotkeySaving;
   const dirty = next.trim() !== nextHotkey.trim() || pause.trim() !== pauseHotkey.trim();
-  const prevPropsRef = useRef({ nextHotkey, pauseHotkey });
   const draftNextRef = useRef(next);
   draftNextRef.current = next;
   const draftPauseRef = useRef(pause);
   draftPauseRef.current = pause;
   useEffect(() => {
-    const prev = prevPropsRef.current;
+    // Prev props live in the module registry, not a per-instance ref: a
+    // remount re-initializing the ref from current props would call an
+    // external replacement that landed while unmounted "no change" and
+    // keep the stale draft over the new saved values.
+    const prev = settingsBusyState.hotkeyPrevProps ?? { nextHotkey, pauseHotkey };
     const external = prev.nextHotkey !== nextHotkey || prev.pauseHotkey !== pauseHotkey;
-    if (!external) return; // a null draft follows the props; a typed draft is preserved
-    prevPropsRef.current = { nextHotkey, pauseHotkey };
+    if (!external) {
+      if (!settingsBusyState.hotkeyPrevProps) setSettingsBusy({ hotkeyPrevProps: { nextHotkey, pauseHotkey } });
+      return; // a null draft follows the props; a typed draft is preserved
+    }
+    const reconciled = { nextHotkey, pauseHotkey };
     // Our own writes echoed back through the props, and a failed save's
     // revert to the pre-edit values, are not external replacements (the
     // protection record lives in the registry with the draft, so this
@@ -138,20 +149,27 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
     if (protection && protection.nextHotkey === nextHotkey && protection.pauseHotkey === pauseHotkey) {
       if (protection.kind === 'self'
         && draftNextRef.current.trim() === nextHotkey && draftPauseRef.current.trim() === pauseHotkey) {
-        // Echo of our own save, draft still what we saved: settle to props.
-        setSettingsBusy({ hotkeyProtection: null, hotkeyDraft: null });
+        // Echo of our own save, draft still what we saved: settle to props —
+        // unless the save is still in flight, in which case keep the draft
+        // until success is confirmed (a later failure must still have the
+        // attempted values; the save's own success path nulls the draft).
+        if (settingsBusyState.hotkeySaving) {
+          setSettingsBusy({ hotkeyProtection: null, hotkeyPrevProps: reconciled });
+        } else {
+          setSettingsBusy({ hotkeyProtection: null, hotkeyDraft: null, hotkeyPrevProps: reconciled });
+        }
       } else {
         // Failed-save revert (keep the attempted draft for fix-and-retry), or
         // our echo while the user has since typed on: consume the one-shot
         // protection and keep the current draft.
-        setSettingsBusy({ hotkeyProtection: null });
+        setSettingsBusy({ hotkeyProtection: null, hotkeyPrevProps: reconciled });
       }
       return;
     }
     // A genuine external replacement (e.g. a backup restore) wins over a
     // draft. Consuming any stale protection here too stops it lingering and
     // later swallowing an unrelated change carrying the same values.
-    setSettingsBusy({ hotkeyProtection: null, hotkeyDraft: null });
+    setSettingsBusy({ hotkeyProtection: null, hotkeyDraft: null, hotkeyPrevProps: reconciled });
   }, [nextHotkey, pauseHotkey]);
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -172,7 +190,11 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
       setSettingsBusy({ hotkeyStatus: { error: false, text: 'Shortcuts saved' } });
       toast.success('Shortcuts saved');
     } catch (err) {
+      // Restore the attempted draft: a self-echo may already have settled
+      // (nulled) it before the failure landed, and the fields must keep
+      // showing what the user typed so it can be fixed and retried.
       setSettingsBusy({
+        hotkeyDraft: { next: attempted.nextHotkey, pause: attempted.pauseHotkey },
         hotkeyProtection: { kind: 'failed', ...preEdit },
         hotkeyStatus: { error: true, text: errorMessage(err) },
       });
@@ -226,11 +248,30 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
     setLoadFailed(false);
     let cancelled = false;
     let retryTimer: number | undefined;
+    // Generation of the pending retry: a timer scheduled by a superseded
+    // attempt must not fire a load at all (its token check alone would
+    // still mint a fresh load that races the current one).
+    let retryGeneration = 0;
+    const scheduleRetry = (attempt: number) => {
+      const generation = ++retryGeneration;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      retryTimer = window.setTimeout(() => {
+        if (cancelled || generation !== retryGeneration) return;
+        retryTimer = undefined;
+        load(attempt + 1);
+      }, Math.min(8000, 500 * 2 ** attempt));
+    };
     const load = (attempt: number) => {
       const token = ++loadTokenRef.current;
       invoke<GpuAdapterInfo[]>('gpu_list_adapters')
         .then((list) => {
           if (cancelled || token !== loadTokenRef.current) return;
+          // An empty-but-successful list has not landed: the adapter
+          // enumeration may not be ready yet, and judging a saved adapter
+          // against [] would claim "(not found)" for a GPU that exists.
+          // Keep retrying with bounded backoff until non-empty or the
+          // value changes (effect cleanup cancels).
+          if (!Array.isArray(list) || list.length === 0) { scheduleRetry(attempt); return; }
           setAdapters(list);
           setLoadFailed(false);
         })
@@ -239,7 +280,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
           // Keep the previous good list (never blank it on failure) and
           // retry with backoff until a load succeeds or the value changes.
           setLoadFailed(true);
-          retryTimer = window.setTimeout(() => load(attempt + 1), Math.min(8000, 500 * 2 ** attempt));
+          scheduleRetry(attempt);
         });
     };
     load(0);
@@ -247,6 +288,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
     const timer = window.setTimeout(() => load(0), 2500);
     return () => {
       cancelled = true;
+      retryGeneration += 1;
       loadTokenRef.current += 1;
       window.clearTimeout(timer);
       if (retryTimer !== undefined) window.clearTimeout(retryTimer);
@@ -273,7 +315,7 @@ export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => vo
   // actually succeeded: while loading show a placeholder, and on failure retain
   // the saved name with an error note instead of claiming it does not exist.
   if (!options.some(([key]) => key === selected)) {
-    const suffix = adapters === null ? ' (loading…)' : loadFailed ? " (couldn't load list)" : ' (not found)';
+    const suffix = loadFailed ? " (couldn't load list)" : adapters === null ? ' (loading…)' : ' (not found)';
     options.push([selected, selected.replace(/^adapter:/, '') + suffix]);
   }
   const inUse = list.find((a) => a.inUse);

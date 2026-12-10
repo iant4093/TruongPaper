@@ -92,6 +92,12 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
     let mut in_string = false;
     let mut escaped = false;
     let mut at_token_boundary = true;
+    // The parser recognises `#base` only in the preamble before the root pair
+    // opens (`depth == 0 && !root_seen`): inside an object it is an ordinary key
+    // whose value is an escaped quoted string, not a raw one. `root_seen` latches
+    // at the first normal token/`{` so a `#base` after the root pair begins (or
+    // after it closes, back at depth 0) is never given raw-string treatment.
+    let mut root_seen = false;
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
@@ -113,6 +119,9 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
         match c {
             c if is_ascii_ws(c) => at_token_boundary = true,
             '"' => {
+                if depth == 0 {
+                    root_seen = true;
+                }
                 in_string = true;
                 at_token_boundary = false;
             }
@@ -128,10 +137,16 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 at_token_boundary = true;
             }
             '#' if at_token_boundary
+                && depth == 0
+                && !root_seen
                 && chars.get(i..i + 4) == Some(&['b', 'a', 's', 'e'])
-                && chars
-                    .get(i + 4)
-                    .is_some_and(|n| is_ascii_ws(*n) || *n == '"') =>
+                // The parser's `skip` after `#base` allows zero whitespace before a
+                // `//` comment too: accept ws, a quote, or an immediate `//`.
+                && chars.get(i + 4).is_some_and(|n| {
+                    is_ascii_ws(*n)
+                        || *n == '"'
+                        || (*n == '/' && chars.get(i + 5) == Some(&'/'))
+                }) =>
             {
                 // `#base` directive: the parser consumes exactly ONE following
                 // token (quoted or bare) as its value. Mirror that here: consume
@@ -185,6 +200,7 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 }
             }
             '{' => {
+                root_seen = true;
                 depth += 1;
                 if depth > MAX_VDF_DEPTH {
                     return false;
@@ -195,7 +211,12 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 depth = depth.saturating_sub(1);
                 at_token_boundary = true;
             }
-            _ => at_token_boundary = false,
+            _ => {
+                if depth == 0 {
+                    root_seen = true;
+                }
+                at_token_boundary = false;
+            }
         }
     }
     true

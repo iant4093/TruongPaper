@@ -321,6 +321,10 @@ export function createMockBackend(
   const current1 = makePhoto({ isFavorite: true, lastShownAt: Date.now() - 300_000 });
   const current2 = makePhoto({ lastShownAt: Date.now() - 200_000 });
   const favorites = new Map([[current1.id, current1]]);
+  /** Previously-shown cached photos rotated away from a display (backend
+   *  `PreviouslyShown` pool): still on disk, so rotation can fall back to them
+   *  and they can still be favorited, until evicted/cleared/blacklisted. */
+  const shownPool = new Map<string, PhotoItem>();
   let queue: PhotoItem[] = Array.from({ length: 5 }, () => makePhoto());
   let currentByMonitor: Record<string, PhotoItem | null> = { 'DISPLAY-1': current1, 'DISPLAY-2': current2 };
   let filterMode: FilterMode = 'featured';
@@ -524,10 +528,19 @@ export function createMockBackend(
 
   const updatePhoto = (id: string, patch: Partial<PhotoItem>) => {
     queue = queue.map((p) => (p.id === id ? { ...p, ...patch } : p));
+    const pooled = shownPool.get(id);
+    if (pooled) shownPool.set(id, { ...pooled, ...patch });
     currentByMonitor = Object.fromEntries(
       Object.entries(currentByMonitor).map(([k, p]) => [k, p && p.id === id ? { ...p, ...patch } : p])
     );
   };
+
+  /** Retain a photo leaving a display in the previously-shown pool (never a
+   *  blacklisted one: the backend keeps blacklisted ids out of every pool). */
+  const rememberShownPhoto = (photo: PhotoItem | null | undefined) => {
+    if (photo && !blacklistedIds.has(photo.id)) shownPool.set(photo.id, photo);
+  };
+  const retireDisplayPhoto = (monitorId: string) => rememberShownPhoto(currentByMonitor[monitorId] ?? null);
 
   /** Backend `download_budget`: daily limit (`0` = unlimited), but always enough to
    *  have 3 photos cached. Cached here = queued + on-screen + favorited distinct ids. */
@@ -538,6 +551,7 @@ export function createMockBackend(
       ...queue.map((p) => p.id),
       ...Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
       ...favorites.keys(),
+      ...shownPool.keys(),
     ]);
     return Math.max(perDay - downloadsToday, 3 - cached.size, 0);
   };
@@ -574,6 +588,17 @@ export function createMockBackend(
       emitEvent('photo-queue://updated', photoStatus());
     }, 600);
     return null;
+  };
+
+  /** The backend awaits `photo_trigger_refill` inside toggle/set-filter/reset-history,
+   *  so the refill has landed (and status been emitted) by the time those commands
+   *  return — run it inline here rather than scheduling it. */
+  const runAwaitedActiveFilterRefill = () => {
+    isRefilling = true;
+    emitEvent('photo-queue://updated', photoStatus());
+    refillQueue(activePhotoFilterOverrides, matchesActivePhotoFilter);
+    isRefilling = false;
+    emitEvent('photo-queue://updated', photoStatus());
   };
 
   const rotate = (monitorId: string, fromPlaylistAdvance = false): PhotoItem => {
@@ -644,15 +669,23 @@ export function createMockBackend(
       next = queue[queueIndex];
       queue = [...queue.slice(0, queueIndex), ...queue.slice(queueIndex + 1)];
     } else {
-      // No queued photo matches: reuse a cached favorite (backend's previously-shown
-      // pool) — never one already on a display, the blacklisted/current photo, or a
-      // filter mismatch. Nothing reusable left is an error, not a silent re-show.
-      const reusable = [...favorites.values()].find(
+      // No queued photo matches: reuse a cached photo — backend pool order is
+      // PreviouslyShown first, then Favorites — never one already on a display,
+      // the current photo, or a filter mismatch. Nothing reusable left is an
+      // error, not a silent re-show.
+      const reusable = [...shownPool.values()].find(
+        (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[monitorId]?.id,
+      ) ?? [...favorites.values()].find(
         (p) => matchesPhotoFilter(p) && !displayedIds.has(p.id) && p.id !== currentByMonitor[monitorId]?.id,
       );
       if (!reusable) throw new Error('No monitor is showing the Photos API source');
       next = reusable;
     }
+    // The photo this display was showing is rotated away into the previously-shown
+    // pool (still cached/favoritable); the new one leaves the pool by showing.
+    const previousCurrent = currentByMonitor[monitorId] ?? null;
+    if (previousCurrent && previousCurrent.id !== next.id) rememberShownPhoto(previousCurrent);
+    shownPool.delete(next.id);
     const shown = { ...next, lastShownAt: Date.now() };
     currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
     historyByAlbum.set(shown.albumSlug, (historyByAlbum.get(shown.albumSlug) ?? 0) + 1);
@@ -795,6 +828,7 @@ export function createMockBackend(
     if (item.kind === 'workshop') {
       const wallpaper = findWallpaper(item.wallpaperId);
       // A Workshop item replaces the photo runtime: no photo is on screen any more.
+      retireDisplayPhoto(monitorId);
       currentByMonitor = { ...currentByMonitor, [monitorId]: null };
       monitors = monitors.map((m) => (m.monitorId === monitorId
         ? { ...m, activeSource: source, activeWallpaperId: item.wallpaperId } : m));
@@ -924,7 +958,10 @@ export function createMockBackend(
     s.nextHotkey = s.nextHotkey.trim().slice(0, 64);
     s.pauseHotkey = s.pauseHotkey.trim().slice(0, 64);
     if (!['low', 'medium', 'high', 'ultra'].includes(s.qualityPreset)) s.qualityPreset = 'high';
-    if (!['continue_playing', 'pause_animations', 'switch_to_photo'].includes(s.batteryPolicy)) {
+    // Legacy "continue" canonicalizes to continue_playing (backend sanitize_settings).
+    if ((s.batteryPolicy as string) === 'continue') {
+      s.batteryPolicy = 'continue_playing';
+    } else if (!['continue_playing', 'pause_animations', 'switch_to_photo'].includes(s.batteryPolicy)) {
       s.batteryPolicy = 'pause_animations';
     }
     if (!['independent', 'span', 'clone'].includes(s.multiMonitorMode)) s.multiMonitorMode = 'independent';
@@ -935,10 +972,17 @@ export function createMockBackend(
     const gpuValid = ['auto', 'integrated', 'dedicated'].includes(gpu)
       || (gpu.startsWith('adapter:') && gpu.slice('adapter:'.length).trim().length > 0);
     if (!gpuValid) s.renderGpu = 'auto';
-    if (s.photoSchemeColor != null
-      && s.photoSchemeColor !== '' && s.photoSchemeColor !== 'auto'
-      && !/^#[0-9a-fA-F]{6}$/.test(s.photoSchemeColor)) {
-      s.photoSchemeColor = '';
+    if (s.photoSchemeColor != null) {
+      // Backend `PhotoSchemeColor::parse().to_setting()`: Rust-trim, case-fold
+      // "auto", and a bare or #-prefixed 6-digit hex becomes lowercase #rrggbb;
+      // anything else (incl. empty) is Unchanged ('').
+      const raw = rustTrim(s.photoSchemeColor);
+      if (/^auto$/i.test(raw)) {
+        s.photoSchemeColor = 'auto';
+      } else {
+        const hex = raw.startsWith('#') ? raw.slice(1) : raw;
+        s.photoSchemeColor = /^[0-9a-fA-F]{6}$/.test(hex) ? `#${hex.toLowerCase()}` : '';
+      }
     }
     if (s.photoCaptionByMonitor) {
       // Mirror backend sanitize + the capped deserializer: drop empty/whitespace,
@@ -955,6 +999,32 @@ export function createMockBackend(
       s.photoCaptionByMonitor = Object.fromEntries(entries);
     }
     return s;
+  };
+
+  /** Backend `UniversalAdjustments::sanitized()`: clamp every field to its documented
+   *  range, non-finite/non-number values reset to the field default (missing fields
+   *  take the same defaults via serde). */
+  const sanitizeAdjustments = (input: unknown): UniversalAdjustments => {
+    const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+    const clampOr = (value: unknown, min: number, max: number, fallback: number): number =>
+      (typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback);
+    const fitMode = ['fill', 'fit_blur', 'fit_black', 'stretch'].includes(String(raw.fitMode))
+      ? (raw.fitMode as UniversalAdjustments['fitMode'])
+      : 'fill';
+    return {
+      volume: clampOr(raw.volume, 0, 1, 1),
+      muted: raw.muted === true,
+      audioSensitivity: clampOr(raw.audioSensitivity, 0, 5, 1),
+      playbackSpeed: clampOr(raw.playbackSpeed, 0.1, 2, 1),
+      fitMode,
+      zoom: clampOr(raw.zoom, 0.5, 2, 1),
+      offsetX: clampOr(raw.offsetX, -1, 1, 0),
+      offsetY: clampOr(raw.offsetY, -1, 1, 0),
+      brightness: clampOr(raw.brightness, -0.5, 0.5, 0),
+      contrast: clampOr(raw.contrast, 0.5, 2, 1),
+      saturation: clampOr(raw.saturation, 0, 2, 1),
+      hueShift: clampOr(raw.hueShift, -Math.PI, Math.PI, 0),
+    };
   };
 
   const handlers: Record<Exclude<IpcCommand, ExtraCommand>, (args: Args) => unknown> = {
@@ -1003,6 +1073,7 @@ export function createMockBackend(
       if (!slug) throw new Error('Invalid album slug');
       if (!savedAlbums.some((a) => a.albumSlug === slug)) throw new Error(`Album '${slug}' is not saved`);
       savedAlbums = savedAlbums.map((a) => (a.albumSlug === slug ? { ...a, isEnabled: Boolean(args.enabled) } : a));
+      runAwaitedActiveFilterRefill();
       return null;
     },
     photo_remove_album: (args) => {
@@ -1015,13 +1086,14 @@ export function createMockBackend(
     photo_set_filter: (args) => {
       filterMode = (args.mode as FilterMode) ?? 'all';
       featuredOnly = Boolean(args.featuredOnly);
+      runAwaitedActiveFilterRefill();
       return null;
     },
     photo_set_favorite: (args) => {
       const id = String(args.photoId);
       const favorite = Boolean(args.favorite);
       const photo = favorites.get(id) ?? queue.find((p) => p.id === id) ??
-        Object.values(currentByMonitor).find((p) => p?.id === id);
+        Object.values(currentByMonitor).find((p) => p?.id === id) ?? shownPool.get(id);
       // Backend-style errors: a never-cached id fails loudly instead of silently
       // updating zero rows, and favoriting requires the file present — an evicted
       // (cache-cleared) or blacklisted photo is no longer downloaded, while
@@ -1052,6 +1124,8 @@ export function createMockBackend(
       }
       const shown = { ...photo, lastShownAt: Date.now() };
       const source: WallpaperSource = { kind: 'photo_api' };
+      retireDisplayPhoto(monitorId);
+      shownPool.delete(photo.id);
       currentByMonitor = { ...currentByMonitor, [monitorId]: shown };
       monitors = monitors.map((m) => m.monitorId === monitorId
         ? { ...m, activeSource: source, activeWallpaperId: null }
@@ -1070,6 +1144,7 @@ export function createMockBackend(
       // blacklist of the same photo must not inflate the count.
       blacklistedIds.add(id);
       favorites.delete(id);
+      shownPool.delete(id);
       queue = queue.filter((p) => p.id !== id);
       for (const [monitorId, p] of Object.entries(currentByMonitor)) {
         if (p?.id !== id) continue;
@@ -1114,10 +1189,41 @@ export function createMockBackend(
       }
       const clamped = Math.min(10 * 1024 * MB, Math.max(100 * MB, bytes));
       settings = { ...settings, maxPhotoCacheBytes: clamped };
+      // Evict over-budget oldest previously-shown non-favorite, non-displayed photos
+      // first (backend plan_cache_eviction order); favorites and on-screen photos are
+      // never evicted. Then emit the new status like the backend command does.
+      const displayedIds = new Set(
+        Object.values(currentByMonitor).filter((p): p is PhotoItem => !!p).map((p) => p.id),
+      );
+      const poolCandidates = [...shownPool.values()]
+        .filter((p) => !favorites.has(p.id) && !displayedIds.has(p.id) && !blacklistedIds.has(p.id))
+        .sort((a, b) => (a.lastShownAt ?? 0) - (b.lastShownAt ?? 0));
+      for (const photo of poolCandidates) {
+        if (cachedBytes <= clamped) break;
+        shownPool.delete(photo.id);
+        cachedBytes = Math.max(0, cachedBytes - photo.bytes);
+      }
+      if (cachedBytes > clamped) {
+        const queueCandidates = queue
+          .filter((p) => !favorites.has(p.id) && !displayedIds.has(p.id) && !blacklistedIds.has(p.id))
+          .sort((a, b) => a.downloadedAt - b.downloadedAt);
+        const evictedIds = new Set<string>();
+        for (const photo of queueCandidates) {
+          if (cachedBytes <= clamped) break;
+          evictedIds.add(photo.id);
+          cachedBytes = Math.max(0, cachedBytes - photo.bytes);
+        }
+        if (evictedIds.size > 0) queue = queue.filter((p) => !evictedIds.has(p.id));
+      }
+      emitEvent('photo-queue://updated', photoStatus());
       return null;
     },
     photo_clear_cache: () => {
       queue = queue.filter((p) => p.isFavorite);
+      // Non-favorite previously-shown files are cleared too (favorites stay cached).
+      for (const id of [...shownPool.keys()]) {
+        if (!favorites.has(id)) shownPool.delete(id);
+      }
       const kept = [...favorites.values(), ...Object.values(currentByMonitor)].filter((p): p is PhotoItem => !!p);
       cachedBytes = [...new Map(kept.map((p) => [p.id, p])).values()].reduce((sum, p) => sum + p.bytes, 0);
       return null;
@@ -1133,11 +1239,15 @@ export function createMockBackend(
         for (const [slug, count] of onScreen) historyByAlbum.set(slug, count);
       } else {
         const slug = parseAlbumSlug(String(args.albumSlug));
-        if (!slug) return null;
+        if (!slug) {
+          runAwaitedActiveFilterRefill();
+          return null;
+        }
         const keep = onScreen.get(slug) ?? 0;
         if (keep > 0) historyByAlbum.set(slug, keep);
         else historyByAlbum.delete(slug);
       }
+      runAwaitedActiveFilterRefill();
       return null;
     },
 
@@ -1436,6 +1546,7 @@ export function createMockBackend(
           throw new Error(`Application wallpaper '${target.title}' has not been trusted to run its program yet`);
         }
         // A direct Workshop apply replaces the photo runtime on this display.
+        retireDisplayPhoto(monitorId);
         currentByMonitor = { ...currentByMonitor, [monitorId]: null };
         monitors = monitors.map((m) => m.monitorId === monitorId
           ? { ...m, activeSource: source, activeWallpaperId: source.wallpaperId } : m);
@@ -1461,7 +1572,10 @@ export function createMockBackend(
       // photo_api shows the current photo; none shows no wallpaper (currentItem null,
       // never a stale photo misresolved as the item for a playlist/none apply) — and a
       // none apply clears the on-screen photo for this display outright.
-      if (source.kind === 'none') currentByMonitor = { ...currentByMonitor, [monitorId]: null };
+      if (source.kind === 'none') {
+        retireDisplayPhoto(monitorId);
+        currentByMonitor = { ...currentByMonitor, [monitorId]: null };
+      }
       monitors = monitors.map((m) => m.monitorId === monitorId
         ? { ...m, activeSource: source, activeWallpaperId: null } : m);
       playlistIndexByMonitor.delete(monitorId);
@@ -1505,7 +1619,8 @@ export function createMockBackend(
     },
     monitor_update_adjustments: (args) => {
       const w = findWallpaper(args.wallpaperId);
-      wallpapers = wallpapers.map((x) => (x === w ? { ...x, adjustments: args.adjustments as UniversalAdjustments } : x));
+      const adjustments = sanitizeAdjustments(args.adjustments);
+      wallpapers = wallpapers.map((x) => (x === w ? { ...x, adjustments } : x));
       return null;
     },
     wallpaper_save_preset: (args) => {
@@ -1541,6 +1656,16 @@ export function createMockBackend(
     },
     playback_set_paused: (args) => {
       const monitorId = args.monitorId == null ? null : String(args.monitorId);
+      // Backend `apply_user_pause`: validate_monitor_id (non-blank, ≤256 bytes) and
+      // the display must be live, before anything is persisted or emitted.
+      if (monitorId !== null) {
+        if (!rustTrim(monitorId) || new TextEncoder().encode(monitorId).length > 256) {
+          throw new Error('Invalid monitor id');
+        }
+        if (!monitors.some((m) => m.monitorId === monitorId)) {
+          throw new Error(`Monitor '${monitorId}' is not connected`);
+        }
+      }
       const paused = Boolean(args.paused);
       monitors = monitors.map((m) => monitorId === null || m.monitorId === monitorId ? { ...m, userPaused: paused } : m);
       emitEvent('playback://pause-changed', { monitorId, paused });
@@ -1607,11 +1732,17 @@ export function createMockBackend(
       const input = (args.playlist ?? {}) as Partial<Playlist>;
       const name = String(input.name ?? '').trim();
       if (!name || [...name].length > 128) throw new Error('Playlist name must be 1-128 characters');
+      // Backend db::save_playlist caps: playlist id ≤512 chars, ≤1000 items, each
+      // Workshop item id ≤512 chars (checked in that order).
+      const trimmedPlaylistId = String(input.playlistId ?? '').trim();
+      if ([...trimmedPlaylistId].length > 512) throw new Error('Playlist id is too long');
       const rawItems = Array.isArray(input.items) ? input.items : [];
+      if (rawItems.length > 1000) throw new Error(`Playlist has too many items (${rawItems.length} > 1000)`);
       const items = rawItems.map((item) => {
         if (item.kind === 'workshop') {
           const wallpaperId = String(item.wallpaperId ?? '').trim();
           if (!wallpaperId) throw new Error('Playlist Workshop items need a wallpaper id');
+          if ([...wallpaperId].length > 512) throw new Error('Playlist item id is too long');
           return { kind: 'workshop' as const, wallpaperId };
         }
         return { kind: 'photo_api_draw' as const };
@@ -1753,12 +1884,19 @@ export function createMockBackend(
   // --- Favorites, playlist delete, backup & restore, offline retry (browser-preview behaviour) ---
   const extraHandlers: Record<ExtraCommand, (args: Args) => unknown> = {
     library_set_favorite: (args) => {
-      const w = findWallpaper(args.wallpaperId);
+      // Backend db::set_wallpaper_favorite: unfavoriting an unknown id deletes zero
+      // rows and succeeds; favoriting one requires the wallpaper to exist.
+      const w = wallpapers.find((x) => x.wallpaperId === args.wallpaperId);
+      if (!w) {
+        if (Boolean(args.favorite)) throw new Error(`Wallpaper '${String(args.wallpaperId)}' is not in the library`);
+        return null;
+      }
       wallpapers = wallpapers.map((x) => (x === w ? { ...x, isFavorite: Boolean(args.favorite) } : x));
       return null;
     },
     playlist_delete: (args) => {
-      if (!playlists.some((p) => p.playlistId === args.playlistId)) throw new Error('Unknown playlist');
+      // Backend db::delete_playlist: deleting an unknown id is a success no-op
+      // (zero rows), except displays still sourced to that id fall back to Photos.
       playlists = playlists.filter((p) => p.playlistId !== args.playlistId);
       // Displays that played it go back to photos — applied for real like the
       // backend (`apply_source` -> `show_photo`): draw + emit, not just a rewrite.

@@ -648,22 +648,18 @@ fn header_score_inner(
     }
     if first_empty {
         if printable_ascii && !eff.is_empty() {
-            // Shift signature: for an id >= 256 header, the +1 successor
-            // parse reads id>>8 (the low id byte shifted out). When that
-            // successor id matches exactly, this empty-first candidate is
-            // the verbatim header (a shifted *predecessor* parse whose
-            // absorbed byte was the empty terminator would not reproduce
-            // it), so its second name earns the normal-name bonus (+50)
-            // instead of the discounted empty-first one (+20).
-            let successor_id = bytes
-                .get(pos + 1..pos + 5)
-                .and_then(|b| b.try_into().ok())
-                .map(i32::from_le_bytes);
-            if id >= 256 && successor_id == Some(id >> 8) {
-                score += 50;
-            } else {
-                score += 20;
-            }
+            // Discounted empty-first bonus (+20), always: the former
+            // id>=256 shift-signature bonus (+50 when the +1 successor
+            // read `id>>8`) is also reproduced exactly by a t-1 shifted
+            // parse of a *non-empty* header whose absorbed `unk` byte was
+            // the NUL terminator (candidate id = true id << 8 when the
+            // true id is small, successor = the true header) — byte for
+            // byte the two are indistinguishable, and the bonus made the
+            // phantom tie or beat the verbatim header (id<=39 with zero
+            // `unk`, id 1 with `unk[5,0,0,0]`). The non-empty successor
+            // parse shares the same name/mode/trailer offsets, so the
+            // cluster resolves to it instead.
+            score += 20;
         } else if utf8_printable {
             score += 15;
         } else {
@@ -680,9 +676,13 @@ fn header_score_inner(
         score += 40;
     } else if unk_bytes[3] == 0 {
         score += 15;
-    } else if (0x20..=0x7e).contains(&unk_bytes[3]) {
+    } else if (0x20..=0x7e).contains(&unk_bytes[3]) && !first_empty {
         // The last `unk` byte is a printable character: this candidate's
         // `unk` field swallowed the true name's first byte (shifted parse).
+        // Empty-first candidates are exempt: their name's first byte is
+        // the terminator at +8, so a printable `unk[3]` is a genuine field
+        // byte — penalising it kept genuine empty-first id<256 headers
+        // with a printable `unk[3]` below the exact threshold.
         score -= 20;
     }
     // Shifted predecessor: this candidate sits one byte before the true
@@ -704,63 +704,85 @@ fn header_score_inner(
     // instead of a blanket `peer_id > 1` exclusion (which also exempted a
     // genuine id-1 header's predecessor).
     if apply_peer_penalty {
-        // Exact-neighbour penalty: this candidate sitting at `t - 1` of a
-        // credible *exact* header at `t = pos + 1` is penalised heavily
-        // regardless of the peer id and regardless of the successor-swallow
-        // signature below. That signature aliases: for a genuine
-        // predecessor, the peer's `unk[3]` IS the byte this candidate
-        // absorbed as its first name byte (`peer_unk3 == eff0`), which the
-        // exemption below reads as "shifted successor of a true header" —
-        // so the predecessor escaped the penalty entirely and could win.
-        // Exactness is judged on raw (penalty-free) neighbour scores via
-        // `exact_header_excluding` (this candidate excluded from the
-        // peer's neighbour comparison), never on `exact_header` (which
-        // re-enters this penalty for every neighbour and would recurse
-        // without bound).
-        let peer = pos + 1;
-        // Empty-first successor phantom: for an empty-first id>=256 header
-        // the +1 parse re-reads the same second name with id>>8 and ties
-        // the verbatim raw score — it is a shifted successor of *this*
-        // candidate, not a verbatim header this candidate precedes, so the
-        // exact-neighbour penalty must not fire (the pre-existing
-        // successor-swallow exemption below covers this shape too).
-        let peer_id_direct = bytes
-            .get(peer..peer + 4)
-            .and_then(|b| b.try_into().ok())
-            .map(i32::from_le_bytes);
-        let empty_first_successor = first_empty && id >= 256 && peer_id_direct == Some(id >> 8);
-        let peer_exact = !empty_first_successor
-            && plausible_header(bytes, peer)
-            && header_mode_is_anchor(bytes, peer)
-            && exact_header_excluding(bytes, peer, pos);
-        if peer_exact {
-            score -= 70;
-        } else if let Some(eff0) = eff.first().copied() {
-            if (0x20..=0x7e).contains(&eff0) {
-                let peer = pos + 1;
-                if plausible_header(bytes, peer) && header_mode_is_anchor(bytes, peer) {
-                    if let Some(peer_id_bytes) = bytes.get(peer..peer + 4) {
-                        let peer_id =
-                            i32::from_le_bytes(peer_id_bytes.try_into().unwrap_or([0; 4]));
+        // Symmetric predecessor penalty: this candidate may sit at `t - 1`
+        // *or* `t - 2` of the true header (its name absorbed one or two
+        // `unk` bytes), so both peers at `pos + 1` and `pos + 2` are tried.
+        // A peer penalises when it is credible-exact on raw scores via
+        // `exact_header_excluding` (this candidate excluded, plus each
+        // single neighbouring phantom tried in turn — see there), never on
+        // `exact_header` (which re-enters this penalty and would recurse).
+        //
+        // Successor-shift exemption (distance 1 only): when the peer is
+        // this candidate's own +1 successor shift (`peer_id == id >> 8`,
+        // peer `unk[3]` == this name's first byte) the peer must not
+        // penalise a candidate that carries no absorption bonus
+        // (`unk == 0`, or a printable `unk[3]` already charged -20): such
+        // a candidate is the verbatim header and the peer is its shift.
+        // A predecessor phantom absorbing a printable `unk` byte has
+        // `unk != 0` with `unk[3] == 0` (the +15 bonus), so it is not
+        // exempt — the successor-swallow alias that let it escape. The
+        // exemption is also confined to non-empty-first candidates: an
+        // empty-first candidate's +1 peer is the non-empty successor parse
+        // the cluster resolves to (see the scoring note above).
+        let id_bonus: i32 = if (1..=10_000).contains(&id) {
+            15
+        } else if id > 100_000 {
+            -10
+        } else {
+            0
+        };
+        let cand_raw = score + id_bonus;
+        let mut penalize = false;
+        for dist in [1usize, 2] {
+            let peer = pos + dist;
+            if !plausible_header(bytes, peer) || !header_mode_is_anchor(bytes, peer) {
+                continue;
+            }
+            let peer_id = bytes
+                .get(peer..peer + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(i32::from_le_bytes);
+            let peer_raw = header_score_inner(bytes, peer, true, false);
+            let successor_shift_exempt = dist == 1
+                && !first_empty
+                && id >= 256
+                && peer_id == Some(id >> 8)
+                && eff
+                    .first()
+                    .is_some_and(|&b| bytes.get(peer + 7) == Some(&b))
+                && peer_raw.is_some_and(|r| r <= cand_raw)
+                && (unk == 0 || (0x20..=0x7e).contains(&unk_bytes[3]));
+            if successor_shift_exempt {
+                continue;
+            }
+            if exact_header_excluding(bytes, peer, pos) {
+                penalize = true;
+                break;
+            }
+            // Fallback credibility (distance 1, as before): a credible peer
+            // that is not exact still penalises, unless it is this
+            // candidate's successor shift (its `unk[3]` swallowed this
+            // name's first byte, or the empty-first `id>>8` shift).
+            if dist == 1 {
+                if let (Some(eff0), Some(pid)) = (eff.first().copied(), peer_id) {
+                    if (0x20..=0x7e).contains(&eff0) {
                         let peer_unk3 = bytes.get(peer + 7).copied();
                         let successor_swallow = peer_unk3
                             .is_some_and(|b| (0x20..=0x7e).contains(&b) && b == eff0)
-                            // Empty-first successor shift: the +1 parse of an
-                            // empty-first id>=256 header reads id>>8 with its
-                            // `unk` last byte at this candidate's empty
-                            // terminator — a mere shift successor, however
-                            // credible its raw score, never penalises it.
-                            || (first_empty && id >= 256 && peer_id == (id >> 8));
-                        let peer_credible = (1..=10_000).contains(&peer_id)
+                            || (first_empty && id >= 256 && pid == (id >> 8));
+                        let peer_credible = (1..=10_000).contains(&pid)
                             && !successor_swallow
-                            && header_score_inner(bytes, peer, true, false)
-                                .is_some_and(|s| s >= 60);
+                            && peer_raw.is_some_and(|s| s >= 60);
                         if peer_credible {
-                            score -= 70;
+                            penalize = true;
+                            break;
                         }
                     }
                 }
             }
+        }
+        if penalize {
+            score -= 70;
         }
     }
     if (1..=10_000).contains(&id) {
@@ -779,8 +801,15 @@ fn header_score_inner(
 /// the whole neighbour chain. The candidate at `pos - 1` is excluded
 /// because its raw score is precisely what the penalty is about to
 /// discount (a predecessor absorbing a printable `unk` byte plus a zero
-/// `unk[3]` bonus can outscore the verbatim header raw); every other
-/// neighbour (±1/±2) still compares at raw score.
+/// `unk[3]` bonus can outscore the verbatim header raw).
+///
+/// Each neighbouring phantom candidate is tried for exclusion in turn:
+/// a single further neighbour (e.g. the `t - 2` predecessor phantom,
+/// whose raw score also outscores the verbatim header) may be excluded
+/// as a phantom of `pos` on top of `exclude` — if excluding that one
+/// neighbour leaves no outscoring neighbour, `pos` is exact. Two or
+/// more independent vetoes cannot both be phantoms of `pos` excluded
+/// under a single try, so they still veto.
 fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
     let Some(score) = header_score_inner(bytes, pos, true, false) else {
         return false;
@@ -788,6 +817,7 @@ fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
     if score < 60 {
         return false;
     }
+    let mut vetoes = 0usize;
     for delta in [-2i64, -1, 1, 2] {
         let Some(nb) = pos.checked_add_signed(delta as isize) else {
             continue;
@@ -797,11 +827,11 @@ fn exact_header_excluding(bytes: &[u8], pos: usize, exclude: usize) -> bool {
         }
         if let Some(ns) = header_score_inner(bytes, nb, true, false) {
             if ns > score {
-                return false;
+                vetoes += 1;
             }
         }
     }
-    true
+    vetoes <= 1
 }
 
 /// Whether the header at `pos` is the verbatim one (not a ±1/±2 shifted
@@ -1606,10 +1636,63 @@ mod resync_tests {
     #[test]
     fn round10_empty_first_shift_signature_header() {
         // Empty first name with id>=256: the successor parse reads id>>8 (=1)
-        // and the second name earns the full normal bonus.
+        // with the same name/mode/trailer offsets. These bytes are identical
+        // to a t-1 shift of a non-empty id=1 header, so the old shift-signature
+        // bonus (which made the empty-first parse the verbatim winner) is gone
+        // (round 12): the empty-first candidate takes the discounted bonus and
+        // the predecessor penalty from its successor, and the cluster resolves
+        // to the successor parse at 1.
         let bytes = header_custom(256, [0, 0, 0, 0], b"\x00wave");
-        assert_eq!(header_score(&bytes, 0, true), Some(135));
-        assert!(exact_header(&bytes, 0));
+        assert_eq!(header_score(&bytes, 0, true), Some(35));
+        assert!(!exact_header(&bytes, 0));
+        assert!(exact_header(&bytes, 1));
+        assert_eq!(find_next_header(&bytes, 0), Some(1));
+    }
+
+    #[test]
+    fn round12_predecessor_and_empty_first_counterexamples() {
+        // id<=39 with zero `unk`: the t-1 phantom reads empty-first with
+        // id<<8 (still in the id-range bonus) and used to tie the verbatim
+        // header at 135 via the shift-signature bonus.
+        for id in [1, 7, 39] {
+            let mut bytes = vec![0u8; 2];
+            let at = bytes.len();
+            bytes.extend(header_custom(id, [0, 0, 0, 0], b"wave"));
+            assert_eq!(find_next_header(&bytes, 0), Some(at), "id {id}");
+            assert!(exact_header(&bytes, at), "id {id}");
+            assert!(!exact_header(&bytes, at - 1), "id {id}");
+        }
+        // id 1 with `unk[5,0,0,0]`: the phantom's zero `unk[3]` bonus plus
+        // the signature bonus tied the verbatim 110.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(1, [5, 0, 0, 0], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        // id 256 named `abwave`: verbatim header wins over both phantoms.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(256, [0, 0, 0, 0], b"abwave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        // t-2 predecessor (round-11 header with a 2-byte prefix): both the
+        // t-2 and t-1 phantoms must lose to the verbatim header.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(7, [5, 0, 0, b'x'], b"wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
+        assert!(!exact_header(&bytes, at - 1));
+        assert!(!exact_header(&bytes, at - 2));
+        // Genuine empty-first header with id<256 and a printable `unk[3]`:
+        // the `unk[3]` byte is a field byte (the name starts with the empty
+        // terminator), so it must not keep the header below the exact
+        // threshold.
+        let mut bytes = vec![0u8; 2];
+        let at = bytes.len();
+        bytes.extend(header_custom(3, [0, 0, 0, b'x'], b"\x00wave"));
+        assert_eq!(find_next_header(&bytes, 0), Some(at));
+        assert!(exact_header(&bytes, at));
     }
 
     #[test]

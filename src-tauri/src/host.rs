@@ -561,42 +561,13 @@ impl WallpaperHost {
         let mut pending: Vec<((String, String), ClobberedSpanSource)> =
             drained.into_iter().collect();
         let mut restored = false;
-        // Materialize a drained entry's written fields onto its *target*
-        // monitor before the entry is discarded: the routed write landed on
-        // the span source only, so the target's own entry still carries its
-        // pre-apply fields. Once the span source changes, the target draws
-        // its own runtime again — without this its paired runtime lands
-        // under stale source/wallpaper/uniforms. Applied in seq order (the
-        // latest routed write wins for a repeated target); only the fields
-        // a routed `set_source` installs move, never generation/active.
-        fn materialize_written(
-            monitors: &mut HashMap<String, MonitorRuntime>,
-            global_paused: bool,
-            (source_id, target_id): &(String, String),
-            written: &SpanSourceSnapshot,
-        ) -> bool {
-            if source_id == target_id {
-                return false;
-            }
-            let rt = monitors
-                .entry(target_id.clone())
-                .or_insert_with(|| MonitorRuntime {
-                    user_paused: global_paused,
-                    ..MonitorRuntime::default()
-                });
-            rt.source = written.source.clone();
-            rt.wallpaper_id = written.wallpaper_id.clone();
-            rt.uniforms = written.uniforms;
-            rt.transition_secs = written.transition_secs;
-            true
-        }
         while let Some(pos) = pending.iter().position(|((source_id, _), entry)| {
             monitors
                 .get(source_id)
                 .is_some_and(|rt| entry.written.matches(rt))
         }) {
             let ((source_id, target_id), entry) = pending.remove(pos);
-            restored |= materialize_written(
+            restored |= Self::materialize_written(
                 monitors,
                 global_paused,
                 &(source_id.clone(), target_id),
@@ -609,19 +580,51 @@ impl WallpaperHost {
         // order first so no target keeps pre-apply fields.
         pending.sort_by(|a, b| a.1.seq.cmp(&b.1.seq).then_with(|| a.0.cmp(&b.0)));
         for (key, entry) in &pending {
-            restored |= materialize_written(monitors, global_paused, key, &entry.written);
+            restored |= Self::materialize_written(monitors, global_paused, key, &entry.written);
         }
         restored
+    }
+
+    /// Materializes a discarded stash entry's written fields onto its *target*
+    /// monitor: the routed write landed on the span source only, so the
+    /// target's own entry still carries its pre-apply fields. Once the target
+    /// draws its own runtime again (span toggle, per-display landing, or its
+    /// span source disconnecting) — without this its paired runtime lands
+    /// under stale source/wallpaper/uniforms/transition. Applied in seq order
+    /// (the latest routed write wins for a repeated target); only the fields
+    /// a routed `set_source` installs move, never generation/active.
+    fn materialize_written(
+        monitors: &mut HashMap<String, MonitorRuntime>,
+        global_paused: bool,
+        (source_id, target_id): &(String, String),
+        written: &SpanSourceSnapshot,
+    ) -> bool {
+        if source_id == target_id {
+            return false;
+        }
+        let rt = monitors
+            .entry(target_id.clone())
+            .or_insert_with(|| MonitorRuntime {
+                user_paused: global_paused,
+                ..MonitorRuntime::default()
+            });
+        rt.source = written.source.clone();
+        rt.wallpaper_id = written.wallpaper_id.clone();
+        rt.uniforms = written.uniforms;
+        rt.transition_secs = written.transition_secs;
+        true
     }
 
     /// The monitor an apply for `target` should be recorded on (see [`span_route`]).
     ///
     /// Eligibility comes from the *span source's* runtime, not the target's current kind:
-    /// a Photo/Scene apply must land on the source even when `target` still shows a
-    /// Web/Video/Application wallpaper, as long as the source itself can be drawn spanned
-    /// (Photo/Scene, still `None`, or no entry yet — the incoming runtime creates it).
-    /// Only a source pinned to its own per-display window (Web/Video/Application) blocks
-    /// routing, because the renderer would not draw its runtime on `target`.
+    /// a Photo/Scene apply must land on the source as long as the source itself can be
+    /// drawn spanned (Photo/Scene, still `None`, or no entry yet — the incoming runtime
+    /// creates it). Only a source pinned to its own per-display window
+    /// (Web/Video/Application) blocks routing, because the renderer would not draw its
+    /// runtime on `target`. The *target's* pin is honoured too: a target showing a
+    /// Web/Video/Application wallpaper stays per-display, so its apply routes to the
+    /// target itself instead of stealing the span source (see `route_apply_locked`).
     pub fn route_apply(&self, target: &str, incoming_is_gpu: bool) -> String {
         // Decided under the stash lock (stash -> monitors, then span_source
         // inside `route_apply_locked`): reading the span source and then the
@@ -634,10 +637,11 @@ impl WallpaperHost {
     }
 
     /// The monitor whose *installed* runtime `monitor_id` draws, at call
-    /// time: the span source when this display is spanned onto it (span
-    /// mode on, the source entry exists and is span-eligible, and this
-    /// display's own entry does not pin it per-display), else `monitor_id`
-    /// itself. Unlike [`Self::route_apply`] (an apply-time decision based
+    /// time: the span source when an apply actually landed there (its
+    /// installed runtime is span-eligible), even if this display's own
+    /// entry still pins it per-display; otherwise the entry
+    /// `route_apply_locked` would choose for this display's installed
+    /// runtime kind. Unlike [`Self::route_apply`] (an apply-time decision based
     /// on the incoming runtime kind), this reads the runtimes actually
     /// installed, so post-install callers (accent color) attribute the
     /// apply to the entry that landed rather than re-deriving a routing
@@ -653,20 +657,25 @@ impl WallpaperHost {
         if source == monitor_id {
             return monitor_id.to_string();
         }
+        // An apply that actually landed on the span source (its installed
+        // runtime there is span-eligible) is attributed to the source even
+        // when this display's own entry is pinned per-display: the pinned
+        // entry is the stale pre-apply runtime, not the landed one, and
+        // post-install callers (accent) must credit the landed entry.
+        // Otherwise re-derive the entry `route_apply_locked` would choose
+        // for the installed runtime kind on this display (span-eligible
+        // installed ⇒ source when the source can be drawn spanned, else
+        // this display itself).
         let source_draws = monitors
             .get(&source)
             .is_some_and(|rt| rt.active.span_eligible());
-        let own_pinned = monitors.get(monitor_id).is_some_and(|rt| {
-            matches!(
-                rt.active,
-                ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
-            )
-        });
-        if source_draws && !own_pinned {
-            source
-        } else {
-            monitor_id.to_string()
+        if source_draws {
+            return source;
         }
+        let installed_is_gpu = monitors
+            .get(monitor_id)
+            .is_some_and(|rt| rt.active.span_eligible());
+        self.route_apply_locked(monitor_id, installed_is_gpu, &monitors)
     }
 
     /// [`Self::route_apply`] against an already-locked monitors map. Callers
@@ -688,6 +697,19 @@ impl WallpaperHost {
             return target.to_string();
         };
         if source == target {
+            return target.to_string();
+        }
+        // A target pinned to its own per-display window (Web/Video/
+        // Application) stays on that display: routing its apply to the span
+        // source would steal the source runtime every other display draws
+        // for an apply the renderer will not draw on this target anyway.
+        let target_pinned = monitors.get(target).is_some_and(|rt| {
+            matches!(
+                rt.active,
+                ActiveRuntime::Webview { .. } | ActiveRuntime::Application { .. }
+            )
+        });
+        if target_pinned {
             return target.to_string();
         }
         let source_eligible = monitors.get(source).is_none_or(|rt| {
@@ -1044,14 +1066,39 @@ impl WallpaperHost {
         audio_reactive: bool,
         decoded: Option<Arc<RgbaImageData>>,
     ) -> (ActiveRuntime, u64) {
+        let stash = self.clobbered_span_source.lock();
+        self.replace_runtime_locked(
+            stash,
+            monitor_id,
+            active,
+            adjustments,
+            audio_reactive,
+            decoded,
+        )
+    }
+
+    /// [`Self::replace_runtime`] against an already-held stash lock, for
+    /// callers that decided under that lock (see `ensure_photo_runtime`):
+    /// every runtime install acquires the stash lock first, so holding it
+    /// across the caller's check and this install leaves no window for an
+    /// intervening install to land between them.
+    #[allow(clippy::too_many_arguments)]
+    fn replace_runtime_locked(
+        &self,
+        mut stash: parking_lot::MutexGuard<'_, HashMap<(String, String), ClobberedSpanSource>>,
+        monitor_id: &str,
+        active: ActiveRuntime,
+        adjustments: UniversalAdjustments,
+        audio_reactive: bool,
+        decoded: Option<Arc<RgbaImageData>>,
+    ) -> (ActiveRuntime, u64) {
         // Only span-eligible runtimes (photos / scenes) are routed to the span source; every
         // other runtime lands on the monitor it was applied to. The stash lock is
-        // taken *before* the routing decision and held through the install
+        // held *before* the routing decision and through the install
         // below: deciding first and locking after let a span publish/drain or
         // another routed write change the span source (or its eligibility)
         // between the decision and the install, landing this runtime on a
         // monitor its paired `set_source` fields never targeted.
-        let mut stash = self.clobbered_span_source.lock();
         #[cfg(target_os = "windows")]
         let routed = {
             let monitors = self.monitors.lock();
@@ -1122,6 +1169,12 @@ impl WallpaperHost {
                 let Some(entry) = stash.remove(&key) else {
                     break;
                 };
+                // This entry is discarded by the per-display landing:
+                // copy its written fields onto its target first (like the
+                // span-toggle drain), or the target's own entry keeps its
+                // pre-apply source/wallpaper/uniforms/transition under the
+                // runtime installed below.
+                Self::materialize_written(&mut monitors, global, &key, &entry.written);
                 if restore_clobbered_entry(&mut monitors, &key.0, entry)
                     && !restored_sources.contains(&key.0)
                 {
@@ -1150,7 +1203,22 @@ impl WallpaperHost {
                 let Some(entry) = stash.remove(&key) else {
                     break;
                 };
+                Self::materialize_written(&mut monitors, global, &key, &entry.written);
                 restore_clobbered_entry(&mut monitors, &key.0, entry);
+            }
+            // Entries dropped by the retain below are discarded too:
+            // materialize their written fields onto their targets first, in
+            // seq order (latest wins), or those targets keep pre-apply fields.
+            let mut dropped: Vec<(String, String)> = stash
+                .iter()
+                .filter(|((source_id, _), _)| source_id == monitor_id)
+                .map(|(key, _)| key.clone())
+                .collect();
+            dropped.sort_by(|a, b| stash[a].seq.cmp(&stash[b].seq).then_with(|| a.cmp(b)));
+            for key in &dropped {
+                if let Some(entry) = stash.get(key) {
+                    Self::materialize_written(&mut monitors, global, key, &entry.written);
+                }
             }
             stash.retain(|(source_id, _), _| source_id != monitor_id);
         } else {
@@ -1266,13 +1334,20 @@ impl WallpaperHost {
             drop(monitors);
             drop(stash);
         } else {
+            // Install under the stash lock the check above was made under:
+            // dropping it before `set_runtime` let an intervening photo
+            // land on the routed span source, and this fresh Photo{None}
+            // then overwrote it. Every runtime install acquires the stash
+            // lock first, so holding it across the recheck (inside the
+            // locked install's own routing decision) closes that window.
             drop(monitors);
-            drop(stash);
-            self.set_runtime(
+            self.replace_runtime_locked(
+                stash,
                 monitor_id,
                 ActiveRuntime::Photo { path: None },
                 UniversalAdjustments::default(),
                 false,
+                None,
             );
         }
     }
@@ -1308,7 +1383,10 @@ impl WallpaperHost {
     /// Drops runtime state (and pending photos) of monitors not in `connected`, so an unplugged
     /// display no longer counts towards `audio_demand` or other aggregate queries.
     pub fn retain_monitors(&self, connected: &[String]) {
-        *self.connected_monitors.lock() = connected.to_vec();
+        // `connected_monitors` is published only after the pruning below:
+        // aggregate queries read it together with the monitors map, so
+        // publishing the new set first let them pair it with not-yet-pruned
+        // entries of just-disconnected displays.
         // A target that disconnects never lands its paired per-display runtime, so its
         // routed clobber of a (still connected) span source would never be restored by
         // `restore_clobbered_span_source`. Drain those entries here and restore the
@@ -1327,6 +1405,7 @@ impl WallpaperHost {
             // routed write for a just-disconnected target re-create entries
             // the pruning then removed (or vice versa) mid-sequence.
             let mut monitors = self.monitors.lock();
+            let global = *self.global_paused.lock();
             let disconnected: Vec<(String, String)> = stash
                 .keys()
                 .filter(|(_, target)| !connected.contains(target))
@@ -1374,6 +1453,7 @@ impl WallpaperHost {
                     let Some(entry) = stash.remove(&key) else {
                         break;
                     };
+                    Self::materialize_written(&mut monitors, global, &key, &entry.written);
                     restore_clobbered_entry(&mut monitors, &key.0, entry);
                 }
                 for (key, mut entry) in drained {
@@ -1398,9 +1478,28 @@ impl WallpaperHost {
                     }
                 }
             }
+            // Entries whose *source* disconnects are dropped by the retain
+            // below: materialize their written fields onto their (still
+            // connected) targets first, in seq order, or a target that was
+            // drawn from the disconnected source keeps pre-apply fields as
+            // its own runtime once the source is gone.
+            let mut orphaned: Vec<(String, String)> = stash
+                .iter()
+                .filter(|((source_id, target_id), _)| {
+                    !connected.contains(source_id) && connected.contains(target_id)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            orphaned.sort_by(|a, b| stash[a].seq.cmp(&stash[b].seq).then_with(|| a.cmp(b)));
+            for key in &orphaned {
+                if let Some(entry) = stash.get(key) {
+                    Self::materialize_written(&mut monitors, global, key, &entry.written);
+                }
+            }
             monitors.retain(|id, _| connected.contains(id));
             stash.retain(|(source_id, _), _| connected.contains(source_id));
         }
+        *self.connected_monitors.lock() = connected.to_vec();
         #[cfg(target_os = "windows")]
         {
             // An unplugged display's Application wallpaper would keep running unseen (or sit
@@ -1761,7 +1860,21 @@ impl WallpaperHost {
             // Keyed by (source, target): a second target routing to the same source gets
             // its own entry instead of merging into (and clobbering the restore of) the
             // first target's pending write.
-            match stash.entry((routed.clone(), monitor_id.to_string())) {
+            let own_key = (routed.clone(), monitor_id.to_string());
+            // Divergence explained by a still-pending successor's write (its
+            // `written` is what the source shows now): the original
+            // `previous` must survive — it is the chain's restore target.
+            // A landed successor's fields, by contrast, are the new ground
+            // truth this write clobbers. Computed before taking the entry.
+            let pending_successor = previous.as_ref().is_some_and(|current| {
+                stash.iter().any(|(key, succ)| {
+                    key != &own_key
+                        && key.0 == routed
+                        && !succ.landed
+                        && succ.written.matches_snapshot(current)
+                })
+            });
+            match stash.entry(own_key) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(ClobberedSpanSource {
                         previous,
@@ -1779,15 +1892,38 @@ impl WallpaperHost {
                     // the fields this write is about to clobber instead of
                     // restoring pre-divergence values. A refreshed previous
                     // supersedes any earlier landing, so `landed` clears.
+                    // Not when a still-pending successor's write explains the
+                    // divergence (above): refreshing then would overwrite the
+                    // ORIGINAL previous with the successor's fields and strand
+                    // the chain restore.
                     if let Some(current) = &previous {
                         let stash_entry = entry.get();
-                        if !stash_entry.written.matches_snapshot(current) {
+                        if !stash_entry.written.matches_snapshot(current) && !pending_successor {
                             entry.get_mut().previous = previous.clone();
                             entry.get_mut().landed = false;
                         }
                     }
-                    entry.get_mut().written = written;
-                    entry.get_mut().seq = self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    // Identical rewrite (same fields the source already
+                    // shows): a pending entry keeps its insertion seq (it
+                    // must not jump the head over a successor just by being
+                    // re-applied identically), and a landed entry's landing
+                    // is superseded by this new pending write, so `landed`
+                    // clears when its seq/written do refresh.
+                    let identical = entry.get().written.matches_snapshot(&written)
+                        && previous
+                            .as_ref()
+                            .is_some_and(|cur| entry.get().written.matches_snapshot(cur));
+                    if identical && !entry.get().landed {
+                        // written is identical; keep seq/landed as they were.
+                        entry.get_mut().written = written;
+                    } else {
+                        if identical {
+                            entry.get_mut().landed = false;
+                        }
+                        entry.get_mut().written = written;
+                        entry.get_mut().seq =
+                            self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    }
                 }
             }
         } else {
@@ -1945,6 +2081,16 @@ impl WallpaperHost {
                     .filter(|((src, _), _)| src == &routed)
                     .all(|(_, other)| other.seq <= own.seq)
             });
+            // Divergence from a still-pending successor's write must not
+            // overwrite this entry's ORIGINAL previous (see `set_source`).
+            let pending_successor = previous.as_ref().is_some_and(|current| {
+                stash.iter().any(|(k, succ)| {
+                    k != &key
+                        && k.0 == routed
+                        && !succ.landed
+                        && succ.written.matches_snapshot(current)
+                })
+            });
             let mut refresh_standing = false;
             match stash.entry(key) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1959,14 +2105,24 @@ impl WallpaperHost {
                     // Any field divergence (not only generation/active) makes
                     // the stashed previous stale; refreshing it supersedes an
                     // earlier landing (see `set_source`'s occupied branch).
+                    // A still-pending successor's write is not staleness.
                     if let Some(current) = &previous {
                         let stash_entry = entry.get();
-                        if !stash_entry.written.matches_snapshot(current) {
+                        if !stash_entry.written.matches_snapshot(current) && !pending_successor {
                             entry.get_mut().previous = previous.clone();
                             entry.get_mut().landed = false;
                         }
                     }
                     if standing {
+                        // Identical rewrite of a landed entry is a new
+                        // pending write: its landing is superseded.
+                        let identical = entry.get().written.matches_snapshot(&written)
+                            && previous
+                                .as_ref()
+                                .is_some_and(|cur| entry.get().written.matches_snapshot(cur));
+                        if identical {
+                            entry.get_mut().landed = false;
+                        }
                         entry.get_mut().written = written;
                         entry.get_mut().seq =
                             self.next_clobber_seq.fetch_add(1, Ordering::AcqRel) + 1;

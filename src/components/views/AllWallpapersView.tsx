@@ -267,7 +267,7 @@ export const AllWallpapersView: React.FC<{
   }, [selectPhotoSource, selectPlaylist, selectWallpaper]);
   const details = useCallback((id: string) => { select(id); onOpenDetails(); }, [select, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
-    setWallpaperFavorite(id, next).then(
+    return setWallpaperFavorite(id, next).then(
       () => {
         toast.success(next ? 'Added to favorites' : 'Removed from favorites');
         // Un-starring under the Favorites filter unmounts the focused card: move
@@ -296,7 +296,7 @@ export const AllWallpapersView: React.FC<{
   // Not "empty besides Photography" when playlists exist, and not when the
   // playlist list is still unknown (playlistsLoaded false — soft failure
   // or not yet landed): both would assert an emptiness we cannot know.
-  const emptyLibrary = loaded && playlistsLoaded && wallpapers.length === 0 && playlists.length === 0
+  const emptyLibrary = loaded && !loadFailed && playlistsLoaded && wallpapers.length === 0 && playlists.length === 0
     && !Object.values(downloadsById).some((d) => d.state !== 'completed');
   // When the empty state unmounts (e.g. after an import from it), focus would fall to
   // <body>; move it to the search box instead.
@@ -431,7 +431,7 @@ export const AllWallpapersView: React.FC<{
       )}
       {!loaded && !loadFailed && <div className="view-loading" role="status">Loading…</div>}
       <VirtualGrid items={entries} getKey={(e) => e.id} label="Wallpapers" renderItem={renderEntry} />
-      {loaded && !loadFailed && !emptyLibrary && entries.length === 0 && (search || filter !== 'all') && (
+      {loaded && !loadFailed && !softPlaylistsFailed && !emptyLibrary && entries.length === 0 && (search || filter !== 'all') && (
         <div className="empty-state" role="status">
           {filter === 'favorites' && !search
             ? <>No favorites yet. Press the star on a wallpaper to keep it here.</>

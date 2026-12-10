@@ -147,19 +147,25 @@ pub(crate) fn open_no_follow_sync(path: &Path) -> io::Result<std::fs::File> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        std::fs::File::open(path)
+        // Fail closed: a plain `File::open` follows symlinks, which would
+        // defeat the confinement this helper exists to enforce.
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "no-follow open is unsupported on this platform",
+        ))
     }
 }
 
 /// Windows open without following the final symlink: attributes are checked
 /// first (no-follow `GetFileAttributesW` refuses reparse points and devices —
 /// a plain `File::open` of a pipe/device path can block indefinitely), then
-/// `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` so even a symlink swapped
-/// in after the check opens as the reparse point itself, and the handle's final
-/// path is verified against the caller's canonical `path`. Residual: a swap
-/// between the attributes check and `CreateFileW` to a device whose attributes
-/// were not rechecked can still block the open; the reparse flag prevents
-/// following a swapped-in symlink, which is the confinement-relevant case.
+/// `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED` so
+/// even a symlink swapped in after the check opens as the reparse point
+/// itself, and a pipe/device swapped in cannot block the open (overlapped
+/// opens return immediately), and the *handle's* attributes are rechecked
+/// (`GetFileInformationByHandle`) before the handle's final path is verified
+/// against the caller's canonical `path`.
 #[cfg(windows)]
 fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
     use std::ffi::c_void;
@@ -177,6 +183,7 @@ fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
             h_template_file: *mut c_void,
         ) -> *mut c_void;
         fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+        fn GetFileInformationByHandle(h_file: *mut c_void, lp_file_information: *mut u8) -> i32;
     }
     const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
     const FILE_ATTRIBUTE_DEVICE: u32 = 0x0000_0040;
@@ -189,6 +196,9 @@ fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     // Required for directory handles; harmless for files (round-7 commands fix).
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    // Overlapped open never blocks on a pipe/device swapped in after the
+    // attributes pre-check; the handle attributes are rechecked below.
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
     let wide: Vec<u16> = path
         .as_os_str()
@@ -214,7 +224,7 @@ fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null_mut(),
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
             std::ptr::null_mut(),
         );
         if handle.is_null() || handle as isize == -1 {
@@ -222,6 +232,23 @@ fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
         }
         std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle)
     };
+    // Handle attribute recheck: a device/reparse point swapped in after the
+    // pre-check must be refused from the handle itself (the overlapped open
+    // above guarantees this point is reached without blocking on a pipe).
+    unsafe {
+        use std::os::windows::io::AsRawHandle;
+        let mut info = [0u8; 52];
+        if GetFileInformationByHandle(file.as_raw_handle() as *mut c_void, info.as_mut_ptr()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let handle_attrs = u32::from_le_bytes([info[0], info[1], info[2], info[3]]);
+        if handle_attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to open a reparse point or device",
+            ));
+        }
+    }
     verify_final_path(&file, path)?;
     Ok(file)
 }
@@ -262,13 +289,28 @@ fn open_walk_no_follow(path: &Path) -> io::Result<std::fs::File> {
     #[cfg(target_os = "linux")]
     const O_CLOEXEC: std::ffi::c_int = 0x8_0000;
 
-    let components: Vec<std::ffi::OsString> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(name) => Some(name.to_os_string()),
-            _ => None,
-        })
-        .collect();
+    // Absolute paths only, and only Normal components after the root: a
+    // relative path (or one carrying `.`/`..`) must be refused outright
+    // rather than silently re-rooted at `/` from its Normal components.
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "open_walk_no_follow needs an absolute path",
+        ));
+    }
+    let mut components: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => components.push(name.to_os_string()),
+            Component::RootDir => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "open_walk_no_follow refuses non-normal path components",
+                ));
+            }
+        }
+    }
     if components.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -316,16 +358,34 @@ fn open_walk_no_follow(path: &Path) -> io::Result<std::fs::File> {
 /// the open would resolve whatever is at the path *now* and could bless the swap.
 #[cfg(windows)]
 fn verify_final_path(file: &std::fs::File, expected: &Path) -> io::Result<()> {
-    fn normalize(p: &str) -> String {
-        let stripped = p
-            .strip_prefix(r"\\?\UNC\")
-            .map(|rest| format!(r"\\{rest}"))
-            .unwrap_or_else(|| p.strip_prefix(r"\\?\").unwrap_or(p).to_string());
-        stripped.replace('/', "\\").to_lowercase()
+    use std::os::windows::ffi::OsStrExt;
+    // Exact wide-unit comparison (only the verbatim prefix is normalized and
+    // `/` folded to `\`): a lossy/lowercased string compare could equate
+    // distinct paths (lone surrogates collapse to U+FFFD; case-folding can
+    // merge names the on-disk directory distinguishes in its records).
+    fn normalize(mut wide: Vec<u16>) -> Vec<u16> {
+        for unit in wide.iter_mut() {
+            if *unit == b'/' as u16 {
+                *unit = b'\\' as u16;
+            }
+        }
+        let unc_prefix: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let verbatim_prefix: Vec<u16> = r"\\?\".encode_utf16().collect();
+        if wide.len() >= unc_prefix.len() && wide[..unc_prefix.len()] == unc_prefix[..] {
+            let mut out: Vec<u16> = vec![b'\\' as u16, b'\\' as u16];
+            out.extend_from_slice(&wide[unc_prefix.len()..]);
+            out
+        } else if wide.len() >= verbatim_prefix.len()
+            && wide[..verbatim_prefix.len()] == verbatim_prefix[..]
+        {
+            wide[verbatim_prefix.len()..].to_vec()
+        } else {
+            wide
+        }
     }
-    let final_path = final_path_of_handle(file)?;
-    let expected = expected.to_string_lossy().into_owned();
-    if normalize(&final_path.to_string_lossy()) != normalize(&expected) {
+    let final_path = final_path_wide_of_handle(file)?;
+    let expected: Vec<u16> = expected.as_os_str().encode_wide().collect();
+    if normalize(final_path) != normalize(expected) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "opened file is not at the expected path",
@@ -340,6 +400,22 @@ fn verify_final_path(file: &std::fs::File, expected: &Path) -> io::Result<()> {
 /// `std::fs::canonicalize` results, which are verbatim on Windows.
 #[cfg(windows)]
 fn final_path_of_handle(file: &std::fs::File) -> io::Result<PathBuf> {
+    let wide = final_path_wide_of_handle(file)?;
+    let final_path = String::from_utf16_lossy(&wide).replace('/', "\\");
+    let verbatim = if final_path.starts_with(r"\\?\") {
+        final_path
+    } else if let Some(rest) = final_path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{rest}")
+    } else {
+        format!(r"\\?\{final_path}")
+    };
+    Ok(PathBuf::from(verbatim))
+}
+
+/// Raw wide units of a handle's final path (no lossy conversion), for exact
+/// comparison in `verify_final_path`.
+#[cfg(windows)]
+fn final_path_wide_of_handle(file: &std::fs::File) -> io::Result<Vec<u16>> {
     use std::os::windows::io::AsRawHandle;
 
     extern "system" {
@@ -369,15 +445,7 @@ fn final_path_of_handle(file: &std::fs::File) -> io::Result<PathBuf> {
         }
         buf.resize(n as usize + 1, 0);
     };
-    let final_path = String::from_utf16_lossy(&buf[..len]).replace('/', "\\");
-    let verbatim = if final_path.starts_with(r"\\?\") {
-        final_path
-    } else if let Some(rest) = final_path.strip_prefix(r"\\") {
-        format!(r"\\?\UNC\{rest}")
-    } else {
-        format!(r"\\?\{final_path}")
-    };
-    Ok(PathBuf::from(verbatim))
+    Ok(buf[..len].to_vec())
 }
 
 /// Captures the expected preview parent at generation start. On Windows the
@@ -537,7 +605,7 @@ fn tokio_file_identity(file: &tokio::fs::File, metadata: &std::fs::Metadata) -> 
 
 /// Hard-link count of an opened Windows tokio file (`None` where unavailable).
 #[cfg(windows)]
-fn tokio_windows_link_count(file: &tokio::fs::File) -> Option<u32> {
+pub(crate) fn tokio_windows_link_count(file: &tokio::fs::File) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
     windows_file_info(file.as_raw_handle() as *mut std::ffi::c_void).map(|(_, n)| n)
 }
@@ -1139,25 +1207,55 @@ fn write_atomic_pinned(
     let dir = if parent.is_absolute() {
         open_walk_no_follow(parent)?
     } else {
-        // Relative parent (`"."`): one `openat` from the cwd with
-        // `O_DIRECTORY | O_NOFOLLOW` refuses a symlinked final component.
+        // Relative parent: walk component by component from the cwd
+        // (openat2-style). One `openat` on the whole relative path with
+        // O_NOFOLLOW only refuses a symlinked *final* component — an
+        // intermediate symlink swap would still redirect the walk.
         #[cfg(target_os = "macos")]
         const O_DIRECTORY: std::ffi::c_int = 0x0010_0000;
         #[cfg(target_os = "linux")]
         const O_DIRECTORY: std::ffi::c_int = 0x1_0000;
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         const O_DIRECTORY: std::ffi::c_int = 0;
-        let parent_c = std::ffi::CString::new(parent.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "parent contains NUL"))?;
-        // SAFETY: plain openat on a NUL-terminated relative path from the cwd.
+        // SAFETY: plain openat calls on NUL-terminated single components;
+        // every fd is wrapped in a File (and closed) as soon as it is superseded.
         unsafe {
-            let fd = openat_create(
-                -100,
-                parent_c.as_ptr(),
-                O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
-            );
+            let mut fd: std::ffi::c_int = -100; // AT_FDCWD
+            for component in parent.components() {
+                let (name_bytes, nofollow): (&[u8], bool) = match component {
+                    std::path::Component::Normal(name) => (name.as_bytes(), true),
+                    std::path::Component::CurDir => (b".", true),
+                    // `..` names the parent directory entry itself, never a
+                    // symlink, so it needs no no-follow refusal.
+                    std::path::Component::ParentDir => (b"..", false),
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "unsupported relative parent component",
+                        ));
+                    }
+                };
+                let name_c = std::ffi::CString::new(name_bytes).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "parent component contains NUL")
+                })?;
+                let mut flags = O_DIRECTORY | O_CLOEXEC;
+                if nofollow {
+                    flags |= O_NOFOLLOW;
+                }
+                let next = openat_create(fd, name_c.as_ptr(), flags);
+                if fd >= 0 {
+                    drop(std::fs::File::from_raw_fd(fd));
+                }
+                fd = next;
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             if fd < 0 {
-                return Err(io::Error::last_os_error());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "relative parent has no components",
+                ));
             }
             std::fs::File::from_raw_fd(fd)
         }
@@ -1201,8 +1299,10 @@ fn write_atomic_pinned(
 }
 
 /// Non-Unix fallback: canonicalize the parent, re-verify it immediately before
-/// creating the temp (and again before the rename), and on Windows verify the
-/// created temp's final path is the expected canonical-parent temp.
+/// creating the temp (and again before the rename), and on Windows pin the
+/// parent by opened handle (re-verified before create/rename/cleanup), verify
+/// the created temp's final path before writing, and clean up only through
+/// still-pinned parent paths.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn write_atomic_fallback(
     parent: &Path,
@@ -1228,11 +1328,36 @@ fn write_atomic_fallback(
             "preview parent changed while writing",
         ));
     }
+    // Windows: pin the parent through an opened handle for the whole write.
+    // The handle's identity (its final path) is re-verified right before the
+    // temp create, the rename, and any by-path cleanup — cleanup only ever
+    // removes through paths in the still-pinned parent, never a swapped one.
+    #[cfg(windows)]
+    let parent_handle = open_windows_no_follow(&expected_parent)?;
+    #[cfg(windows)]
+    verify_final_path(&parent_handle, &expected_parent)?;
+    let remove_if_pinned = |path: &Path| {
+        let pinned = std::fs::canonicalize(parent).map_or(false, |c| c == expected_parent);
+        #[cfg(windows)]
+        let pinned = pinned && verify_final_path(&parent_handle, &expected_parent).is_ok();
+        if pinned {
+            let _ = std::fs::remove_file(path);
+        }
+    };
     let temp = expected_parent.join(temp_name);
+    // Exclusive create (`CREATE_NEW`): a pre-planted temp path/symlink is
+    // refused instead of followed, and the created handle's final path is
+    // verified before any bytes are written through it.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)?;
+    #[cfg(windows)]
+    if let Err(err) = verify_final_path(&file, &temp) {
+        drop(file);
+        remove_if_pinned(&temp);
+        return Err(err);
+    }
     let result = file
         .write_all(contents)
         .and_then(|()| file.sync_all())
@@ -1243,15 +1368,24 @@ fn write_atomic_fallback(
         });
     drop(file);
     if let Err(err) = result {
-        let _ = std::fs::remove_file(&temp);
+        remove_if_pinned(&temp);
         return Err(err);
     }
     if std::fs::canonicalize(parent)? != expected_parent {
-        let _ = std::fs::remove_file(&temp);
+        remove_if_pinned(&temp);
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "preview parent changed while writing",
         ));
+    }
+    // Re-verify the pinned parent *handle* right before the rename, and
+    // refuse to overwrite a destination that is a symlink planted in the
+    // window since the last check (a plain by-path rename can neither undo
+    // an overwrite nor delete safely through a swapped parent).
+    #[cfg(windows)]
+    if let Err(err) = verify_final_path(&parent_handle, &expected_parent) {
+        remove_if_pinned(&temp);
+        return Err(err);
     }
     // Rename onto the pinned parent's child name, not the by-path target: the
     // by-path parent could have been swapped since the check above.
@@ -1259,8 +1393,15 @@ fn write_atomic_fallback(
         expected_parent.join(target.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "target has no file name")
         })?);
+    if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        remove_if_pinned(&temp);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "preview destination is a symlink",
+        ));
+    }
     if let Err(err) = std::fs::rename(&temp, &dest) {
-        let _ = std::fs::remove_file(&temp);
+        remove_if_pinned(&temp);
         return Err(err);
     }
     // Post-rename verify: the placed file's final parent must be the pinned
@@ -1270,7 +1411,7 @@ fn write_atomic_fallback(
         .ok()
         .and_then(|canon| canon.parent().map(Path::to_path_buf));
     if placed_parent.as_deref() != Some(expected_parent.as_path()) {
-        let _ = std::fs::remove_file(&dest);
+        remove_if_pinned(&dest);
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "preview landed outside its pinned parent",

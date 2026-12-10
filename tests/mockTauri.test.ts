@@ -278,6 +278,18 @@ describe('createMockBackend (browser preview)', () => {
       expect(() => update(patch), JSON.stringify(patch)).toThrow(/Invalid settings/);
       expect(get(), JSON.stringify(patch)).toEqual(beforeOverflow);
     }
+    // Bundled valid+invalid patches reject ATOMICALLY: a VALID sibling field
+    // in the same patch must not be stored when another field in the patch
+    // fails validation. (The single-field overflow loop above cannot see a
+    // partial-apply implementation that writes the valid field first.)
+    for (const patch of [
+      { fpsCap: 120, rotationIntervalSeconds: 12345, photoDownloadsPerDay: 2 ** 32 },
+      { maxPhotoCacheBytes: 123456789, rotationIntervalSeconds: 1.5 },
+      { fpsCap: 30, maxPhotoCacheBytes: 2 ** 64 },
+    ]) {
+      expect(() => update(patch), JSON.stringify(patch)).toThrow(/Invalid settings/);
+      expect(get(), JSON.stringify(patch)).toEqual(beforeOverflow);
+    }
     // The exact bounds pass validation (then the sanitizer clamps them).
     // (2^64-1 itself is not representable as a JS double — it rounds to
     // 2^64 — so the largest passing side is pinned with 2^53, which is
@@ -456,6 +468,39 @@ describe('createMockBackend (browser preview)', () => {
       expect(status().downloadsToday, name).toBe(expectedDownloads);
       expect(perOrientation(status().unusedQueue as Array<{ width: number | null; height: number | null }>), name).toEqual({ landscape: 5, portrait: 5 });
     }
+  });
+
+  it('photo_toggle_album awaited refill with orientation skipping OFF is a SINGLE unoriented pass (filtered queue tops to 5 total, not 5 per orientation)', () => {
+    // Skip-off branch of the awaited refill: ONE refillQueue pass over the
+    // active filter tops the filtered unused count to QUEUE_TARGET_UNUSED=5
+    // in total. The skip-on shape (pin above) tops EACH present orientation
+    // to 5, which would land at up to 10 unused here (both fixture displays
+    // present, one per orientation) with roughly double the downloads.
+    const events: Array<[string, unknown]> = [];
+    const queued: Array<() => void> = [];
+    const backend = createMockBackend(
+      (e, p) => events.push([e, p]),
+      (fn) => { queued.push(fn); },
+    );
+    const status = () => backend.handle('photo_get_status') as {
+      cachedBytes: number; downloadsToday: number; rateLimitRemaining: number; unusedQueue: unknown[]; isRefilling: boolean;
+    };
+    backend.handle('settings_update', { settings: { skipMismatchedOrientation: false } });
+    const before = status();
+    const expectedDownloads = 5 - before.unusedQueue.length;
+    expect(expectedDownloads).toBeGreaterThan(0);
+    backend.handle('photo_toggle_album', { albumSlug: 'bald-mountain-11-1', enabled: false });
+    const after = status();
+    // Exactly one pass: filtered unused lands at the single target of 5,
+    // counters moved by exactly that pass's downloads, still inline.
+    expect(after.unusedQueue).toHaveLength(5);
+    expect(after.downloadsToday).toBe(before.downloadsToday + expectedDownloads);
+    expect(after.rateLimitRemaining).toBe(before.rateLimitRemaining - expectedDownloads);
+    expect(after.cachedBytes).toBeGreaterThan(before.cachedBytes);
+    expect(after.isRefilling).toBe(false);
+    expect(queued).toHaveLength(0);
+    const queueEvents = events.filter(([e]) => e === 'photo-queue://updated').map(([, p]) => p as { isRefilling: boolean; downloadsToday: number });
+    expect(queueEvents.at(-1)).toMatchObject({ isRefilling: false, downloadsToday: before.downloadsToday + expectedDownloads });
   });
 
   it('unknown-id favorite/delete semantics: favoriting or deleting an unknown wallpaper fails, unfavoriting one is a no-op success', () => {
@@ -1450,6 +1495,49 @@ describe('createMockBackend (browser preview)', () => {
       expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).not.toBe(drawnId);
       expectPooled(backend, status, drawnId);
     }
+    // (g) TRUE empty Photo{None} playlist runtime, constructed WITHOUT any
+    // draw: with the Albums filter matching nothing (no album enabled), a
+    // none-apply clears the display and applying the photos playlist CANNOT
+    // draw (its draw falls back to the empty current photo). The runtime is
+    // a playlist source with a null wallpaper and NO current photo — unlike
+    // (f), where the apply itself drew. An explicit rotation from there is
+    // allowed (Photo{None} is a photo runtime) and draws the first photo;
+    // re-enabling the album via photo_add_album must not draw by itself.
+    {
+      const backend = createMockBackend(() => {}, (fn) => fn());
+      const status = () => backend.handle('photo_get_status') as {
+        currentPhotoByMonitor: Record<string, { id: string } | null>; favoritePhotos: Array<{ id: string }>;
+      };
+      // Disable the only saved album, then switch to the Albums filter:
+      // matches nothing, refill overrides are null, no draw is possible.
+      backend.handle('photo_toggle_album', { albumSlug: 'bald-mountain-11-1', enabled: false });
+      backend.handle('photo_set_filter', { mode: 'albums', featuredOnly: false });
+      backend.handle('playlist_save', {
+        playlist: { playlistId: 'pool-retire-true-empty-pl', name: 'True Empty', mode: 'photos_only', intervalSeconds: 60, items: [{ kind: 'photo_api_draw' }] },
+      });
+      backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'none' } });
+      expect(status().currentPhotoByMonitor['DISPLAY-1']).toBeNull();
+      backend.handle('monitor_apply_wallpaper', { monitorId: 'DISPLAY-1', source: { kind: 'playlist', playlistId: 'pool-retire-true-empty-pl' } });
+      // The apply drew NOTHING: a genuine Photo{None} playlist runtime.
+      expect(status().currentPhotoByMonitor['DISPLAY-1']).toBeNull();
+      const monitor = (backend.handle('monitors_list') as Array<{ monitorId: string; activeSource: unknown; activeWallpaperId: string | null }>)
+        .find((m) => m.monitorId === 'DISPLAY-1')!;
+      expect(monitor.activeSource).toEqual({ kind: 'playlist', playlistId: 'pool-retire-true-empty-pl' });
+      expect(monitor.activeWallpaperId).toBeNull();
+      // photo_add_album re-enables the album but (backend parity) only emits
+      // status — it must NOT refill-draw into the empty runtime.
+      backend.handle('photo_add_album', { urlOrSlug: 'bald-mountain-11-1' });
+      expect(status().currentPhotoByMonitor['DISPLAY-1']).toBeNull();
+      // Explicit rotation from the true-empty runtime draws the first photo…
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+      const drawnId = status().currentPhotoByMonitor['DISPLAY-1']!.id;
+      expect(drawnId).toBeTruthy();
+      // …and rotating THAT photo away retires it into the pool (the (f)
+      // retirement, but starting from a runtime the apply never drew into).
+      backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
+      expect(status().currentPhotoByMonitor['DISPLAY-1']!.id).not.toBe(drawnId);
+      expectPooled(backend, status, drawnId);
+    }
   });
 
   it('pool fallback: with the queue exhausted and no download budget, rotation reuses the oldest previously-shown photo BEFORE favorites', () => {
@@ -1457,7 +1545,7 @@ describe('createMockBackend (browser preview)', () => {
     const backend = createMockBackend(() => {}, (fn) => { queued.push(fn); });
     const status = () => backend.handle('photo_get_status') as {
       currentPhotoByMonitor: Record<string, { id: string } | null>; favoritePhotos: Array<{ id: string }>;
-      downloadsToday: number; unusedQueue: Array<{ id: string }>; historyCount: number;
+      downloadsToday: number; unusedQueue: Array<{ id: string; width: number; height: number }>; historyCount: number;
     };
     const favoriteId = status().favoritePhotos[0].id; // demo-photo-0001, DISPLAY-1's initial current
     // Exhaust the daily download budget: 1/day, one triggered refill spends it.
@@ -1465,19 +1553,31 @@ describe('createMockBackend (browser preview)', () => {
     backend.handle('photo_trigger_refill');
     for (const step of queued.splice(0)) step();
     expect(status().downloadsToday).toBeGreaterThan(0);
-    // Rotate through every DISPLAY-1-matching queued photo (the refill's
-    // seq8 is portrait, so it never matches this landscape display): each
-    // displaced current retires to the pool in order [favoriteId, seq3, seq5].
-    for (let i = 0; i < 3; i += 1) backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' });
-    const pooledSeq5 = 'demo-photo-0005';
+    // Rotate through every DISPLAY-1-matching queued photo until the matching
+    // queue is exhausted. The scheduled refill is orientation-aware (it tops
+    // up each present orientation), so the exact queued ids are derived from
+    // status rather than assumed: DISPLAY-1 is the landscape display
+    // (width >= height). Each displaced current retires to the pool in shown
+    // order, starting with the initial current (favoriteId).
+    const shownOrder: string[] = [status().currentPhotoByMonitor['DISPLAY-1']!.id];
+    for (let guard = 0; guard < 24; guard += 1) {
+      if (!status().unusedQueue.some((p) => p.width >= p.height)) break;
+      const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }) as { id: string };
+      shownOrder.push(shown.id);
+    }
+    expect(status().unusedQueue.some((p) => p.width >= p.height)).toBe(false);
+    expect(shownOrder.length).toBeGreaterThanOrEqual(3);
+    // Pool (oldest lastShownAt first) is every shown photo except the one
+    // currently displayed (shownOrder's last).
+    const pooledNewer = shownOrder[1];
     // Rewire the favorites preference WITHOUT touching pool order: unfavorite
     // the pool's oldest entry and favorite a NEWER pooled photo. Favorites
-    // now prefers seq5; the pool still prefers favoriteId. The next rotation
+    // now prefers pooledNewer; the pool still prefers favoriteId. The next rotation
     // (queue matching is exhausted, budget is 0, so refill adds nothing and
     // the fallback runs) distinguishes the two orders.
     backend.handle('photo_set_favorite', { photoId: favoriteId, favorite: false });
-    backend.handle('photo_set_favorite', { photoId: pooledSeq5, favorite: true });
-    expect(status().favoritePhotos.map((p) => p.id)).toEqual([pooledSeq5]);
+    backend.handle('photo_set_favorite', { photoId: pooledNewer, favorite: true });
+    expect(status().favoritePhotos.map((p) => p.id)).toEqual([pooledNewer]);
     const historyBeforePoolReshow = status().historyCount;
     const shown = backend.handle('photo_rotate_next', { monitorId: 'DISPLAY-1' }) as { id: string };
     expect(shown.id).toBe(favoriteId);

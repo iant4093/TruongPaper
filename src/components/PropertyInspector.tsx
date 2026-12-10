@@ -203,8 +203,10 @@ function applyArithmetic(op: string, lhs: ConditionValue, rhs: ConditionValue): 
   const b = conditionNumber(rhs);
   switch (op) {
     case '+':
-      if ((typeof lhs === 'string' || typeof rhs === 'string') && (Number.isNaN(a) || Number.isNaN(b))
-        && lhs !== undefined && lhs !== null && rhs !== undefined && rhs !== null) return String(lhs) + String(rhs);
+      // JS `+` with a string operand concatenates with String() coercion,
+      // including 'undefined'/'null' for missing/null operands — excluding
+      // them here silently turned `'a' + missing` into NaN instead.
+      if ((typeof lhs === 'string' || typeof rhs === 'string') && (Number.isNaN(a) || Number.isNaN(b))) return String(lhs) + String(rhs);
       return a + b;
     case '-': return a - b;
     case '*': return a * b;
@@ -276,6 +278,11 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     if (condition.startsWith('**', i) || condition.startsWith('<<', i) || condition.startsWith('>>', i)) {
       tokens.push({ kind: 'arith', op: condition.slice(i, i + 2) }); i += 2; continue;
     }
+    // Maximal munch: adjacent ++/-- are single JS tokens (pre/post-increment),
+    // which this evaluator cannot honor — tokenizing them as two unary signs
+    // would silently reinterpret `a-- - 1` as `a - (-1)`. Fail open instead.
+    // Spaced signs (`a + +b`) are unaffected: only truly adjacent pairs match.
+    if ((ch === '+' || ch === '-') && condition[i + 1] === ch) return null;
     if ('&|^~+-*/%'.includes(ch)) { tokens.push({ kind: 'arith', op: ch }); i += 1; continue; }
     if (ch === ',') { tokens.push({ kind: 'comma' }); i += 1; continue; }
     if (ch === '[') { tokens.push({ kind: 'lbracket' }); i += 1; continue; }
@@ -301,26 +308,41 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
           else if (esc === 'b') { text += '\b'; j += 2; }
           else if (esc === 'f') { text += '\f'; j += 2; }
           else if (esc === 'v') { text += '\v'; j += 2; }
-          else if (esc === '0' && !/[0-9]/.test(condition[j + 2] ?? '')) { text += '\0'; j += 2; }
+          else if (esc >= '0' && esc <= '7') {
+            // Legacy octal escapes: \101 → 'A', \00 → NUL, \08 → NUL + '8'.
+            // A leading 0-3 takes up to 3 octal digits, 4-7 up to 2 (JS rules).
+            const maxDigits = esc <= '3' ? 3 : 2;
+            let digits = esc;
+            while (digits.length < maxDigits && condition[j + 2 + (digits.length - 1)] >= '0' && condition[j + 2 + (digits.length - 1)] <= '7') {
+              digits += condition[j + 2 + (digits.length - 1)];
+            }
+            text += String.fromCharCode(parseInt(digits, 8));
+            j += 1 + digits.length;
+          }
           else if (esc === '\n') { j += 2; }
           else if (esc === '\r') { j += condition[j + 2] === '\n' ? 3 : 2; }
           else if (esc === 'u') {
             if (condition[j + 2] === '{') {
-              const close = condition.indexOf('}', j + 3);
-              const hex = close === -1 ? '' : condition.slice(j + 3, close);
+              // Bounded rescan: `indexOf('}')` over the whole remainder for
+              // every unterminated \u{ is quadratic in string length, so only
+              // search a small window (a code-point escape needs at most 6
+              // hex digits, plus any leading zeros) and fail open past it.
+              const windowText = condition.slice(j + 3, j + 3 + 64);
+              const relClose = windowText.indexOf('}');
+              const hex = relClose === -1 ? '' : windowText.slice(0, relClose);
               const cp = /^[0-9a-fA-F]+$/.test(hex) ? parseInt(hex, 16) : NaN;
-              if (close !== -1 && Number.isFinite(cp) && cp <= 0x10ffff) { text += String.fromCodePoint(cp); j = close + 1; }
-              else { text += 'u'; j += 2; }
+              if (relClose !== -1 && Number.isFinite(cp) && cp <= 0x10ffff) { text += String.fromCodePoint(cp); j = j + 3 + relClose + 1; }
+              else return null;
             } else {
               const hex = condition.slice(j + 2, j + 6);
               if (/^[0-9a-fA-F]{4}$/.test(hex)) { text += String.fromCharCode(parseInt(hex, 16)); j += 6; }
-              else { text += 'u'; j += 2; }
+              else return null;
             }
           }
           else if (esc === 'x') {
             const hex = condition.slice(j + 2, j + 4);
             if (/^[0-9a-fA-F]{2}$/.test(hex)) { text += String.fromCharCode(parseInt(hex, 16)); j += 4; }
-            else { text += 'x'; j += 2; }
+            else return null;
           }
           else { text += esc; j += 2; }
         }
@@ -353,7 +375,15 @@ function tokenizeCondition(condition: string): ConditionToken[] | null {
     if (word) {
       const name = word[1];
       const lowered = name.toLowerCase();
-      tokens.push(lowered === 'true' || lowered === 'false' ? { kind: 'value', value: lowered === 'true' } : { kind: 'prop', name });
+      // JS literal words are values, not property references: without this,
+      // `x.value == null` looked up a prop named "null" (missing → undefined)
+      // and `x.value == Infinity`/`NaN` never matched a real value.
+      tokens.push(lowered === 'true' || lowered === 'false' ? { kind: 'value', value: lowered === 'true' }
+        : lowered === 'null' ? { kind: 'value', value: null as unknown as ConditionValue }
+        : lowered === 'undefined' ? { kind: 'value', value: undefined }
+        : lowered === 'infinity' ? { kind: 'value', value: Infinity }
+        : lowered === 'nan' ? { kind: 'value', value: NaN }
+        : { kind: 'prop', name });
       i += word[0].length;
       continue;
     }
@@ -624,11 +654,57 @@ export function evaluatePropertyCondition(
   };
   const parsePrimary = (depth = 0): boolean | typeof PARSE_FAILURE => parsePrimaryInternal(depth) as boolean;
   const parseUnary = (depth = 0): boolean | typeof PARSE_FAILURE => parsePrimary(depth);
+  // Lazy short-circuit skipping: `&&`/`||`/`?:` must not evaluate (or fail on)
+  // the untaken branch. When the outcome is already decided, skip the untaken
+  // operand's tokens instead of parsing them: consume up to the first
+  // terminator at nesting depth 0 (leaving it for the enclosing parser),
+  // tracking parens/brackets so delimiters inside calls/groups don't end it.
+  const skipLogicalOperand = (): void => {
+    let depth = 0;
+    for (;;) {
+      const tok = peek();
+      if (!tok) return;
+      if (tok.kind === 'lparen' || tok.kind === 'lbracket') { depth += 1; pos += 1; continue; }
+      if (tok.kind === 'rparen' || tok.kind === 'rbracket') {
+        if (depth === 0) return;
+        depth -= 1; pos += 1; continue;
+      }
+      if (depth === 0 && (tok.kind === 'and' || tok.kind === 'or' || tok.kind === 'question'
+        || tok.kind === 'colon' || tok.kind === 'comma')) return;
+      pos += 1;
+    }
+  };
+  // Skip one ternary branch: like above, but nested `?`/`:` pairs inside the
+  // branch are consumed (their colons don't end it) and the branch's own
+  // terminating colon (at question-depth 0) is left for the caller.
+  const skipTernaryBranch = (): void => {
+    let depth = 0;
+    let questions = 0;
+    for (;;) {
+      const tok = peek();
+      if (!tok) return;
+      if (tok.kind === 'lparen' || tok.kind === 'lbracket') { depth += 1; pos += 1; continue; }
+      if (tok.kind === 'rparen' || tok.kind === 'rbracket') {
+        if (depth === 0) return;
+        depth -= 1; pos += 1; continue;
+      }
+      if (depth === 0) {
+        if (tok.kind === 'question') { questions += 1; pos += 1; continue; }
+        if (tok.kind === 'colon') {
+          if (questions === 0) return;
+          questions -= 1; pos += 1; continue;
+        }
+        if (questions === 0 && tok.kind === 'comma') return;
+      }
+      pos += 1;
+    }
+  };
   const parseAnd = (depth = 0): boolean | typeof PARSE_FAILURE => {
     let result = parseUnary(depth);
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'and') {
       pos += 1;
+      if (!result) { skipLogicalOperand(); continue; }
       const rhs = parseUnary(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = result && rhs;
@@ -640,6 +716,7 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'or') {
       pos += 1;
+      if (result) { skipLogicalOperand(); continue; }
       const rhs = parseAnd(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
       result = result || rhs;
@@ -653,9 +730,10 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'and') {
       pos += 1;
+      if (!conditionTruthy(result)) { skipLogicalOperand(); continue; }
       const rhs = parsePrimaryInternal(depth, true);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
-      result = conditionTruthy(result) ? rhs : result;
+      result = rhs;
     }
     return result;
   };
@@ -664,9 +742,10 @@ export function evaluatePropertyCondition(
     if (result === PARSE_FAILURE) return PARSE_FAILURE;
     while (peek()?.kind === 'or') {
       pos += 1;
+      if (conditionTruthy(result)) { skipLogicalOperand(); continue; }
       const rhs = parseAndValue(depth);
       if (rhs === PARSE_FAILURE) return PARSE_FAILURE;
-      result = conditionTruthy(result) ? result : rhs;
+      result = rhs;
     }
     return result;
   };
@@ -676,12 +755,23 @@ export function evaluatePropertyCondition(
     if (cond === PARSE_FAILURE) return PARSE_FAILURE;
     if (peek()?.kind !== 'question') return cond;
     pos += 1;
-    const consequent = parseConditionalValue(depth + 1);
-    if (consequent === PARSE_FAILURE || peek()?.kind !== 'colon') return PARSE_FAILURE;
+    // Lazy branches: the untaken branch is skipped, not parsed, so a parse
+    // failure there cannot fail the whole condition open.
+    const taken = conditionTruthy(cond);
+    let consequent: ConditionValue = undefined;
+    if (taken) {
+      const parsed = parseConditionalValue(depth + 1);
+      if (parsed === PARSE_FAILURE || peek()?.kind !== 'colon') return PARSE_FAILURE;
+      consequent = parsed;
+    } else {
+      skipTernaryBranch();
+      if (peek()?.kind !== 'colon') return PARSE_FAILURE;
+    }
     pos += 1;
+    if (taken) { skipTernaryBranch(); return consequent; }
     const alternate = parseConditionalValue(depth + 1);
     if (alternate === PARSE_FAILURE) return PARSE_FAILURE;
-    return conditionTruthy(cond) ? consequent : alternate;
+    return alternate;
   };
   // Ternary `cond ? a : b` (documented WE syntax): loosest binding, right
   // associative; the condition is a boolean expression, the branches are
@@ -692,12 +782,20 @@ export function evaluatePropertyCondition(
     if (cond === PARSE_FAILURE) return PARSE_FAILURE;
     if (peek()?.kind !== 'question') return cond;
     pos += 1;
-    const consequent = parseConditionalValue(depth + 1);
-    if (consequent === PARSE_FAILURE || peek()?.kind !== 'colon') return PARSE_FAILURE;
+    let consequent: ConditionValue = undefined;
+    if (cond) {
+      const parsed = parseConditionalValue(depth + 1);
+      if (parsed === PARSE_FAILURE || peek()?.kind !== 'colon') return PARSE_FAILURE;
+      consequent = parsed;
+    } else {
+      skipTernaryBranch();
+      if (peek()?.kind !== 'colon') return PARSE_FAILURE;
+    }
     pos += 1;
+    if (cond) { skipTernaryBranch(); return consequent; }
     const alternate = parseConditionalValue(depth + 1);
     if (alternate === PARSE_FAILURE) return PARSE_FAILURE;
-    return cond ? consequent : alternate;
+    return alternate;
   };
   try {
     const result = parseConditional();
@@ -811,6 +909,9 @@ interface PropertyInspectorProps {
   onAdjustmentChange: (next: UniversalAdjustments) => void;
   /** Called when a debounced save fails; the owner should re-sync from the backend. */
   onWriteError?: (error: unknown) => void;
+  /** False while the hosting drawer is closed (inert but mounted): the
+   *  usershortcut key capture must disarm instead of listening globally. */
+  active?: boolean;
 }
 
 export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
@@ -822,6 +923,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   onPropertyChange,
   onAdjustmentChange,
   onWriteError,
+  active = true,
 }) => {
   const sortedProperties = useMemo(() => {
     const propsMap = project.general?.properties ?? {};
@@ -895,8 +997,14 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   // Key capture for usershortcut assignments: the next non-modifier keydown
   // writes "<modifiers>+<key>" to the property; Escape cancels the capture
   // (and is swallowed at capture phase so it cannot also close the drawer).
+  // While the drawer is closed the inspector stays mounted (inert), so an
+  // armed capture would keep listening globally: disarm it on close instead
+  // of letting the next keypress anywhere assign the shortcut.
   useEffect(() => {
-    if (!capturingShortcutKey) return;
+    if (!active) setCapturingShortcutKey(null);
+  }, [active]);
+  useEffect(() => {
+    if (!capturingShortcutKey || !active) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
@@ -918,7 +1026,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     return () => document.removeEventListener('keydown', onKeyDown, true);
     // handleChange is recreated per render; the effect re-subscribes on capture changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [capturingShortcutKey]);
+  }, [capturingShortcutKey, active]);
 
   // Active group visibility for the render loop below: a `group` entry hides
   // every following property until the next `group`/`groupend` when its own

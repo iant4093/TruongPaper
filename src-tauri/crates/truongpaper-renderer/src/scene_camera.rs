@@ -89,8 +89,16 @@ fn camera_basis_from_axes(
     right_raw: Vec3,
 ) -> (Vec3, Vec3, Vec3) {
     let sane_axis = |v: Vec3, fallback: Vec3| {
-        if v.is_finite() && v.length_squared() > 0.0 {
-            v.normalize()
+        // Normalise in f64: f32 `length_squared` overflows to infinity for
+        // huge axes (normalize then yields a zero/NaN axis) and underflows
+        // to 0 for tiny-but-valid ones (wrongly falling back).
+        let len = ((v.x as f64).powi(2) + (v.y as f64).powi(2) + (v.z as f64).powi(2)).sqrt();
+        if v.is_finite() && len > 0.0 && len.is_finite() {
+            Vec3::new(
+                (v.x as f64 / len) as f32,
+                (v.y as f64 / len) as f32,
+                (v.z as f64 / len) as f32,
+            )
         } else {
             fallback
         }
@@ -231,6 +239,20 @@ pub fn active_camera(
     objects: &[SceneObject],
     props: &UserPropertyMap,
 ) -> Option<CameraView> {
+    active_camera_with_attachments(refs, objects, props, &[])
+}
+
+/// `active_camera` with per-object puppet attachment offsets (aligned with
+/// `objects` by index; missing entries are zero): each node's local matrix
+/// is `T(attachment) * pivot`, so a camera hung off a puppet attachment
+/// point — and every ancestor between it and the root — composes with that
+/// translation included, matching the scene graph's world matrices.
+pub fn active_camera_with_attachments(
+    refs: &[CameraObjectRef],
+    objects: &[SceneObject],
+    props: &UserPropertyMap,
+    attachments: &[Vec3],
+) -> Option<CameraView> {
     let mut id_to_index: HashMap<i32, usize> = HashMap::new();
     for (i, obj) in objects.iter().enumerate() {
         if let Some(id) = obj.id {
@@ -246,11 +268,19 @@ pub fn active_camera(
     };
     refs.iter().rev().find_map(|r| {
         // Ancestor chain, camera first: walk `parent` ids up to the root.
+        // Cycle rooting parity with the scene graph: there, a node whose
+        // ancestor walk revisits any node (a cycle reachable from it,
+        // including a self-parent) has its parent cleared and is treated
+        // as a root. Mirror that here — a reachable cycle roots the
+        // camera itself (chain = camera only) instead of composing the
+        // partial pre-cycle ancestors.
         let mut chain: Vec<usize> = Vec::new();
         let mut seen: HashSet<usize> = HashSet::new();
         let mut cur = r.object_index;
+        let mut cycle = false;
         loop {
             if !seen.insert(cur) {
+                cycle = true;
                 break;
             }
             let Some(obj) = objects.get(cur) else {
@@ -259,11 +289,20 @@ pub fn active_camera(
             chain.push(cur);
             match obj.parent {
                 Some(pid) => match id_to_index.get(&pid) {
-                    Some(&p) if p != cur => cur = p,
+                    Some(&p) => {
+                        if p == cur {
+                            cycle = true;
+                            break;
+                        }
+                        cur = p;
+                    }
                     _ => break,
                 },
                 None => break,
             }
+        }
+        if cycle {
+            chain.truncate(1);
         }
         // A hidden ancestor hides the camera, exactly like any other layer.
         if chain
@@ -296,20 +335,108 @@ pub fn active_camera(
         // ancestor scale (and the shear it induces with rotation) rotates
         // the camera axes, which a quat-only composition drops.
         // `camera_basis_from_axes` normalises the resulting columns.
-        let scale_mat3 = |s: Vec3| {
-            Mat3::from_cols(
-                Vec3::new(s.x, 0.0, 0.0),
-                Vec3::new(0.0, s.y, 0.0),
-                Vec3::new(0.0, 0.0, s.z),
-            )
+        // Compose in f64 with per-level clamping to the finite f32 range:
+        // huge-but-finite ancestor scales/origins multiplied in f32
+        // overflowed to inf/NaN eyes and orientations even when the true
+        // product is representable, and opposite-huge pairs cancelled only
+        // in f64. Each node's effective origin is `origin + attachment`
+        // (`T(attachment) * pivot`), the attachment itself sanitised.
+        let clamp64 = |v: f64| -> f64 {
+            if v.is_nan() {
+                0.0
+            } else {
+                v.clamp(f32::MIN as f64, f32::MAX as f64)
+            }
         };
-        let (mut eye, local_quat, local_scale) = local_trs(r.object_index);
-        let mut orient = Mat3::from_quat(local_quat) * scale_mat3(local_scale);
+        // Column-major 3x3 in f64.
+        type Mat3x3 = [[f64; 3]; 3];
+        let rot_scale = |quat: Quat, scale: Vec3| -> Mat3x3 {
+            let r = Mat3::from_quat(quat);
+            [
+                [
+                    r.x_axis.x as f64 * scale.x as f64,
+                    r.x_axis.y as f64 * scale.x as f64,
+                    r.x_axis.z as f64 * scale.x as f64,
+                ],
+                [
+                    r.y_axis.x as f64 * scale.y as f64,
+                    r.y_axis.y as f64 * scale.y as f64,
+                    r.y_axis.z as f64 * scale.y as f64,
+                ],
+                [
+                    r.z_axis.x as f64 * scale.z as f64,
+                    r.z_axis.y as f64 * scale.z as f64,
+                    r.z_axis.z as f64 * scale.z as f64,
+                ],
+            ]
+        };
+        let mul_mat3 = |a: &Mat3x3, b: &Mat3x3| -> Mat3x3 {
+            let mut out = [[0.0f64; 3]; 3];
+            for col in 0..3 {
+                for row in 0..3 {
+                    out[col][row] = clamp64(
+                        a[0][row] * b[col][0] + a[1][row] * b[col][1] + a[2][row] * b[col][2],
+                    );
+                }
+            }
+            out
+        };
+        let apply_mat3 = |m: &Mat3x3, v: [f64; 3]| -> [f64; 3] {
+            [
+                m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
+                m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
+                m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
+            ]
+        };
+        let attachment_of =
+            |idx: usize| -> Vec3 { sane(attachments.get(idx).copied().unwrap_or(Vec3::ZERO)) };
+        let (origin0, local_quat, local_scale) = local_trs(r.object_index);
+        let att0 = attachment_of(r.object_index);
+        let mut eye64 = [
+            origin0.x as f64 + att0.x as f64,
+            origin0.y as f64 + att0.y as f64,
+            origin0.z as f64 + att0.z as f64,
+        ];
+        let mut orient = rot_scale(local_quat, local_scale);
         for &anc in &chain[1..] {
             let (a_origin, a_quat, a_scale) = local_trs(anc);
-            eye = a_origin + a_quat * (a_scale * eye);
-            orient = (Mat3::from_quat(a_quat) * scale_mat3(a_scale)) * orient;
+            let a_att = attachment_of(anc);
+            let a_mat = rot_scale(a_quat, a_scale);
+            let scaled = [
+                a_scale.x as f64 * eye64[0],
+                a_scale.y as f64 * eye64[1],
+                a_scale.z as f64 * eye64[2],
+            ];
+            let rotated = apply_mat3(&a_mat, scaled);
+            eye64 = [
+                clamp64(a_origin.x as f64 + a_att.x as f64 + rotated[0]),
+                clamp64(a_origin.y as f64 + a_att.y as f64 + rotated[1]),
+                clamp64(a_origin.z as f64 + a_att.z as f64 + rotated[2]),
+            ];
+            orient = mul_mat3(&a_mat, &orient);
         }
+        let eye = Vec3::new(
+            clamp64(eye64[0]) as f32,
+            clamp64(eye64[1]) as f32,
+            clamp64(eye64[2]) as f32,
+        );
+        let orient = Mat3::from_cols(
+            Vec3::new(
+                orient[0][0] as f32,
+                orient[0][1] as f32,
+                orient[0][2] as f32,
+            ),
+            Vec3::new(
+                orient[1][0] as f32,
+                orient[1][1] as f32,
+                orient[1][2] as f32,
+            ),
+            Vec3::new(
+                orient[2][0] as f32,
+                orient[2][1] as f32,
+                orient[2][2] as f32,
+            ),
+        );
         let (eye, center, up) = camera_basis_from_axes(
             eye,
             orient * Vec3::NEG_Z,
@@ -447,6 +574,62 @@ mod tests {
             (dir - expected).length() < 1e-4,
             "forward {dir} != sheared {expected}"
         );
+    }
+
+    #[test]
+    fn round12_cycle_rooting_attachment_and_huge_axes() {
+        // Parent cycle reachable from the camera: scene-graph parity roots
+        // the camera (its parent is cleared there), so no ancestor origin
+        // is composed.
+        let scene_json = r#"{"objects":[
+            { "id": 1, "name": "p", "parent": 2, "origin": "100 0 0" },
+            { "id": 2, "name": "cam", "parent": 1, "camera": "default", "origin": "1 2 3", "fov": 40 }
+        ]}"#;
+        let raw = Value::parse(scene_json).unwrap();
+        let scene = parse_scene_json(scene_json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let view = active_camera(&refs, &scene.objects, &UserPropertyMap::new()).unwrap();
+        assert_eq!(view.eye, Vec3::new(1.0, 2.0, 3.0));
+        // Self-parent ancestor: also a reachable cycle -> rooted camera.
+        let scene_json = r#"{"objects":[
+            { "id": 3, "name": "p", "parent": 3, "origin": "100 0 0" },
+            { "id": 2, "name": "cam", "parent": 3, "camera": "default", "origin": "1 2 3", "fov": 40 }
+        ]}"#;
+        let raw = Value::parse(scene_json).unwrap();
+        let scene = parse_scene_json(scene_json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let view = active_camera(&refs, &scene.objects, &UserPropertyMap::new()).unwrap();
+        assert_eq!(view.eye, Vec3::new(1.0, 2.0, 3.0));
+        // Puppet attachment offsets compose as T(attachment) * pivot at
+        // both the camera and its ancestor.
+        let scene_json = r#"{"objects":[
+            { "id": 1, "name": "p", "origin": "100 0 0" },
+            { "id": 2, "name": "cam", "parent": 1, "camera": "default", "origin": "1 2 3", "fov": 40 }
+        ]}"#;
+        let raw = Value::parse(scene_json).unwrap();
+        let scene = parse_scene_json(scene_json).unwrap();
+        let refs = collect_camera_objects(&raw);
+        let attachments = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
+        let view = active_camera_with_attachments(
+            &refs,
+            &scene.objects,
+            &UserPropertyMap::new(),
+            &attachments,
+        )
+        .unwrap();
+        assert_eq!(view.eye, Vec3::new(106.0, 12.0, 3.0));
+        // f64 axis normalisation: huge and tiny axes keep their direction.
+        let (eye, center, _) =
+            camera_basis_from_axes(Vec3::ZERO, Vec3::new(1e30, 1e30, 0.0), Vec3::Y, Vec3::X);
+        let dir = (center - eye).normalize();
+        assert!(
+            (dir - Vec3::new(0.7071068, 0.7071068, 0.0)).length() < 1e-5,
+            "{dir}"
+        );
+        let (eye, center, _) =
+            camera_basis_from_axes(Vec3::ZERO, Vec3::new(1e-30, 0.0, 0.0), Vec3::Y, Vec3::X);
+        let dir = (center - eye).normalize();
+        assert!((dir - Vec3::X).length() < 1e-5, "{dir}");
     }
 
     #[test]

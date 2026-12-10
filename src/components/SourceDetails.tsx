@@ -8,7 +8,7 @@ import { confirmAction, toast } from '../store/feedback';
 import type { FilterMode, FitMode, Playlist, TransitionType } from '../types/ipc';
 import { Dropdown } from './Dropdown';
 import { PlaylistEditor, TRANSITION_LENGTHS, playlistIsValid } from './PlaylistEditor';
-import { isAnyPlaylistsBusy, setPlaylistsBusy } from './playlistsBusy';
+import { isAnyPlaylistsBusy, setPlaylistsBusy, usePlaylistsBusy } from './playlistsBusy';
 import { ToggleRow } from './ui';
 
 const saved = (action: Promise<unknown>) => action.then(() => toast.success('Saved'), (err) => toast.error(err));
@@ -87,6 +87,7 @@ export const PhotoTransitionControls: React.FC = () => {
 
 export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }) => {
   const settings = useAppStore((s) => s.settings);
+  const hasPhotoStatus = useAppStore((s) => s.photoStatus !== null && s.photoStatus !== undefined);
   const mode = useAppStore((s) => s.photoStatus?.filterMode ?? 'all');
   const featuredOnly = useAppStore((s) => s.photoStatus?.featuredOnly ?? false);
   const persistedFeaturedOnly = useAppStore((s) => persistedAlbumsFeaturedOnly(s.photoStatus));
@@ -136,7 +137,7 @@ export const PhotoSourceSettings: React.FC<{ onMore: () => void }> = ({ onMore }
       <div className="settings-field">
         <span>Photos from</span>
         {/* A dropdown: three long labels wrap unevenly as buttons in the narrow drawer. */}
-        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS}
+        <Dropdown<FilterMode> label="Photos from" value={mode} options={PHOTO_POOL_OPTIONS} disabled={!hasPhotoStatus}
           onChange={(next) => void saved(setPhotoFilter(next, storedAlbumsFeaturedOnly() ?? albumsFeaturedOnly))} />
         {mode === 'albums' && (
           <span className="view-subtitle">{albumCount ? plural(albumCount, 'album') + ' turned on.' : 'No albums turned on yet.'}</span>
@@ -178,6 +179,31 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const savingRef = useRef(false);
   const [deleting, setDeleting] = useState(false);
   const deletingRef = useRef(false);
+  const [nextPending, setNextPending] = useState(false);
+  const nextPendingRef = useRef(false);
+  // Shared busy registry (Playlists view save/import/delete): subscribing
+  // disables this panel's Delete while any of them is in flight.
+  const playlistsBusy = usePlaylistsBusy();
+  const sharedBusy = playlistsBusy.savingDraft || playlistsBusy.importingPlaylists || playlistsBusy.deletingPlaylist;
+  // Save focus recovery: saving disables the focused Save button (focus →
+  // <body>); on settle, return focus to it (failure: still dirty/enabled) or
+  // to the editor's name field (success: Save stays disabled, not dirty).
+  const rootRef = useRef<HTMLDivElement>(null);
+  const saveBtnRef = useRef<HTMLButtonElement>(null);
+  const saveHadFocusRef = useRef(false);
+  const savingRenderRef = useRef(false);
+  savingRenderRef.current = saving;
+  const prevSavingRef = useRef(false);
+  useEffect(() => {
+    const wasSaving = prevSavingRef.current;
+    prevSavingRef.current = saving;
+    if (!wasSaving || saving || !saveHadFocusRef.current) return;
+    saveHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const btn = saveBtnRef.current;
+    if (btn && !btn.disabled) btn.focus();
+    else rootRef.current?.querySelector<HTMLElement>('input[aria-label="Playlist name"]:not(:disabled)')?.focus();
+  }, [saving]);
   const playlistRef = useRef(playlist);
   playlistRef.current = playlist;
   // The playlist id the deferred reset belongs to: a bare boolean would pair
@@ -195,9 +221,13 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   const dirty = JSON.stringify(draft) !== JSON.stringify(playlist);
 
   const save = async () => {
-    if (savingRef.current) return;
+    // Shared registry, like remove(): a view save/import/delete in flight
+    // blocks this save (and this save registers while it runs, so the view's
+    // writes wait it out); never save while this panel is deleting.
+    if (savingRef.current || deletingRef.current || isAnyPlaylistsBusy()) return;
     savingRef.current = true;
     setSaving(true);
+    setPlaylistsBusy({ savingDraft: true });
     const savingFor = draft.playlistId;
     let succeeded = false;
     try { await savePlaylist(draft); succeeded = true; toast.success(`Saved “${draft.name}”`); }
@@ -205,6 +235,7 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     finally {
       savingRef.current = false;
       setSaving(false);
+      setPlaylistsBusy({ savingDraft: false });
       // Apply the deferred reset on success, and on failure too when the
       // pending reset belongs to a DIFFERENT playlist than the one this save
       // was for (the user switched playlists mid-save: the form must show
@@ -232,16 +263,37 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     deletingRef.current = true;
     setDeleting(true);
     setPlaylistsBusy({ deletingPlaylist: true });
+    // Undo holds the busy registry for the whole save and refuses to
+    // overwrite a playlist recreated under the same id since the delete
+    // (mirrors the Playlists view).
+    const undoDelete = async () => {
+      if (isAnyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
+      setPlaylistsBusy({ deletingPlaylist: true });
+      try {
+        if (useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === playlist.playlistId.trim())) {
+          throw new Error(`“${playlist.name}” already exists again, so undo did not overwrite it.`);
+        }
+        await savePlaylist(playlist);
+      } finally { setPlaylistsBusy({ deletingPlaylist: false }); }
+    };
     try {
       await deletePlaylist(playlist.playlistId);
       onClose();
-      toast.info(`Deleted “${playlist.name}”`, async () => {
-        if (isAnyPlaylistsBusy()) throw new Error('Saving, importing or deleting is in progress — undo is not available yet. Try again in a moment.');
-        setPlaylistsBusy({ deletingPlaylist: true });
-        try { await savePlaylist(playlist); }
-        finally { setPlaylistsBusy({ deletingPlaylist: false }); }
-      });
-    } catch (err) { toast.error(err, 'Could not delete'); }
+      toast.info(`Deleted “${playlist.name}”`, undoDelete);
+    } catch (err) {
+      // Post-row backend failure ("Playlist deleted, but …" — the row is
+      // gone and the store already repaired local state before rethrowing):
+      // the playlist WAS deleted, so close and offer Undo like the success
+      // path instead of a plain "Could not delete" error.
+      const message = err instanceof Error ? err.message : String(err);
+      const rowGone = !useAppStore.getState().playlists.some((existing) => existing.playlistId.trim() === playlist.playlistId.trim());
+      if (message.startsWith('Playlist deleted, but') && rowGone) {
+        onClose();
+        toast.info(message, undoDelete);
+      } else {
+        toast.error(err, 'Could not delete');
+      }
+    }
     finally {
       deletingRef.current = false;
       setDeleting(false);
@@ -250,22 +302,36 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
   };
 
   return (
-    <div className="source-settings">
+    <div className="source-settings" ref={rootRef}>
       {playingHere && monitorId && (
-        <button type="button" className="button" onClick={() => playbackNext(monitorId).catch((e) => toast.error(e, 'Could not go to the next one'))}>
+        <button type="button" className="button" disabled={nextPending} aria-busy={nextPending}
+          onClick={() => {
+            if (nextPendingRef.current) return;
+            nextPendingRef.current = true;
+            setNextPending(true);
+            playbackNext(monitorId)
+              .catch((e) => toast.error(e, 'Could not go to the next one'))
+              .finally(() => { nextPendingRef.current = false; setNextPending(false); });
+          }}>
           Next in playlist<SkipForward size={14} />
         </button>
       )}
-      <PlaylistEditor value={draft} onChange={setDraft} compact disabled={saving} />
+      <PlaylistEditor value={draft} onChange={setDraft} compact disabled={saving || deleting} />
       <div className="inspector-buttons">
-        <button type="button" className="button button-primary" disabled={!dirty || saving || !playlistIsValid(draft)} onClick={() => void save()}>
+        <button type="button" ref={saveBtnRef} className="button button-primary" disabled={!dirty || saving || deleting || !playlistIsValid(draft)}
+          onFocus={() => { saveHadFocusRef.current = true; }}
+          onBlur={(event) => {
+            if (savingRenderRef.current) return;
+            if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) saveHadFocusRef.current = false;
+          }}
+          onClick={() => void save()}>
           {saving ? 'Saving…' : 'Save changes'}
         </button>
-        {dirty && <button type="button" className="button" disabled={saving} onClick={() => setDraft(playlist)}>Undo changes</button>}
+        {dirty && <button type="button" className="button" disabled={saving || deleting} onClick={() => setDraft(playlist)}>Undo changes</button>}
       </div>
       <button type="button" className="button" onClick={onMore}>All playlists…</button>
       <div className="inspector-danger">
-        <button type="button" className="button button-danger-quiet" disabled={saving || deleting} onClick={() => void remove()}>
+        <button type="button" className="button button-danger-quiet" disabled={saving || deleting || sharedBusy} onClick={() => void remove()}>
           <Trash2 size={14} /> Delete playlist…
         </button>
       </div>

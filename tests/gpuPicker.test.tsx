@@ -58,14 +58,20 @@ describe('GpuPicker', () => {
     await act(async () => { fireEvent.click(combo); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(combo.getAttribute('aria-expanded')).toBe('true');
-    // Second click on the trigger toggles closed — it must not re-open,
-    // choose the highlighted option, or emit a change.
+    // A REAL press on the trigger is pointerdown THEN click: the
+    // outside-pointerdown dismiss must ignore it (target is inside the
+    // trigger) so the menu is still open after pointerdown alone, and the
+    // click then toggles it closed. A pointerdown-toggle implementation
+    // would close on pointerdown and re-open on click (net: still open).
+    await act(async () => { fireEvent.pointerDown(combo); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     await act(async () => { fireEvent.click(combo); });
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(combo.getAttribute('aria-expanded')).toBe('false');
     expect(onChange).not.toHaveBeenCalled();
-    // And a third click reopens (toggle, not one-way close).
-    await act(async () => { fireEvent.click(combo); });
+    // And a third real press (pointerdown+click) reopens (toggle, not
+    // one-way close).
+    await act(async () => { fireEvent.pointerDown(combo); fireEvent.click(combo); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
     expect(onChange).not.toHaveBeenCalled();
   });
@@ -121,6 +127,75 @@ describe('GpuPicker', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('post-success 2500ms reload FAILURE keeps the landed adapters and In-use line (never blanks a good list)', async () => {
+    vi.useFakeTimers();
+    try {
+      invokeMock
+        .mockResolvedValueOnce(twoGpus)
+        .mockRejectedValueOnce(new Error('reload enumeration down'))
+        .mockResolvedValue(twoGpus);
+      await act(async () => { render(<GpuPicker value="auto" onChange={vi.fn()} />); });
+      await act(async () => {});
+      const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+      expect(combo.textContent).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)');
+      expect(screen.getByRole('status').textContent).toBe('In use: NVIDIA GeForce RTX 4080');
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(1);
+      // The post-change reload fires at exactly 2500ms — and REJECTS.
+      await act(async () => { await vi.advanceTimersByTimeAsync(2499); });
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      await act(async () => {});
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(2);
+      // The failed reload must not blank the previously landed list or the
+      // In-use line: the picker still shows the recommended GPU selected.
+      expect(combo.textContent).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)');
+      expect(combo.textContent).not.toContain('(loading…)');
+      expect(screen.getByRole('status').textContent).toBe('In use: NVIDIA GeForce RTX 4080');
+      // Its backoff retry (500ms) then succeeds with the same list, still
+      // no blanking in between.
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      await act(async () => {});
+      expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(3);
+      expect(combo.textContent).toContain('NVIDIA GeForce RTX 4080 (dedicated, recommended)');
+      expect(screen.getByRole('status').textContent).toBe('In use: NVIDIA GeForce RTX 4080');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('rerendering the MOUNTED picker with a new adapter value reloads for that value (loading placeholder, no remount)', async () => {
+    // Not cleanup+render (a remount): the same mounted instance receives a
+    // new `value` prop. The effect must restart the load from the loading
+    // placeholder for the NEW value — never judge the new saved name
+    // against the previous value's already-landed list.
+    let releaseReload!: (list: unknown) => void;
+    const reloadGate = new Promise<unknown>((resolve) => { releaseReload = resolve; });
+    invokeMock
+      .mockResolvedValueOnce(twoGpus)
+      .mockImplementationOnce(() => reloadGate)
+      .mockResolvedValue(twoGpus);
+    const onChange = vi.fn();
+    const { rerender } = render(<GpuPicker value="adapter:AMD Radeon(TM) Graphics" onChange={onChange} />);
+    await act(async () => {});
+    const comboBefore = screen.getByRole('combobox', { name: 'Graphics card' });
+    expect(comboBefore.textContent).toContain('AMD Radeon(TM) Graphics (integrated)');
+    await act(async () => { rerender(<GpuPicker value="adapter:Old GPU" onChange={onChange} />); });
+    // Same DOM element (mounted instance reconciled, not remounted)… but
+    // the load for the new value is still gated, so the previous list must
+    // NOT be used to judge 'Old GPU': loading placeholder, not (not found).
+    const comboAfter = screen.getByRole('combobox', { name: 'Graphics card' });
+    expect(comboAfter).toBe(comboBefore);
+    expect(comboAfter.textContent).toContain('Old GPU (loading…)');
+    expect(comboAfter.textContent).not.toContain('(not found)');
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'gpu_list_adapters')).toHaveLength(2);
+    await act(async () => { releaseReload(twoGpus); });
+    await act(async () => {});
+    // Once the new value's list lands, the honestly-missing name is
+    // "(not found)" — judged against THIS value's load.
+    expect(comboAfter.textContent).toContain('Old GPU (not found)');
+    expect(comboAfter.textContent).not.toContain('(loading…)');
   });
 
   it('shows older kind and name choices as the GPU they land on and keeps a missing one visible', async () => {
@@ -512,6 +587,60 @@ describe('GpuPicker', () => {
     // over unrelated content.
     combo.getBoundingClientRect = () => rect(window.innerHeight + 100);
     await act(async () => { window.dispatchEvent(new Event('scroll')); });
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('a scrollable ANCESTOR container clips the trigger: capture-phase container scroll closes only once the trigger leaves the container (still inside the viewport)', async () => {
+    const onChange = vi.fn();
+    const options: Array<readonly [string, string]> = [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Gamma']];
+    await act(async () => {
+      render(
+        <div style={{ overflowY: 'auto', overflowX: 'hidden' }}>
+          <Dropdown label="Test" value="a" options={options} onChange={onChange} />
+        </div>,
+      );
+    });
+    const combo = screen.getByRole('combobox', { name: 'Test' }) as HTMLButtonElement;
+    const container = combo.parentElement!.parentElement! as HTMLElement;
+    expect(getComputedStyle(container).overflowY).toBe('auto');
+    combo.focus();
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    const rect = (top: number, left = 0) => ({
+      x: left, y: top, left, right: left + 120, top, bottom: top + 32, width: 120, height: 32,
+      toJSON() { return {}; },
+    }) as DOMRect;
+    // The container's visible clip window is y 100..300 (jsdom viewport is
+    // 1024x768, so everything below is still ON-screen in the window).
+    container.getBoundingClientRect = () => ({ ...rect(100), bottom: 300, height: 200, width: 400, right: 400 }) as DOMRect;
+    const scrollContainer = async () => {
+      await act(async () => { fireEvent.scroll(container); });
+      await act(async () => { await new Promise<void>((resolve) => { requestAnimationFrame(() => resolve()); }); });
+    };
+    // Trigger INSIDE the container clip: a (capture-phase) container scroll
+    // triggers a placement pass but must NOT close.
+    combo.getBoundingClientRect = () => rect(150);
+    await scrollContainer();
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
+    // Trigger fully ABOVE the container clip (bottom 42 <= clipTop 100),
+    // though still inside the window viewport: the container scroll must
+    // close it. A window-only clip (the test above) would keep it open.
+    combo.getBoundingClientRect = () => rect(10);
+    await scrollContainer();
+    await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+    expect(combo.getAttribute('aria-expanded')).toBe('false');
+    expect(onChange).not.toHaveBeenCalled();
+    // Reopen with the trigger inside the clip again, then scroll it fully
+    // BELOW the container (top 400 >= clipBottom 300, still in viewport):
+    // closes by the same container clip from the other side.
+    combo.getBoundingClientRect = () => rect(150);
+    await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
+    expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    combo.getBoundingClientRect = () => rect(400);
+    await scrollContainer();
     await vi.waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
     expect(combo.getAttribute('aria-expanded')).toBe('false');
     expect(onChange).not.toHaveBeenCalled();

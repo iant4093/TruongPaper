@@ -178,9 +178,11 @@ fn home_dir_candidates() -> Vec<PathBuf> {
         // passwd match additionally requires the env value to PARSE as a
         // number (compared numerically against the passwd uid field) plus
         // `USER` agreement when both are present. A present-but-unparseable
-        // UID yields no passwd match at all; the conventional
-        // `/Users/<USER>` / `/home/<USER>` fallback below still applies
-        // when no passwd home was found.
+        // UID yields no passwd match at all AND is positive mismatch
+        // evidence: the conventional `/Users/<USER>` / `/home/<USER>`
+        // fallback below is SKIPPED (a UID exists that cannot be verified
+        // against the passwd entry for `USER`, so the conventional home
+        // could be the wrong user's).
         // Non-UTF8 env values are PRESENT-unparseable, never unset:
         // `std::env::var` Err(NotUnicode) must not silently drop a UID/USER
         // that actually exists and would disagree with the passwd entry.
@@ -199,11 +201,16 @@ fn home_dir_candidates() -> Vec<PathBuf> {
             .and_then(|v| v.to_str())
             .filter(|u| !u.is_empty())
             .map(str::to_string);
-        // Positive passwd mismatch: the UID's own passwd entry exists but
-        // its name differs from a present USER — agreement is impossible,
-        // so the conventional `/Users/<USER>` fallback below (which would
-        // return the WRONG user's home) is skipped entirely.
-        let mut passwd_uid_mismatch = false;
+        // Positive mismatch evidence (ANY of it skips the conventional
+        // fallback entirely, since that fallback would return the WRONG
+        // user's home):
+        // - a UID is present but unparseable/non-UTF8 (cannot be verified
+        //   against any passwd entry);
+        // - the env UID's own passwd entry exists but its name differs
+        //   from a present USER;
+        // - USER's passwd entry exists but its UID differs from the env
+        //   UID (including an unparseable passwd UID field).
+        let mut passwd_uid_mismatch = uid_present && uid.is_none();
         if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
             for line in passwd.lines() {
                 let fields: Vec<&str> = line.split(':').collect();
@@ -214,6 +221,9 @@ fn home_dir_candidates() -> Vec<PathBuf> {
                 let entry_uid_parsed = entry_uid.trim().parse::<u32>().ok();
                 if let (Some(uid), Some(user)) = (uid, &user) {
                     if entry_uid_parsed == Some(uid) && name != user.as_str() {
+                        passwd_uid_mismatch = true;
+                    }
+                    if name == user.as_str() && entry_uid_parsed != Some(uid) {
                         passwd_uid_mismatch = true;
                     }
                 }

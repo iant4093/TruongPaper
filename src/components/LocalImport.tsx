@@ -44,6 +44,9 @@ export const LocalImport: React.FC<{
   // click that picks. Record pointerdowns inside the menu so that blur is
   // treated as internal instead of unmounting the menu under the press.
   const menuPointerDownRef = useRef(false);
+  // Press that started inside the popover itself (vs on the trigger): a
+  // drag-off release or a pointercancel after such a press closes the menu.
+  const menuItemPressRef = useRef(false);
 
   const reportError = (message: string) => { if (onError) onError(message); else onStatus?.(message); };
   // Focus only once the trigger is enabled again (the busy render disables it),
@@ -70,9 +73,31 @@ export const LocalImport: React.FC<{
     };
     const pointerDown = (event: Event) => {
       const target = event.target;
-      menuPointerDownRef.current = !!(target instanceof Node && root.current?.querySelector('.menu-popover')?.contains(target));
+      // Internal includes the TRIGGER: with focus inside the menu, a trigger
+      // press blurts the focused item to null before the click — treating it
+      // as internal lets that click toggle the menu closed on the first try
+      // instead of closing on blur and reopening on click.
+      menuPointerDownRef.current = !!(target instanceof Node && root.current?.contains(target));
+      menuItemPressRef.current = !!(target instanceof Node && root.current?.querySelector('.menu-popover')?.contains(target));
     };
-    const pointerUp = () => { window.setTimeout(() => { menuPointerDownRef.current = false; }, 0); };
+    const pointerUp = (event: Event) => {
+      // Drag-off release: pressed in the menu, released outside it — no click
+      // will land on an item, so close (and clear the flag) rather than leave
+      // a stale open menu / stuck internal-blur record.
+      const target = event.target;
+      if (menuItemPressRef.current && target instanceof Node && !root.current?.querySelector('.menu-popover')?.contains(target)) {
+        menuItemPressRef.current = false;
+        menuPointerDownRef.current = false;
+        setChoosing(false);
+        return;
+      }
+      window.setTimeout(() => { menuPointerDownRef.current = false; menuItemPressRef.current = false; }, 0);
+    };
+    const pointerCancel = () => {
+      menuPointerDownRef.current = false;
+      menuItemPressRef.current = false;
+      setChoosing(false);
+    };
     const focusOut = (event: FocusEvent) => {
       // Tabbing past the last item (or focus leaving the popover any other way) closes it,
       // so aria-expanded never reports an open menu that focus has already left.
@@ -85,15 +110,18 @@ export const LocalImport: React.FC<{
     document.addEventListener('pointerdown', away);
     document.addEventListener('pointerdown', pointerDown, true);
     document.addEventListener('pointerup', pointerUp, true);
+    document.addEventListener('pointercancel', pointerCancel, true);
     document.addEventListener('keydown', key, true);
     document.addEventListener('focusout', focusOut);
     return () => {
       document.removeEventListener('pointerdown', away);
       document.removeEventListener('pointerdown', pointerDown, true);
       document.removeEventListener('pointerup', pointerUp, true);
+      document.removeEventListener('pointercancel', pointerCancel, true);
       document.removeEventListener('keydown', key, true);
       document.removeEventListener('focusout', focusOut);
       menuPointerDownRef.current = false;
+      menuItemPressRef.current = false;
     };
   }, [choosing]);
 

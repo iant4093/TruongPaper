@@ -77,7 +77,7 @@ pub const SCENESCRIPT_BOOTSTRAP_JS: &str = r#"
     // whose bindings — and, for the objects, method slots — a script can replace.
     const __NumberFn = Number, __StringFn = String, __NumberIsFinite = Number.isFinite;
     const __MathAbs = Math.abs, __MathCeil = Math.ceil, __MathFloor = Math.floor, __MathMax = Math.max, __MathMin = Math.min, __MathRound = Math.round, __MathSign = Math.sign, __MathHypot = Math.hypot, __MathAtan2 = Math.atan2, __MathCos = Math.cos, __MathSin = Math.sin, __MathPI = Math.PI;
-    const __ObjectFreeze = Object.freeze, __ObjectDefineProperty = Object.defineProperty, __ObjectAssign = Object.assign, __ObjectKeys = Object.keys, __ObjectValues = Object.values;
+    const __ObjectFreeze = Object.freeze, __ObjectDefineProperty = Object.defineProperty, __ObjectAssign = Object.assign, __ObjectKeys = Object.keys, __ObjectValues = Object.values, __ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, __ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
     const __ArrayCtor = Array, __ArrayFrom = Array.from;
 class Vec2 {
     constructor(x = 0, y = x) {
@@ -209,16 +209,42 @@ globalThis.input = {
     cursorLeftDown: false,
 };
 
+// Descriptor-safe own-data read: script-facing APIs below read the host
+// registries (`__layers`/`__parents`) ONLY through own data descriptors,
+// never live property access — a getter/Proxy trap planted on a registry
+// entry by any script must not run (unattributed or otherwise) when
+// another script merely asks for a layer.
+const __ownData = (o, k) => {
+    if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
+    const d = __ObjectGetOwnPropertyDescriptor(o, k);
+    return d !== undefined && 'value' in d ? d.value : undefined;
+};
+const __ownNames = (o) => {
+    try { return __ObjectGetOwnPropertyNames(o); } catch { return []; }
+};
 globalThis.thisScene = {
     getLayer(name) {
-        const l = globalThis.__layers[name];
+        const layers = __ownData(globalThis, '__layers');
+        const l = __ownData(layers, name);
         return l === undefined ? null : l;
     },
     getLayerByID(id) {
-        for (const l of __ObjectValues(globalThis.__layers)) if (l.id === id) return l;
+        const layers = __ownData(globalThis, '__layers');
+        for (const k of __ownNames(layers)) {
+            const l = __ownData(layers, k);
+            if (l !== undefined && __ownData(l, 'id') === id) return l;
+        }
         return null;
     },
-    enumerateLayers() { return __ObjectValues(globalThis.__layers).filter((l) => !l.__group); },
+    enumerateLayers() {
+        const layers = __ownData(globalThis, '__layers');
+        const out = [];
+        for (const k of __ownNames(layers)) {
+            const l = __ownData(layers, k);
+            if (l !== undefined && !__ownData(l, '__group')) out.push(l);
+        }
+        return out;
+    },
 };
 
 // Safe stringification for host-side logging: never invokes a script-controlled
@@ -741,23 +767,36 @@ globalThis.__layerStubs = function () {
         play() {}, stop() {}, pause() {}, isPlaying() { return false; },
         setVolume() {}, getVolume() { return 1; }, volume: 1,
         getTransformMatrix() {
-            let m = globalThis.__localMatrix(this), cur = globalThis.__parents[this.name], hops = 0;
-            while (cur !== undefined && globalThis.__layers[cur] && hops++ < 256) {
-                m = globalThis.__localMatrix(globalThis.__layers[cur]).multiply(m);
-                cur = globalThis.__parents[cur];
+            // Descriptor-safe registry reads (see `__ownData` above): no
+            // live getters on `__layers`/`__parents` entries.
+            const layers = __ownData(globalThis, '__layers');
+            const parents = __ownData(globalThis, '__parents');
+            let m = globalThis.__localMatrix(this), cur = __ownData(parents, __ownData(this, 'name')), hops = 0;
+            while (cur !== undefined && __ownData(layers, cur) !== undefined && hops++ < 256) {
+                m = globalThis.__localMatrix(__ownData(layers, cur)).multiply(m);
+                cur = __ownData(parents, cur);
             }
             return m;
         },
         getVideoTexture() { return this.__video || (this.__video = globalThis.__videoStub()); },
         getParent() {
-            const p = globalThis.__parents[this.name];
-            return p === undefined ? null : (globalThis.__layers[p] || null);
+            const parents = __ownData(globalThis, '__parents');
+            const layers = __ownData(globalThis, '__layers');
+            const p = __ownData(parents, __ownData(this, 'name'));
+            if (p === undefined) return null;
+            const l = __ownData(layers, p);
+            return l === undefined ? null : l;
         },
         getChildren() {
-            const me = this.name;
-            return __ObjectKeys(globalThis.__parents)
-                .filter((k) => globalThis.__parents[k] === me && globalThis.__layers[k])
-                .map((k) => globalThis.__layers[k]);
+            const me = __ownData(this, 'name');
+            const parents = __ownData(globalThis, '__parents');
+            const layers = __ownData(globalThis, '__layers');
+            const out = [];
+            for (const k of __ownNames(parents)) {
+                const child = __ownData(layers, k);
+                if (__ownData(parents, k) === me && child !== undefined) out.push(child);
+            }
+            return out;
         },
         getBoundingBox() { return null; },
         getInitialLayer() { return this; },
@@ -957,6 +996,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     __objDefineProperty(g, '__mergeUserProps', {
         value: (tk, props) => {
             if (tk !== __tk) return false;
+            // Owner attribution BEFORE any defineProperty write: the target
+            // may be a script-replaced Proxy/accessor holder whose trap
+            // runs script code — it must execute attributed to the applying
+            // slot (stamped timers/continuations and interrupt blame), never
+            // unattributed. A trap failure still returns false and the
+            // caller strikes the installer (the applying slot).
+            const attrOwner = g.__lastSlot;
+            if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
             try {
                 let target = own(engineObj, 'userProperties');
                 if (!target || (typeof target !== 'object' && typeof target !== 'function')) {
@@ -968,6 +1015,9 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 }
                 return true;
             } catch { return false; }
+            finally {
+                if (attrOwner !== undefined) g.__setCurSlot(__tk, undefined);
+            }
         },
         writable: false, configurable: false, enumerable: false,
     });
@@ -1523,7 +1573,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             g.__setCurSlot(__tk, sk);
             const slot = getSlot(sk);
             const tl = slot ? own(slot, 'thisLayer') : undefined;
-            if (tl !== undefined && tl === l) { identityOwner = sk; break; }
+            if (tl !== undefined && tl === l && identityOwner === undefined) { identityOwner = sk; }
         }
         g.__setCurSlot(__tk, undefined);
         const prefixOwners = (keys || []).filter((sk) => __strStartsWith(sk, key + '/'));
@@ -1533,33 +1583,62 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         return { active, anyOwner: prefixOwners[0] ?? identityOwner };
     };
     const isObjectLike = (v) => v !== null && v !== undefined && (typeof v === 'object' || typeof v === 'function');
+    // Returns `[ok, struckSlots]`: every key is applied in isolation
+    // (per-key try/catch), so one wedged entry (non-configurable property
+    // or a throwing Proxy trap on the script-replaced `__parents`) cannot
+    // abort the remaining keys. Wedged keys strike the attributed
+    // installer slot (the last-running slot, set current BEFORE the writes
+    // so any trap runs attributed); the Rust caller records the strike and
+    // still fails the hierarchy update.
     g.__setHierarchy = function (tk, parentsJson, idsJson, groupsJson) {
-        if (tk !== __tk) return false;
+        if (tk !== __tk) return [false, []];
         const parents = __JSONParse(parentsJson);
         const ids = __JSONParse(idsJson);
         const groups = __JSONParse(groupsJson);
         const parentsObj = own(g, '__parents');
-        if (!isObjectLike(parentsObj)) return false;
-        for (const k of __objKeys(parentsObj)) delete parentsObj[k];
-        for (const k of __objKeys(parents)) {
-            __objDefineProperty(parentsObj, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
+        if (!isObjectLike(parentsObj)) return [false, []];
+        const owner = g.__lastSlot;
+        let wedged = false;
+        let existingKeys = [];
+        try { existingKeys = __objKeys(parentsObj); } catch { wedged = true; }
+        for (const k of existingKeys) {
+            try {
+                if (!delete parentsObj[k]) wedged = true;
+            } catch { wedged = true; }
         }
-        const layersObj = own(g, '__layers');
-        if (isObjectLike(layersObj)) {
-            for (const pair of ids || []) {
-                const l = own(layersObj, pair[0]);
-                if (isObjectLike(l)) {
-                    try { __objDefineProperty(l, 'id', { value: pair[1], writable: true, configurable: true, enumerable: true }); } catch {}
+        if (owner !== undefined) g.__setCurSlot(__tk, owner);
+        try {
+            let parentKeys = [];
+            try { parentKeys = __objKeys(parents); } catch { wedged = true; }
+            for (const k of parentKeys) {
+                try {
+                    __objDefineProperty(parentsObj, k, { value: own(parents, k), writable: true, configurable: true, enumerable: true });
+                } catch { wedged = true; }
+            }
+            const layersObj = own(g, '__layers');
+            if (isObjectLike(layersObj)) {
+                for (const pair of ids || []) {
+                    try {
+                        const l = own(layersObj, pair[0]);
+                        if (isObjectLike(l)) {
+                            __objDefineProperty(l, 'id', { value: pair[1], writable: true, configurable: true, enumerable: true });
+                        }
+                    } catch { wedged = true; }
+                }
+                for (const name of groups || []) {
+                    try {
+                        const l = own(layersObj, name);
+                        if (isObjectLike(l)) {
+                            __objDefineProperty(l, '__group', { value: true, writable: true, configurable: true, enumerable: true });
+                        }
+                    } catch { wedged = true; }
                 }
             }
-            for (const name of groups || []) {
-                const l = own(layersObj, name);
-                if (isObjectLike(l)) {
-                    try { __objDefineProperty(l, '__group', { value: true, writable: true, configurable: true, enumerable: true }); } catch {}
-                }
-            }
+        } finally {
+            if (owner !== undefined) g.__setCurSlot(__tk, undefined);
         }
-        return true;
+        const struck = wedged && owner !== undefined ? [owner] : [];
+        return [!wedged, struck];
     };
     g.__registerOneLayer = function (tk, name, nums) {
         if (tk !== __tk) return false;
@@ -1797,7 +1876,17 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const props = __JSONParse(propsJson);
         const preSlot = g.__lastSlot;
         const mergeFn = own(g, '__mergeUserProps');
-        const merged = typeof mergeFn === 'function' ? __callVia(mergeFn, undefined, [__tk, props]) : false;
+        // Attribute the merge writes to the applying slot BEFORE they run
+        // (a Proxy trap on `engine.userProperties` must not execute
+        // unattributed); on trap/failure the installer is struck below.
+        if (preSlot !== undefined) g.__setCurSlot(__tk, preSlot);
+        let merged = false;
+        try {
+            merged = typeof mergeFn === 'function' ? __callVia(mergeFn, undefined, [__tk, props]) : false;
+        } catch { merged = false; }
+        finally {
+            if (preSlot !== undefined) g.__setCurSlot(__tk, undefined);
+        }
         const callAllFn = own(g, '__callAll');
         const res = __callVia(callAllFn, undefined, [__tk, 'applyUserProperties', props, keys]);
         if (!merged && preSlot !== undefined) res[1].push(preSlot);
@@ -1840,7 +1929,20 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // `Object`/`Map`/`Promise`/… for later host paths that read the
         // bare global. Public non-intrinsic globals stay writable above.
         'Array', 'Object', 'Map', 'Set', 'String', 'Number', 'Promise', 'Date',
-        'Error', 'JSON', 'Math', 'Reflect', 'Symbol', 'Function', 'queueMicrotask']) {
+        'Error', 'JSON', 'Math', 'Reflect', 'Symbol', 'Function', 'queueMicrotask',
+        // Remaining intrinsic bindings locked the same way: a script must
+        // not shadow `RegExp`/`Boolean`/`BigInt`/`Proxy`/typed arrays/
+        // Error subclasses/`eval`/`parseInt`/… for later host paths (or
+        // later scripts) that resolve the bare global.
+        'RegExp', 'Boolean', 'BigInt', 'Proxy', 'WeakMap', 'WeakSet', 'WeakRef',
+        'FinalizationRegistry', 'ArrayBuffer', 'DataView',
+        'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+        'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array',
+        'BigInt64Array', 'BigUint64Array',
+        'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError',
+        'URIError', 'AggregateError',
+        'eval', 'parseInt', 'parseFloat', 'isNaN', 'isFinite',
+        'encodeURI', 'decodeURI', 'encodeURIComponent', 'decodeURIComponent']) {
         const d = __objGetOwnPropertyDescriptor(g, n);
         if (d) __objDefineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
     }
@@ -1860,7 +1962,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // %TypedArray% prototype plus every typed-array prototype. Each is
     // frozen in isolation; absent constructors are skipped.
     const __extraProtos = [];
-    for (const __ctor of [g.Boolean, g.Symbol, __errorCtor, g.EvalError, g.RangeError, g.ReferenceError, g.SyntaxError, g.TypeError, g.URIError, g.AggregateError, g.WeakMap, g.WeakSet, g.ArrayBuffer, g.DataView]) {
+    for (const __ctor of [g.Boolean, g.Symbol, g.BigInt, __errorCtor, g.EvalError, g.RangeError, g.ReferenceError, g.SyntaxError, g.TypeError, g.URIError, g.AggregateError, g.WeakMap, g.WeakSet, g.WeakRef, g.FinalizationRegistry, g.ArrayBuffer, g.DataView]) {
         try { if (__ctor && __ctor.prototype) __extraProtos.push(__ctor.prototype); } catch {}
     }
     const __typedArrayCtors = [g.Int8Array, g.Uint8Array, g.Uint8ClampedArray, g.Int16Array, g.Uint16Array, g.Int32Array, g.Uint32Array, g.Float32Array, g.Float64Array, g.BigInt64Array, g.BigUint64Array];
@@ -1961,6 +2063,28 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         const __reIterProto = __objGetPrototypeOf(__reIter);
         if (__reIterProto) __objFreeze(__reIterProto);
     } catch {}
+    // Freeze the intrinsic namespace objects and constructors themselves:
+    // `Math`/`JSON`/`Reflect` method slots (`Math.min`, `JSON.parse`,
+    // `Reflect.apply`) and constructor statics (`Object.defineProperty`,
+    // `Promise.all`, `Date.now`, `Array.isArray`, …) become
+    // non-writable/non-configurable, so no script can replace them for a
+    // later script or a host path resolving the bare global. Freezing a
+    // constructor does not affect calling it or subclassing it. Each
+    // freeze is isolated; absent constructors are skipped.
+    for (const __obj of [
+        g.Math, g.JSON, g.Reflect,
+        g.Object, g.Array, g.Map, g.Set, g.String, g.Number, g.Boolean,
+        g.BigInt, g.Symbol, g.Function, g.Promise, g.Date, g.RegExp,
+        g.Proxy, g.WeakMap, g.WeakSet, g.WeakRef, g.FinalizationRegistry,
+        g.ArrayBuffer, g.DataView, __errorCtor, g.EvalError, g.RangeError,
+        g.ReferenceError, g.SyntaxError, g.TypeError, g.URIError,
+        g.AggregateError, ...__typedArrayCtors, __typedArrayCtor,
+    ]) {
+        try { if (__obj) __objFreeze(__obj); } catch {}
+    }
+    // Freezing a constructor also freezes its `prototype` slot as a value
+    // property where writable; the prototypes themselves were frozen
+    // above (their method slots are locked either way).
     __objFreeze(g.__WEMath);
     __objFreeze(g.__WEColor);
     // The visible slot registry is frozen EMPTY: the authoritative registry is the
@@ -2878,15 +3002,28 @@ impl SceneScriptEngine {
         let parents_json = serde_json::to_string(&map)?;
         let ids_json = serde_json::to_string(ids)?;
         let groups_json = serde_json::to_string(group_keys)?;
-        self.guarded(INIT_BUDGET, |ctx| {
-            let ok = host_fn(ctx, "__setHierarchy")?
-                .call::<_, bool>((token, parents_json, ids_json, groups_json))
+        let (ok, struck) = self.guarded(INIT_BUDGET, |ctx| {
+            let arr: rquickjs::Array = host_fn(ctx, "__setHierarchy")?
+                .call((token, parents_json, ids_json, groups_json))
                 .map_err(|e| js_err(ctx, e))?;
-            if !ok {
-                anyhow::bail!("could not set layer hierarchy");
+            let ok: bool = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let struck: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+            Ok((ok, struck))
+        })?;
+        // Wedged `__parents` keys strike the attributed installer slot.
+        for slot in &struck {
+            if self.breaker.borrow_mut().handler_failed(slot) {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot}' wedged the layer hierarchy; disabled"
+                );
+                self.disable_slot(slot, false);
             }
-            Ok(())
-        })
+        }
+        if !ok {
+            anyhow::bail!("could not set layer hierarchy");
+        }
+        Ok(())
     }
 
     /// Registers layers (full state: size, color and text included) in one script call, plus
@@ -2903,7 +3040,7 @@ impl SceneScriptEngine {
         let ids_json = serde_json::to_string(scene.ids)?;
         let groups_json = serde_json::to_string(scene.group_keys)?;
         let token = self.host_token.clone();
-        self.guarded(INIT_BUDGET, |ctx| {
+        let (ok, struck) = self.guarded(INIT_BUDGET, |ctx| {
             let register: Function = ctx
                 .globals()
                 .get("__register")
@@ -2911,14 +3048,28 @@ impl SceneScriptEngine {
             register
                 .call::<_, ()>((token.clone(), nums, strs))
                 .map_err(|e| js_err(ctx, e))?;
-            let ok = host_fn(ctx, "__setHierarchy")?
-                .call::<_, bool>((token, parents_json, ids_json, groups_json))
+            // `__setHierarchy` returns `[ok, struckSlots]` (per-key
+            // isolation: wedged keys no longer abort the remaining ones).
+            let arr: rquickjs::Array = host_fn(ctx, "__setHierarchy")?
+                .call((token, parents_json, ids_json, groups_json))
                 .map_err(|e| js_err(ctx, e))?;
-            if !ok {
-                anyhow::bail!("could not set layer hierarchy");
+            let ok: bool = arr.get(0).map_err(|e| js_err(ctx, e))?;
+            let struck: Vec<String> = arr.get(1).map_err(|e| js_err(ctx, e))?;
+            Ok((ok, struck))
+        })?;
+        for slot in &struck {
+            if self.breaker.borrow_mut().handler_failed(slot) {
+                tracing::warn!(
+                    target: "scenescript",
+                    "script '{slot}' wedged the layer hierarchy; disabled"
+                );
+                self.disable_slot(slot, false);
             }
-            Ok(())
-        })
+        }
+        if !ok {
+            anyhow::bail!("could not set layer hierarchy");
+        }
+        Ok(())
     }
 
     pub fn register_layer(

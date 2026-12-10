@@ -153,10 +153,12 @@ pub enum ParticleSpecError {
 }
 
 fn json_f32(v: &Value, key: &str, default: f32) -> f32 {
+    // Saturate overflow to the signed f32 bound (`1e300` -> `f32::MAX`)
+    // instead of rejecting to the default: the value was authored, and a
+    // huge rate/lifetime is that value clamped, not the preset default.
     v.get(key)
         .and_then(Value::as_f64)
-        .map(|n| n as f32)
-        .filter(|n| n.is_finite())
+        .and_then(|n| (!n.is_nan()).then_some(clamp_f64_to_f32(n)))
         .unwrap_or(default)
 }
 
@@ -361,7 +363,11 @@ pub struct SingleParticle {
     pub initial_alpha: f32,
     pub size: f32,
     pub initial_size: f32,
-    pub age: f32,
+    /// Age accumulated in f64: an f32 accumulator stalls (`age += dt` is a
+    /// no-op once `dt` is below the ulp of a large age — e.g. a huge
+    /// authored lifetime), leaving the particle immortal and its life
+    /// fraction frozen. Ratios are computed in f64 and cast at emission.
+    pub age: f64,
     pub lifetime: f32,
     pub noise_seed: f32,
     pub alive: bool,
@@ -801,8 +807,8 @@ impl ParticleSystemInstance {
         let (anchor, worldspace) = (self.anchor, self.worldspace);
         let mut deaths = Vec::new();
         self.particles.retain_mut(|p| {
-            p.age += dt;
-            if p.age >= p.lifetime {
+            p.age += dt as f64;
+            if p.age >= p.lifetime as f64 {
                 deaths.push(if worldspace {
                     p.position
                 } else {
@@ -817,7 +823,7 @@ impl ParticleSystemInstance {
                 });
                 return false;
             }
-            let life_frac = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
+            let life_frac = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
 
             for op in operators.iter() {
                 op.apply(p, dt, life_frac, time, &cps);
@@ -1037,7 +1043,7 @@ impl ParticleSystemInstance {
 
         for (i, p) in self.particles.iter().take(count).enumerate() {
             let base = (i * 4) as u16;
-            let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
+            let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
             for uv in uvs {
                 verts.push(SpriteParticleVertex {
                     position: p.position.to_array(),
@@ -1186,10 +1192,11 @@ pub(crate) enum Operator {
 impl Operator {
     pub(crate) fn compile(op: &Value) -> Self {
         let num = |key: &str, default: f32| {
+            // Saturating like `json_f32`: overflow clamps to the signed
+            // f32 bound rather than falling back to the operator default.
             op.get(key)
                 .and_then(|v| v.as_f64())
-                .map(|n| n as f32)
-                .filter(|v| v.is_finite())
+                .and_then(|n| (!n.is_nan()).then_some(clamp_f64_to_f32(n)))
                 .unwrap_or(default)
         };
         let vec3 = |key: &str, default: Vec3| parse_vec3_json(op.get(key), default);
@@ -1365,21 +1372,17 @@ impl Operator {
                     let w = lerp(frequency.0, frequency.1, seeded(p.noise_seed, 1.0 + k));
                     let s = lerp(scale.0, scale.1, seeded(p.noise_seed, 4.0 + k));
                     let ph = lerp(phase.0, phase.1, seeded(p.noise_seed, 7.0 + k));
-                    delta64[axis] = -(s as f64)
-                        * (w as f64)
-                        * (w as f64 * p.age as f64 + ph as f64).sin()
-                        * dt as f64;
+                    delta64[axis] =
+                        -(s as f64) * (w as f64) * (w as f64 * p.age + ph as f64).sin() * dt as f64;
                 }
+                // Add in f64, clamp once: clamping the masked delta to f32
+                // first destroys opposite-sign cancellation against a huge
+                // position (MAX + (-huge) clamped-delta landed near 0
+                // instead of the true clamped sum).
                 p.position = Vec3::new(
-                    clamp_f64_to_f32(
-                        p.position.x as f64 + clamp_f64_to_f32(delta64[0] * mask.x as f64) as f64,
-                    ),
-                    clamp_f64_to_f32(
-                        p.position.y as f64 + clamp_f64_to_f32(delta64[1] * mask.y as f64) as f64,
-                    ),
-                    clamp_f64_to_f32(
-                        p.position.z as f64 + clamp_f64_to_f32(delta64[2] * mask.z as f64) as f64,
-                    ),
+                    clamp_f64_to_f32(p.position.x as f64 + delta64[0] * mask.x as f64),
+                    clamp_f64_to_f32(p.position.y as f64 + delta64[1] * mask.y as f64),
+                    clamp_f64_to_f32(p.position.z as f64 + delta64[2] * mask.z as f64),
                 );
             }
             Self::Turbulence {
@@ -1404,7 +1407,9 @@ impl Operator {
                 let nx = ((qy + t + p.noise_seed as f64).sin() + (qx * 0.7 - t).cos()) * 0.5;
                 let ny = ((qx + t * 1.3 + p.noise_seed as f64).cos() - (qy * 0.7 + t).sin()) * 0.5;
                 let (nx, ny) = (nx as f32, ny as f32);
-                let dir = Vec3::new(nx, ny, 0.0).normalize_or_zero();
+                // f64 normalisation: f32 `length_squared` underflows a tiny
+                // (denormal-scale) direction to zero and drops it.
+                let dir = normalize_vec3_f64(Vec3::new(nx, ny, 0.0));
                 // Accumulate in f64 clamped: dir*speed*dt in f32 overflowed the
                 // velocity to infinity for huge finite speeds.
                 p.velocity = Vec3::new(
@@ -1539,12 +1544,10 @@ fn parse_vec3_json(val: Option<&Value>, default: Vec3) -> Vec3 {
     match val {
         Some(Value::String(s)) => parse_vec3_str(s, default),
         Some(Value::Number(n) | Value::BigNumber(n, _)) => {
-            let v = *n as f32;
-            if v.is_finite() {
-                Vec3::splat(v)
-            } else {
-                default
-            }
+            // Saturate like the `*_saturating` arm below: a huge numeric
+            // component clamps to the signed f32 bound instead of dropping
+            // the whole vector to the default.
+            Vec3::splat(clamp_f64_to_f32(*n))
         }
         _ => default,
     }
@@ -1962,5 +1965,48 @@ mod round13_tests {
         sys.step(0.016, Vec3::ZERO);
         assert_eq!(sys.particles.len(), 10);
         assert!(sys.emit_accumulators[0].is_finite() && sys.emit_accumulators[0] <= 10.0);
+    }
+
+    #[test]
+    fn round12_json_numbers_saturate_and_age_accumulates_in_f64() {
+        // Overflow saturates to the signed f32 bound instead of the default.
+        let spec =
+            ParticleEmitterSpec::from_json(&Value::parse(r#"{"name":"e","rate":1e300}"#).unwrap())
+                .unwrap();
+        assert_eq!(spec.rate, f32::MAX);
+        let spec =
+            ParticleEmitterSpec::from_json(&Value::parse(r#"{"name":"e","rate":-1e300}"#).unwrap())
+                .unwrap();
+        assert_eq!(spec.rate, f32::MIN);
+        let op = Operator::compile(&Value::parse(r#"{"name":"movement","drag":1e300}"#).unwrap());
+        assert!(matches!(op, Operator::Movement { drag, .. } if drag == f32::MAX));
+        assert_eq!(
+            parse_vec3_json(Some(&Value::parse("1e300").unwrap()), Vec3::ZERO),
+            Vec3::splat(f32::MAX)
+        );
+        assert_eq!(
+            parse_vec3_json(Some(&Value::parse("-1e300").unwrap()), Vec3::ZERO),
+            Vec3::splat(f32::MIN)
+        );
+        // f64 direction normalisation keeps tiny axes (f32 length² underflows).
+        assert_eq!(
+            normalize_vec3_f64(Vec3::new(1e-30, 0.0, 0.0)),
+            Vec3::new(1.0, 0.0, 0.0)
+        );
+        // Age accumulates in f64 past the f32 stall point (2^24, spacing 2):
+        // small dt steps still advance and the particle stays alive under a
+        // huge lifetime.
+        let mut sys = system(
+            r#"{"maxcount":10,"emitter":[{"name":"boxrandom","rate":0,"instantaneous":1}]}"#,
+        );
+        sys.step(0.016, Vec3::ZERO);
+        assert_eq!(sys.particles.len(), 1);
+        sys.particles[0].age = 16_777_216.0;
+        sys.particles[0].lifetime = 1e8;
+        for _ in 0..4 {
+            sys.step(0.5, Vec3::ZERO);
+        }
+        assert_eq!(sys.particles.len(), 1);
+        assert_eq!(sys.particles[0].age, 16_777_218.0);
     }
 }

@@ -25,8 +25,8 @@ pub use scene_schema::{
     ScenePassOverride, UserBoundValue, UserConditionSpec, UserPropertyMap,
 };
 pub use vfs::{
-    bundled_assets_dir, fold_case, fold_dos_char, set_bundled_assets_dir, MappedPkg, WallpaperVfs,
-    WeVirtualFileSystem, RESERVED_VIDEO_HOST_PAGE,
+    bundled_assets_dir, fold_case, fold_dos_char, fold_str, set_bundled_assets_dir, MappedPkg,
+    WallpaperVfs, WeVirtualFileSystem, RESERVED_VIDEO_HOST_PAGE,
 };
 
 use std::io::{self, Read};

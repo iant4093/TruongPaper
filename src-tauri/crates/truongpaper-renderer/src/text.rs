@@ -530,10 +530,11 @@ pub fn rasterize(
                 let glyph = id.with_scale_and_position(fscale, point(x, line.baseline));
                 let adv = fs.h_advance(id);
                 x += adv;
-                // Budget exhausted: skip the outline/raster for zero-advance
-                // repeats (the pen does not move, so they would re-rasterize
-                // the same pixels unboundedly).
-                if raster_budget == 0 && adv == 0.0 {
+                // Budget exhausted: skip the outline parse/raster entirely
+                // (for zero-advance repeats and for advancing glyphs alike):
+                // `outline_glyph` itself parses the outline curves, so
+                // checking only in `blit` still paid that per glyph.
+                if raster_budget == 0 {
                     continue;
                 }
                 if let Some(outlined) = fb.outline_glyph(glyph) {
@@ -549,7 +550,12 @@ pub fn rasterize(
             let glyph = id.with_scale_and_position(metrics.scale, point(x, line.baseline));
             let adv = scaled.h_advance(id);
             x += adv;
-            if raster_budget == 0 && adv == 0.0 {
+            // Budget exhausted: skip the outline parse for every glyph —
+            // zero-advance repeats, kern-cancelled repeats (`adv + kern ==
+            // 0`, the pen never moved), and plain advancing glyphs alike.
+            // The pen advance above is already applied, so layout is
+            // unaffected; only the (already unaffordable) raster is skipped.
+            if raster_budget == 0 {
                 continue;
             }
             let Some(outlined) = font.outline_glyph(glyph) else {
@@ -575,10 +581,10 @@ fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph, budget: &mu
     // `draw` iterates every pixel of the glyph bounds even when the glyph sits
     // fully outside (or astronomically far out via a huge pen position), and the
     // per-pixel callback skip does not bound that work. Fully-outside glyphs are
-    // dropped here. An over-cap glyph is *clipped to the intersection* and
-    // charged only that area against the total budget — the old per-glyph
-    // area cap dropped the whole glyph even when only a corner was visible
-    // (and a mostly-outside glyph still rasterized its full bounds).
+    // dropped here. A partially-outside glyph is charged its *full* bounds
+    // against the total budget (below), because that is the work `draw`
+    // actually performs; a glyph whose full bounds exceed the remaining
+    // budget is skipped rather than rasterized unboundedly.
     {
         let (min_x, min_y) = (bounds.min.x as f64, bounds.min.y as f64);
         let (max_x, max_y) = (bounds.max.x as f64, bounds.max.y as f64);
@@ -595,8 +601,21 @@ fn blit(bitmap: &mut TextBitmap, outlined: &ab_glyph::OutlinedGlyph, budget: &mu
         if *budget == 0 {
             return;
         }
-        let area = ((ix1 - ix0).ceil() * (iy1 - iy0).ceil()).min(*budget as f64) as u64;
-        *budget = budget.saturating_sub(area.max(1));
+        // Charge the *full* pixel bounds, not just the intersection:
+        // `outlined.draw` rasterizes (and iterates) every pixel inside
+        // `px_bounds` — the closure only skips out-of-bitmap writes, it
+        // does not bound the rasterizer's work. Charging the intersection
+        // let a glyph with astronomical bounds but a 1px visible corner
+        // force unbounded draw iterations for a 1px charge. With the full
+        // bounds charged (and the glyph skipped when they exceed the
+        // remaining budget), total draw work per `rasterize` call is
+        // bounded by the budget. Fully-outside glyphs already returned
+        // above without charging or drawing.
+        let full_area = (max_x - min_x).ceil() * (max_y - min_y).ceil();
+        if !(full_area >= 0.0) || full_area > *budget as f64 {
+            return;
+        }
+        *budget = budget.saturating_sub((full_area as u64).max(1));
     }
     outlined.draw(|gx, gy, coverage| {
         let px = bounds.min.x as i64 + gx as i64;

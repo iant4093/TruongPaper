@@ -111,6 +111,36 @@ impl MappedPkg {
 /// name (or render it through a compatibility-normalizing filesystem/zip
 /// layer) see the ASCII letter; a DOS/reserved check that only folds case
 /// misses the spelling entirely (`COM①`, `__ᵥideo…`).
+/// Mathematical alphanumeric folds (U+1D400–1D7FF): thirteen styles, each
+/// a capital run (26) followed by a small run (26) at the starts below,
+/// minus the unassigned holes (where a pre-existing letterlike char
+/// carries the letter instead — those are folded explicitly in
+/// `compat_fold`'s letterlike singles). Digits are five contiguous runs
+/// of ten starting at U+1D7CE.
+fn math_alnum_fold(cp: u32) -> Option<char> {
+    const CAP_STARTS: [u32; 13] = [
+        0x1D400, 0x1D434, 0x1D468, 0x1D49C, 0x1D4D0, 0x1D504, 0x1D538, 0x1D56C, 0x1D5A0, 0x1D5D4,
+        0x1D608, 0x1D63C, 0x1D670,
+    ];
+    const HOLES: [u32; 24] = [
+        0x1D455, 0x1D49D, 0x1D4A0, 0x1D4A1, 0x1D4A3, 0x1D4A4, 0x1D4A7, 0x1D4A8, 0x1D4AD, 0x1D4BA,
+        0x1D4BC, 0x1D4C4, 0x1D506, 0x1D50B, 0x1D50C, 0x1D515, 0x1D51D, 0x1D53A, 0x1D53F, 0x1D545,
+        0x1D547, 0x1D548, 0x1D549, 0x1D551,
+    ];
+    if HOLES.contains(&cp) {
+        return None;
+    }
+    for &start in &CAP_STARTS {
+        if (start..start + 26).contains(&cp) {
+            return char::from_u32(cp - start + 'a' as u32);
+        }
+        if (start + 26..start + 52).contains(&cp) {
+            return char::from_u32(cp - (start + 26) + 'a' as u32);
+        }
+    }
+    None
+}
+
 fn compat_fold(c: char) -> Option<char> {
     let cp = c as u32;
     let folded = match cp {
@@ -123,6 +153,29 @@ fn compat_fold(c: char) -> Option<char> {
         // Parenthesized latin small letters (⒜-⒵).
         0x249C..=0x24B5 => char::from_u32(cp - 0x249C + 'a' as u32)?,
         0x24EA | 0x24FF => '0',
+        // Mathematical alphanumerics (letters per style above; digits
+        // U+1D7CE–U+1D7FF repeat 0-9 every ten).
+        0x1D400..=0x1D6A3 => math_alnum_fold(cp)?,
+        0x1D7CE..=0x1D7FF => char::from_digit((cp - 0x1D7CE) % 10, 10)?,
+        // Squared latin capitals (🄰-🅉).
+        0x1F130..=0x1F149 => char::from_u32(cp - 0x1F130 + 'a' as u32)?,
+        // Circled italic latin capitals (only C and R exist).
+        0x1F12B => 'c',
+        0x1F12C => 'r',
+        // Outlined capitals + digits (U+1CCD6–U+1CCF9, contiguous).
+        0x1CCD6..=0x1CCEF => char::from_u32(cp - 0x1CCD6 + 'a' as u32)?,
+        0x1CCF0..=0x1CCF9 => char::from_digit(cp - 0x1CCF0, 10)?,
+        // Segmented digits (🯰-🯹).
+        0x1FBF0..=0x1FBF9 => char::from_digit(cp - 0x1FBF0, 10)?,
+        // Small low-line forms fold to `_` (ﹳ/ﹴ/﹎/﹏, joining FE4D in
+        // the callers' explicit arms).
+        0xFE33 | 0xFE34 | 0xFE4D | 0xFE4E | 0xFE4F => '_',
+        // Comma forms fold to ASCII `,`: vertical/small commas and the
+        // ideographic commas (FE11/FE51/U+3001/U+FF64) that DOS layers
+        // treat as comma junk.
+        0xFE10 | 0xFE50 | 0xFE11 | 0xFE51 | 0x3001 | 0xFF64 => ',',
+        // Vertical ideographic full stop folds to `.`.
+        0xFE12 => '.',
         _ => match c {
             '\u{1D2C}' => 'a',
             '\u{1D2E}' => 'b',
@@ -195,20 +248,102 @@ fn compat_fold(c: char) -> Option<char> {
             '\u{216D}' | '\u{217D}' => 'c',
             '\u{216E}' | '\u{217E}' => 'd',
             '\u{216F}' | '\u{217F}' => 'm',
+            // Letterlike singles whose NFKC is one ASCII letter (the
+            // slots the mathematical styles leave hole; incl. ℂℭℍℐℒℳℕ
+            // ℙℚℝℤ, ℊℎℓℴ and the double-struck italic ⅅ-ⅉ).
+            '\u{2102}' => 'c',
+            '\u{210A}' => 'g',
+            '\u{210B}' | '\u{210C}' | '\u{210D}' | '\u{210E}' => 'h',
+            '\u{2110}' | '\u{2111}' => 'i',
+            '\u{2112}' | '\u{2113}' => 'l',
+            '\u{2115}' => 'n',
+            '\u{2119}' => 'p',
+            '\u{211A}' => 'q',
+            '\u{211B}' | '\u{211C}' | '\u{211D}' => 'r',
+            '\u{2124}' | '\u{2128}' => 'z',
+            '\u{212A}' => 'k',
+            '\u{212C}' => 'b',
+            '\u{212D}' => 'c',
+            '\u{212F}' => 'e',
+            '\u{2130}' => 'e',
+            '\u{2131}' => 'f',
+            '\u{2133}' => 'm',
+            '\u{2134}' => 'o',
+            '\u{2139}' => 'i',
+            '\u{2145}' | '\u{2146}' => 'd',
+            '\u{2147}' => 'e',
+            '\u{2148}' => 'i',
+            '\u{2149}' => 'j',
+            // Modifier capital letters and superscript i (꟱ꟲꟳꟴ, ꜝ, ⁱ):
+            // NFKC to the plain ASCII letter.
+            '\u{A7F1}' => 's',
+            '\u{A7F2}' => 'c',
+            '\u{A7F3}' => 'f',
+            '\u{A7F4}' => 'q',
+            '\u{2C7D}' => 'v',
+            '\u{2071}' => 'i',
             _ => return None,
         },
     };
     Some(folded)
 }
 
+/// String-returning compatibility fold: like [`compat_fold`] for
+/// one-char results, plus the multi-char NFKC expansions a `char` cannot
+/// hold — dot leaders (`‥`→`..`, `…`→`...`), the `st` ligatures
+/// (FB05/FB06), multi-letter roman numerals (2161–216C / 2171–217C;
+/// the one-letter forms stay in `compat_fold`), and circled /
+/// parenthesized / full-stop tens and twenties (2469–2473, 247D–2487,
+/// 2491–249B → `10`..`20`, dots/parens dropped exactly as the
+/// single-digit forms drop theirs in `compat_fold`).
+fn compat_fold_str(c: char) -> Option<String> {
+    let cp = c as u32;
+    if (0x2469..=0x2473).contains(&cp) {
+        return Some((cp - 0x2469 + 10).to_string());
+    }
+    if (0x247D..=0x2487).contains(&cp) {
+        return Some((cp - 0x247D + 10).to_string());
+    }
+    if (0x2491..=0x249B).contains(&cp) {
+        return Some((cp - 0x2491 + 10).to_string());
+    }
+    let multi: &str = match c {
+        '\u{2025}' | '\u{FE30}' => "..",
+        '\u{2026}' | '\u{FE19}' => "...",
+        '\u{FB05}' | '\u{FB06}' => "st",
+        '\u{2161}' => "II",
+        '\u{2162}' => "III",
+        '\u{2163}' => "IV",
+        '\u{2165}' => "VI",
+        '\u{2166}' => "VII",
+        '\u{2167}' => "VIII",
+        '\u{2168}' => "IX",
+        '\u{216A}' => "XI",
+        '\u{216B}' => "XII",
+        '\u{2171}' => "ii",
+        '\u{2172}' => "iii",
+        '\u{2173}' => "iv",
+        '\u{2175}' => "vi",
+        '\u{2176}' => "vii",
+        '\u{2177}' => "viii",
+        '\u{2178}' => "ix",
+        '\u{217A}' => "xi",
+        '\u{217B}' => "xii",
+        _ => return compat_fold(c).map(|ch| ch.to_string()),
+    };
+    Some(multi.to_string())
+}
+
 /// Unicode case-fold for reserved-name matching (see the `compat_fold`
 /// note above): full lowercase plus the folds `to_lowercase` misses
 /// (ſ→s, K→k, ı→i, İ→i incl. the decomposed sequence, fullwidth ASCII,
 /// super/subscript digits, dot-like full stops, small presentation
-/// forms, Zs spaces, and one-char compatibility letters/digits).
+/// forms, Zs spaces, and one-char compatibility letters/digits) plus the
+/// multi-char expansions of [`compat_fold_str`] and the extra whitespace
+/// folds (VT/FF/NEL/U+2028/U+2029/U+FEFF → space).
 /// Public so other crates (the renderer's reserved-name predicate) can
 /// share exactly this fold instead of drifting.
-pub fn fold_case(s: &str) -> String {
+pub fn fold_str(s: &str) -> String {
     // Decomposed dotted capital I (`i` + U+0307 combining dot above, the
     // canonical decomposition of `İ`) folds to plain `i` before the
     // per-char mapping, which cannot see the sequence.
@@ -245,8 +380,10 @@ pub fn fold_case(s: &str) -> String {
                 .to_lowercase()
                 .collect::<Vec<_>>(),
             // Ideographic / one-dot-leader full stops fold to ASCII '.'
-            // (`__video_host__。html` is the reserved page name).
-            '\u{3002}' | '\u{2024}' | '\u{2025}' | '\u{FE52}' | '\u{FF61}' => {
+            // (`__video_host__。html` is the reserved page name). The
+            // two-dot leader (U+2025) is NOT here: it expands to `..`
+            // via `compat_fold_str` below.
+            '\u{3002}' | '\u{2024}' | '\u{FE52}' | '\u{FF61}' => {
                 '.'.to_lowercase().collect::<Vec<_>>()
             }
             // Small presentation forms: colon, reverse solidus, underscore
@@ -258,19 +395,37 @@ pub fn fold_case(s: &str) -> String {
             '\u{FE69}' => '$'.to_lowercase().collect::<Vec<_>>(),
             // Unicode space separators (Zs, incl. NBSP and ideographic
             // space) fold to a plain space for the trailing/leading-junk
-            // checks that follow.
+            // checks that follow — plus the other Unicode whitespace the
+            // DOS/Windows layers trim: VT, FF, NEL, line/paragraph
+            // separators U+2028/U+2029 and the BOM U+FEFF.
             '\u{00A0}'
             | '\u{1680}'
             | '\u{2000}'..='\u{200A}'
             | '\u{202F}'
             | '\u{205F}'
-            | '\u{3000}' => ' '.to_lowercase().collect::<Vec<_>>(),
-            _ if compat_fold(c).is_some() => {
-                compat_fold(c).unwrap().to_lowercase().collect::<Vec<_>>()
-            }
+            | '\u{3000}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{0085}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{FEFF}' => ' '.to_lowercase().collect::<Vec<_>>(),
+            _ if compat_fold_str(c).is_some() => compat_fold_str(c)
+                .unwrap()
+                .to_lowercase()
+                .chars()
+                .collect::<Vec<_>>(),
             _ => c.to_lowercase().collect::<Vec<_>>(),
         })
         .collect()
+}
+
+/// Compatibility shim kept for existing callers (the renderer's
+/// reserved-name predicate delegates to `fold_case`): exactly
+/// [`fold_str`], same signature as before this fold family grew
+/// multi-char expansions.
+pub fn fold_case(s: &str) -> String {
+    fold_str(s)
 }
 
 /// Compatibility folds for DOS device-name checks: superscript digits (⁰¹²³
@@ -299,7 +454,10 @@ pub fn fold_dos_char(c: char) -> char {
         '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
         // Dot-like full stops fold to '.': a trailing one is DOS trailing
         // junk and an embedded one splits the stem (`COM1。txt`, `．．`).
-        '\u{3002}' | '\u{2024}' | '\u{2025}' | '\u{FE52}' | '\u{FF61}' => '.',
+        // The dot leaders (U+2025/U+2026/FE19/FE30) expand multi-char in
+        // `fold_str`; this per-char shim returns their first char.
+        '\u{3002}' | '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{FE19}' | '\u{FE30}'
+        | '\u{FE52}' | '\u{FF61}' => '.',
         // Small presentation forms (see `fold_case`): ︰/﹕ → ':', ﹨ → '\\',
         // ﹍ → '_', ﹩ → '$'.
         '\u{FE55}' | '\u{FE13}' => ':',
@@ -311,16 +469,30 @@ pub fn fold_dos_char(c: char) -> char {
         '\u{0130}' | '\u{0131}' => 'I',
         '\u{212A}' => 'K',
         // Unicode space separators (Zs incl. NBSP) fold to a plain space
-        // so the trailing/leading-junk trims below see them.
+        // so the trailing/leading-junk trims below see them — plus VT,
+        // FF, NEL, U+2028/U+2029 and U+FEFF, the other whitespace the
+        // DOS layers trim.
         '\u{00A0}'
         | '\u{1680}'
         | '\u{2000}'..='\u{200A}'
         | '\u{202F}'
         | '\u{205F}'
-        | '\u{3000}' => ' ',
+        | '\u{3000}'
+        | '\u{000B}'
+        | '\u{000C}'
+        | '\u{0085}'
+        | '\u{2028}'
+        | '\u{2029}'
+        | '\u{FEFF}' => ' ',
         // Compatibility letters/digits that NFKC to one ASCII alnum
-        // (`ᵥ`, `ₕ`, `ⓥ`, `①`) fold the same way.
-        other => compat_fold(other).unwrap_or(other),
+        // (`ᵥ`, `ₕ`, `ⓥ`, `①`, mathematical/squared/outlined forms,
+        // letterlike singles, modifier capitals) fold the same way;
+        // multi-char expansions (`st` ligatures, roman numerals,
+        // circled tens) contribute their first char to this shim —
+        // full expansion happens in `fold_str`, which sanitize uses.
+        other => compat_fold_str(other)
+            .and_then(|s| s.chars().next())
+            .unwrap_or(other),
     }
 }
 
@@ -814,9 +986,13 @@ impl WeVirtualFileSystem {
             // (`ＣＯＭ１．txt`, `ＣＯＮ　`), and ASCII-only upper-casing misses
             // non-ASCII letters that Unicode-uppercase to the reserved stems.
             // Decomposed dotted I (`i` + U+0307) folds as a sequence — the
-            // per-char DOS fold cannot see it — before the char fold.
+            // per-char DOS fold cannot see it — before the fold. The fold
+            // itself is the String-returning `fold_str` (not the per-char
+            // `fold_dos_char` shim) so multi-char expansions apply here
+            // too: `‥` is a `..` traversal segment, `…` trailing dots,
+            // roman-numeral stems and circled tens fold whole.
             let seg_decomp = seg.replace("i\u{0307}", "i").replace("I\u{0307}", "I");
-            let seg_folded: String = seg_decomp.chars().map(fold_dos_char).collect();
+            let seg_folded: String = fold_str(&seg_decomp);
             // Trim leading DOS junk (space/tab/dot/comma and Zs spaces,
             // folded to plain space above) BEFORE splitting at the first
             // dot: a stem spelled `.COM1.txt` / `,COM1` has its device stem
@@ -1189,8 +1365,27 @@ mod tests {
         assert_eq!(fold_dos_char('\u{2488}'), '1');
         assert_eq!(fold_dos_char('\u{00AA}'), 'a');
         assert_eq!(fold_dos_char('\u{1DBB}'), 'z');
-        // DOS stem forms: trailing space before the dot, console devices, and
-        // superscript/subscript/fullwidth-folded device numbers are all reserved.
+        // Completed fold families: mathematical alphanumerics, squared /
+        // outlined / segmented forms, letterlike singles, modifier
+        // capitals, multi-char expansions, and line-separator whitespace.
+        assert_eq!(fold_str("\u{1D400}\u{1D41A}\u{1D7CE}"), "aa0"); // 𝐀𝐚𝟎
+        assert_eq!(fold_str("\u{1D455}"), "\u{1D455}"); // hole: unassigned, unfolded
+        assert_eq!(fold_case("\u{1F130}\u{1F12B}\u{1F12C}"), "acr"); // 🄰🄫🄬
+        assert_eq!(fold_case("\u{1CCD6}\u{1CCF9}\u{1FBF0}"), "a90");
+        assert_eq!(fold_case("\u{2102}\u{2113}\u{2134}\u{2145}"), "clod"); // ℂℓℴⅅ
+        assert_eq!(fold_case("\u{A7F1}\u{2C7D}\u{2071}"), "svi"); // ꟱ꜝⁱ
+        assert_eq!(
+            fold_str("a\u{2025}b\u{2026}c\u{FE19}d\u{FE30}e"),
+            "a..b...c...d..e"
+        );
+        assert_eq!(fold_str("\u{FB05}\u{FB06}"), "stst");
+        assert_eq!(fold_case("\u{2161}\u{2167}\u{2175}"), "iiviiivi");
+        assert_eq!(fold_str("\u{2469}\u{2473}"), "1020"); // circled ten/twenty
+        assert_eq!(fold_case("a\u{2028}b\u{000B}c\u{FEFF}d"), "a b c d");
+        assert_eq!(fold_dos_char('\u{2028}'), ' ');
+        assert_eq!(fold_dos_char('\u{1D400}'), 'a'); // 𝐀 via compat (DOS stem uppercases later)
+                                                     // DOS stem forms: trailing space before the dot, console devices, and
+                                                     // superscript/subscript/fullwidth-folded device numbers are all reserved.
         for p in [
             "COM1 .txt",
             "CONIN$",
@@ -1202,6 +1397,10 @@ mod tests {
             "COM⑴.txt",
             "COM⒈.txt",
             "con,",
+            // Mathematical-bold CON and a two-dot-leader traversal segment
+            // (expands to `..` only through the String fold).
+            "\u{1D402}\u{1D40E}\u{1D40D}.txt",
+            "\u{2025}/secret",
         ] {
             assert!(
                 WeVirtualFileSystem::sanitize_virtual_path(p).is_err(),

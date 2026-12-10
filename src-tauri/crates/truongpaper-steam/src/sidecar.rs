@@ -611,17 +611,27 @@ fn windows_cim_csv() -> Option<String> {
         .spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    // The reader reports `None` for an INCOMPLETE listing: output past the
+    // cap (read one byte past it to tell), a read error, or invalid UTF-8
+    // (including a multi-byte char split by the cap). A truncated listing
+    // must never be returned as complete — a missing row would silently
+    // drop a pid's identity proof downstream.
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
     std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.take(MAX_CIM_BYTES).read_to_string(&mut text);
-        let _ = tx.send(text);
+        let mut buf = Vec::new();
+        let complete = stdout.take(MAX_CIM_BYTES + 1).read_to_end(&mut buf).is_ok()
+            && (buf.len() as u64) <= MAX_CIM_BYTES;
+        let _ = tx.send(if complete {
+            String::from_utf8(buf).ok()
+        } else {
+            None
+        });
     });
     let deadline = Instant::now() + TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let text = rx.recv_timeout(Duration::from_secs(2)).ok()?;
+                let text = rx.recv_timeout(Duration::from_secs(2)).ok()??;
                 return status.success().then_some(text).filter(|t| !t.is_empty());
             }
             Ok(None) if Instant::now() < deadline => {
@@ -993,6 +1003,7 @@ fn macos_creation_stamp(pid: u32) -> Option<String> {
         // proc_pidinfo fails) the fallback stamp must still compare equal
         // to the precise stamp captured at spawn.
         .env("TZ", "UTC0")
+        .env("LC_ALL", "C")
         .output()
         .ok()?;
     if !output.status.success() {
@@ -1016,6 +1027,7 @@ fn unix_descendant_pids(root: u32) -> Vec<DescendantPid> {
     let Ok(output) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,ppid=,lstart="])
         .env("TZ", "UTC0")
+        .env("LC_ALL", "C")
         .output()
     else {
         return Vec::new();
@@ -1166,6 +1178,7 @@ fn unix_group_members(pgid: u32) -> Vec<DescendantPid> {
     let Ok(output) = std::process::Command::new("/bin/ps")
         .args(["-axo", "pid=,pgid=,lstart="])
         .env("TZ", "UTC0")
+        .env("LC_ALL", "C")
         .output()
     else {
         return Vec::new();
@@ -1294,8 +1307,12 @@ fn kill_process_group(
         // `Child` handle whose pid cannot have been recycled yet).
         let mut group_killed = false;
         if let Some(group) = pgid {
-            let leader_verified =
-                leader_stamp.is_some_and(|stamp| leader_stamp_matches(group, stamp));
+            // Deadline gate BEFORE the leader stamp query as well: that
+            // query itself spawns `ps`/CIM work and must not run past the
+            // shared budget (the fresh-snapshot union above may already
+            // have consumed it).
+            let leader_verified = Instant::now() < deadline
+                && leader_stamp.is_some_and(|stamp| leader_stamp_matches(group, stamp));
             // Deadline gate before the member `ps` snapshot as well: the
             // fresh-snapshot union above may itself have consumed the budget.
             let member_verified = if Instant::now() >= deadline {
@@ -1385,10 +1402,15 @@ fn kill_process_group(
                 // kill was being attempted/skipped); without one (spawn window),
                 // only the caller-verified live-child identity (`pid == pgid`)
                 // stands in for it.
-                let fallback_verified = match leader_stamp {
-                    Some(stamp) if !stamp.is_empty() => leader_stamp_matches(leader, stamp),
-                    _ => pid == pgid,
-                };
+                // Deadline gate BEFORE the stamp query (which spawns
+                // `ps`/CIM work of its own): past the shared budget the
+                // query never runs, and the deadline branch below logs
+                // the skip (it rechecks after the gate as before).
+                let fallback_verified = Instant::now() < deadline
+                    && match leader_stamp {
+                        Some(stamp) if !stamp.is_empty() => leader_stamp_matches(leader, stamp),
+                        _ => pid == pgid,
+                    };
                 if Instant::now() >= deadline {
                     tracing::warn!(
                         "sidecar tree kill exceeded its shared budget; skipping fallback leader kill for {leader}"
@@ -1699,12 +1721,24 @@ fn kill_process_group(
 /// completion instead of detaching a task that is still inside its budget. On
 /// timeout the blocking task is detached (it cannot be aborted) but its internal
 /// deadline has already stopped further kills — logged, not silently dropped.
-async fn kill_process_group_async(
+/// Spawns the blocking tree kill SYNCHRONOUSLY and registers its tracker
+/// as pending before returning the completion receiver: registration
+/// happens at spawn, not at the first await of any wrapper future, so a
+/// caller can register the kill BEFORE disarming `KillOnAbort` (the
+/// exit-first reap path) and close the abort window between the reap and
+/// the first kill await. If the caller's future is cancelled (abort) or
+/// times out, the tracker — and with it the blocking kill — survives
+/// detached but registered, so the next run's `await_pending_kills`
+/// (which drains repeatedly, picking up registrations made while it
+/// runs) still awaits it instead of losing the handle. Cancellation of
+/// the tracker itself is not possible from here (nobody holds its
+/// handle to abort it; the pending vec only awaits it).
+fn spawn_tracked_kill(
     pgid: Option<u32>,
     pid: Option<u32>,
     extra_descendants: Vec<DescendantPid>,
     leader_stamp: Option<String>,
-) {
+) -> tokio::sync::oneshot::Receiver<Result<(), tokio::task::JoinError>> {
     let deadline = Instant::now() + KILL_BUDGET;
     let task = tokio::task::spawn_blocking(move || {
         kill_process_group(
@@ -1715,22 +1749,21 @@ async fn kill_process_group_async(
             deadline,
         )
     });
-    // Register the kill as pending AT SPAWN (not only on the timeout
-    // branch below): a lightweight tracker task owns the blocking handle
-    // and forwards its result over a oneshot, and the tracker's JoinHandle
-    // is registered immediately. If THIS call's future is cancelled (abort)
-    // or times out, the tracker — and with it the blocking kill — survives
-    // detached but registered, so the next run's `await_pending_kills`
-    // (which drains repeatedly, picking up registrations made while it
-    // runs) still awaits it instead of losing the handle. Cancellation of
-    // the tracker itself is not possible from here (nobody holds its
-    // handle to abort it; the pending vec only awaits it).
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<(), tokio::task::JoinError>>();
     let tracker = tokio::spawn(async move {
         let result = task.await;
         let _ = done_tx.send(result);
     });
     register_pending_kill(tracker);
+    done_rx
+}
+
+/// Awaits a tracked kill's completion within budget+grace, logging the
+/// outcome; on timeout the kill stays registered pending for the next run
+/// (its internal shared deadline has already stopped further kills).
+async fn await_tracked_kill(
+    done_rx: tokio::sync::oneshot::Receiver<Result<(), tokio::task::JoinError>>,
+) {
     match tokio::time::timeout(KILL_BUDGET + KILL_ASYNC_GRACE, done_rx).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(err))) => tracing::warn!("sidecar tree kill task failed: {err}"),
@@ -1738,15 +1771,21 @@ async fn kill_process_group_async(
             tracing::warn!("sidecar tree kill tracker closed without a result")
         }
         Err(_) => {
-            // The blocking kill was registered pending at spawn above, so
-            // the NEXT run awaits it (bounded) even though this call returns
-            // now. Its internal shared deadline has already stopped further
-            // kills, so it can only be finishing up.
             tracing::warn!(
                 "sidecar tree kill exceeded its time budget; kill task registered pending for the next run"
             );
         }
     }
+}
+
+async fn kill_process_group_async(
+    pgid: Option<u32>,
+    pid: Option<u32>,
+    extra_descendants: Vec<DescendantPid>,
+    leader_stamp: Option<String>,
+) {
+    let done_rx = spawn_tracked_kill(pgid, pid, extra_descendants, leader_stamp);
+    await_tracked_kill(done_rx).await;
 }
 
 /// Kills the child (and its whole spawned tree/group) so descendants holding inherited
@@ -1811,7 +1850,16 @@ async fn await_pending_kills() {
             }
         }
         if !any_pending {
-            return;
+            // Recheck AFTER the awaits: kills registered while this drain
+            // was awaiting finished handles (or sleeping below on a prior
+            // iteration) must be picked up by this same drain — returning
+            // on the stale snapshot would let the next spawn race a kill
+            // it was meant to await. Loop until a recheck finds it empty.
+            match PENDING_KILLS.lock() {
+                Ok(pending) if pending.is_empty() => return,
+                Ok(_) => continue,
+                Err(_) => return,
+            }
         }
         if started.elapsed() >= budget {
             if let Ok(mut pending) = PENDING_KILLS.lock() {
@@ -1830,10 +1878,11 @@ async fn await_pending_kills() {
 /// Kill-on-abort guard: `kill_on_drop(false)` on the child means a dropped/
 /// cancelled run future would otherwise leak the sidecar. Dropping this guard (abort,
 /// panic, or early return) kills the captured process group plus every descendant
-/// accumulated in `descendants`; normal paths disarm it at the reap moment (see
-/// `race_child_exit`: exit-first disarms as soon as the leader is reaped,
-/// streams-first disarms in the caller just BEFORE the reap `wait()` — the guard
-/// is never armed across a reap gap). The Drop itself is BOUNDED: inside a runtime
+/// accumulated in `descendants`; normal paths disarm it only once a kill is
+/// registered (see `race_child_exit`: exit-first registers the tracked kill
+/// pending BEFORE disarming right after the reap, streams-first disarms in
+/// the caller just BEFORE the reap `wait()` — there is never an armed-gap
+/// with neither a guard nor a registered kill). The Drop itself is BOUNDED: inside a runtime
 /// it hands the kill to a TRACKED `spawn_blocking` task (registered in
 /// `PENDING_KILLS`, awaited by the next run) instead of blocking the dropping
 /// thread on CIM/`taskkill` time; with no runtime available it falls back to the
@@ -2007,13 +2056,19 @@ where
                 }
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        // Reaped by `try_wait` just now: disarm at the reap moment,
-                        // BEFORE any further await, so an abort during the kill or
-                        // the drain can never kill a reused pgid. Do not SIGKILL the
-                        // leader pid directly (it may have been reused) — the
-                        // stamp-verified group kill + verified descendant kills
-                        // reach the survivors.
-                        abort_guard.disarm();
+                        // Reaped by `try_wait` just now. The guard stays
+                        // ARMED through the post-reap snapshot below (an
+                        // abort there drops it and registers its own
+                        // pending kill over the accumulated descendants —
+                        // the leader stamp re-verification inside that
+                        // kill makes a reused pgid unreachable) and is
+                        // disarmed only AFTER the explicit kill is
+                        // spawned+registered pending synchronously, so
+                        // there is no abort window between the reap and a
+                        // registered kill. Do not SIGKILL the leader pid
+                        // directly (it may have been reused) — the
+                        // stamp-verified group kill + verified descendant
+                        // kills reach the survivors.
                         // Final snapshot recheck AFTER the `try_wait`
                         // reap, unioned before the kill: catches
                         // descendants spawned between the tick snapshot
@@ -2054,13 +2109,19 @@ where
                                 }
                             }
                         }
-                        kill_process_group_async(
+                        // Register the kill pending BEFORE disarming the
+                        // guard (synchronous spawn — no await intervenes),
+                        // then disarm, then await the tracked kill: an
+                        // abort anywhere from here on leaves the pending
+                        // kill running instead of leaking the survivors.
+                        let done_rx = spawn_tracked_kill(
                             root_pid,
                             None,
                             abort_guard.descendants.clone(),
                             abort_guard.leader_stamp.clone(),
-                        )
-                        .await;
+                        );
+                        abort_guard.disarm();
+                        await_tracked_kill(done_rx).await;
                         // Bounded drain: a setsid escapee holding the pipes past
                         // the kill must not hang the run unbounded. Escalate once
                         // with a fresh snapshot + kill, then a final bounded wait;

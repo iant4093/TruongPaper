@@ -542,7 +542,19 @@ fn parse_json_string_token(text: &str, start: usize) -> Option<(String, usize)> 
                 i = esc_at + esc.len_utf8();
                 match esc {
                     'u' => {
-                        let code = hex4(i)?;
+                        // Invalid `\u` (non-hex digits, a closing quote
+                        // inside the would-be digits, or EOF-truncated):
+                        // decode leniently to U+FFFD and KEEP SCANNING this
+                        // string — aborting the token would abort the whole
+                        // scanner, hiding a later top-level `error` key
+                        // behind one malformed earlier string. The FFFD can
+                        // never forge a target match, and the following
+                        // chars are consumed literally (a quote there still
+                        // closes the string; EOF still ends unterminated).
+                        let Some(code) = hex4(i) else {
+                            out.push('\u{FFFD}');
+                            continue;
+                        };
                         i += 4;
                         if (0xD800..0xDC00).contains(&code) {
                             // High surrogate: combine with a following `\uDC00-\uDFFF`
@@ -620,6 +632,13 @@ fn parse_json_string_prefix(text: &str, start: usize, target: &str) -> String {
             '\\' => {
                 let esc_at = i + 1;
                 let Some(esc) = text.get(esc_at..).and_then(|s| s.chars().next()) else {
+                    // Lone backslash at EOF: a pending escape can never
+                    // complete to the target (the escape contributes at
+                    // least one decoded char, and none can arrive), so the
+                    // prefix DIVERGES — decode U+FFFD like any malformed
+                    // escape instead of leaving a still-matching prefix
+                    // that would preserve the earlier recorded value.
+                    out.push('\u{FFFD}');
                     break;
                 };
                 i = esc_at + esc.len_utf8();
@@ -709,8 +728,23 @@ fn route_not_found_in_truncated(text: &str) -> bool {
     // string value and let the last one win (a first `not_found` shadowed by
     // a later other value is NOT a route-not-found, and vice versa).
     let mut last_error_not_found = false;
+    // Root discipline: only a `{` (or `[`) as the FIRST non-whitespace
+    // token is the root value — leading garbage means the body is not a
+    // well-formed-ish JSON value at all (serde failed it for a reason
+    // beyond truncation), so a later object must never be classified as
+    // the root. A root close must match the root's own opener.
+    let mut seen_root_opener = false;
+    let mut garbage_before_root = false;
     let mut i = 0usize;
     while i < text.len() {
+        if stack.is_empty()
+            && !seen_root_opener
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'{'
+            && bytes[i] != b'['
+        {
+            garbage_before_root = true;
+        }
         match bytes[i] {
             b'"' => {
                 let Some((decoded, next)) = parse_json_string_token(text, i) else {
@@ -768,24 +802,42 @@ fn route_not_found_in_truncated(text: &str) -> bool {
                 i = next;
             }
             b'{' => {
+                if stack.is_empty() && !seen_root_opener {
+                    if garbage_before_root {
+                        return false;
+                    }
+                    seen_root_opener = true;
+                }
                 stack.push(b'{');
                 expect_root_key = stack.len() == 1;
                 i += 1;
             }
             b'[' => {
+                if stack.is_empty() && !seen_root_opener {
+                    if garbage_before_root {
+                        return false;
+                    }
+                    seen_root_opener = true;
+                }
                 stack.push(b'[');
                 expect_root_key = false;
                 i += 1;
             }
             b'}' | b']' => {
-                // First root close ends the scan: trailing garbage after
-                // the root value is ignored (serde fails the whole body
-                // too, and this fallback keeps the FIRST classification)
-                // instead of letting a planted second object override it.
-                let was_root = stack.len() == 1;
-                stack.pop();
-                if was_root {
-                    return last_error_not_found;
+                // First MATCHED root close ends the scan: trailing garbage
+                // after the root value is ignored (serde fails the whole
+                // body too, and this fallback keeps the FIRST
+                // classification) instead of letting a planted second
+                // object override it. A mismatched closer (`]` for a `{`
+                // root, or any closer at depth 0 before the root) pops
+                // nothing and ends nothing.
+                let want = if bytes[i] == b'}' { b'{' } else { b'[' };
+                if stack.last() == Some(&want) {
+                    let was_root = stack.len() == 1;
+                    stack.pop();
+                    if was_root {
+                        return last_error_not_found;
+                    }
                 }
                 expect_root_key = false;
                 i += 1;
@@ -1674,5 +1726,21 @@ mod tests {
         assert!(!is_route_not_found(
             br#"{"error":"other"} {"error":"not_found"}"#
         ));
+        // An invalid `\u` escape in an earlier string must not abort the
+        // scanner: the string is skipped leniently and a later top-level
+        // error key still classifies.
+        assert!(is_route_not_found(
+            br#"{"detail":"bad \u00zz escape","error":"not_found""#
+        ));
+        // A lone backslash at EOF in a duplicate error value diverges the
+        // prefix (a pending escape cannot complete to the target), so the
+        // recorded earlier `not_found` is cleared.
+        assert!(!is_route_not_found(
+            br#"{"error":"not_found","error":"not_found\"#
+        ));
+        // Leading garbage: a later object is never the root.
+        assert!(!is_route_not_found(br#"garbage {"error":"not_found"}"#));
+        // Leading whitespace before the root object is fine.
+        assert!(is_route_not_found(br#"  {"error":"not_found"}"#));
     }
 }

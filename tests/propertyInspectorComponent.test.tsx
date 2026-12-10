@@ -259,6 +259,88 @@ describe('<PropertyInspector />', () => {
     expect(screen.getByText('Enable Rain')).toBeTruthy();
   });
 
+  it('a groupend entry resets a hidden group without any following group heading (and renders nothing itself)', () => {
+    // The pin above resets via the NEXT group. A `groupend` marker must do
+    // the same reset on its own: members after it render again even though
+    // no new heading opened, members before it stay hidden, and the marker
+    // itself produces no element.
+    const groupedEnd: ProjectJsonSchema = {
+      title: 'GroupedEnd',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          zgroup: { type: 'group', text: '<b>Weather</b>', order: 0, condition: 'enable_rain.value == true' },
+          enable_rain: { type: 'bool', text: 'Enable Rain', order: 1, value: true },
+          rain_speed: { type: 'slider', text: 'Rain Speed', order: 2, min: 0, max: 2, fraction: true, value: 1 },
+          mode: { type: 'combo', text: 'Mode', order: 3, value: 0, options: [{ label: 'Clear', value: 0 }] },
+          weather_end: { type: 'groupend', text: 'Weather End Marker', order: 4 },
+          after_end: { type: 'textinput', text: 'After End', order: 5, value: 'a' },
+        },
+      },
+    };
+    renderInspector({ enable_rain: false, mode: 0 }, groupedEnd);
+    // Hidden group + members before the groupend…
+    expect(screen.queryByText('Weather')).toBeNull();
+    expect(screen.queryByText('Rain Speed')).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Mode' })).toBeNull();
+    // …the referenced control stays reachable…
+    expect(screen.getByText('Enable Rain')).toBeTruthy();
+    // …the groupend marker renders nothing…
+    expect(screen.queryByText('Weather End Marker')).toBeNull();
+    // …and the property AFTER it renders again with no new group heading.
+    expect(screen.getByRole('textbox', { name: 'After End' })).toBeTruthy();
+  });
+
+  it('group-condition refs are TOKEN-based: a name inside a string literal does NOT exempt its property, a compound reference does', () => {
+    // (a) Literal mention: the group condition compares mode against the
+    // STRING 'rain_speed'. rain_speed is a value token, not a prop
+    // reference, so the hidden group must hide the Rain Speed property
+    // too — a raw-string includes() exemption would wrongly keep it.
+    const literalProject: ProjectJsonSchema = {
+      title: 'LiteralRef',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          g: { type: 'group', text: 'Literal Group', order: 0, condition: "mode.value == 'rain_speed'" },
+          mode: { type: 'textinput', text: 'Mode', order: 1, value: 'hello' },
+          rain_speed: { type: 'textinput', text: 'Rain Speed', order: 2, value: '1' },
+          after: { type: 'text', text: 'After Literal', order: 3, value: 'a' },
+        },
+      },
+    };
+    renderInspector({ mode: 'hello' }, literalProject);
+    expect(screen.queryByText('Literal Group')).toBeNull();
+    // The REAL reference (mode) is exempt…
+    expect(screen.getByRole('textbox', { name: 'Mode' })).toBeTruthy();
+    // …the merely-mentioned one (rain_speed, inside the literal) is not.
+    expect(screen.queryByRole('textbox', { name: 'Rain Speed' })).toBeNull();
+    expect(screen.queryByText('After Literal')).toBeNull();
+    cleanup();
+    // (b) Compound reference: both sides of an `||` inside parens are real
+    // prop tokens, so BOTH referenced controls stay visible in the hidden
+    // group, while an unreferenced member hides.
+    const compoundProject: ProjectJsonSchema = {
+      title: 'CompoundRef',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          g: { type: 'group', text: 'Compound Group', order: 0, condition: "(mode.value == 'xray' || enable_rain.value == true)" },
+          mode: { type: 'textinput', text: 'Mode', order: 1, value: 'hello' },
+          enable_rain: { type: 'bool', text: 'Enable Rain', order: 2, value: true },
+          rain_speed: { type: 'textinput', text: 'Rain Speed', order: 3, value: '1' },
+        },
+      },
+    };
+    renderInspector({ mode: 'hello', enable_rain: false }, compoundProject);
+    expect(screen.queryByText('Compound Group')).toBeNull();
+    expect(screen.getByRole('textbox', { name: 'Mode' })).toBeTruthy();
+    expect(screen.getByRole('checkbox', { name: 'Enable Rain' })).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'Rain Speed' })).toBeNull();
+  });
+
   it('renders dependent visibility from ternary and text-member conditions', () => {
     const depProject: ProjectJsonSchema = {
       title: 'Dep',
@@ -651,6 +733,16 @@ describe('evaluatePropertyCondition edge cases', () => {
       ["('zz' || 'xray').endsWith('ay')", false],
       ['(42).length == 2', true],
       ['(true).length == 4', true],
+      // False twins for the literal-base .length cases above: each true
+      // length expectation paired with a wrong one, so a blanket-true (or
+      // fail-open) evaluation of the literal-paren path cannot pass.
+      ["('xray' || 'zz').length == 3", false],
+      ["('' || 'xray').length == 3", false],
+      ["('' || 'xray').length == 4", true],
+      ['(42).length == 3', false],
+      ['(42).length == 1', false],
+      ['(true).length == 5', false],
+      ['(true).length == 3', false],
     ];
     for (const [cond, expected] of trueCompanions) {
       expect(evaluatePropertyCondition(cond, vals), cond).toBe(expected);

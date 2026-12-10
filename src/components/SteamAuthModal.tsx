@@ -19,6 +19,20 @@ export const SteamAuthModal: React.FC = () => {
   const [password, setPassword] = useState('');
   const [verifying, setVerifying] = useState(false);
   const [twoFaCode, setTwoFaCode] = useState('');
+  // A superseding sign-in attempt first awaits the previous attempt's backend
+  // cancellation, during which the store reports steamSigningIn=false — the
+  // tabs must stay disabled for that window too, not just while signing in.
+  // Track attempts started from this modal (the only supersede source) locally.
+  const [startingAttempt, setStartingAttempt] = useState(false);
+  const startAttemptRef = useRef(0);
+  const runSignInAttempt = (start: () => Promise<void>) => {
+    const attempt = ++startAttemptRef.current;
+    setStartingAttempt(true);
+    void start().finally(() => {
+      if (attempt === startAttemptRef.current) setStartingAttempt(false);
+    });
+  };
+  const tabsDisabled = steamSigningIn || startingAttempt;
   const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
   // 2FA submit attempts: a settling attempt may only clear verifying/refocus
   // when it is still the latest attempt (a newer submit supersedes it).
@@ -42,6 +56,11 @@ export const SteamAuthModal: React.FC = () => {
   }, [authModalOpen]);
   // A new 2FA prompt (or its disappearance) is a new attempt: reset verifying with it.
   useEffect(() => { setVerifying(false); if (!need2Fa) setTwoFaCode(''); }, [need2Fa]);
+  // The local starting flag only needs to cover the window until the store
+  // publishes steamSigningIn (which then disables the tabs itself); clearing
+  // it there keeps it from outliving the attempt (e.g. tabs re-enabled after
+  // a mid-attempt close/reopen, where the old attempt is still pending).
+  useEffect(() => { if (steamSigningIn) setStartingAttempt(false); }, [steamSigningIn]);
 
   useEffect(() => {
     const canvas = qrCanvasRef.current;
@@ -94,7 +113,7 @@ export const SteamAuthModal: React.FC = () => {
             ref={firstRef}
             className={`button ${tab === 'qr' ? 'button-primary' : ''}`}
             aria-pressed={tab === 'qr'}
-            disabled={steamSigningIn}
+            disabled={tabsDisabled}
             style={{ flex: 1 }}
             onClick={() => setTab('qr')}
           >
@@ -104,7 +123,7 @@ export const SteamAuthModal: React.FC = () => {
             type="button"
             className={`button ${tab === 'password' ? 'button-primary' : ''}`}
             aria-pressed={tab === 'password'}
-            disabled={steamSigningIn}
+            disabled={tabsDisabled}
             style={{ flex: 1 }}
             onClick={() => setTab('password')}
           >
@@ -144,7 +163,7 @@ export const SteamAuthModal: React.FC = () => {
                 Generating Steam QR session...
               </div>
             ) : (
-              <button type="button" className="button button-primary" onClick={() => void startSteamQrLogin()}>
+              <button type="button" className="button button-primary" onClick={() => runSignInAttempt(() => startSteamQrLogin())}>
                 {steamAuthError ? 'New QR code' : 'Show QR code'}
               </button>
             )}
@@ -157,7 +176,7 @@ export const SteamAuthModal: React.FC = () => {
                   e.preventDefault();
                   const typed = password;
                   setPassword('');
-                  void submitSteamCredentials(username, typed);
+                  runSignInAttempt(() => submitSteamCredentials(username, typed));
                 }}
                 style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
               >

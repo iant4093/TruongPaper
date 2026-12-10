@@ -197,6 +197,19 @@ fn model_is_mirrored(model: &Mat4) -> bool {
     det < 0.0
 }
 
+/// Whether a *capture* matrix mirrors the xy plane, by its 2D affine
+/// determinant sign. Composition captures zero the third row (flat layers,
+/// output depth flattened to 0 — see `composition_capture_matrix`), so
+/// their 3D determinant is always 0 and `model_is_mirrored` reads them as
+/// never mirrored: a mirrored model inside a mirrored composition group
+/// kept the wrong front face. The capture only ever premultiplies xy, so
+/// the 2D determinant is the winding term it contributes.
+fn capture_is_mirrored(capture: &Mat4) -> bool {
+    let det = capture.x_axis.x as f64 * capture.y_axis.y as f64
+        - capture.y_axis.x as f64 * capture.x_axis.y as f64;
+    det < 0.0
+}
+
 fn floats(v: &Value) -> Option<Vec<f32>> {
     // A non-finite component (an `"inf"` string token, or a huge JSON number that
     // overflows f32) rejects the whole value so the caller falls back to its default
@@ -1167,16 +1180,19 @@ impl ModelResources {
             ],
         };
         queue.write_buffer(&model.uniform, 0, bytemuck::bytes_of(&uniforms));
-        // Mirroring is keyed to det(model) × det(view) × det(capture),
+        // Mirroring is keyed to det(model) × det(view) × det2d(capture),
         // excluding the projection: the projection's upper-3×3 determinant
         // sign (the RH z-flip, or a far/near swap) says nothing about
         // framebuffer winding, while a mirrored model, view, or group
         // capture premultiply (folded into the MVP by the caller, carried
-        // here as `frame.capture`) flips every face. Draw with the matching
-        // front-face pipeline variant (created in `create_model_inner`).
+        // here as `frame.capture`) flips every face. The capture term is
+        // the xy-affine 2D determinant (`capture_is_mirrored`): captures
+        // zero their third row, so their 3D determinant is always zero.
+        // Draw with the matching front-face pipeline variant (created in
+        // `create_model_inner`).
         let mirrored = model_is_mirrored(&frame.model)
             ^ model_is_mirrored(&frame.view)
-            ^ model_is_mirrored(&frame.capture);
+            ^ capture_is_mirrored(&frame.capture);
         let Some(pipeline) = self.pipelines.get(&Self::key_for(m, mirrored)) else {
             return;
         };
@@ -1355,6 +1371,26 @@ mod tests {
         ))));
         assert!(!model_is_mirrored(&Mat4::from_scale(Vec3::new(
             -1.0, -1.0, 1.0
+        ))));
+    }
+
+    #[test]
+    fn round12_capture_mirroring_uses_xy_determinant() {
+        // Composition captures zero the third row, so their 3D determinant
+        // is always 0; the xy affine determinant carries the winding term.
+        let capture =
+            |x: Vec4, y: Vec4| Mat4::from_cols(x, y, Vec4::ZERO, Vec4::new(0.0, 0.0, 0.0, 1.0));
+        assert!(capture_is_mirrored(&capture(
+            Vec4::new(-1.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, 1.0, 0.0, 0.0),
+        )));
+        assert!(!capture_is_mirrored(&capture(
+            Vec4::new(-1.0, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, -1.0, 0.0, 0.0),
+        )));
+        assert!(!capture_is_mirrored(&Mat4::IDENTITY));
+        assert!(!capture_is_mirrored(&Mat4::from_scale(Vec3::new(
+            2.0, 3.0, 1.0
         ))));
     }
 }

@@ -303,6 +303,22 @@ async fn load(
         crate::photo_preview::file_inode(&meta) == path_inode,
         "preview changed after its path check"
     );
+    // Multi-link refusal on the opened fd: a hard link planted inside the
+    // wallpaper folder passes the canonical `starts_with` confinement while
+    // naming a file outside it, so a source with more than one link is
+    // refused (Unix `nlink` from the fd's own metadata; on Windows the
+    // handle link count, failing closed when unavailable).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(meta.nlink() <= 1, "preview source has multiple hard links");
+    }
+    #[cfg(windows)]
+    anyhow::ensure!(
+        crate::photo_preview::tokio_windows_link_count(&source_file)
+            .is_some_and(|links| links <= 1),
+        "preview source has multiple hard links or link count unavailable"
+    );
     anyhow::ensure!(meta.len() <= MAX_SOURCE_BYTES, "preview file is too large");
     let modified = meta.modified()?;
     let hash = content_hash(&source, meta.len(), modified, &mut source_file).await?;
@@ -350,13 +366,37 @@ async fn load(
         )?;
         std::fs::create_dir_all(&cache_dir)?;
         let temp = written.with_extension("part");
+        // Exclusive create (`create_new` = O_EXCL/CREATE_NEW): a pre-planted
+        // symlink at the predictable `.part` path is refused instead of
+        // followed into its target. A stale `.part` from a crashed
+        // generation (generation lock held here, so no live writer owns it)
+        // is removed and the exclusive create retried once.
         // A cache-write failure surfaces as a generation failure (the caller
         // negative-caches it like a decode failure): returning the bytes as
         // a silent success would re-encode on every request against a
         // permanently unwritable cache dir.
-        if let Err(err) =
-            std::fs::write(&temp, &bytes).and_then(|()| std::fs::rename(&temp, &written))
-        {
+        use std::io::Write;
+        let write_part = |temp: &Path| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(temp)?;
+            file.write_all(&bytes).and_then(|()| file.sync_all())
+        };
+        let rename_in = |temp: &Path| -> std::io::Result<()> {
+            write_part(temp).and_then(|()| std::fs::rename(temp, &written))
+        };
+        let mut rename_result = rename_in(&temp);
+        if let Err(err) = &rename_result {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                // `create_new` refused (stale temp or planted entry): drop a
+                // stale `.part` (removing a symlink removes the link, never
+                // its target) and retry the exclusive create once.
+                let _ = std::fs::remove_file(&temp);
+                rename_result = rename_in(&temp);
+            }
+        }
+        if let Err(err) = rename_result {
             let _ = std::fs::remove_file(&temp);
             return Err(anyhow::anyhow!("could not cache wallpaper preview: {err}"));
         }
@@ -384,30 +424,119 @@ async fn load(
 }
 
 /// The cached preview for one exact fingerprint: it exists only under that fingerprint's
-/// file name, so presence (within the size bound) is the hit test. Reads are capped at
-/// bound + 1, so a file that grows after the metadata check is refused, not read whole.
+/// file name, so presence (within the size bound) is the hit test. The file
+/// is opened first and stat'ed *on the opened fd* (no stat-then-path-open
+/// pair a swap could split), reads are capped at bound + 1 so a file that
+/// grows after the check is refused, not read whole, and multi-link cache
+/// files (a planted hard link naming an outside file) miss.
 async fn fresh(path: &Path) -> Option<Vec<u8>> {
-    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    // Open no-follow on the canonical path, confined to its canonical
+    // parent: a planted symlink at the cache name resolves outside the
+    // cache dir and misses instead of being followed and served.
+    let canon = tokio::fs::canonicalize(path).await.ok()?;
+    let parent_canon = tokio::fs::canonicalize(path.parent()?).await.ok()?;
+    if canon.parent() != Some(parent_canon.as_path()) {
+        return None;
+    }
+    let file = tokio::fs::File::from_std(crate::photo_preview::open_no_follow_sync(&canon).ok()?);
+    let meta = file.metadata().await.ok()?;
     if !meta.is_file() || meta.len() > MAX_PREVIEW_BYTES {
         return None;
     }
-    let file = tokio::fs::File::open(path).await.ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    if !crate::photo_preview::tokio_windows_link_count(&file).is_some_and(|links| links <= 1) {
+        return None;
+    }
     let mut bytes = Vec::new();
     file.take(MAX_PREVIEW_BYTES + 1)
         .read_to_end(&mut bytes)
         .await
         .ok()?;
-    // Size alone is not a hit test: a ≤ bound file that is not a JPEG (corrupt, or a
-    // stray file under our cache name) must miss and be regenerated, not served as one.
+    // Size alone is not a hit test: a ≤ bound file that is not a
+    // structurally valid JPEG (corrupt, or a stray file under our cache
+    // name) must miss and be regenerated, not served as one.
     (bytes.len() as u64 <= MAX_PREVIEW_BYTES && is_jpeg(&bytes)).then_some(bytes)
 }
 
 fn is_jpeg(bytes: &[u8]) -> bool {
-    // SOI (`FF D8 FF`) plus the EOI marker (`FF D9`) at the very end: a
-    // truncated write (or a stray file under our cache name) can carry the
-    // prefix while missing its tail, and must miss/regenerate instead of
-    // being served as a preview. Our encoder always terminates with EOI.
-    bytes.len() >= 4 && bytes.starts_with(b"\xFF\xD8\xFF") && bytes.ends_with(b"\xFF\xD9")
+    // Structural scan beyond SOI/EOI: walk marker segments (each length
+    // checked against the buffer) up to the SOS segment, then require the
+    // entropy data to terminate in EOI exactly at the end. Our encoder
+    // always emits well-formed segment structure terminated by EOI, so a
+    // truncated write or stray file carrying only the SOI/EOI bookends
+    // (with garbage between them) misses and regenerates instead of being
+    // served as a decodable preview.
+    if bytes.len() < 4 || !bytes.starts_with(b"\xFF\xD8\xFF") || !bytes.ends_with(b"\xFF\xD9") {
+        return false;
+    }
+    let mut pos = 2usize; // past SOI
+    let mut saw_sos = false;
+    while pos + 1 < bytes.len() {
+        if bytes[pos] != 0xFF {
+            return false;
+        }
+        // Skip padding FF bytes before the marker code.
+        let mut marker_at = pos + 1;
+        while marker_at < bytes.len() && bytes[marker_at] == 0xFF {
+            marker_at += 1;
+        }
+        if marker_at >= bytes.len() {
+            return false;
+        }
+        let marker = bytes[marker_at];
+        let at = marker_at + 1; // first byte after the marker code
+        match marker {
+            0xD9 => return saw_sos && at == bytes.len(), // EOI
+            // Standalone markers carry no length: RSTn, TEM.
+            0x01 | 0xD0..=0xD7 => pos = at,
+            0xDA => {
+                // SOS: a length-prefixed header, then entropy-coded data
+                // running to the final EOI (already checked above).
+                if at + 1 >= bytes.len() {
+                    return false;
+                }
+                let len = u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize;
+                if len < 2 || at + len > bytes.len() {
+                    return false;
+                }
+                saw_sos = true;
+                // Entropy scan: FF00 is a stuffed FF, FFDn are restarts,
+                // FFD9 must be the closing EOI at the very end.
+                let mut i = at + len;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == 0xFF {
+                        match bytes[i + 1] {
+                            0x00 | 0xD0..=0xD7 => i += 2,
+                            0xFF => i += 1, // padding
+                            0xD9 => return i + 2 == bytes.len(),
+                            _ => return false,
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                return false;
+            }
+            _ => {
+                if at + 1 >= bytes.len() {
+                    return false;
+                }
+                let len = u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize;
+                if len < 2 || at + len > bytes.len() {
+                    return false;
+                }
+                pos = at + len;
+            }
+        }
+    }
+    false
 }
 
 /// Oldest-first eviction plan for `(path, size, modified)` entries over both bounds.
@@ -710,6 +839,22 @@ mod tests {
             "bounded to the byte limit, got {remaining} files"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jpeg_check_rejects_soi_eoi_bookended_garbage() {
+        // SOI + EOI alone (or with a segment claiming bytes past the end)
+        // is not a decodable preview and must regenerate.
+        assert!(!is_jpeg(b"\xFF\xD8\xFF\xD9"));
+        assert!(!is_jpeg(b"\xFF\xD8\xFF\xE0\x00\x10garbage\xFF\xD9"));
+        assert!(!is_jpeg(b"\xFF\xD8\xFF\xDA\x00\x08abc\xFF\xD9"));
+        // A real encoder output passes the structural scan.
+        let img = image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 30]));
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 82)
+            .encode_image(&img)
+            .unwrap();
+        assert!(is_jpeg(&bytes));
     }
 
     #[test]

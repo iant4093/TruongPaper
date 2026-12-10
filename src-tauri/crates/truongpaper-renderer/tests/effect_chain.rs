@@ -764,6 +764,82 @@ fn fbo_condition_context_includes_material_texture_references() {
 }
 
 #[test]
+fn round12_gated_fbo_texture_rolls_back_not_asset() {
+    let t = TempDir::new("fx-gated12");
+    let (vfs, g) = load(&t, r#"[ { "file": "effects/gated12/effect.json" } ]"#, None);
+    t.write(
+        "materials/fx/gated12.json",
+        r#"{ "passes": [ { "shader": "effects/gated12", "combos": { "GG": 0 },
+            "textures": [null, "mybuf"] } ] }"#,
+    );
+    t.write(
+        "effects/gated12/effect.json",
+        r#"{ "fbos": [ { "name": "mybuf", "conditions": [ { "GG": 1 } ] } ],
+             "passes": [ { "material": "materials/fx/gated12.json" } ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    // `mybuf` is declared but gated out (GG=0 in its referencing pass): the
+    // effect rolls back instead of binding `mybuf` as an asset texture.
+    assert_eq!(p.passes().count(), 0, "{:?}", p.diagnostics);
+    assert!(
+        p.fbos.is_empty(),
+        "{:?}",
+        p.fbos.iter().map(|f| &f.id).collect::<Vec<_>>()
+    );
+    assert!(
+        p.diagnostics
+            .iter()
+            .any(|d| d.contains("unknown render target 'mybuf'")),
+        "{:?}",
+        p.diagnostics
+    );
+}
+
+#[test]
+fn round12_non_swapping_copy_to_previous_updates_last_written() {
+    let t = TempDir::new("fx-copy12");
+    let (vfs, g) = load(&t, r#"[ { "file": "effects/copy12/effect.json" } ]"#, None);
+    t.write(
+        "effects/copy12/effect.json",
+        r#"{ "fbos": [ { "name": "namedbuf" } ],
+             "passes": [
+                 { "material": "materials/fx/a1.json", "target": "namedbuf" },
+                 { "command": "swap" },
+                 { "command": "copy", "source": "namedbuf", "target": "previous" }
+             ] }"#,
+    );
+    let p = EffectChainPlan::build(&vfs, &g.layers[0], &g.user_props);
+    // The copy writes the (swapped-to) current ping-pong buffer without
+    // swapping: the composite must read that buffer, not DrawBase's.
+    assert_eq!(
+        *p.final_source(),
+        RenderTargetId::FboB,
+        "{:?}",
+        p.diagnostics
+    );
+}
+
+#[test]
+fn round12_zero_step_swap_is_kept_for_successors() {
+    let t = TempDir::new("fx-zerostep12");
+    t.write(
+        "effects/swaponly/effect.json",
+        r#"{ "passes": [ { "command": "swap" } ] }"#,
+    );
+    let p = plan(
+        &t,
+        r#"[ { "file": "effects/swaponly/effect.json" }, { "file": "effects/a/effect.json" } ]"#,
+        None,
+    );
+    use RenderTargetId::FboB;
+    // Successor's first pass reads the swapped current (FboB); its two
+    // ping-pong passes end on FboB.
+    let summary = pass_summary(&p);
+    assert_eq!(summary[0].2, TextureBinding::Target(FboB), "{summary:?}");
+    assert_eq!(*p.final_source(), FboB);
+}
+
+#[test]
 fn integral_float_combo_strings_parse_like_numbers() {
     let m = truongpaper_renderer::scene_assets::MaterialFile::from_json_str(
         r#"{ "passes": [ { "shader": "x", "combos": { "A": "1.0", "B": "2", "C": "1.5" } } ] }"#,

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Star, Trash2, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { PresetBar } from './PresetBar';
@@ -18,7 +18,10 @@ export const DetailsDrawer: React.FC<{
   closeRef: React.RefObject<HTMLButtonElement | null>;
   onClose: () => void;
   onNavigate: (tab: StudioTab) => void;
-}> = ({ closeRef, onClose, onNavigate }) => {
+  /** False while the drawer is closed (inert but still mounted): document-level
+   *  captures inside (usershortcut key capture) must disarm while closed. */
+  active?: boolean;
+}> = ({ closeRef, onClose, onNavigate, active = true }) => {
   const photoSource = useAppStore((s) => s.selectedPhotoSource);
   const selected = useAppStore((s) => s.wallpapers.find((w) => w.wallpaperId === s.selectedWallpaperId));
   const playlist = useAppStore((s) => s.playlists.find((p) => p.playlistId === s.selectedPlaylistId));
@@ -43,6 +46,27 @@ export const DetailsDrawer: React.FC<{
   const setLocalWallpaperProperty = useAppStore((s) => s.setLocalWallpaperProperty);
   const setLocalWallpaperAdjustments = useAppStore((s) => s.setLocalWallpaperAdjustments);
   const [applying, setApplying] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const removingRef = useRef(false);
+  // Set-as-wallpaper focus recovery: applying disables (then, on success,
+  // unmounts, swapping in the "Current" span) the focused button, dropping
+  // focus to <body>. When the flight settles, hand focus to the same button
+  // (failure), the favorite button, or the drawer close button (success swap).
+  const applyBtnRef = useRef<HTMLButtonElement>(null);
+  const favoriteBtnRef = useRef<HTMLButtonElement>(null);
+  const applyHadFocusRef = useRef(false);
+  const applyingRenderRef = useRef(false);
+  applyingRenderRef.current = applying;
+  const prevApplyingRef = useRef(false);
+  useEffect(() => {
+    const wasApplying = prevApplyingRef.current;
+    prevApplyingRef.current = applying;
+    if (!wasApplying || applying || !applyHadFocusRef.current) return;
+    applyHadFocusRef.current = false;
+    if (document.activeElement !== document.body) return;
+    const btn = applyBtnRef.current;
+    (btn && !btn.disabled ? btn : favoriteBtnRef.current ?? closeRef.current)?.focus();
+  }, [applying, closeRef]);
 
   if (!photoSource && !selected && !playlist) return null;
   const title = photoSource ? 'Ian Truong Photography' : playlist ? playlist.name : selected!.title;
@@ -66,14 +90,20 @@ export const DetailsDrawer: React.FC<{
     finally { setApplying(false); }
   };
   const remove = async () => {
-    if (!selected) return;
-    const ok = await confirmAction(`Remove “${selected.title}” from your library?`, 'Remove', 'This deletes its files from this computer.');
-    if (!ok) return;
+    if (!selected || removingRef.current) return;
+    removingRef.current = true;
+    setRemoving(true);
     try {
+      const ok = await confirmAction(`Remove “${selected.title}” from your library?`, 'Remove', 'This deletes its files from this computer.');
+      if (!ok) return;
       await deleteWallpaper(selected.wallpaperId);
       toast.success(`Removed ${selected.title}`);
       onClose();
     } catch (err) { toast.error(err, 'Could not remove'); }
+    finally {
+      removingRef.current = false;
+      setRemoving(false);
+    }
   };
 
   return (
@@ -94,12 +124,18 @@ export const DetailsDrawer: React.FC<{
           {current ? (
             <span className="inspector-current"><Check size={14} /> Current on this display</span>
           ) : (
-            <button type="button" className="button button-primary" disabled={!monitor.id || applying} onClick={() => void apply()}>
+            <button type="button" ref={applyBtnRef} className="button button-primary" disabled={!monitor.id || applying}
+              onFocus={() => { applyHadFocusRef.current = true; }}
+              onBlur={(event) => {
+                if (applyingRenderRef.current) return;
+                if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) applyHadFocusRef.current = false;
+              }}
+              onClick={() => void apply()}>
               {applying ? 'Applying…' : 'Set as wallpaper'}
             </button>
           )}
           {selected && (
-            <button type="button" className="button" aria-pressed={!!selected.isFavorite}
+            <button type="button" ref={favoriteBtnRef} className="button" aria-pressed={!!selected.isFavorite}
               onClick={() => setWallpaperFavorite(selected.wallpaperId, !selected.isFavorite).catch((e) => toast.error(e, 'Could not update favorites'))}>
               <Star size={14} fill={selected.isFavorite ? 'currentColor' : 'none'} />{selected.isFavorite ? 'Favorited' : 'Add to favorites'}
             </button>
@@ -118,14 +154,14 @@ export const DetailsDrawer: React.FC<{
           <div className="inspector-preview"><Thumb src={wallpaperPreviewSrc(selected)} alt={selected.title} height={150} /></div>
           <SceneReport messages={diagnostics} />
           <PresetBar key={`presets:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId} />
-          <PropertyInspector key={`properties:${selected.wallpaperId}`} wallpaperId={selected.wallpaperId}
+          <PropertyInspector key={`properties:${selected.wallpaperId}`} active={active} wallpaperId={selected.wallpaperId}
             project={selected.projectJson} installDir={selected.installDir} values={selected.userProperties} adjustments={selected.adjustments}
             onWriteError={(error) => void recoverFromWriteError(error, selected.wallpaperId)}
             onPropertyChange={(k, v) => setLocalWallpaperProperty(selected.wallpaperId, k, v)}
             onAdjustmentChange={(next) => setLocalWallpaperAdjustments(selected.wallpaperId, next)} />
           <div className="inspector-danger">
-            <button type="button" className="button button-danger-quiet" onClick={() => void remove()}>
-              <Trash2 size={14} /> Remove from library…
+            <button type="button" className="button button-danger-quiet" disabled={removing} aria-busy={removing} onClick={() => void remove()}>
+              <Trash2 size={14} /> {removing ? 'Removing…' : 'Remove from library…'}
             </button>
           </div>
         </>

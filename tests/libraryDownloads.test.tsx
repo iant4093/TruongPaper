@@ -354,6 +354,40 @@ describe('Library downloads', () => {
     expect(document.activeElement).toBe(allFilter);
   });
 
+  it('a REJECTED pre-progress Retry settle clears Retrying and recovers focus (not stuck retrying)', async () => {
+    await openApp();
+    let rejectRetry!: (error: Error) => void;
+    const retryGate = new Promise<void>((_resolve, reject) => { rejectRetry = reject; });
+    useAppStore.setState({
+      // Rejects before ANY progress event: the card must not stay in the
+      // Retrying… busy state (a finally-less settle would strand it), and
+      // focus recovery must still run.
+      downloadWorkshopItem: async () => { await retryGate; },
+      downloadsById: { '123': { workshopId: '123', title: 'Aurora Peaks', progressPercent: 30, state: 'error', error: 'No space left' } },
+    });
+    const card = (await screen.findByText('Aurora Peaks')).closest('article')!;
+    const retryBtn = within(card).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+    retryBtn.focus();
+    expect(document.activeElement).toBe(retryBtn);
+    await act(async () => { fireEvent.click(retryBtn); });
+    // Simulate the disable-drop to <body> (as in the double-click pin).
+    const searchBox = screen.getByRole('textbox', { name: 'Search library' });
+    searchBox.focus();
+    searchBox.blur();
+    expect(document.activeElement).toBe(document.body);
+    await vi.waitFor(() => expect(within(card).getByRole('button', { name: /Retrying/ })).toBeTruthy());
+    await act(async () => { rejectRetry(new Error('network down before progress')); });
+    // Retrying cleared on REJECT settle: an enabled Retry button is back.
+    await vi.waitFor(() => {
+      const btn = within(card).getByRole('button', { name: 'Retry' }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(false);
+    });
+    expect(within(card).queryByRole('button', { name: /Retrying/ })).toBeNull();
+    // Focus lost to <body> during the flight is recovered to Search — the
+    // rejection path must run the same focus recovery as a resolve.
+    await vi.waitFor(() => expect(document.activeElement).toBe(searchBox));
+  });
+
   it('guards a double-clicked Retry on a failed Library card', async () => {
     await openApp();
     let releaseRetry!: () => void;

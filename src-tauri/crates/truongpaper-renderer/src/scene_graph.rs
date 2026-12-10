@@ -35,9 +35,11 @@ use crate::diagnostics::DiagnosticsLog;
 use crate::json::Value;
 use crate::particles::{ParticleFile, ParticleOverrides, ParticleSystemInstance};
 use crate::scene_assets::{material_texture_path, MaterialFile, ModelJsonFile};
-use crate::scene_camera::{active_camera, collect_camera_objects, CameraObjectRef};
+use crate::scene_camera::{
+    active_camera_with_attachments, collect_camera_objects, CameraObjectRef,
+};
 use crate::scene_math::{
-    build_pass_matrices, layer_model_matrix, layer_pivot_matrix, mat4_mul_sane,
+    alignment_offset, build_pass_matrices, layer_model_matrix, layer_pivot_matrix, mat4_mul_sane,
     parallax_eye_offset, scene_orthographic_projection, LayerTransform, PassMatrices,
     DEFAULT_SCENE_SIZE,
 };
@@ -946,6 +948,11 @@ struct SceneNode {
     fallback_size: Vec2,
     /// Parent puppet attachment point this node's origin is measured from (parent-local).
     attachment: Vec3,
+    /// Whether `attachment` was actually set from a named attachment point
+    /// (a point legitimately at the origin is indistinguishable from unset
+    /// in the vector alone, and the parent alignment offset must only be
+    /// added for genuinely attached nodes).
+    has_attachment: bool,
 }
 
 /// Loaded scene graph.
@@ -1523,7 +1530,30 @@ impl SceneGraph {
 
         let projection = if perspective {
             let cam = &self.scene.camera;
-            let asset = active_camera(&self.camera_objects, &self.scene.objects, props);
+            // Per-node puppet attachment offsets (`T(attachment) * pivot`
+            // in the graph's world matrices), parent alignment included —
+            // the same effective translations `recompute_world` applies.
+            let cam_attachments: Vec<Vec3> = self
+                .nodes
+                .iter()
+                .map(|node| {
+                    if !node.has_attachment {
+                        return Vec3::ZERO;
+                    }
+                    let parent_align = node
+                        .parent
+                        .and_then(|p| self.nodes.get(p))
+                        .map(|pn| alignment_offset(&pn.transform.alignment, pn.transform.size))
+                        .unwrap_or(Vec2::ZERO);
+                    node.attachment + parent_align.extend(0.0)
+                })
+                .collect();
+            let asset = active_camera_with_attachments(
+                &self.camera_objects,
+                &self.scene.objects,
+                props,
+                &cam_attachments,
+            );
             let nearz = raw_number(raw, "nearz")
                 .filter(|v| *v > 0.0)
                 .unwrap_or(DEFAULT_PERSPECTIVE_NEARZ);
@@ -1631,20 +1661,84 @@ impl SceneGraph {
             };
             parents.push(parent);
         }
-        // Break cycles.
-        for i in 0..parents.len() {
-            let mut seen = HashSet::from([i]);
-            let mut cur = parents[i];
-            while let Some(p) = cur {
-                if !seen.insert(p) {
+        // Break cycles in O(n), replicating the sequential per-node walks
+        // exactly: nodes are processed in index order, and rooting node
+        // `i` (parent cleared) is visible to later walks — so in a cycle
+        // A->B->A only A (processed first) is rooted and B keeps A as its
+        // parent. Memoisation: state 1 = walk terminates (acyclic under
+        // every later rooting, which only removes edges), state 2 =
+        // cyclic (rooted at its own turn; a state-2 node before the
+        // current node is already rooted and terminates a walk). A walk
+        // that revisits its own stack roots only its start node; stack
+        // nodes beyond a cycle-entry at the start stay unresolved (they
+        // may become acyclic once the start is rooted), while a walk
+        // entering a downstream cycle marks its whole stack cyclic.
+        {
+            let n = parents.len();
+            let mut state = vec![0u8; n]; // 0 unresolved, 1 acyclic, 2 cyclic
+            let mut walk_mark = vec![0u32; n];
+            let mut walk_pos = vec![0usize; n];
+            let mut walk_id: u32 = 0;
+            for i in 0..n {
+                if state[i] == 1 {
+                    continue;
+                }
+                if state[i] == 2 {
                     let name = objects[i].name.clone();
                     self.warn(format!(
                         "object {i} ({name}) is part of a parent cycle; treated as root"
                     ));
                     parents[i] = None;
-                    break;
+                    continue;
                 }
-                cur = parents[p];
+                walk_id += 1;
+                let mut stack: Vec<usize> = Vec::new();
+                walk_mark[i] = walk_id;
+                walk_pos[i] = 0;
+                stack.push(i);
+                let mut cur = parents[i].filter(|&p| p < n);
+                let mut cycle_at: Option<usize> = None;
+                while let Some(c) = cur {
+                    if state[c] == 1 || (state[c] == 2 && c < i) {
+                        break;
+                    }
+                    if walk_mark[c] == walk_id {
+                        cycle_at = Some(walk_pos[c]);
+                        break;
+                    }
+                    walk_mark[c] = walk_id;
+                    walk_pos[c] = stack.len();
+                    stack.push(c);
+                    cur = parents[c].filter(|&p| p < n);
+                }
+                match cycle_at {
+                    None => {
+                        for &node in &stack {
+                            state[node] = 1;
+                        }
+                    }
+                    Some(0) => {
+                        let name = objects[i].name.clone();
+                        self.warn(format!(
+                            "object {i} ({name}) is part of a parent cycle; treated as root"
+                        ));
+                        parents[i] = None;
+                        state[i] = 2;
+                        for &node in &stack[1..] {
+                            state[node] = 0;
+                        }
+                    }
+                    Some(_) => {
+                        let name = objects[i].name.clone();
+                        self.warn(format!(
+                            "object {i} ({name}) is part of a parent cycle; treated as root"
+                        ));
+                        parents[i] = None;
+                        for &node in &stack {
+                            state[node] = 2;
+                        }
+                    }
+                }
             }
         }
 
@@ -1666,6 +1760,7 @@ impl SceneGraph {
                 layer: None,
                 fallback_size,
                 attachment: Vec3::ZERO,
+                has_attachment: false,
             };
             if let Some((kind, _)) = loaded {
                 let layer_index = self.layers.len();
@@ -1699,11 +1794,35 @@ impl SceneGraph {
             }
             self.nodes.push(node);
         }
-        let mut seen = HashSet::new();
+        // Dup keys are scoped like `find_layer` — by key alone, across
+        // classes: a text layer and an image layer sharing a name collide
+        // in `find_layer`'s by-name match and in script slot keys
+        // (`<key>/<prop>`), so the later one needs a unique key regardless
+        // of class (class-aware *text* lookup is `find_text_layer`'s job).
+        // Generated keys are collision-checked against every existing
+        // name/key/id and every previously generated dup key (a layer
+        // actually named `x#dup2` must not alias a generated dup key).
+        let mut taken: HashSet<String> = HashSet::new();
+        for l in &self.layers {
+            taken.insert(l.key());
+            if !l.name.is_empty() {
+                taken.insert(l.name.clone());
+            }
+            if let Some(id) = l.id {
+                taken.insert(id.to_string());
+            }
+        }
+        let mut seen: HashSet<String> = HashSet::new();
         for l in &mut self.layers {
-            let is_text = matches!(l.kind, SceneLayerKind::Text { .. });
-            if !seen.insert((l.key(), is_text)) {
-                l.dup_key = Some(format!("{}#dup{}", l.key(), l.object_index));
+            let base = l.key();
+            if !seen.insert(base.clone()) {
+                let mut candidate = format!("{}#dup{}", base, l.object_index);
+                while taken.contains(&candidate) {
+                    candidate.push('#');
+                }
+                taken.insert(candidate.clone());
+                seen.insert(candidate.clone());
+                l.dup_key = Some(candidate);
             }
         }
         for li in 0..self.layers.len() {
@@ -1754,6 +1873,7 @@ impl SceneGraph {
             });
             if let Some(point) = point {
                 self.nodes[i].attachment = point;
+                self.nodes[i].has_attachment = true;
                 changed = true;
             }
         }
@@ -2134,10 +2254,22 @@ impl SceneGraph {
         // 0 = unseen, 1 = on the current walk's stack, 2 = done (cycle guard in O(1)).
         let mut state = vec![0u8; n];
         let contrib = |nodes: &[SceneNode], idx: usize, own: Mat4| {
-            if nodes[idx].attachment == Vec3::ZERO {
+            if !nodes[idx].has_attachment {
                 own
             } else {
-                mat4_mul_sane(Mat4::from_translation(nodes[idx].attachment), own)
+                // The attachment point lives in the parent puppet's mesh
+                // (layer-local) space, whose origin sits at the parent's
+                // alignment offset in pivot space: the effective
+                // translation is `attachment + parent alignment`, computed
+                // from the parent's *current* transform each recompute (a
+                // script-driven size/alignment change moves it too).
+                let parent_align = nodes[idx]
+                    .parent
+                    .and_then(|p| nodes.get(p))
+                    .map(|pn| alignment_offset(&pn.transform.alignment, pn.transform.size))
+                    .unwrap_or(Vec2::ZERO);
+                let att = nodes[idx].attachment + parent_align.extend(0.0);
+                mat4_mul_sane(Mat4::from_translation(att), own)
             }
         };
         for i in 0..n {
@@ -2266,6 +2398,15 @@ impl SceneGraph {
         self.layers
             .iter()
             .position(|l| matches!(l.kind, SceneLayerKind::Text { .. }) && l.key() == key)
+            // Class-aware by name too: a text layer sharing its name with an
+            // earlier non-text layer carries a cross-class dup key, so the
+            // plain name no longer equals its `key()` — a plain
+            // `find_layer(name)` would hand the text to the picture.
+            .or_else(|| {
+                self.layers
+                    .iter()
+                    .position(|l| matches!(l.kind, SceneLayerKind::Text { .. }) && l.name == key)
+            })
             .or_else(|| self.find_layer(key))
     }
 
@@ -2756,7 +2897,35 @@ impl SceneGraph {
         visible: bool,
     ) -> bool {
         let Some(li) = self.find_layer(name) else {
-            return false;
+            // Pseudo-layer: a transform-only group parent has a node but no
+            // layer, so `find_layer` misses it and scripted `thisLayer`
+            // state for the group was dropped. Resolve it the same way
+            // `find_layer` resolves layers (by name, then id string, then
+            // `#<object index>`) over *all* scene objects and write the
+            // transform onto its node — children follow through the pivot
+            // prefix in `recompute_world`. (Colour/alpha/visible have no
+            // node storage for a transform-only group; the transform is
+            // the state a group script drives.)
+            let pseudo_node = (0..self.scene.objects.len())
+                .find(|&i| self.scene.objects[i].name == name)
+                .or_else(|| {
+                    (0..self.scene.objects.len()).find(|&i| {
+                        self.scene.objects[i].id.map(|id| id.to_string()).as_deref() == Some(name)
+                    })
+                })
+                .or_else(|| (0..self.scene.objects.len()).find(|&i| name == format!("#{i}")));
+            let Some(ni) = pseudo_node else {
+                return false;
+            };
+            let Some(node) = self.nodes.get_mut(ni) else {
+                return false;
+            };
+            node.transform.origin = finite_or_vec3(origin, node.transform.origin);
+            node.transform.scale = finite_or_vec3(scale, node.transform.scale);
+            node.transform.angles = finite_or_vec3(angles, node.transform.angles);
+            node.transform.size = finite_or_vec2(size, node.transform.size);
+            self.recompute_world();
+            return true;
         };
         let layer = &mut self.layers[li];
         layer.transform.origin = finite_or_vec3(origin, layer.transform.origin);

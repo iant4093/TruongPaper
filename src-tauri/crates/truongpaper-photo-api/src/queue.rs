@@ -325,17 +325,22 @@ async fn sweep_kept_files(
                             .is_some_and(|req| row.orientation != req)
                         || (!filter.album_slugs.is_empty()
                             && !valid_slugs.iter().any(|s| s == &row.album_slug));
-                    if currently_displayed_ids.contains(id) {
-                        // Displayed guard (mirrors the no-row arm below): a
-                        // currently-displayed photo's kept copies are never
-                        // swept, however aged or filtered-out its row is.
+                    if currently_displayed_ids.contains(id) || row.is_favorite {
+                        // Displayed/favorite guard (mirrors the no-row arm
+                        // below): a currently-displayed or favorited photo's
+                        // kept copies are never swept, however aged or
+                        // filtered-out its row is — favorites are pinned and
+                        // must survive filter changes.
                     } else if filtered_out {
                         delete.insert(id.clone());
-                    } else if !row.file_present || aged_out {
-                        // Evicted rows (`file_present = 0`) and aged kept
-                        // copies are reconciled too. Per-FILE: only this
-                        // sibling goes, so a young kept copy of the same
-                        // photo survives an aged sibling's sweep.
+                    } else if aged_out {
+                        // Aged kept copies are reconciled. A young kept copy
+                        // of an evicted row (`file_present = 0`) is NOT
+                        // deleted for that alone: it may be the sole copy
+                        // awaiting its promotion chance on a later attempt,
+                        // exactly like the no-row arm's young-orphan guard
+                        // below. Per-FILE: only this aged sibling goes, so a
+                        // young kept copy of the same photo survives.
                         delete_paths.insert(path.clone());
                     }
                 }
@@ -656,14 +661,16 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
         )
     };
     // A spent daily budget must not be burned on list pages: reuse the existing deck, and
-    // report the limit at once when there is no deck to reuse.
-    if max_downloads == 0 && deck_count == 0 {
+    // report the limit at once when there is no deck to reuse. Both gates use the
+    // EFFECTIVE budget (raw minus this process's unpersisted charges): the raw
+    // budget alone would fetch list pages for a budget already spent in-memory.
+    if budget == 0 && deck_count == 0 {
         return Ok(RefillOutcome::DailyLimitReached {
             unused_count: unused_count(db, filter)?,
         });
     }
 
-    if needs_refresh && max_downloads > 0 {
+    if needs_refresh && budget > 0 {
         match fetch_deck_entries(
             client,
             limiter,
@@ -701,6 +708,14 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     let mut api_rejections = 0_usize;
     let mut local_failures = 0_usize;
     let mut did_reset = false;
+    // Deferred terminal outcomes from fresh-download failures: a throttled /
+    // offline / over-budget fresh candidate abandons only ITSELF (it joins
+    // `skipped_ids` so the window scans beyond it) while kept promotions
+    // later in the deck — which cost no network — still run. The deferred
+    // outcome is reported only when the scan can make no more progress, so
+    // a refill that fills the queue from kept copies never misreports.
+    let mut pending_network_outcome: Option<RefillOutcome> = None;
+    let mut pending_daily_limit = false;
     let mut skipped_ids: HashSet<String> = held_rejections(app_data_dir).into_iter().collect();
 
     for _round in 0..(MAX_REFILL_ATTEMPTS * 2) {
@@ -714,6 +729,33 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
 
         if candidates.is_empty() {
             let unused = unused_count(db, filter)?;
+            // A deferred fresh-download outcome (budget spent / throttled /
+            // offline) is reported once the scan is exhausted — unless kept
+            // promotions already filled the queue to target in the meantime.
+            if pending_daily_limit || pending_network_outcome.is_some() {
+                if unused >= QUEUE_TARGET_UNUSED {
+                    return Ok(RefillOutcome::TargetReached {
+                        unused_count: unused,
+                    });
+                }
+                if pending_daily_limit {
+                    if did_reset {
+                        return Ok(RefillOutcome::FilterExhaustedAndReset {
+                            unused_count: unused,
+                        });
+                    }
+                    return Ok(RefillOutcome::DailyLimitReached {
+                        unused_count: unused,
+                    });
+                }
+                if let Some(outcome) = pending_network_outcome.clone() {
+                    // Only the two network outcomes are ever deferred.
+                    return Ok(match outcome {
+                        RefillOutcome::Offline => RefillOutcome::Offline,
+                        _ => RefillOutcome::RateLimitedOrBackedOff,
+                    });
+                }
+            }
             if unused > 0 {
                 return Ok(if did_reset {
                     RefillOutcome::FilterExhaustedAndReset {
@@ -831,8 +873,30 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                         break;
                     }
                 }
-                DownloadStep::RateLimited => return Ok(RefillOutcome::RateLimitedOrBackedOff),
-                DownloadStep::Offline => return Ok(RefillOutcome::Offline),
+                DownloadStep::RateLimited => {
+                    // Abandon only this fresh candidate: it joins the skip
+                    // set (the window scans beyond it next round) and the
+                    // batch CONTINUES — a later candidate may still resolve
+                    // from a kept copy at zero network cost. The outcome is
+                    // deferred (see `pending_network_outcome`) and reported
+                    // only when no further progress is possible.
+                    skipped_ids.insert(meta.id.clone());
+                    if pending_network_outcome.is_none() {
+                        pending_network_outcome = Some(RefillOutcome::RateLimitedOrBackedOff);
+                    }
+                    all_ready = false;
+                    progressed = true;
+                }
+                DownloadStep::Offline => {
+                    // Same fresh-candidate abandonment as the throttled arm:
+                    // kept promotions later in the batch still run.
+                    skipped_ids.insert(meta.id.clone());
+                    if pending_network_outcome.is_none() {
+                        pending_network_outcome = Some(RefillOutcome::Offline);
+                    }
+                    all_ready = false;
+                    progressed = true;
+                }
                 DownloadStep::Rejected { stale_url } => {
                     // Refresh the list once per photo; a photo rejected again is held back.
                     if note_rejection(app_data_dir, &meta.id) && stale_url {
@@ -847,9 +911,17 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
                 DownloadStep::BudgetExhausted => {
                     // Fresh download needed but the daily budget is spent:
                     // record it and keep scanning — a later candidate may
-                    // still be reusable/kept at zero download cost.
+                    // still be reusable/kept at zero download cost. The
+                    // candidate joins `skipped_ids` so the NEXT round's
+                    // window scans BEYOND it (a kept copy may sit past the
+                    // current window); that window advance is progress, and
+                    // the daily limit is reported (deferred) only once the
+                    // scan exhausts with nothing promoted for free.
                     hit_daily_limit = true;
+                    pending_daily_limit = true;
+                    skipped_ids.insert(meta.id.clone());
                     all_ready = false;
+                    progressed = true;
                 }
                 DownloadStep::LocalFailure => {
                     // Local promotion/filesystem failure for this candidate only:
@@ -904,6 +976,26 @@ pub async fn refill_queue_with_deck_client<T: PhotoTransport>(
     }
 
     let unused = unused_count(db, filter)?;
+    // Rounds exhausted with a deferred fresh-download outcome still owing:
+    // report it over the generic retry cap (unless the queue filled).
+    if unused < QUEUE_TARGET_UNUSED {
+        if pending_daily_limit {
+            if did_reset {
+                return Ok(RefillOutcome::FilterExhaustedAndReset {
+                    unused_count: unused,
+                });
+            }
+            return Ok(RefillOutcome::DailyLimitReached {
+                unused_count: unused,
+            });
+        }
+        if let Some(outcome) = pending_network_outcome.clone() {
+            return Ok(match outcome {
+                RefillOutcome::Offline => RefillOutcome::Offline,
+                _ => RefillOutcome::RateLimitedOrBackedOff,
+            });
+        }
+    }
     Ok(if did_reset {
         RefillOutcome::FilterExhaustedAndReset {
             unused_count: unused,
@@ -1509,12 +1601,12 @@ async fn refill_queue_limited<T: PhotoTransport>(
                 unused_count: unused,
             });
         }
-        // Checked before any request: a spent budget costs no API call at all.
-        if downloads >= max_downloads {
-            return Ok(RefillOutcome::DailyLimitReached {
-                unused_count: unused,
-            });
-        }
+        // No pre-fetch budget gate here: a spent budget must not block a
+        // candidate that resolves from a kept copy inside
+        // `download_and_cache_photo` at zero download cost (the kept checks
+        // run BEFORE its budget gate). A candidate that does need a fresh
+        // fetch hits that inner gate and reports the limit; the attempts
+        // cap bounds the wasted fetches.
         if attempts >= MAX_REFILL_ATTEMPTS {
             // Case B: everything eligible was already shown.
             if history_dups > 0 && unused == 0 {

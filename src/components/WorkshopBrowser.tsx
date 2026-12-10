@@ -279,7 +279,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
           onChange={(days) => update({ days })} />
       </div>}
       <button className="button" aria-expanded={more} onClick={() => setMore(!more)}><SlidersHorizontal size={14} />Filters{query.tags.length > 0 ? ` (${query.tags.length})` : ''}</button>
-      {(query.tags.length > 0 || query.search) && <button className="button button-quiet" onClick={() => { setInput(''); update({ search: '', tags: [] }); }}>Clear</button>}
+      {(query.tags.length > 0 || query.search) && <button className="button button-quiet" onClick={() => { setInput(''); update({ search: '', tags: [] }); searchInputRef.current?.focus(); }}>Clear</button>}
     </div>
     {more && <div className="card workshop-more-filters">
       {selectFilter('Type', 'Type')}{selectFilter('Genre', 'Genre')}{selectFilter('Resolution', 'Resolution')}{selectFilter('Age Rating', 'Age rating')}
@@ -290,7 +290,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
     <div className="workshop-results-info" role="status">
       {loading ? 'Loading Steam Workshop…' : !error && data ? `${data.totalItems.toLocaleString()} wallpapers · Page ${data.page.toLocaleString()}` : ''}
     </div>
-    {error && <div className="workshop-error" role="alert"><span>{error}</span><button className="button" onClick={() => setRetry((n) => n + 1)}>Retry</button></div>}
+    {error && <div className="workshop-error" role="alert"><span>{error}</span><button className="button" onClick={() => { setRetry((n) => n + 1); searchInputRef.current?.focus(); }}>Retry</button></div>}
     {previewError && <div className="workshop-error" role="alert"><span>{previewError}</span>
       {/^(sign in to steam|steam login required)/i.test(previewError) && <button className="button" onClick={openAuth}>Sign in</button>}</div>}
     <div ref={gridRef} className="wallpaper-grid workshop-browse-grid" aria-busy={loading}

@@ -421,14 +421,14 @@ pub fn choose_and_migrate(
         if new_has_db {
             // Database already in place, rewrite still pending: move any leftover entries
             // and report the old folder again so the caller re-runs the idempotent rewrite.
-            // If the leftover move failed, stay on the *new* folder without the rewrite:
-            // the database commit point has already passed (the real DB is in the new
-            // folder), so returning the old folder would open it DB-less — the app would
-            // create a fresh empty database there and strand the real one in the new
-            // folder, and every launch would repeat the failure. On the new folder the
-            // stored paths stay untouched (pointing at the old folder, where the failed
-            // move rolled its leftovers back to), and the marker stays so the next launch
-            // retries the move and then the rewrite.
+            // If the leftover move failed, stay on the *new* folder but still
+            // report the old folder for the rewrite: the database commit point
+            // has already passed (the real DB is in the new folder), so
+            // returning the old folder as the *data dir* would open it
+            // DB-less. Running the rewrite against the new DB is safe and
+            // idempotent; its leftover check keeps the marker while the
+            // rolled-back leftovers remain, so the next launch retries the
+            // move and then the rewrite.
             return match move_contents(&marker_old, new_dir, db_name) {
                 Ok(()) => (new_dir.to_path_buf(), Some(marker_old)),
                 Err(err)
@@ -450,15 +450,22 @@ pub fn choose_and_migrate(
                     (new_dir.to_path_buf(), Some(marker_old))
                 }
                 Err(err) => {
+                    // Still report the old folder: the caller must run the
+                    // path rewrite against the (already moved) database on
+                    // this launch — skipping it stranded stored paths at the
+                    // old prefix until a later launch happened to retry the
+                    // move. The rewrite's leftover/coverage checks keep the
+                    // marker while the rolled-back leftovers remain, so the
+                    // move is still retried next launch.
                     tracing::warn!(
                         "moving leftover app data from {} to {} failed: {err}; using the \
-                         new folder (which holds the database) for this launch without \
-                         the path rewrite, the migration marker is kept so the move is \
-                         retried on the next launch",
+                         new folder (which holds the database) for this launch and \
+                         still running the path rewrite; the migration marker is kept \
+                         while leftovers remain so the move is retried on the next launch",
                         marker_old.display(),
                         new_dir.display()
                     );
-                    (new_dir.to_path_buf(), None)
+                    (new_dir.to_path_buf(), Some(marker_old))
                 }
             };
         }
@@ -467,7 +474,14 @@ pub fn choose_and_migrate(
         // clearing the marker, or clearing first would strand it there forever. A failed
         // move keeps the marker so a later launch retries (and a database created in the
         // new folder meanwhile routes through the rewrite branch above).
-        if marker_old.exists() {
+        // Presence via `symlink_metadata`: `exists()` also reports false for
+        // PermissionDenied etc., which here must read as *present* (keep the
+        // marker and retry) — only a clean NotFound means it is gone.
+        let marker_old_present = match std::fs::symlink_metadata(&marker_old) {
+            Ok(_) => true,
+            Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+        };
+        if marker_old_present {
             if let Err(err) = move_contents(&marker_old, new_dir, db_name) {
                 // Old folder deleted out from under the move: nothing remains
                 // to move, so clear the marker instead of retrying forever.
@@ -780,8 +794,8 @@ pub fn rewrite_moved_paths(
         // moves to the new root (same prefix rules), or exact-key lookups
         // under the new root miss a live-row override / owner token and the
         // sweep can delete a live folder (or resurrect a tombstone). When
-        // the new-root key already exists it wins (it is the current
-        // spelling) and the stale old-root key is dropped.
+        // the new-root key already exists the values merge by truthiness
+        // (see below) and the stale old-root key is dropped.
         for prefix in ["pending_delete_live_row:", "pending_delete_owner:"] {
             let keys: Vec<(String, String)> = {
                 let mut stmt = tx.prepare(
@@ -806,16 +820,62 @@ pub fn rewrite_moved_paths(
                     continue;
                 }
                 let new_key = format!("{prefix}{new_suffix}");
-                let new_key_exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)",
-                    params![new_key],
-                    |r| r.get(0),
-                )?;
-                if !new_key_exists {
-                    tx.execute(
-                        "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
-                        params![new_key, value_json],
-                    )?;
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT value_json FROM settings WHERE key = ?1",
+                        params![new_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match existing {
+                    None => {
+                        tx.execute(
+                            "INSERT INTO settings (key, value_json) VALUES (?1, ?2)",
+                            params![new_key, value_json],
+                        )?;
+                    }
+                    Some(existing_json) => {
+                        // Both spellings exist: merge truthiness instead of
+                        // dropping the old-spelling value outright. A `true`
+                        // live-row marker beats a false/empty existing value
+                        // (and vice versa the existing true stands); a
+                        // non-empty owner token beats an empty one.
+                        let merged: Option<String> = if prefix == "pending_delete_live_row:" {
+                            let old_true = serde_json::from_str::<serde_json::Value>(&value_json)
+                                .ok()
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            let new_true =
+                                serde_json::from_str::<serde_json::Value>(&existing_json)
+                                    .ok()
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                            (old_true || new_true)
+                                .then(|| serde_json::json!(old_true || new_true).to_string())
+                                .filter(|merged| merged != &existing_json)
+                        } else {
+                            let old_token = serde_json::from_str::<serde_json::Value>(&value_json)
+                                .ok()
+                                .and_then(|v| v.as_str().map(str::to_string))
+                                .unwrap_or_default();
+                            let new_token =
+                                serde_json::from_str::<serde_json::Value>(&existing_json)
+                                    .ok()
+                                    .and_then(|v| v.as_str().map(str::to_string))
+                                    .unwrap_or_default();
+                            if new_token.is_empty() && !old_token.is_empty() {
+                                Some(value_json.clone())
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(merged) = merged {
+                            tx.execute(
+                                "UPDATE settings SET value_json = ?1 WHERE key = ?2",
+                                params![merged, new_key],
+                            )?;
+                        }
+                    }
                 }
                 tx.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
                 changed += 1;
@@ -1116,10 +1176,14 @@ mod tests {
         write_marker(&new, &old).unwrap();
 
         let (dir, moved) = choose_and_migrate(&old, &new, "truongpaper.db");
-        // The launch must use the new folder (which holds the real database) without
-        // the path rewrite — returning old would create a fresh empty DB there.
+        // The launch must use the new folder (which holds the real database)
+        // while still reporting the old folder so the caller runs the path
+        // rewrite against the new DB — returning old as the data dir would
+        // create a fresh empty DB there, and returning None would strand
+        // stored paths at the old prefix. The rewrite's leftover check
+        // keeps the marker while the rolled-back leftovers remain.
         assert_eq!(dir, new);
-        assert_eq!(moved, None);
+        assert_eq!(moved.as_deref(), Some(old.as_path()));
         assert!(
             new.join("truongpaper.db").is_file(),
             "real database stays in new"

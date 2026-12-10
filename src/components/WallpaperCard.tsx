@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { AudioLines, Check, Info, Star } from 'lucide-react';
 import { Thumb } from './ui';
 
@@ -91,7 +91,8 @@ export interface WallpaperCardProps {
   tabIndex?: 0 | -1;
   onApply: (id: string) => void;
   onDetails?: (id: string) => void;
-  onFavorite?: (id: string, next: boolean) => void;
+  /** May return a promise: the star stays disabled while the write is in flight. */
+  onFavorite?: (id: string, next: boolean) => void | Promise<void>;
 }
 
 const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
@@ -123,6 +124,23 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
   // every run while applying would erase a click-away registered during the
   // flight before the settle gets to consume it.
   const prevApplyingRef = useRef(false);
+  // Favorite write in flight: the star is disabled until the parent's write
+  // settles (the store serializes toggles, but a second click mid-write
+  // would race the optimistic flip). Focus recovery mirrors Apply's.
+  const [favoritePending, setFavoritePending] = useState(false);
+  const favoritePendingRef = useRef(false);
+  const starRef = useRef<HTMLButtonElement>(null);
+  const starHadFocusRef = useRef(false);
+  const favoritePendingRenderRef = useRef(false);
+  favoritePendingRenderRef.current = favoritePending;
+  const prevFavoritePendingRef = useRef(false);
+  useEffect(() => {
+    const wasPending = prevFavoritePendingRef.current;
+    prevFavoritePendingRef.current = favoritePending;
+    if (!wasPending || favoritePending || !starHadFocusRef.current) return;
+    starHadFocusRef.current = false;
+    if (document.activeElement === document.body) starRef.current?.focus();
+  }, [favoritePending]);
   const modalOpenPresent = useAnyModalOpen();
   // Focus inside a modal (the Application trust prompt opened from Apply)
   // is modal-owned, not a user move away: recovery rights survive it and
@@ -158,6 +176,14 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
       }
     };
     const onPointerUp = () => { pointerAwayRef.current = false; };
+    // Wheel-away cancels focus recovery like pointer-away: scrolling outside
+    // the card during an apply is a deliberate move away, so the settle must
+    // not reclaim focus to the tile.
+    const onWheel = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && cardRef.current && !cardRef.current.contains(target) && !inModal(target)) clickAwayRef.current = true;
+    };
+    document.addEventListener('wheel', onWheel, true);
     document.addEventListener('focusin', onFocusIn);
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('mousedown', onPointerDown, true);
@@ -171,6 +197,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     window.addEventListener('mouseup', onPointerUp, true);
     window.addEventListener('blur', onPointerUp);
     return () => {
+      document.removeEventListener('wheel', onWheel, true);
       document.removeEventListener('focusin', onFocusIn);
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('mousedown', onPointerDown, true);
@@ -283,9 +310,25 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
           {thumb}{chips}
         </div>
         {favorite !== undefined && onFavorite && (
-          <button type="button" className={`wallpaper-star${favorite ? ' is-on' : ''}`} aria-pressed={favorite}
+          <button type="button" ref={starRef} className={`wallpaper-star${favorite ? ' is-on' : ''}`} aria-pressed={favorite}
             aria-label={favorite ? `Remove ${title} from favorites` : `Add ${title} to favorites`}
-            onClick={() => onFavorite(id, !favorite)}>
+            disabled={favoritePending} aria-busy={favoritePending || undefined}
+            onFocus={() => { starHadFocusRef.current = true; }}
+            onBlur={(event) => {
+              if (favoritePendingRenderRef.current) return;
+              if (!(event.relatedTarget instanceof Node && event.currentTarget.closest('.wallpaper-card')?.contains(event.relatedTarget))) starHadFocusRef.current = false;
+            }}
+            onClick={async () => {
+              if (favoritePendingRef.current) return;
+              favoritePendingRef.current = true;
+              setFavoritePending(true);
+              try { await onFavorite(id, !favorite); }
+              catch { /* the parent surfaces the failure */ }
+              finally {
+                favoritePendingRef.current = false;
+                setFavoritePending(false);
+              }
+            }}>
             <Star size={14} fill={favorite ? 'currentColor' : 'none'} />
           </button>
         )}

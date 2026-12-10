@@ -56,7 +56,7 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
   push: (toast) => {
     const id = nextId++;
     set((state) => {
-      const toasts = [...state.toasts, { ...toast, tone: toast.tone ?? 'info', id }];
+      const toasts = [...(state.toasts ?? []), { ...toast, tone: toast.tone ?? 'info', id }];
       // Evict the oldest plain toasts first, but never the toast just pushed: it is the
       // newest entry and evicting it would return a phantom id the caller cannot dismiss.
       // An Undo toast is skipped while any older plain toast is evictable; when every
@@ -72,7 +72,7 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
     });
     return id;
   },
-  dismiss: (id) => set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) })),
+  dismiss: (id) => set((state) => ({ toasts: (state.toasts ?? []).filter((t) => t.id !== id) })),
   ask: (request) => new Promise<boolean>((rawResolve) => {
     const id = nextId++;
     const entry: ConfirmRequest = {
@@ -114,7 +114,10 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
     settledConfirmIds.add(current.id);
     // Skip (and drop) any settled heads a reset left queued: they must never be promoted.
     const queue = (get().confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
-    set({ confirm: queue[0] ?? null, confirmQueue: queue.slice(1) });
+    // Resolve the answered promise BEFORE publishing the promotion: a subscriber
+    // throwing during `set` must not hang the caller (promise callbacks still run
+    // after this synchronous block, so the reset-detection subscription below —
+    // which sees the id already settled — cannot resolve this one `false` first).
     const rawResolver = rawConfirmResolvers.get(current);
     if (rawResolver) {
       rawResolver(ok);
@@ -125,6 +128,9 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
       settledConfirmIds.delete(current.id);
       current.resolve?.(ok);
     }
+    try {
+      set({ confirm: queue[0] ?? null, confirmQueue: queue.slice(1) });
+    } catch { /* the answered promise has already settled; zustand applied the state before notifying */ }
   },
 }));
 

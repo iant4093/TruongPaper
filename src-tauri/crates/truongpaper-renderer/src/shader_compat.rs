@@ -66,10 +66,130 @@ const PREAMBLE_NAMES: &[&str] = &[
 pub fn fixup_hlsl_source(body: &str) -> String {
     let uniforms: HashSet<String> = uniform_names(body);
     let widths = vector_widths(body);
-    let bools: HashSet<String> = re!(r"\bbool\s+(\w+)")
+    let mut bools: HashSet<String> = re!(r"\bbool\s+(\w+)")
         .captures_iter(body)
         .map(|c| c[1].to_string())
         .collect();
+    // Grouped continuators (`bool a, b = flag;`, `bool a,\n b;`) and grouped
+    // parameters (`float f(bool a, b)`): the regex above only sees the first
+    // declarator, so later names converted through the wrong family. Scan
+    // statement segments (whole body, joined like the `decl_types` scan
+    // below, so a declarator list split across lines reads as one) and
+    // parenthesised lists for every `bool` declarator.
+    {
+        let joined: String = body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clean_bool_name = |raw: &str| -> String {
+            raw.trim()
+                .split(['=', '[', '('])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(',')
+                .to_string()
+        };
+        for segment in joined.split([';', '{', '}']) {
+            let mut rest = strip_braceless_prefix(segment).trim();
+            loop {
+                let first = rest.split_whitespace().next().unwrap_or("");
+                if matches!(
+                    first,
+                    "const"
+                        | "highp"
+                        | "mediump"
+                        | "lowp"
+                        | "varying"
+                        | "uniform"
+                        | "attribute"
+                        | "in"
+                        | "out"
+                        | "inout"
+                ) && rest.len() > first.len()
+                {
+                    rest = rest[first.len()..].trim_start();
+                } else {
+                    break;
+                }
+            }
+            let Some((ty, declarators)) = rest.split_once(char::is_whitespace) else {
+                continue;
+            };
+            if ty != "bool" {
+                continue;
+            }
+            for declarator in split_top_level(declarators.trim()) {
+                let name = clean_bool_name(declarator);
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    bools.insert(name);
+                }
+            }
+        }
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'(' {
+                if let Some(close) = matching_close_paren(body, i) {
+                    let inner = &body[i + 1..close];
+                    let mut inherited_bool = false;
+                    for segment in split_top_level(inner) {
+                        for (clause_idx, clause) in segment.split(';').enumerate() {
+                            if clause_idx > 0 {
+                                inherited_bool = false;
+                            }
+                            let mut rest = clause.trim();
+                            loop {
+                                let first = rest.split_whitespace().next().unwrap_or("");
+                                if matches!(
+                                    first,
+                                    "const" | "in" | "out" | "inout" | "highp" | "mediump" | "lowp"
+                                ) && rest.len() > first.len()
+                                {
+                                    rest = rest[first.len()..].trim_start();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let mut toks = rest.split_whitespace();
+                            let Some(first) = toks.next() else {
+                                continue;
+                            };
+                            if first == "bool" {
+                                inherited_bool = true;
+                                if let Some(name_tok) = toks.next() {
+                                    let name = clean_bool_name(name_tok);
+                                    if !name.is_empty()
+                                        && name
+                                            .chars()
+                                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                    {
+                                        bools.insert(name);
+                                    }
+                                }
+                            } else if inherited_bool {
+                                let name = clean_bool_name(first);
+                                if !name.is_empty()
+                                    && !first.contains('(')
+                                    && name
+                                        .chars()
+                                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                                {
+                                    bools.insert(name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
     // Declared scalar-family types, for target-typed bool conversion
     // (`int x = flag;` needs `int(flag)`, not `float(flag)`).
     let conv_of_type = |ty: &str| -> &'static str {
@@ -399,10 +519,22 @@ pub fn fixup_hlsl_source(body: &str) -> String {
         // (only when the anchored one misses, to keep its preference). The
         // prefix is emitted on its own line below so a converted `#define`
         // never lands mid-line.
-        let const_parts: Option<(String, String, String, String, String)> = re!(
+        // Rescan per segment: a converted const emits prefix/decls/trailing
+        // as separate segments, and the trailing segment may itself carry
+        // another `const` (`const float a = u; const float b = v;`) that a
+        // single-shot pass on the line would leave unconverted. Segments are
+        // rescanned left-to-right with the brace depth each preceding
+        // segment opened (`void main() { const …; const …; }` keeps the
+        // second const local, not a global `#define`).
+        let mut const_segments: Vec<String> = vec![l.clone()];
+        let mut running_depth = depth;
+        let mut seg_idx = 0usize;
+        while seg_idx < const_segments.len() {
+            let segment_text = const_segments[seg_idx].clone();
+            let const_parts: Option<(String, String, String, String, String)> = re!(
             r"^(\s*)const\s+(\w+)\s+([^;]+?)\s*;([^\n]*)$"
         )
-        .captures(&l.clone())
+        .captures(&segment_text.clone())
         .map(|c| {
             (
                 String::new(),
@@ -419,7 +551,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // header's closing `)` or the `else`/`do` keyword ends it,
             // not a `;`/`{`/`}`.
             re!(r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b)(\s*))const\s+(\w+)\s+([^;]+?)\s*;([^\n]*)$")
-                .captures(&l.clone())
+                .captures(&segment_text.clone())
                 .map(|c| {
                     (
                         c[1].to_string(),
@@ -430,12 +562,20 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     )
                 })
         });
-        if let Some((prefix, indent, ty, declarators_src, trailing_src)) = const_parts {
-            // Effective depth at the `const`: a mid-line prefix may itself
-            // open a body (`void main() { const …`), making the declaration
-            // local even though the physical line started at depth 0.
-            let const_depth =
-                depth + prefix.matches('{').count() as i32 - prefix.matches('}').count() as i32;
+            let Some((prefix, indent, ty, declarators_src, trailing_src)) = const_parts else {
+                let seg_code = segment_text.split("//").next().unwrap_or("");
+                running_depth +=
+                    seg_code.matches('{').count() as i32 - seg_code.matches('}').count() as i32;
+                seg_idx += 1;
+                continue;
+            };
+            // Effective depth at the `const`: the running depth of the
+            // preceding segments on this line plus a mid-segment prefix may
+            // itself open a body (`void main() { const …`), making the
+            // declaration local even though the physical line started at
+            // depth 0.
+            let const_depth = running_depth + prefix.matches('{').count() as i32
+                - prefix.matches('}').count() as i32;
             // Grouped declarators (`const float a = u_x, b = 2.0;`) are split per
             // declarator: capturing the whole rest as one RHS turned `b`'s
             // initializer into part of `a`'s macro and dropped `b` entirely.
@@ -496,25 +636,34 @@ pub fn fixup_hlsl_source(body: &str) -> String {
                     None => kept.push(declarator.to_string()),
                 }
             }
-            if !ordered.is_empty() {
-                if !kept.is_empty() {
-                    ordered.push(format!("{indent}const {ty} {};", kept.join(", ")));
-                }
-                // Prefix (mid-line case) and trailing text each get their own
-                // segment; the per-segment passes below then see every piece
-                // even when the first segment is a `#define`.
-                let mut segments: Vec<String> = Vec::new();
-                if !prefix.trim().is_empty() {
-                    segments.push(prefix.trim_end().to_string());
-                }
-                segments.extend(ordered);
-                let trailing = trailing_src.trim();
-                if !trailing.is_empty() {
-                    segments.push(trailing.to_string());
-                }
-                l = segments.join("\n");
+            if ordered.is_empty() {
+                let seg_code = segment_text.split("//").next().unwrap_or("");
+                running_depth +=
+                    seg_code.matches('{').count() as i32 - seg_code.matches('}').count() as i32;
+                seg_idx += 1;
+                continue;
             }
+            if !kept.is_empty() {
+                ordered.push(format!("{indent}const {ty} {};", kept.join(", ")));
+            }
+            // Prefix (mid-line case) and trailing text each get their own
+            // segment; the per-segment passes below then see every piece
+            // even when the first segment is a `#define`. The replacement is
+            // rescanned in place (no advance): the trailing piece may carry
+            // another `const` declaration, and the preceding pieces re-walk
+            // only to accumulate their brace depth into `running_depth`.
+            let mut replacement: Vec<String> = Vec::new();
+            if !prefix.trim().is_empty() {
+                replacement.push(prefix.trim_end().to_string());
+            }
+            replacement.extend(ordered);
+            let trailing = trailing_src.trim();
+            if !trailing.is_empty() {
+                replacement.push(trailing.to_string());
+            }
+            const_segments.splice(seg_idx..=seg_idx, replacement);
         }
+        l = const_segments.join("\n");
         // The `const`reewrite above joins its pieces with newlines; the
         // anchored passes below (`^…` regexes, the `#` gate) would only see
         // the first segment and skip trailing text after a converted
@@ -610,7 +759,7 @@ pub fn fixup_hlsl_source(body: &str) -> String {
             // comparison subexpression is wrapped: wrapping the whole RHS turns a vec2
             // ternary/arithmetic RHS into `float(vec2)`, which collapses the value.
             if re!(r"<|>|==|!=|&&|\|\||\?").is_match(&c[4]) {
-                let wrapped = wrap_compound_rhs(&c[4], &bools);
+                let wrapped = wrap_compound_rhs(&c[4], &bools, "float");
                 if wrapped != c[4].trim() {
                     l = format!("{}{} {} {};", &c[1], &c[2], &c[3], wrapped);
                     if !c[5].trim().is_empty() {
@@ -744,8 +893,17 @@ fn vector_widths(body: &str) -> HashMap<String, usize> {
     // declarations. Scan statement segments (split at `;`/`{`/`}`) the same
     // way, recording every declarator; a `(` before any `=`/`[` marks a
     // function declarator/header segment, not a variable.
-    for line in body.lines() {
-        let code = line.split("//").next().unwrap_or(line);
+    // Whole-body scan (joined, like the `decl_types` scan in
+    // `fixup_hlsl_source`): a grouped declaration split across lines
+    // (`vec2 a,\n b = …;`) is one declarator list — per-line scanning
+    // recorded `a` and silently dropped `b`.
+    let joined_body: String = body
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for line in [&joined_body] {
+        let code = line.as_str();
         for segment in code.split([';', '{', '}']) {
             let mut rest = segment.trim();
             loop {
@@ -994,6 +1152,56 @@ fn uniform_names(body: &str) -> HashSet<String> {
             }
         }
     }
+    // Multiple declarations per line (`uniform float a; uniform float b;`,
+    // `void main() { uniform … }` is not legal but a mid-line second
+    // declaration after another statement is): the per-line scan above only
+    // sees a `uniform` at the trimmed line start, so a const initializer
+    // referencing the second name read as constant. Scan statement segments
+    // over the joined body too.
+    let joined: String = body
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for segment in joined.split([';', '{', '}']) {
+        let mut rest = strip_braceless_prefix(segment).trim();
+        loop {
+            let first = rest.split_whitespace().next().unwrap_or("");
+            if matches!(first, "highp" | "mediump" | "lowp") && rest.len() > first.len() {
+                rest = rest[first.len()..].trim_start();
+            } else {
+                break;
+            }
+        }
+        let Some(after) = rest
+            .strip_prefix("uniform")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        else {
+            continue;
+        };
+        let mut after = after.trim_start();
+        loop {
+            let first = after.split_whitespace().next().unwrap_or("");
+            if matches!(first, "highp" | "mediump" | "lowp") && after.len() > first.len() {
+                after = after[first.len()..].trim_start();
+            } else {
+                break;
+            }
+        }
+        let Some((_, declarators)) = after.split_once(char::is_whitespace) else {
+            continue;
+        };
+        for declarator in split_top_level(declarators) {
+            let name = declarator.split(['=', '[']).next().unwrap_or("").trim();
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
     names
 }
 
@@ -1009,9 +1217,11 @@ fn bool_rvalue_conversion(
     bools: &HashSet<String>,
     decl_types: &HashMap<String, &'static str>,
 ) -> String {
-    if bools.is_empty() {
-        return line.to_string();
-    }
+    // Runs even with zero declared bool variables: a comparison/logical
+    // rvalue needs conversion on its own (`float x = a > b;` ->
+    // `float x = float(a > b);`, `int x = a > b;` -> `int(a > b)`), and
+    // `wrap_compound_rhs` keys only off the comparison operators. The
+    // bare-bool-operand parts simply find nothing without `bools`.
     let (code, comment) = match line.split_once("//") {
         Some((a, b)) => (a, format!("//{b}")),
         None => (line, String::new()),
@@ -1227,7 +1437,7 @@ fn convert_bool_rvalue(rhs: &str, bools: &HashSet<String>, conv: &str) -> String
     }
     let mut out = trimmed.to_string();
     if re!(r"<|>|==|!=|&&|\|\||\?").is_match(&out) {
-        out = wrap_compound_rhs(&out, bools);
+        out = wrap_compound_rhs(&out, bools, conv);
     }
     wrap_bare_bool_operands(&out, bools, conv)
 }
@@ -1974,7 +2184,11 @@ fn negate_non_bool(
                 }
             }
             let direct = |from: usize| direct_or_ternary_branch(&stmt_prefix[from..]);
-            let trimmed = stmt_prefix.trim();
+            // Brace-less headers (`else return !h`, `if (c) return !h`) must
+            // not masquerade as the statement's first token: strip them
+            // before the return-typed check below, exactly like the
+            // declaration-target check above.
+            let trimmed = strip_braceless_prefix(stmt_prefix.trim());
             if let Some(eq) = eq_at.filter(|&eq| direct(eq + 1)) {
                 let lhs = stmt_prefix[..eq].trim();
                 // Brace-less headers (`if (c) int x = !h`, `else uint y =
@@ -2338,7 +2552,7 @@ fn convert_vector_statement(line: &str, widths: &HashMap<String, usize>) -> Stri
         }
     }
     let int_float = re!(
-        r"^((?:.*?[;{}])?\s*)int(\s+\w+\s*=\s*(?:step|smoothstep|sign|saturate|lerp|mix)\s*\(.*)$"
+        r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b)?\s*)int(\s+\w+\s*=\s*(?:step|smoothstep|sign|saturate|lerp|mix)\s*\(.*)$"
     );
     if let Some(c) = int_float.captures(line) {
         return match c[2].find(';') {
@@ -2355,13 +2569,17 @@ fn convert_vector_statement(line: &str, widths: &HashMap<String, usize>) -> Stri
     // width 1 exactly like `.x` assignments do (`float x = color;` ->
     // `float x = color.x;`); the old pattern required a digit, so scalar
     // declarations were never truncated.
+    // Generic patterns carry the same `)`/`else`/`do` prefixes as the
+    // sampled patterns above: a brace-less substatement (`else vec2 a = …`,
+    // `if (c) x = wideVec;`, `for (…) vec4 d = …`) must not read its header
+    // as the statement start and skip the conversion.
     let decl = re!(
-        r"^((?:.*?[;{}])?\s*)((?:const\s+)?)(vec[234]|float[234]?|ivec[234]|uvec[234]|int|uint)\s+(.+?)\s*;(.*)$"
+        r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b)?\s*)((?:const\s+)?)(vec[234]|float[234]?|ivec[234]|uvec[234]|int|uint)\s+(.+?)\s*;(.*)$"
     );
     // LHS may be bare, indexed (`arr[i] = ...`, width from the array's declaration) or
     // carry a 1–4 component swizzle (`da.x = ...` truncates to a scalar).
     let assign = re!(
-        r"^((?:.*?[;{}])?\s*)(\w+)(\[[^\]]*\])?(\.[xyzwrgba]{1,4})?\s*(=|\+=|-=|\*=|/=)\s*([^=].*?)\s*;(.*)$"
+        r"^((?:.*?[;{})]|\s*.*?\b(?:else|do)\b)?\s*)(\w+)(\[[^\]]*\])?(\.[xyzwrgba]{1,4})?\s*(=|\+=|-=|\*=|/=)\s*([^=].*?)\s*;(.*)$"
     );
     if let Some(c) = decl.captures(line) {
         if !c[4].contains('=') {
@@ -2788,7 +3006,7 @@ fn matching_close_paren(s: &str, open: usize) -> Option<usize> {
 /// grouping parens under an arithmetic root wrap in place (`float(a < b) * vec` stays
 /// a vec) — except grouping parens that are themselves a condition (followed by `?`,
 /// or an `if(`/`while(` header), which must stay bool.
-fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>) -> String {
+fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>, conv: &str) -> String {
     let rhs = rhs.trim();
     if rhs.is_empty() {
         return rhs.to_string();
@@ -2909,7 +3127,9 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>) -> String {
             let else_branch = &rhs[c + 1..];
             let (then_bool, else_bool) = (branch_is_bool(then_branch), branch_is_bool(else_branch));
             if then_bool && else_bool {
-                return format!("float({rhs})");
+                // The whole ternary is the rvalue: convert in the target
+                // family (`int(c ? a < b : d < e)` for an int target).
+                return format!("{conv}({rhs})");
             }
             if then_bool || else_bool {
                 // Mismatched branches: wrapping the whole ternary (`float(c ?
@@ -2924,21 +3144,32 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>) -> String {
                         branch.to_string()
                     }
                 };
-                return format!(
+                let ternary = format!(
                     "{} ? {} : {}",
                     rhs[..q].trim_end(),
                     wrap_branch(then_branch, then_bool),
                     wrap_branch(else_branch, else_bool)
                 );
+                // Branches unify through float above; an int/uint target
+                // then takes the whole (now numeric) ternary through its
+                // own constructor instead of storing a float.
+                return if conv == "float" {
+                    ternary
+                } else {
+                    format!("{conv}({ternary})")
+                };
             }
         }
         return rhs.to_string();
     }
     if has_top_level_comparison(rhs) {
-        if rhs.starts_with("float(") && call_spans_whole_expression(rhs) {
+        // Whole-rvalue conversion in the target family: an int/uint target
+        // takes `int(a > b)`/`uint(a > b)` (a `float(...)` store there is
+        // rejected by naga).
+        if rhs.starts_with(&format!("{conv}(")) && call_spans_whole_expression(rhs) {
             return rhs.to_string();
         }
-        return format!("float({rhs})");
+        return format!("{conv}({rhs})");
     }
     // A whole-RHS `float(…)` whose inner ternary branches mismatch
     // (`float(c ? a < b : 0.0)`): the outer conversion does not rescue the
@@ -2946,7 +3177,7 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>) -> String {
     // bool branch individually (recursion), and let the result stand.
     if rhs.starts_with("float(") && call_spans_whole_expression(rhs) {
         let inner = rhs[6..rhs.len() - 1].trim();
-        let processed = wrap_compound_rhs(inner, bools);
+        let processed = wrap_compound_rhs(inner, bools, conv);
         if processed != inner {
             return processed;
         }
@@ -3002,7 +3233,7 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>) -> String {
                         // the group whole, which left the bool branch to fail
                         // branch unification. A vector ternary recurses to
                         // itself unchanged and stays untouched.
-                        let processed = wrap_compound_rhs(inner, bools);
+                        let processed = wrap_compound_rhs(inner, bools, conv);
                         let processed = processed.trim();
                         if processed != inner.trim() {
                             // A `!` directly before the group negates the
@@ -3024,14 +3255,14 @@ fn wrap_compound_rhs(rhs: &str, bools: &HashSet<String>) -> String {
                                 }
                             }
                             if negs > 0
-                                && processed.starts_with("float(")
+                                && processed.starts_with(&format!("{conv}("))
                                 && call_spans_whole_expression(processed)
                             {
                                 for _ in 0..run {
                                     out.pop();
                                 }
-                                let ternary = processed[6..processed.len() - 1].trim();
-                                out.push_str(&format!("float({}({}))", "!".repeat(negs), ternary));
+                                let ternary = processed[conv.len() + 1..processed.len() - 1].trim();
+                                out.push_str(&format!("{conv}({}({}))", "!".repeat(negs), ternary));
                             } else {
                                 out.push_str(&format!("({processed})"));
                             }
@@ -3879,5 +4110,68 @@ mod tests {
         assert!(out.contains("obj.main"), "{out}");
         assert!(out.contains("length(tp_main_var)"), "{out}");
         assert!(out.contains("void main()"), "{out}");
+    }
+
+    #[test]
+    fn round12_grouped_bools_zero_bool_and_int_targets() {
+        // Grouped bool continuators are known bools (whole-body scan).
+        let out = fixup_hlsl_source("bool a, b;\nfloat x = b * 2.0;\n");
+        assert!(out.contains("float(b)"), "{out}");
+        let out = fixup_hlsl_source("bool a,\n b;\nfloat x = b * 2.0;\n");
+        assert!(out.contains("float(b)"), "{out}");
+        // Zero declared bool variables: comparison rvalues still convert,
+        // in the target family.
+        let out = fixup_hlsl_source("float x = a > b;\n");
+        assert!(out.contains("float x = float(a > b);"), "{out}");
+        let out = fixup_hlsl_source("int x = a > b;\n");
+        assert!(out.contains("int x = int(a > b);"), "{out}");
+        let out = fixup_hlsl_source("uint x = a > b;\n");
+        assert!(out.contains("uint x = uint(a > b);"), "{out}");
+        // Brace-less return negation is return-typed.
+        let out = fixup_hlsl_source("float f() { if (c) return !h; }\n");
+        assert!(out.contains("return float(!bool(h))"), "{out}");
+        let out = fixup_hlsl_source("float f() { else return !h; }\n");
+        assert!(out.contains("return float(!bool(h))"), "{out}");
+    }
+
+    #[test]
+    fn round12_const_rescan_vector_prefixes_and_whole_body_scans() {
+        // Multiple consts on one line: the trailing const rescans and
+        // converts (global -> #define, in place).
+        let out =
+            fixup_hlsl_source("uniform float u;\nconst float a = u;\nconst float b = u * 2.0;\n");
+        assert!(out.contains("#define a (u)"), "{out}");
+        assert!(out.contains("#define b (u * 2.0)"), "{out}");
+        let out =
+            fixup_hlsl_source("uniform float u;\nconst float a = u; const float b = u * 2.0;\n");
+        assert!(out.contains("#define a (u)"), "{out}");
+        assert!(out.contains("#define b (u * 2.0)"), "{out}");
+        // Local multi-const line stays local (depth from the opening brace
+        // on the same line carries to the trailing const).
+        let out = fixup_hlsl_source(
+            "uniform float u;\nvoid main() { const float a = u; const float b = u * 2.0; }\n",
+        );
+        assert!(out.contains("float a = u;"), "{out}");
+        assert!(out.contains("float b = u * 2.0;"), "{out}");
+        assert!(!out.contains("#define b"), "{out}");
+        // Generic vector-statement conversions after `)`/`else` prefixes.
+        let out = fixup_hlsl_source("vec4 w;\nvoid main() { if (c) vec2 d = w; }\n");
+        assert!(
+            out.contains("vec2 d = w.xy;") || out.contains("vec2 d = w.x"),
+            "{out}"
+        );
+        let out = fixup_hlsl_source("vec4 w;\nvec2 d;\nvoid main() { if (c) d = w; }\n");
+        assert!(out.contains("d = w.xy;"), "{out}");
+        // vector_widths whole-body: a declarator split across lines records.
+        let widths = vector_widths("vec2 a,\n b;\n");
+        assert_eq!(widths.get("a"), Some(&2));
+        assert_eq!(widths.get("b"), Some(&2));
+        // uniform_names sees a second declaration on the same line.
+        let names = uniform_names("uniform float a; uniform float b;\n");
+        assert!(names.contains("a") && names.contains("b"), "{names:?}");
+        // ...so a const depending on the second uniform is non-constant and
+        // becomes a macro rather than staying a broken const.
+        let out = fixup_hlsl_source("uniform float a; uniform float b;\nconst float k = b;\n");
+        assert!(out.contains("#define k (b)"), "{out}");
     }
 }

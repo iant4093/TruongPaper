@@ -257,10 +257,13 @@ mod platform {
             WM_POWERBROADCAST if wparam.0 as u32 == PBT_POWERSETTINGCHANGE && lparam.0 != 0 => {
                 let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
                 if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
-                    // Data[0]: 0 = Display Off, 1 = Display On, 2 = Display Dimmed
+                    // Data[0]: 0 = Display Off, 1 = Display On, 2 = Display Dimmed.
+                    // Dimmed is still on (the display is visible, just dimmed):
+                    // treating it as neither left a dimmed-then-on sequence
+                    // stuck in whichever state preceded it.
                     match setting.Data[0] {
                         0 => emit("pause", "display"),
-                        1 => emit("resume", "display"),
+                        1 | 2 => emit("resume", "display"),
                         _ => {}
                     }
                 }
@@ -341,11 +344,71 @@ mod platform {
         fn CloseDesktop(h_desktop: *mut c_void) -> i32;
     }
 
+    /// Seeds the locked flag from `WTSSessionInfoEx` SessionFlags (the
+    /// direct signal: `WTS_SESSIONSTATE_LOCK` = 0 locked,
+    /// `WTS_SESSIONSTATE_UNLOCK` = 1 unlocked), no desktop-open needed.
+    /// Returns `true` when a flag was read and recorded; any failure leaves
+    /// the caller to fall back to the input-desktop name check below.
+    fn seed_locked_via_session_info() -> bool {
+        use windows::Win32::System::RemoteDesktop::{WTSSessionInfoEx, WTSINFOEXW};
+        // SAFETY: plain WTS query; the returned buffer is freed with
+        // `WTSFreeMemory`. Level must be 1 for `WTSInfoExLevel1` to be valid.
+        unsafe {
+            let mut session_id: u32 = 0;
+            if ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id).is_err() {
+                return false;
+            }
+            let mut buffer = PWSTR::null();
+            let mut bytes: u32 = 0;
+            if WTSQuerySessionInformationW(
+                None,
+                session_id,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut bytes,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let decided =
+                if bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && !buffer.is_null() {
+                    let info = &*(buffer.0 as *const WTSINFOEXW);
+                    if info.Level == 1 {
+                        // SAFETY: Level 1 read into the buffer by the query above;
+                        // `WTSInfoExLevel1` is the union's only member.
+                        match info.Data.WTSInfoExLevel1.SessionFlags {
+                            0 => {
+                                record("pause", "lock");
+                                true
+                            }
+                            1 => {
+                                record("resume", "lock");
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+            if !buffer.is_null() {
+                WTSFreeMemory(buffer.0 as *mut c_void);
+            }
+            decided
+        }
+    }
+
     /// Seeds the locked flag from this session's input desktop name. Any failure (no
     /// desktop, unexpected name) leaves the flag untouched: the running watcher still
     /// receives the next lock/unlock transition as a WTS event. Routed through `record`
     /// like the other reseeds.
     fn seed_locked_state() {
+        if seed_locked_via_session_info() {
+            return;
+        }
         const UOI_NAME: i32 = 2;
         const DESKTOP_READOBJECTS: u32 = 0x0001;
         const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
@@ -600,8 +663,20 @@ mod platform {
                 seed_console_state();
                 seed_locked_state();
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                // GetMessageW returns -1 on error (BOOL as_bool() reads -1 as
+                // true, which would dispatch garbage forever): loop only on
+                // > 0, 0 is WM_QUIT, -1 is a fatal error worth logging.
+                let result = GetMessageW(&mut msg, None, 0, 0);
+                let mut result = result;
+                while result.0 > 0 {
                     let _ = DispatchMessageW(&msg);
+                    result = GetMessageW(&mut msg, None, 0, 0);
+                }
+                if result.0 < 0 {
+                    tracing::warn!(
+                        "power watcher message loop error: {}",
+                        std::io::Error::last_os_error()
+                    );
                 }
             }
         });

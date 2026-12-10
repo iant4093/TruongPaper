@@ -45,6 +45,12 @@ const MAX_IMPORT_PRESETS_TOTAL: usize = 10_000;
 const MAX_IMPORT_SOURCES: usize = 256;
 const MAX_IMPORT_ALBUMS: usize = 10_000;
 const MAX_IMPORT_FAVORITES: usize = 10_000;
+/// Import caps for per-wallpaper property maps: wallpapers whose properties
+/// are stored, properties kept per wallpaper (and per preset), and the
+/// serialized blob size actually written.
+const MAX_IMPORT_WALLPAPER_PROPERTIES: usize = 10_000;
+const MAX_IMPORT_PROPERTIES_PER_WALLPAPER: usize = 1_000;
+const MAX_IMPORT_PROPERTY_BLOB_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -302,56 +308,112 @@ pub fn apply_backup(
     }
     {
         // Dedupe + cap: a crafted backup repeating one id 100k times must not turn into
-        // 100k DB writes (and a summary count of 100k favorites).
+        // 100k DB writes (and a summary count of 100k favorites). The cap counts
+        // only ids that exist in the destination (distinct, trimmed): counting
+        // every distinct id would let 10k nonexistent ids at the head of the
+        // list crowd out every real favorite behind them. Iteration stays
+        // bounded by the import file-size cap, like the photo-favorites pass.
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut favorites_truncated = false;
         for raw_id in &backup.favorites {
             // Trim at lookup: an untrimmed id would never match a library row.
             let id = raw_id.trim();
             if id.is_empty() || !seen.insert(id.to_string()) {
                 continue;
             }
-            if seen.len() > MAX_IMPORT_FAVORITES {
-                tracing::warn!(
-                    "backup import: favorites exceed the {MAX_IMPORT_FAVORITES} cap; importing the first {MAX_IMPORT_FAVORITES}"
-                );
+            if !existing.contains(id) {
+                continue;
+            }
+            if summary.favorites >= MAX_IMPORT_FAVORITES {
+                favorites_truncated = true;
                 break;
             }
-            if existing.contains(id) {
-                db::set_wallpaper_favorite(conn, id, true)?;
-                summary.favorites += 1;
-            }
+            db::set_wallpaper_favorite(conn, id, true)?;
+            summary.favorites += 1;
+        }
+        if favorites_truncated {
+            tracing::warn!(
+                "backup import: favorites exceed the {MAX_IMPORT_FAVORITES} cap; importing the first {MAX_IMPORT_FAVORITES}"
+            );
         }
     }
     let mut touched = BTreeSet::new();
+    // Property caps + batched warnings: a crafted backup could otherwise
+    // carry ~100k property entries (or one giant map) and turn the import
+    // into a per-entry warn storm + unbounded blob writes under the DB
+    // lock. Only wallpapers actually stored count toward the entry cap;
+    // invalid/excess/oversized drops are tallied and warned once each.
+    let mut stored_property_wallpapers = 0usize;
+    let mut dropped_invalid_properties = 0usize;
+    let mut dropped_excess_properties = 0usize;
+    let mut oversized_property_blobs = 0usize;
+    let mut property_cap_reached = false;
     for (raw_id, props) in &backup.wallpaper_properties {
         // Trimmed at lookup/storage: an untrimmed map key would never match a library row.
         let id = raw_id.trim();
-        if existing.contains(id) {
-            // Same scalar validation as the live property command: non-scalar values and
-            // oversized keys from a crafted backup are dropped per entry.
-            let clean: Map<String, Value> = props
-                .iter()
-                .filter(|(key, value)| {
-                    let ok = crate::models::validate_property_update(key, value).is_ok();
-                    if !ok {
-                        tracing::warn!("backup import: dropping invalid property {key} for {id}");
-                    }
-                    ok
-                })
-                // Store trimmed keys: an untrimmed key would never match a live property.
-                .map(|(k, v)| (k.trim().to_string(), v.clone()))
-                .collect();
-            if clean.is_empty() {
+        if !existing.contains(id) {
+            continue;
+        }
+        if stored_property_wallpapers >= MAX_IMPORT_WALLPAPER_PROPERTIES {
+            property_cap_reached = true;
+            break;
+        }
+        // Same scalar validation as the live property command: non-scalar values and
+        // oversized keys from a crafted backup are dropped per entry (counted
+        // here, warned once after the loop — never per entry under this lock).
+        let mut clean: Map<String, Value> = Map::new();
+        for (key, value) in props {
+            if crate::models::validate_property_update(key, value).is_err() {
+                dropped_invalid_properties += 1;
                 continue;
             }
-            conn.execute(
-                "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2
-                 WHERE wallpaper_id = ?3",
-                params![serde_json::to_string(&clean).map_err(s)?, now_ms(), id],
-            )
-            .map_err(s)?;
-            touched.insert(id.to_string());
+            // Store trimmed keys: an untrimmed key would never match a live property.
+            let key = key.trim().to_string();
+            if !clean.contains_key(&key) && clean.len() >= MAX_IMPORT_PROPERTIES_PER_WALLPAPER {
+                dropped_excess_properties += 1;
+                continue;
+            }
+            clean.insert(key, value.clone());
         }
+        if clean.is_empty() {
+            continue;
+        }
+        let blob = serde_json::to_string(&clean).map_err(s)?;
+        if blob.len() > MAX_IMPORT_PROPERTY_BLOB_BYTES {
+            oversized_property_blobs += 1;
+            continue;
+        }
+        conn.execute(
+            "UPDATE wallpaper_configs SET user_properties_json = ?1, updated_at = ?2
+             WHERE wallpaper_id = ?3",
+            params![blob, now_ms(), id],
+        )
+        .map_err(s)?;
+        touched.insert(id.to_string());
+        stored_property_wallpapers += 1;
+    }
+    if dropped_invalid_properties > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_invalid_properties} invalid wallpaper properties"
+        );
+    }
+    if dropped_excess_properties > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_excess_properties} wallpaper properties over \
+             the {MAX_IMPORT_PROPERTIES_PER_WALLPAPER}-per-wallpaper cap"
+        );
+    }
+    if oversized_property_blobs > 0 {
+        tracing::warn!(
+            "backup import: skipped {oversized_property_blobs} wallpaper property sets over \
+             the {MAX_IMPORT_PROPERTY_BLOB_BYTES}-byte blob cap"
+        );
+    }
+    if property_cap_reached {
+        tracing::warn!(
+            "backup import: wallpaper properties exceed the {MAX_IMPORT_WALLPAPER_PROPERTIES} \
+             cap; importing the first {MAX_IMPORT_WALLPAPER_PROPERTIES}"
+        );
     }
     for (raw_id, adj) in &backup.wallpaper_adjustments {
         let id = raw_id.trim();
@@ -361,28 +423,56 @@ pub fn apply_backup(
         }
     }
     let mut presets_total = 0usize;
-    for (raw_id, presets) in &backup.wallpaper_presets {
+    // Preset caps count *valid distinct* presets only: invalid head entries
+    // and duplicates (`INSERT OR IGNORE` no-ops) must not consume the
+    // per-wallpaper or total slots ahead of real presets behind them.
+    // Over-cap drops are tallied and warned once, after the loop.
+    let mut preset_per_wallpaper_dropped = 0usize;
+    let mut preset_total_cap_reached = false;
+    let mut dropped_invalid_preset_properties = 0usize;
+    let mut dropped_excess_preset_properties = 0usize;
+    let mut oversized_preset_blobs = 0usize;
+    'preset_wallpapers: for (raw_id, presets) in &backup.wallpaper_presets {
         let id = raw_id.trim();
         if !existing.contains(id) {
             continue;
         }
-        for p in presets.iter().take(MAX_IMPORT_PRESETS_PER_WALLPAPER) {
+        let mut inserted_for_wallpaper = 0usize;
+        for p in presets {
             if presets_total >= MAX_IMPORT_PRESETS_TOTAL {
-                tracing::warn!("backup import: preset cap reached; skipping the rest");
-                break;
+                preset_total_cap_reached = true;
+                break 'preset_wallpapers;
+            }
+            if inserted_for_wallpaper >= MAX_IMPORT_PRESETS_PER_WALLPAPER {
+                preset_per_wallpaper_dropped += 1;
+                continue;
             }
             let name = p.name.trim();
             let preset_id = p.preset_id.trim();
             if name.is_empty() || name.chars().count() > 128 || preset_id.is_empty() {
                 continue;
             }
-            let clean_props: Map<String, Value> = p
-                .properties
-                .iter()
-                .filter(|(key, value)| crate::models::validate_property_update(key, value).is_ok())
+            let mut clean_props: Map<String, Value> = Map::new();
+            for (key, value) in &p.properties {
+                if crate::models::validate_property_update(key, value).is_err() {
+                    dropped_invalid_preset_properties += 1;
+                    continue;
+                }
                 // Store trimmed keys, as in the live property update above.
-                .map(|(k, v)| (k.trim().to_string(), v.clone()))
-                .collect();
+                let key = key.trim().to_string();
+                if !clean_props.contains_key(&key)
+                    && clean_props.len() >= MAX_IMPORT_PROPERTIES_PER_WALLPAPER
+                {
+                    dropped_excess_preset_properties += 1;
+                    continue;
+                }
+                clean_props.insert(key, value.clone());
+            }
+            let props_blob = serde_json::to_string(&clean_props).map_err(s)?;
+            if props_blob.len() > MAX_IMPORT_PROPERTY_BLOB_BYTES {
+                oversized_preset_blobs += 1;
+                continue;
+            }
             let inserted = conn
                 .execute(
                     "INSERT OR IGNORE INTO wallpaper_presets
@@ -393,7 +483,7 @@ pub fn apply_backup(
                         preset_id,
                         id,
                         name,
-                        serde_json::to_string(&clean_props).map_err(s)?,
+                        props_blob,
                         serde_json::to_string(&p.adjustments.sanitized()).map_err(s)?,
                         now_ms(),
                     ],
@@ -403,9 +493,38 @@ pub fn apply_backup(
             // `INSERT OR IGNORE` over an existing preset_id changes nothing.
             if inserted > 0 {
                 presets_total += 1;
+                inserted_for_wallpaper += 1;
                 touched.insert(id.to_string());
             }
         }
+    }
+    if preset_total_cap_reached {
+        tracing::warn!(
+            "backup import: preset cap of {MAX_IMPORT_PRESETS_TOTAL} reached; skipping the rest"
+        );
+    }
+    if preset_per_wallpaper_dropped > 0 {
+        tracing::warn!(
+            "backup import: dropped {preset_per_wallpaper_dropped} presets over the \
+             {MAX_IMPORT_PRESETS_PER_WALLPAPER}-per-wallpaper cap"
+        );
+    }
+    if dropped_invalid_preset_properties > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_invalid_preset_properties} invalid preset properties"
+        );
+    }
+    if dropped_excess_preset_properties > 0 {
+        tracing::warn!(
+            "backup import: dropped {dropped_excess_preset_properties} preset properties over \
+             the {MAX_IMPORT_PROPERTIES_PER_WALLPAPER}-per-preset cap"
+        );
+    }
+    if oversized_preset_blobs > 0 {
+        tracing::warn!(
+            "backup import: skipped {oversized_preset_blobs} presets over the \
+             {MAX_IMPORT_PROPERTY_BLOB_BYTES}-byte property blob cap"
+        );
     }
     summary.wallpapers = touched.len();
 
@@ -504,15 +623,25 @@ pub fn apply_backup(
     // whitespace or overlong ids.
     let mut seen_favorites: BTreeSet<String> = BTreeSet::new();
     let mut favorite_ids: Vec<String> = Vec::new();
+    let mut photo_favorites_truncated = false;
     for raw_id in &backup.photo_favorites {
         let id = raw_id.trim();
         if id.is_empty() || id.len() > 256 || !seen_favorites.insert(id.to_string()) {
             continue;
         }
-        favorite_ids.push(id.to_string());
+        // Parity with the wallpaper-favorites cap above: count distinct
+        // valid ids (duplicates/whitespace/overlong never consume a slot),
+        // and warn once when a further valid id is truncated away.
         if favorite_ids.len() >= 10_000 {
+            photo_favorites_truncated = true;
             break;
         }
+        favorite_ids.push(id.to_string());
+    }
+    if photo_favorites_truncated {
+        tracing::warn!(
+            "backup import: photo favorites exceed the 10000 cap; importing the first 10000"
+        );
     }
     restore_photo_favorites(conn, &favorite_ids)?;
     if let Some(filter) = &backup.photo_filter {
@@ -1328,5 +1457,63 @@ mod tests {
             "the inserted preset touches its wallpaper"
         );
         assert_eq!(list_presets(&dst, "workshop:1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn favorites_cap_counts_only_ids_existing_in_the_destination() {
+        let dst = test_db();
+        add_wallpaper(&dst, "workshop:1", Some("1"));
+        add_wallpaper(&dst, "workshop:2", Some("2"));
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        // More nonexistent ids than the cap, ahead of the real ones: they
+        // must not consume cap slots.
+        b.favorites = (0..MAX_IMPORT_FAVORITES + 5)
+            .map(|i| format!("workshop:missing{i}"))
+            .collect();
+        b.favorites.push("workshop:1".into());
+        b.favorites.push("workshop:2".into());
+        let (summary, _) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(summary.favorites, 2);
+        assert!(
+            db::get_wallpaper(&dst, "workshop:1")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
+        assert!(
+            db::get_wallpaper(&dst, "workshop:2")
+                .unwrap()
+                .unwrap()
+                .is_favorite
+        );
+    }
+
+    #[test]
+    fn preset_caps_ignore_invalid_head_entries() {
+        let dst = test_db();
+        add_wallpaper(&dst, "workshop:1", Some("1"));
+        let mut b = parse_backup(r#"{"format":"truongpaper-backup","version":1}"#).unwrap();
+        let mut presets: Vec<WallpaperPreset> = (0..MAX_IMPORT_PRESETS_PER_WALLPAPER)
+            .map(|i| WallpaperPreset {
+                preset_id: format!("p{i}"),
+                wallpaper_id: "workshop:1".into(),
+                name: String::new(),
+                properties: Map::new(),
+                adjustments: UniversalAdjustments::default(),
+            })
+            .collect();
+        presets.push(WallpaperPreset {
+            preset_id: "p-valid".into(),
+            wallpaper_id: "workshop:1".into(),
+            name: "A".into(),
+            properties: Map::new(),
+            adjustments: UniversalAdjustments::default(),
+        });
+        b.wallpaper_presets.insert("workshop:1".into(), presets);
+        let (summary, _) = apply_backup(&dst, &b).unwrap();
+        assert_eq!(summary.wallpapers, 1);
+        let stored = list_presets(&dst, "workshop:1").unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].name, "A");
     }
 }

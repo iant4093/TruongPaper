@@ -5,7 +5,44 @@ import { useEffect, useRef, type RefObject } from 'react';
 import { hasNewerEscapeLayer, isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from './escapeStack';
 
 const FOCUSABLE =
-  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], [tabindex]:not([tabindex="-1"]), summary, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
+  'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [href], area[href], [tabindex]:not([tabindex="-1"]), summary, details, [contenteditable]:not([contenteditable="false"]), audio[controls], video[controls], iframe';
+
+/** Realm-safe element checks: elements from an iframe's document fail
+ *  `instanceof` against this realm's constructors, so resolve the constructor
+ *  from the element's own `ownerDocument.defaultView`. */
+function isInputElement(el: HTMLElement): el is HTMLInputElement {
+  const Ctor = el.ownerDocument?.defaultView?.HTMLInputElement
+    ?? (typeof HTMLInputElement !== 'undefined' ? HTMLInputElement : undefined);
+  return Ctor ? el instanceof Ctor : false;
+}
+
+function isIframeElement(el: HTMLElement): el is HTMLIFrameElement {
+  const Ctor = el.ownerDocument?.defaultView?.HTMLIFrameElement
+    ?? (typeof HTMLIFrameElement !== 'undefined' ? HTMLIFrameElement : undefined);
+  return Ctor ? el instanceof Ctor : false;
+}
+
+/** A present, non-empty `tabindex` attribute. `tabindex=""` (or whitespace only)
+ *  is an invalid integer whose value is taken as absent, exactly like a missing
+ *  attribute — it must not count as an explicit tab stop. */
+function hasValidTabIndex(el: HTMLElement): boolean {
+  const attr = el.getAttribute('tabindex');
+  return attr !== null && attr.trim() !== '';
+}
+
+/** An `<area href>` is a tab stop only when it sits in a `<map>` that some
+ *  `<img usemap>` in the same document references (the spec's referenced-map rule). */
+function isAreaInReferencedMap(el: HTMLElement): boolean {
+  if (el.tagName !== 'AREA' || !el.hasAttribute('href')) return false;
+  let node = el.parentElement;
+  while (node && node.tagName !== 'MAP') node = node.parentElement;
+  if (!node) return false;
+  const name = node.getAttribute('name') ?? node.id;
+  if (!name) return false;
+  const doc = el.ownerDocument;
+  if (!doc) return false;
+  return [...doc.querySelectorAll('img')].some((img) => img.getAttribute('usemap') === `#${name}`);
+}
 
 type ContentEditableState = 'host' | 'false';
 
@@ -63,40 +100,60 @@ function isTabbable(el: HTMLElement): boolean {
   // not a stop of its own. An invalid value with no host ancestor inherits
   // non-host, and a valid `"false"` is not a host at all.
   const editingHost = contentEditableAttr !== null && isEditingHost(el);
+  // A `details` with no `summary` child has a synthesized default summary as its
+  // first child conceptually, and that summary is a tab stop; the `details`
+  // element itself stands in for it here. A `details` WITH a summary contributes
+  // its first summary (below) and is not a stop of its own.
+  const isSummarylessDetails = el.tagName === 'DETAILS'
+    && ![...el.children].some((child) => child.tagName === 'SUMMARY');
+  const hasTabIndex = hasValidTabIndex(el);
+  const tabIndexAttr = el.getAttribute('tabindex');
+  const invalidTabIndex = tabIndexAttr !== null && tabIndexAttr.trim() === '';
   const naturallyTabbable =
     isFirstSummary
+    || isSummarylessDetails
     || ((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))
-    || editingHost;
+    || editingHost
+    || ['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)
+    || (el.tagName === 'A' && el.hasAttribute('href'))
+    || (el.tagName === 'AREA' && isAreaInReferencedMap(el));
   // A non-host contenteditable element (valid `"false"`, or an invalid value
   // inheriting non-host) on an element with no other natural tabbability is
   // not a stop on the attribute's account alone — only an explicit tabindex
   // (checked below) can still make it one. This also guards engines whose
   // default tabIndex for such an element is not -1.
   const NATIVELY_TABBABLE = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
-  if (contentEditableAttr !== null && !editingHost && !el.hasAttribute('tabindex')
+  if (contentEditableAttr !== null && !editingHost && !hasTabIndex
     && !NATIVELY_TABBABLE.has(el.tagName)
     && !(el.tagName === 'A' && el.hasAttribute('href'))
     && !((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))) {
     return false;
   }
-  // Nested contenteditable: an editing host inside another editing host is part
-  // of that host's single tab stop, not a stop of its own — only the outermost
-  // host is exposed. The NEAREST VALID ancestor state decides (invalid values
-  // inherit past themselves): `false` re-enables this element as its own host,
-  // a host ancestor absorbs it. EXCEPTION: an explicit tabindex (0/positive)
-  // makes the nested element a separate stop in its own right.
-  if (editingHost && hasEditingHostAncestor(el)) {
-    const hasExplicitTabStop = el.hasAttribute('tabindex') && el.tabIndex >= 0;
-    if (!hasExplicitTabStop) return false;
-  }
-  if (el.tabIndex < 0 && !(naturallyTabbable && !el.hasAttribute('tabindex'))) return false;
+  // Only the FIRST summary of a `details` is a natural tab stop (per spec); a
+  // later summary — or a summary outside any `details` — is ordinary content
+  // unless an explicit valid tabindex makes it one.
+  if (el.tagName === 'SUMMARY' && !isFirstSummary && !hasTabIndex) return false;
+  // Any descendant of an editing host is part of that host's single tab stop,
+  // not a stop of its own — `a[href]`, buttons, a nested host alike — unless it
+  // carries its own valid explicit tabindex (0/positive). The NEAREST VALID
+  // ancestor state decides (invalid values inherit past themselves): a nearer
+  // `"false"` island breaks the host and re-enables its descendants.
+  if (hasEditingHostAncestor(el) && !(hasTabIndex && el.tabIndex >= 0)) return false;
+  if (invalidTabIndex) {
+    // `tabindex=""` counts as absent: only an element tabbable by nature passes
+    // (an href-less `<a tabindex="">` is not, whatever the engine's reflected
+    // tabIndex for the invalid value happens to be).
+    if (!naturallyTabbable) return false;
+  } else if (el.tabIndex < 0 && !(naturallyTabbable && !hasTabIndex)) return false;
   // The `[tabindex]` selector branch would otherwise admit disabled controls
-  // (e.g. a disabled button carrying a tabindex).
-  if ((el as HTMLButtonElement).disabled || el.hasAttribute('disabled')) return false;
+  // (e.g. a disabled button carrying a tabindex). The `disabled` attribute only
+  // disables form controls — on an `a[href]` or a `summary` it has no effect.
+  if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName)
+    && ((el as HTMLButtonElement).disabled || el.hasAttribute('disabled'))) return false;
   try {
     if (el.matches(':disabled')) return false;
   } catch { /* selector unsupported: the checks above still apply */ }
-  if (el instanceof HTMLInputElement && el.type === 'hidden') return false;
+  if (isInputElement(el) && el.type === 'hidden') return false;
   if (el.closest('[inert]')) return false;
   // Ancestor checks `checkVisibility`/jsdom do not reliably apply, decided by computed
   // style so an author `display` override beats the `hidden` attribute: a closed
@@ -159,15 +216,12 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
   // when none is checked, the first enabled one — is a tab stop; every other
   // member is reachable with arrow keys once the group has focus. Unnamed
   // radios are singleton groups and always stay. The representative is chosen
-  // from the FULL group in the document (the checked radio anywhere in the
-  // form/document, else the first enabled member there), not merely from this
-  // root's surviving candidates: when that representative is filtered out of
-  // this root (outside it, disabled, hidden…), the group has NO tab stop here
-  // at all — promoting another member would invent a stop the browser does
-  // not have.
+  // from the FULL group in the document, but it must be keyboard-focusable:
+  // the checked radio only when it is itself tabbable, else the first tabbable
+  // member there — a checked-but-disabled/hidden representative carries no stop.
   const radioGroups = new Map<HTMLFormElement | null, Map<string, HTMLElement[]>>();
   for (const el of items) {
-    if (el instanceof HTMLInputElement && el.type === 'radio' && el.name) {
+    if (isInputElement(el) && el.type === 'radio' && el.name) {
       const formKey = el.form;
       if (!radioGroups.has(formKey)) radioGroups.set(formKey, new Map());
       const byName = radioGroups.get(formKey)!;
@@ -185,9 +239,11 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
           .filter((candidate) => candidate.name === name && candidate.form === formKey)
         : [];
       if (fullMembers.length > 0) {
-        representative = fullMembers.find((m) => m.checked)
-          ?? fullMembers.find((m) => !m.disabled && !m.hasAttribute('disabled'))
-          ?? fullMembers[0];
+        // The representative must be keyboard-focusable: the checked radio only
+        // when it is itself tabbable (not disabled/hidden/inert/tabindex=-1);
+        // otherwise the first tabbable member carries the group's stop.
+        const focusableMembers = fullMembers.filter((m) => isTabbable(m));
+        representative = focusableMembers.find((m) => m.checked) ?? focusableMembers[0];
       } else {
         representative = members.find((m) => (m as HTMLInputElement).checked) ?? members[0];
       }
@@ -196,7 +252,7 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
   }
   const groupFiltered = radioTabStops.size === 0
     ? items
-    : items.filter((el) => !(el instanceof HTMLInputElement && el.type === 'radio' && el.name) || radioTabStops.has(el));
+    : items.filter((el) => !(isInputElement(el) && el.type === 'radio' && el.name) || radioTabStops.has(el));
   return groupFiltered
     .map((el, index) => ({ el, index, rank: el.tabIndex > 0 ? el.tabIndex : Number.POSITIVE_INFINITY }))
     .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
@@ -256,9 +312,22 @@ export function useModalFocus(
           innerActive = innerDoc?.activeElement ?? null;
           if (innerDoc?.body) innerItems = tabbableIn(innerDoc.body as HTMLElement);
         } catch { /* inaccessible: the focus-boundary guard below covers exits */ }
+        // Focus inside the frame is on a non-tabbable element (the inner body, a
+        // `tabindex="-1"` target, a control that just stopped being tabbable):
+        // enter the inner tab order at its position — the next tabbable after it
+        // (Tab) or before it (Shift+Tab), wrapping at the inner edges — instead
+        // of treating every such press as a frame-boundary exit.
+        if (innerItems.length > 0 && innerActive && !innerItems.includes(innerActive as HTMLElement)) {
+          event.preventDefault();
+          const activeInFrame = innerActive as HTMLElement;
+          const target = event.shiftKey
+            ? [...innerItems].reverse().find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_PRECEDING)) ?? innerItems[innerItems.length - 1]
+            : innerItems.find((item) => !!(activeInFrame.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING)) ?? innerItems[0];
+          target?.focus();
+          return;
+        }
         const atInnerBoundary = innerItems.length === 0
           || !innerActive
-          || !innerItems.includes(innerActive as HTMLElement)
           || (event.shiftKey ? innerItems[0] === innerActive : innerItems[innerItems.length - 1] === innerActive);
         if (!atInnerBoundary) return; // default moves within the embedded document
         event.preventDefault();
@@ -334,7 +403,7 @@ export function useModalFocus(
     const scanIframes = () => {
       const root = dialogRef.current;
       if (!root) return;
-      const frames = root instanceof HTMLIFrameElement
+      const frames = isIframeElement(root)
         ? [root]
         : [...root.querySelectorAll<HTMLIFrameElement>('iframe')];
       for (const frame of frames) {
@@ -361,7 +430,7 @@ export function useModalFocus(
       if (!isTopEscapeLayer(layer) || !dialogRef.current) return;
       const target = event.target as HTMLElement | null;
       if (!target) return;
-      if (target instanceof HTMLIFrameElement && inaccessibleIframes.has(target)) {
+      if (isIframeElement(target) && inaccessibleIframes.has(target)) {
         enteredInaccessibleFrame = target;
         return;
       }

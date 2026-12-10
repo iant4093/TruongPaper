@@ -215,6 +215,47 @@ describe('WindowsCaptionButtons', () => {
     expect(calls).toBe(2);
   });
 
+  it('a focus DISCARDED during an in-flight query is not queued as a later re-query, and the failure settle arms the focus-reset 500ms backoff', async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      let rejectSecond!: (error: Error) => void;
+      invokeMock.mockImplementation(() => {
+        calls += 1;
+        if (calls === 1) return Promise.reject(new Error('ipc down'));
+        if (calls === 2) return new Promise<boolean>((_resolve, reject) => { rejectSecond = reject; });
+        return Promise.resolve(true);
+      });
+      await act(async () => { render(<WindowsCaptionButtons />); });
+      await act(async () => {});
+      expect(calls).toBe(1); // mount query failed; retry armed at 500ms (ladder attempt now 1)
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(calls).toBe(2); // retry in flight (gated)
+      // Focus while in flight: single-flight discards it as a QUERY…
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      await act(async () => { window.dispatchEvent(new Event('focus')); });
+      expect(calls).toBe(2);
+      // …and it is not QUEUED either: when the in-flight query fails, no
+      // immediate re-query fires at settle — only the backoff retry does.
+      // The focus handler DID reset the ladder (attempt=0), so that retry
+      // is armed at 500ms, not the 1000ms the next ladder step would use.
+      await act(async () => { rejectSecond(new Error('ipc down')); });
+      await act(async () => {});
+      expect(calls).toBe(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(499); });
+      expect(calls).toBe(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(calls).toBe(3);
+      await act(async () => {});
+      expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
+      await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+      expect(calls).toBe(3);
+    } finally {
+      invokeMock.mockReset();
+      vi.useRealTimers();
+    }
+  });
+
   it('unmount with a retry pending cancels it: no invoke fires after unmount', async () => {
     vi.useFakeTimers();
     try {
@@ -231,6 +272,21 @@ describe('WindowsCaptionButtons', () => {
       invokeMock.mockReset();
       vi.useRealTimers();
     }
+  });
+
+  it('focus AFTER unmount is inert: the removed listener never re-queries', async () => {
+    invokeMock.mockResolvedValue(true);
+    let unmount: () => void = () => {};
+    await act(async () => { ({ unmount } = render(<WindowsCaptionButtons />)); });
+    await act(async () => {});
+    expect(invokeMock.mock.calls.length).toBe(1); // mount query only
+    expect(screen.getByRole('button', { name: 'Hide window' })).toBeTruthy();
+    await act(async () => { unmount(); });
+    // A lingering focus listener would re-query here (and setState on a
+    // dead component); the cleanup removed it, so nothing fires.
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await act(async () => {});
+    expect(invokeMock.mock.calls.length).toBe(1);
   });
 
   it('an in-flight query settling after unmount schedules no retry and applies nothing', async () => {
@@ -323,6 +379,33 @@ describe('WindowsCaptionButtons', () => {
       invokeMock.mockReset();
       vi.useRealTimers();
     }
+  });
+
+  it('the mac/linux traffic-light variant tracks maximized state (mount sync, resize events, toggle clicks)', async () => {
+    // WindowControls carries its OWN mount-sync + onResized effect (the
+    // Windows variant's pin above covers the sibling component only): the
+    // green traffic light must flip Maximize/Restore exactly like it.
+    invokeMock.mockResolvedValue(true);
+    win.max = false;
+    await act(async () => { render(<WindowControls />); });
+    expect(await screen.findByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Restore window' })).toBeNull();
+    expect(win.onResized).toHaveBeenCalledTimes(1);
+    expect(resizeHandler).not.toBeNull();
+    // OS maximizes behind our back: the resize callback re-syncs the label.
+    win.max = true;
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Restore window' })).toBeTruthy();
+    win.max = false;
+    await act(async () => { await resizeHandler!(); });
+    expect(screen.getByRole('button', { name: 'Maximize window' })).toBeTruthy();
+    // Toggle clicks drive the same label through toggleMaximize+re-sync.
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Maximize window' })); });
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
+    expect(await screen.findByRole('button', { name: 'Restore window' })).toBeTruthy();
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Restore window' })); });
+    expect(win.toggleMaximize).toHaveBeenCalledTimes(2);
+    expect(await screen.findByRole('button', { name: 'Maximize window' })).toBeTruthy();
   });
 
   it('the mac/linux traffic-light variant closes through the same reopenable gate', async () => {

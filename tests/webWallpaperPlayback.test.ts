@@ -94,7 +94,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     // host backref that prune could never execute in this harness.
     host: unknown = null;
     constructor(host: unknown = null) { this.host = host; }
-    handlers = new Map<string, Array<(event: { target: unknown; composedPath?: () => unknown[] }) => void>>();
+    handlers = new Map<string, Array<{ handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void; capture: boolean }>>();
     // Elements living directly in this tree (nested-host fixtures): the
     // preload's recursive scan reaches them via querySelectorAll('*').
     elements: unknown[] = [];
@@ -103,17 +103,21 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     animations: Array<{ id?: string; playState: string; playbackRate: number; pause(): void; play(): void }> = [];
     getAnimations() { return this.animations; }
     querySelectorAll() { return this.elements; }
-    addEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void) {
-      this.handlers.set(type, [...(this.handlers.get(type) ?? []), handler]);
+    addEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void, options?: boolean | { capture?: boolean }) {
+      const capture = options === true || (typeof options === 'object' && options !== null && options.capture === true);
+      this.handlers.set(type, [...(this.handlers.get(type) ?? []), { handler, capture }]);
     }
-    // Real removeEventListener semantics: the preload's prune path removes
-    // its stable handler refs from pruned roots — without this the fake
-    // kept dispatching into a root the preload believes is unwired.
-    removeEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void) {
-      this.handlers.set(type, (this.handlers.get(type) ?? []).filter((h) => h !== handler));
+    // Real removeEventListener semantics, CAPTURE FLAG INCLUDED: the
+    // preload wires with `true` and its prune path removes with `true` —
+    // a removal with the wrong capture flag must fail silently (the
+    // listener stays), exactly like a real EventTarget. Without the flag
+    // the fake accepted any removal, hiding a wrong-flag prune.
+    removeEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void, options?: boolean | { capture?: boolean }) {
+      const capture = options === true || (typeof options === 'object' && options !== null && options.capture === true);
+      this.handlers.set(type, (this.handlers.get(type) ?? []).filter((h) => !(h.handler === handler && h.capture === capture)));
     }
     dispatch(type: string, event: { target: unknown; composedPath?: () => unknown[] }) {
-      for (const handler of this.handlers.get(type) ?? []) handler(event);
+      for (const entry of this.handlers.get(type) ?? []) entry.handler(event);
     }
   }
   class FakeElement {
@@ -455,6 +459,74 @@ it('a pause the PAGE issues DURING the host pause is not overridden at resume (p
   expect(animation.playState).toBe('paused'); // NOT resurrected by the host resume
 });
 
+it('page-pause isolation for a PROTOTYPE-pause animation (no own pause until the host wraps it; thaw restores via the delete path)', () => {
+  const p = page(true, { withPreExistingShadow: true });
+  const { win } = p;
+  // A FakeAnimation's pause/play live on the CLASS prototype — the
+  // instance has no own `pause` (unlike the object-literal animation in
+  // the pin above). The host wrap must still install its interceptor as
+  // an OWN property while paused, and unwrap must DELETE it at thaw so
+  // the prototype method shows through again.
+  const fake = new p.FakeAnimation('proto-anim');
+  expect(Object.hasOwn(fake, 'pause')).toBe(false);
+  expect(fake.pause).toBe(p.FakeAnimation.prototype.pause);
+  p.preShadow!.animations.push(fake);
+  // Host pause sweep (collectAnimations reaches the shadow root): wraps,
+  // pauses and tracks the prototype-pause animation.
+  win.__truongpaper_set_paused(true);
+  expect(fake.playState).toBe('paused');
+  expect(Object.hasOwn(fake, 'pause')).toBe(true); // interceptor installed
+  expect(fake.pause).not.toBe(p.FakeAnimation.prototype.pause);
+  // Page drives its own lifecycle DURING the host pause, through the
+  // (wrapped) pause: the thaw must not resurrect this page pause.
+  fake.play();
+  expect(fake.playState).toBe('running');
+  fake.pause();
+  expect(fake.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(fake.playState).toBe('paused'); // NOT resurrected
+  // Delete path: the own wrapper is gone, prototype pause visible again.
+  expect(Object.hasOwn(fake, 'pause')).toBe(false);
+  expect(fake.pause).toBe(p.FakeAnimation.prototype.pause);
+  // Control cycle: the same prototype-pause animation, host-paused with
+  // NO page pause in between, IS replayed at thaw (replay path live for
+  // prototype-pause animations too) and again unwraps via delete.
+  fake.play();
+  win.__truongpaper_set_paused(true);
+  expect(fake.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  expect(fake.playState).toBe('running');
+  expect(Object.hasOwn(fake, 'pause')).toBe(false);
+});
+
+it('WAAPI-created animations while paused are host-tracked at creation, and a page pause among them is not resurrected', () => {
+  const p = page();
+  const { win } = p;
+  win.__truongpaper_set_paused(true);
+  const el = new p.FakeElement();
+  // Both start RUNNING (FakeAnimation default) through the WRAPPED
+  // Element.prototype.animate: creation while paused host-pauses and
+  // tracks each one immediately (no sweep needed).
+  const pagePaused = el.animate({}, { id: 'waapi-page-paused' });
+  const control = el.animate({}, { id: 'waapi-control' });
+  expect(pagePaused.playState).toBe('paused');
+  expect(control.playState).toBe('paused');
+  expect(Object.hasOwn(control, 'pause')).toBe(true); // wrapped at creation
+  // The page pauses ONE of them for its own reasons during the host pause…
+  pagePaused.play();
+  expect(pagePaused.playState).toBe('running');
+  pagePaused.pause();
+  expect(pagePaused.playState).toBe('paused');
+  win.__truongpaper_set_paused(false);
+  // …the thaw replays only the control; the page-paused WAAPI animation
+  // stays paused, and both unwrap back to prototype pause via delete.
+  expect(pagePaused.playState).toBe('paused');
+  expect(control.playState).toBe('running');
+  expect(Object.hasOwn(pagePaused, 'pause')).toBe(false);
+  expect(Object.hasOwn(control, 'pause')).toBe(false);
+  expect(control.pause).toBe(p.FakeAnimation.prototype.pause);
+});
+
 it('document sweeps reach untracked autoplay media via querySelectorAll only — volume-synced, but never play()-tracked for resume replay', async () => {
   const { win, playing, idle } = page();
   win.__truongpaper_set_paused(true);
@@ -713,6 +785,76 @@ it('a context that closes while paused is pruned and never resumed at thaw (swee
   second.close();
   win.__truongpaper_set_paused(false);
   expect(second.context.resume).toHaveBeenCalledTimes(0);
+});
+
+it('closed-context prune happens AT THE SWEEP, before thaw (sweep-pruned context stays unresumed even if its state flips back)', () => {
+  // The 680 pin's phase 1 cannot tell sweep-prune from thaw-prune (both
+  // yield "never resumed"). Resurrecting the closed context's state after
+  // the sweep isolates the moment: if the sweep already pruned its
+  // suspended ref, thaw sees live-running state but no ref — no resume.
+  // The no-sweep control proves the same resurrection DOES resume when
+  // only the thaw gets to prune (its live check sees it running again).
+  const p = page();
+  const { win, AudioNode, idle } = p;
+  const makeContext = () => {
+    const stateListeners: Array<() => void> = [];
+    const context = {
+      destination: {},
+      state: 'running',
+      createGain: vi.fn(() => ({ gain: { value: 1 } })),
+      addEventListener: vi.fn((_type: string, cb: () => void) => { stateListeners.push(cb); }),
+      suspend: vi.fn(async () => {}),
+      resume: vi.fn(async () => {}),
+    };
+    return { context, close: () => { context.state = 'closed'; for (const cb of stateListeners) cb(); } };
+  };
+  win.__truongpaper_set_volume(0.5);
+  // Sweep leg: close while paused, SWEEP (prune), resurrect, thaw.
+  const swept = makeContext();
+  new AudioNode(swept.context).connect(swept.context.destination);
+  win.__truongpaper_set_paused(true);
+  expect(swept.context.suspend).toHaveBeenCalledTimes(1);
+  swept.close();
+  p.fire('animationstart', idle); // sweep: prune drops the closed suspended ref NOW
+  swept.context.state = 'running'; // resurrect BEFORE thaw
+  win.__truongpaper_set_paused(false);
+  expect(swept.context.resume).toHaveBeenCalledTimes(0); // already pruned at the sweep
+  // Control leg: identical, minus the sweep — resurrection resumes at thaw.
+  const control = makeContext();
+  new AudioNode(control.context).connect(control.context.destination);
+  win.__truongpaper_set_paused(true);
+  expect(control.context.suspend).toHaveBeenCalledTimes(1);
+  control.close();
+  control.context.state = 'running'; // resurrect before thaw, NO sweep
+  win.__truongpaper_set_paused(false);
+  expect(control.context.resume).toHaveBeenCalledTimes(1);
+});
+
+it('WeakRef suspended set dedupes a context suspended via two paths (resumed exactly once at thaw)', () => {
+  // A context can enter suspendedContexts twice while paused: the
+  // pause-time master sweep adds one WeakRef, and a destination connect
+  // while paused (context still reports running — e.g. its suspend() is
+  // async/pending) adds ANOTHER WeakRef for the same context. WeakRef
+  // instances are distinct Set keys, so the thaw must dedupe by derefed
+  // identity or it resumes the same context twice.
+  const p = page();
+  const { win, AudioNode } = p;
+  const context = {
+    destination: {},
+    state: 'running',
+    createGain: vi.fn(() => ({ gain: { value: 1 } })),
+    addEventListener: vi.fn(),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  win.__truongpaper_set_volume(0.5);
+  new AudioNode(context).connect(context.destination); // master created while running
+  win.__truongpaper_set_paused(true); // sweep path: addSuspendedContext + suspend #1
+  expect(context.suspend).toHaveBeenCalledTimes(1);
+  new AudioNode(context).connect(context.destination); // connect-while-paused path: suspend #2
+  expect(context.suspend).toHaveBeenCalledTimes(2);
+  win.__truongpaper_set_paused(false);
+  expect(context.resume).toHaveBeenCalledTimes(1); // deduped: exactly one resume
 });
 
 it('applies playback speed to media, animations and the frame clock, and the picture controls to the page', async () => {
@@ -1810,6 +1952,15 @@ it('prune REMOVES a shadow root\'s listeners (dispatch through a pruned root is 
   // root drives the preload (pauses the playing media while host-paused).
   expect(shadow.handlers.get('play')).toHaveLength(1);
   expect(shadow.handlers.get('animationstart')).toHaveLength(1);
+  // The fake now honors the CAPTURE FLAG like a real EventTarget: the
+  // preload wires with capture=true, so a wrong-flag removal (false, or
+  // {capture:false}) must FAIL — the listener stays. (A flag-blind fake
+  // would silently accept it and hide a wrong-flag prune in the preload.)
+  const wiredPlay = shadow.handlers.get('play')![0];
+  expect(wiredPlay.capture).toBe(true);
+  shadow.removeEventListener('play', wiredPlay.handler, false);
+  shadow.removeEventListener('play', wiredPlay.handler, { capture: false });
+  expect(shadow.handlers.get('play')).toHaveLength(1);
   idle.paused = false;
   shadow.dispatch('play', { target: host, composedPath: () => [idle, shadow, host] });
   expect(idle.paused).toBe(true);
@@ -1861,6 +2012,14 @@ it('prune climbs parentNode/host backlinks: disconnecting only the INNER host un
     play() { this.playState = 'running'; },
   };
   innerShadow.animations.push(innerAnim);
+  const outerAnim = {
+    id: 'outer-anim',
+    playState: 'running',
+    playbackRate: 1,
+    pause() { this.playState = 'paused'; },
+    play() { this.playState = 'running'; },
+  };
+  outerShadow.animations.push(outerAnim);
   ancestor.children.push(outerHost);
   asNode(outerHost).parentNode = ancestor;
   outerShadow.elements.push(innerHost);
@@ -1878,6 +2037,12 @@ it('prune climbs parentNode/host backlinks: disconnecting only the INNER host un
   innerAnim.playbackRate = 1;
   win.__truongpaper_apply_web_adjustments({ playbackSpeed: 3 });
   expect(innerAnim.playbackRate).toBe(1); // pruned: no longer walked
+  // The OUTER root is untouched by the inner-only disconnect: still wired
+  // (handler present) and still walked for rate sync. (Previously this
+  // was only a comment — a prune that unwired the whole tree would pass.)
+  expect(outerAnim.playbackRate).toBe(3);
+  expect(outerShadow.handlers.get('play')).toHaveLength(1);
+  expect(innerShadow.handlers.get('play') ?? []).toHaveLength(0);
   // REINSERT through the ANCESTOR (not the inner host directly): the scan
   // must descend ancestor -> outerHost -> outerShadow -> innerHost and
   // rewire the inner root. That descent only happens if the prune unmarked

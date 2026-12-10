@@ -211,7 +211,12 @@ const UntrustedApplicationPromptContent: React.FC<{
     const wasBusy = prevBusyRef.current;
     prevBusyRef.current = busy;
     if (!wasBusy || busy) return;
-    if (document.activeElement !== document.body) return;
+    // Rescue not only focus stranded on <body>: after a generic-confirm
+    // interruption the confirm's cleanup returns focus to ITS opener, which
+    // sits OUTSIDE this dialog — so any focus not inside the dialog counts
+    // as stranded here and lands on the primary button.
+    const activeEl = document.activeElement;
+    if (activeEl && dialogRef.current?.contains(activeEl)) return;
     (dialogRef.current?.querySelector<HTMLButtonElement>('.button-primary:not(:disabled)')
       ?? dialogRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)'))?.focus();
   }, [busy]);
@@ -485,9 +490,11 @@ export const StatusBanner: React.FC = () => {
           ?? el.querySelector<HTMLButtonElement>('.status-banner-close:not(:disabled)');
         successor?.focus();
         focusPausedRef.current = !!successor;
-      } else if (!el) {
-        bannerFocusHeldRef.current = false;
       }
+      // No `!el` clear: shown=null is often transient (predecessor dismissed,
+      // successor not yet selected by the effect above), and clearing the
+      // held-focus record there would strand the successor's refocus. The
+      // record ends on a real focus/pointer move outside (listeners above).
     }
   }, [shown?.id]);
   useEffect(() => {

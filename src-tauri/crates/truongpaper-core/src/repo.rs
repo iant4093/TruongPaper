@@ -1075,10 +1075,13 @@ pub fn sync_photo_deck(
         // re-derives its filter columns from `photos_cache`. Without this a
         // reclassified (featured/album/orientation) shown photo would stay
         // stranded in history under its old classification. Orientation is
-        // derived from the entry's dimensions when both are known (zero or
-        // missing dimensions keep the cached row's existing value); the
-        // cached file's own width/height columns are deliberately untouched.
-        let orientation = match (entry.width, entry.height) {
+        // derived from the *effective* dimensions stored in `photo_deck`
+        // above (`width`/`height`: the EXIF-rotated cached dimensions when
+        // known, else the API entry's), so it stays consistent with what
+        // deck scans filter on; zero or missing effective dimensions keep
+        // the cached row's existing value. The cached file's own
+        // width/height columns are deliberately untouched.
+        let orientation = match (width, height) {
             (Some(w), Some(h)) if w > 0 && h > 0 => {
                 Some(Orientation::from_dimensions(w, h).as_str())
             }
@@ -2227,16 +2230,19 @@ mod tests {
     fn sync_photo_deck_reclassifies_shown_cached_photos_for_history_reset() {
         let mut conn = db();
         let dir = TempDir::new();
-        // Shown while landscape, unfeatured, in album-x.
-        add(&conn, &dir, &photo("a", "album-x", 4000, 3000, 10, 1));
+        // Shown while portrait (cached EXIF-rotated dims 3000x4000),
+        // unfeatured, in album-x. The API entry's raw dims are landscape
+        // (4000x3000): orientation must follow the effective cached dims
+        // stored in the deck, not the API dims.
+        add(&conn, &dir, &photo("a", "album-x", 3000, 4000, 10, 1));
         mark_photo_shown(&mut conn, "a").unwrap();
 
         let mut entry = deck_entry("a");
         entry.album_slug = "album-y".into();
         entry.album_url = "https://iantruongphotography.com/album/album-y".into();
         entry.featured = true;
-        entry.width = Some(3000);
-        entry.height = Some(4000);
+        entry.width = Some(4000);
+        entry.height = Some(3000);
         sync_photo_deck(&mut conn, "f=0;a=", &[entry], 7).unwrap();
 
         let row = get_cached_photo(&conn, "a").unwrap().unwrap();
@@ -2258,7 +2264,7 @@ mod tests {
         assert_eq!(requeued, 1);
         assert!(get_history_entry(&conn, "a").unwrap().is_none());
 
-        // Unknown dimensions keep the cached orientation (COALESCE branch).
+        // Unknown API dimensions keep the cached effective orientation.
         let mut entry = deck_entry("a");
         entry.album_slug = "album-y".into();
         entry.featured = true;

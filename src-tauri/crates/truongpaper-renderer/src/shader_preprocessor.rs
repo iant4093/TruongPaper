@@ -339,25 +339,40 @@ fn parse_varying_decl(core: &str) -> Option<(&str, usize, &str)> {
             Some((&s[..end], &s[end..]))
         }
     }
-    let (first, rest) = take_token(core.trim())?;
-    // A precision qualifier may precede the storage qualifier
-    // (`highp varying vec4 …`) or sit between it and the type
-    // (`varying highp vec4 …`); skip either spelling.
-    let (kind, rest) = if matches!(first, "highp" | "mediump" | "lowp") {
-        let (k, r) = take_token(rest)?;
-        (k, r)
-    } else {
-        (first, rest)
+    let is_qualifier = |tok: &str| {
+        matches!(
+            tok,
+            "highp"
+                | "mediump"
+                | "lowp"
+                | "flat"
+                | "smooth"
+                | "centroid"
+                | "noperspective"
+                | "sample"
+        )
     };
+    let (mut tok, mut rest) = take_token(core.trim())?;
+    // Precision/interpolation qualifiers may precede the storage qualifier
+    // (`highp varying vec4 …`, `flat varying vec4 …`, `flat highp out vec4 …`)
+    // and sit between it and the type (`varying highp vec4 …`,
+    // `varying flat vec4 …`); skip any run in either position.
+    while is_qualifier(tok) {
+        let (k, r) = take_token(rest)?;
+        tok = k;
+        rest = r;
+    }
+    let kind = tok;
     if !matches!(kind, "varying" | "in" | "out") {
         return None;
     }
-    let (tok, rest) = take_token(rest)?;
-    let (ty, rest) = if matches!(tok, "highp" | "mediump" | "lowp") {
-        take_token(rest)?
-    } else {
-        (tok, rest)
-    };
+    let (mut tok, mut rest2) = take_token(rest)?;
+    while is_qualifier(tok) {
+        let (k, r) = take_token(rest2)?;
+        tok = k;
+        rest2 = r;
+    }
+    let (ty, rest) = (tok, rest2);
     let width = match ty {
         "vec2" | "float2" | "ivec2" | "uvec2" | "bvec2" => 2,
         "vec3" | "float3" | "ivec3" | "uvec3" | "bvec3" => 3,
@@ -1354,8 +1369,12 @@ fn widening_rhs_width_depth(
             let run = j - i - 1;
             let terminated =
                 j >= bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
+            // A swizzle immediately indexed (`v.xy[i]`) yields a scalar, not
+            // the swizzle width: indexing the swizzled vector selects one
+            // component of it.
+            let indexed = j < bytes.len() && bytes[j] == b'[';
             if terminated && (2..=4).contains(&run) {
-                widest = widest.max(run);
+                widest = widest.max(if indexed { 1 } else { run });
             }
             i = j.max(i + 1);
         } else {
@@ -2607,6 +2626,10 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
     if widths.is_empty() {
         return src.to_string();
     }
+    // Declared return widths (the round-11 widening table) for call RHS:
+    // `vec2 d = getWide();` / `d = getWide();` truncate on the declared
+    // return width even though the RHS is not a bare identifier.
+    let fn_returns = declared_function_return_widths(src);
     let ident = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     let mut out = String::with_capacity(src.len());
     for line in src.lines() {
@@ -2630,7 +2653,12 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
             if i == last {
                 continue;
             }
-            let boundary = segment
+            // Statement boundary: after the last `{`/`}` or control-header
+            // `)` *before* the assignment `=`. Searching the whole segment
+            // would take a call RHS's own closing paren (`d = getPos()`)
+            // as the boundary and lose the statement entirely.
+            let eq_search_end = segment.find('=').unwrap_or(segment.len());
+            let boundary = segment[..eq_search_end]
                 .rfind(['{', '}', ')'])
                 .map(|at| {
                     at + segment[at..]
@@ -2660,13 +2688,37 @@ pub fn apply_truncating_assignment_compatibility(src: &str) -> String {
                 continue;
             }
             let (lhs, rhs) = (stmt_core[..eq].trim(), stmt_core[eq + 1..].trim());
-            if !ident(lhs) || !ident(rhs) {
+            if !ident(lhs) {
                 continue;
             }
-            let (Some(&lw), Some(&rw)) = (widths.get(lhs), widths.get(rhs)) else {
+            let Some(&lw) = widths.get(lhs) else {
                 continue;
             };
-            if rw <= lw {
+            // RHS width: a bare declared identifier's width, or a whole-RHS
+            // call's declared return width (`d = getVec();`).
+            let rw = if ident(rhs) {
+                widths.get(rhs).copied()
+            } else {
+                let name_end = rhs
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rhs.len());
+                let name = &rhs[..name_end];
+                let rest = rhs[name_end..].trim_start();
+                if !name.is_empty()
+                    && is_ident(name)
+                    && rest.starts_with('(')
+                    && matching_close_after(rest.as_bytes(), 0, b'(', b')')
+                        .is_some_and(|close| close == rest.len() - 1)
+                {
+                    fn_returns.get(name).copied()
+                } else {
+                    None
+                }
+            };
+            let Some(rw) = rw else {
+                continue;
+            };
+            if rw <= lw || lw > 4 {
                 continue;
             }
             // Rebuild this segment: keep everything before the statement core.
@@ -2693,14 +2745,504 @@ pub fn apply_scalar_conversion_compatibility(src: &str) -> String {
     // keep its `%` (see `rewrite_modulo_typed`).
     let int_names = declared_integer_names(src);
     let widths = declared_vector_widths(src);
+    let array_dims = declared_array_names(src);
+    let types = declared_scalar_types(src);
+    let fn_ranges = function_return_ranges(src);
+    let fn_returns = declared_function_return_widths(src);
     let mut out = String::with_capacity(src.len() + 64);
-    for line in src.lines() {
-        out.push_str(
-            &convert_scalar_decl(line, &int_names, &widths).unwrap_or_else(|| line.to_string()),
-        );
+    for (line_no, line) in src.lines().enumerate() {
+        let converted = convert_scalar_decl(line, &int_names, &widths, &array_dims).or_else(|| {
+            let ret_ty = fn_ranges
+                .iter()
+                .rev()
+                .find(|(start, end, _)| *start <= line_no + 1 && line_no + 1 <= *end)
+                .map(|(_, _, ty)| ty.as_str());
+            convert_plain_scalar_statement(
+                line,
+                &types,
+                &int_names,
+                &widths,
+                &array_dims,
+                &fn_returns,
+                ret_ty,
+            )
+        });
+        out.push_str(&converted.unwrap_or_else(|| line.to_string()));
         out.push('\n');
     }
     out
+}
+
+/// Declared scalar/vector type spellings by name (`x` → `"int"`, `c` →
+/// `"vec3"`), statement- and parameter-scoped, grouped declarators
+/// included. The plain-assignment conversion keys its target constructor
+/// off this table; a name declared with conflicting types is dropped as
+/// ambiguous (see the record helper below).
+fn declared_scalar_types(src: &str) -> HashMap<String, String> {
+    let is_scalar_ty = |ty: &str| {
+        matches!(
+            ty,
+            "uint"
+                | "int"
+                | "float"
+                | "vec2"
+                | "vec3"
+                | "vec4"
+                | "float2"
+                | "float3"
+                | "float4"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+        )
+    };
+    let clean_name = |raw: &str| -> String {
+        raw.split(['[', '=', '('])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(',')
+            .to_string()
+    };
+    // A name declared with two different types anywhere in the file
+    // (shadowing across functions is common: `c`, `x`, `result`) is
+    // ambiguous and dropped: wrapping a plain assignment to it in the
+    // wrong family's constructor breaks a store that was valid as-is
+    // (e.g. `float(...)` into a `vec3` parameter in a blending helper).
+    let mut types: HashMap<String, Option<String>> = HashMap::new();
+    let mut record_type =
+        |types: &mut HashMap<String, Option<String>>, name: String, ty: String| match types
+            .entry(name)
+        {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(Some(ty));
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if e.get().as_deref() != Some(ty.as_str()) {
+                    *e.get_mut() = None;
+                }
+            }
+        };
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        for segment in code.split([';', '{', '}']) {
+            let rest = strip_qualifier_words(
+                segment.trim(),
+                &[
+                    "const",
+                    "varying",
+                    "uniform",
+                    "attribute",
+                    "in",
+                    "out",
+                    "inout",
+                    "highp",
+                    "mediump",
+                    "lowp",
+                    "flat",
+                    "smooth",
+                    "centroid",
+                    "noperspective",
+                    "sample",
+                ],
+            );
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let (Some(ty), Some(declarators)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            if !is_scalar_ty(ty) {
+                continue;
+            }
+            for declarator in split_top_level_commas(declarators) {
+                let head = declarator.split('=').next().unwrap_or(declarator);
+                if head.contains('(') {
+                    continue;
+                }
+                let name = clean_name(declarator);
+                if is_ident(&name) {
+                    record_type(&mut types, name, ty.to_string());
+                }
+            }
+        }
+    }
+    // Function parameters and `for`-init locals (parenthesised lists),
+    // grouped continuators inheriting the previous declarator's type.
+    for line in src.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let bytes = code.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] != b'(' {
+                i += 1;
+                continue;
+            }
+            let mut depth = 0i32;
+            let mut close = None;
+            for (j, &b) in bytes.iter().enumerate().skip(i) {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(close) = close else { break };
+            let mut inherited: Option<String> = None;
+            for segment in split_top_level_commas(&code[i + 1..close]) {
+                for (clause_idx, clause) in segment.split(';').enumerate() {
+                    if clause_idx > 0 {
+                        inherited = None;
+                    }
+                    let rest = strip_qualifier_words(
+                        clause.trim(),
+                        &[
+                            "const",
+                            "in",
+                            "out",
+                            "inout",
+                            "highp",
+                            "mediump",
+                            "lowp",
+                            "flat",
+                            "smooth",
+                            "centroid",
+                            "noperspective",
+                            "sample",
+                        ],
+                    );
+                    let mut toks = rest.split_whitespace();
+                    let Some(first) = toks.next() else {
+                        continue;
+                    };
+                    if is_scalar_ty(first) {
+                        if let Some(name_tok) = toks.next() {
+                            let name = clean_name(name_tok);
+                            if is_ident(&name) {
+                                record_type(&mut types, name, first.to_string());
+                            }
+                        }
+                        inherited = Some(first.to_string());
+                    } else if let Some(ty) = &inherited {
+                        let name = clean_name(first);
+                        if is_ident(&name) && !first.contains('(') {
+                            record_type(&mut types, name, ty.clone());
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    types
+        .into_iter()
+        .filter_map(|(name, ty)| ty.map(|ty| (name, ty)))
+        .collect()
+}
+
+/// `(start_line, end_line, return_type)` inclusive 1-based line ranges of
+/// every function *definition* in `src` whose return type is a scalar/vector
+/// spelling the plain conversion wraps. Prototypes have no body and no
+/// range. Used to target-type `return` statements by their enclosing
+/// function.
+fn function_return_ranges(src: &str) -> Vec<(usize, usize, String)> {
+    let is_scalar_ty = |ty: &str| {
+        matches!(
+            ty,
+            "uint"
+                | "int"
+                | "float"
+                | "vec2"
+                | "vec3"
+                | "vec4"
+                | "float2"
+                | "float3"
+                | "float4"
+                | "int2"
+                | "int3"
+                | "int4"
+                | "uint2"
+                | "uint3"
+                | "uint4"
+                | "ivec2"
+                | "ivec3"
+                | "ivec4"
+                | "uvec2"
+                | "uvec3"
+                | "uvec4"
+        )
+    };
+    let cleaned: String = src
+        .lines()
+        .map(|l| l.split("//").next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let line_of = |offset: usize| cleaned[..offset.min(cleaned.len())].matches('\n').count() + 1;
+    let bytes = cleaned.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let mut end = i;
+        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && is_id(bytes[start - 1]) {
+            start -= 1;
+        }
+        let name = &cleaned[start..end];
+        if name.is_empty() || matches!(name, "if" | "while" | "for" | "switch" | "return") {
+            i += 1;
+            continue;
+        }
+        let mut ty_end = start;
+        while ty_end > 0 && bytes[ty_end - 1].is_ascii_whitespace() {
+            ty_end -= 1;
+        }
+        let mut ty_start = ty_end;
+        while ty_start > 0 && is_id(bytes[ty_start - 1]) {
+            ty_start -= 1;
+        }
+        // Qualifiers before the return type (`static`, precision) are
+        // skipped by walking back over qualifier words too.
+        loop {
+            let tok = &cleaned[ty_start..ty_end];
+            if matches!(
+                tok,
+                "static" | "highp" | "mediump" | "lowp" | "const" | "flat" | "smooth"
+            ) && ty_start > 0
+            {
+                let mut e = ty_start;
+                while e > 0 && bytes[e - 1].is_ascii_whitespace() {
+                    e -= 1;
+                }
+                let mut s = e;
+                while s > 0 && is_id(bytes[s - 1]) {
+                    s -= 1;
+                }
+                if s == e {
+                    break;
+                }
+                ty_start = s;
+                ty_end = e;
+            } else {
+                break;
+            }
+        }
+        let ty = &cleaned[ty_start..ty_end];
+        if !is_scalar_ty(ty)
+            || (ty_start > 0 && (bytes[ty_start - 1] == b'.' || is_id(bytes[ty_start - 1])))
+        {
+            i += 1;
+            continue;
+        }
+        let Some(close) = matching_close_after(bytes, i, b'(', b')') else {
+            i += 1;
+            continue;
+        };
+        let mut after = close + 1;
+        while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+            after += 1;
+        }
+        if after >= bytes.len() || bytes[after] != b'{' {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut close_brace = None;
+        for (j, &b) in bytes.iter().enumerate().skip(after) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_brace = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close_brace) = close_brace else {
+            i += 1;
+            continue;
+        };
+        ranges.push((line_of(after), line_of(close_brace), ty.to_string()));
+        i = close_brace + 1;
+    }
+    ranges
+}
+
+/// Target-typed conversion for plain assignments (`x = rhs;`, typed by
+/// `x`'s declared type) and `return rhs;` statements (typed by the enclosing
+/// function's return type): the declaration-initializer conversion in
+/// [`convert_scalar_decl`] never saw these, so `int x; x = step(a, b);` and
+/// `int f() { return step(a, b); }` kept the HLSL implicit conversions GLSL
+/// rejects. Segments are processed independently so a mid-line statement
+/// (`{ x = …; }`, `if (c) x = …`) converts too; declarations are left to
+/// [`convert_scalar_decl`].
+fn convert_plain_scalar_statement(
+    line: &str,
+    types: &HashMap<String, String>,
+    int_names: &HashSet<String>,
+    widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+    fn_returns: &HashMap<String, usize>,
+    return_ty: Option<&str>,
+) -> Option<String> {
+    let (code, comment) = match line.split_once("//") {
+        Some((a, b)) => (a, format!(" //{b}")),
+        None => (line, String::new()),
+    };
+    let wrap_rhs = |rhs: &str, ty: &str| -> Option<String> {
+        let rhs = rhs.trim();
+        if rhs.is_empty() || rhs.contains(['{', '}']) || rhs.starts_with('=') {
+            return None;
+        }
+        let (mut depth, mut balanced) = (0i32, true);
+        for c in rhs.chars() {
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !balanced || depth != 0 {
+            return None;
+        }
+        let rewritten = rewrite_modulo_typed_dims(rhs, int_names, widths, array_dims);
+        // Already target-typed: a whole-RHS call of the target constructor,
+        // or an RHS whose known width already equals the target width
+        // (a bare/swizzled/indexed identifier, a literal, a same-width
+        // binary operand, or a call with a declared same-width return) —
+        // wrapping those is redundant (and would e.g. turn a truncating
+        // pass's `v = wideVec.xy;` into `v = vec2(wideVec.xy);`).
+        let target_width = ty
+            .chars()
+            .last()
+            .and_then(|c| c.to_digit(10))
+            .filter(|d| (2..=4).contains(d))
+            .unwrap_or(1) as usize;
+        let call_width = {
+            let name_end = rhs
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rhs.len());
+            let name = &rhs[..name_end];
+            let rest = rhs[name_end..].trim_start();
+            if !name.is_empty()
+                && is_ident(name)
+                && rest.starts_with('(')
+                && matching_close_after(rest.as_bytes(), 0, b'(', b')')
+                    .is_some_and(|close| close == rest.len() - 1)
+            {
+                fn_returns.get(name).copied()
+            } else {
+                None
+            }
+        };
+        let rhs_width = modulo_operand_width_typed(rhs, widths, array_dims).or(call_width);
+        if init_is_wrapped(rhs, ty) || rhs_width == Some(target_width) {
+            Some(rewritten)
+        } else {
+            Some(format!("{ty}({rewritten})"))
+        }
+    };
+    let segments: Vec<&str> = code.split(';').collect();
+    let last = segments.len().saturating_sub(1);
+    let mut changed = false;
+    let mut out_segments: Vec<String> = Vec::with_capacity(segments.len());
+    for (idx, segment) in segments.iter().enumerate() {
+        if idx == last {
+            out_segments.push(segment.to_string());
+            continue;
+        }
+        let boundary = segment
+            .rfind(['{', '}'])
+            .map(|at| {
+                at + segment[at..]
+                    .chars()
+                    .next()
+                    .map(char::len_utf8)
+                    .unwrap_or(1)
+            })
+            .unwrap_or(0);
+        let stmt = &segment[boundary..];
+        let stripped = crate::shader_compat::strip_braceless_prefix(stmt);
+        let core_start = boundary + (stmt.len() - stripped.len());
+        let core = stripped.trim();
+        let replacement: Option<String> = if core.starts_with("return")
+            && core[6..]
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+        {
+            let ty = return_ty?;
+            let wrapped = wrap_rhs(&core[6..], ty)?;
+            Some(format!("return {wrapped}"))
+        } else {
+            // Plain `=` at bracket depth 0 only (not `==`/`+=`/…).
+            let bytes = core.as_bytes();
+            let (mut depth, mut eq_at) = (0i32, None);
+            for (i, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth -= 1,
+                    b'=' if depth <= 0 => {
+                        let prev = core[..i].trim_end().chars().next_back();
+                        let next = bytes.get(i + 1).copied();
+                        if next != Some(b'=') && !prev.is_some_and(|c| "=<>!+-*/%&|".contains(c)) {
+                            eq_at = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let eq = eq_at?;
+            let lhs = core[..eq].trim();
+            if !is_ident(lhs) {
+                None
+            } else {
+                let ty = types.get(lhs)?;
+                let wrapped = wrap_rhs(&core[eq + 1..], ty)?;
+                Some(format!("{lhs} = {wrapped}"))
+            }
+        };
+        match replacement {
+            Some(text) => {
+                changed = true;
+                out_segments.push(format!("{}{}", &segment[..core_start], text));
+            }
+            None => out_segments.push(segment.to_string()),
+        }
+    }
+    if !changed {
+        return None;
+    }
+    Some(format!("{}{}", out_segments.join(";"), comment))
 }
 
 /// Splits on commas that are not nested in `()`, `[]` or `{}`.
@@ -2759,6 +3301,7 @@ fn convert_scalar_decl(
     line: &str,
     int_names: &HashSet<String>,
     widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
 ) -> Option<String> {
     // A trailing `// comment` is stripped before the semicolon matching (and
     // reattached verbatim): `float x = f(y); // note` is still a single
@@ -2865,7 +3408,7 @@ fn convert_scalar_decl(
                 if !balanced || depth != 0 {
                     return None;
                 }
-                let rewritten = rewrite_modulo_typed(init, int_names, widths);
+                let rewritten = rewrite_modulo_typed_dims(init, int_names, widths, array_dims);
                 if init_is_wrapped(init, ty) {
                     out_declarators.push(format!("{name} = {rewritten}"));
                 } else {
@@ -3388,8 +3931,17 @@ fn operand_is_int_literal(op: &str) -> bool {
 /// scalars/literals, the vector width for declared vectors, swizzles and
 /// vector constructors, the widest operand for a binary chain, and `None`
 /// for unknown (call results etc. — treated as scalar by the caller).
+#[allow(dead_code)] // test/entry compat wrapper
 fn modulo_operand_width(op: &str, widths: &HashMap<String, usize>) -> Option<usize> {
-    modulo_operand_width_depth(op, widths, 0)
+    modulo_operand_width_depth(op, widths, &HashMap::new(), 0)
+}
+
+fn modulo_operand_width_typed(
+    op: &str,
+    widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
+) -> Option<usize> {
+    modulo_operand_width_depth(op, widths, array_dims, 0)
 }
 
 /// Depth-capped worker for [`modulo_operand_width`]: a long binary chain
@@ -3399,6 +3951,7 @@ fn modulo_operand_width(op: &str, widths: &HashMap<String, usize>) -> Option<usi
 fn modulo_operand_width_depth(
     op: &str,
     widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
     level: usize,
 ) -> Option<usize> {
     if level > 256 {
@@ -3501,8 +4054,8 @@ fn modulo_operand_width_depth(
                 }
             }
             if let Some(c) = colon {
-                let tw = modulo_operand_width_depth(&s[q + 1..c], widths, level + 1);
-                let ew = modulo_operand_width_depth(&s[c + 1..], widths, level + 1);
+                let tw = modulo_operand_width_depth(&s[q + 1..c], widths, array_dims, level + 1);
+                let ew = modulo_operand_width_depth(&s[c + 1..], widths, array_dims, level + 1);
                 return match (tw, ew) {
                     (Some(a), Some(bv)) => Some(a.max(bv)),
                     (Some(a), None) => Some(a),
@@ -3532,8 +4085,8 @@ fn modulo_operand_width_depth(
                             && matches!(bytes[i - 1], b'e' | b'E')
                             && (bytes[i - 2].is_ascii_digit() || bytes[i - 2] == b'.')) =>
                 {
-                    let lw = modulo_operand_width_depth(&s[..i], widths, level + 1);
-                    let rw = modulo_operand_width_depth(&s[i + 1..], widths, level + 1);
+                    let lw = modulo_operand_width_depth(&s[..i], widths, array_dims, level + 1);
+                    let rw = modulo_operand_width_depth(&s[i + 1..], widths, array_dims, level + 1);
                     return match (lw, rw) {
                         (Some(a), Some(bv)) => Some(a.max(bv)),
                         (Some(a), None) => Some(a),
@@ -3559,11 +4112,46 @@ fn modulo_operand_width_depth(
             return Some(sw.len());
         }
     }
-    // Indexed element: the base array's declared width.
+    // Indexed element (same discrimination as the widening analysis):
+    // indexing a *vector* (`vec4 v; v[i]`) yields a scalar, indexing a
+    // declared *array* (`vec4 arr[4]; arr[i]`) yields its element width.
+    // `array_dims` (declared bracket groups) tells the two apart — the
+    // declared width alone cannot, and returning the vector width here made
+    // `vec4(float(v[i]))` wrap a scalar into a vector-typed `mod()` operand.
     if s.ends_with(']') {
-        if let Some(base) = s.split('[').next() {
-            if is_ident(base.trim()) {
-                return widths.get(base.trim()).copied();
+        let mut base = s;
+        let mut indices = 0usize;
+        loop {
+            if !base.ends_with(']') {
+                break;
+            }
+            let mut depth = 0i32;
+            let mut open = None;
+            for (i, &b) in base.as_bytes().iter().enumerate().rev() {
+                match b {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(open) = open else { break };
+            base = base[..open].trim_end();
+            indices += 1;
+            if !base.ends_with(']') {
+                if is_ident(base) {
+                    let dims = array_dims.get(base).copied().unwrap_or(0);
+                    if indices <= dims && dims > 0 {
+                        return widths.get(base).copied();
+                    }
+                    return Some(1);
+                }
+                break;
             }
         }
     }
@@ -3591,14 +4179,25 @@ fn operand_is_int_vector_ctor(op: &str) -> bool {
     false
 }
 
+#[allow(dead_code)] // test/entry compat wrapper
 fn rewrite_modulo(expr: &str) -> String {
     rewrite_modulo_typed(expr, &HashSet::new(), &HashMap::new())
 }
 
+#[allow(dead_code)] // test/entry compat wrapper
 fn rewrite_modulo_typed(
     expr: &str,
     int_names: &HashSet<String>,
     widths: &HashMap<String, usize>,
+) -> String {
+    rewrite_modulo_typed_dims(expr, int_names, widths, &HashMap::new())
+}
+
+fn rewrite_modulo_typed_dims(
+    expr: &str,
+    int_names: &HashSet<String>,
+    widths: &HashMap<String, usize>,
+    array_dims: &HashMap<String, usize>,
 ) -> String {
     let mut s = expr.to_string();
     let mut searched = 0usize;
@@ -3666,8 +4265,8 @@ fn rewrite_modulo_typed(
         // sees two same-width float vectors — or two scalars, as before.
         let left_op = &l[lstart..];
         let right_op = &r[..rlen];
-        let lw = modulo_operand_width(left_op, widths);
-        let rw = modulo_operand_width(right_op, widths);
+        let lw = modulo_operand_width_typed(left_op, widths, array_dims);
+        let rw = modulo_operand_width_typed(right_op, widths, array_dims);
         let target = lw
             .filter(|w| *w > 0)
             .unwrap_or(1)
@@ -4033,7 +4632,79 @@ pub const WE_EXTRA_BINDING_STRIDE: u32 = 16;
 /// the sampler hoisting and the comment-metadata parse so a tab-aligned declaration is
 /// seen by all three identically.
 fn uniform_decl_rest(trimmed: &str) -> Option<&str> {
-    decl_keyword_rest(trimmed, "uniform")
+    // A precision qualifier may precede the storage qualifier
+    // (`highp uniform float …`) or sit between it and the type
+    // (`uniform highp sampler2D …`); skip either spelling so the type token
+    // every caller splits on is the real type, not `highp`.
+    let mut rest = trimmed;
+    loop {
+        let first = rest.split_whitespace().next().unwrap_or("");
+        if matches!(first, "highp" | "mediump" | "lowp") && rest.len() > first.len() {
+            rest = rest[first.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    let rest = decl_keyword_rest(rest, "uniform")?;
+    let mut rest = rest;
+    loop {
+        let first = rest.split_whitespace().next().unwrap_or("");
+        if matches!(first, "highp" | "mediump" | "lowp") && rest.len() > first.len() {
+            rest = rest[first.len()..].trim_start();
+        } else {
+            break;
+        }
+    }
+    Some(rest)
+}
+
+/// Whether `ty` is an opaque sampler/image type that can never live in the
+/// std140 UBO: `sampler*`/`isampler*`/`usampler*` (incl. `samplerCube`,
+/// `sampler3D`, shadow and array variants), `image*`/`iimage*`/`uimage*`
+/// storage types, and separated `texture*` types.
+fn is_opaque_sampler_or_image_type(ty: &str) -> bool {
+    ty.starts_with("sampler")
+        || ty.starts_with("isampler")
+        || ty.starts_with("usampler")
+        || ty.starts_with("image")
+        || ty.starts_with("iimage")
+        || ty.starts_with("uimage")
+        || ty.starts_with("texture")
+}
+
+/// Column count of a matrix type spelling (`mat3`, `mat2x4`, HLSL
+/// `float4x4`); 1 for non-matrix types. A matrix declarator occupies one
+/// attribute/varying location per column.
+fn matrix_columns(ty: &str) -> u32 {
+    let ty = ty.trim();
+    if let Some(rest) = ty.strip_prefix("mat") {
+        if let Some(d) = rest.chars().next().and_then(|c| c.to_digit(10)) {
+            return d;
+        }
+    }
+    for prefix in ["float", "int", "uint"] {
+        if let Some(rest) = ty.strip_prefix(prefix) {
+            if let Some((cols, _rows)) = rest.split_once('x') {
+                if let Ok(n) = cols.parse::<u32>() {
+                    if (1..=4).contains(&n) && ty.len() == prefix.len() + cols.len() + 2 {
+                        return n;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rest) = ty.strip_prefix("float") {
+        if let Some((cols, rows)) = rest.split_once('x') {
+            if cols.len() == 1 && rows.len() == 1 {
+                if let Ok(n) = cols.parse::<u32>() {
+                    if (1..=4).contains(&n) {
+                        return n;
+                    }
+                }
+            }
+        }
+    }
+    1
 }
 
 /// Declaration text after a keyword on a trimmed line, whitespace-flexible
@@ -4047,10 +4718,21 @@ fn decl_keyword_rest<'a>(trimmed: &'a str, keyword: &str) -> Option<&'a str> {
         .then(|| rest.trim_start())
 }
 
-pub fn sampler2d_declarator_names(line: &str) -> Option<Vec<String>> {
+/// `(type, declarator names)` of a uniform sampler-family declaration
+/// (`uniform [precision] <sampler-type> <names>;`), whitespace- and
+/// precision-flexible. `image*` storage types are not sampler-family here:
+/// they have no separated texture/sampler split.
+fn uniform_sampler_declarators(line: &str) -> Option<(String, Vec<String>)> {
     let rest = uniform_decl_rest(line.trim())?;
-    let rest = rest.strip_prefix("sampler2D")?;
-    if !rest.starts_with(char::is_whitespace) {
+    let ty = rest.split_whitespace().next()?;
+    if !(ty.starts_with("sampler") && ty != "sampler"
+        || ty.starts_with("isampler")
+        || ty.starts_with("usampler"))
+    {
+        return None;
+    }
+    let rest = rest[ty.len()..].trim_start();
+    if rest.is_empty() {
         return None;
     }
     let decl = rest.split("//").next().unwrap_or(rest).trim();
@@ -4058,29 +4740,55 @@ pub fn sampler2d_declarator_names(line: &str) -> Option<Vec<String>> {
     if decl.is_empty() {
         return None;
     }
-    Some(
-        split_top_level_commas(decl)
-            .iter()
-            .filter_map(|segment| {
-                let name = segment
-                    .trim()
-                    .split(['[', '='])
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .trim_end_matches(',');
-                is_ident(name).then(|| name.to_string())
-            })
-            .collect(),
-    )
+    let names = split_top_level_commas(decl)
+        .iter()
+        .filter_map(|segment| {
+            let name = segment
+                .trim()
+                .split(['[', '='])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(',');
+            is_ident(name).then(|| name.to_string())
+        })
+        .collect();
+    Some((ty.to_string(), names))
+}
+
+/// Separated texture type for a sampler-family type (`samplerCube` →
+/// `textureCube`, `isampler2D` → `itexture2D`, `usampler3D` → `utexture3D`).
+fn separated_texture_type(ty: &str) -> Option<String> {
+    let (prefix, rest) = if let Some(r) = ty.strip_prefix("isampler") {
+        ("i", r)
+    } else if let Some(r) = ty.strip_prefix("usampler") {
+        ("u", r)
+    } else if let Some(r) = ty.strip_prefix("sampler") {
+        ("", r)
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    Some(format!("{prefix}texture{rest}"))
+}
+
+pub fn sampler2d_declarator_names(line: &str) -> Option<Vec<String>> {
+    let (ty, names) = uniform_sampler_declarators(line)?;
+    (ty == "sampler2D").then_some(names)
 }
 
 pub fn we_extra_sampler_slots(sources: &[&str]) -> HashMap<String, u32> {
     let mut names: Vec<String> = Vec::new();
     for src in sources {
         for line in src.lines() {
-            let Some(declared) = sampler2d_declarator_names(line) else {
-                continue;
+            // Every sampler-family uniform (2D, Cube, 3D, integer and shadow
+            // variants alike) gets a deterministic extra slot: they all take
+            // the separated texture/sampler split in `upgrade_to_naga_glsl450`.
+            let declared = match uniform_sampler_declarators(line) {
+                Some((_, names)) => names,
+                None => continue,
             };
             for name in declared {
                 let standard = (0..8).any(|s| name == format!("g_Texture{s}"));
@@ -4356,7 +5064,12 @@ fn upgrade_to_naga_glsl450(
                 let Some((ty, names)) = decl.split_once(char::is_whitespace) else {
                     continue;
                 };
-                if ty == "sampler2D" {
+                if is_opaque_sampler_or_image_type(ty) {
+                    // Every opaque sampler/image type (samplerCube/3D,
+                    // isampler*/usampler*, shadow variants, image* storage)
+                    // stays out of the std140 block: sampler-family types take
+                    // the separated texture/sampler split in the rewrite
+                    // below, never a UBO field.
                     continue;
                 }
                 // Grouped declarators (`uniform float g_A, g_B, g_C[4];`) each get their
@@ -4540,7 +5253,41 @@ fn upgrade_to_naga_glsl450(
             }
             if let Some(rest) = decl_keyword_rest(t, "attribute") {
                 out.push_str(&format!("layout(location = {attr_loc}) in {rest}\n"));
-                attr_loc += 1;
+                // An array attribute occupies one location per element and a
+                // matrix attribute one per column, so the next attribute's
+                // location advances by array length × matrix columns summed
+                // over every declarator — a flat `+= 1` aliased the following
+                // attribute onto a matrix/array element's slot.
+                let mut attr_rest = rest;
+                loop {
+                    let first = attr_rest.split_whitespace().next().unwrap_or("");
+                    if matches!(first, "highp" | "mediump" | "lowp" | "flat" | "smooth")
+                        && attr_rest.len() > first.len()
+                    {
+                        attr_rest = attr_rest[first.len()..].trim_start();
+                    } else {
+                        break;
+                    }
+                }
+                let mut parts = attr_rest.splitn(2, char::is_whitespace);
+                let ty = parts.next().unwrap_or("");
+                let cols = matrix_columns(ty);
+                let declarators = parts.next().unwrap_or("").trim_end_matches(';');
+                let mut slots: u32 = 0;
+                for segment in split_top_level_commas(declarators) {
+                    let len = segment
+                        .split_once('[')
+                        .and_then(|(_, n)| {
+                            let n = n.trim_end_matches(']').trim();
+                            n.parse::<u32>().ok().or_else(|| {
+                                eval_int_expr(n, &int_defines).and_then(|v| u32::try_from(v).ok())
+                            })
+                        })
+                        .unwrap_or(1)
+                        .max(1);
+                    slots = slots.saturating_add(len.saturating_mul(cols));
+                }
+                attr_loc += slots.max(1);
                 continue;
             }
             if main_pending && (in_main_signature || t.starts_with("void main(")) {
@@ -4585,7 +5332,17 @@ fn upgrade_to_naga_glsl450(
                         .find(|tok| {
                             !matches!(
                                 *tok,
-                                "highp" | "mediump" | "lowp" | "varying" | "in" | "out"
+                                "highp"
+                                    | "mediump"
+                                    | "lowp"
+                                    | "flat"
+                                    | "smooth"
+                                    | "centroid"
+                                    | "noperspective"
+                                    | "sample"
+                                    | "varying"
+                                    | "in"
+                                    | "out"
                             )
                         })
                         .unwrap_or(match width {
@@ -4601,18 +5358,46 @@ fn upgrade_to_naga_glsl450(
                     // converts here (stage `in`/`out` spellings without a
                     // vec width keep their verbatim form, as before).
                     let base = {
-                        let first = t.split_whitespace().next().unwrap_or("");
-                        if matches!(first, "highp" | "mediump" | "lowp") {
-                            t[first.len()..].trim_start()
-                        } else {
-                            t
+                        // Precision/interpolation qualifiers may precede the
+                        // `varying` keyword (`flat varying …`, `smooth highp
+                        // varying …`): strip the whole leading run, not just
+                        // one precision token.
+                        let mut base = t;
+                        loop {
+                            let first = base.split_whitespace().next().unwrap_or("");
+                            if matches!(
+                                first,
+                                "highp"
+                                    | "mediump"
+                                    | "lowp"
+                                    | "flat"
+                                    | "smooth"
+                                    | "centroid"
+                                    | "noperspective"
+                                    | "sample"
+                            ) && base.len() > first.len()
+                            {
+                                base = base[first.len()..].trim_start();
+                            } else {
+                                break;
+                            }
                         }
+                        base
                     };
                     decl_keyword_rest(base, "varying").and_then(|mut rest| {
                         loop {
                             let first = rest.split_whitespace().next()?;
-                            if matches!(first, "highp" | "mediump" | "lowp")
-                                && rest.len() > first.len()
+                            if matches!(
+                                first,
+                                "highp"
+                                    | "mediump"
+                                    | "lowp"
+                                    | "flat"
+                                    | "smooth"
+                                    | "centroid"
+                                    | "noperspective"
+                                    | "sample"
+                            ) && rest.len() > first.len()
                             {
                                 rest = rest[first.len()..].trim_start();
                             } else {
@@ -4641,6 +5426,8 @@ fn upgrade_to_naga_glsl450(
                             continue;
                         }
                         let base = segment.split('[').next().unwrap_or(segment).trim();
+                        // One location per array element, times one per matrix
+                        // column: a `mat4` varying occupies four locations.
                         let slots = segment
                             .split_once('[')
                             .and_then(|(_, n)| {
@@ -4651,7 +5438,8 @@ fn upgrade_to_naga_glsl450(
                                 })
                             })
                             .unwrap_or(1)
-                            .max(1);
+                            .max(1)
+                            .saturating_mul(matrix_columns(ty));
                         let loc = *varying_locs.entry(base.to_string()).or_insert_with(|| {
                             let l = *next_loc;
                             *next_loc += slots;
@@ -4664,10 +5452,8 @@ fn upgrade_to_naga_glsl450(
                 }
                 continue;
             }
-            if t.strip_prefix("uniform")
-                .is_some_and(|r| r.starts_with(char::is_whitespace))
-            {
-                if let Some(declared) = sampler2d_declarator_names(t) {
+            if uniform_decl_rest(t).is_some() {
+                if let Some((sampler_ty, declared)) = uniform_sampler_declarators(t) {
                     // `naga::front::glsl` has no combined `sampler2D` uniform type, so each WE
                     // sampler is split into a `texture2D` at (set 1, binding N) and a `sampler`
                     // at (set 1, binding N + 8); a macro re-combines them at every use site.
@@ -4694,13 +5480,32 @@ fn upgrade_to_naga_glsl450(
                             .or_else(|| extra_sampler_slots.get(name).copied())
                             // Unreachable for a name the pre-scan accepted; stay off slot 0.
                             .unwrap_or(WE_EXTRA_TEXTURE_BINDING_BASE);
+                        // The separated texture type follows the sampler family
+                        // (`samplerCube` -> `textureCube`, `isampler2D` ->
+                        // `itexture2D`, shadow variants keep their suffix); the
+                        // macro still recombines under the original type name.
+                        let texture_ty = separated_texture_type(&sampler_ty)
+                            .unwrap_or_else(|| "texture2D".to_string());
                         out.push_str(&format!(
-                            "layout(set = 1, binding = {slot}) uniform texture2D {name}{WE_TEXTURE_SUFFIX};\n\
+                            "layout(set = 1, binding = {slot}) uniform {texture_ty} {name}{WE_TEXTURE_SUFFIX};\n\
                              layout(set = 1, binding = {}) uniform sampler {name}{WE_SAMPLER_SUFFIX};\n\
-                             #define {name} sampler2D({name}{WE_TEXTURE_SUFFIX}, {name}{WE_SAMPLER_SUFFIX})\n",
+                             #define {name} {sampler_ty}({name}{WE_TEXTURE_SUFFIX}, {name}{WE_SAMPLER_SUFFIX})\n",
                             slot + WE_SAMPLER_BINDING_OFFSET,
                         ));
                     }
+                } else if uniform_decl_rest(t)
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .is_some_and(|ty| {
+                        ty.starts_with("image")
+                            || ty.starts_with("iimage")
+                            || ty.starts_with("uimage")
+                    })
+                {
+                    // Storage-image uniforms have no separated split and no
+                    // UBO home: keep the declaration verbatim (GLSL 450 form)
+                    // instead of dropping it with the UBO uniforms.
+                    out.push_str(line);
+                    out.push('\n');
                 }
                 continue;
             }
@@ -5089,6 +5894,101 @@ mod compat_tests {
         assert!(out.contains("float y = float(z);\n"), "{out}");
         // Grouped declarators: every initialiser is wrapped, uninitialised ones kept.
         assert!(out.contains("int a = int(1), b = int(2);"), "{out}");
+    }
+
+    #[test]
+    fn round12_precision_samplers_interpolation_and_matrix_locations() {
+        // Precision-qualified sampler parses as a sampler, not a UBO field
+        // typed `highp` (and a precision-qualified float lands in the UBO
+        // under its real type).
+        assert_eq!(
+            sampler2d_declarator_names("uniform highp sampler2D g_Texture0;"),
+            Some(vec!["g_Texture0".to_string()])
+        );
+        let vert = "uniform highp sampler2D g_Texture0;\nuniform highp float u_X;\nuniform samplerCube g_Cube;\nuniform sampler2DShadow g_Shadow;\nvoid main() {}\n";
+        let (v450, _, fields, _) = upgrade_to_naga_glsl450(vert, "void main() {}\n");
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.name == "u_X" && f.glsl_type == "float"),
+            "{fields:?}"
+        );
+        assert!(
+            fields.iter().all(|f| f.name != "g_Texture0"
+                && f.name != "g_Cube"
+                && f.name != "g_Shadow"
+                && f.glsl_type != "highp"),
+            "{fields:?}"
+        );
+        assert!(v450.contains("_WeTex"), "{v450}");
+        assert!(v450.contains("textureCube g_Cube_WeTex"), "{v450}");
+        assert!(v450.contains("texture2DShadow g_Shadow_WeTex"), "{v450}");
+        // Interpolation qualifiers on varyings convert like precision ones.
+        let vert = "flat varying vec4 v_X;\nsmooth varying vec3 v_Y;\nvarying flat vec2 v_Z;\nvoid main() {}\n";
+        let frag = "flat varying vec4 v_X;\nvarying vec3 v_Y;\ncentroid varying vec2 v_Z;\nvoid main() {}\n";
+        let (v450, f450, _, _) = upgrade_to_naga_glsl450(vert, frag);
+        assert!(
+            v450.contains("layout(location = 0) out vec4 v_X;"),
+            "{v450}"
+        );
+        assert!(
+            v450.contains("layout(location = 1) out vec3 v_Y;"),
+            "{v450}"
+        );
+        assert!(
+            v450.contains("layout(location = 2) out vec2 v_Z;"),
+            "{v450}"
+        );
+        assert!(f450.contains("layout(location = 0) in vec4 v_X;"), "{f450}");
+        assert!(f450.contains("layout(location = 2) in vec2 v_Z;"), "{f450}");
+        // Attribute locations advance by array length x matrix columns.
+        let vert = "attribute mat4 a_M;\nattribute vec4 a_P;\nattribute vec4 a_Arr[4];\nattribute vec2 a_T;\nvoid main() {}\n";
+        let (v450, _, _, _) = upgrade_to_naga_glsl450(vert, "void main() {}\n");
+        assert!(v450.contains("layout(location = 0) in mat4 a_M;"), "{v450}");
+        assert!(v450.contains("layout(location = 4) in vec4 a_P;"), "{v450}");
+        assert!(
+            v450.contains("layout(location = 5) in vec4 a_Arr[4];"),
+            "{v450}"
+        );
+        assert!(v450.contains("layout(location = 9) in vec2 a_T;"), "{v450}");
+        // Varying locations likewise: a mat4 varying occupies four.
+        let vert = "varying mat4 v_M;\nvarying vec4 v_X;\nvoid main() {}\n";
+        let frag = "varying mat4 v_M;\nvarying vec4 v_X;\nvoid main() {}\n";
+        let (v450, _, _, _) = upgrade_to_naga_glsl450(vert, frag);
+        assert!(
+            v450.contains("layout(location = 4) out vec4 v_X;"),
+            "{v450}"
+        );
+    }
+
+    #[test]
+    fn round12_modulo_indexed_width_and_target_typed_plain_statements() {
+        // Vector indexing is scalar (`v[0]`), array indexing is the element
+        // width (`arr[0]` of vec4) in modulo operand conversion.
+        let out = apply_scalar_conversion_compatibility(
+            "vec4 v;\nvec4 arr[4];\nvec2 a = v[0] % 2.0;\nvec4 b = arr[0] % 2.0;\n",
+        );
+        assert!(out.contains("mod(float(v[0]), float(2.0))"), "{out}");
+        assert!(out.contains("mod(arr[0], vec4(float(2.0)))"), "{out}");
+        // Plain assignments and returns convert target-typed, not only
+        // declaration initializers.
+        let out = apply_scalar_conversion_compatibility(
+            "int x;\nfloat f;\nx = step(a, b);\nf = y % 2;\nif (c) x = step(a, b);\nint g() { return step(a, b); }\nfloat h() { return y % 2; }\n",
+        );
+        assert!(out.contains("x = int(step(a, b));"), "{out}");
+        assert!(out.contains("f = float(mod(float(y), float(2)));"), "{out}");
+        assert!(out.contains("if (c) x = int(step(a, b));"), "{out}");
+        assert!(out.contains("return int(step(a, b));"), "{out}");
+        assert!(
+            out.contains("return float(mod(float(y), float(2)));"),
+            "{out}"
+        );
+        // Truncating assignment through a call RHS uses the declared
+        // return width.
+        let out = apply_truncating_assignment_compatibility(
+            "vec4 getPos() { return vec4(1.0); }\nvec2 d;\nd = getPos();\n",
+        );
+        assert!(out.contains("d = getPos().xy;"), "{out}");
     }
 
     #[test]

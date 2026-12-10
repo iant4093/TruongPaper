@@ -100,6 +100,32 @@ describe('<WorkshopImport />', () => {
     expect(useAppStore.getState().authModalOpen).toBe(false);
   });
 
+  it('a paste dispatched on document.body traverses document listeners yet triggers no inspect (document-listener pin)', async () => {
+    // The window-dispatched paste above cannot reach a DOCUMENT-level
+    // listener (its path never descends through document), so it cannot
+    // prove the absence of a global paste handler. Dispatching on
+    // document.body with bubbles:true traverses body → … → document →
+    // window — exactly the path a document paste listener would see.
+    render(<WorkshopImport />);
+    const seen: string[] = [];
+    const spy = () => { seen.push('document-saw-paste'); };
+    document.addEventListener('paste', spy);
+    try {
+      const evt = new Event('paste', { bubbles: true, cancelable: true }) as Event & { clipboardData: unknown };
+      evt.clipboardData = { getData: () => 'steam://url/CommunityFilePage/2841928371' };
+      await act(async () => { document.body.dispatchEvent(evt); });
+      // Non-vacuous traversal: our own document listener DID see the event…
+      expect(seen).toEqual(['document-saw-paste']);
+      // …yet no app handler intercepted it: not prevented, no inspect
+      // invoke, no sign-in sheet (there is no global paste handler).
+      expect(evt.defaultPrevented).toBe(false);
+      expect(invokeMock).not.toHaveBeenCalled();
+      expect(useAppStore.getState().authModalOpen).toBe(false);
+    } finally {
+      document.removeEventListener('paste', spy);
+    }
+  });
+
   it('pasteInto does not insert into a disabled input', async () => {
     const input = document.createElement('input');
     input.disabled = true;

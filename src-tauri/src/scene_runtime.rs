@@ -343,6 +343,12 @@ pub struct SceneRuntime {
     /// Notes merged in by the host (e.g. [`truongpaper_renderer::SceneRenderer::diagnostics`]).
     extra_diagnostics: DiagnosticsLog,
     script_stats: ScriptStats,
+    /// Layer-exchange sequence (one per `step_scripts` /
+    /// `apply_user_properties` call) and the sequence `strike_layer_exchange`
+    /// last struck on: a strike re-issue that re-hangs on the very layer that
+    /// just overran must not add a second overrun to the same frame.
+    exchange_seq: u64,
+    exchange_struck_seq: u64,
 }
 
 /// Wall-clock cost of the per-frame script step. Printed on drop when the
@@ -439,6 +445,8 @@ impl SceneRuntime {
             time_of_day: None,
             extra_diagnostics: DiagnosticsLog::default(),
             script_stats: ScriptStats::default(),
+            exchange_seq: 0,
+            exchange_struck_seq: u64::MAX,
         };
 
         rt.layer_idx = rt
@@ -787,6 +795,7 @@ impl SceneRuntime {
         left_64: &[f32; 64],
         right_64: &[f32; 64],
     ) -> anyhow::Result<()> {
+        self.exchange_seq = self.exchange_seq.wrapping_add(1);
         // Accrue the no-output idle cap on a push failure too (like the
         // stepped-frame result below): bailing before the accrual froze the
         // clock while the push error repeated every step.
@@ -800,6 +809,7 @@ impl SceneRuntime {
             self.drain_pending_cursor_events();
         }
         let screen = cursor_screen_position(cursor_norm, self.graph.monitor_size.to_array());
+        let step_started = std::time::Instant::now();
         let stepped = self.engine.step_frame_diff(&FrameInput {
             dt,
             runtime: self.elapsed,
@@ -832,7 +842,16 @@ impl SceneRuntime {
         let out = match stepped {
             Ok(out) => out,
             Err(err) => {
-                self.strike_layer_exchange();
+                // An overrun already recorded its strike inside the engine
+                // (elapsed >= the frame budget): re-issuing the layer read
+                // here would re-hang on the same layer and add a SECOND
+                // overrun to this frame, halving the frames-to-disable.
+                // Only non-hang traps (no engine strike) get the re-issue.
+                if step_started.elapsed() >= truongpaper_scenescript::FRAME_BUDGET {
+                    self.drop_disabled_slots(DisableContext::Frame);
+                } else {
+                    self.strike_layer_exchange();
+                }
                 return Err(err);
             }
         };
@@ -1178,6 +1197,7 @@ impl SceneRuntime {
             parsed.is_object(),
             "user properties payload is not a JSON object"
         );
+        self.exchange_seq = self.exchange_seq.wrapping_add(1);
         self.reapply_all = true;
         self.reenable_disabled_slots();
         self.graph.apply_user_properties(&changed_json)?;
@@ -1206,7 +1226,12 @@ impl SceneRuntime {
                 }
             }
         }
-        self.push_layers()?;
+        // Deliver the graph keys to the scripts even when the layer push
+        // fails: buffer the push error (failed layers stay dirty vs
+        // `synced`, so the next push retries them) and still call
+        // `engine.apply_user_properties` — bailing on the push first meant
+        // a trapping sync swallowed the whole property change.
+        let push_result = self.push_layers();
         let applied = self.engine.apply_user_properties(&changed_json);
         // Slots the engine disabled while applying (slow/throwing `applyUserProperties`)
         // are recorded host-side here: throwing ones keep their timers running in the
@@ -1214,8 +1239,10 @@ impl SceneRuntime {
         // such slot and stop stepping — timers included — for good.
         self.drop_disabled_slots(DisableContext::ApplyUserProperties);
         applied?;
-        self.pull_layers()?;
+        let pull_result = self.pull_layers();
         self.settle_scripts();
+        push_result?;
+        pull_result?;
         Ok(())
     }
 
@@ -1425,7 +1452,23 @@ impl SceneRuntime {
                     .get(&self.script_layers[i].1)
                     .is_none_or(|st| !self.layer_matches(i, st))
             })
-            .map(|i| self.graph_layer_state(&self.script_layers[i].1))
+            .map(|i| {
+                let mut state = self.graph_layer_state(&self.script_layers[i].1);
+                // A non-text layer's `text` is the script's own `thisLayer.text`
+                // scratch field, not graph state: pushing the graph's empty
+                // text would erase it (and, for a picture-first name shared
+                // with a text layer behind it, clear that text layer on the
+                // next pull). Carry the synced text over instead.
+                let is_text = self.layer_idx[i].is_some_and(|li| {
+                    matches!(self.graph.layers[li].kind, SceneLayerKind::Text { .. })
+                });
+                if !is_text {
+                    if let Some(synced) = self.synced.get(&self.script_layers[i].1) {
+                        state.text = synced.text.clone();
+                    }
+                }
+                state
+            })
             .collect();
         if changed.is_empty() {
             return Ok(());
@@ -1439,10 +1482,38 @@ impl SceneRuntime {
             self.strike_layer_exchange();
             return Err(err);
         }
-        for s in changed {
-            self.synced.insert(s.name.clone(), s);
+        // `__sync` catches per-layer setField failures (frozen/non-configurable
+        // layer fields) and returns Ok overall: verify by read-back and mark
+        // synced only the layers whose script-side state actually landed.
+        // Failed layers stay dirty and are retried next push (and surfaced
+        // as an error) instead of being silently marked written.
+        let readback = match self.engine.layer_states() {
+            Ok(states) => states,
+            Err(err) => {
+                self.drop_disabled_slots(DisableContext::LayerExchange);
+                return Err(err);
+            }
+        };
+        let mut failed: Vec<String> = Vec::new();
+        for s in &changed {
+            let landed = readback
+                .iter()
+                .find(|st| st.name == s.name)
+                .is_some_and(|st| st == s);
+            if landed {
+                self.synced.insert(s.name.clone(), s.clone());
+            } else {
+                failed.push(s.name.clone());
+            }
         }
-        Ok(())
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "scene {}: host sync of layer(s) {failed:?} failed (setField rejected)",
+                self.graph.scene_path
+            )
+        }
     }
 
     /// Records a strike against the slot a layer-exchange trap attributes to.
@@ -1462,7 +1533,34 @@ impl SceneRuntime {
     /// a scenescript-crate fix (striking inside `changed_layers` /
     /// `sync_layer_states` themselves) would be the exact equivalent.
     fn strike_layer_exchange(&mut self) {
-        let _ = self.engine.layer_states();
+        // One strike re-issue per exchange sequence: a second re-issue in
+        // the same step/apply re-hangs on the same layer and would add a
+        // second strike for one trap.
+        if self.exchange_struck_seq == self.exchange_seq {
+            self.drop_disabled_slots(DisableContext::LayerExchange);
+            return;
+        }
+        self.exchange_struck_seq = self.exchange_seq;
+        // Per-layer reads scan owner keys up to each layer's identity owner,
+        // so across every script layer the union scans (nearly) every slot
+        // key the way collect/sync's owner loop does — a single
+        // `layer_states()` pass breaks at the first identity match per
+        // layer and can miss a trapping `thisLayer` read on a later slot.
+        // Stop at the first error: its wrapper already struck the blamed
+        // slot. Residual: a trapping slot owning no script layer at all,
+        // after every identity owner, is still only reached by the crate's
+        // collect/sync loops (the exact fix lives in the engine's owner
+        // resolution, outside this module).
+        let mut struck = false;
+        for (_, key) in &self.script_layers {
+            if self.engine.layer_state(key).is_err() {
+                struck = true;
+                break;
+            }
+        }
+        if !struck {
+            let _ = self.engine.layer_states();
+        }
         self.drop_disabled_slots(DisableContext::LayerExchange);
     }
 
@@ -1471,6 +1569,27 @@ impl SceneRuntime {
         let changed = match self.engine.changed_layers() {
             Ok(changed) => changed,
             Err(err) => {
+                // Partial pull: collect processed (and snapshot-consumed)
+                // writes for the layers before the trapping one, then lost
+                // them when the whole call threw. Re-read per layer in
+                // registration order up to the first trap and apply those
+                // writes now, so script writes from this frame are not
+                // dropped just because a later layer traps.
+                let mut partial: Vec<LayerState> = Vec::new();
+                for (_, key) in &self.script_layers {
+                    match self.engine.layer_state(key) {
+                        Ok(Some(state)) => {
+                            if self.synced.get(&state.name) != Some(&state) {
+                                partial.push(state);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => break,
+                    }
+                }
+                if !partial.is_empty() {
+                    self.apply_pulled(partial);
+                }
                 self.strike_layer_exchange();
                 return Err(err);
             }
@@ -1584,9 +1703,13 @@ impl SceneRuntime {
 
 /// Field-by-field comparison of a graph layer with a script-side state.
 fn layer_equals(l: &SceneLayer, st: &LayerState) -> bool {
+    // Text equality is per-layer-class: only a text layer's graph text must
+    // match the synced text. A non-text layer's synced `text` is the
+    // script's own `thisLayer.text` value — requiring it empty there made
+    // every push re-send the layer (and erase `thisLayer.text`) each frame.
     let text_eq = match &l.kind {
         SceneLayerKind::Text { text, .. } => *text == st.text,
-        _ => st.text.is_empty(),
+        _ => true,
     };
     text_eq
         && l.transform.origin.to_array() == st.origin

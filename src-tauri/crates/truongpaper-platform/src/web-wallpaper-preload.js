@@ -61,14 +61,26 @@
   // that same payload object, and never re-delivering to a method that
   // returns (A -> B -> A) while the same payload is still buffered (a single
   // remembered pair per method forgot A as soon as B was delivered to).
+  // Records are keyed by fn identity (WeakMaps listener -> fn -> method):
+  // deliveries to other methods no longer evict, in FIFO order, the record
+  // of a still-reachable stable method (only that fn's own oldest payloads
+  // are dropped past the per-fn bound, LRU-touched on a match), and a record
+  // disappears only when the fn itself becomes unreachable. A re-registered
+  // fn that is still reachable therefore still matches its earlier delivery.
   const lastDelivered = new WeakMap();
-  const DELIVERED_SET_LIMIT = 8;
+  const DELIVERED_SET_LIMIT = 32;
+  let deliverySeq = 0;
   const recordDelivery = (listener, name, fn, payload) => {
     try {
-      let rec = lastDelivered.get(listener);
+      let byFn = lastDelivered.get(listener);
+      if (!byFn) {
+        byFn = new WeakMap();
+        lastDelivered.set(listener, byFn);
+      }
+      let rec = byFn.get(fn);
       if (!rec) {
         rec = {};
-        lastDelivered.set(listener, rec);
+        byFn.set(fn, rec);
       }
       let entries = rec[name];
       if (!Array.isArray(entries)) {
@@ -76,31 +88,72 @@
         rec[name] = entries;
       }
       for (let i = entries.length - 1; i >= 0; i--) {
-        if (entries[i].fn === fn && entries[i].payload === payload) entries.splice(i, 1);
+        if (entries[i].payload === payload) entries.splice(i, 1);
       }
-      entries.push({ fn, payload });
+      entries.push({ payload, seq: ++deliverySeq });
       while (entries.length > DELIVERED_SET_LIMIT) entries.shift();
-    } catch (err) { /* non-object listener: delivery tracking is best-effort */ }
+    } catch (err) { /* non-object listener/fn: delivery tracking is best-effort */ }
   };
-  const deliveredMatches = (listener, name, fn, payload) => {
+  const deliveredEntries = (listener, name, fn) => {
     try {
-      const rec = lastDelivered.get(listener);
+      const byFn = lastDelivered.get(listener);
+      const rec = byFn && byFn.get(fn);
       const entries = rec && rec[name];
-      return !!entries && entries.some((e) => e.fn === fn && e.payload === payload);
+      return Array.isArray(entries) ? entries : undefined;
     } catch (err) {
-      return false;
+      return undefined;
     }
   };
-  // Last payload the watcher replayed per listener+method, regardless of the
-  // function identity it replayed to. A getter that returns a fresh bound
+  // Whether recorded `candidates` (payload objects actually delivered)
+  // collectively cover every key of `payload` with an identical value. This
+  // is the key-accurate form of dedupe: a fn that received {a} and later
+  // {b} as separate deltas has received the merged {a,b}, while a fn that
+  // received only {b} has not — identity-only matching against the merged
+  // object cannot tell those cases apart.
+  const payloadCoveredBy = (payload, candidates) => {
+    if (!payload || typeof payload !== 'object' || !candidates.length) return false;
+    const keys = Object.keys(payload);
+    if (!keys.length) return false;
+    return keys.every((key) => candidates.some((c) =>
+      !!c && typeof c === 'object'
+      && Object.prototype.hasOwnProperty.call(c, key)
+      && Object.is(c[key], payload[key])));
+  };
+  const deliveredMatches = (listener, name, fn, payload) => {
+    const entries = deliveredEntries(listener, name, fn);
+    if (!entries || !entries.length) return false;
+    const at = entries.findIndex((e) => e.payload === payload);
+    if (at >= 0) {
+      // LRU touch (sequence preserved): a matched re-registration keeps this
+      // payload at the recent end of this fn's own list.
+      entries.push(entries.splice(at, 1)[0]);
+      return true;
+    }
+    return payloadCoveredBy(payload, entries.map((e) => e.payload));
+  };
+  // Whether this fn+payload was recorded *after* `sinceSeq` — i.e. during the
+  // dispatch currently in progress, not by an earlier dispatch that happens
+  // to reuse the same payload object.
+  const deliveredMatchesSince = (listener, name, fn, payload, sinceSeq) => {
+    const entries = deliveredEntries(listener, name, fn);
+    return !!entries && entries.some((e) => e.payload === payload && e.seq > sinceSeq);
+  };
+  // Payloads recorded per listener+method (bounded list), regardless of the
+  // function identity they replayed to. A getter that returns a fresh bound
   // function on every access defeats fn-identity dedupe (the resolved fn
   // differs every 50 ms tick); the watcher still replays at most once per
-  // payload per method unless the payload itself changed.
+  // covered payload per method unless the payload itself changed. Matching
+  // is by identity or key coverage (`payloadCoveredBy`) over the recorded
+  // payloads, so a regular dispatch records only the delta actually passed
+  // (not the merged buffered payload) without losing suppression once the
+  // recorded deltas collectively cover the merged payload.
   const watcherReplayed = new WeakMap();
   const watcherReplayMatches = (listener, name, payload) => {
     try {
       const rec = watcherReplayed.get(listener);
-      return !!rec && rec[name] === payload;
+      const recorded = rec && rec[name];
+      if (!Array.isArray(recorded) || !recorded.length) return false;
+      return recorded.includes(payload) || payloadCoveredBy(payload, recorded);
     } catch (err) {
       return false;
     }
@@ -112,7 +165,15 @@
         rec = {};
         watcherReplayed.set(listener, rec);
       }
-      rec[name] = payload;
+      let recorded = rec[name];
+      if (!Array.isArray(recorded)) {
+        recorded = [];
+        rec[name] = recorded;
+      }
+      const at = recorded.indexOf(payload);
+      if (at >= 0) recorded.splice(at, 1);
+      recorded.push(payload);
+      while (recorded.length > DELIVERED_SET_LIMIT) recorded.shift();
     } catch (err) { /* best-effort, as above */ }
   };
   // Listeners already instrumented, by object identity. A WeakSet needs no
@@ -137,28 +198,36 @@
     // `wallpaperPropertyListener` mid-dispatch.
     const listener = propertyListener;
     if (!listener) return;
+    const dispatchStartSeq = deliverySeq;
     for (const [name, payload] of [
       ['applyUserProperties', propsPayload],
       ['applyGeneralProperties', generalSettings],
     ]) {
       if (!payload) continue;
-      // Record the *merged* buffered payload (what the watcher/setter
-      // replay paths compare against), not the raw dispatch delta: for
-      // user properties `payload` here may be just the delta, while the
-      // buffered/replayed payload is the merged `cachedProps`. Recording
-      // the delta made watcher dedupe miss and replay the merged payload
-      // a second time. General settings are replaced wholesale, so their
-      // merged payload is the payload itself. Computed before the call so
-      // a throwing method can still be marked attempted below.
+      // Two payload identities are in play. Both delivery records (per-fn
+      // and the fn-agnostic watcher marker) must name only what was
+      // actually called with (`payload`): on a regular dispatch that is
+      // just the delta, so recording the merged `cachedProps` would falsely
+      // claim this fn received keys it never saw (e.g. a method installed
+      // after an earlier dispatch) and watcher/setter replay would then
+      // wrongly suppress the merged payload it still needs. Matching keys
+      // off identity *or* collective key coverage (`payloadCoveredBy`)
+      // keeps suppression accurate once the recorded deltas do collectively
+      // cover the merged payload. `deliveredPayload` (merged buffered
+      // payload: `cachedProps`/`cachedGeneral`) is retained only for the
+      // consult checks and for throw-attempt marking below. (On the
+      // setter-replay path `payload` already is the merged payload, so the
+      // two coincide there.)
       const deliveredPayload =
         name === 'applyUserProperties' ? (cachedProps || payload) : (cachedGeneral || payload);
+      let fn;
       try {
         // Resolve the method at call time through the listener's getter on
         // every dispatch — never a function snapshot captured earlier, so a
         // method replaced on the instance/prototype since is the one called.
         // The read is inside the try: a throwing getter for one method must
         // not break delivery of the other.
-        const fn = listener[name];
+        fn = listener[name];
         if (typeof fn !== 'function') continue;
         if (consultDelivered && deliveredMatches(listener, name, fn, deliveredPayload)) continue;
         if (consultDelivered && watcherReplayMatches(listener, name, deliveredPayload)) {
@@ -174,18 +243,37 @@
           try { freshPerAccess = listener[name] !== fn; } catch (err) { freshPerAccess = false; }
           if (freshPerAccess) continue;
         }
+        // Regular dispatch only suppresses a delivery already made *during
+        // this dispatch*: e.g. the applyUserProperties call above assigned
+        // applyGeneralProperties, whose accessor replay delivered this same
+        // general payload (recorded by replay) to this same fn before the
+        // outer loop reached general properties. An identical payload
+        // recorded by an earlier dispatch does not suppress (regular
+        // dispatches always deliver), hence the sequence guard.
+        if (!consultDelivered && deliveredMatchesSince(listener, name, fn, payload, dispatchStartSeq)) continue;
         fn.call(listener, payload);
-        recordDelivery(listener, name, fn, deliveredPayload);
+        recordDelivery(listener, name, fn, payload);
         // Also record the watcher-replay marker (shared dedupe): a getter
         // returning a fresh bound function per access defeats fn-identity
         // `deliveredMatches` in the watcher, and without this marker the
         // watcher would replay the same payload again on its next tick.
-        recordWatcherReplay(listener, name, deliveredPayload);
+        // Recorded with the exact payload passed, like the per-fn record.
+        recordWatcherReplay(listener, name, payload);
       } catch (err) {
-        // Mark the attempt (fn-agnostic, per method name) so a throwing
-        // fresh-bound method is not retried every watcher tick with the
-        // same payload.
-        recordWatcherReplay(listener, name, deliveredPayload);
+        // Mark the attempt per-fn (like accessor replay) as well as
+        // fn-agnostically (per method name): a stable throwing fn must not
+        // be retried with the same payload by watcher/setter replay, and a
+        // throwing fresh-bound method is not retried every watcher tick.
+        // Success records only the delta actually passed, but a throw also
+        // records the merged buffered payload: watcher/setter replay checks
+        // that identity, and retrying a throwing method with the buffered
+        // payload would duplicate its partial init.
+        if (typeof fn === 'function') {
+          recordDelivery(listener, name, fn, payload);
+          if (deliveredPayload !== payload) recordDelivery(listener, name, fn, deliveredPayload);
+        }
+        recordWatcherReplay(listener, name, payload);
+        if (deliveredPayload !== payload) recordWatcherReplay(listener, name, deliveredPayload);
         console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
     }
@@ -252,10 +340,27 @@
         catch (err) { return undefined; }
       }
       if (ownDesc.get === own.getter) {
-        // A value assigned through our setter (`own.hasOwn`) wins over the
-        // original getter captured at instrumentation time: the page's
-        // later assignment replaces the method the getter used to return.
-        if (own.hasOwn) return unwrapFallbackWrapper(own.value);
+        // A value assigned through our setter (`own.hasOwn`) normally wins
+        // over the original getter captured at instrumentation time: the
+        // page's later assignment replaces the method the getter used to
+        // return. Exception: when that assignment also ran through a
+        // foreign setter (`own.sourceGetter` pair) that stored a wrapped/
+        // bound version readable via the getter, the getter result is the
+        // method a plain read of the property would now return, so dispatch
+        // must use it rather than the raw boxed assignment. A getter that
+        // yields no function (side-effect-only setter) or throws keeps the
+        // boxed value, preserving delivery.
+        if (own.hasOwn) {
+          if (own.sourceGetter) {
+            try {
+              const fromGetter = unwrapFallbackWrapper(own.sourceGetter.call(listener));
+              if (typeof fromGetter === 'function' && fromGetter !== unwrapFallbackWrapper(own.value)) {
+                return fromGetter;
+              }
+            } catch (err) { /* fall through to the boxed assignment below */ }
+          }
+          return unwrapFallbackWrapper(own.value);
+        }
         // Our accessor replaced the listener's own getter: call that
         // original getter live on every resolve instead of the value it
         // returned at instrumentation time, so later dynamic results
@@ -352,11 +457,13 @@
             recordDelivery(listener, name, current, payload);
             recordWatcherReplay(listener, name, payload);
           } catch (err) {
-            // Mark the attempt fn-agnostically (per method name + payload):
-            // a throwing fresh-bound method resolves to a new identity
-            // every tick, so without this marker it would be retried (and
-            // log) every 50 ms with the same payload. It is retried only
-            // when the buffered payload itself changes.
+            // Mark the attempt per-fn (like accessor replay) as well as
+            // fn-agnostically (per method name + payload): a throwing
+            // fresh-bound method resolves to a new identity every tick, so
+            // without these markers it would be retried (and log) every
+            // 50 ms with the same payload. It is retried only when the
+            // buffered payload itself changes.
+            recordDelivery(listener, name, current, payload);
             recordWatcherReplay(listener, name, payload);
             console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
           }
@@ -400,7 +507,7 @@
         own = boxes && boxes[name];
       } catch (err) { own = undefined; }
       if (!own) {
-        own = { hasOwn: false, value: undefined, getter: undefined, sourceGetter: undefined, sourceSetter: undefined, setter: undefined, callingSourceSetter: false };
+        own = { hasOwn: false, value: undefined, getter: undefined, sourceGetter: undefined, sourceSetter: undefined, sourceSetterFromPrototype: false, setter: undefined, callingSourceSetter: false };
         try {
           let boxes = listenerMethodOwn.get(listener);
           if (!boxes) {
@@ -435,6 +542,7 @@
           // An own data property shadows any prototype setter (assignment
           // never calls it), so there is no foreign setter to preserve.
           own.sourceSetter = undefined;
+          own.sourceSetterFromPrototype = false;
         } else if (existing && existing.get && existing.get !== own.getter) {
           own.sourceGetter = existing.get;
           // Getter+setter foreign accessor: installing our accessor below
@@ -443,6 +551,10 @@
           // setter can still run its side effects on assignment.
           own.sourceSetter = (typeof existing.set === 'function' && existing.set !== own.setter)
             ? existing.set : undefined;
+          // This setter (if any) came from the listener's own foreign
+          // accessor, which shadows the prototype: never recapture a
+          // prototype setter in its place.
+          own.sourceSetterFromPrototype = false;
           own.hasOwn = false;
           own.value = undefined;
         } else if (existing && !existing.get && existing.set) {
@@ -454,6 +566,7 @@
           own.value = undefined;
           own.sourceGetter = undefined;
           own.sourceSetter = undefined;
+          own.sourceSetterFromPrototype = false;
           preserveForeignSetter = true;
         } else if (!existing) {
           own.hasOwn = false;
@@ -465,10 +578,15 @@
           // delivery itself stays via the own-value box. A prototype
           // getter is not captured: resolve walks the chain live.
           own.sourceSetter = findPrototypeSetter(listener, name);
+          // Remember this setter came from the prototype so the assignment
+          // path can recapture it if the prototype gains/replaces its
+          // setter after instrumentation (see listenerSetter).
+          own.sourceSetterFromPrototype = true;
         }
       } catch (err) { /* unreadable descriptor: resolve dynamically below */ }
       const replay = (fn) => {
         let payload = null;
+        let targetFn = fn;
         try {
           // Only the *active* listener replays: an instrumented listener
           // that has been replaced keeps its setter, and a late assignment
@@ -483,9 +601,20 @@
             name === 'applyUserProperties' ? cachedProps :
             name === 'applyGeneralProperties' ? cachedGeneral : null;
           if (!payload) return;
-          if (deliveredMatches(listener, name, fn, payload)) return;
-          fn.call(listener, payload);
-          recordDelivery(listener, name, fn, payload);
+          // If a foreign setter stored a wrapped/bound fn readable via its
+          // getter, replay to that getter result (see resolveListenerMethod
+          // box precedence), not the raw assigned fn. Skipped while a
+          // foreign setter is on the stack (reentrant inner assignment):
+          // that setter has not run for this fn, so its getter is stale.
+          if (own.sourceGetter && !own.callingSourceSetter) {
+            try {
+              const resolved = resolveListenerMethod(listener, name, own);
+              if (typeof resolved === 'function') targetFn = resolved;
+            } catch (err) { /* keep the assigned fn */ }
+          }
+          if (deliveredMatches(listener, name, targetFn, payload)) return;
+          targetFn.call(listener, payload);
+          recordDelivery(listener, name, targetFn, payload);
           recordWatcherReplay(listener, name, payload);
         } catch (err) {
           // Record the attempt per-fn as well as fn-agnostically: a stable
@@ -493,7 +622,7 @@
           // invoked a second time with the same payload (its `lastSeen`
           // change would otherwise replay it, duplicating partial init).
           if (payload) {
-            recordDelivery(listener, name, fn, payload);
+            recordDelivery(listener, name, targetFn, payload);
             recordWatcherReplay(listener, name, payload);
           }
           console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
@@ -522,21 +651,32 @@
           // setter cannot break it. The reentry guard covers a foreign
           // setter that assigns this same property. A throwing foreign
           // setter is logged, not allowed to break replay below.
-          if (own.sourceSetter && own.sourceSetter !== listenerSetter && !own.callingSourceSetter) {
+          // A prototype setter captured at instrumentation time may since
+          // have been added/replaced on the prototype: when the captured
+          // setter came from the prototype (or none existed then), re-resolve
+          // it on every assignment instead of trusting the stale capture.
+          let sourceSetter = own.sourceSetter;
+          if (own.sourceSetterFromPrototype) {
+            sourceSetter = findPrototypeSetter(listener, name);
+            own.sourceSetter = sourceSetter;
+          }
+          if (sourceSetter && sourceSetter !== listenerSetter && !own.callingSourceSetter) {
             own.callingSourceSetter = true;
             try {
-              own.sourceSetter.call(listener, fn);
+              sourceSetter.call(listener, fn);
             } catch (err) {
               console.error('[TruongPaper WebBridge] ' + name + ' setter error:', err);
             } finally {
               own.callingSourceSetter = false;
             }
           }
+          // Reentrant assignment during the foreign setter replaced the box
+          // (and the inner setter already replayed the newer fn): the outer
+          // assignment is superseded and must not replay its stale fn.
+          if (!own.hasOwn || own.value !== fn) return;
           if (typeof fn !== 'function') return;
           replay(fn);
         };
-        own.getter = listenerGetter;
-        own.setter = listenerSetter;
         Object.defineProperty(listener, name, {
           configurable: true,
           enumerable: true,
@@ -546,6 +686,18 @@
           get: listenerGetter,
           set: listenerSetter,
         });
+        // Only claim this accessor as ours (`own.getter`/`own.setter`, which
+        // resolveListenerMethod compares against the installed descriptor)
+        // once defineProperty has actually installed it — verified by
+        // descriptor identity. Pre-setting them before a define that is
+        // refused would make resolve treat a foreign/previous getter as
+        // ours (or recurse through it) instead of as a foreign getter.
+        const installedDesc = Object.getOwnPropertyDescriptor(listener, name);
+        if (!installedDesc || installedDesc.get !== listenerGetter || installedDesc.set !== listenerSetter) {
+          throw new Error('[TruongPaper WebBridge] accessor installation not verified for ' + name);
+        }
+        own.getter = listenerGetter;
+        own.setter = listenerSetter;
         watchListenerMethod(listener, name, own);
         continue;
       } catch (err) {

@@ -539,20 +539,101 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         // Foreign-content (SVG/MathML) element stack: inside it, HTML
         // raw-text/script tokenisation does not apply (a `<script>` there is
         // a foreign element, not HTML script data) and `<![CDATA[` is a real
-        // CDATA section. HTML integration points (foreignObject etc.) are
-        // not modelled: content under them stays foreign here, which can
-        // only reject a marker that spec parsing would accept (safe side).
+        // CDATA section. HTML integration points (foreignObject etc.) ARE
+        // modelled for current-node purposes below (a token there is
+        // processed as HTML), while raw-text gating on the svg/math stack
+        // alone stays on the safe side.
         let mut foreign_stack: Vec<String> = Vec::new();
-        // Special HTML elements opened inside foreign content: while one is
-        // the current node, a `</svg>`/`</math>` end tag is ignored by the
-        // "in body" end-tag rule (only a foreign current node pops the
-        // matching foreign element), so the foreign stack only pops when
-        // this is empty. Shared by the main scanner and the template
-        // scanner (svg-in-template).
+        // Foreign elements currently open inside the foreign content
+        // (svg/math roots plus their foreign descendants, e.g. `g`,
+        // `circle`, `foreignObject`): the top is the current foreign node,
+        // which decides integration-point status. Shared by both scanners.
+        let mut foreign_elem_stack: Vec<String> = Vec::new();
+        // HTML elements opened inside foreign content (at an integration
+        // point, below one, or as a breakout element — specials AND
+        // non-specials, per the spec open-element stack): while one is the
+        // current node, a `</svg>`/`</math>` end tag is ignored by the
+        // foreign-content end-tag rule (the loop through the open-element
+        // stack hits an HTML element first), so the foreign stack only
+        // pops when this is empty. Shared by the main scanner and the
+        // template scanner (svg-in-template).
         let mut foreign_html_open: Vec<String> = Vec::new();
+        // Integration points (name-based union approximation): SVG
+        // foreignObject/desc/title (HTML integration points) and MathML
+        // mi/mo/mn/ms/mtext (text integration points) / annotation-xml.
+        const INTEGRATION_POINT_TAGS: [&str; 9] = [
+            "foreignobject",
+            "desc",
+            "title",
+            "mi",
+            "mo",
+            "mn",
+            "ms",
+            "mtext",
+            "annotation-xml",
+        ];
+        // Breakout start tags: in foreign content (current node not an
+        // integration point) these are processed as HTML tokens, becoming
+        // HTML elements below the integration point.
+        const BREAKOUT_TAGS: [&str; 44] = [
+            "b",
+            "big",
+            "blockquote",
+            "body",
+            "br",
+            "center",
+            "code",
+            "dd",
+            "div",
+            "dl",
+            "dt",
+            "em",
+            "embed",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "head",
+            "hr",
+            "i",
+            "img",
+            "li",
+            "listing",
+            "menu",
+            "meta",
+            "nobr",
+            "ol",
+            "p",
+            "pre",
+            "ruby",
+            "s",
+            "small",
+            "span",
+            "strong",
+            "strike",
+            "sub",
+            "sup",
+            "table",
+            "tt",
+            "u",
+            "ul",
+            "var",
+        ];
+        // Void HTML elements: never left open as the current node (a void
+        // special inside foreign content pops immediately).
+        const VOID_HTML_TAGS: [&str; 17] = [
+            "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img",
+            "input", "link", "meta", "param", "source", "track", "wbr",
+        ];
         // HTML "special" category elements (subset sufficient for the
         // current-node test above): an end tag for one of these inside
-        // foreign content makes it the current node.
+        // foreign content makes it the current node. Retained as the
+        // reference subset behind the broader HTML-inserted tracking
+        // above (integration points + breakouts now cover specials and
+        // non-specials alike).
+        #[allow(dead_code)]
         const SPECIAL_HTML_TAGS: [&str; 81] = [
             "address",
             "applet",
@@ -929,16 +1010,37 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                         // and `<![CDATA[` is a real section.
                                         if !self_closing {
                                             foreign_stack.push(tname.clone());
+                                            foreign_elem_stack.push(tname.clone());
                                         }
                                     } else if !foreign_stack.is_empty() {
-                                        // Foreign element inside the template:
-                                        // no HTML raw-text/nested-template
-                                        // state; only the current-node
-                                        // (special HTML) bookkeeping applies.
-                                        if !self_closing
-                                            && SPECIAL_HTML_TAGS.contains(&tname.as_str())
-                                        {
-                                            foreign_html_open.push(tname.clone());
+                                        // Element inside foreign content in
+                                        // the template: no HTML raw-text/
+                                        // nested-template state; only the
+                                        // current-node bookkeeping applies —
+                                        // mirrored from the main scanner
+                                        // (HTML-inserted at/below an
+                                        // integration point or breakout,
+                                        // solidus ignored there, voids never
+                                        // left open; otherwise foreign).
+                                        let at_integration = foreign_html_open.is_empty()
+                                            && foreign_elem_stack.last().is_some_and(|n| {
+                                                INTEGRATION_POINT_TAGS.contains(&n.as_str())
+                                            });
+                                        let below_html = !foreign_html_open.is_empty();
+                                        let html_inserted = below_html
+                                            || at_integration
+                                            || BREAKOUT_TAGS.contains(&tname.as_str());
+                                        if html_inserted {
+                                            let solidus_ignored = at_integration
+                                                || below_html
+                                                || BREAKOUT_TAGS.contains(&tname.as_str());
+                                            if !VOID_HTML_TAGS.contains(&tname.as_str())
+                                                && (!self_closing || solidus_ignored)
+                                            {
+                                                foreign_html_open.push(tname.clone());
+                                            }
+                                        } else if !self_closing {
+                                            foreign_elem_stack.push(tname.clone());
                                         }
                                     } else if tname == "script" {
                                         template_nested = "script".to_string();
@@ -967,13 +1069,18 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 } else if ended && closing {
                                     if tname == "svg" || tname == "math" {
                                         // Same current-node rule as the main
-                                        // scanner: ignored while a special
-                                        // HTML element is open inside it.
+                                        // scanner: ignored while any HTML
+                                        // element is open inside it.
                                         if foreign_html_open.is_empty() {
                                             if let Some(pos) =
                                                 foreign_stack.iter().rposition(|n| n == &tname)
                                             {
                                                 foreign_stack.truncate(pos);
+                                            }
+                                            if let Some(pos) =
+                                                foreign_elem_stack.iter().rposition(|n| n == &tname)
+                                            {
+                                                foreign_elem_stack.truncate(pos);
                                             }
                                         }
                                     } else if tname == "template"
@@ -986,6 +1093,12 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                             foreign_html_open.iter().rposition(|n| n == &tname)
                                         {
                                             foreign_html_open.truncate(pos);
+                                        } else if foreign_html_open.is_empty() {
+                                            if let Some(pos) =
+                                                foreign_elem_stack.iter().rposition(|n| n == &tname)
+                                            {
+                                                foreign_elem_stack.truncate(pos);
+                                            }
                                         }
                                     }
                                 }
@@ -1114,18 +1227,34 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         state_before,
                         TagAttrState::BetweenAttrs | TagAttrState::AfterAttrName
                     ) && lower_bytes.get(i.wrapping_sub(2)) == Some(&b'/');
+                    // Current foreign node BEFORE this tag is processed:
+                    // an integration point only when no HTML element is
+                    // already open below it (`foreign_html_open` empty —
+                    // below an HTML element the current node is that
+                    // element, in HTML content either way).
+                    let at_integration_point = foreign_html_open.is_empty()
+                        && foreign_elem_stack
+                            .last()
+                            .is_some_and(|n| INTEGRATION_POINT_TAGS.contains(&n.as_str()));
+                    let below_html = !foreign_html_open.is_empty();
                     if tag_closing {
                         if tag_name == "svg" || tag_name == "math" {
                             // Only pop the matching foreign element when the
-                            // current node is foreign: while a special HTML
-                            // element opened inside the foreign content is
-                            // still open (`foreign_html_open`), this end tag
-                            // is ignored and the foreign element stays open.
+                            // current node is foreign: while ANY HTML element
+                            // (special or not) opened inside the foreign
+                            // content is still open (`foreign_html_open`),
+                            // this end tag is ignored and the foreign
+                            // element stays open.
                             if foreign_html_open.is_empty() {
                                 if let Some(pos) =
                                     foreign_stack.iter().rposition(|n| n == &tag_name)
                                 {
                                     foreign_stack.truncate(pos);
+                                }
+                                if let Some(pos) =
+                                    foreign_elem_stack.iter().rposition(|n| n == &tag_name)
+                                {
+                                    foreign_elem_stack.truncate(pos);
                                 }
                             }
                         } else if was_foreign {
@@ -1133,6 +1262,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                                 foreign_html_open.iter().rposition(|n| n == &tag_name)
                             {
                                 foreign_html_open.truncate(pos);
+                            } else if foreign_html_open.is_empty() {
+                                // Foreign descendant end tag: pop the
+                                // foreign element stack at the match.
+                                if let Some(pos) =
+                                    foreign_elem_stack.iter().rposition(|n| n == &tag_name)
+                                {
+                                    foreign_elem_stack.truncate(pos);
+                                }
                             }
                         }
                     } else if (tag_name == "svg" || tag_name == "math") && !self_closing {
@@ -1141,21 +1278,46 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                         // an inner `</svg>` pops only the inner element
                         // (the rposition truncate above), never the outer.
                         foreign_stack.push(tag_name.clone());
-                    } else if was_foreign
-                        && !self_closing
-                        && SPECIAL_HTML_TAGS.contains(&tag_name.as_str())
-                    {
-                        // A special HTML element inside foreign content
-                        // becomes the current node until its end tag.
-                        foreign_html_open.push(tag_name.clone());
+                        foreign_elem_stack.push(tag_name.clone());
+                    } else if was_foreign {
+                        let html_inserted = below_html
+                            || at_integration_point
+                            || BREAKOUT_TAGS.contains(&tag_name.as_str());
+                        if html_inserted {
+                            // An HTML element inside foreign content becomes
+                            // the current node until its end tag. The
+                            // self-closing solidus is IGNORED at integration
+                            // points (and below an already-HTML node, and
+                            // for breakout elements reprocessed as HTML):
+                            // a non-void element stays open there. Void
+                            // elements are never left as current nodes —
+                            // they pop immediately.
+                            let solidus_ignored = at_integration_point
+                                || below_html
+                                || BREAKOUT_TAGS.contains(&tag_name.as_str());
+                            if !VOID_HTML_TAGS.contains(&tag_name.as_str())
+                                && (!self_closing || solidus_ignored)
+                            {
+                                foreign_html_open.push(tag_name.clone());
+                            }
+                        } else if !self_closing {
+                            // A foreign element: track it as the current
+                            // foreign node (integration-point tests, pops).
+                            foreign_elem_stack.push(tag_name.clone());
+                        }
                     }
-                    // Current-node check: a special HTML element opened
-                    // inside foreign content (`foreign_html_open`) IS the
-                    // current node, so HTML-namespace tokens handled here
-                    // (frameset/plaintext below) apply even though the
-                    // foreign stack still holds the svg/math ancestor —
-                    // the stack alone must not gate them (stale-stack bug).
-                    let current_is_html = !was_foreign || !foreign_html_open.is_empty();
+                    // Current-node check: an HTML element opened inside
+                    // foreign content (`foreign_html_open`, incl.
+                    // non-special breakout elements) IS the current node,
+                    // and at an integration point tokens are processed as
+                    // HTML — so frameset/plaintext handling below applies
+                    // in both cases even though the foreign stack still
+                    // holds the svg/math ancestor (stale-stack bug).
+                    let current_is_html = !was_foreign
+                        || !foreign_html_open.is_empty()
+                        || foreign_elem_stack
+                            .last()
+                            .is_some_and(|n| INTEGRATION_POINT_TAGS.contains(&n.as_str()));
                     if !tag_closing && current_is_html && tag_name == "frameset" {
                         // Bounded frameset-context latch (see the variable
                         // declaration): script tags from here on are ignored
@@ -1790,6 +1952,10 @@ mod tests {
             // is the current node inside the foreign content: the marker
             // script that follows is still foreign.
             "<svg><div></svg><script id=\"valve-ssr-data\">{}</script></div></svg>",
+            // Same rule for a NON-special breakout element (`span`): it is
+            // on the open-element stack below the integration point, so
+            // `</svg>` is ignored and the marker script stays foreign.
+            "<svg><span></svg><script id=\"valve-ssr-data\">{}</script></span></svg>",
         ] {
             let page = parse_browse_page(&format!("{decoy}{real}"))
                 .unwrap_or_else(|e| panic!("decoy {decoy:?} accepted as marker: {e}"));
@@ -1825,6 +1991,21 @@ mod tests {
             parse_browse_page(&swallowed).is_err(),
             "plaintext must swallow the rest of the document"
         );
+        // `<plaintext>` at an HTML integration point (inside
+        // `<foreignObject>`) is an HTML token: it swallows the rest too.
+        let swallowed_at_integration =
+            format!("<svg><foreignObject><plaintext></foreignObject></svg>{real}");
+        assert!(
+            parse_browse_page(&swallowed_at_integration).is_err(),
+            "plaintext at an integration point must swallow the rest"
+        );
+        // A void special inside foreign content (`<br>`) is not left as
+        // the current node: `</svg>` pops normally and the real marker
+        // after it is accepted.
+        let void_popped = format!("<svg><br></svg>{real}");
+        let page = parse_browse_page(&void_popped).expect("void-pop marker page parses");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].preview.title, "Ocean");
         // Whitespace around `=` (after-attribute-name state): the pending
         // `id` name still owns the quoted marker value.
         let spaced = real.replacen("id=\"valve-ssr-data\"", "id = \"valve-ssr-data\"", 1);

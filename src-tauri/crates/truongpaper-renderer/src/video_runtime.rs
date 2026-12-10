@@ -475,17 +475,70 @@ fn refuse_symlink(path: &Path, what: &str) -> io::Result<()> {
     }
 }
 
+/// Opens the cache file fd-first, without following a symlink and without
+/// ever blocking on a FIFO/device swapped in after the metadata checks
+/// (the `O_NOFOLLOW | O_NONBLOCK` pattern used elsewhere in the crate/app;
+/// raw flag values per platform, as we-formats does for `O_NONBLOCK`).
+/// Non-Unix targets keep the stat-then-open shape — Windows has no FIFO
+/// blocking hazard — with the same handle re-verification in the caller.
+fn open_cached_video_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Linux: O_NOFOLLOW 0o200000, O_NONBLOCK 0o4000. macOS/BSD:
+        // O_NOFOLLOW 0x0100, O_NONBLOCK 0x4.
+        let flags: i32 = if cfg!(target_os = "linux") {
+            0o200000 | 0o4000
+        } else {
+            0x0100 | 0x4
+        };
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+    }
+    #[cfg(not(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )
+    )))]
+    {
+        fs::File::open(path)
+    }
+}
+
 /// Compare in bounded chunks rather than allocating a second copy of a large MP4.
 fn cached_video_matches(path: &Path, bytes: &[u8]) -> bool {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return false;
     }
     // Metadata (regular file, exact length) before opening: opening a FIFO or
-    // device path first could block or read unboundedly.
+    // device path first could block or read unboundedly. The open itself is
+    // fd-first no-follow/non-blocking (`open_cached_video_file`), so a path
+    // swapped after this stat cannot redirect the read or wedge the open;
+    // the handle metadata re-check below is the authoritative verdict.
     if !fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64) {
         return false;
     }
-    let Ok(mut file) = fs::File::open(path) else {
+    let Ok(mut file) = open_cached_video_file(path) else {
         return false;
     };
     if !file

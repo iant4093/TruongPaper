@@ -638,6 +638,80 @@ fn property_scripts_and_script_output() {
 }
 
 #[test]
+fn round12_dup_keys_cross_class_and_collision_checked() {
+    let t = TempDir::new("sg-dup12");
+    write_image_assets(&t);
+    let g = load(
+        &t,
+        r#"{
+            "general": {},
+            "objects": [
+                { "name": "Dup", "image": "models/img.json" },
+                { "name": "Dup", "text": "Hello" },
+                { "name": "Dup#dup1", "image": "models/img.json" }
+            ]
+        }"#,
+        None,
+    );
+    assert_eq!(g.layers.len(), 3);
+    // Keys are unique across classes, and the generated dup key does not
+    // alias the third layer actually named `Dup#dup1`.
+    let keys: std::collections::HashSet<String> = g.layers.iter().map(|l| l.key()).collect();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert_ne!(g.layers[1].key(), "Dup");
+    // Class-aware text lookup still finds the text layer by plain name.
+    assert_eq!(g.find_text_layer("Dup"), Some(1));
+    assert!(matches!(g.layers[1].kind, SceneLayerKind::Text { .. }));
+}
+
+#[test]
+fn round12_apply_layer_state_resolves_pseudo_group_layer() {
+    let t = TempDir::new("sg-pseudo12");
+    write_image_assets(&t);
+    let mut g = load(
+        &t,
+        r#"{
+            "general": {},
+            "objects": [
+                { "id": 10, "name": "Group", "origin": "10 0 0" },
+                { "id": 11, "name": "Child", "parent": 10, "image": "models/img.json", "origin": "1 0 0" }
+            ]
+        }"#,
+        None,
+    );
+    // The group has no layer (transform-only parent), but scripted state
+    // for it resolves to its node transform and moves its child.
+    assert!(g.apply_layer_state(
+        "Group",
+        Vec3::new(100.0, 0.0, 0.0),
+        Vec3::ONE,
+        Vec3::ZERO,
+        Vec2::ONE,
+        Vec3::ONE,
+        1.0,
+        true,
+    ));
+    let (_, transform) = g.object_node(0).unwrap();
+    assert_eq!(transform.origin, Vec3::new(100.0, 0.0, 0.0));
+    let child = &g.layers[g.find_layer("Child").unwrap()];
+    assert!(
+        (child.world_matrix.w_axis.x - 101.0).abs() < 1e-4,
+        "{}",
+        child.world_matrix
+    );
+    assert!(!g.apply_layer_state(
+        "Ghost",
+        Vec3::ZERO,
+        Vec3::ONE,
+        Vec3::ZERO,
+        Vec2::ONE,
+        Vec3::ONE,
+        1.0,
+        true,
+    ));
+}
+
+#[test]
 fn load_errors() {
     let t = TempDir::new("sg-errors");
     let vfs = mount(&t);

@@ -85,6 +85,10 @@ describe('services/updates', () => {
     await vi.advanceTimersByTimeAsync(1500);
     await expect(p).resolves.toMatchObject({ version: '1.1.0' });
     expect(checkMock).toHaveBeenCalledTimes(2);
+    // BOTH the first attempt and the retry carry the explicit 20s check
+    // timeout — a retry that dropped it (bare check()) would pass the
+    // times/result assertions above while silently losing the bound.
+    expect(checkMock.mock.calls).toEqual([[{ timeout: 20000 }], [{ timeout: 20000 }]]);
     expect(invokeMock).not.toHaveBeenCalled();
   });
 

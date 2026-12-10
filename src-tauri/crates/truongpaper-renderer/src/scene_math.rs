@@ -126,7 +126,12 @@ pub fn parallax_eye_offset(pointer: Vec2, amount: f32, mouse_influence: f32) -> 
 
 /// View matrix for an eye shifted by `eye_offset` in the XY plane.
 pub fn scene_view_matrix(eye_offset: Vec2) -> Mat4 {
-    Mat4::from_translation(Vec3::new(-eye_offset.x, -eye_offset.y, 0.0))
+    // Sanitise the stored view at the source: a non-finite eye offset
+    // (parallax product overflow, NaN pointer) otherwise stored inf/NaN
+    // translation in `PassMatrices.view` even where the surrounding
+    // products were clamped.
+    let sane = |v: f32| if v.is_finite() { v } else { 0.0 };
+    Mat4::from_translation(Vec3::new(-sane(eye_offset.x), -sane(eye_offset.y), 0.0))
 }
 
 /// Per-pass matrices bound as built-in uniforms.
@@ -192,6 +197,21 @@ pub fn build_pass_matrices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round12_stored_view_matrix_is_sanitised() {
+        assert_eq!(
+            scene_view_matrix(Vec2::new(f32::INFINITY, f32::NAN)),
+            Mat4::IDENTITY
+        );
+        let m = build_pass_matrices(
+            Vec2::new(800.0, 600.0),
+            &LayerTransform::default(),
+            Vec2::new(f32::INFINITY, 5.0),
+        );
+        assert!(m.view.is_finite());
+        assert_eq!(m.view, Mat4::from_translation(Vec3::new(0.0, -5.0, 0.0)));
+    }
 
     #[test]
     fn singular_layer_inverses_are_finite_identity_at_the_source() {

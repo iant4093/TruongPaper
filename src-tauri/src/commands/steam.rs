@@ -1265,6 +1265,14 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     };
     for entry in entries(sibling_dir(workshop_root, "workshop-backup")) {
         let name = entry.file_name().to_string_lossy().into_owned();
+        // Preserved stale siblings (`.<id>.stale-<pid>-<n>`, see
+        // `stale_backup_path`) are not backups of record: restoring or
+        // deleting them as if `<name>` were a workshop id would resurrect
+        // them under a junk folder name (or delete a sole older copy).
+        // Their owning backup's pass cleans them up instead.
+        if name.starts_with('.') && name.contains(".stale-") {
+            continue;
+        }
         let target = workshop_root.join(entry.file_name());
         let recover = |path: &Path| {
             if target.exists() {
@@ -1415,10 +1423,15 @@ fn cleanup_stale_backup_siblings(backup: &Path) {
 /// be free) and drops any others: used after a verified restore, where the
 /// stale copy is again the backup of record for the restored target.
 fn restore_first_stale_sibling(backup: &Path) {
-    let mut siblings = stale_backup_siblings(backup).into_iter();
-    if let Some(first) = siblings.next() {
-        match std::fs::rename(&first, backup) {
-            Ok(()) => restore_stale_backup_marker(&first, backup),
+    // Only directories are preserved copies: a sibling's generation-marker
+    // *file* shares the `.stale-` prefix and must never be renamed onto
+    // `backup` (a file where the next pass expects a folder). Marker files
+    // of non-restored siblings are still removed in the loop below.
+    let siblings = stale_backup_siblings(backup);
+    let first_dir = siblings.iter().find(|path| path.is_dir()).cloned();
+    if let Some(first) = &first_dir {
+        match std::fs::rename(first, backup) {
+            Ok(()) => restore_stale_backup_marker(first, backup),
             Err(err) => {
                 tracing::warn!(
                     "could not restore the preserved backup {} to {}: {err}",
@@ -1429,6 +1442,11 @@ fn restore_first_stale_sibling(backup: &Path) {
         }
     }
     for sibling in siblings {
+        // The restored (or, on rename failure, preserved) first directory
+        // is never deleted here; everything else goes.
+        if Some(&sibling) == first_dir.as_ref() {
+            continue;
+        }
         let _ = std::fs::remove_dir_all(&sibling);
         let _ = std::fs::remove_file(sibling);
     }
@@ -1833,6 +1851,11 @@ pub async fn steam_download_workshop_item(
     {
         let refused = {
             let _conn = state.db.lock();
+            // Seed persisted completed-delete generations before the
+            // snapshot below and before this download's recovery/marker
+            // writes: backup generation markers must compare against the
+            // persisted counter, not a restarted process's reset zero.
+            crate::commands::library::seed_completed_delete_generations(&_conn);
             let out_dir_string = out_dir.to_string_lossy().into_owned();
             if crate::commands::library::wallpaper_deleting_contains(&out_dir_string)
                 || crate::commands::library::wallpaper_importing_contains(&out_dir_string)
@@ -2044,15 +2067,47 @@ pub async fn steam_download_workshop_item(
         };
         if download_cancelled.load(Ordering::SeqCst) {
             cancel_watcher.abort();
+            let mut should_reapply = true;
             if rollback_if_cancelled(&installed) {
                 let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
                 let _ = tokio::task::spawn_blocking(move || {
                     rollback_installed_target(&rollback_dir, &rollback_backup)
                 })
                 .await;
+            } else if matches!(installed, Ok(false)) && existed {
+                // Cancel-aborted retry: `Ok(false)` claims no swap happened,
+                // but an earlier `install_staged` attempt may have moved the
+                // previous copy aside and failed to restore it (the retry
+                // then aborted on the cancel flag instead of completing the
+                // restore). Verify before reporting the folder untouched:
+                // restore from the kept backup when the target is gone, and
+                // reapply the released monitors only if a copy is back.
+                let (verify_dir, verify_backup) = (out_dir.clone(), backup_dir.clone());
+                let restored = tokio::task::spawn_blocking(move || {
+                    if std::fs::symlink_metadata(&verify_dir).is_ok() {
+                        return true;
+                    }
+                    if std::fs::symlink_metadata(&verify_backup).is_ok() {
+                        rollback_installed_target(&verify_dir, &verify_backup);
+                        return std::fs::symlink_metadata(&verify_dir).is_ok();
+                    }
+                    false
+                })
+                .await
+                .unwrap_or(false);
+                should_reapply = restored;
+                if !restored {
+                    tracing::warn!(
+                        "download for {workshop_id} was cancelled and its previous copy \
+                         could not be verified/restored; leaving the released monitors \
+                         on photos instead of reapplying onto a missing folder"
+                    );
+                }
             }
-            crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
-                .await;
+            if should_reapply {
+                crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
+                    .await;
+            }
             return Err(DOWNLOAD_CANCELLED.to_string());
         }
         // Atomic install commit. Scan first (outside the lock), then run the
@@ -2133,10 +2188,42 @@ pub async fn steam_download_workshop_item(
             cancel_watcher.abort();
             if rollback_if_cancelled(&installed) {
                 let (rollback_dir, rollback_backup) = (out_dir.clone(), backup_dir.clone());
-                let _ = tokio::task::spawn_blocking(move || {
-                    rollback_installed_target(&rollback_dir, &rollback_backup)
+                let (target_left, backup_left) = tokio::task::spawn_blocking(move || {
+                    rollback_installed_target(&rollback_dir, &rollback_backup);
+                    (
+                        std::fs::symlink_metadata(&rollback_dir).is_ok(),
+                        std::fs::symlink_metadata(&rollback_backup).is_ok(),
+                    )
                 })
-                .await;
+                .await
+                .unwrap_or((true, true));
+                if !target_left && !backup_left {
+                    // The commit already upserted this item's row and cleared
+                    // its pending-delete tombstone; with both folders gone
+                    // (first install, rollback removed the new copy) that
+                    // row would orphan onto a missing folder and a later
+                    // rediscovery of any leftover would resurrect unchecked.
+                    // Undo both: delete the row and re-assert the tombstone
+                    // (the sweep clears it once the folder is confirmed
+                    // gone, and a legit re-download clears it again at its
+                    // commit). When a backup remains, recovery can still
+                    // restore the previous copy, so neither is undone.
+                    let conn = state.db.lock();
+                    if let Err(err) = db::delete_wallpaper(&conn, &wallpaper_id) {
+                        tracing::warn!(
+                            "cancelled download for {workshop_id} rolled back but its \
+                             synced row could not be removed: {err}"
+                        );
+                    }
+                    if let Err(err) =
+                        db::add_pending_delete_dir(&conn, &out_dir.to_string_lossy())
+                    {
+                        tracing::warn!(
+                            "cancelled download for {workshop_id} rolled back but its \
+                             pending-delete record could not be restored: {err}"
+                        );
+                    }
+                }
             }
             crate::commands::library::reapply_wallpaper(&app, &state, &wallpaper_id, &showing)
                 .await;
@@ -2294,6 +2381,21 @@ pub async fn steam_login_qr(app: AppHandle, state: State<'_, AppState>) -> Resul
 /// Stops a QR or password sign-in that the user closed.
 #[tauri::command]
 pub async fn steam_cancel_login(state: State<'_, AppState>) -> Result<(), String> {
+    // Bump the account generation (under `login_gate`, before the drain):
+    // a sign-in whose sidecar already reported Authenticated is between
+    // `run_sidecar` returning Ok and `save_signed_in_account` taking the
+    // gate — cancelling its task cannot reach it any more, so without the
+    // bump its save would resurrect the login the user just cancelled.
+    // The bump serializes under the gate either strictly before that save's
+    // generation recheck (which then rejects it, after this drain) or after
+    // the save completed.
+    {
+        let _gate = state.steam.login_gate.lock().await;
+        state
+            .steam
+            .account_generation
+            .fetch_add(1, Ordering::SeqCst);
+    }
     state.steam.cancel_logins().await;
     Ok(())
 }
@@ -2336,6 +2438,14 @@ pub async fn steam_login_credentials(
             .fetch_add(1, Ordering::SeqCst)
             + 1;
         if !signed_in {
+            // Cancel in-flight sign-in tasks first (gate already held, hence
+            // the `_inner` form): `quiesce_downloads` deliberately leaves
+            // registered login tasks alone, and a still-running login
+            // sidecar could rewrite the shared account store's token after
+            // the forget was verified, silently turning this password check
+            // back into a token check. This attempt's own sidecar has not
+            // started yet, so nothing of ours is cancelled.
+            state.steam.cancel_logins_inner().await;
             // Quiesce downloads before forgetting/verifying the token
             // (mirroring `save_signed_in_account`/`steam_logout`): a running
             // download sidecar authenticated as this account could rewrite
@@ -2602,11 +2712,6 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     // once between verify attempts): downloads registering meanwhile are refused at
     // the gate above instead of spawning a sidecar that rewrites the token.
     let mut _quiesce_guard = Some(state.steam.quiesce_downloads().await?);
-    // Remove a copy left by older builds. Propagated: if the keychain copy survives,
-    // the next launch's legacy migration would silently sign the user back in —
-    // report failure instead and leave state untouched.
-    VAULT.clear_all()?;
-    state.steam.legacy_checked.store(true, Ordering::SeqCst);
     // DepotDownloader keeps its own remembered login outside TruongPaper's data: without
     // removing it, the account stayed usable (any password worked) after signing out.
     // Verify, mirroring the credentials path: if a store still holds the token, fail and
@@ -2644,6 +2749,15 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
             ));
         }
     }
+    // Only now that every observed name's token is forgotten and verified
+    // may the vault copy left by older builds be cleared (propagated: if the
+    // keychain copy survives, the next launch's legacy migration would
+    // silently sign the user back in — report failure instead). Clearing it
+    // — and marking the legacy check done — *before* the forget/verify
+    // would, on a forget failure, strand the vault-only account name: a
+    // retry could no longer discover it to forget its token.
+    VAULT.clear_all()?;
+    state.steam.legacy_checked.store(true, Ordering::SeqCst);
     state.steam.set_account(None)?;
     Ok(())
 }
@@ -2778,6 +2892,61 @@ mod tests {
             base.join("workshop-staging/live").is_dir(),
             "a running download keeps its staging"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn leftovers_skip_stale_sibling_dirs_in_workshop_backup() {
+        let base = std::env::temp_dir().join(format!("tp-leftover-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("workshop");
+        std::fs::create_dir_all(&root).unwrap();
+        let stale = base.join("workshop-backup").join(".42.stale-99-0");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("project.json"), "stale").unwrap();
+        recover_install_leftovers(&root, |_| false, None, None, None);
+        assert!(
+            stale.is_dir(),
+            "a preserved stale sibling is not a backup of record"
+        );
+        assert!(
+            !root.join(".42.stale-99-0").exists(),
+            "not restored under a junk name"
+        );
+        assert!(!root.join("42").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_first_stale_sibling_skips_marker_files() {
+        let base = std::env::temp_dir().join(format!("tp-restore-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let backup_parent = base.join("workshop-backup");
+        std::fs::create_dir_all(&backup_parent).unwrap();
+        let backup = backup_parent.join("42");
+        // A marker *file* whose name sorts before the preserved directory:
+        // it must not be renamed onto `backup`.
+        let stray_marker = backup_parent.join(".42.stale-1-0.deleted-generation");
+        std::fs::write(&stray_marker, "7\n").unwrap();
+        let stale_dir = backup_parent.join(".42.stale-1-1");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("project.json"), "old").unwrap();
+        let stale_marker = backup_generation_marker_path(&stale_dir);
+        std::fs::write(&stale_marker, "3\n").unwrap();
+        restore_first_stale_sibling(&backup);
+        assert!(backup.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(backup.join("project.json")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_generation_marker_path(&backup))
+                .unwrap()
+                .trim(),
+            "3"
+        );
+        assert!(!stale_dir.exists());
+        assert!(!stray_marker.exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

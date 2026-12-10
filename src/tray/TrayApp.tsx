@@ -50,14 +50,23 @@ export const TrayApp: React.FC = () => {
   // action error while it is still the latest word — a newer action (or a
   // newer focus) supersedes it.
   const refreshSeqRef = useRef(0);
-  const run = (action: () => Promise<unknown>) => {
+  const run = (action: () => Promise<unknown>, landed?: (state: { photoStatus: PhotoStatus | null }) => boolean) => {
     const seq = ++refreshSeqRef.current;
     setActionError(null);
-    action().catch((error) => {
+    action().catch(async (error) => {
       // A parked untrusted-Application prompt (rendered below) owns that outcome;
       // showing "CancelledError" here would be noise next to the dialog.
       // Seq-guarded: a stale action settling after a newer one spoke must not
       // overwrite the current error state.
+      if (seq !== refreshSeqRef.current) return;
+      // Several actions await a follow-up photo-status refresh after their
+      // own invoke: that refresh failing does not mean the action failed.
+      // Re-read live state once (like the retry/hide paths) and suppress the
+      // error when the caller's landed check passes against the fresh state.
+      if (landed) {
+        try { await refreshLive(); } catch { /* fall through to the live check */ }
+        if (seq === refreshSeqRef.current && landed(useAppStore.getState())) return;
+      }
       if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
     });
   };
@@ -210,7 +219,6 @@ export const TrayApp: React.FC = () => {
           setSwitchingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; });
         }
       }, 8000));
-      const wasPhotoApi = activeMonitor?.activeSource.kind === 'photo_api';
       const clearSwitchMark = () => {
         if (pendingSwitchTuplesRef.current.get(monitorId)?.token === attemptToken) {
           pendingSwitchTuplesRef.current.delete(monitorId);
@@ -220,18 +228,17 @@ export const TrayApp: React.FC = () => {
       try {
         await playbackNext(monitorId);
       } catch (error) {
-        // Photo rotation awaits a status refresh after the rotate itself:
-        // that refresh failing does not mean the photo didn't advance.
-        // Re-read live state once; if the item tuple moved, the advance
-        // worked — don't show the rejection as a failure.
-        if (wasPhotoApi) {
-          try { await refreshLive(); } catch { /* fall through to the tuple check */ }
-          const fresh = useAppStore.getState();
-          const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
-          if (freshMonitor && itemTuple(freshMonitor, fresh.photoStatus) !== beforeTuple) {
-            clearSwitchMark();
-            return;
-          }
+        // Photo rotation and playlist advances alike await a follow-up
+        // refresh after the rotate itself: that refresh failing does not
+        // mean the item didn't advance. Re-read live state once (for both
+        // kinds); if the item tuple moved, the advance worked — don't show
+        // the rejection as a failure.
+        try { await refreshLive(); } catch { /* fall through to the tuple check */ }
+        const fresh = useAppStore.getState();
+        const freshMonitor = fresh.monitors.find((m) => m.monitorId === monitorId);
+        if (freshMonitor && itemTuple(freshMonitor, fresh.photoStatus) !== beforeTuple) {
+          clearSwitchMark();
+          return;
         }
         clearSwitchMark();
         if (seq === refreshSeqRef.current) setActionError(String(error));
@@ -396,8 +403,18 @@ export const TrayApp: React.FC = () => {
                 type="button"
                 className="button"
                 style={{ flex: 1 }}
-                onClick={() => run(() => setPhotoFavorite(currentPhoto.id, !currentPhoto.isFavorite))}
-              >
+                onClick={() => {
+                  const photoId = currentPhoto.id;
+                  const target = !currentPhoto.isFavorite;
+                  run(() => setPhotoFavorite(photoId, target), (state) => {
+                    const ps = state.photoStatus;
+                    if (!ps) return false;
+                    const inFavorites = ps.favoritePhotos?.some((p) => p.id === photoId);
+                    if (target) return !!inFavorites;
+                    const entry = [...Object.values(ps.currentPhotoByMonitor ?? {}), ...(ps.unusedQueue ?? [])].find((p) => p?.id === photoId);
+                    return !inFavorites && entry?.isFavorite !== true;
+                  });
+                }}>
                 {currentPhoto.isFavorite ? '★ Favorited' : '☆ Favorite'}
               </button>
               <button
@@ -437,7 +454,7 @@ export const TrayApp: React.FC = () => {
           {photoStatus.offline && (
             <div className="tray-offline" role="status">
               {OFFLINE_NOTICE}{' '}
-              <button type="button" className="button button-quiet" onClick={() => run(retryPhotoNow)}>Retry now</button>
+              <button type="button" className="button button-quiet" onClick={() => run(retryPhotoNow, (state) => !!state.photoStatus && !state.photoStatus.offline)}>Retry now</button>
             </div>
           )}
         </div>

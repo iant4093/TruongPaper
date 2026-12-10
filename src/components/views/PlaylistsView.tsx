@@ -463,11 +463,27 @@ export const PlaylistsView: React.FC<{
     // the imported writes (overwriting them) and be captured into the preset
     // instead of the file's values. Landing them first lets the imported
     // writes below win; the rollback snapshot then reads the landed state.
-    wallpaperWrites.flush(`prop:${preset.wallpaperId}:`);
-    wallpaperWrites.flush(adjustmentWriteKey(preset.wallpaperId));
-    await wallpaperWrites.drain(`prop:${preset.wallpaperId}:`).catch(() => {});
-    await wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)).catch(() => {});
+    // The drain loops until BOTH queues are quiescent in the same pass: each
+    // prefix drain resolves the moment its own prefix is quiet, so a write
+    // scheduled for the earlier prefix while the other was still draining
+    // (e.g. during the adjustment drain) would slip past sequential drains.
+    const drainWritesQuiescent = async (): Promise<void> => {
+      for (;;) {
+        wallpaperWrites.flush(`prop:${preset.wallpaperId}:`);
+        wallpaperWrites.flush(adjustmentWriteKey(preset.wallpaperId));
+        await Promise.allSettled([
+          wallpaperWrites.drain(`prop:${preset.wallpaperId}:`).catch(() => {}),
+          wallpaperWrites.drain(adjustmentWriteKey(preset.wallpaperId)).catch(() => {}),
+        ]);
+        if (!wallpaperWrites.hasPending(`prop:${preset.wallpaperId}:`)
+          && !wallpaperWrites.hasPending(adjustmentWriteKey(preset.wallpaperId))) break;
+      }
+    };
+    await drainWritesQuiescent();
     wallpaper = useAppStore.getState().wallpapers.find((w) => w.wallpaperId === preset.wallpaperId) ?? wallpaper;
+    // Duplicate-name recheck after the awaits: a preset with this name may
+    // have been saved while the drain above was in flight.
+    if ((useAppStore.getState().presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) return { outcome: 'skipped', missingKeys: 0 };
     // Trim keys everywhere: lookups, writes and rollback all use the trimmed form the
     // backend stores, so a padded key can't miss its prior value or default.
     // Null-prototype objects: a "__proto__" key must assign as an own
@@ -488,6 +504,11 @@ export const PlaylistsView: React.FC<{
       }
     }
     const snapshotAdjustments = { ...wallpaper.adjustments };
+    // Partial file adjustments: unspecified keys keep the wallpaper's current
+    // values instead of resetting to backend defaults when the (whole-object)
+    // adjustments write lands — the saved preset must capture the file's
+    // values for its keys and the live values for everything else.
+    const filledAdjustments = { ...snapshotAdjustments, ...preset.adjustments };
     let rollbackMissingKeys = missingKeys;
     const writeProps = async (props: Record<string, string | number | boolean>) => {
       for (const [propKey, propValue] of Object.entries(props)) {
@@ -545,18 +566,45 @@ export const PlaylistsView: React.FC<{
             }
           }
         }
-        await writeProps(effectiveRollback);
-        await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: fresh ? mergedAdjustments : snapshotAdjustments });
-        return true;
+        // Adjustments roll back independently: a property-rollback failure
+        // must not strand the (now imported) adjustments live as well.
+        let rolledBack = true;
+        try { await writeProps(effectiveRollback); } catch { rolledBack = false; }
+        try {
+          await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: fresh ? mergedAdjustments : snapshotAdjustments });
+        } catch { rolledBack = false; }
+        return rolledBack;
       } catch {
         return false;
       }
     };
     try {
       await writeProps(importedProps);
-      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: preset.adjustments });
+      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: filledAdjustments });
+      // Drawer edits made DURING the restore are debounced writes that
+      // savePreset's own flush would land (and snapshot) after the imported
+      // writes. Drain them first, then re-write the file's values so the
+      // preset snapshots the file, not a during-restore edit; the rollback
+      // below still preserves those edits live via its re-snapshot.
+      await drainWritesQuiescent();
+      await writeProps(importedProps);
+      await invoke('monitor_update_adjustments', { wallpaperId: preset.wallpaperId, adjustments: filledAdjustments });
+      // Duplicate-name recheck immediately before savePreset, after all the
+      // awaits above: a same-name preset saved meanwhile must skip this one
+      // (tagged so the catch rolls back and reports 'skipped', not a failure).
+      if ((useAppStore.getState().presetsByWallpaper[preset.wallpaperId] ?? []).some((p) => p.name === preset.name)) {
+        const duplicate = new Error('duplicate preset name') as Error & { presetRestoreSkipped?: boolean };
+        duplicate.presetRestoreSkipped = true;
+        throw duplicate;
+      }
       await savePreset(preset.wallpaperId, preset.name);
     } catch (err) {
+      if ((err as { presetRestoreSkipped?: unknown } | null)?.presetRestoreSkipped) {
+        if (!(await rollback())) {
+          throw new Error(`A preset named “${preset.name}” was saved while this one was being restored, so this preset was skipped — and the wallpaper could not be put back to how it was`);
+        }
+        return { outcome: 'skipped', missingKeys: 0 };
+      }
       // Surface a failed pre-save rollback distinctly instead of discarding it:
       // the wallpaper may now be showing the imported values.
       const baseMessage = err instanceof Error ? err.message : String(err);

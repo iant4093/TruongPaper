@@ -224,11 +224,17 @@ describe('keyboard navigation in the grid', () => {
 
     const before = useAppStore.getState().monitors[0].activeSource;
     const target = tiles()[1];
+    // Identify WHICH playlist this tile is (its aria-label starts with the
+    // playlist name) so the applied source can be asserted by exact ID —
+    // kind-only would pass if Enter applied some other playlist entirely.
+    const targetLabel = target.getAttribute('aria-label') ?? '';
+    const expectedPlaylist = useAppStore.getState().playlists.find((p) => targetLabel.startsWith(p.name));
+    expect(expectedPlaylist, targetLabel).toBeTruthy();
     target.focus();
     try {
       await act(async () => { fireEvent.keyDown(target, { key: 'Enter' }); });
       // The tile after Photography is a playlist, set straight from the Library.
-      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource.kind).toBe('playlist'));
+      await waitFor(() => expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'playlist', playlistId: expectedPlaylist!.playlistId }));
     } finally {
       await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
     }
@@ -712,10 +718,20 @@ describe('Workshop page', () => {
     await act(async () => { fireEvent.submit(input.closest('form')!); });
     expect(await screen.findByText('Steam login required')).toBeTruthy();
     expect(useAppStore.getState().authModalOpen).toBe(false);
-    useAppStore.setState({ inspectWorkshopUrl: original });
-    const signIn = screen.getAllByRole('button', { name: 'Sign in' });
-    await act(async () => { fireEvent.click(signIn[signIn.length - 1]); });
-    expect(useAppStore.getState().authModalOpen).toBe(true);
+    // The ERROR BOX itself must carry a Sign in button: scope to the
+    // .workshop-error alert rendering the failure, and click THAT button.
+    // (Picking the last 'Sign in' on the page would mask a missing
+    // error-box button behind the status-line Sign in button.)
+    const errorBox = screen.getByText('Steam login required').closest('.workshop-error')! as HTMLElement;
+    expect(errorBox).toBeTruthy();
+    const errorSignIn = within(errorBox).getByRole('button', { name: 'Sign in' });
+    try {
+      await act(async () => { fireEvent.click(errorSignIn); });
+      expect(useAppStore.getState().authModalOpen).toBe(true);
+    } finally {
+      useAppStore.setState({ inspectWorkshopUrl: original });
+      await act(async () => { useAppStore.getState().closeSteamAuthModal(); });
+    }
   });
 
   it('pages with Previous and Next only', async () => {
@@ -833,8 +849,34 @@ describe('shell', () => {
     expect(document.querySelector('.breadcrumb')).toBeNull();
     expect(screen.getByText('Display:')).toBeTruthy();
     expect(screen.queryByText('Workspace')).toBeNull();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
-    expect(document.querySelector('.inspector-scrim')).toBeTruthy();
+    // jsdom has no layout, so stub a determinate rect for the grid element
+    // and assert the SAME element with the SAME rect after the drawer
+    // opens: scrim presence alone would also pass if opening the drawer
+    // re-laid-out (resized/replaced) the grid underneath it.
+    const gridRect = { x: 12, y: 24, left: 12, top: 24, right: 912, bottom: 544, width: 900, height: 520, toJSON() { return {}; } } as DOMRect;
+    const zeroRect = { x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON() { return {}; } } as DOMRect;
+    const realRect = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      return this.classList?.contains('wallpaper-grid') ? { ...gridRect } : { ...zeroRect };
+    };
+    try {
+      const gridBefore = document.querySelector<HTMLElement>('.wallpaper-grid')!;
+      expect(gridBefore).toBeTruthy();
+      const rectBefore = gridBefore.getBoundingClientRect();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Details for Neon Rain City' })); });
+      expect(document.querySelector('.inspector-scrim')).toBeTruthy();
+      const gridAfter = document.querySelector<HTMLElement>('.wallpaper-grid')!;
+      // Same element, unchanged rect: the drawer overlays the grid rather
+      // than reflowing it.
+      expect(gridAfter).toBe(gridBefore);
+      const rectAfter = gridAfter.getBoundingClientRect();
+      expect({ x: rectAfter.x, y: rectAfter.y, width: rectAfter.width, height: rectAfter.height })
+        .toEqual({ x: rectBefore.x, y: rectBefore.y, width: rectBefore.width, height: rectBefore.height });
+      expect({ x: rectAfter.x, y: rectAfter.y, width: rectAfter.width, height: rectAfter.height })
+        .toEqual({ x: 12, y: 24, width: 900, height: 520 });
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = realRect;
+    }
   });
 
   it('explains why Next photo is unavailable', async () => {
@@ -883,12 +925,24 @@ describe('Tray popover', () => {
     expect(retry).toHaveBeenCalled();
     // A failing tray action renders its error in the wrapped alert slot
     // (line-clamped by the CSS rule pinned above) instead of escaping.
+    // The mock world must stay consistent with the landed-check semantics:
+    // when the follow-up refreshLive re-read still reports offline, the
+    // retry genuinely did not land, so the error must surface.
     const failingRetry = vi.fn(async () => { throw new Error('offline boom'); });
-    await act(async () => { useAppStore.setState({ retryPhotoNow: failingRetry }); });
+    const originalRefreshLive = useAppStore.getState().refreshLive;
+    await act(async () => {
+      useAppStore.setState({
+        retryPhotoNow: failingRetry,
+        refreshLive: async () => {
+          useAppStore.setState((s) => ({ photoStatus: s.photoStatus ? { ...s.photoStatus, offline: true } : s.photoStatus }));
+        },
+      });
+    });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry now' })); });
     const trayError = document.querySelector('.tray-wallpaper-error')!;
     expect(trayError.getAttribute('role')).toBe('alert');
     expect(trayError.textContent).toContain('offline boom');
+    await act(async () => { useAppStore.setState({ refreshLive: originalRefreshLive }); });
   });
 });
 

@@ -1,5 +1,5 @@
 // The playlist form, shared by the Playlists page and the details drawer.
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 
 type PlaylistItem = Playlist['items'][number];
 import { Check } from 'lucide-react';
@@ -11,6 +11,9 @@ import { SegmentedControl, Thumb } from './ui';
 
 /** The backend rejects playlist names past 128 characters. */
 export const MAX_PLAYLIST_NAME_LENGTH = 128;
+
+/** The backend caps a playlist at 1000 items. */
+export const MAX_PLAYLIST_ITEMS = 1000;
 
 /** "Same as photos" uses the Photography transition. */
 type TransitionChoice = 'photos' | TransitionType;
@@ -130,7 +133,17 @@ export const PlaylistEditor: React.FC<{
     stashRef.current = next;
     onStashChange?.(next);
   };
+  // Items past the backend's 1000 cap can never be saved: adding paths cap at
+  // the limit and surface a hint instead of silently growing an unsavable draft.
+  const [limitHit, setLimitHit] = useState(false);
+  const capItems = (items: PlaylistItem[]): PlaylistItem[] => {
+    const capped = items.length > MAX_PLAYLIST_ITEMS;
+    setLimitHit(capped);
+    return capped ? items.slice(0, MAX_PLAYLIST_ITEMS) : items;
+  };
   const toggle = (wallpaperId: string) => {
+    if (!chosen.has(wallpaperId) && draft.items.length >= MAX_PLAYLIST_ITEMS) { setLimitHit(true); return; }
+    setLimitHit(false);
     const items: PlaylistItem[] = chosen.has(wallpaperId)
       ? draft.items.filter((i) => !(i.kind === 'workshop' && i.wallpaperId === wallpaperId))
       : [...draft.items, { kind: 'workshop', wallpaperId }];
@@ -172,8 +185,9 @@ export const PlaylistEditor: React.FC<{
     // remount. The mixed-mode fallback draw above is likewise only inserted
     // when photos were neither picked nor explicitly zero, so it never
     // outlives the switch.
-    noteInternalItems(items, mode);
-    onChange({ ...draft, mode, items });
+    const cappedItems = capItems(items);
+    noteInternalItems(cappedItems, mode);
+    onChange({ ...draft, mode, items: cappedItems });
   };
 
   return (
@@ -216,9 +230,12 @@ export const PlaylistEditor: React.FC<{
             <span>Photos per round</span>
             <input type="number" className="text-input" min={0} max={10} value={photoDraws} aria-label="Photos per round" disabled={disabled}
               onChange={(e) => {
-                const n = Math.max(0, Math.min(10, Number(e.target.value) || 0));
-                const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
+                const wanted = Math.max(0, Math.min(10, Number(e.target.value) || 0));
                 const workshop = draft.items.filter((i) => i.kind === 'workshop');
+                // Cap the combined total at the backend limit, with the hint.
+                const n = Math.min(wanted, Math.max(0, MAX_PLAYLIST_ITEMS - workshop.length));
+                setLimitHit(n < wanted);
+                const photos = Array.from({ length: n }, () => ({ kind: 'photo_api_draw' as const }));
                 // Keep the stash current: a later mode switch must restore these picks.
                 // Even 0 is explicit: mark it so a later mixed switch keeps 0 draws.
                 commitStash(workshop.length > 0 ? workshop : stash.workshop, photos, true);
@@ -228,6 +245,9 @@ export const PlaylistEditor: React.FC<{
           </label>
         )}
       </div>
+      {limitHit && (
+        <div role="status" className="view-subtitle">Playlist limit of {MAX_PLAYLIST_ITEMS} items reached — remove an item before adding more.</div>
+      )}
 
       <div className="playlist-editor-row">
         <div className="settings-field">
@@ -254,10 +274,22 @@ export const PlaylistEditor: React.FC<{
       {draft.mode !== 'photos_only' && (
         <div className="settings-field">
           <span>Wallpapers · {chosen.size} chosen</span>
-          {workshopItems.length === 0 ? (
+          {workshopItems.length === 0 && chosen.size === 0 ? (
             <div className="view-subtitle">No wallpapers in the library yet.</div>
           ) : (
             <div className="playlist-picks" role="group" aria-label="Wallpapers in this playlist">
+              {[...chosen].filter((id) => !workshopItems.some((w) => w.wallpaperId === id)).map((missingId) => (
+                <button key={`missing:${missingId}`} type="button" className="playlist-pick is-on"
+                  aria-pressed={true} aria-label={`Remove ${missingId} (not in library)`} title={missingId}
+                  disabled={disabled} onClick={() => toggle(missingId)}>
+                  <span className="playlist-pick-thumb">
+                    <Thumb src={undefined} alt="" height="auto" lazy />
+                    <span className="playlist-pick-check" aria-hidden="true"><Check size={12} strokeWidth={3} /></span>
+                  </span>
+                  <span className="playlist-pick-title">{missingId}</span>
+                  <span className="playlist-pick-kind">Not in library</span>
+                </button>
+              ))}
               {workshopItems.map((w) => {
                 const on = chosen.has(w.wallpaperId);
                 return (
@@ -281,8 +313,15 @@ export const PlaylistEditor: React.FC<{
   );
 };
 
-/** True when the playlist can be saved. */
+/** True when the playlist can be saved. Mirrors the backend (`save_playlist`):
+ *  at least one item the mode actually allows — photos_only needs a photo
+ *  draw, workshop_only needs a workshop item (mixed allows either). */
 export const playlistIsValid = (p: Playlist) => {
   const name = p.name.trim();
-  return p.items.length > 0 && p.items.length <= 1000 && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
+  const modeOk = p.mode === 'photos_only'
+    ? p.items.some((i) => i.kind === 'photo_api_draw')
+    : p.mode === 'workshop_only'
+      ? p.items.some((i) => i.kind === 'workshop')
+      : p.items.length > 0;
+  return modeOk && p.items.length <= MAX_PLAYLIST_ITEMS && name !== '' && [...name].length <= MAX_PLAYLIST_NAME_LENGTH;
 };

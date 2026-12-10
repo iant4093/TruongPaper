@@ -381,7 +381,7 @@ export const App: React.FC = () => {
           </main>
           {showInspector && <div className="inspector-scrim" aria-hidden="true" onClick={closeDetails} />}
           <div className="inspector-slot" inert={!showInspector} aria-hidden={!showInspector}>
-            <DetailsDrawer closeRef={closeButtonRef} onClose={closeDetails} onNavigate={(tab) => { closeDetails(); navigate(tab); }} />
+            <DetailsDrawer active={showInspector} closeRef={closeButtonRef} onClose={closeDetails} onNavigate={(tab) => { closeDetails(); navigate(tab); }} />
           </div>
         </div>
         <PlaybackBar />

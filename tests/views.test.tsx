@@ -170,11 +170,20 @@ describe('Main studio window', () => {
     const nav = screen.getByRole('navigation', { name: 'Studio views' });
     await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Displays' })); });
     await screen.findByRole('heading', { level: 2, name: HEADINGS.monitors });
-    expect(screen.queryByText(/Orientation Matching/)).toBeNull();
+    // The orientation control's actual label is 'Match display orientation'
+    // (the previous /Orientation Matching/ regex matched nothing anywhere,
+    // so this null passed vacuously). On Displays it must be ABSENT…
+    expect(screen.queryByText(/Match display orientation/)).toBeNull();
+    expect(screen.queryAllByRole('checkbox', { name: /Match display orientation/ })).toHaveLength(0);
     expect(screen.queryByRole('combobox', { name: 'Photo fit' })).toBeNull();
+    const onDisplays = screen.queryAllByRole('checkbox', { name: /Match display orientation/ }).length;
     await act(async () => { fireEvent.click(within(nav).getByRole('button', { name: 'Photography' })); });
     expect(await screen.findByRole('combobox', { name: 'Photo fit' })).toBeTruthy();
-    expect(screen.getAllByRole('checkbox', { name: /Match display orientation/ })).toHaveLength(1);
+    // …and on Photography it exists EXACTLY once — exactly-one across BOTH
+    // views (a duplicate copy left behind in Displays would fail the sum).
+    const onPhotography = screen.getAllByRole('checkbox', { name: /Match display orientation/ }).length;
+    expect(onPhotography).toBe(1);
+    expect(onDisplays + onPhotography).toBe(1);
   });
 
   it('shows the offline queue only in Photography and filters Library by installed wallpaper types', async () => {
@@ -416,6 +425,59 @@ describe('Tray popover', () => {
       expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy();
     } finally {
       await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-1', before); });
+    }
+  });
+
+  it('Use photos when the APPLY throws: catch re-reads live state and distinguishes landed from not-landed', async () => {
+    // The happy leg above proves only the landed switch. The tray's
+    // Use-photos catch must re-read live state (refreshLive) and tell two
+    // outcomes apart: apply threw and nothing landed (error shown, still
+    // on the video) vs apply threw AFTER landing backend-side (no error
+    // over the successful switch). Asserting only one leg would let a
+    // catch that always-errors (or never-errors) pass.
+    const tray = await act(async () => render(<TrayApp />));
+    const trayUi = within(tray.container);
+    await trayUi.findByRole('button', { name: 'Next photo' });
+    const before = useAppStore.getState().monitors[0].activeSource;
+    const realApply = useAppStore.getState().applyMonitorSource;
+    const lofiId = 'workshop:1966389027';
+    try {
+      // Put the VIDEO on the backend for real, so refreshLive's re-read is
+      // distinguishing: it must come back workshop until an apply lands.
+      await act(async () => { await realApply('DISPLAY-1', { kind: 'workshop', wallpaperId: lofiId }); });
+      await vi.waitFor(() => expect(trayUi.getByText('Lo-fi Train Window')).toBeTruthy());
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: lofiId });
+
+      // Leg 1 — apply invoke THROWS, nothing lands: refreshLive still reads
+      // the video, so the error must surface and the tray stays on Lo-fi.
+      await act(async () => { useAppStore.setState({ applyMonitorSource: async () => { throw new Error('apply invoke exploded'); } }); });
+      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Use photos' })); });
+      expect(await trayUi.findByText(/apply invoke exploded/)).toBeTruthy();
+      expect(trayUi.getByText('Lo-fi Train Window')).toBeTruthy();
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'workshop', wallpaperId: lofiId });
+      // The busy mark cleared: Use photos is offered (enabled) again.
+      expect((trayUi.getByRole('button', { name: 'Use photos' }) as HTMLButtonElement).disabled).toBe(false);
+
+      // Leg 2 — apply invoke throws AFTER landing backend-side: the real
+      // apply switches to photos, then the follow-up failure throws. The
+      // catch's refreshLive reads photo_api, so NO error may be shown over
+      // the successful switch (and the tray shows photos again).
+      await act(async () => {
+        useAppStore.setState({
+          applyMonitorSource: async (monitorId, source) => {
+            await realApply(monitorId, source);
+            throw new Error('apply landed but follow-up failed');
+          },
+        });
+      });
+      await act(async () => { fireEvent.click(trayUi.getByRole('button', { name: 'Use photos' })); });
+      await vi.waitFor(() => expect(trayUi.getByRole('button', { name: 'Next photo' })).toBeTruthy());
+      expect(useAppStore.getState().monitors[0].activeSource).toEqual({ kind: 'photo_api' });
+      expect(trayUi.queryByText(/apply landed but follow-up failed/)).toBeNull();
+      expect(trayUi.queryByText('Lo-fi Train Window')).toBeNull();
+    } finally {
+      useAppStore.setState({ applyMonitorSource: realApply });
+      await act(async () => { await realApply('DISPLAY-1', before); });
     }
   });
 });

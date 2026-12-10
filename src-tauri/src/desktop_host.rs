@@ -247,6 +247,10 @@ pub struct IdleState {
     /// settle snapshot has not been emitted): skipping would strand them
     /// until the next unrelated host change.
     pub diagnostics_pending: bool,
+    /// A scene was newly blocked by the fault ledger since the last pass:
+    /// skipping would strand the blocked scene (its `fail_scene` never runs)
+    /// until the next unrelated host change.
+    pub fault_blocked: bool,
 }
 
 /// `true` when the pass can be skipped entirely (no snapshot clone, no settings lookups).
@@ -259,6 +263,7 @@ pub fn can_skip_idle_pass(s: IdleState) -> bool {
         && !s.photo_ready
         && !s.clock_ticked
         && !s.diagnostics_pending
+        && !s.fault_blocked
 }
 
 /// The current minute while some display's caption shows the clock (`None` otherwise); the
@@ -420,6 +425,16 @@ impl FaultLedger {
 }
 
 static SCENE_FAULTS: Mutex<Option<FaultLedger>> = Mutex::new(None);
+
+/// Renderer-live diagnostics snapshot for the panic path: per monitor, its
+/// pending `diag_clear` wallpaper and its live scene's wallpaper, refreshed
+/// by `MonitorRenderer::mark_current` every pass. When the render thread
+/// panics, the monitors (and their pending clears / still-live previous
+/// scenes) are dropped by the unwind before the supervisor can read them;
+/// the host snapshot alone knows only the *current* host runtime, so the
+/// supervisor merges this snapshot's clears into its panic emits.
+static RENDERER_DIAG_SNAPSHOT: Mutex<Vec<(String, Option<Option<String>>, Option<String>)>> =
+    Mutex::new(Vec::new());
 
 fn with_faults<R>(f: impl FnOnce(&mut FaultLedger) -> R) -> R {
     f(SCENE_FAULTS.lock().get_or_insert_with(FaultLedger::default))
@@ -608,30 +623,59 @@ pub fn surface_geometry_changed(current: &[MonitorGeometry], next: &[MonitorGeom
 
 static LIVE_CACHE: Mutex<Option<(Instant, Vec<crate::commands::monitor::LiveMonitor>)>> =
     parking_lot::const_mutex(None);
+/// Generation of the shared monitor list, bumped by every invalidation. A
+/// query captures it at start: if it changed while the query ran, the query
+/// straddles a display notification, so its list (and its store) must not
+/// resurrect the pre-invalidation state the invalidation just cleared.
+static LIVE_CACHE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The monitor list, queried at most once per [`LIVE_MONITORS_TTL`] and shared by the render
 /// loop, the webview manager and Smart Pause (each query hops to the main thread).
 pub fn live_monitors_cached(app: &AppHandle) -> Vec<crate::commands::monitor::LiveMonitor> {
-    if let Some((at, list)) = LIVE_CACHE.lock().as_ref() {
-        if at.elapsed() < LIVE_MONITORS_TTL {
-            return list.clone();
+    use std::sync::atomic::Ordering;
+    'outer: loop {
+        let generation = LIVE_CACHE_GENERATION.load(Ordering::Acquire);
+        if let Some((at, list)) = LIVE_CACHE.lock().as_ref() {
+            if at.elapsed() < LIVE_MONITORS_TTL {
+                return list.clone();
+            }
         }
+        // Timestamped by query *start*, stored only when no newer-started
+        // query has landed meanwhile: two concurrent queries could otherwise
+        // store out of order (the slower, older query overwriting the fresher
+        // list with a later timestamp and extending its TTL).
+        let started = Instant::now();
+        let list = live_monitors(app);
+        let mut cache = LIVE_CACHE.lock();
+        if LIVE_CACHE_GENERATION.load(Ordering::Acquire) != generation {
+            // Invalidated while this query ran: its list may predate the
+            // display change. Return a newer cached list if one landed;
+            // otherwise re-query under the new generation instead of
+            // returning (or storing) this stale one.
+            if let Some((at, cached)) = cache
+                .as_ref()
+                .filter(|(at, _)| at.elapsed() < LIVE_MONITORS_TTL)
+            {
+                let cached = cached.clone();
+                drop(cache);
+                return cached;
+            }
+            drop(cache);
+            continue 'outer;
+        }
+        if cache.as_ref().is_none_or(|(at, _)| *at <= started) {
+            *cache = Some((started, list.clone()));
+            return list;
+        }
+        // A newer-started query already landed: return ITS list, never the
+        // older list this call just queried.
+        return cache.as_ref().expect("newer cache entry").1.clone();
     }
-    // Timestamped by query *start*, stored only when no newer-started
-    // query has landed meanwhile: two concurrent queries could otherwise
-    // store out of order (the slower, older query overwriting the fresher
-    // list with a later timestamp and extending its TTL).
-    let started = Instant::now();
-    let list = live_monitors(app);
-    let mut cache = LIVE_CACHE.lock();
-    if cache.as_ref().is_none_or(|(at, _)| *at <= started) {
-        *cache = Some((started, list.clone()));
-    }
-    list
 }
 
 /// Forgets the shared monitor list (a display notification arrived).
 pub fn invalidate_live_monitors() {
+    LIVE_CACHE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     *LIVE_CACHE.lock() = None;
 }
 
@@ -2093,7 +2137,9 @@ mod platform {
                         } else {
                             d.worker_w
                         };
-                        GetParent(*hwnd).is_ok_and(|p| p != target)
+                        // An Err (no parent / dead handle) is a mismatch too:
+                        // treating it as fine left the window unparented forever.
+                        GetParent(*hwnd).map_or(true, |p| p != target)
                     });
                     let order_bad = self.desktop.as_ref().is_some_and(|d| {
                         d.is_raised_layered_desktop
@@ -2107,7 +2153,13 @@ mod platform {
             }
             if repair_failed {
                 // Failed repair against (possibly) stale handles: re-look them up so the
-                // next check repairs against the live desktop layer.
+                // next check repairs against the live desktop layer. The
+                // mismatch is also a loss: flag it so the render loop's
+                // rebuild verdict fires (lost_found wakes the loop,
+                // explorer_restarted makes the rebuild a full one) instead
+                // of re-verifying the same drift every pump forever.
+                self.lost_found = true;
+                self.explorer_restarted = true;
                 self.refresh_desktop_handles();
             }
         }
@@ -3403,11 +3455,15 @@ impl MonitorRenderer {
     ) -> Vec<WallpaperDiagnosticsPayload> {
         // Peek first, consume only when actually emitting: taking it up front
         // lost the clear when suppression applied (the wallpaper still
-        // running elsewhere), so no later pass ever emitted it.
+        // running elsewhere), so no later pass ever emitted it. The count
+        // excludes this monitor itself: its own live scene of the same
+        // wallpaper must not suppress its own pending clear forever.
         let clear_id = self.diag_clear.clone().filter(|wallpaper_id| {
-            !wallpaper_id
-                .as_ref()
-                .is_some_and(|id| running_elsewhere.get(id).is_some_and(|&n| n > 0))
+            !wallpaper_id.as_ref().is_some_and(|id| {
+                let own = matches!(&self.content, Content::Scene(scene) if scene.wallpaper_id.as_ref() == Some(id));
+                let others = running_elsewhere.get(id).copied().unwrap_or(0).saturating_sub(own as usize);
+                others > 0
+            })
         });
         // Settle reached this call (stage 0 emits immediately; stage 1
         // settles by engine elapsed *or* wall-clock since stage 1 began —
@@ -3521,6 +3577,16 @@ impl MonitorRenderer {
             Content::Scene(scene) => l.set_current(Some(&scene_key(&scene.desc))),
             _ => l.set_current(None),
         });
+        // Refresh the panic-path snapshot for this monitor (see
+        // `RENDERER_DIAG_SNAPSHOT`): pending clear + live scene wallpaper.
+        let live_scene = match &self.content {
+            Content::Scene(scene) => scene.wallpaper_id.clone(),
+            _ => None,
+        };
+        let pending_clear = self.diag_clear.clone();
+        let mut snapshot = RENDERER_DIAG_SNAPSHOT.lock();
+        snapshot.retain(|(id, _, _)| id != &self.monitor_id);
+        snapshot.push((self.monitor_id.clone(), pending_clear, live_scene));
     }
 
     /// Drops the scene and shows the failure state (black surface plus the error card), as for
@@ -4543,20 +4609,45 @@ fn render_main(app: AppHandle, host: Arc<WallpaperHost>, settings: Arc<Mutex<App
                 // clears above: emit them from the host snapshot (live
                 // scenes by wallpaper id) so the UI does not keep the dead
                 // scenes' messages until the restarted renderer reloads.
+                // The renderer-live snapshot adds what the host snapshot
+                // cannot see: the previous scene still drawn by the
+                // renderer (host active already moved on) and each
+                // monitor's pending diag_clear queue. Deduped per
+                // (monitor, wallpaper) — both sources can name the same
+                // live scene.
+                let mut clears: Vec<(String, Option<String>)> = Vec::new();
+                let mut push_clear = |monitor_id: String, wallpaper_id: Option<String>| {
+                    if !clears.contains(&(monitor_id.clone(), wallpaper_id.clone())) {
+                        clears.push((monitor_id, wallpaper_id));
+                    }
+                };
                 for (monitor_id, rt) in host.monitors_snapshot() {
                     if rt.active.is_scene() {
                         if let Some(wallpaper_id) = &rt.wallpaper_id {
-                            emit_json(
-                                &app,
-                                EVENT_WALLPAPER_DIAGNOSTICS,
-                                WallpaperDiagnosticsPayload {
-                                    monitor_id,
-                                    wallpaper_id: Some(wallpaper_id.clone()),
-                                    messages: Vec::new(),
-                                },
-                            );
+                            push_clear(monitor_id, Some(wallpaper_id.clone()));
                         }
                     }
+                }
+                for (monitor_id, pending_clear, live_scene) in
+                    std::mem::take(&mut *RENDERER_DIAG_SNAPSHOT.lock())
+                {
+                    if let Some(wallpaper_id) = pending_clear {
+                        push_clear(monitor_id.clone(), wallpaper_id);
+                    }
+                    if let Some(wallpaper_id) = live_scene {
+                        push_clear(monitor_id, Some(wallpaper_id));
+                    }
+                }
+                for (monitor_id, wallpaper_id) in clears {
+                    emit_json(
+                        &app,
+                        EVENT_WALLPAPER_DIAGNOSTICS,
+                        WallpaperDiagnosticsPayload {
+                            monitor_id,
+                            wallpaper_id,
+                            messages: Vec::new(),
+                        },
+                    );
                 }
             }
         }
@@ -5003,12 +5094,20 @@ fn run_renderer(
                 );
                 let target_changed =
                     !target_restore_ids.is_empty() || surface_geometry_changed(&geoms, &next);
-                geoms = next;
+                // Refresh-only pass (partial retry still backing off): do
+                // NOT overwrite the target geoms. Recording `next` here
+                // without emitting its diff stranded the change — the
+                // retry-due pass then compared against the already-updated
+                // target set and the vanished/appeared display was never
+                // announced or restored. Preserving the old target set lets
+                // the retry-due pass re-query, recompute this diff, and emit
+                // it then; the backoff due time stays intact below.
+                if !refresh_only {
+                    geoms = next;
+                }
+                // The refresh clock still resets: the retry-due query is
+                // driven by `partial_retry_at`, not this timer.
                 geoms_at = Instant::now();
-                // Refresh-only pass (partial retry still backing off): the
-                // target geoms are recorded above, nothing else — no
-                // notifications, and the pending retry below stays intact
-                // for its due time.
                 if target_changed && !refresh_only {
                     // A target-only change (a display that never came up vanished,
                     // or appeared displays the surface subset already reflected)
@@ -5090,6 +5189,11 @@ fn run_renderer(
         let suspended = crate::power::rendering_suspended();
         let clock_minute =
             caption_clock_minute(host.overlay_prefs().time_anywhere(), chrono::Local::now());
+        // Taken before the idle gate: a scene newly blocked since the last
+        // pass must fail_scene this pass, not be skipped until some
+        // unrelated host change (the gate opens on `fault_blocked` below,
+        // so the taken list is always consumed here).
+        let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
         if can_skip_idle_pass(IdleState {
             was_idle,
             host_changed: epoch != last_epoch,
@@ -5107,6 +5211,7 @@ fn run_renderer(
                 m.diag_clear.is_some()
                     || matches!(&m.content, Content::Scene(scene) if scene.diag.stage < 2)
             }),
+            fault_blocked: !newly_blocked.is_empty(),
         }) {
             host.wait_for_change(epoch, IDLE_WAIT);
             continue;
@@ -5178,7 +5283,7 @@ fn run_renderer(
             scene_monitor_size(w, h, scale)
         });
         let playing = |id: &str| !suspended && host.monitor_should_render(id);
-        let newly_blocked = with_faults(FaultLedger::take_newly_blocked);
+        // `newly_blocked` was taken before the idle gate above.
         // One monitor per scene plays its sounds. Computed before the per-monitor
         // pass so paused/owner/volume can be synced into each scene *before* its
         // property flush below (the flush replans sounds with that fresh state,
@@ -6173,6 +6278,7 @@ mod tests {
             photo_ready: false,
             clock_ticked: false,
             diagnostics_pending: false,
+            fault_blocked: false,
         };
         assert!(can_skip_idle_pass(idle));
         for changed in [
@@ -6206,6 +6312,10 @@ mod tests {
             },
             IdleState {
                 diagnostics_pending: true,
+                ..idle
+            },
+            IdleState {
+                fault_blocked: true,
                 ..idle
             },
         ] {

@@ -252,7 +252,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   }, [activeMonitorId, applyMonitorSource, applyingId]);
   const details = useCallback((id: string) => { selectWallpaper(id); onOpenDetails(); }, [selectWallpaper, onOpenDetails]);
   const favorite = useCallback((id: string, next: boolean) => {
-    setWallpaperFavorite(id, next).catch((err) => toast.error(err, 'Could not update favorites'));
+    return setWallpaperFavorite(id, next).catch((err) => { toast.error(err, 'Could not update favorites'); });
   }, [setWallpaperFavorite]);
 
   // A load-error Retry button (banner or empty state) unmounts on success:

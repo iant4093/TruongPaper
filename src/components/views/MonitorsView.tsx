@@ -401,6 +401,10 @@ export const MonitorsView: React.FC = () => {
       {
         let finalCloned = 0;
         let finalFailed = 0;
+        // Recompute the reported error from the FINAL states: an early apply
+        // failure that has since landed (or a display cloned early and later
+        // superseded) must not keep blaming the wrong display/error.
+        firstError = null;
         for (const monitorId of targets) {
           if (monitorId === activeId) continue;
           if (matchesExpected(monitorId, activeSource)) {

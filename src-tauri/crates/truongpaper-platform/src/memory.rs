@@ -335,6 +335,37 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
     // Creation times by pid for the parent lower bound below, seeded with
     // the in-loop captures and filled on demand for claimed parents.
     let mut created_by_pid: std::collections::HashMap<u32, u64> = captured.clone();
+    // Seeded captures made after the pass-2 snapshot moment describe a
+    // recycled incarnation of that pid, not the snapshotted process: they
+    // must not serve as parent/ancestor evidence (the candidate's own
+    // value is still available in `captured` for its timestamp rejection
+    // below). Missing/`0` entries are recaptured on demand, guarded.
+    if snapshot_100ns != 0 {
+        created_by_pid.retain(|_, created| *created == 0 || *created <= snapshot_100ns);
+    }
+    // Guarded on-demand capture for claimed parents/ancestors (evidence
+    // captures, not the candidate's own creation): a creation after the
+    // pass-2 snapshot is a recycled pid, so it is reported as unavailable
+    // (`0`) — the ancestor walk then fails closed for a load-bearing
+    // ancestor present in the snapshot instead of trusting it.
+    let mut capture_created_guarded = |pid: u32| -> u64 {
+        // SAFETY: `pid` is from the frozen snapshot; the handle is closed
+        // below before its value is used.
+        let created = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(h) => {
+                // SAFETY: `h` is a live handle closed below.
+                let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
+                let _ = unsafe { CloseHandle(h) };
+                created
+            }
+            Err(_) => 0,
+        };
+        if snapshot_100ns != 0 && created > snapshot_100ns {
+            0
+        } else {
+            created
+        }
+    };
     for &(pid, parent_pid) in &parents2 {
         if !descendants.contains(&pid) {
             continue;
@@ -358,7 +389,11 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
                 }
             }
         };
-        created_by_pid.insert(pid, created_100ns);
+        // NOTE: the candidate's creation is deliberately NOT memoised into
+        // `created_by_pid` yet: only after every rejection below (parent/
+        // ancestor bounds, union-only, snapshot timestamp) passes may it
+        // become ancestor evidence for later candidates — a rejected
+        // recycled pid must not vouch for its claimed descendants.
         {
             // Parent lower bound for ALL admissions (not only union-only):
             // the claimed parent (from the pass-2 snapshot map) cannot have
@@ -366,31 +401,29 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
             // from the snapshot captures when available, else is captured
             // on demand when the parent incarnation is known in pass 2
             // (present in `parents2`); a parent absent from pass 2 (exited
-            // — the legitimate orphan case) or with an unreadable creation
-            // (`0`) cannot be checked and passes via
-            // `creation_parent_bound_ok`.
-            let parent_created_100ns = if let Some(&known) = created_by_pid.get(&parent_pid) {
+            // — the legitimate orphan case) cannot be checked and passes.
+            // A cached `0` for a parent present in pass 2 is not trusted:
+            // it is recaptured (snapshot-guarded) exactly like the ancestor
+            // walk recaptures, and if it is still unavailable the admission
+            // fails closed — consistent with ancestor links, and covering
+            // the direct-child-of-root case the ancestor walk cannot check.
+            let parent_in_pass2 = parents2.iter().any(|&(p, _)| p == parent_pid);
+            let known_parent_created = created_by_pid
+                .get(&parent_pid)
+                .copied()
+                .filter(|&created| created != 0);
+            let parent_created_100ns = if let Some(known) = known_parent_created {
                 known
-            } else if parents2.iter().any(|&(p, _)| p == parent_pid) {
-                // SAFETY: parent is in the frozen snapshot list; the
-                // handle is closed below. A process that exited or
-                // was recycled since the snapshot yields `0`/a newer
-                // creation, both handled by the bound.
-                let created = match unsafe {
-                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, parent_pid)
-                } {
-                    Ok(h) => {
-                        let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
-                        let _ = unsafe { CloseHandle(h) };
-                        created
-                    }
-                    Err(_) => 0,
-                };
+            } else if !parent_in_pass2 {
+                0
+            } else {
+                let created = capture_created_guarded(parent_pid);
                 created_by_pid.insert(parent_pid, created);
                 created
-            } else {
-                0
             };
+            if parent_in_pass2 && parent_created_100ns == 0 {
+                continue;
+            }
             if !creation_parent_bound_ok(created_100ns, parent_created_100ns) {
                 continue;
             }
@@ -411,16 +444,7 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
                 &mut created_by_pid,
                 root,
                 parent_pid,
-                &mut |pid| match unsafe {
-                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                } {
-                    Ok(h) => {
-                        let created = unsafe { process_creation_100ns(h) }.unwrap_or(0);
-                        let _ = unsafe { CloseHandle(h) };
-                        created
-                    }
-                    Err(_) => 0,
-                },
+                &mut capture_created_guarded,
             ) {
                 continue;
             }
@@ -441,6 +465,9 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
         if snapshot_100ns != 0 && created_100ns != 0 && created_100ns > snapshot_100ns {
             continue;
         }
+        // Every rejection has passed: only now may this candidate's creation
+        // be memoised as ancestor evidence for later candidates.
+        created_by_pid.insert(pid, created_100ns);
         out.push(ProcessSnapshotEntry {
             pid,
             parent_pid,

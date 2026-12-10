@@ -36,8 +36,8 @@ use ab_glyph::FontVec;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use truongpaper_we_formats::{
-    decode_tex_mipmap_to_rgba8, parse_mdl, parse_tex, resolve_bound_bool, resolve_bound_value,
-    MdlPuppetVertex, TexFormat, WeVirtualFileSystem, FIF_UNKNOWN,
+    decode_tex_mipmap_to_rgba8, fold_case, parse_mdl, parse_tex, resolve_bound_bool,
+    resolve_bound_value, MdlPuppetVertex, TexFormat, WeVirtualFileSystem, FIF_UNKNOWN,
 };
 use wgpu::util::DeviceExt;
 
@@ -947,9 +947,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// (src ≤32752 with alpha ≤1, dst ≤32752) sums to ≤65504 and cannot
 /// overflow to infinity in the blend unit. Tradeoff: HDR highlights
 /// above 32752 written by those draws are clipped at write time.
-/// Residual risk: custom WE effect shaders (unrewritten, arbitrary
-/// output) and the refract/bloom passes can still write a destination a
-/// following additive draw sums past the f16 range.
+/// The invariant covers every internal write: particle/composite/model
+/// fragment outputs clamp their source to ±32752 in-shader (the additive
+/// rewrite above and the model variant), the frame clear colour is
+/// clamped to ±32752 at the clear site, and the refract pass clamps its
+/// backdrop output to ±32752 — so an additive draw over any internal
+/// destination sums to at most 65504 and stays finite. Residual risk:
+/// custom WE effect shaders (unrewritten, arbitrary output) and the
+/// bloom pass can still write a destination a following additive draw
+/// sums past the f16 range.
 fn blend_bounded_wgsl(base: &str, blend: BlendMode) -> String {
     let (min, max) = match blend {
         BlendMode::Additive => (-32752.0f32, 32752.0f32),
@@ -1151,6 +1157,54 @@ struct CachedPuppet {
 fn is_stock_tint_shader(src: &str) -> bool {
     src.trim_start()
         .starts_with("// TruongPaper clean-room base shader for image layers")
+}
+
+/// Provenance-checked stock test for the direct-draw bypass: the first-line
+/// comment alone is *not* trusted, because package shaders resolve through
+/// the wallpaper loose-file/`scene.pkg`/`gifscene.pkg` layers *before* the
+/// trusted core/bundled/builtin layers — a crafted package shader copying
+/// that comment line would otherwise earn the size-independent draw and
+/// diverge from the FBO path. The bypass requires the path to resolve from
+/// a trusted layer: no untrusted layer carries it, and the VFS bytes equal
+/// the bytes read directly from the trusted core/bundled roots (in VFS
+/// priority order) or the in-memory builtin table.
+fn is_bundled_stock_shader(vfs: &WeVirtualFileSystem, path: &str) -> bool {
+    let Ok(rel) = WeVirtualFileSystem::sanitize_virtual_path(path) else {
+        return false;
+    };
+    if vfs.wallpaper_dir.join(&rel).is_file() {
+        return false;
+    }
+    if vfs
+        .scene_pkg
+        .as_ref()
+        .is_some_and(|pkg| pkg.read_entry(&rel).is_some())
+        || vfs
+            .gifscene_pkg
+            .as_ref()
+            .is_some_and(|pkg| pkg.read_entry(&rel).is_some())
+    {
+        return false;
+    }
+    let Ok(bytes) = vfs.read_bytes(path) else {
+        return false;
+    };
+    if !is_stock_tint_shader(&String::from_utf8_lossy(&bytes)) {
+        return false;
+    }
+    for root in [Some(&vfs.core_assets_dir), vfs.bundled_assets_dir.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(trusted) = std::fs::read(root.join(&rel)) {
+            return trusted == bytes;
+        }
+    }
+    let folded_rel = fold_case(&rel);
+    vfs.builtin_virtual_files
+        .iter()
+        .find(|(k, _)| fold_case(k) == folded_rel)
+        .is_some_and(|(_, trusted)| *trusted == bytes.as_slice())
 }
 
 /// The composite blend of a plan that is only `DrawBase` into FBO A followed by `Composite` of
@@ -1808,6 +1862,11 @@ struct TexHeaderDims {
     /// Total uncompressed payload bytes over every marched mip: the LZ4
     /// decompressed length where compressed, else the stored byte count.
     payload_total_bytes: u64,
+    /// Summed decoded-size estimates probed from *every* image's first
+    /// payload container header (`w*h*4` per image). Mip header dims are
+    /// untrusted (they can understate the container), and probing only the
+    /// first image's payload missed later images entirely.
+    payload_estimate_bytes: u64,
 }
 
 /// Bounded head read for payload header probes (JPEG SOF scans, PNG IHDR,
@@ -1819,11 +1878,86 @@ struct TexHeaderDims {
 /// the LZ4 sniff decompresses into at most this many bytes.
 const PROBE_HEAD_BYTES: usize = 64 * 1024 * 1024;
 
+/// Decodes only the first `cap` bytes of an LZ4 *block* stream. Sequences
+/// decode strictly in order, so a header probe never needs the whole
+/// payload: an LZ4 payload decompressing past [`PROBE_HEAD_BYTES`] used to
+/// skip the probe entirely (`tex_first_payload` returned `None`), losing
+/// the container dims and misreading TEXB0003 FIF35 (MP4-vs-WebP) payloads
+/// over the bound. Stops at `cap` output bytes (truncating the final
+/// literal/match copy) or at the first corrupt/truncated sequence after a
+/// non-empty prefix — the decoded prefix is still a valid header probe.
+fn lz4_block_head(payload: &[u8], cap: usize) -> Option<Vec<u8>> {
+    if cap == 0 || payload.is_empty() {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    let mut inp = 0usize;
+    let read_ext_len = |inp: &mut usize, base: usize| -> Option<usize> {
+        let mut len = base;
+        loop {
+            let b = *payload.get(*inp)?;
+            *inp += 1;
+            len += b as usize;
+            if b != 255 {
+                return Some(len);
+            }
+        }
+    };
+    'sequences: while inp < payload.len() && out.len() < cap {
+        let token = payload[inp];
+        inp += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            match read_ext_len(&mut inp, lit_len) {
+                Some(v) => lit_len = v,
+                None => break 'sequences,
+            }
+        }
+        let lit_take = lit_len
+            .min(payload.len().saturating_sub(inp))
+            .min(cap - out.len());
+        out.extend_from_slice(&payload[inp..inp + lit_take]);
+        inp += lit_len;
+        if inp > payload.len() || out.len() >= cap {
+            break 'sequences;
+        }
+        if inp >= payload.len() {
+            break 'sequences;
+        }
+        let Some(offset_bytes) = payload.get(inp..inp + 2) else {
+            break 'sequences;
+        };
+        let offset = u16::from_le_bytes([offset_bytes[0], offset_bytes[1]]) as usize;
+        inp += 2;
+        if offset == 0 || offset > out.len() {
+            break 'sequences;
+        }
+        let mut match_len = (token & 0x0f) as usize;
+        if match_len == 15 {
+            match read_ext_len(&mut inp, match_len) {
+                Some(v) => match_len = v,
+                None => break 'sequences,
+            }
+        }
+        match_len += 4;
+        for _ in 0..match_len {
+            if out.len() >= cap {
+                break 'sequences;
+            }
+            let idx = out.len() - offset;
+            let b = out[idx];
+            out.push(b);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// First-mip payload bytes for header sniffing. An LZ4-compressed payload is
 /// decompressed first (bounded: never allocates more than
 /// [`PROBE_HEAD_BYTES`] for a header peek) — sniffing the compressed bytes
 /// read garbage and routed LZ4 MP4s to the image path (and vice versa).
-/// `None` when the payload is out of range or over the sniff bound.
+/// Payloads decompressing past the bound still probe their head via
+/// [`lz4_block_head`]. `None` when the payload is out of range.
 fn tex_first_payload<'a>(
     bytes: &'a [u8],
     payload_pos: usize,
@@ -1836,8 +1970,14 @@ fn tex_first_payload<'a>(
     }
     let payload = bytes.get(payload_pos..payload_pos.saturating_add(byte_count as usize))?;
     if lz4 {
-        if decompressed_len <= 0 || decompressed_len as usize > PROBE_HEAD_BYTES {
+        if decompressed_len <= 0 {
             return None;
+        }
+        if decompressed_len as usize > PROBE_HEAD_BYTES {
+            // Over the full-decompress bound: decode only the head — the
+            // container header (PNG IHDR, JPEG SOF, MP4 `ftyp`/`moov`) is
+            // what the probe reads, and it lives in the prefix.
+            return lz4_block_head(payload, PROBE_HEAD_BYTES).map(std::borrow::Cow::Owned);
         }
         lz4_flex::block::decompress(payload, decompressed_len as usize)
             .ok()
@@ -2056,6 +2196,14 @@ fn tex_payload_dims(payload: &[u8]) -> (i32, i32) {
 }
 
 fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
+    parse_tex_header_dims_with_probe(bytes, true)
+}
+
+/// `parse_tex_header_dims` with the payload probe optional: with
+/// `probe_payloads == false` no payload is decompressed or container-parsed
+/// (header/mip march only), so a caller can reserve budget from the cheap
+/// header estimate *before* any probe decompression runs.
+fn parse_tex_header_dims_with_probe(bytes: &[u8], probe_payloads: bool) -> Option<TexHeaderDims> {
     let mut pos = 0usize;
     let cstr = |pos: &mut usize, max: usize| -> Option<String> {
         let rest = bytes.get(*pos..)?;
@@ -2142,6 +2290,7 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         payload_width: 0,
         payload_height: 0,
         payload_total_bytes: 0,
+        payload_estimate_bytes: 0,
     };
     if image_count == 0 {
         return Some(dims);
@@ -2153,6 +2302,10 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
     // chain below mip 0. The march stops at the first unreadable header and keeps
     // the partial total (this is an estimate, not a parse).
     let mut first_payload: Option<(usize, i32, bool, i32)> = None;
+    // First payload of *every* image, for the container-dims probe below:
+    // mip header dims can understate the embedded container, and later
+    // images' payloads were never probed at all.
+    let mut image_first_payloads: Vec<(usize, i32, bool, i32)> = Vec::new();
     let mut total: u64 = 0;
     let mut payload_total: u64 = 0;
     'images: for img in 0..image_count {
@@ -2173,6 +2326,7 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         if count <= 0 {
             continue 'images;
         }
+        let mut image_first_recorded = false;
         for _ in 0..count {
             if version == 4 {
                 if i32_at(&mut pos).is_none()
@@ -2209,6 +2363,10 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
                 dims.decompressed_len = decomp;
                 first_payload = Some((pos, byte_count, lz4, decomp));
             }
+            if !image_first_recorded {
+                image_first_payloads.push((pos, byte_count, lz4, decomp));
+                image_first_recorded = true;
+            }
             let cw = u64::try_from(mw).unwrap_or(0).clamp(1, 16384);
             let ch = u64::try_from(mh).unwrap_or(0).clamp(1, 16384);
             let mut est = cw.saturating_mul(ch).saturating_mul(4);
@@ -2234,30 +2392,62 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
     }
     dims.mip_total_bytes = total;
     dims.payload_total_bytes = payload_total;
-    if let Some((payload_pos, byte_count, lz4, decomp)) = first_payload {
-        if let Some(payload) = tex_first_payload(bytes, payload_pos, byte_count, lz4, decomp) {
-            // Embedded-payload dims (bounded header parse) feed the estimate
-            // alongside the `.tex` header/mip dims, which can disagree.
+    let _ = first_payload;
+    if probe_payloads {
+        // Probe *every* image's first payload (bounded header parse): the
+        // container dims are the trustworthy decoded size per image, mip
+        // header dims can disagree with them, and a later image can be the
+        // large one. The first payload overall still drives the legacy
+        // `payload_width/height` + MP4-sniff fields.
+        let mut payload_estimate_total: u64 = 0;
+        for (idx, &(payload_pos, byte_count, lz4, decomp)) in
+            image_first_payloads.iter().enumerate()
+        {
+            let Some(payload) = tex_first_payload(bytes, payload_pos, byte_count, lz4, decomp)
+            else {
+                continue;
+            };
             let (pw, ph) = tex_payload_dims(&payload);
-            dims.payload_width = pw;
-            dims.payload_height = ph;
-            if texb0003_fif35 {
-                dims.is_mp4 = tex_payload_is_mp4(&payload);
-            } else if !dims.is_mp4 && flags & 32 != 0 {
-                dims.is_mp4 = tex_payload_is_mp4(&payload);
+            if pw > 0 && ph > 0 {
+                payload_estimate_total = payload_estimate_total.saturating_add(
+                    u64::from(pw as u32)
+                        .saturating_mul(u64::from(ph as u32))
+                        .saturating_mul(4),
+                );
+            }
+            if idx == 0 {
+                dims.payload_width = pw;
+                dims.payload_height = ph;
+                if texb0003_fif35 {
+                    dims.is_mp4 = tex_payload_is_mp4(&payload);
+                } else if !dims.is_mp4 && flags & 32 != 0 {
+                    dims.is_mp4 = tex_payload_is_mp4(&payload);
+                }
             }
         }
+        dims.payload_estimate_bytes = payload_estimate_total;
     }
     Some(dims)
 }
 
-/// Estimated decoded RGBA bytes of a `.tex`, from its header dimensions only
-/// (no payload parse/decompression), used to reserve predecode budget up front.
-/// The estimate takes the largest of the header texture dims, header image dims
-/// and first-mip dims, since the header and mip dimensions can disagree and the
-/// reservation must cover the decode that actually happens.
+/// Estimated decoded RGBA bytes of a `.tex`, used to reserve predecode
+/// budget up front. The reservation is the *simultaneous* peak, not the
+/// largest single floor: the carrier file bytes stay allocated for the
+/// whole decode, the retained (uncompressed) mip payloads and the marched
+/// mip-chain estimate coexist with them, the per-image container-probed
+/// decoded buffers (`payload_estimate_bytes`, the native side of the
+/// decode) are live while the RGBA result (`w*h*4`, from the largest of
+/// the header texture dims, header image dims and first-mip dims — they
+/// can disagree) is produced, and the first mip's LZ4 decompressed length
+/// is the native buffer for the base image. Taking the max of those
+/// floors under-reserved every decode whose components were individually
+/// modest but simultaneous.
 fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
-    if let Some(dims) = parse_tex_header_dims(bytes) {
+    tex_estimated_rgba_bytes_with_probe(bytes, true)
+}
+
+fn tex_estimated_rgba_bytes_with_probe(bytes: &[u8], probe_payloads: bool) -> u64 {
+    if let Some(dims) = parse_tex_header_dims_with_probe(bytes, probe_payloads) {
         let pick = |image: i32, texture: i32| -> u64 {
             let v = if image > 0 { image } else { texture };
             u64::try_from(v)
@@ -2267,6 +2457,17 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
         // The first mip's decompressed length (LZ4) is a floor for the reservation
         // when the header/mip dimensions disagree with the actual payload.
         let decompressed = u64::try_from(dims.decompressed_len).unwrap_or(0);
+        // Simultaneous peak (see the doc comment): file + retained
+        // uncompressed mip payloads + mip-chain estimate + per-image
+        // container-probed decoded buffers + first-mip native + RGBA.
+        let simultaneous = |rgba: u64| -> u64 {
+            (bytes.len() as u64)
+                .saturating_add(dims.payload_total_bytes)
+                .saturating_add(dims.mip_total_bytes)
+                .saturating_add(dims.payload_estimate_bytes)
+                .saturating_add(decompressed)
+                .saturating_add(rgba)
+        };
         if dims.is_mp4 {
             // Header dims, the embedded track's own dims, the decompressed
             // floor and the marched mip total all reserve: the MP4 branch
@@ -2275,20 +2476,10 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
             // under-reserved.
             let w = pick(dims.image_width, dims.texture_width).max(pick(dims.payload_width, 0));
             let h = pick(dims.image_height, dims.texture_height).max(pick(dims.payload_height, 0));
-            return w
-                .saturating_mul(h)
-                .saturating_mul(4)
-                .max(decompressed)
-                .max(dims.mip_total_bytes)
-                // Floor by the total uncompressed payload bytes: a video
-                // whose header/mip dims are all zero (or bogus-small) still
-                // reserves at least the size of the payload being carried.
-                .max(dims.payload_total_bytes)
-                // And by the file size itself: when the probe misses (e.g.
-                // an LZ4 payload over the 64 MiB sniff bound, or a march
-                // that stopped early) the payload total can understate the
-                // carrier, so the estimate floors at the file size.
-                .max(bytes.len() as u64);
+            // Simultaneous sum, not max-of-floors (see the doc comment):
+            // the MP4 branch used to ignore components that coexist with
+            // the track-sized RGBA placeholder.
+            return simultaneous(w.saturating_mul(h).saturating_mul(4));
         }
         let w = [
             dims.texture_width,
@@ -2311,35 +2502,13 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
         .max()
         .unwrap_or(0);
         if w > 0 && h > 0 {
-            // The marched all-mips total (every image/mip header) is a floor too:
-            // the decode allocates the whole chain, not just mip 0. The total
-            // uncompressed payload bytes floor every branch (not only MP4):
-            // a header claiming small dims over a large payload under-reserves.
-            return w
-                .saturating_mul(h)
-                .saturating_mul(4)
-                .max(decompressed)
-                .max(dims.mip_total_bytes)
-                .max(dims.payload_total_bytes)
-                // File-size floor for probe misses (see the MP4 branch):
-                // a >64 MiB LZ4 payload whose header probe was skipped
-                // must not under-reserve below the carrier size.
-                .max(bytes.len() as u64);
+            // Simultaneous sum (doc comment): marched mip chain, retained
+            // payloads, per-image container probes, native and RGBA all
+            // co-reside during the decode.
+            return simultaneous(w.saturating_mul(h).saturating_mul(4));
         }
-        if decompressed > 0 {
-            return decompressed
-                .max(dims.mip_total_bytes)
-                .max(dims.payload_total_bytes)
-                .max(bytes.len() as u64);
-        }
-        if dims.mip_total_bytes > 0 {
-            return dims
-                .mip_total_bytes
-                .max(dims.payload_total_bytes)
-                .max(bytes.len() as u64);
-        }
-        if dims.payload_total_bytes > 0 {
-            return dims.payload_total_bytes.max(bytes.len() as u64);
+        if decompressed > 0 || dims.mip_total_bytes > 0 || dims.payload_total_bytes > 0 {
+            return simultaneous(0);
         }
     }
     (bytes.len() as u64).saturating_mul(4)
@@ -2380,23 +2549,53 @@ pub fn predecode_textures(
                     continue;
                 }
             };
-            // Reserve the estimated decoded size atomically *before* decoding: charging
-            // after the decode let every worker start a huge decode concurrently, each
-            // unaware of the others' in-flight allocations.
-            let estimate = tex_estimated_rgba_bytes(&file_bytes);
-            let reserved = bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    if cur == 0 || cur.saturating_add(estimate) <= PREDECODE_BUDGET_BYTES {
-                        Some(cur.saturating_add(estimate))
-                    } else {
-                        None
-                    }
-                })
-                .is_ok();
-            if !reserved {
-                // Over budget: the rest decodes on the render thread when needed.
+            // Reserve atomically *before* any probe decompression and before
+            // decoding: charging after the decode let every worker start a
+            // huge decode concurrently, each unaware of the others'
+            // in-flight allocations — and the estimator's own LZ4/container
+            // probe decompresses payload heads, so probing first reproduced
+            // the same race one step earlier. Phase 1 reserves the cheap
+            // file-size/header-only bound (no payload probe: header march
+            // only, floored at the carrier size already in memory); phase 2
+            // probes and refines the reservation to the full simultaneous
+            // estimate (topping up or releasing the difference), so at most
+            // the reserved bound's worth of probe work runs per worker.
+            let try_reserve = |amount: u64| -> bool {
+                bytes
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                        if cur == 0 || cur.saturating_add(amount) <= PREDECODE_BUDGET_BYTES {
+                            Some(cur.saturating_add(amount))
+                        } else {
+                            None
+                        }
+                    })
+                    .is_ok()
+            };
+            let release = |amount: u64| {
+                let _ = bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(amount))
+                });
+            };
+            let pre_estimate = tex_estimated_rgba_bytes_with_probe(&file_bytes, false)
+                .max(file_bytes.len() as u64);
+            if !try_reserve(pre_estimate) {
+                // Over budget before probing: the rest decodes on the render
+                // thread when needed.
                 break;
             }
+            let estimate = tex_estimated_rgba_bytes(&file_bytes);
+            let mut reserved_estimate = pre_estimate;
+            if estimate > reserved_estimate {
+                if !try_reserve(estimate - reserved_estimate) {
+                    release(reserved_estimate);
+                    break;
+                }
+                reserved_estimate = estimate;
+            } else if estimate < reserved_estimate {
+                release(reserved_estimate - estimate);
+                reserved_estimate = estimate;
+            }
+            let _ = reserved_estimate;
             let decoded = decode_tex_file(&file_bytes);
             let actual = match &decoded {
                 Ok(TexDecode::Image(d)) => d.rgba.len() as u64,
@@ -3811,6 +4010,23 @@ impl SceneRenderer {
                 _ => None,
             })
             .collect();
+        // Copy-step sources can also sample another layer's composite
+        // (`copy` from `_rt_imageLayerComposite_<id>_a`): those references
+        // allocate the referenced LayerOutput just like pass textures do,
+        // or the copy reads a missing target.
+        referenced.extend(
+            plans
+                .iter()
+                .flatten()
+                .flat_map(|plan| plan.steps.iter())
+                .filter_map(|step| match step {
+                    EffectStep::Copy {
+                        source: RenderTargetId::LayerOutput(id),
+                        ..
+                    } => Some(*id),
+                    _ => None,
+                }),
+        );
         // 3D model materials may also sample another layer's composite (a skybox painted by a
         // hidden image layer).
         for layer in &graph.layers {
@@ -4457,10 +4673,10 @@ impl SceneRenderer {
         // (a flow-map shader, for one, does not), so custom base shaders keep the FBO.
         if let Some(mpass) = material.as_ref().and_then(|m| m.passes.first()) {
             let (vert, frag) = shader_stage_paths(&mpass.shader);
-            let stock = |path: &str| {
-                vfs.read_bytes(path)
-                    .is_ok_and(|b| is_stock_tint_shader(&String::from_utf8_lossy(&b)))
-            };
+            // Provenance-checked (see `is_bundled_stock_shader`): a package
+            // shader that merely copies the bundled first-line comment does
+            // not earn the bypass.
+            let stock = |path: &str| is_bundled_stock_shader(vfs, path);
             if !(stock(&vert) && stock(&frag)) {
                 return None;
             }
@@ -5367,12 +5583,19 @@ impl SceneRenderer {
         };
 
         let clear = if graph.clear_enabled {
-            // Clamped to the f16 range: the scene target is Rgba16Float, and a
-            // finite-but-huge clear colour became infinity on store.
+            // Clamped to ±32752 (half the f16 range), not just the f16
+            // range: a finite-but-huge clear colour became infinity on
+            // store, and even a legal 65504 clear left the destination
+            // above the additive invariant's half-range headroom — a
+            // following additive draw (src ≤32752) summed past 65504 in
+            // the blend unit. The clear is the first write of the frame,
+            // so it must satisfy the same ≤32752 destination invariant
+            // every other internal write keeps (`blend_bounded_wgsl`).
+            let clear_ch = |v: f32| hdr_scalar(v).clamp(-32752.0, 32752.0) as f64;
             wgpu::Color {
-                r: hdr_scalar(graph.clear_color.x) as f64,
-                g: hdr_scalar(graph.clear_color.y) as f64,
-                b: hdr_scalar(graph.clear_color.z) as f64,
+                r: clear_ch(graph.clear_color.x),
+                g: clear_ch(graph.clear_color.y),
+                b: clear_ch(graph.clear_color.z),
                 a: 1.0,
             }
         } else {
@@ -6479,6 +6702,22 @@ mod refract_tests {
         )
         .validate(&module)
         .expect("validate");
+    }
+
+    #[test]
+    fn round12_lz4_block_head_decodes_prefix_past_probe_bound() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let compressed = lz4_flex::block::compress(&data);
+        let head = lz4_block_head(&compressed, 1000).expect("head decodes");
+        assert_eq!(head, data[..1000]);
+        // A corrupt tail after a valid prefix still yields the prefix.
+        let mut truncated = compressed.clone();
+        truncated.truncate(compressed.len() / 2);
+        if let Some(head) = lz4_block_head(&truncated, 1000) {
+            assert_eq!(head, data[..head.len()]);
+        }
+        assert!(lz4_block_head(&[], 16).is_none());
+        assert!(lz4_block_head(&compressed, 0).is_none());
     }
 
     #[test]

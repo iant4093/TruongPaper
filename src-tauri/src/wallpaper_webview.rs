@@ -45,6 +45,9 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 /// the bridge immediately, this only covers state without a signal (display sleep).
 const WINDOW_TICK: Duration = Duration::from_secs(1);
 const GEOMETRY_REFRESH: Duration = Duration::from_secs(5);
+/// Grace period for a queued home navigation: a load that hangs or fails
+/// without Finished past this is re-navigated (bridge 1b / reuse recovery).
+const HOME_LOAD_GRACE: Duration = Duration::from_secs(10);
 #[cfg(target_os = "macos")]
 const REVEAL_DURATION: Duration = Duration::from_millis(210);
 #[cfg(target_os = "macos")]
@@ -860,6 +863,13 @@ fn mark_not_loaded(label: &str) {
 /// `awaiting_home` stays set until a load actually finishes (see the field).
 fn mark_home_queued(label: &str) {
     if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+        // A queued home navigation is owed until a load finishes
+        // successfully (the load handler clears this there) or the recovery
+        // lands on a terminal failed state (`mark_not_loaded`, which sets
+        // it again for the bridge retry). Without this the bridge's 1b
+        // filter (which keys on `awaiting_home`) skipped handler-queued
+        // recoveries whose load then hung/failed without Finished.
+        w.awaiting_home = true;
         w.home_queued_generation = Some(w.load_generation);
         w.home_queued_at = Some(Instant::now());
     }
@@ -958,8 +968,13 @@ pub async fn show(
         activate(label.clone())?;
         if let Some(w) = WINDOWS.lock().get_mut(&spec.monitor_id) {
             // Only the snapshot instance: a replacement under the same
-            // monitor id (different label / generation) is not ours to reset.
-            if w.label == label && w.load_generation == reuse_generation {
+            // monitor id (different label) is not ours to reset. The load
+            // *generation* must not gate this: `activate` above may have
+            // started/bumped a load, and this spec's scripts are exactly
+            // what that in-flight load's handler must deliver on finish —
+            // skipping the update on a generation bump left the reload
+            // running the previous spec's scripts.
+            if w.label == label {
                 // The page keeps its volume, but re-sent scripts may reset it: resend ours.
                 w.audio_sent = None;
                 // The reused window must follow the new spec's audio-reactivity
@@ -1011,11 +1026,20 @@ pub async fn show(
             // restart it. The load handler delivers this spec's scripts
             // (stored on the entry above) when that load finishes, and
             // the bridge's grace-period retry re-arms it if it hangs.
+            // In flight only while still owed (`awaiting_home`) and within
+            // the grace period: a queued load older than that is stale
+            // (hung/failed without Finished), so fall through and
+            // re-navigate instead of returning Ok into a stranded window.
             let recovery_in_flight = WINDOWS
                 .lock()
                 .values()
                 .find(|w| w.label == label && w.load_generation == reuse_generation)
-                .is_some_and(|w| w.home_queued_generation == Some(reuse_generation));
+                .is_some_and(|w| {
+                    w.awaiting_home
+                        && w.home_queued_generation == Some(reuse_generation)
+                        && w.home_queued_at
+                            .is_some_and(|at| at.elapsed() < HOME_LOAD_GRACE)
+                });
             if recovery_in_flight {
                 return Ok(());
             }
@@ -1173,6 +1197,10 @@ pub async fn show(
                         w.home_queued_at = Some(Instant::now());
                     }
                 }
+                // Wake the bridge so its next pass re-evaluates the
+                // home-queued generation against the bumped load generation
+                // (the timed retry after the grace period keys on this).
+                wake_bridge();
                 return;
             }
             if payload.event() != tauri::webview::PageLoadEvent::Finished {
@@ -1978,6 +2006,81 @@ fn labels_for(wallpaper_id: &str, kind: WebviewKind) -> Vec<String> {
         .collect()
 }
 
+/// Hard bound on recorded load-script history per window (see
+/// [`record_on_load_script`]): per-key merging keeps real property histories
+/// far below this — distinct property keys are finite — so the cap only
+/// ever sheds the oldest forward-shaped scripts for pathological inputs.
+const MAX_ON_LOAD_HISTORY: usize = 64;
+
+/// The property payload object (and general-settings argument verbatim) of
+/// a `__truongpaper_dispatch_properties` script, when `js` is one and its
+/// payload parses as a JSON object.
+fn dispatch_payload(js: &str) -> Option<(serde_json::Map<String, serde_json::Value>, String)> {
+    let rest = js.strip_prefix("window.__truongpaper_dispatch_properties(")?;
+    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+    let value = stream.next()?.ok()?;
+    let obj = value.as_object()?.clone();
+    // The call shape is `(<props>, <general|null>);` — require the comma so a
+    // coincidental prefix match elsewhere is not treated as a dispatch.
+    let tail = rest[stream.byte_offset()..].strip_prefix(',')?.trim();
+    let general = tail.strip_suffix(");").unwrap_or(tail).trim().to_string();
+    Some((obj, general))
+}
+
+/// Rewrites a dispatch script carrying only `payload` (used when earlier
+/// forwards are shrunk by a newer one, see [`record_on_load_script`]).
+fn dispatch_script(payload: &serde_json::Map<String, serde_json::Value>, general: &str) -> String {
+    let json = serde_json::Value::Object(payload.clone())
+        .to_string()
+        .replace("</", "<\\/");
+    format!("window.__truongpaper_dispatch_properties({json}, {general});")
+}
+
+/// Records a forwarded script into a window's load-script history, bounded:
+/// exact duplicates (consecutive or not) collapse to the latest position,
+/// a `__truongpaper_files_by_prop` assignment supersedes earlier ones (it
+/// is a full snapshot), and a property dispatch strips its keys from every
+/// earlier dispatch (the latest value per property key wins, so a replay
+/// converges to the current values without re-sending superseded ones).
+/// Non-property scripts keep their order; the total is capped at
+/// [`MAX_ON_LOAD_HISTORY`].
+fn record_on_load_script(scripts: &mut Vec<String>, js: &str) {
+    scripts.retain(|existing| existing != js);
+    if js.contains("__truongpaper_files_by_prop") {
+        scripts.retain(|existing| !existing.contains("__truongpaper_files_by_prop"));
+    } else if let Some((new_payload, _)) = dispatch_payload(js) {
+        let new_keys: Vec<String> = new_payload.keys().cloned().collect();
+        let mut rewritten: Vec<String> = Vec::new();
+        for existing in scripts.iter_mut() {
+            let Some((mut payload, general)) = dispatch_payload(existing) else {
+                continue;
+            };
+            if !payload.keys().any(|k| new_keys.contains(k)) {
+                continue;
+            }
+            payload.retain(|k, _| !new_keys.contains(k));
+            if payload.is_empty() {
+                rewritten.push(existing.clone());
+            } else {
+                // Each earlier script keeps its own general argument.
+                *existing = dispatch_script(&payload, &general);
+            }
+        }
+        scripts.retain(|existing| !rewritten.contains(existing));
+    }
+    scripts.push(js.to_string());
+    while scripts.len() > MAX_ON_LOAD_HISTORY {
+        let idx = scripts
+            .iter()
+            .position(|s| {
+                s.contains("__truongpaper_dispatch_properties")
+                    || s.contains("__truongpaper_files_by_prop")
+            })
+            .unwrap_or(0);
+        scripts.remove(idx);
+    }
+}
+
 /// Runs `js` in every Web (`kind = Web`) or Video window showing `wallpaper_id`.
 ///
 /// The script is also recorded on each window's stored load scripts
@@ -1985,7 +2088,8 @@ fn labels_for(wallpaper_id: &str, kind: WebviewKind) -> Vec<String> {
 /// recovery reload's load handler replays the stored scripts — without
 /// recording, it re-ran the build-time property snapshot and lost every
 /// forward since. (Reuse writes the latest spec's scripts first the same
-/// way, in `show`.) Identical consecutive scripts are not duplicated.
+/// way, in `show`.) Recording is bounded and per-key deduplicated (see
+/// [`record_on_load_script`]).
 pub fn eval_for_wallpaper(wallpaper_id: &str, kind: WebviewKind, js: &str) {
     let Some(app) = APP.get() else {
         return;
@@ -1997,9 +2101,7 @@ pub fn eval_for_wallpaper(wallpaper_id: &str, kind: WebviewKind, js: &str) {
             .values_mut()
             .filter(|w| w.wallpaper_id == wallpaper_id && w.kind == kind)
         {
-            if w.on_load_scripts.last().is_none_or(|last| last != js) {
-                w.on_load_scripts.push(js.to_string());
-            }
+            record_on_load_script(&mut w.on_load_scripts, js);
         }
     }
     for label in labels {
@@ -2055,8 +2157,20 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
         let epoch = host.epoch();
         let suspended = crate::power::rendering_suspended();
         // Pause / audio / source bookkeeping only runs when the host changed (or the display
-        // slept); a live Web page below still ticks on its own.
-        let changed = epoch != last_epoch || suspended != last_suspended || dispatch_dirty;
+        // slept); a live Web page below still ticks on its own. Bridge 1b
+        // (home re-navigation) must also run when !changed but a queued home
+        // load has gone stale (generation moved on, or its grace period
+        // elapsed on the timer tick): otherwise a hung/failed queued load
+        // strands the window until some unrelated host change.
+        let home_due = WINDOWS.lock().values().any(|w| {
+            w.awaiting_home
+                && !w.loaded
+                && (w.home_queued_generation != Some(w.load_generation)
+                    || w.home_queued_at
+                        .is_some_and(|at| at.elapsed() >= HOME_LOAD_GRACE))
+        });
+        let changed =
+            epoch != last_epoch || suspended != last_suspended || dispatch_dirty || home_due;
         dispatch_dirty = false;
         last_epoch = epoch;
         last_suspended = suspended;
@@ -2126,7 +2240,6 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
             // not when a navigation merely queues — a failed attempt
             // dirties the next pass for a retry.
             {
-                const HOME_LOAD_GRACE: Duration = Duration::from_secs(10);
                 let stranded: Vec<(String, String, String, u64)> = WINDOWS
                     .lock()
                     .iter()
@@ -2622,6 +2735,47 @@ mod tests {
         assert!(!ready_script.contains(&token), "token must not be embedded");
         assert!(ready_script.contains("__truongpaper_set_ready_token"));
         assert!(ready_script.contains("?t=' + token"));
+    }
+
+    #[test]
+    fn on_load_history_keeps_latest_value_per_property_key() {
+        fn dispatch(props: &str) -> String {
+            format!("window.__truongpaper_dispatch_properties({props}, null);")
+        }
+        let mut scripts = vec![dispatch(r#"{"a":{"value":1},"b":{"value":2}}"#)];
+        // A later forward for `a` shrinks the earlier one to just `b`.
+        record_on_load_script(&mut scripts, &dispatch(r#"{"a":{"value":3}}"#));
+        assert_eq!(
+            scripts,
+            vec![
+                dispatch(r#"{"b":{"value":2}}"#),
+                dispatch(r#"{"a":{"value":3}}"#),
+            ]
+        );
+        // Re-forwarding an identical script collapses to one (latest) copy.
+        record_on_load_script(&mut scripts, &dispatch(r#"{"a":{"value":3}}"#));
+        assert_eq!(scripts.len(), 2);
+        // A files snapshot supersedes earlier files snapshots entirely.
+        record_on_load_script(
+            &mut scripts,
+            "window.__truongpaper_files_by_prop = {\"d\":[\"x\"]};",
+        );
+        record_on_load_script(
+            &mut scripts,
+            "window.__truongpaper_files_by_prop = {\"d\":[\"y\"]};",
+        );
+        assert_eq!(
+            scripts
+                .iter()
+                .filter(|s| s.contains("files_by_prop"))
+                .count(),
+            1
+        );
+        // The history stays bounded under a forward flood.
+        for i in 0..(MAX_ON_LOAD_HISTORY * 3) {
+            record_on_load_script(&mut scripts, &format!("forward({i});"));
+        }
+        assert!(scripts.len() <= MAX_ON_LOAD_HISTORY);
     }
 
     #[test]

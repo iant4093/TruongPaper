@@ -90,7 +90,15 @@ export const PlaybackBar: React.FC = () => {
         if (removalSeqRef.current !== removalSeq) return;
         if (useAppStore.getState().wallpaperErrors[monitorId] === failure) dismissWallpaperError(monitorId);
       })
-      .catch((err) => toast.error(err, 'Could not set wallpaper'))
+      .catch(async (err) => {
+        // The apply may have landed with only its follow-up refresh failing:
+        // re-read live state once, and if the captured error is gone (landed/
+        // cleared) the retry worked — no false error over it (mirrors Tray).
+        try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the live check */ }
+        if (removalSeqRef.current !== removalSeq) return;
+        if (useAppStore.getState().wallpaperErrors[monitorId] === undefined) return;
+        toast.error(err, 'Could not set wallpaper');
+      })
       .finally(() => setRetryingIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
   const runOnce = (action: () => Promise<unknown>) => {
@@ -132,9 +140,7 @@ export const PlaybackBar: React.FC = () => {
         // Re-read live state once; if the item identity moved, the next
         // worked — log the refresh failure instead of toasting a false
         // "could not go to the next one" over a successful advance.
-        if (info.kind === 'photo_api') {
-          try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the identity check */ }
-        }
+        try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the identity check */ }
         // Non-photo advances (playlist Next) can likewise land before the
         // enqueue reports failure: re-read live state and, if the item
         // identity moved, the next worked — no false error toast over it.
@@ -165,7 +171,15 @@ export const PlaybackBar: React.FC = () => {
     const monitorId = info.monitorId;
     runOnce(() => applyMonitorSource(monitorId, { kind: 'none' }).then(
       () => toast.success(`${info.monitorName ?? 'This display'} now shows the system wallpaper`),
-      (err) => toast.error(err, 'Could not remove the wallpaper'),
+      async (err) => {
+        // The removal may have landed with only its follow-up refresh
+        // failing: re-read live state once; if this display is now on the
+        // system wallpaper, the removal worked — no false error (mirrors Tray).
+        try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the live check */ }
+        const freshMonitor = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+        if (freshMonitor?.activeSource.kind === 'none') return;
+        toast.error(err, 'Could not remove the wallpaper');
+      },
     ));
   };
   const nextLabel = info.kind === 'playlist' ? 'Next in playlist' : 'Next photo';
@@ -230,8 +244,17 @@ export const PlaybackBar: React.FC = () => {
   useEffect(() => {
     const wasBusy = prevBusyRef.current;
     prevBusyRef.current = busy;
+    // A new busy cycle starts here: an away-press recorded before it (or
+    // never consumed by a previous cycle) must not block this cycle's
+    // recovery. Away-presses during the flight register after this point.
+    if (!wasBusy && busy) pointerAwayRef.current = false;
     const action = hadFocusActionRef.current;
-    if (!action) return;
+    if (!action) {
+      // Consume a stale away-press on settle so it cannot poison a later
+      // cycle whose action never had focus recorded.
+      if (wasBusy && !busy) pointerAwayRef.current = false;
+      return;
+    }
     const activeEl = document.activeElement;
     if (activeEl !== document.body) {
       // Focus is on a real control (the action itself, or wherever the user

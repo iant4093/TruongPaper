@@ -585,6 +585,7 @@ pub fn toggle_pause(app: &AppHandle) {
 }
 
 pub fn toggle_pause_now(app: &AppHandle) -> Result<(), String> {
+    crate::commands::updater::ensure_not_updater_shutdown()?;
     let state = app.try_state::<AppState>().ok_or("App is starting")?;
     let monitors = live_monitors(app);
     let pause = if monitors.is_empty() {

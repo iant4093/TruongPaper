@@ -206,6 +206,29 @@ fn region_override(locale: &str) -> Option<String> {
     None
 }
 
+/// Extracts an `@hc=` / `@hours=` hour-cycle keyword (e.g. `en_US@hc=h23`,
+/// `de_DE@hours=h12`) from a locale string: `h23`/`h24` are 24-hour,
+/// `h11`/`h12` are 12-hour. This explicit keyword overrides any
+/// region-derived default.
+fn hour_cycle_override(locale: &str) -> Option<bool> {
+    let variant = locale.split_once('@')?.1;
+    for part in variant.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !key.eq_ignore_ascii_case("hc") && !key.eq_ignore_ascii_case("hours") {
+            continue;
+        }
+        match value.trim().to_ascii_lowercase().as_str() {
+            "h23" | "h24" => return Some(false),
+            "h11" | "h12" => return Some(true),
+            _ => continue,
+        }
+    }
+    None
+}
+
 /// Likely region for a regionless locale language (CLDR likely-subtag
 /// maximization, common languages only): `fr` -> `FR` (24-hour), `de` ->
 /// `DE`, `es` -> `ES`, `zh_Hans` -> `CN` (24-hour), `zh_Hant` -> `TW`.
@@ -273,6 +296,70 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
         // Basque/Galician maximize to Spain; Welsh to GB (all 24-hour).
         "eu" | "gl" => Some("ES"),
         "cy" => Some("GB"),
+        // European/Caucasus languages (CLDR likely regions, all 24-hour).
+        "ab" | "ka" | "os" => Some("GE"),
+        "an" | "ast" => Some("ES"),
+        "av" | "ba" | "ce" | "cv" | "kv" | "tt" => Some("RU"),
+        "az" => Some("AZ"),
+        "be" => Some("BY"),
+        "br" | "co" | "oc" => Some("FR"),
+        "fo" => Some("FO"),
+        "fur" | "sc" | "scn" | "vec" => Some("IT"),
+        "fy" | "li" => Some("NL"),
+        "gd" | "kw" => Some("GB"),
+        "gv" => Some("IM"),
+        "hy" => Some("AM"),
+        "lb" => Some("LU"),
+        "mt" => Some("MT"),
+        "rm" => Some("CH"),
+        "se" => Some("NO"),
+        "wa" => Some("BE"),
+        "yi" => Some("UA"),
+        // Central Asian languages (all 24-hour).
+        "kk" => Some("KZ"),
+        "ky" => Some("KG"),
+        "mn" => Some("MN"),
+        "tg" => Some("TJ"),
+        "tk" => Some("TM"),
+        "uz" => Some("UZ"),
+        // Tibetan/Divehi/Yi/Javanese/Lao/Burmese/Nepali/Pashto/Sinhala/
+        // Sundanese/Uyghur/Zhuang (all 24-hour; note Burmese `my` -> MM,
+        // not Malay `ms` -> MY, which is 12-hour).
+        "bo" | "ii" | "ug" | "za" => Some("CN"),
+        "dv" => Some("MV"),
+        "jv" | "su" => Some("ID"),
+        "lo" => Some("LA"),
+        "my" => Some("MM"),
+        "ne" => Some("NP"),
+        "ps" => Some("AF"),
+        "si" => Some("LK"),
+        // Kurdish maximizes to Latn/TR (24-hour), except Arabic script,
+        // which maximizes to Arab/IQ (12-hour).
+        "ku" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Arab")) {
+                "IQ"
+            } else {
+                "TR"
+            },
+        ),
+        // African languages (CLDR likely regions, all 24-hour).
+        "bm" => Some("ML"),
+        "ff" | "wo" => Some("SN"),
+        "ha" | "ig" | "kr" | "yo" => Some("NG"),
+        "kg" | "ln" | "lu" => Some("CD"),
+        "ki" => Some("KE"),
+        "lg" => Some("UG"),
+        "mg" => Some("MG"),
+        "nd" | "sn" => Some("ZW"),
+        "nr" | "ss" | "st" | "tn" | "ts" | "ve" | "xh" | "zu" => Some("ZA"),
+        "rn" => Some("BI"),
+        "rw" => Some("RW"),
+        "sw" => Some("TZ"),
+        // Haitian Creole, Greenlandic, Nauru, Tahitian (all 24-hour).
+        "ht" => Some("HT"),
+        "kl" => Some("GL"),
+        "na" => Some("NR"),
+        "ty" => Some("PF"),
         _ => None,
     }
 }
@@ -285,6 +372,10 @@ fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
 /// prefers `H` although `CA` prefers `h`, and `en_001` prefers `h`
 /// although `001` prefers `H`).
 pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
+    // An explicit `@hc=`/`@hours=` hour-cycle keyword wins over region.
+    if let Some(is_12) = hour_cycle_override(locale) {
+        return is_12;
+    }
     // Language+region preferred-hour-cycle overrides that contradict the bare region.
     fn locale_override(language: &str, region: &str) -> Option<bool> {
         match (language, region) {
@@ -449,6 +540,15 @@ mod tests {
         // `ar_001` prefers `h` although bare `001` prefers `H`.
         assert!(locale_defaults_to_12_hour("ar_001"));
         assert!(!region_defaults_to_12_hour("001"));
+        // `@hc=`/`@hours=` hour-cycle keywords override the region.
+        assert!(!locale_defaults_to_12_hour("en_US@hc=h23"));
+        assert!(!locale_defaults_to_12_hour("en_US@hc=h24"));
+        assert!(locale_defaults_to_12_hour("en_US@hc=h12"));
+        assert!(locale_defaults_to_12_hour("en_US@hc=h11"));
+        assert!(!locale_defaults_to_12_hour("en_US@hours=h24"));
+        assert!(locale_defaults_to_12_hour("de_DE@hours=h12"));
+        assert!(!locale_defaults_to_12_hour("en@calendar=gregorian;hc=h23"));
+        assert!(locale_defaults_to_12_hour("fr_FR@hc=h12"));
         // Script subtags are skipped when looking for the region.
         assert!(locale_defaults_to_12_hour("zh_Hans_US"));
         assert!(!locale_defaults_to_12_hour("de_DE"));
@@ -479,6 +579,26 @@ mod tests {
         assert!(!locale_defaults_to_12_hour("eu")); // eu_ES (24-hour)
         assert!(!locale_defaults_to_12_hour("gl")); // gl_ES (24-hour)
         assert!(!locale_defaults_to_12_hour("cy")); // cy_GB (24-hour)
+                                                    // Round-12 likely regions: European/Caucasus, Central Asian,
+                                                    // bo/dv/ii/jv/lo/my/ne/ps/si/su/ug/za, African, and ht/kl/na/ty
+                                                    // all maximize to 24-hour regions.
+        for lang in [
+            "ab", "an", "ast", "av", "az", "ba", "be", "br", "ce", "co", "cv", "fo", "fur", "fy",
+            "gd", "gv", "hy", "ka", "kv", "kw", "lb", "li", "mt", "oc", "os", "rm", "sc", "scn",
+            "se", "tt", "vec", "wa", "yi", "kk", "ky", "mn", "tg", "tk", "uz", "bo", "dv", "ii",
+            "jv", "lo", "my", "ne", "ps", "si", "su", "ug", "za", "bm", "ff", "ha", "ig", "kg",
+            "ki", "kr", "lg", "ln", "lu", "mg", "nd", "nr", "rn", "rw", "sn", "ss", "st", "sw",
+            "tn", "ts", "ve", "wo", "xh", "yo", "zu", "ht", "kl", "na", "ty",
+        ] {
+            assert!(!locale_defaults_to_12_hour(lang), "{lang}");
+        }
+        // Kurdish: Latn (and bare) maximize to TR (24-hour); Arab script
+        // maximizes to IQ (12-hour), guarded by the script subtag.
+        assert!(!locale_defaults_to_12_hour("ku"));
+        assert!(!locale_defaults_to_12_hour("ku_Latn"));
+        assert!(locale_defaults_to_12_hour("ku_Arab"));
+        // An explicit region still beats the script-based likely region.
+        assert!(!locale_defaults_to_12_hour("ku_Arab_TR"));
         assert!(locale_defaults_to_12_hour("en")); // en -> US fallback
         assert!(locale_defaults_to_12_hour("xx")); // unknown -> US fallback
         assert!(locale_defaults_to_12_hour("")); // empty -> US fallback

@@ -314,6 +314,9 @@ input.button { cursor: text; }
 .dropdown-menu li:hover:not(.is-disabled):not([aria-disabled='true']) { background: #3a3a3a; }
 .dropdown-menu .is-highlighted:not(.is-disabled):not([aria-disabled='true']) { background: #444; }
 .dropdown-menu li:hover.is-highlighted:not(.is-disabled):not([aria-disabled='true']) { background: #505050; }
+/* Keyboard is driving the active row: a stationary cursor resting on a
+   different row must not paint that row hovered alongside the active one. */
+.dropdown-menu[data-keyboard-active='true'] li:hover:not(.is-highlighted):not(.is-disabled):not([aria-disabled='true']) { background: transparent; }
 .dropdown-menu li.is-disabled:hover, .dropdown-menu li.is-disabled.is-highlighted,
 .dropdown-menu li[aria-disabled='true']:hover, .dropdown-menu li[aria-disabled='true'].is-highlighted { background: transparent; }
 .dropdown-menu li svg { flex-shrink: 0; }

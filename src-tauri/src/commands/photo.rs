@@ -1340,17 +1340,22 @@ async fn rotate_photo_targets(
     // on a different routed entry is skipped (same guard as in
     // `rotate_photo_for_locked_monitor`/`rotate_photo_next`): the draw
     // would clobber the span source while the pinned display never changes.
-    let mut grouped_targets: Vec<(String, bool)> = Vec::new();
-    let mut seen_routed: Vec<String> = Vec::new();
+    // `(carrier monitor, carrier portrait?, routed entry)`. Members are
+    // grouped per routed entry first, skipping pinned targets *without*
+    // consuming the group's slot: a pinned first sibling must not block a
+    // drawable sibling sharing the same routed runtime from carrying the
+    // draw. The carrier is the routed entry's own monitor when it is among
+    // the drawable members (its orientation is the shared runtime's need),
+    // otherwise the first drawable member — never simply the first target
+    // in caller order, whose portrait flag would drive
+    // `required_orientation` when orientation skipping is on.
+    let mut grouped_targets: Vec<(String, bool, String)> = Vec::new();
+    let mut groups: Vec<(String, Vec<(String, bool)>)> = Vec::new();
     for (mid, is_portrait) in &target_monitors {
         let routed = host
             .as_ref()
             .map(|h| h.route_apply(mid, true))
             .unwrap_or_else(|| mid.clone());
-        if seen_routed.contains(&routed) {
-            continue;
-        }
-        seen_routed.push(routed.clone());
         let pinned_elsewhere = routed != *mid
             && host.as_ref().is_some_and(|h| {
                 h.monitor(mid)
@@ -1365,10 +1370,21 @@ async fn rotate_photo_targets(
             }
             continue;
         }
-        grouped_targets.push((mid.clone(), *is_portrait));
+        if let Some((_, members)) = groups.iter_mut().find(|(r, _)| r == &routed) {
+            members.push((mid.clone(), *is_portrait));
+        } else {
+            groups.push((routed, vec![(mid.clone(), *is_portrait)]));
+        }
+    }
+    for (routed, members) in &groups {
+        let carrier = members
+            .iter()
+            .find(|(mid, _)| mid == routed)
+            .unwrap_or(&members[0]);
+        grouped_targets.push((carrier.0.clone(), carrier.1, routed.clone()));
     }
 
-    for (mid, is_portrait) in &grouped_targets {
+    for (mid, is_portrait, group_routed) in &grouped_targets {
         // Register this monitor's whole refill/decode/show span as an in-flight photo
         // apply and bump the host epoch, so the updater drain observes the apply even
         // while it awaits a refill/decode that installs nothing yet.
@@ -1525,6 +1541,40 @@ async fn rotate_photo_targets(
                         };
                     }
                     continue;
+                }
+            }
+            // Recheck pinned/routed after the refill and decode awaits
+            // (grouping ran before both): the user may have applied a
+            // Web/video/application wallpaper to this display, or the span
+            // routing may have changed, while the candidate decoded.
+            // Showing now would land on the wrong runtime (or clobber a new
+            // span source), so skip this monitor outright — the next
+            // rotation regroups from the current routing.
+            {
+                let routed_now = host
+                    .as_ref()
+                    .map(|h| h.route_apply(mid, true))
+                    .unwrap_or_else(|| mid.clone());
+                let pinned_now = routed_now != *mid
+                    && host.as_ref().is_some_and(|h| {
+                        h.monitor(mid)
+                            .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active))
+                    });
+                if pinned_now || routed_now != *group_routed {
+                    tracing::warn!(
+                        "photo {} not shown on {mid}: its routing changed during \
+                         refill/decode (routed {group_routed} -> {routed_now}); \
+                         skipping until the next rotation regroups",
+                        chosen.id
+                    );
+                    if first_recording_error.is_none() {
+                        first_recording_error = Some(format!(
+                            "display {mid} changed while its photo was being prepared; \
+                             photo rotation skipped it"
+                        ));
+                    }
+                    displayed_ids.push(chosen.id.clone());
+                    break;
                 }
             }
             // Show first; only a successful show is recorded as shown (history rule).
@@ -1998,26 +2048,58 @@ fn show_photos_on_empty_displays(app: &AppHandle) {
     let mut noted_entries: Vec<String> = Vec::new();
     for logical_id in candidates {
         let routed = state.host.route_apply(&logical_id, true);
-        if !empty_entries.contains(&routed) || noted_entries.contains(&routed) {
+        // Match the empty entry this logical monitor draws: normally the
+        // routed entry itself. Under an *entryless* span source (no host
+        // entry for the routed id) the stranded `Photo { None }` entry is
+        // listed under the logical monitor's own id (see
+        // `empty_photo_displays`), so matching only the routed id would
+        // never note it.
+        let entry_id = if empty_entries.contains(&routed) {
+            routed.clone()
+        } else if routed != logical_id
+            && state.host.monitor(&routed).is_none()
+            && empty_entries.contains(&logical_id)
+        {
+            logical_id.clone()
+        } else {
+            continue;
+        };
+        if noted_entries.contains(&entry_id) {
             continue;
         }
-        let shows_photos = match state.host.monitor(&logical_id) {
-            Some(rt) => {
-                matches!(
-                    rt.source,
-                    WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
-                ) && !crate::desktop_host::span_unsupported(&rt.active)
-            }
-            None => own_db_sources.get(&logical_id).is_some_and(|source| {
-                matches!(
-                    source,
-                    WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
-                )
-            }),
+        // Recovery eligibility reads the *drawn* entry's source: for a
+        // routed secondary that is the span source's entry, not its own
+        // (possibly stale) one. A secondary pinned to its own per-display
+        // runtime still draws that runtime, so its own pin vetoes noting
+        // regardless. Entryless displays fall back to their persisted
+        // source, as before.
+        let own = state.host.monitor(&logical_id);
+        let own_pinned = own
+            .as_ref()
+            .is_some_and(|rt| crate::desktop_host::span_unsupported(&rt.active));
+        let spanned = if routed != logical_id {
+            state.host.monitor(&routed)
+        } else {
+            None
         };
+        let shows_photos = !own_pinned
+            && match spanned.as_ref().or(own.as_ref()) {
+                Some(rt) => {
+                    matches!(
+                        rt.source,
+                        WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
+                    ) && !crate::desktop_host::span_unsupported(&rt.active)
+                }
+                None => own_db_sources.get(&logical_id).is_some_and(|source| {
+                    matches!(
+                        source,
+                        WallpaperSource::PhotoApi | WallpaperSource::Playlist { .. }
+                    )
+                }),
+            };
         if shows_photos {
             crate::scheduler::note_monitor_disconnected(&logical_id);
-            noted_entries.push(routed);
+            noted_entries.push(entry_id);
         }
     }
 }

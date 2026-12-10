@@ -411,8 +411,18 @@ describe('context menu', () => {
       input.focus();
       input.setSelectionRange(1, 3);
       const items = contextMenuItems(input, actions());
+      // execCommand returns false above, so Paste takes the setRangeText
+      // FALLBACK — which must dispatch a bubbling `input` event (frameworks
+      // listening for input would otherwise never see the paste). Assert
+      // the event itself, not just the resulting value.
+      let inputEvents = 0;
+      const lastInputEvent: { current: Event | null } = { current: null };
+      input.addEventListener('input', (event) => { inputEvents += 1; lastInputEvent.current = event; });
       await byLabel(items, 'Paste').run();
       expect(input.value).toBe('hXYZlo');
+      expect(inputEvents).toBe(1);
+      expect(lastInputEvent.current?.type).toBe('input');
+      expect(lastInputEvent.current?.bubbles).toBe(true);
       input.setSelectionRange(0, 2);
       await byLabel(contextMenuItems(input, actions()), 'Copy').run();
       expect(exec).toHaveBeenCalledWith('copy');

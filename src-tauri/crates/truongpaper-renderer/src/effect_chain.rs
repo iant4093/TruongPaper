@@ -363,6 +363,12 @@ struct Resolver<'a> {
     own_layer: Option<i32>,
     effect_index: usize,
     fbos: &'a [EffectFboSpec],
+    /// Every FBO the effect *declares*, including combo-gated-out ones the
+    /// resolver must not resolve to: an exact declared-name match wins over
+    /// the unique-spelling mapping (see `unique_fbo_name`), and naming a
+    /// gated-out FBO in a texture slot rolls the effect back instead of
+    /// falling through to an asset load.
+    declared_fbos: &'a [EffectFboSpec],
     /// Unknown `_rt_*` names by texture slot (guessing them would corrupt the chain).
     /// Keyed by slot so a later overwrite of the same slot with a known texture clears
     /// the stale unknown entry instead of rolling back the whole effect.
@@ -437,7 +443,13 @@ impl Resolver<'_> {
     /// unknown target (or an exact name), not an alias of `<base>`.
     fn unique_fbo_name<'n>(&self, name: &'n str) -> Option<&'n str> {
         let trimmed = name.trim();
-        if self.fbos.iter().any(|f| f.name.trim() == trimmed) {
+        // Exact-match consults *declared* FBOs, not only the active subset:
+        // a gated-out FBO literally named `<base>_<kind>_<id>` must resolve
+        // to itself (and then fail as gated/unknown), never alias to an
+        // active `<base>` unique FBO.
+        if self.declared_fbos.iter().any(|f| f.name.trim() == trimmed)
+            || self.fbos.iter().any(|f| f.name.trim() == trimmed)
+        {
             return None;
         }
         let (rest, id) = trimmed.rsplit_once('_')?;
@@ -449,6 +461,30 @@ impl Resolver<'_> {
             .iter()
             .any(|f| f.unique && f.name.trim() == fbo)
             .then_some(fbo)
+    }
+
+    /// Whether `name` spells an FBO this effect declares but combo-gated
+    /// out (exact declared name, or the unique `<base>_<kind>_<id>`
+    /// spelling of a declared `unique` FBO). Such a name reaching
+    /// `texture()` unresolved is a gated target, not an asset: the caller
+    /// rolls the effect back like any unknown `_rt_` target. (An *active*
+    /// declared FBO never reaches here — `target()` resolves it first.)
+    fn is_gated_declared_fbo(&self, name: &str) -> bool {
+        let n = name.trim();
+        if self.declared_fbos.iter().any(|f| f.name.trim() == n) {
+            return true;
+        }
+        if let Some((rest, id)) = n.rsplit_once('_') {
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some((base, _kind)) = rest.rsplit_once('_') {
+                    return self
+                        .declared_fbos
+                        .iter()
+                        .any(|f| f.unique && f.name.trim() == base.trim());
+                }
+            }
+        }
+        false
     }
 
     fn texture(&self, name: &str, current: &RenderTargetId, slot: u32) -> TextureBinding {
@@ -470,7 +506,7 @@ impl Resolver<'_> {
                 self.unknown_targets.borrow_mut().remove(&slot);
                 TextureBinding::Target(t)
             }
-            None if name.starts_with("_rt_") => {
+            None if name.starts_with("_rt_") || self.is_gated_declared_fbo(name) => {
                 tracing::warn!("unknown render target '{name}', binding the current source");
                 self.unknown_targets
                     .borrow_mut()
@@ -693,6 +729,7 @@ impl EffectChainPlan {
                 own_layer: layer.id,
                 effect_index,
                 fbos: &active_fbos,
+                declared_fbos: &effect.fbos,
                 unknown_targets: Default::default(),
             };
             // Rolled back when the effect needs a render target we cannot identify.
@@ -794,7 +831,15 @@ impl EffectChainPlan {
                     });
                     if swaps {
                         current = target.clone();
-                        last_written_pingpong = target;
+                    }
+                    // A non-swapping copy onto a ping-pong buffer (target
+                    // `previous` resolves to `current` without swapping)
+                    // still *writes* that buffer: it becomes the last
+                    // written ping-pong target even though `current` does
+                    // not move, or the end-of-chain restore would composite
+                    // the older buffer instead of the copy's result.
+                    if matches!(target, RenderTargetId::FboA | RenderTargetId::FboB) {
+                        last_written_pingpong = target.clone();
                     }
                     continue;
                 }
@@ -987,12 +1032,14 @@ impl EffectChainPlan {
             } else if plan.steps.len() == rollback.0 {
                 // Every pass was skipped (unreadable materials, self-copies): the effect
                 // produced nothing, so it must not burn a runnable slot either.
-                // A `swap` pass may still have toggled `current` (it draws
-                // nothing, so it produced no step): restore the pre-effect
-                // current, or the composite would read the other (empty)
-                // ping-pong buffer instead of the base image.
-                current = rollback.1;
-                last_written_pingpong = rollback.6;
+                // A condition-met `swap` pass may still have toggled
+                // `current` (it draws nothing, so it produced no step): that
+                // toggle is *kept* for successor effects, whose passes read
+                // the swapped current — restoring the pre-effect current
+                // here erased a swap the author explicitly gated on. The
+                // composite is still protected: the end-of-chain restore
+                // below returns `current` to `last_written_pingpong` when no
+                // successor wrote ping-pong after the swap.
                 runnable_effects = runnable_effects.saturating_sub(1);
                 // Its FBO declarations were pushed before the passes ran: truncate
                 // them back to the pre-effect length like the rollback above, or

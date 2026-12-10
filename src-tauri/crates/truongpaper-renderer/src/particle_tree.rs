@@ -347,7 +347,7 @@ impl ParticleSystemInstance {
             if !pos.iter().all(|v| v.is_finite()) {
                 continue;
             }
-            let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
+            let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
             // Sprite sheets play through their frames `sequencemultiplier` times per lifetime.
             let frame = sheet.map(|s| {
                 let n = s.frame_count().max(1);
@@ -433,7 +433,7 @@ impl ParticleSystemInstance {
                 continue;
             }
             let v = i as f32 / (n - 1) as f32;
-            let norm_age = (p.age / p.lifetime.max(0.0001)).clamp(0.0, 1.0);
+            let norm_age = ((p.age / p.lifetime.max(0.0001) as f64).clamp(0.0, 1.0)) as f32;
             for (side, u) in [(1.0f32, 0.0f32), (-1.0, 1.0)] {
                 geo.vertices.push(SpriteParticleVertex {
                     position: (pt(i) + normal * half * side).to_array(),

@@ -2,7 +2,7 @@ import { Dropdown } from './Dropdown';
 // src/components/PresetBar.tsx
 // "[Choose a preset v]" selector above the Live Inspector, backed by
 // `wallpaper_save_preset` / `wallpaper_apply_preset`.
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Save } from 'lucide-react';
 import { errorMessage, useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
@@ -27,6 +27,36 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
   const setSelected = (value: string) => { selectedRef.current = value; setSelectedState(value); };
   // Applies are serialized through this chain (see onApply below).
   const applyChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  // Focus recovery: saving/applying disables the name input + save button,
+  // dropping a focused one's focus to <body>. Remember which held focus and
+  // hand it back on settle (falling back to the other when the first stays
+  // disabled, e.g. the name cleared after a successful save).
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const saveBtnRef = useRef<HTMLButtonElement>(null);
+  const focusedControlRef = useRef<'name' | 'save' | null>(null);
+  const controlsDisabled = saving || applyPending > 0;
+  const disablingRenderRef = useRef(false);
+  disablingRenderRef.current = controlsDisabled;
+  const wasControlsDisabledRef = useRef(false);
+  useEffect(() => {
+    const wasDisabled = wasControlsDisabledRef.current;
+    wasControlsDisabledRef.current = controlsDisabled;
+    if (!wasDisabled || controlsDisabled) return;
+    const wanted = focusedControlRef.current;
+    focusedControlRef.current = null;
+    if (!wanted || document.activeElement !== document.body) return;
+    const primary = wanted === 'name' ? nameInputRef.current : saveBtnRef.current;
+    const fallback = wanted === 'name' ? saveBtnRef.current : nameInputRef.current;
+    const isDisabledEl = (el: HTMLInputElement | HTMLButtonElement | null) =>
+      !el || (el as HTMLButtonElement).disabled;
+    (isDisabledEl(primary) ? fallback : primary)?.focus();
+  }, [controlsDisabled]);
+  const controlBlur = (event: React.FocusEvent) => {
+    if (disablingRenderRef.current) return;
+    if (!(event.relatedTarget instanceof Node && nameInputRef.current?.parentElement?.contains(event.relatedTarget))) {
+      focusedControlRef.current = null;
+    }
+  };
 
   const onSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -93,14 +123,19 @@ export const PresetBar: React.FC<{ wallpaperId: string }> = ({ wallpaperId }) =>
       <form onSubmit={onSave} className="preset-save">
         <input
           type="text"
+          ref={nameInputRef}
           value={name}
           disabled={saving || applyPending > 0}
+          onFocus={() => { focusedControlRef.current = 'name'; }}
+          onBlur={controlBlur}
           onChange={(e) => setName([...e.target.value].slice(0, 128).join(''))}
           placeholder="Save current as preset…"
           aria-label="Preset name"
           className="button"
         />
-        <button type="submit" className="button" aria-label="Save preset" disabled={!name.trim() || saving || applyPending > 0}>
+        <button type="submit" ref={saveBtnRef} className="button" aria-label="Save preset" disabled={!name.trim() || saving || applyPending > 0}
+          onFocus={() => { focusedControlRef.current = 'save'; }}
+          onBlur={controlBlur}>
           <Save size={12} />
         </button>
       </form>

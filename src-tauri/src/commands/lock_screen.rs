@@ -1,7 +1,7 @@
 //! Publish a still of the selected wallpaper through the system personalization API.
 
 use crate::commands::library::is_strictly_within;
-use crate::commands::monitor::{lock_monitor_applies, validate_monitor_id};
+use crate::commands::monitor::{ensure_live_monitor, lock_monitor_applies, validate_monitor_id};
 use crate::host::ActiveRuntime;
 use crate::models::WallpaperSource;
 use crate::{db, AppState};
@@ -237,6 +237,11 @@ pub async fn wallpaper_set_lock_screen(
     monitor_id: String,
 ) -> Result<(), String> {
     validate_monitor_id(&monitor_id)?;
+    // The direct target must be a connected monitor before any still is
+    // looked up (mirroring `monitor_apply_wallpaper`): span routing would
+    // otherwise publish the span source's still for a bogus/disconnected
+    // target id that passes format validation alone.
+    ensure_live_monitor(&app, &monitor_id)?;
     let _setting = SET_LOCK_SCREEN.lock().await;
     let folder = state.app_data_dir.join("lock-screen");
     let still_current = |effective_id: &str,

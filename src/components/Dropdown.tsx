@@ -36,6 +36,10 @@ export function Dropdown<T extends string | number>({
     return () => window.removeEventListener('mousemove', track);
   }, []);
   const [active, setActive] = useState(0);
+  // True while the active option is being driven by keyboard: a stationary
+  // cursor hovering a different row must not paint it as hovered (the CSS
+  // rule keyed off this attribute suppresses that row's hover background).
+  const [keyboardDriven, setKeyboardDriven] = useState(false);
   const [position, setPosition] = useState<CSSProperties>({});
   const positionRef = useRef<CSSProperties>({});
   // Reset placement on close: a stale position surviving into the next open
@@ -49,6 +53,8 @@ export function Dropdown<T extends string | number>({
   const choose = (index: number) => {
     const option = options[index];
     if (option && option[0] !== value) onChange(option[0]);
+    search.current = { prefix: '', time: 0 };
+    setKeyboardDriven(false);
     setOpen(false);
     trigger.current?.focus();
   };
@@ -76,7 +82,7 @@ export function Dropdown<T extends string | number>({
       while (ancestor) {
         try {
           const style = getComputedStyle(ancestor);
-          if (/auto|scroll|overlay/.test(style.overflowY) || /auto|scroll|overlay/.test(style.overflowX)) {
+          if (/auto|scroll|overlay|hidden|clip/.test(style.overflowY) || /auto|scroll|overlay|hidden|clip/.test(style.overflowX)) {
             const cr = ancestor.getBoundingClientRect();
             if (cr.width > 0 || cr.height > 0) {
               clipTop = Math.max(clipTop, cr.top);
@@ -120,8 +126,22 @@ export function Dropdown<T extends string | number>({
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
     window.addEventListener('resize', schedule);
     window.addEventListener('scroll', schedule, true);
+    // Trigger transforms/layout changes fire neither scroll nor resize (and
+    // ResizeObserver misses pure transforms), so while open, re-place on
+    // every animation frame — place() dedupes identical positions, so a
+    // stationary trigger costs no state churn.
+    let raf = 0;
+    const loop = () => { place(); raf = requestAnimationFrame(loop); };
+    raf = requestAnimationFrame(loop);
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && trigger.current) {
+      resizeObserver = new ResizeObserver(schedule);
+      resizeObserver.observe(trigger.current);
+    }
     return () => {
       cancelAnimationFrame(frame);
+      cancelAnimationFrame(raf);
+      resizeObserver?.disconnect();
       window.removeEventListener('resize', schedule);
       window.removeEventListener('scroll', schedule, true);
     };
@@ -170,6 +190,8 @@ export function Dropdown<T extends string | number>({
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
+      search.current = { prefix: '', time: 0 };
+      setKeyboardDriven(false);
       setOpen(false);
     };
     document.addEventListener('keydown', onKey, true);
@@ -197,11 +219,16 @@ export function Dropdown<T extends string | number>({
       if (escapeLayerRef.current && !isTopEscapeLayer(escapeLayerRef.current)) return;
       event.preventDefault();
       event.stopPropagation();
+      search.current = { prefix: '', time: 0 };
+      setKeyboardDriven(false);
       setOpen(false);
     } else if (key === 'Tab') {
+      search.current = { prefix: '', time: 0 };
+      setKeyboardDriven(false);
       setOpen(false);
     } else if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Home' || key === 'End') {
       event.preventDefault();
+      setKeyboardDriven(true);
       const step = key === 'ArrowDown' ? 1 : -1;
       const start = selected < 0 ? (step === 1 ? 0 : last) : selected;
       setActive(key === 'Home' ? 0 : key === 'End' ? last
@@ -231,6 +258,7 @@ export function Dropdown<T extends string | number>({
       }
       if (match >= 0) {
         event.preventDefault();
+        setKeyboardDriven(true);
         setActive(match);
         setOpen(true);
       }
@@ -256,6 +284,7 @@ export function Dropdown<T extends string | number>({
           trigger.current?.focus();
           setActive(Math.max(0, selected));
           search.current = { prefix: '', time: 0 };
+          setKeyboardDriven(false);
           setOpen(!open);
         }}
         onKeyDown={onKeyDown}
@@ -265,6 +294,7 @@ export function Dropdown<T extends string | number>({
       </button>
       {open && createPortal(
         <ul ref={menu} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={position}
+          data-keyboard-active={keyboardDriven || undefined}
           onMouseMove={(event) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; }}>
           {options.map(([key, text], index) => (
             <li
@@ -282,7 +312,7 @@ export function Dropdown<T extends string | number>({
                 // item moved under the cursor (keyboard scroll), not the
                 // pointer onto it — keep the keyboard's active option.
                 if (last && last.x === pos.x && last.y === pos.y) return;
-                if (!disabled) setActive(index);
+                if (!disabled) { setKeyboardDriven(false); setActive(index); }
               }}
               onClick={() => choose(index)}
             >

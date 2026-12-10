@@ -676,6 +676,16 @@ struct WebpRetained {
     /// unknown on a consumed VP8L path — unknown fails closed at the probe
     /// site instead of charging nothing). Charged per-group there.
     meta_groups: u32,
+    /// Declared size (clamped to the buffer) of the consumed VP8 stream:
+    /// `init_partitions` retains the partition buffers plus, for the final
+    /// partition, BOTH the `read_to_end` buffer and its chunk copy, so the
+    /// probe charges ~2x this (see `webp_retained_peak`).
+    vp8_payload_bytes: u64,
+    /// Entropy-image pixel count of the consumed VP8L stream's meta-Huffman
+    /// image (`w*h` of the subsampled entropy image, `0` when no meta image
+    /// is present): the decoder retains its 4B/px data buffer (while it is
+    /// collected into the 2B/px `Vec<u16>`), charged 6B/entropy-px there.
+    entropy_px: u64,
 }
 
 /// Width/height from a VP8 keyframe header at `payload` (frame tag 3 bytes,
@@ -840,18 +850,26 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
             Some(&bytes[payload..payload.saturating_add(size).min(bytes.len())])
         }
     };
+    let clamped_len = |payload: usize, size: usize| -> u64 {
+        (size as u64).min(bytes.len().saturating_sub(payload) as u64)
+    };
     if out.animated {
         // `read_frame` on the first frame only.
         match frame_subchunks.first() {
             Some((fc, _, payload, size)) if fc == b"VP8 " => {
                 out.lossy_vp8 = true;
                 out.vp8_dims = vp8_header_dims(bytes, *payload, *size);
+                out.vp8_payload_bytes = clamped_len(*payload, *size);
             }
             Some((fc, _, payload, size)) if fc == b"VP8L" => {
                 out.vp8l = true;
-                out.meta_groups = payload_slice(*payload, *size)
-                    .and_then(|data| vp8l_meta_groups(data, None))
-                    .unwrap_or(u32::MAX);
+                match payload_slice(*payload, *size).and_then(|data| vp8l_meta_info(data, None)) {
+                    Some((groups, entropy_px)) => {
+                        out.meta_groups = groups;
+                        out.entropy_px = entropy_px;
+                    }
+                    None => out.meta_groups = u32::MAX,
+                }
             }
             Some((fc, alph_lossless, payload, size)) if fc == b"ALPH" => {
                 // `read_frame` decodes the NEXT subchunk as VP8 with no
@@ -861,22 +879,35 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                 out.lossy_vp8 = true;
                 if let Some((_, _, next_payload, next_size)) = frame_subchunks.get(1) {
                     out.vp8_dims = vp8_header_dims(bytes, *next_payload, *next_size);
+                    out.vp8_payload_bytes = clamped_len(*next_payload, *next_size);
                 }
                 out.alph_lossless = *alph_lossless;
                 out.alph_raw = !*alph_lossless;
-                if *alph_lossless {
+                // `read_frame` rejects frame dims over 16384 before any
+                // ALPH/VP8L decode: counting such a frame (raw or lossless)
+                // must fail closed at the probe, never feed the entropy
+                // loop dims the decoder itself would refuse.
+                let frame_dims_refused =
+                    anmf_frame_dims.is_some_and(|(w, h)| w > 16384 || h > 16384);
+                if frame_dims_refused {
+                    out.meta_groups = u32::MAX;
+                } else if *alph_lossless {
                     // Lossless-compressed ALPH is itself a VP8L stream at
                     // FRAME dims (the ANMF frame header, not the canvas;
                     // info byte already consumed by `read_alpha_chunk`).
                     // It is a LosslessDecoder stream like any VP8L, so the
                     // VP8L subimage charge applies too.
                     out.vp8l = true;
-                    out.meta_groups = anmf_frame_dims
-                        .and_then(|dims| {
-                            payload_slice(payload.saturating_add(1), size.saturating_sub(1))
-                                .and_then(|data| vp8l_meta_groups(data, Some(dims)))
-                        })
-                        .unwrap_or(u32::MAX);
+                    match anmf_frame_dims.and_then(|dims| {
+                        payload_slice(payload.saturating_add(1), size.saturating_sub(1))
+                            .and_then(|data| vp8l_meta_info(data, Some(dims)))
+                    }) {
+                        Some((groups, entropy_px)) => {
+                            out.meta_groups = groups;
+                            out.entropy_px = entropy_px;
+                        }
+                        None => out.meta_groups = u32::MAX,
+                    }
                 }
             }
             _ => {}
@@ -885,15 +916,23 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
         // Simple lossy: later stray VP8L/ALPH/VP8X chunks are never read.
         out.lossy_vp8 = true;
         if bytes.len() >= 20 {
-            out.vp8_dims = vp8_header_dims(bytes, 20, read_size(16));
+            let size = read_size(16);
+            out.vp8_dims = vp8_header_dims(bytes, 20, size);
+            out.vp8_payload_bytes = clamped_len(20, size);
         }
     } else if &first_chunk == b"VP8L" {
         // Simple lossless: no YUV/ALPH charges regardless of stray chunks.
         out.vp8l = true;
-        out.meta_groups = top_vp8l_payload
+        match top_vp8l_payload
             .and_then(|(payload, size)| payload_slice(payload, size))
-            .and_then(|data| vp8l_meta_groups(data, None))
-            .unwrap_or(u32::MAX);
+            .and_then(|data| vp8l_meta_info(data, None))
+        {
+            Some((groups, entropy_px)) => {
+                out.meta_groups = groups;
+                out.entropy_px = entropy_px;
+            }
+            None => out.meta_groups = u32::MAX,
+        }
     } else if &first_chunk == b"VP8X" {
         // Extended static: `read_image` checks the VP8L map entry first;
         // ALPH is read only on the VP8 branch with the VP8X alpha flag.
@@ -917,15 +956,22 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
         };
         if eff_vp8l_payload.is_some() {
             out.vp8l = true;
-            out.meta_groups = eff_vp8l_payload
+            match eff_vp8l_payload
                 .and_then(|(payload, size)| payload_slice(payload, size))
-                .and_then(|data| vp8l_meta_groups(data, None))
-                .unwrap_or(u32::MAX);
+                .and_then(|data| vp8l_meta_info(data, None))
+            {
+                Some((groups, entropy_px)) => {
+                    out.meta_groups = groups;
+                    out.entropy_px = entropy_px;
+                }
+                None => out.meta_groups = u32::MAX,
+            }
         } else if has_vp8 || frame_payload(b"VP8 ").is_some() {
             out.lossy_vp8 = true;
             let eff_vp8_payload = top_vp8_payload.or_else(|| frame_payload(b"VP8 "));
             if let Some((payload, size)) = eff_vp8_payload {
                 out.vp8_dims = vp8_header_dims(bytes, payload, size);
+                out.vp8_payload_bytes = clamped_len(payload, size);
             }
             if vp8x_alpha {
                 if let Some((alph_lossless, (payload, size))) = eff_alph {
@@ -936,12 +982,16 @@ fn sniff_webp_retained(bytes: &[u8]) -> WebpRetained {
                         // passes the canvas size); VP8L subimage charge
                         // applies to this LosslessDecoder stream too.
                         out.vp8l = true;
-                        out.meta_groups = vp8x_canvas
-                            .and_then(|dims| {
-                                payload_slice(payload.saturating_add(1), size.saturating_sub(1))
-                                    .and_then(|data| vp8l_meta_groups(data, Some(dims)))
-                            })
-                            .unwrap_or(u32::MAX);
+                        match vp8x_canvas.and_then(|dims| {
+                            payload_slice(payload.saturating_add(1), size.saturating_sub(1))
+                                .and_then(|data| vp8l_meta_info(data, Some(dims)))
+                        }) {
+                            Some((groups, entropy_px)) => {
+                                out.meta_groups = groups;
+                                out.entropy_px = entropy_px;
+                            }
+                            None => out.meta_groups = u32::MAX,
+                        }
                     }
                 }
             }
@@ -959,14 +1009,18 @@ pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
     // Per-group charge derivation (vendored image-webp `HuffmanInfo`): a
     // meta group is five `HuffmanTree`s held simultaneously in the
     // retained `Vec<HuffmanCodeGroup>`. Each non-single tree allocates a
-    // decoding table of up to 2^10 u32 entries (4 KiB) plus its tree-node
-    // vec — five tables alone are 20 KiB/group before nodes/overhead, so
-    // 32 KiB/group is the realistic charge (the old 4 KiB/group understated
-    // a group fivefold). The group cap is set so the allowance stays inside
-    // the 512 MiB combined decode budget with room for the image itself:
-    // 2048 groups × 32 KiB = 64 MiB of group allowance.
+    // decoding table of up to 2^10 u32 entries (4 KiB) plus a tree-node
+    // vec whose CAPACITY is `2 * tree_size` nodes (tree vectors are
+    // pre-sized with `Vec::with_capacity(2 * tree_size)`; a node enum is
+    // ~16 bytes). Across the five alphabets (~3.1k symbols with a maximal
+    // color cache) the worst-case node capacity alone approaches six
+    // figures, so the worst-case charge is ~100 KiB/group (the old
+    // 32 KiB/group understated a maximal group roughly threefold). The
+    // group cap keeps the allowance inside the 512 MiB combined decode
+    // budget with room for the image itself: 2048 groups × 100 KiB =
+    // ~200 MiB of group allowance at the cap.
     const MAX_VP8L_META_GROUPS: u32 = 2_048;
-    const VP8L_META_GROUP_BYTES: u64 = 32 * 1024;
+    const VP8L_META_GROUP_BYTES: u64 = 100 * 1024;
     let retained = sniff_webp_retained(bytes);
     if retained.meta_groups > MAX_VP8L_META_GROUPS {
         return None;
@@ -987,9 +1041,24 @@ pub fn webp_retained_peak(bytes: &[u8], w: u32, h: u32) -> Option<u64> {
             .saturating_mul(16)
             .saturating_mul(u64::from(vh).div_ceil(16).saturating_mul(16));
         extra = extra.saturating_add(padded_px.saturating_mul(3) / 2);
+        // `init_partitions` retains the earlier partition buffers (one
+        // copy each) and, for the final partition, BOTH the `read_to_end`
+        // buffer and the `vec![[0; 4]; …]` chunk copy it is copied into —
+        // ~2x the consumed VP8 payload is the retained upper bound (the
+        // fixed header bytes before the partitions only shrink the
+        // remainder). Plus the retained `macroblocks` vec: one
+        // `MacroBlock` (~32 B) per 16x16 macroblock, with Vec growth
+        // capacity up to 2x the final length, charged 64 B/macroblock.
+        extra = extra.saturating_add(retained.vp8_payload_bytes.saturating_mul(2));
+        extra = extra.saturating_add((padded_px / 256).saturating_mul(64));
     }
     if retained.vp8l {
         extra = extra.saturating_add(px / 2);
+        // Meta-Huffman entropy image: while `read_huffman_codes` collects
+        // the per-pixel meta codes into the retained `Vec<u16>` (2 B/px),
+        // the 4 B/px entropy data buffer is still alive — 6 B/entropy-px
+        // at peak, sized from the sniffed entropy-image dims.
+        extra = extra.saturating_add(retained.entropy_px.saturating_mul(6));
     }
     if retained.alph_lossless {
         extra = extra.saturating_add(px.saturating_mul(5));
@@ -1344,8 +1413,16 @@ fn vp8l_plane_distance(xsize: usize, plane_code: usize) -> usize {
 /// length/distance symbols) is identical without materializing pixels.
 /// Bails (`None`) only on off-script structure.
 fn vp8l_entropy_groups(br: &mut Vp8lBits, ew: u32, eh: u32) -> Option<u32> {
+    // Refuse (never loop over) entropy dims past the decoder's own caps:
+    // VP8L header dims are 14-bit (≤16384) and `read_frame` rejects ANMF
+    // frame dims over 16384, but an implicit-dims (ALPH) stream takes its
+    // dims from the 24-bit ANMF header — up to ~16M per axis — which must
+    // not drive an unbounded counting loop here.
+    if ew == 0 || eh == 0 || ew > 16384 || eh > 16384 {
+        return None;
+    }
     let count = (ew as usize).checked_mul(eh as usize)?;
-    if count == 0 {
+    if count == 0 || count > 16384usize * 16384 {
         return None;
     }
     let cache_bits = vp8l_read_color_cache(br)?;
@@ -1428,7 +1505,24 @@ fn vp8l_entropy_groups(br: &mut Vp8lBits, ew: u32, eh: u32) -> Option<u32> {
 /// boundedly — exactly the bit consumption the real decoder performs —
 /// so the MAIN stream's entropy image is reached and counted regardless
 /// of transforms. Bails (`None`) only on unparseable structure.
+#[cfg(test)]
 fn vp8l_meta_groups(data: &[u8], implicit: Option<(u32, u32)>) -> Option<u32> {
+    vp8l_meta_info(data, implicit).map(|(groups, _)| groups)
+}
+
+/// Bounded `(meta-Huffman group count, entropy-image pixel count)` for one
+/// VP8L stream: the group count of [`vp8l_meta_groups`] plus the main
+/// stream's entropy-image dimensions (`0` when no meta image is present —
+/// transform substreams' images are decoded only to advance the bit
+/// position and are not retained by the decoder, so they do not count).
+/// Implicit dims over 16384 on either axis are refused outright (mirrors
+/// `read_frame`'s frame-dim cap; the entropy loop refuses them too).
+fn vp8l_meta_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option<(u32, u64)> {
+    if let Some((w, h)) = implicit {
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return None;
+        }
+    }
     let mut br = Vp8lBits { data, pos: 0 };
     let (mut w, h) = match implicit {
         Some(dims) => dims,
@@ -1489,12 +1583,22 @@ fn vp8l_meta_groups(data: &[u8], implicit: Option<(u32, u32)>) -> Option<u32> {
     }
     let _main_color_cache = vp8l_read_color_cache(&mut br)?;
     if br.read(1)? == 0 {
-        return Some(1);
+        return Some((1, 0));
     }
     let huffman_bits = br.read(3)? + 2;
     let ew = (w + ((1u32 << huffman_bits) - 1)) >> huffman_bits;
     let eh = (h + ((1u32 << huffman_bits) - 1)) >> huffman_bits;
-    vp8l_entropy_groups(&mut br, ew, eh)
+    let groups = vp8l_entropy_groups(&mut br, ew, eh)?;
+    Some((groups, u64::from(ew).saturating_mul(u64::from(eh))))
+}
+
+/// Public shared meta-Huffman count for other crates' WebP prescans (the
+/// photo-api decoder charges groups and entropy-image buffers by exactly
+/// the same derivation as [`webp_retained_peak`]): `(group count,
+/// entropy-image pixel count)` for one VP8L stream, or `None` when the
+/// stream does not parse boundedly (including implicit dims over 16384).
+pub fn vp8l_meta_group_info(data: &[u8], implicit: Option<(u32, u32)>) -> Option<(u32, u64)> {
+    vp8l_meta_info(data, implicit)
 }
 
 pub fn decode_tex_mipmap_to_rgba8(

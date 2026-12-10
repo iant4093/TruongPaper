@@ -806,7 +806,12 @@ fn open_exe_no_follow(path: &Path) -> Result<std::fs::File, String> {
 /// platform (on Unix a `/dev/fd` exec would close it, but is not portable); the identity +
 /// hash recheck makes the window a bare stat-to-exec race instead of a whole hash duration.
 fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
-    let mut file = open_exe_no_follow(exe)?;
+    // Bind the fingerprint to the *canonical* executable path (symlinks and
+    // swapped path components resolved), never the caller's spelling: two
+    // spellings of different files must not share a fingerprint, and the
+    // same file reached through a symlink must not mint a second one.
+    let canon = exe.canonicalize().map_err(|e| e.to_string())?;
+    let mut file = open_exe_no_follow(&canon)?;
     let identity = file_identity_for_handle(&file)?;
     if identity.len > MAX_APPLICATION_HASH_BYTES {
         return Err(format!(
@@ -818,10 +823,99 @@ fn hash_open_exe(exe: &Path) -> Result<(String, FileIdentity), String> {
     if file_identity_for_handle(&file)? != identity {
         return Err("Application executable changed while it was being checked".into());
     }
-    if file_identity_for_path(exe)? != identity {
+    if file_identity_for_path(&canon)? != identity {
         return Err("Application executable changed while it was being checked".into());
     }
-    Ok((format!("{}|sha256:{hex}", exe.display()), identity))
+    // An Application executable can load companion libraries from its own
+    // folder, so hashing only the executable would leave the trusted code
+    // incomplete: a swapped DLL beside a trusted exe would still spawn.
+    // Bind the names + content hashes of every loadable companion
+    // (.dll/.dylib/.so) present in the same folder at trust time. The exe's
+    // own `sha256:` segment stays last: `application_set_trusted` extracts
+    // the reviewed hex after the final `sha256:`.
+    let companions = companion_library_fingerprints(&canon)?;
+    let companions_segment = companions
+        .iter()
+        .map(|(name, hash)| format!("{}={hash}", escape_fingerprint_name(name)))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok((
+        format!("{}|lib:{companions_segment}|sha256:{hex}", canon.display()),
+        identity,
+    ))
+}
+
+/// Escapes the fingerprint separators in a companion file name so the
+/// segment cannot be forged by a crafted name.
+fn escape_fingerprint_name(name: &str) -> String {
+    name.replace('%', "%25")
+        .replace('|', "%7C")
+        .replace(',', "%2C")
+        .replace('=', "%3D")
+}
+
+/// `(name, sha256)` for each loadable companion library beside the canonical
+/// executable `canon`, sorted by name for a stable fingerprint. Each file is
+/// hashed from a no-follow handle with the same size cap and identity
+/// recheck as the executable; a companion that changes (or a folder that
+/// cannot be listed) fails the whole fingerprint closed.
+fn companion_library_fingerprints(canon: &Path) -> Result<Vec<(String, String)>, String> {
+    const MAX_COMPANION_LIBRARIES: usize = 512;
+    let Some(dir) = canon.parent() else {
+        return Ok(Vec::new());
+    };
+    let mut companions: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let loadable = Path::new(&name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("dll")
+                    || ext.eq_ignore_ascii_case("dylib")
+                    || ext.eq_ignore_ascii_case("so")
+            });
+        if !loadable {
+            continue;
+        }
+        let canon_companion = entry.path().canonicalize().map_err(|e| e.to_string())?;
+        if canon_companion == canon {
+            continue;
+        }
+        if !std::fs::metadata(&canon_companion)
+            .map_err(|e| e.to_string())?
+            .is_file()
+        {
+            continue;
+        }
+        companions.push((name, canon_companion));
+    }
+    companions.sort_by(|a, b| a.0.cmp(&b.0));
+    if companions.len() > MAX_COMPANION_LIBRARIES {
+        return Err(format!(
+            "Executable folder has more than {MAX_COMPANION_LIBRARIES} companion libraries; refusing to fingerprint it"
+        ));
+    }
+    let mut out = Vec::with_capacity(companions.len());
+    for (name, path) in companions {
+        let mut file = open_exe_no_follow(&path)?;
+        let identity = file_identity_for_handle(&file)?;
+        if identity.len > MAX_APPLICATION_HASH_BYTES {
+            return Err(format!(
+                "Companion library is larger than {} MiB; refusing to fingerprint it",
+                MAX_APPLICATION_HASH_BYTES / (1024 * 1024)
+            ));
+        }
+        let hash = sha256_reader(&mut file)?;
+        if file_identity_for_handle(&file)? != identity
+            || file_identity_for_path(&path)? != identity
+        {
+            return Err("Application companion library changed while it was being checked".into());
+        }
+        out.push((name, hash));
+    }
+    Ok(out)
 }
 
 /// Trust fingerprint for one concrete executable path: resolved path + content hash.
@@ -2769,7 +2863,7 @@ pub(crate) fn apply_user_pause(
     Ok(())
 }
 
-fn ensure_live_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), String> {
+pub(crate) fn ensure_live_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), String> {
     if live_monitors(app).iter().any(|m| m.id == monitor_id) {
         Ok(())
     } else {
@@ -2945,6 +3039,48 @@ mod tests {
         // appears; the no-follow non-blocking open refuses it by metadata.
         assert!(hash_open_exe(&fifo).is_err());
         assert!(sha256_file_hex(&fifo).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_binds_companion_libraries_and_canonical_path() {
+        let root =
+            std::env::temp_dir().join(format!("truongpaper-companions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("app.exe");
+        std::fs::write(&file, b"exe-v1").unwrap();
+        let dll = root.join("helper.dll");
+        std::fs::write(&dll, b"dll-v1").unwrap();
+        let other = root.join("notes.txt");
+        std::fs::write(&other, b"notes-v1").unwrap();
+        let before = application_fingerprint_for_exe(&file).unwrap();
+        let canon = file.canonicalize().unwrap();
+        assert!(
+            before.starts_with(&format!("{}|lib:", canon.display())),
+            "fingerprint binds the canonical path: {before}"
+        );
+        // A same-length companion swap changes the fingerprint even though
+        // the executable itself is untouched.
+        std::fs::write(&dll, b"dll-v2").unwrap();
+        assert_ne!(application_fingerprint_for_exe(&file).unwrap(), before);
+        // Non-library siblings are not bound.
+        let with_new_dll = application_fingerprint_for_exe(&file).unwrap();
+        std::fs::write(&other, b"notes-v2").unwrap();
+        assert_eq!(
+            application_fingerprint_for_exe(&file).unwrap(),
+            with_new_dll
+        );
+        #[cfg(unix)]
+        {
+            // A symlink spelling of the same file mints the same fingerprint.
+            let link = root.join("app-link.exe");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(
+                application_fingerprint_for_exe(&link).unwrap(),
+                with_new_dll
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 

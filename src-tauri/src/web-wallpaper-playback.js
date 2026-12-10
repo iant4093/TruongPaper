@@ -45,6 +45,17 @@
   // closed refs are pruned on every sweep and at resume time.
   const suspendedContexts = new Set();
   function addSuspendedContext(context) {
+    // Dedupe by dereferenced identity: the same context reaches here from
+    // several paths (ctor wrap, connect wrap, pause sweep) and each call
+    // used to push a fresh WeakRef, accumulating duplicates per context.
+    for (const ref of [...suspendedContexts]) {
+      const live = derefMasterContext(ref);
+      if (!live || live.state === 'closed') {
+        suspendedContexts.delete(ref);
+        continue;
+      }
+      if (live === context) return;
+    }
     suspendedContexts.add(masterContextRef(context));
   }
   function liveSuspendedContexts() {
@@ -145,8 +156,13 @@
   function trackMedia(element) {
     if (!trackedMedia.has(element)) {
       trackedMedia.add(element);
-      for (const event of ['pause', 'ended']) {
-        element.addEventListener(event, () => { if (element.paused || element.ended) activeMedia.delete(element); });
+      for (const event of ['pause', 'ended', 'emptied']) {
+        element.addEventListener(event, (ev) => {
+          if (element.paused || element.ended) activeMedia.delete(element);
+          // A load()/src reset while paused discards the deferred play:
+          // resume must not replay the new resource as if it were playing.
+          if (paused && ev && ev.type === 'emptied') playingMedia.delete(element);
+        });
       }
     }
     activeMedia.add(element);
@@ -157,6 +173,28 @@
     playingMedia.delete(this);
     return pause.call(this);
   };
+  if (typeof media.load === 'function') {
+    const loadMedia = media.load;
+    media.load = function () {
+      if (paused) playingMedia.delete(this);
+      return loadMedia.call(this);
+    };
+  }
+  // A `src` assignment likewise resets the resource: clear any deferred
+  // (paused) play for the old one synchronously with the assignment.
+  try {
+    const srcDesc = Object.getOwnPropertyDescriptor(media, 'src');
+    if (srcDesc && typeof srcDesc.set === 'function' && srcDesc.configurable) {
+      const nativeSrcSet = srcDesc.set;
+      Object.defineProperty(media, 'src', {
+        ...srcDesc,
+        set(value) {
+          if (paused) playingMedia.delete(this);
+          return nativeSrcSet.call(this, value);
+        },
+      });
+    }
+  } catch {}
   media.play = function () {
     if (paused) {
       playingMedia.add(this);
@@ -444,6 +482,32 @@
       }
       return animation;
     };
+  }
+
+  // Direct WAAPI starts escape the sweeps above: `new Animation(...)` plays
+  // and `animation.play()`/`reverse()` on an existing (possibly host-paused)
+  // animation start it running while paused, at the wrong rate. Intercept
+  // the prototype starts: sync the rate, then pause immediately while
+  // paused (the resume path replays via `runningAnimations`). The reveal
+  // exemption matches the sweeps. Host resume calls `play()` only after
+  // `paused` clears, so this never fights the thaw.
+  if (typeof Animation !== 'undefined' && Animation.prototype) {
+    for (const name of ['play', 'reverse']) {
+      const nativeStart = Animation.prototype[name];
+      if (typeof nativeStart !== 'function') continue;
+      Animation.prototype[name] = function (...args) {
+        const result = nativeStart.apply(this, args);
+        if (this.id !== 'truongpaper-reveal') {
+          if (rate !== 1) {
+            try { this.playbackRate = rate; } catch {}
+          }
+          if (paused && this.playState === 'running') {
+            try { hostPauseAnimation(this); } catch {}
+          }
+        }
+        return result;
+      };
+    }
   }
 
   // The media element a `play` event belongs to: inside a shadow tree `event.target`

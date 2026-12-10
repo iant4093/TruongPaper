@@ -253,6 +253,9 @@ pub struct WindowPauseState {
     pub paused_sent: Option<bool>,
     /// Per-window host token gating the preload's controls (see `web-wallpaper-playback.js`).
     pub host_token: String,
+    /// Page-load generation the snapshot was taken from (sent-state recording is
+    /// gated on it still being current).
+    pub load_generation: u64,
 }
 
 /// `(label, script, paused)` for every loaded window whose desired pause state differs from the
@@ -287,6 +290,8 @@ pub struct WindowAudioState {
     pub audio_sent: Option<String>,
     /// Per-window host token gating the preload's controls (see `web-wallpaper-playback.js`).
     pub host_token: String,
+    /// Page-load generation the snapshot was taken from (see [`WindowPauseState`]).
+    pub load_generation: u64,
 }
 
 /// Script that sets the sound of a webview wallpaper from its effective adjustments (volume
@@ -508,13 +513,20 @@ fn is_latest_suspend(label: &str, seq: u64) -> bool {
 /// `TrySuspend` completion cannot overwrite the state of a newer resume. The completion callback
 /// records `os_suspended`. Other platforms: no-op (the JS pause is all that is applied there).
 #[cfg(target_os = "windows")]
-fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) {
+fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) -> bool {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows::core::Interface;
 
+    // Synchronous outcome reported back to the bridge: a failed first suspend
+    // (core/cast/`TrySuspend` error, or a failed `Resume`) must dirty the next
+    // pass for a retry instead of being swallowed with `os_suspended` left to
+    // a completion callback that never fires. A started suspend reports `true`
+    // here; its completion callback records the confirmed state.
+    let started_ok = Arc::new(AtomicBool::new(false));
+    let started_flag = started_ok.clone();
     let Some(window) = app.get_webview_window(label) else {
-        return;
+        return false;
     };
     let seq = next_suspend_seq(label, suspend);
     let name = label.to_string();
@@ -553,20 +565,26 @@ fn set_os_suspended(app: &AppHandle, label: &str, suspend: bool) {
             tracing::debug!(
                 "webview {name}: SetIsVisible(false)={hidden:?} TrySuspend={started:?}"
             );
+            started_flag.store(started.is_ok(), Ordering::Release);
         } else {
             let resumed = core3.Resume();
             let shown = controller.SetIsVisible(true);
             tracing::debug!("webview {name}: Resume={resumed:?} SetIsVisible(true)={shown:?}");
+            started_flag.store(resumed.is_ok() && shown.is_ok(), Ordering::Release);
         }
     });
     if let Err(err) = result {
         tracing::debug!("webview suspend on {label} failed: {err}");
         wake_bridge();
+        return false;
     }
+    started_ok.load(Ordering::Acquire)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn set_os_suspended(_app: &AppHandle, _label: &str, _suspend: bool) {}
+fn set_os_suspended(_app: &AppHandle, _label: &str, _suspend: bool) -> bool {
+    true
+}
 
 // ---------------------------------------------------------------------------------------------
 // Window registry
@@ -581,6 +599,10 @@ struct WebWindow {
     loaded: bool,
     preview_ready_at: Instant,
     paused_sent: Option<bool>,
+    /// Bumped on every page-load state reset (off-origin, token failure, fresh
+    /// load): bridge sent-state recorded against an older generation must not
+    /// land on the new page (the reset wins).
+    load_generation: u64,
     /// The OS webview is suspended (covered / hidden only, see [`os_suspend_wanted`]).
     os_suspended: bool,
     /// Last volume / mute script sent to the page (`None` = never sent since load).
@@ -742,9 +764,42 @@ pub async fn show(
         if let Some(w) = WINDOWS.lock().get_mut(&spec.monitor_id) {
             // The page keeps its volume, but re-sent scripts may reset it: resend ours.
             w.audio_sent = None;
+            // The reused window must follow the new spec's audio-reactivity
+            // (the previous value was recorded for the earlier application).
+            w.audio_reactive = spec.audio_reactive;
         }
-        for js in &spec.on_load_scripts {
-            eval(app, &label, js);
+        // Same retry discipline as the load handler: a script that fails both
+        // attempts marks the window not loaded and reloads home (the load
+        // handler re-runs the scripts on the fresh page).
+        let mut scripts_delivered = true;
+        match app.get_webview_window(&label) {
+            Some(window) => {
+                for js in &spec.on_load_scripts {
+                    scripts_delivered &= eval_with_retry(&window, js);
+                }
+            }
+            None => scripts_delivered = false,
+        }
+        if !scripts_delivered {
+            tracing::warn!(
+                "reused wallpaper window {label}: load scripts could not be delivered; \
+                 marking it not loaded and reloading home"
+            );
+            if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                w.loaded = false;
+                w.paused_sent = None;
+                w.audio_sent = None;
+                w.os_suspended = false;
+                w.last_cursor = None;
+                w.load_generation = w.load_generation.wrapping_add(1);
+            }
+            wake_bridge();
+            if let Some(window) = app.get_webview_window(&label) {
+                if let Err(err) = window.navigate(url.clone()) {
+                    tracing::warn!("returning {label} to its wallpaper page: {err}");
+                }
+            }
+            return Ok(());
         }
         emit_loaded(app, &spec.monitor_id, Some(spec.wallpaper_id.clone()));
         wake_bridge();
@@ -830,6 +885,7 @@ pub async fn show(
                     w.audio_sent = None;
                     w.os_suspended = false;
                     w.last_cursor = None;
+                    w.load_generation = w.load_generation.wrapping_add(1);
                 }
                 wake_bridge();
                 if let Err(err) = window.navigate(home_url.clone()) {
@@ -866,7 +922,7 @@ pub async fn show(
             if !token_delivered {
                 tracing::warn!(
                     "page load on {} finished but its host token could not be delivered; \
-                     marking it not loaded",
+                     marking it not loaded and reloading home",
                     window.label()
                 );
                 page_loaded.store(false, Ordering::Release);
@@ -876,8 +932,15 @@ pub async fn show(
                     w.audio_sent = None;
                     w.os_suspended = false;
                     w.last_cursor = None;
+                    w.load_generation = w.load_generation.wrapping_add(1);
                 }
                 wake_bridge();
+                // Reload home (like the off-origin path above): the token arrives
+                // via the init script, so a fresh load can deliver it — leaving
+                // the tokenless page loaded-but-not-loaded strands it forever.
+                if let Err(err) = window.navigate(home_url.clone()) {
+                    tracing::warn!("returning {} to its wallpaper page: {err}", window.label());
+                }
                 return;
             }
             if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
@@ -889,10 +952,36 @@ pub async fn show(
                 // Fresh page: cursor transitions restart from no known position, or
                 // the enter edge is computed against the previous page's cursor.
                 w.last_cursor = None;
+                w.load_generation = w.load_generation.wrapping_add(1);
             }
             wake_bridge();
+            // Load scripts that still fail after the retry are not stranded
+            // loaded-but-unconfigured: mark not loaded and reload home (like
+            // the token path), so a fresh load re-runs them.
+            let mut scripts_delivered = true;
             for js in &load_scripts {
-                eval_with_retry(&window, js);
+                scripts_delivered &= eval_with_retry(&window, js);
+            }
+            if !scripts_delivered {
+                tracing::warn!(
+                    "page load on {} finished but its load scripts could not be delivered; \
+                     marking it not loaded and reloading home",
+                    window.label()
+                );
+                page_loaded.store(false, Ordering::Release);
+                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == load_label) {
+                    w.loaded = false;
+                    w.paused_sent = None;
+                    w.audio_sent = None;
+                    w.os_suspended = false;
+                    w.last_cursor = None;
+                    w.load_generation = w.load_generation.wrapping_add(1);
+                }
+                wake_bridge();
+                if let Err(err) = window.navigate(home_url.clone()) {
+                    tracing::warn!("returning {} to its wallpaper page: {err}", window.label());
+                }
+                return;
             }
             #[cfg(target_os = "macos")]
             if kind == WebviewKind::Web {
@@ -992,6 +1081,26 @@ pub async fn show(
             );
         }
     }
+    // Non-macOS ready gate (mirrors the macOS handshake wait above): the
+    // previous window is only destroyed and `wallpaper://loaded` only emitted
+    // after this build's first load finished successfully — destroying the
+    // previous window (and announcing loaded) before that left a black display
+    // on any load/token failure. `page_loaded` is set by the load handler only
+    // after the token and load scripts landed.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !loaded.load(Ordering::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if !loaded.load(Ordering::Acquire) {
+            host.remove_webview_vfs(&label);
+            destroy(app, &label);
+            return Err(
+                "The new wallpaper could not load. The previous wallpaper is still active.".into(),
+            );
+        }
+    }
     if let Err(error) = activate(label.clone()) {
         host.remove_webview_vfs(&label);
         destroy(app, &label);
@@ -1013,6 +1122,7 @@ pub async fn show(
             loaded: loaded.load(Ordering::Acquire),
             preview_ready_at,
             paused_sent: None,
+            load_generation: 0,
             os_suspended: false,
             audio_sent: None,
             logical: (lx, ly, lw, lh),
@@ -1023,7 +1133,9 @@ pub async fn show(
     );
     #[cfg(target_os = "macos")]
     {
-        attach_to_desktop(app, window, physical);
+        if !attach_to_desktop(app, window, physical) {
+            invalidate_recorded_geometry(&label);
+        }
         eval(app, &label, "window.__truongpaper_reveal?.()");
         if let Some(previous) = _previous {
             eval(
@@ -1043,7 +1155,9 @@ pub async fn show(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        attach_to_desktop(app, window, physical);
+        if !attach_to_desktop(app, window, physical) {
+            invalidate_recorded_geometry(&label);
+        }
         // The replacement is live now: destroy the previous window (kept until this
         // point so a failed build/activate above left it showing).
         if let Some(previous) = _previous {
@@ -1055,6 +1169,14 @@ pub async fn show(
     Ok(())
 }
 
+/// Clears the recorded geometry of `label` so the next geometry plan re-places
+/// it (a failed attach must not leave the new rect recorded as placed).
+fn invalidate_recorded_geometry(label: &str) {
+    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+        w.logical = (0.0, 0.0, 0.0, 0.0);
+    }
+}
+
 pub fn can_show_preview(label: &str) -> bool {
     WINDOWS
         .lock()
@@ -1063,13 +1185,16 @@ pub fn can_show_preview(label: &str) -> bool {
 }
 
 /// Moves the window behind the desktop icons (main thread). Returns whether the
-/// dispatch to the main thread succeeded.
+/// attach closure itself succeeded (not merely whether the dispatch queued):
+/// the closure records its outcome in a flag the caller reads after dispatch.
 #[cfg(target_os = "macos")]
 fn attach_to_desktop(
     app: &AppHandle,
     window: tauri::WebviewWindow,
     _physical: (i32, i32, u32, u32),
 ) -> bool {
+    let attached = Arc::new(AtomicBool::new(false));
+    let attached_flag = attached.clone();
     let dispatched = app.run_on_main_thread(move || {
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
@@ -1081,6 +1206,7 @@ fn attach_to_desktop(
                 let ns_window: &objc2_app_kit::NSWindow =
                     unsafe { &*(ptr as *const objc2_app_kit::NSWindow) };
                 truongpaper_platform::mac_desktop::attach_window_to_desktop(mtm, ns_window);
+                attached_flag.store(true, Ordering::Release);
             }
             Ok(_) => tracing::warn!("wallpaper window has no NSWindow"),
             Err(err) => tracing::warn!("wallpaper window NSWindow: {err}"),
@@ -1090,7 +1216,7 @@ fn attach_to_desktop(
         tracing::warn!("could not attach the wallpaper window: {err}");
         return false;
     }
-    true
+    attached.load(Ordering::Acquire)
 }
 
 #[cfg(target_os = "windows")]
@@ -1100,6 +1226,8 @@ fn attach_to_desktop(
     physical: (i32, i32, u32, u32),
 ) -> bool {
     let (x, y, w, h) = physical;
+    let attached = Arc::new(AtomicBool::new(false));
+    let attached_flag = attached.clone();
     let dispatched = app.run_on_main_thread(move || {
         let Ok(tauri_hwnd) = window.hwnd() else {
             tracing::warn!("wallpaper window has no HWND");
@@ -1116,9 +1244,11 @@ fn attach_to_desktop(
         unsafe {
             match truongpaper_platform::win_desktop::setup_desktop_layer() {
                 Some(desktop) => {
-                    if !truongpaper_platform::win_desktop::attach_hwnd_to_desktop(
+                    if truongpaper_platform::win_desktop::attach_hwnd_to_desktop(
                         hwnd, &desktop, rect,
                     ) {
+                        attached_flag.store(true, Ordering::Release);
+                    } else {
                         tracing::warn!("attaching the wallpaper window to the desktop failed");
                     }
                 }
@@ -1130,7 +1260,7 @@ fn attach_to_desktop(
         tracing::warn!("could not attach the wallpaper window: {err}");
         return false;
     }
-    true
+    attached.load(Ordering::Acquire)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1322,6 +1452,10 @@ fn keep_windows_over_monitors(app: &AppHandle, monitors: &[LiveMonitor]) {
                     );
                     crate::scheduler::note_monitor_disconnected(&id);
                 }
+                // Funnel through `destroy` (its window lookup no-ops for the
+                // already-gone window) so the label's `SUSPEND_GATE` entry is
+                // cleaned up instead of leaking per Explorer-killed window.
+                destroy(&handle, &label);
                 continue;
             };
             let Ok(hwnd) = window.hwnd() else {
@@ -1425,6 +1559,7 @@ struct LiveWebPage {
     audio_reactive: bool,
     css_size: (f64, f64),
     last_cursor: Option<CursorSample>,
+    load_generation: u64,
 }
 
 fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
@@ -1520,6 +1655,7 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     loaded: w.loaded,
                     paused_sent: w.paused_sent,
                     host_token: w.host_token.clone(),
+                    load_generation: w.load_generation,
                 })
                 .collect();
             let playing = |id: &str| !suspended && host.monitor_should_render(id);
@@ -1546,14 +1682,30 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     .collect();
                 plan_os_suspend(&windows)
             };
+            let mut resumed_labels: Vec<String> = Vec::new();
             for (label, suspend) in suspend_plan.iter().filter(|(_, s)| !*s) {
-                set_os_suspended(&app, label, *suspend);
+                if set_os_suspended(&app, label, *suspend) {
+                    resumed_labels.push(label.clone());
+                } else {
+                    dispatch_dirty = true;
+                }
             }
             for (label, js, paused) in plan_pause_updates(&states, playing) {
                 // Record the pause state only when the script really dispatched; a failed
                 // or off-origin eval must be retried next pass, not remembered as sent.
+                // Gated on the snapshot's load generation: a reload that reset the
+                // sent-state while this eval was dispatching wins — recording onto
+                // the new page would strand it without the state.
                 if eval(&app, &label, &js) {
-                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                    let generation = states
+                        .iter()
+                        .find(|state| state.label == label)
+                        .map(|state| state.load_generation);
+                    if let Some(w) = WINDOWS
+                        .lock()
+                        .values_mut()
+                        .find(|w| w.label == label && Some(w.load_generation) == generation)
+                    {
                         w.paused_sent = Some(paused);
                     }
                 } else {
@@ -1570,15 +1722,23 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     dispatch_dirty = true;
                     continue;
                 }
-                set_os_suspended(&app, label, *suspend);
-                if !cfg!(target_os = "windows") {
+                let suspended_ok = set_os_suspended(&app, label, *suspend);
+                if !suspended_ok {
+                    // First suspend failed synchronously (no completion callback
+                    // will record it): dirty the next pass so the retry runs
+                    // (the gate above still paces it).
+                    dispatch_dirty = true;
+                }
+                if suspended_ok && !cfg!(target_os = "windows") {
                     if let Some(w) = WINDOWS.lock().values_mut().find(|w| &w.label == label) {
                         w.os_suspended = true;
                     }
                 }
             }
-            // A resume is recorded at once; a suspend is recorded by its completion callback.
-            for (label, _) in suspend_plan.iter().filter(|(_, s)| !*s) {
+            // A resume is recorded at once — but only on success (a failed resume
+            // keeps `os_suspended` set so the plan retries it); a suspend is
+            // recorded by its completion callback.
+            for label in &resumed_labels {
                 if let Some(w) = WINDOWS.lock().values_mut().find(|w| &w.label == label) {
                     w.os_suspended = false;
                 }
@@ -1595,6 +1755,7 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     loaded: w.loaded,
                     audio_sent: w.audio_sent.clone(),
                     host_token: w.host_token.clone(),
+                    load_generation: w.load_generation,
                 })
                 .collect();
             has_windows = !audio_states.is_empty();
@@ -1602,7 +1763,16 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 let adjustments = host.webview_audio_adjustments(playing);
                 for (label, script) in plan_audio_updates(&audio_states, &adjustments) {
                     if eval(&app, &label, &script) {
-                        if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                        // Load-generation gated like the pause recording above.
+                        let generation = audio_states
+                            .iter()
+                            .find(|state| state.label == label)
+                            .map(|state| state.load_generation);
+                        if let Some(w) = WINDOWS
+                            .lock()
+                            .values_mut()
+                            .find(|w| w.label == label && Some(w.load_generation) == generation)
+                        {
                             w.audio_sent = Some(script);
                         }
                     } else {
@@ -1645,9 +1815,12 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                 })
                 .collect();
             for label in plan_reassert(&windows) {
-                set_os_suspended(&app, &label, false);
-                if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
-                    w.os_suspended = false;
+                if set_os_suspended(&app, &label, false) {
+                    if let Some(w) = WINDOWS.lock().values_mut().find(|w| w.label == label) {
+                        w.os_suspended = false;
+                    }
+                } else {
+                    dispatch_dirty = true;
                 }
             }
         }
@@ -1670,6 +1843,7 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     audio_reactive: w.audio_reactive,
                     css_size: w.css_size,
                     last_cursor: w.last_cursor,
+                    load_generation: w.load_generation,
                 })
                 .collect()
         };
@@ -1715,11 +1889,11 @@ fn bridge_main(app: AppHandle, host: Arc<WallpaperHost>) {
                     // a replacement window under the same monitor id must not inherit
                     // this page's cursor state (its transitions would be computed
                     // against a cursor position it never saw).
-                    if let Some(win) = WINDOWS
-                        .lock()
-                        .values_mut()
-                        .find(|w| w.label == page.label && w.host_token == page.host_token)
-                    {
+                    if let Some(win) = WINDOWS.lock().values_mut().find(|w| {
+                        w.label == page.label
+                            && w.host_token == page.host_token
+                            && w.load_generation == page.load_generation
+                    }) {
                         win.last_cursor = sample;
                     }
                 }
@@ -1910,6 +2084,7 @@ mod tests {
             loaded,
             paused_sent: sent,
             host_token: format!("tok-{id}"),
+            load_generation: 0,
         };
         let windows = [
             w("A", WebviewKind::Video, true, None),
@@ -2014,6 +2189,7 @@ mod tests {
             loaded: true,
             preview_ready_at: Instant::now(),
             paused_sent: None,
+            load_generation: 0,
             os_suspended: false,
             audio_sent: None,
             logical: (0.0, 0.0, 100.0, 100.0),
@@ -2086,6 +2262,7 @@ mod tests {
             loaded,
             audio_sent: sent,
             host_token: format!("tok-{id}"),
+            load_generation: 0,
         };
         let windows = [
             state("A", WebviewKind::Web, true, None),

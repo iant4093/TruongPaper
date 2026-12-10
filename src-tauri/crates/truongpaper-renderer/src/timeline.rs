@@ -56,6 +56,10 @@ struct PlayState {
     offset: f32,
     /// Last `seconds` argument seen (NaN before the first sample).
     last: f32,
+    /// Last frame actually shown by a playing TimeOfDay sample (NaN before
+    /// the first): `pause()` freezes there instead of recomputing from the
+    /// system clock, which need not be the host wall clock the sample used.
+    last_wall_frame: f32,
 }
 
 impl Key {
@@ -261,6 +265,7 @@ impl Timeline {
                 frozen: 0.0,
                 offset: 0.0,
                 last: f32::NAN,
+                last_wall_frame: f32::NAN,
             }),
         })
     }
@@ -295,11 +300,17 @@ impl Timeline {
         s.playing = false;
         if self.mode == TimelineMode::TimeOfDay && self.fps.is_finite() && self.fps > 0.0 {
             // TimeOfDay frames derive from the wall clock, not the elapsed offset:
-            // freezing the offset would hold frame 0 (or a stale value). Record the
-            // current wall-clock frame as the frozen offset (frame = frozen * fps).
-            let secs = system_time_of_day_seconds();
+            // freezing the offset would hold frame 0 (or a stale value). Freeze
+            // at the last frame actually shown (cached by `frame_at_wall` from
+            // the host wall clock it was sampled with); only when nothing was
+            // ever shown fall back to the current system wall clock.
             let len = self.length.max(f32::EPSILON);
-            s.frozen = (secs / 86_400.0 * len / self.fps).clamp(0.0, len / self.fps);
+            s.frozen = if s.last_wall_frame.is_finite() {
+                (s.last_wall_frame.clamp(0.0, len) / self.fps).clamp(0.0, len / self.fps)
+            } else {
+                let secs = system_time_of_day_seconds();
+                (secs / 86_400.0 * len / self.fps).clamp(0.0, len / self.fps)
+            };
             s.offset = s.frozen;
         } else {
             s.frozen = s.offset;
@@ -385,7 +396,14 @@ impl Timeline {
                     .filter(|s| s.is_finite())
                     .map(|s| s.rem_euclid(86_400.0))
                     .unwrap_or_else(system_time_of_day_seconds);
-                (secs / 86_400.0 * len).clamp(0.0, len)
+                let frame = (secs / 86_400.0 * len).clamp(0.0, len);
+                // Cache the shown frame so a later `pause()` freezes exactly
+                // what is on screen (the host wall clock may differ from the
+                // system clock `pause()` would otherwise recompute from).
+                let mut s = s;
+                s.last_wall_frame = frame;
+                self.play_state.set(s);
+                frame
             }
             _ => {
                 let effective = self.effective_seconds(seconds);
@@ -739,6 +757,20 @@ mod tests {
         // Noon is halfway through the day: frame 50 regardless of elapsed seconds.
         let v = t.sample_at(9999.0, None, Some(43_200.0));
         assert!((v[0] - 50.0).abs() < 1e-3, "{v:?}");
+    }
+
+    #[test]
+    fn pause_holds_the_last_shown_wall_frame() {
+        let t = tl(
+            r#"{ "c0": [ { "frame": 0, "value": 0 }, { "frame": 100, "value": 100 } ],
+            "options": { "fps": 10, "length": 100, "mode": "timeofday" } }"#,
+        );
+        // Shown at host noon (frame 50), then paused: the held frame is the
+        // cached shown frame, not whatever the system clock says now.
+        assert_eq!(t.frame_at_wall(0.0, Some(43_200.0)), 50.0);
+        t.pause();
+        assert_eq!(t.frame_at_wall(0.0, Some(0.0)), 50.0);
+        assert_eq!(t.frame_at_wall(5.0, Some(0.0)), 50.0);
     }
 
     #[test]

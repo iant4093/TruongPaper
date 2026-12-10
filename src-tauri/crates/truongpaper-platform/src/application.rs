@@ -264,31 +264,43 @@ mod imp {
         Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
     }
 
-    /// Whether `confirmed` (keyed by `(pid, creation time)`) covers `pid`:
-    /// exact identity match, with a 0 creation time on either side falling
-    /// back to a pid-only match (creation unreadable for that entry).
+    /// Whether `confirmed` (keyed by `(pid, creation time)`) covers `pid`.
+    /// Exact identity match only: an unknown (0) creation time on either
+    /// side never matches — fail-closed, so a pid whose creation could not
+    /// be read is re-verified (and, for suspend, re-suspended only through
+    /// [`suspend_pid`]'s handle validation) rather than trusted on the pid
+    /// alone, which a recycled pid could inherit.
     fn confirmed_contains(
         confirmed: &std::collections::HashSet<(u32, u64)>,
         pid: u32,
         created: u64,
     ) -> bool {
-        confirmed
-            .iter()
-            .any(|&(p, c)| p == pid && (c == 0 || created == 0 || c == created))
+        created != 0 && confirmed.contains(&(pid, created))
     }
 
+    /// Removes exactly the `(pid, created)` entry. No wildcard: removing
+    /// by an unknown/other identity must never drop a different process's
+    /// confirmed entry (callers pass the creation captured from the
+    /// verified handle they just resumed).
     fn confirmed_remove(
         confirmed: &mut std::collections::HashSet<(u32, u64)>,
         pid: u32,
         created: u64,
     ) {
-        confirmed.retain(|&(p, c)| !(p == pid && (c == 0 || created == 0 || c == created)));
+        confirmed.remove(&(pid, created));
     }
 
     /// Suspends/resumes `pid`, returning the creation time read from the
-    /// *verified* opened handle on success (`Some(0)` when unreadable),
-    /// `None` on any failure.
-    fn suspend_pid(job: &Job, pid: u32, suspend: bool) -> Option<u64> {
+    /// *verified* opened handle on success, `None` on any failure (the
+    /// process is then not touched at all). The handle's creation time must
+    /// establish the caller's snapshot identity: when the caller knows the
+    /// snapshot creation (`expected_created != 0`) the handle must report
+    /// exactly it, and when the caller does not, the handle must at least
+    /// yield a known creation time to key confirmation by. A mismatch (or
+    /// an unreadable handle creation time) fails before any suspend/resume
+    /// call — fail-closed as not-suspended / not-resumed, never acting on a
+    /// pid recycled between the snapshot and the open.
+    fn suspend_pid(job: &Job, pid: u32, suspend: bool, expected_created: u64) -> Option<u64> {
         // Identity check immediately before opening by pid: the pid must still
         // be a member of this job. Without it, a pid that exited and was
         // recycled by an unrelated process between snapshot and open would be
@@ -328,7 +340,14 @@ mod imp {
             } else {
                 0
             };
-            let ok = verified && suspend_handle(process, suspend);
+            // Identity validation against the caller's snapshot (see the
+            // doc comment): a known snapshot creation must match the
+            // handle's exactly, and an unknown one still requires a known
+            // handle creation. Either way the creation is proven before
+            // the process is touched.
+            let identity_ok =
+                verified && created != 0 && (expected_created == 0 || created == expected_created);
+            let ok = identity_ok && suspend_handle(process, suspend);
             let _ = CloseHandle(process);
             ok.then_some(created)
         }
@@ -423,8 +442,9 @@ mod imp {
         /// not the pid alone, so a recycled pid never inherits a dead
         /// process's confirmed mark (NtSuspendProcess counts stackings: an
         /// entry already here is never suspended again, and a failed pid is
-        /// retried on the next sync). Creation time 0 = unreadable, matched
-        /// by pid alone (see `confirmed_contains`).
+        /// retried on the next sync). Entries are only ever inserted with a
+        /// known (nonzero) creation time read from the verified handle (see
+        /// `suspend_pid` / `confirmed_contains`).
         suspended_pids: Mutex<std::collections::HashSet<(u32, u64)>>,
         /// A re-attach was requested while suspended (or Explorer was not ready); done on resume.
         reattach_pending: AtomicBool,
@@ -460,6 +480,15 @@ mod imp {
                     let confirmed = self.suspended_pids.lock();
                     entries.iter().all(|&(pid, created)| {
                         confirmed_contains(&confirmed, pid, created) == requested
+                            // A resume is not complete while a known
+                            // confirmed entry for this pid is still held
+                            // back only by an unreadable snapshot creation
+                            // time (its process is still suspended).
+                            && (requested
+                                || !(created == 0
+                                    && confirmed
+                                        .iter()
+                                        .any(|&(p, c)| p == pid && c != 0)))
                     })
                 }
                 Err(_) => false,
@@ -484,6 +513,10 @@ mod imp {
         /// confirmed set so the next sync retries.
         fn apply_suspended_locked(&self, suspend: bool) -> (usize, Vec<u32>, bool) {
             let mut pids: Vec<u32> = Vec::new();
+            // `(pid, creation)` snapshot of the last pass, for the stability
+            // check: comparing pids alone would call a recycled pid (same
+            // pid, new process) stable.
+            let mut entries_snapshot: Vec<(u32, u64)> = Vec::new();
             let mut failed = 0usize;
             let mut stable = false;
             {
@@ -505,14 +538,21 @@ mod imp {
                         }
                     };
                     pids = entries.iter().map(|&(pid, _)| pid).collect();
+                    entries_snapshot = entries.clone();
                     // Forget processes that left the job (or exited): keyed by
                     // (pid, creation time), so a recycled pid never inherits a
-                    // confirmed-suspended mark (or skips a needed resume). A 0
-                    // creation time on either side matches by pid alone.
+                    // confirmed-suspended mark (or skips a needed resume).
+                    // Only entries with a known creation are kept, and only
+                    // while the snapshot still identifies the same process
+                    // (an unreadable snapshot creation keeps a known entry
+                    // for this pass — acting on it still requires an exact
+                    // known match, and a later readable snapshot with a
+                    // different creation drops it).
                     confirmed.retain(|&(pid, created)| {
-                        entries.iter().any(|&(ep, ec)| {
-                            ep == pid && (created == 0 || ec == 0 || created == ec)
-                        })
+                        created != 0
+                            && entries
+                                .iter()
+                                .any(|&(ep, ec)| ep == pid && (ec == 0 || ec == created))
                     });
                     failed = 0;
                     if suspend {
@@ -520,12 +560,17 @@ mod imp {
                             if confirmed_contains(&confirmed, pid, created) {
                                 continue;
                             }
-                            match suspend_pid(&self.job, pid, true) {
+                            if created == 0 && confirmed.iter().any(|&(p, c)| p == pid && c != 0) {
+                                // Snapshot creation unreadable but this pid
+                                // is already confirmed under a known
+                                // creation: suspending again would stack
+                                // (NtSuspendProcess counts), so leave it to
+                                // a later sync with a readable snapshot.
+                                continue;
+                            }
+                            match suspend_pid(&self.job, pid, true, created) {
                                 Some(captured) => {
-                                    confirmed.insert((
-                                        pid,
-                                        if captured != 0 { captured } else { created },
-                                    ));
+                                    confirmed.insert((pid, captured));
                                 }
                                 None => failed += 1,
                             }
@@ -533,23 +578,42 @@ mod imp {
                     } else {
                         for &(pid, created) in &entries {
                             if !confirmed_contains(&confirmed, pid, created) {
+                                if created == 0
+                                    && confirmed.iter().any(|&(p, c)| p == pid && c != 0)
+                                {
+                                    // Still confirmed suspended under a
+                                    // known creation, but the snapshot
+                                    // cannot verify this pid right now:
+                                    // report failure so the flag keeps
+                                    // mirroring reality and a later sync
+                                    // (with a readable creation) resumes it.
+                                    failed += 1;
+                                }
                                 continue;
                             }
-                            if suspend_pid(&self.job, pid, false).is_some() {
-                                confirmed_remove(&mut confirmed, pid, created);
-                            } else {
-                                failed += 1;
+                            match suspend_pid(&self.job, pid, false, created) {
+                                Some(captured) => {
+                                    confirmed_remove(&mut confirmed, pid, captured);
+                                }
+                                None => failed += 1,
                             }
                         }
                     }
                     match self.entries_result() {
-                        Ok(now)
-                            if now.iter().map(|&(pid, _)| pid).collect::<Vec<u32>>() == pids =>
-                        {
-                            stable = true;
-                            break;
+                        Ok(now) => {
+                            // Compare `(pid, creation)` pairs (order-free):
+                            // a pid-only comparison would call a recycled
+                            // pid stable even though it is a new process
+                            // that this pass never suspended/resumed.
+                            let mut now_pairs = now;
+                            now_pairs.sort_unstable();
+                            let mut then_pairs = entries_snapshot.clone();
+                            then_pairs.sort_unstable();
+                            if now_pairs == then_pairs {
+                                stable = true;
+                                break;
+                            }
                         }
-                        Ok(_) => {}
                         Err(err) => {
                             tracing::warn!(
                                 "application wallpaper: job membership query failed ({err}); \
@@ -801,6 +865,16 @@ mod imp {
                 while !s.stopped.load(Ordering::Acquire) && Instant::now() < deadline {
                     if s.suspended.load(Ordering::Acquire) {
                         s.reattach_pending.store(true, Ordering::Release);
+                        // Consume a deferred suspend/resume before leaving
+                        // (this thread holds no lock, so take it briefly —
+                        // the same apply `attach` would do under it):
+                        // returning on the suspended flag alone would drop a
+                        // deferred resume until some unrelated sync.
+                        if s.deferred_suspend_pending() {
+                            if let Some(_guard) = s.attach_lock.try_lock() {
+                                s.apply_deferred_suspended_locked();
+                            }
+                        }
                         return;
                     }
                     if find_window_of(&s.pids()).is_some() {
@@ -860,6 +934,13 @@ mod imp {
             }
             if self.shared.suspended.load(Ordering::Acquire) {
                 self.shared.reattach_pending.store(true, Ordering::Release);
+                // Consume a deferred suspend/resume before returning, as
+                // the `keep_in_place` suspended fast path does: the flag
+                // alone (e.g. a partial suspend with a deferred resume
+                // outstanding) must not shortcut past the deferred apply.
+                if self.shared.deferred_suspend_pending() {
+                    self.consume_deferred_suspended_async();
+                }
                 return;
             }
             on_helper_thread(&self.shared, |s| {

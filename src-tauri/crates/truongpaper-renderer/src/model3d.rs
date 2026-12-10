@@ -71,6 +71,31 @@ fn saturated_mul(a: f32, b: f32) -> f32 {
     }
 }
 
+/// Sanitised light direction for upload: normalised (the shader normalises
+/// again, but a zero/non-finite direction uploads as-is and `normalize(0)`
+/// is NaN in WGSL). Zero or non-finite directions fall back to
+/// [`DEFAULT_LIGHT_DIR`]; length is computed in f64 so huge finite
+/// components do not overflow the normalisation to infinity/zero.
+fn sane_light_dir(dir: Vec3) -> Vec3 {
+    if !dir.is_finite() {
+        return DEFAULT_LIGHT_DIR;
+    }
+    let len = ((dir.x as f64).powi(2) + (dir.y as f64).powi(2) + (dir.z as f64).powi(2)).sqrt();
+    if !(len > 0.0) || !len.is_finite() {
+        return DEFAULT_LIGHT_DIR;
+    }
+    let normalized = Vec3::new(
+        (dir.x as f64 / len) as f32,
+        (dir.y as f64 / len) as f32,
+        (dir.z as f64 / len) as f32,
+    );
+    if normalized.is_finite() && normalized.length_squared() > 0.0 {
+        normalized
+    } else {
+        DEFAULT_LIGHT_DIR
+    }
+}
+
 fn floats(v: &Value) -> Option<Vec<f32>> {
     // A non-finite component (an `"inf"` string token, or a huge JSON number that
     // overflows f32) rejects the whole value so the caller falls back to its default
@@ -124,20 +149,23 @@ impl ModelMaterial {
                     saturated_mul(e.z, emissive_brightness),
                 )
             },
-            blend: match pass.blending.as_str() {
+            // Trimmed + case-folded like `BlendMode::try_parse`: material
+            // files in the wild carry `" Additive "` / `"Enabled"` spellings
+            // the exact matches silently misread as the defaults.
+            blend: match pass.blending.trim().to_ascii_lowercase().as_str() {
                 // `normal` is plain alpha blending in Wallpaper Engine (opaque only when the
                 // texture is); `none`/`opaque` disable blending.
                 "none" | "opaque" => ModelBlend::Opaque,
                 "additive" => ModelBlend::Additive,
                 _ => ModelBlend::Alpha,
             },
-            cull: match pass.cullmode.as_str() {
+            cull: match pass.cullmode.trim().to_ascii_lowercase().as_str() {
                 "normal" | "back" => ModelCull::Back,
                 "front" => ModelCull::Front,
                 _ => ModelCull::None,
             },
-            depth_test: pass.depthtest == "enabled",
-            depth_write: pass.depthwrite == "enabled",
+            depth_test: pass.depthtest.trim().eq_ignore_ascii_case("enabled"),
+            depth_write: pass.depthwrite.trim().eq_ignore_ascii_case("enabled"),
         }
     }
 }
@@ -297,7 +325,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let mask = textureSample(mask_tex, samp, in.uv).r;
         rgb = rgb * (u.ambient.rgb + lambert * u.light_color.rgb) + u.emissive.rgb * mask;
     }
-    let a = tex.a * u.tint.a;
+    let a_raw = tex.a * u.tint.a;
+    // Alpha is a coverage factor in both blend modes this shader feeds
+    // (ALPHA_BLENDING and additive SrcAlpha): its meaningful range is
+    // [0, 1]. A saturated material alpha constant (tint.a can saturate at
+    // 65504) used to pass through as the fragment alpha, so SrcAlpha
+    // multiplied RGB by ~65504 into infinity. Clamping to [0, 1] preserves
+    // the blend semantics and keeps rgb*alpha finite; NaN alpha is treated
+    // as fully transparent (discarded below) rather than blending NaN.
+    let a = select(clamp(a_raw, 0.0, 1.0), 0.0, a_raw != a_raw);
     if (a < 0.004) {
         discard;
     }
@@ -481,18 +517,27 @@ impl ModelResources {
                 }
                 *budget -= bytes;
             }
-            // Evict FIFO (never the initial scene size) to bound retained memory.
+            // Evict FIFO to bound retained memory. Exempt only the
+            // pre-created initial target under its adopted `(0, …)` key —
+            // testing the *size* instead kept the adopted scene-size target
+            // (renamed to a real colour key at the same size) exempt
+            // forever. Refund each evicted target's bytes to the depth
+            // budget: the charge at allocation was never returned, so the
+            // budget drained monotonically even though settled memory was
+            // bounded by the FIFO.
             while cache.order.len() >= MAX_DEPTH_TARGETS {
-                let Some(at) = cache
-                    .order
-                    .iter()
-                    .position(|k| (k.1, k.2) != self.initial_depth_size && *k != key)
-                else {
+                let Some(at) = cache.order.iter().position(|k| {
+                    *k != (0, self.initial_depth_size.0, self.initial_depth_size.1) && *k != key
+                }) else {
                     break;
                 };
                 let evicted = cache.order.remove(at);
                 cache.targets.remove(&evicted);
                 cache.cleared.remove(&evicted);
+                let refund = u64::from(evicted.1) * u64::from(evicted.2) * 4;
+                if let Ok(mut budget) = self.depth_budget.try_borrow_mut() {
+                    *budget = budget.saturating_add(refund);
+                }
             }
             cache
                 .targets
@@ -837,7 +882,7 @@ impl ModelResources {
                 saturated_finite(frame.ambient.z),
                 0.0,
             ],
-            light_dir: frame.light_dir.extend(0.0).to_array(),
+            light_dir: sane_light_dir(frame.light_dir).extend(0.0).to_array(),
             light_color: [
                 saturated_finite(frame.light_color.x),
                 saturated_finite(frame.light_color.y),
@@ -955,6 +1000,36 @@ mod tests {
         ));
         assert!(m.emissive.is_finite(), "{}", m.emissive);
         assert_eq!(m.emissive.x, 65504.0);
+    }
+
+    #[test]
+    fn material_state_strings_are_trimmed_and_case_folded() {
+        let m = ModelMaterial::from_pass(&pass(
+            r#"{
+            "shader": "generic4", "blending": " Additive ", "cullmode": "FRONT",
+            "depthtest": " Enabled ", "depthwrite": "ENABLED" }"#,
+        ));
+        assert_eq!((m.blend, m.cull), (ModelBlend::Additive, ModelCull::Front));
+        assert!(m.depth_test && m.depth_write);
+    }
+
+    #[test]
+    fn light_dir_is_normalized_with_a_default_fallback() {
+        assert_eq!(sane_light_dir(Vec3::ZERO), DEFAULT_LIGHT_DIR);
+        assert_eq!(
+            sane_light_dir(Vec3::new(f32::NAN, 0.0, 0.0)),
+            DEFAULT_LIGHT_DIR
+        );
+        assert_eq!(
+            sane_light_dir(Vec3::new(f32::INFINITY, 1.0, 1.0)),
+            DEFAULT_LIGHT_DIR
+        );
+        let n = sane_light_dir(Vec3::new(0.0, 3.0, 4.0));
+        assert!((n.length() - 1.0).abs() < 1e-6, "{n}");
+        assert_eq!(n, Vec3::new(0.0, 0.6, 0.8));
+        // Huge finite components normalise in f64 without overflowing.
+        let huge = sane_light_dir(Vec3::new(3e38, 0.0, 0.0));
+        assert!(huge.is_finite() && (huge.x - 1.0).abs() < 1e-6, "{huge}");
     }
 
     #[test]

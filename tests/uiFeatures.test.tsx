@@ -107,19 +107,31 @@ describe('Library cards', () => {
     await openApp();
     expect(screen.queryByRole('button', { name: /^Delete / })).toBeNull();
     // Remove a throwaway import so the shared preview backend keeps its sample data.
-    await act(async () => { await useAppStore.getState().importLocalWallpaper('/Users/me/Videos/temp.mp4'); });
-    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for temp' })); });
-    const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
-    const dialog = screen.getByRole('alertdialog');
-    expect(within(dialog).getByText(/Remove “temp” from your library\?/)).toBeTruthy();
-    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' })); });
-    expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(true);
+    let tempId: string | undefined;
+    try {
+      await act(async () => { await useAppStore.getState().importLocalWallpaper('/Users/me/Videos/temp.mp4'); });
+      tempId = useAppStore.getState().selectedWallpaperId
+        ?? useAppStore.getState().wallpapers.find((w) => w.title === 'temp')?.wallpaperId;
+      await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Details for temp' })); });
+      const drawer = within(screen.getByRole('complementary', { name: 'Wallpaper details' }));
+      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
+      const dialog = screen.getByRole('alertdialog');
+      expect(within(dialog).getByText(/Remove “temp” from your library\?/)).toBeTruthy();
+      await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' })); });
+      expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(true);
 
-    await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove' })); });
-    await waitFor(() => expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(false));
-    expect(await screen.findByText('Removed temp')).toBeTruthy();
+      await act(async () => { fireEvent.click(drawer.getByRole('button', { name: /Remove from library/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Remove' })); });
+      await waitFor(() => expect(useAppStore.getState().wallpapers.some((w) => w.title === 'temp')).toBe(false));
+      expect(await screen.findByText('Removed temp')).toBeTruthy();
+    } finally {
+      // Even when an assertion above failed before the UI removal ran, the
+      // throwaway import must not leak into the shared preview backend.
+      const leftover = tempId
+        ? useAppStore.getState().wallpapers.find((w) => w.wallpaperId === tempId)
+        : useAppStore.getState().wallpapers.find((w) => w.title === 'temp');
+      if (leftover) await act(async () => { await useAppStore.getState().deleteWallpaper(leftover.wallpaperId); });
+    }
   });
 
   it('stars a wallpaper from a tile and filters the Library to favorites', async () => {
@@ -334,6 +346,12 @@ describe('Playlists', () => {
     // Capture the ORIGINAL rotation before anything in this test can change
     // it, so cleanup restores what was there — not a hardcoded assumption.
     const rotationBefore = useAppStore.getState().settings!.rotationIntervalSeconds;
+    // Likewise capture Evening Mix and DISPLAY-2's source up front: the finally
+    // below must be able to re-save Evening Mix if the flow (or a failed
+    // assertion after its deletion) removed it, and put DISPLAY-2 back on
+    // whatever it showed before this test applied the playlist to it.
+    const eveningBefore = useAppStore.getState().playlists.find((p) => p.playlistId === 'demo-playlist-1');
+    const display2Before = useAppStore.getState().monitors[1].activeSource;
     try {
     const evening = useAppStore.getState().playlists.find((p) => p.playlistId === 'demo-playlist-1')!;
     await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', { kind: 'playlist', playlistId: 'demo-playlist-1' }); });
@@ -371,9 +389,14 @@ describe('Playlists', () => {
     });
     } finally {
       // Shared-backend cleanup, whatever failed above: re-delete the
-      // Undo-restored playlist and restore the captured original rotation.
+      // Undo-restored playlist, re-save Evening Mix if the flow deleted it,
+      // restore DISPLAY-2's original source, and restore the captured rotation.
       const calmer = useAppStore.getState().playlists.find((p) => p.name === 'Calmer');
       if (calmer) await act(async () => { await useAppStore.getState().deletePlaylist(calmer.playlistId); });
+      if (eveningBefore && !useAppStore.getState().playlists.some((p) => p.playlistId === eveningBefore.playlistId)) {
+        await act(async () => { await useAppStore.getState().savePlaylist(eveningBefore); });
+      }
+      await act(async () => { await useAppStore.getState().applyMonitorSource('DISPLAY-2', display2Before); });
       await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
     }
   }, 15000);
@@ -441,9 +464,31 @@ describe('Settings: backup & restore', () => {
     // restored anyway would replace it, and on a fresh registry (this test
     // alone) the summary must still be absent.
     const summaryBefore = screen.queryByText(/Restored/)?.textContent ?? null;
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
-    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
-    expect(screen.queryByText(/Restored/)?.textContent ?? null).toBe(summaryBefore);
+    // Distinguish a real (spurious) restore from the preceding test's summary
+    // surviving in the registry: count importBackup invocations through the
+    // store action the view calls, and snapshot the counts a restore would
+    // refresh (playlists/wallpapers) — cancelling must call neither.
+    const realImportBackup = useAppStore.getState().importBackup;
+    let importCalls = 0;
+    useAppStore.setState({
+      importBackup: async (path: string) => { importCalls += 1; return realImportBackup(path); },
+    });
+    const countsBefore = {
+      playlists: useAppStore.getState().playlists.length,
+      wallpapers: useAppStore.getState().wallpapers.length,
+    };
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Restore from backup/ })); });
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Cancel' })); });
+      expect(importCalls).toBe(0);
+      expect(screen.queryByText(/Restored/)?.textContent ?? null).toBe(summaryBefore);
+      expect({
+        playlists: useAppStore.getState().playlists.length,
+        wallpapers: useAppStore.getState().wallpapers.length,
+      }).toEqual(countsBefore);
+    } finally {
+      useAppStore.setState({ importBackup: realImportBackup });
+    }
   });
 
   it('confirms before signing out of Steam and says when a setting was saved', async () => {
@@ -459,10 +504,14 @@ describe('Settings: backup & restore', () => {
     await waitFor(() => expect(useAppStore.getState().steamAccount).toBeNull());
     expect(await screen.findByText('Signed out of Steam')).toBeTruthy();
     useAppStore.setState({ steamAccount: 'ian' });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Match display' })); });
-    expect(await screen.findByText('Saved')).toBeTruthy();
-    expect(useAppStore.getState().settings!.fpsCap).toBe('display_native');
-    await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: 60 }); });
+    const fpsCapBefore = useAppStore.getState().settings!.fpsCap;
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Match display' })); });
+      expect(await screen.findByText('Saved')).toBeTruthy();
+      expect(useAppStore.getState().settings!.fpsCap).toBe('display_native');
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ fpsCap: fpsCapBefore }); });
+    }
   });
 });
 
@@ -611,17 +660,24 @@ describe('Workshop page', () => {
     });
     await act(async () => { useAppStore.setState({ downloadsById: { '77': { workshopId: '77', title: 'Broken', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     expect(screen.getByText('Disk full')).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
-    expect(attempts).toEqual(['77']);
-    // Retry keeps the failed card until the new attempt reports progress (the mock's
-    // progress steps arrive later, on timers), so a retry that fails before its first
-    // progress event does not lose the error.
-    expect(useAppStore.getState().downloadsById['77']).toMatchObject({ state: 'error', error: 'Disk full' });
-    // …and the rendered card (not just the store entry) is still there with Retry.
-    const retryCard = screen.getByText('Broken').closest('.download-card')! as HTMLElement;
-    expect(within(retryCard).getByRole('button', { name: 'Retry' })).toBeTruthy();
-    expect(within(retryCard).getByText('Disk full')).toBeTruthy();
-    useAppStore.setState({ downloadWorkshopItem: realDownload });
+    try {
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+      expect(attempts).toEqual(['77']);
+      // Retry keeps the failed card until the new attempt reports progress (the mock's
+      // progress steps arrive later, on timers), so a retry that fails before its first
+      // progress event does not lose the error.
+      expect(useAppStore.getState().downloadsById['77']).toMatchObject({ state: 'error', error: 'Disk full' });
+      // …and the rendered card (not just the store entry) is still there with Retry.
+      const retryCard = screen.getByText('Broken').closest('.download-card')! as HTMLElement;
+      expect(within(retryCard).getByRole('button', { name: 'Retry' })).toBeTruthy();
+      expect(within(retryCard).getByText('Disk full')).toBeTruthy();
+    } finally {
+      // The retry above started a real (mock) download for 77 whose progress
+      // steps are still pending on timers: cancel and await it settled so no
+      // progress events land after this test (or into a later test's store).
+      await act(async () => { await useAppStore.getState().cancelWorkshopDownload('77').catch(() => false); });
+      useAppStore.setState({ downloadWorkshopItem: realDownload });
+    }
     await act(async () => { useAppStore.setState({ downloadsById: { '78': { workshopId: '78', title: 'Broken Again', progressPercent: 10, state: 'error', error: 'Disk full' } } }); });
     const failed = (await screen.findByText('Broken Again')).closest('.download-card')! as HTMLElement;
     await act(async () => { fireEvent.click(within(failed).getByRole('button', { name: 'Dismiss' })); });
@@ -709,10 +765,15 @@ describe('status banner and photo timer', () => {
   it('sets how often photos change from Photography', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
-    const picker = screen.getByRole('combobox', { name: 'Change photo every' });
-    fireEvent.click(picker);
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: '5 min' })); });
-    expect(useAppStore.getState().settings!.rotationIntervalSeconds).toBe(300);
+    const rotationBefore = useAppStore.getState().settings!.rotationIntervalSeconds;
+    try {
+      const picker = screen.getByRole('combobox', { name: 'Change photo every' });
+      fireEvent.click(picker);
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: '5 min' })); });
+      expect(useAppStore.getState().settings!.rotationIntervalSeconds).toBe(300);
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ rotationIntervalSeconds: rotationBefore }); });
+    }
   });
 
   it('offers photo intervals of 5 minutes or more while playlists keep shorter ones', async () => {
@@ -803,8 +864,13 @@ describe('playlist form', () => {
   it('sets the photo transition from Photography', async () => {
     await openApp();
     await goto('Photography', /^Ian Truong Photography$/);
-    fireEvent.click(screen.getByRole('combobox', { name: 'Photo transition' }));
-    await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Blur dissolve' })); });
-    expect(useAppStore.getState().settings!.transitionType).toBe('blur_dissolve');
+    const transitionBefore = useAppStore.getState().settings!.transitionType;
+    try {
+      fireEvent.click(screen.getByRole('combobox', { name: 'Photo transition' }));
+      await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Blur dissolve' })); });
+      expect(useAppStore.getState().settings!.transitionType).toBe('blur_dissolve');
+    } finally {
+      await act(async () => { await useAppStore.getState().updateSettings({ transitionType: transitionBefore }); });
+    }
   });
 });

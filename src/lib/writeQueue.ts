@@ -34,7 +34,7 @@ export class WriteQueue {
    *  this at the end so a failure that settles (and leaves the live maps) between two
    *  collection iterations is still reported instead of resolving success. */
   private failureSeq = 0;
-  private failuresByKey = new Map<string, { error: unknown; seq: number }>();
+  private failuresByKey = new Map<string, { error: unknown; seq: number; writeSeq: number }>();
   /** Global schedule generation: bumped on every schedule() across all keys, so a
    *  snapshot taken at fetch start can later tell which keys were (re)written during
    *  the flight — including writes that started AND settled before the snapshot lands
@@ -113,7 +113,6 @@ export class WriteQueue {
     // earlier batch was being awaited can settle (and leave the maps) before the next
     // collection runs, so re-collecting alone would miss it and resolve success.
     const startFailureSeq = this.failureSeq;
-    let firstFailure: { error: unknown } | null = null;
     for (;;) {
       const dones: Promise<void>[] = [];
       for (const [key, entry] of this.pending) {
@@ -124,19 +123,19 @@ export class WriteQueue {
         if (entry.key.startsWith(prefix)) dones.push(entry.done);
       }
       if (dones.length === 0) break;
-      const settled = await Promise.allSettled(dones);
-      for (const result of settled) {
-        if (result.status === 'rejected' && !firstFailure) firstFailure = { error: result.reason };
-      }
+      await Promise.allSettled(dones);
       // A write scheduled while awaiting (often coalescing over one just awaited) is not
       // in `dones`; loop and wait for it too instead of resolving early.
     }
     // Include failures that settled during this drain but were never collected above.
+    // A failure superseded by a later successful write for the same key has been cleared
+    // from the map (and a still-superseded entry is ignored by write sequence), so a
+    // collected `done` rejection alone must not fail a drain whose latest write landed.
     const recorded = [...this.failuresByKey.entries()]
-      .filter(([key, failure]) => key.startsWith(prefix) && failure.seq > startFailureSeq)
+      .filter(([key, failure]) => key.startsWith(prefix) && failure.seq > startFailureSeq
+        && this.sequence.get(key) === failure.writeSeq)
       .sort((a, b) => a[1].seq - b[1].seq);
     if (recorded.length > 0) throw recorded[0][1].error;
-    if (firstFailure) throw firstFailure.error;
   }
 
   /** Keys of writes for `prefix` that are debouncing, queued, or actually in flight. */
@@ -183,7 +182,10 @@ export class WriteQueue {
   firstFailureSince(prefix: string, sinceSeq: number): { error: unknown; seq: number } | undefined {
     let first: { error: unknown; seq: number } | undefined;
     for (const [key, failure] of this.failuresByKey) {
-      if (key.startsWith(prefix) && failure.seq > sinceSeq && (!first || failure.seq < first.seq)) {
+      // Ignore failures superseded by a newer write for the key (their entry is cleared
+      // once that write succeeds; while it is still pending this keeps them invisible).
+      if (key.startsWith(prefix) && failure.seq > sinceSeq && this.sequence.get(key) === failure.writeSeq
+        && (!first || failure.seq < first.seq)) {
         first = failure;
       }
     }
@@ -232,8 +234,12 @@ export class WriteQueue {
     if (failed && !superseded) {
       entry.failDone(error);
       this.failureSeq += 1;
-      this.failuresByKey.set(entry.key, { error, seq: this.failureSeq });
-    } else entry.settleDone();
+      this.failuresByKey.set(entry.key, { error, seq: this.failureSeq, writeSeq: entry.seq });
+    } else {
+      // A later success for the same key supersedes an earlier recorded failure.
+      if (!failed) this.failuresByKey.delete(entry.key);
+      entry.settleDone();
+    }
     // Start the next queued write synchronously so flush() observes it immediately.
     const next = this.queued.shift();
     if (next) this.start(next);

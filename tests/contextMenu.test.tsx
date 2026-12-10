@@ -68,12 +68,21 @@ describe('context menu', () => {
     // Opening the menu moves focus to the menu list itself.
     expect(document.activeElement).toBe(menu);
     const highlighted = () => screen.getAllByRole('menuitem').find((i) => i.className.includes('is-highlighted'))?.textContent;
+    // aria-activedescendant points at the highlighted item's id on every move
+    // (and is absent before the first move): screen readers announce the
+    // highlighted entry from this linkage, not from the visual class alone.
+    const activeDescendant = () => screen.getByRole('menu').getAttribute('aria-activedescendant');
+    const highlightedId = () => screen.getAllByRole('menuitem').find((i) => i.className.includes('is-highlighted'))?.id;
+    expect(activeDescendant()).toBeNull();
     // No display in the store here, so Next is disabled and must be skipped.
     await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
     expect(screen.getByRole('menuitem', { name: 'Pause all' }).className).toContain('is-highlighted');
     expect(screen.getByRole('menuitem', { name: 'Next wallpaper' }).className).not.toContain('is-highlighted');
+    expect(activeDescendant()).toBe(highlightedId());
+    expect(activeDescendant()).toBe(screen.getByRole('menuitem', { name: 'Pause all' }).id);
     await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
     expect(highlighted()).toContain('Settings');
+    expect(activeDescendant()).toBe(highlightedId());
     // Past the last item wraps to the first enabled one (skipping disabled
     // Next at the wrap point), and ArrowUp wraps back the same way.
     await act(async () => { fireEvent.keyDown(menu, { key: 'ArrowDown' }); });
@@ -84,6 +93,7 @@ describe('context menu', () => {
     expect(highlighted()).toContain('Pause all');
     await act(async () => { fireEvent.keyDown(menu, { key: 'End' }); });
     expect(highlighted()).toContain('Settings');
+    expect(activeDescendant()).toBe(highlightedId());
     await act(async () => { fireEvent.keyDown(menu, { key: 'Enter' }); });
     expect(openSettings).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('menu')).toBeNull();
@@ -96,6 +106,34 @@ describe('context menu', () => {
     await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: ' ' }); });
     expect(openSettings).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('Enter and Space restore focus to the opener that opened the menu', async () => {
+    const openSettings = vi.fn();
+    const opener = document.createElement('button');
+    opener.textContent = 'opener';
+    document.body.appendChild(opener);
+    opener.focus();
+    render(<ContextMenu onOpenSettings={openSettings} />);
+    try {
+      // Enter path: highlight Settings, run it, focus returns to the opener.
+      await act(async () => { fireEvent.contextMenu(opener); });
+      expect(document.activeElement).toBe(screen.getByRole('menu'));
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'End' }); });
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'Enter' }); });
+      expect(openSettings).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+      // Space path: same restoration.
+      await act(async () => { fireEvent.contextMenu(opener); });
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: 'End' }); });
+      await act(async () => { fireEvent.keyDown(screen.getByRole('menu'), { key: ' ' }); });
+      expect(openSettings).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('menu')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    } finally {
+      opener.remove();
+    }
   });
 
   it('blocks clicks on disabled items via the run() guard (menu stays open, nothing runs)', async () => {

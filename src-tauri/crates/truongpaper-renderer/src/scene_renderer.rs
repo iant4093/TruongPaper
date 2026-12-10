@@ -819,6 +819,11 @@ fn fs_layer_color(in: VsOut) -> @location(0) vec4<f32> {
         case 31: { rgb = b + l; }
         default: {}
     }
+    // Saturate branch results to the f16 range: soft-light / burn / overlay
+    // (and the other arithmetic modes) on HDR backdrops overflow f32
+    // intermediates (e.g. burn's division by ~0, overlay's 2*b*l) and would
+    // store infinity into the half-float scene target.
+    rgb = clamp(rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
     return vec4(mix(b, rgb, alpha), dst.a);
 }
 "#;
@@ -868,7 +873,9 @@ fn vs_main(v: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return textureSample(src_tex, src_sampler, in.uv) * in.color;
+    // Clamp the colour product (alpha included) to the f16 range: a huge
+    // per-particle colour otherwise multiplies to infinity in the HDR target.
+    return clamp(textureSample(src_tex, src_sampler, in.uv) * in.color, vec4<f32>(-65504.0), vec4<f32>(65504.0));
 }
 "#;
 
@@ -1695,37 +1702,120 @@ struct TexHeaderDims {
     /// Summed per-mip decoded-size estimate over every image/mip header marched
     /// (0 when the march could not read past the first mip).
     mip_total_bytes: u64,
+    /// Dimensions parsed (bounded, header-only) from the embedded payload
+    /// itself — the container image's IHDR/SOF/WebP header or an MP4 track's
+    /// `tkhd` size — which can disagree with every `.tex` header field.
+    payload_width: i32,
+    payload_height: i32,
 }
 
-/// Whether a first-mip payload is an MP4 (`ftyp` at offset 4). An LZ4-compressed
-/// payload is decompressed first (bounded: the sniff never allocates more than
-/// 8 MiB for a header peek) — sniffing the compressed bytes read garbage and
-/// routed LZ4 MP4s to the image path (and vice versa).
-fn tex_payload_is_mp4(
-    bytes: &[u8],
+/// First-mip payload bytes for header sniffing. An LZ4-compressed payload is
+/// decompressed first (bounded: never allocates more than 8 MiB for a header
+/// peek) — sniffing the compressed bytes read garbage and routed LZ4 MP4s to
+/// the image path (and vice versa). `None` when the payload is out of range
+/// or over the sniff bound.
+fn tex_first_payload<'a>(
+    bytes: &'a [u8],
     payload_pos: usize,
     byte_count: i32,
     lz4: bool,
     decompressed_len: i32,
-) -> bool {
+) -> Option<std::borrow::Cow<'a, [u8]>> {
     if byte_count < 0 {
-        return false;
+        return None;
     }
-    let Some(payload) = bytes.get(payload_pos..payload_pos.saturating_add(byte_count as usize))
-    else {
-        return false;
-    };
+    let payload = bytes.get(payload_pos..payload_pos.saturating_add(byte_count as usize))?;
     if lz4 {
         const MAX_SNIFF_BYTES: usize = 8 * 1024 * 1024;
         if decompressed_len <= 0 || decompressed_len as usize > MAX_SNIFF_BYTES {
-            return false;
+            return None;
         }
-        match lz4_flex::block::decompress(payload, decompressed_len as usize) {
-            Ok(decoded) => decoded.get(4..8) == Some(b"ftyp".as_slice()),
-            Err(_) => false,
-        }
+        lz4_flex::block::decompress(payload, decompressed_len as usize)
+            .ok()
+            .map(std::borrow::Cow::Owned)
     } else {
-        payload.get(4..8) == Some(b"ftyp".as_slice())
+        Some(std::borrow::Cow::Borrowed(payload))
+    }
+}
+
+/// Whether a first-mip payload is an MP4 (`ftyp` at offset 4).
+fn tex_payload_is_mp4(payload: &[u8]) -> bool {
+    payload.get(4..8) == Some(b"ftyp".as_slice())
+}
+
+/// Largest track dimensions from MP4 `tkhd` boxes in the bounded head of the
+/// payload (width/height are the box's trailing 16.16 fixed-point fields).
+/// `(0, 0)` when no usable `tkhd` is found.
+fn mp4_track_dims(data: &[u8]) -> (i32, i32) {
+    let scan = &data[..data.len().min(8 * 1024 * 1024)];
+    let (mut best, mut area) = ((0i32, 0i32), 0u64);
+    let mut from = 0usize;
+    while from + 4 <= scan.len() {
+        let Some(rel) = scan[from..]
+            .windows(4)
+            .position(|w| w == b"tkhd".as_slice())
+        else {
+            break;
+        };
+        let idx = from + rel;
+        from = idx + 4;
+        if idx < 4 {
+            continue;
+        }
+        let box_start = idx - 4;
+        let size = u32::from_be_bytes([
+            scan[box_start],
+            scan[box_start + 1],
+            scan[box_start + 2],
+            scan[box_start + 3],
+        ]) as usize;
+        // `size` 1 = 64-bit large size, 0 = to EOF: neither is a plain tkhd.
+        if size < 8 || box_start + size > scan.len() {
+            continue;
+        }
+        let end = box_start + size;
+        let word =
+            |at: usize| u32::from_be_bytes([scan[at], scan[at + 1], scan[at + 2], scan[at + 3]]);
+        let (w, h) = ((word(end - 8) >> 16) as i32, (word(end - 4) >> 16) as i32);
+        if w > 0 && h > 0 {
+            let a = w as u64 * h as u64;
+            if a > area {
+                area = a;
+                best = (w, h);
+            }
+        }
+    }
+    best
+}
+
+/// Dimensions of an embedded container image from its header only (PNG IHDR,
+/// JPEG SOF, WebP/GIF/BMP headers via the `image` crate's dimension probe —
+/// no pixel decode). Bounded to the first 8 MiB of payload.
+fn container_image_dims(data: &[u8]) -> (i32, i32) {
+    use image::ImageDecoder as _;
+    let head = &data[..data.len().min(8 * 1024 * 1024)];
+    let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(head)).with_guessed_format()
+    else {
+        return (0, 0);
+    };
+    let Ok(decoder) = reader.into_decoder() else {
+        return (0, 0);
+    };
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 {
+        (0, 0)
+    } else {
+        (w.min(16384) as i32, h.min(16384) as i32)
+    }
+}
+
+/// Dimensions declared by the embedded payload itself: MP4 track size for
+/// video payloads, container-image header dims otherwise.
+fn tex_payload_dims(payload: &[u8]) -> (i32, i32) {
+    if tex_payload_is_mp4(payload) {
+        mp4_track_dims(payload)
+    } else {
+        container_image_dims(payload)
     }
 }
 
@@ -1813,6 +1903,8 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
         is_mp4: fif == FIF_MP4,
         decompressed_len: 0,
         mip_total_bytes: 0,
+        payload_width: 0,
+        payload_height: 0,
     };
     if image_count == 0 {
         return Some(dims);
@@ -1891,10 +1983,17 @@ fn parse_tex_header_dims(bytes: &[u8]) -> Option<TexHeaderDims> {
     }
     dims.mip_total_bytes = total;
     if let Some((payload_pos, byte_count, lz4, decomp)) = first_payload {
-        if texb0003_fif35 {
-            dims.is_mp4 = tex_payload_is_mp4(bytes, payload_pos, byte_count, lz4, decomp);
-        } else if !dims.is_mp4 && flags & 32 != 0 {
-            dims.is_mp4 = tex_payload_is_mp4(bytes, payload_pos, byte_count, lz4, decomp);
+        if let Some(payload) = tex_first_payload(bytes, payload_pos, byte_count, lz4, decomp) {
+            // Embedded-payload dims (bounded header parse) feed the estimate
+            // alongside the `.tex` header/mip dims, which can disagree.
+            let (pw, ph) = tex_payload_dims(&payload);
+            dims.payload_width = pw;
+            dims.payload_height = ph;
+            if texb0003_fif35 {
+                dims.is_mp4 = tex_payload_is_mp4(&payload);
+            } else if !dims.is_mp4 && flags & 32 != 0 {
+                dims.is_mp4 = tex_payload_is_mp4(&payload);
+            }
         }
     }
     Some(dims)
@@ -1917,21 +2016,39 @@ fn tex_estimated_rgba_bytes(bytes: &[u8]) -> u64 {
         // when the header/mip dimensions disagree with the actual payload.
         let decompressed = u64::try_from(dims.decompressed_len).unwrap_or(0);
         if dims.is_mp4 {
-            return pick(dims.image_width, dims.texture_width)
-                .saturating_mul(pick(dims.image_height, dims.texture_height))
+            // Header dims, the embedded track's own dims, the decompressed
+            // floor and the marched mip total all reserve: the MP4 branch
+            // used to ignore `mip_total_bytes` (and the payload), so a video
+            // whose mip chain/header claimed more than the header pick
+            // under-reserved.
+            let w = pick(dims.image_width, dims.texture_width).max(pick(dims.payload_width, 0));
+            let h = pick(dims.image_height, dims.texture_height).max(pick(dims.payload_height, 0));
+            return w
+                .saturating_mul(h)
                 .saturating_mul(4)
-                .max(decompressed);
+                .max(decompressed)
+                .max(dims.mip_total_bytes);
         }
-        let w = [dims.texture_width, dims.image_width, dims.mip_width]
-            .iter()
-            .filter_map(|v| u64::try_from(*v).ok())
-            .max()
-            .unwrap_or(0);
-        let h = [dims.texture_height, dims.image_height, dims.mip_height]
-            .iter()
-            .filter_map(|v| u64::try_from(*v).ok())
-            .max()
-            .unwrap_or(0);
+        let w = [
+            dims.texture_width,
+            dims.image_width,
+            dims.mip_width,
+            dims.payload_width,
+        ]
+        .iter()
+        .filter_map(|v| u64::try_from(*v).ok())
+        .max()
+        .unwrap_or(0);
+        let h = [
+            dims.texture_height,
+            dims.image_height,
+            dims.mip_height,
+            dims.payload_height,
+        ]
+        .iter()
+        .filter_map(|v| u64::try_from(*v).ok())
+        .max()
+        .unwrap_or(0);
         if w > 0 && h > 0 {
             // The marched all-mips total (every image/mip header) is a floor too:
             // the decode allocates the whole chain, not just mip 0.
@@ -3349,6 +3466,25 @@ impl SceneRenderer {
                 referenced.extend(model_composite_refs(vfs, mdl_path));
             }
         }
+        // Image base-pass texture slots may sample another layer's composite
+        // too (`_rt_imageLayerComposite_<id>_*` in `texture_paths`); those
+        // references must allocate the referenced layer's output just like
+        // effect-pass and model references do, or the base binding falls
+        // back to white. A layer's own composite is its current source (the
+        // effect resolver's rule), not a LayerOutput reference.
+        for layer in &graph.layers {
+            if let SceneLayerKind::Image { texture_paths, .. } = &layer.kind {
+                for id in texture_paths
+                    .iter()
+                    .flatten()
+                    .filter_map(|p| parse_layer_composite(p))
+                {
+                    if Some(id) != layer.id {
+                        referenced.insert(id);
+                    }
+                }
+            }
+        }
         for (layer, plan) in graph.layers.iter().zip(&plans) {
             if let (Some(id), Some(plan)) = (layer.id, plan) {
                 if referenced.contains(&id) {
@@ -3472,6 +3608,10 @@ impl SceneRenderer {
                                         .get(1)
                                         .cloned()
                                         .flatten()
+                                        // Empty slot names take no texture
+                                        // (the model-path filter): they must
+                                        // not become a bogus "" asset path.
+                                        .filter(|t| !t.is_empty())
                                         .map(|t| material_texture_path(&t)),
                                     refract_amount(&p.constantshadervalues),
                                 )
@@ -3482,6 +3622,11 @@ impl SceneRenderer {
                                     .first()
                                     .cloned()
                                     .flatten()
+                                    // Empty-name filter like the model path:
+                                    // no texture slot → `None` below → the
+                                    // soft-dot fallback instead of a missing
+                                    // "" asset bound as transparent black.
+                                    .filter(|t| !t.is_empty())
                                     .map(|t| material_texture_path(&t)),
                                 BlendMode::parse(&p.blending),
                             )
@@ -4084,6 +4229,16 @@ impl SceneRenderer {
                 if let Some(p) = path {
                     let b = if p == RT_FULL_FRAME_BUFFER {
                         self.target_binding(&RenderTargetId::FullFrame, &targets)
+                    } else if let Some(id) = parse_layer_composite(p) {
+                        // Another layer's finished composite (allocated by the
+                        // load-time referenced scan, which now includes these
+                        // base slots); this layer's own composite has no
+                        // finished image yet, so it stays white.
+                        if Some(id) == layer.id {
+                            self.white_binding()
+                        } else {
+                            self.target_binding(&RenderTargetId::LayerOutput(id), &targets)
+                        }
                     } else if p.starts_with("_rt_") {
                         self.white_binding()
                     } else {

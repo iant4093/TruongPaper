@@ -381,7 +381,15 @@ fn truncated_input_errors_without_panicking() {
             if cut < built.mdls_end {
                 assert!(result.is_err(), "cut at {cut} inside MDLS should fail");
             } else if cut >= built.mdla_offset + 8 {
-                assert!(result.is_err(), "cut at {cut} inside MDLA should fail");
+                if cut >= full - 4 {
+                    // Inside the final clip's trailer (the trailing event
+                    // count): a truncated trailer no longer discards the
+                    // skeleton — the parsed clip is kept.
+                    let sk = result.unwrap();
+                    assert_eq!(sk.animations.len(), 1, "cut at {cut}");
+                } else {
+                    assert!(result.is_err(), "cut at {cut} inside MDLA should fail");
+                }
             } else {
                 // MDLA tag missing or incomplete: skeleton without animations.
                 let sk = result.unwrap();

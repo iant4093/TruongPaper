@@ -116,15 +116,36 @@ impl VideoLoopClock {
         if self.paused || !dt_secs.is_finite() || dt_secs <= 0.0 {
             return 0;
         }
-        let advanced =
-            self.position_secs.max(0.0) + dt_secs * f64::from(clamp_playback_speed(speed));
+        // Guarded arithmetic: a non-finite/subnormal preset position, a huge
+        // `dt` product overflowing to infinity, or a subnormal duration
+        // dividing to infinity all used to leave `position` as NaN
+        // (inf - inf*duration), poisoning the clock. The base is sanitised,
+        // an overflowing advance restarts at 0 with saturated wraps, and
+        // the final position is re-checked finite with NaN collapsing to 0.
+        let base = if self.position_secs.is_finite() {
+            self.position_secs.max(0.0)
+        } else {
+            0.0
+        };
+        let advanced = base + dt_secs * f64::from(clamp_playback_speed(speed));
+        if !advanced.is_finite() {
+            self.position_secs = 0.0;
+            return u32::MAX;
+        }
         let wraps = (advanced / self.duration_secs).floor();
+        if !wraps.is_finite() {
+            // Finite advance over a (subnormal) duration whose wrap count
+            // overflowed f64: the remainder is still well-defined.
+            let position = advanced.rem_euclid(self.duration_secs);
+            self.position_secs = if position.is_finite() { position } else { 0.0 };
+            return u32::MAX;
+        }
         let mut position = advanced - wraps * self.duration_secs;
         // Guard against `advanced` landing a hair below a multiple of the duration.
         if position >= self.duration_secs || position < 0.0 {
             position = position.rem_euclid(self.duration_secs);
         }
-        self.position_secs = position;
+        self.position_secs = if position.is_finite() { position } else { 0.0 };
         if wraps >= f64::from(u32::MAX) {
             u32::MAX
         } else {
@@ -138,7 +159,12 @@ impl VideoLoopClock {
         if !self.has_valid_duration() || !fps.is_finite() || fps <= 0.0 {
             return 0;
         }
-        (self.position_secs.max(0.0) * fps).floor() as u64
+        let pos = if self.position_secs.is_finite() {
+            self.position_secs.max(0.0)
+        } else {
+            0.0
+        };
+        (pos * fps).floor() as u64
     }
 
     /// Seeks back to the start (used when a new wallpaper replaces the current one).

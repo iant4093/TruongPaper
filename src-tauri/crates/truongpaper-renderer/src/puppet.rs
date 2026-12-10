@@ -399,7 +399,10 @@ fn parse_mdla(
         let tracks_end = r.pos;
         let standard = skip_mdla_trailer(&mut r, version, extended_layout);
         if a + 1 == anim_num {
-            standard?;
+            // The final clip has no successor to resync to, and nothing reads
+            // past its trailer: a truncated/odd trailer must not discard the
+            // whole skeleton (bones + every clip parsed so far).
+            let _ = standard;
         } else {
             if standard.is_err() || !plausible_header(bytes, r.pos) {
                 // Newer exports append extra per-clip blocks (e.g. float tracks); resync on the
@@ -511,6 +514,39 @@ fn header_mode_is_anchor(bytes: &[u8], pos: usize) -> bool {
     check(bytes, pos).is_some()
 }
 
+/// Byte length of the first name cstr of the clip header at `pos` (the
+/// parser's empty-name second read is not followed here), if the id/unk/name
+/// prefix parses at all.
+fn parsed_first_name_len(bytes: &[u8], pos: usize) -> Option<usize> {
+    let mut r = Reader { bytes, pos };
+    if r.i32("id").ok()? <= 0 {
+        return None;
+    }
+    r.i32("unk").ok()?;
+    let name = r.cstr("name").ok()?;
+    Some(name.len())
+}
+
+/// Whether the first name cstr at `pos` consists solely of plausible name
+/// bytes (printable, no controls/DEL) — the discriminator for shifted
+/// parses whose "name" starts inside the `unk` field (small-integer bytes
+/// there are controls, unlike a real clip name).
+fn first_name_plausible(bytes: &[u8], pos: usize) -> bool {
+    let Some(start) = pos.checked_add(8) else {
+        return false;
+    };
+    let Some(end_rel) = bytes
+        .get(start..)
+        .and_then(|s| s.iter().position(|&b| b == 0))
+    else {
+        return false;
+    };
+    end_rel > 0
+        && bytes[start..start + end_rel]
+            .iter()
+            .all(|&b| b >= 0x20 && b != 0x7f)
+}
+
 /// First byte offset at or after `from` where a clip header starts.
 fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     let end = bytes
@@ -559,6 +595,47 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
                         }
                     }
                 }
+                // The walkback above assumes the byte before the name (the
+                // last `unk` byte) is zero: when it is not, the preceding
+                // NUL lies further back and the derived name start (and
+                // every backoff from it) is wrong. When no NUL exists
+                // within 256 bytes before the name terminator, also
+                // generate candidates from every plausible name length:
+                // scan back over printable name bytes (bounded at 256)
+                // from the terminator and try the header starts 8 (and 9,
+                // for the empty-name second read) bytes before each
+                // possible name start in that run.
+                let window_start = search_end.saturating_sub(256).max(from).min(search_end);
+                if !bytes[window_start..search_end].contains(&0) {
+                    let term = if name_end > 0 && bytes[name_end - 1] == 0 {
+                        name_end - 1
+                    } else {
+                        name_end
+                    };
+                    let mut run_start = term;
+                    while run_start > from && term - run_start < 256 {
+                        let b = bytes[run_start - 1];
+                        if b < 0x20 || b == 0x7f {
+                            break;
+                        }
+                        run_start -= 1;
+                    }
+                    let mut ns = run_start;
+                    loop {
+                        for back in [8usize, 9] {
+                            if ns >= back {
+                                let p = ns - back;
+                                if p >= from && p < end {
+                                    candidates.push(p);
+                                }
+                            }
+                        }
+                        if ns >= term {
+                            break;
+                        }
+                        ns += 1;
+                    }
+                }
                 i += anchor.len();
             } else {
                 i += 1;
@@ -568,13 +645,38 @@ fn find_next_header(bytes: &[u8], from: usize) -> Option<usize> {
     candidates.sort_unstable();
     candidates.dedup();
     let finish = |mut p: usize| {
-        // Zero padding before the id can also parse as a shifted header; take the
-        // last of the run — but only while the shifted position is a *verbatim*
-        // header (anchor mode at the exact parsed offset). The old +1 walk accepted
-        // shifted-suffix plausibility, which for ids >= 256 (nonzero second id
-        // byte) walked past the real header into a shifted parse.
-        while plausible_header(bytes, p + 1) && header_mode_is_anchor(bytes, p + 1) {
-            p += 1;
+        // Zero padding before the id can also parse as a shifted header; walk
+        // +1 to the last of the run — but stop at the first *exact* header
+        // (documented choice): a verbatim-anchor parse whose first name cstr
+        // is non-empty and either the last `unk` byte (at `q + 7`) is zero or
+        // the name bytes are all plausible name chars. Exports write
+        // `unk` = 0, so the true header is exact via the zero byte; the
+        // position one byte past it — which the old walk accepted for
+        // ids >= 256 (nonzero second id byte keeps the shifted id positive,
+        // and the shifted name suffix still lands the anchor mode) — has the
+        // name's first byte at `q + 7`, nonzero for any non-empty name, so
+        // the walk stops at the true header. When `unk`'s last byte is
+        // nonzero (the scan-back candidate case) the plausible-name check
+        // stops the walk at the true header instead: shifted starts before
+        // it have `unk` bytes (controls) inside their "name". A shifted
+        // start whose first name read is empty (the byte before the real
+        // name is the zero `unk` byte) is never exact and always advances.
+        // Genuinely empty-first-name clips remain ambiguous by construction
+        // (true and true+1 both parse); the walk takes true+1 there, as
+        // before.
+        let exact_header = |q: usize| -> bool {
+            q + 7 < bytes.len()
+                && (bytes[q + 7] == 0 || first_name_plausible(bytes, q))
+                && parsed_first_name_len(bytes, q).is_some_and(|n| n >= 1)
+                && plausible_header(bytes, q)
+                && header_mode_is_anchor(bytes, q)
+        };
+        while !exact_header(p) {
+            let q = p + 1;
+            if q >= bytes.len() || !plausible_header(bytes, q) || !header_mode_is_anchor(bytes, q) {
+                break;
+            }
+            p = q;
         }
         p
     };

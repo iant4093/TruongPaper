@@ -12,6 +12,7 @@ const MAX_VISIBLE_TOASTS = 3;
 const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = ({ toast, onDismiss: dismiss }) => {
   const hovered = useRef(false);
   const focused = useRef(false);
+  const undoRef = useRef<HTMLButtonElement>(null);
   const [undoing, setUndoing] = useState(false);
   useEffect(() => {
     // Pause auto-dismiss while an Undo is in flight: the timer must not take the
@@ -37,19 +38,26 @@ const ToastItem: React.FC<{ toast: Toast; onDismiss: (id: number) => void }> = (
       }}>
       <span className="toast-text">{toast.message}</span>
       {toast.undo && (
-        <button type="button" className="button toast-undo" disabled={undoing} aria-busy={undoing}
+        <button type="button" ref={undoRef} className="button toast-undo" disabled={undoing} aria-busy={undoing}
           onClick={async () => {
             // Await the undo before dismissing: on failure keep the toast (and say so)
             // instead of silently losing both the action and the chance to retry.
             if (!toast.undo || undoing) return;
+            const hadFocus = document.activeElement === undoRef.current;
             setUndoing(true);
             try { await toast.undo(); dismiss(toast.id); }
-            catch (err) { setUndoing(false); feedbackToast.error(err, 'Undo failed'); }
+            catch (err) {
+              setUndoing(false);
+              feedbackToast.error(err, 'Undo failed');
+              // Disabling Undo dropped its focus to <body>; a failure leaves
+              // the toast here to retry, so give the button its focus back.
+              if (hadFocus) requestAnimationFrame(() => undoRef.current?.focus());
+            }
           }}>
           {undoing ? 'Undoing…' : 'Undo'}
         </button>
       )}
-      <button type="button" className="icon-button toast-close" aria-label="Dismiss message" onClick={() => dismiss(toast.id)}><X size={14} /></button>
+      <button type="button" className="icon-button toast-close" aria-label="Dismiss message" disabled={undoing} onClick={() => dismiss(toast.id)}><X size={14} /></button>
     </div>
   );
 };
@@ -305,7 +313,11 @@ export const StatusBanner: React.FC = () => {
   // Undoing is keyed by toast id: a single boolean reset on shownId change (or a
   // stale catch from the previous toast) must not clear the new toast's state.
   const [undoingId, setUndoingId] = useState<number | null>(null);
-  const pausedRef = useRef(false);
+  // Hover and focus pause independently: one shared flag let a mouse-leave
+  // unpause dismissal while keyboard focus was still inside (and vice versa).
+  const hoverPausedRef = useRef(false);
+  const focusPausedRef = useRef(false);
+  const bannerUndoRef = useRef<HTMLButtonElement>(null);
   // Each plain toast is shown here at most once: only an id newer than every id already
   // shown may become the banner, and a superseded plain predecessor must not resurrect
   // with a fresh timer when its successor is dismissed. A retained Undo toast is the
@@ -326,6 +338,13 @@ export const StatusBanner: React.FC = () => {
   }, [toasts, latest, shownId]);
   const shown = shownId !== null ? (toasts.find((t) => t.id === shownId) ?? null) : null;
   const undoing = shown !== null && undoingId === shown.id;
+  // A new banner message gets fresh pause state: the keyed remount alone does
+  // not reset refs held by this component, and a stale pause from the
+  // previous message would keep the new one from ever dismissing.
+  useEffect(() => {
+    hoverPausedRef.current = false;
+    focusPausedRef.current = false;
+  }, [shown?.id]);
   useEffect(() => {
     // Pause dismissal while an Undo is in flight (see ToastItem), while hovered,
     // or while keyboard focus is inside the banner (focus sits on Undo/Dismiss).
@@ -335,7 +354,7 @@ export const StatusBanner: React.FC = () => {
     let timer: number;
     const arm = () => {
       timer = window.setTimeout(() => {
-        if (pausedRef.current) arm(); else dismiss(shownIdNow);
+        if (hoverPausedRef.current || focusPausedRef.current) arm(); else dismiss(shownIdNow);
       }, duration);
     };
     arm();
@@ -346,31 +365,35 @@ export const StatusBanner: React.FC = () => {
       {shown && (
         <div key={shown.id} className={`status-banner status-${shown.tone}`} role={shown.tone === 'error' ? 'alert' : 'status'}
           title={shown.message}
-          onMouseEnter={() => { pausedRef.current = true; }} onMouseLeave={() => { pausedRef.current = false; }}
-          onFocusCapture={() => { pausedRef.current = true; }}
+          onMouseEnter={() => { hoverPausedRef.current = true; }} onMouseLeave={() => { hoverPausedRef.current = false; }}
+          onFocusCapture={() => { focusPausedRef.current = true; }}
           onBlurCapture={(event) => {
-            if (!event.currentTarget.contains(event.relatedTarget as Node)) pausedRef.current = false;
+            if (!event.currentTarget.contains(event.relatedTarget as Node)) focusPausedRef.current = false;
           }}>
           <span className="status-banner-text">{shown.message}</span>
           {shown.undo && (
-            <button type="button" className="status-banner-undo" disabled={undoing} aria-busy={undoing}
+            <button type="button" ref={bannerUndoRef} className="status-banner-undo" disabled={undoing} aria-busy={undoing}
               onClick={async () => {
                 // Await first; dismiss only on success so a failed undo stays retryable.
                 // Keyed by this toast's id: a stale catch (shown changed meanwhile)
                 // must not clear the new toast's undoing state.
                 if (!shown.undo || undoing) return;
                 const myId = shown.id;
+                const hadFocus = document.activeElement === bannerUndoRef.current;
                 setUndoingId(myId);
                 try { await shown.undo(); dismiss(myId); }
                 catch (err) {
                   setUndoingId((cur) => (cur === myId ? null : cur));
                   feedbackToast.error(err, 'Undo failed');
+                  // Re-enabling Undo must hand its dropped focus back, so the
+                  // failure stays keyboard-retryable in place.
+                  if (hadFocus) requestAnimationFrame(() => bannerUndoRef.current?.focus());
                 }
               }}>
               {undoing ? 'Undoing…' : 'Undo'}
             </button>
           )}
-          <button type="button" className="status-banner-close" aria-label="Dismiss message" onClick={() => dismiss(shown.id)}><X size={12} /></button>
+          <button type="button" className="status-banner-close" aria-label="Dismiss message" disabled={undoing} onClick={() => dismiss(shown.id)}><X size={12} /></button>
         </div>
       )}
     </div>

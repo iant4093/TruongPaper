@@ -28,6 +28,11 @@ use truongpaper_scenescript::{
 };
 use truongpaper_we_formats::WeVirtualFileSystem;
 
+/// Scene-time with only timer-active slots left and no output from them before
+/// the timer-active record is dropped (slow handler disables stop their timers
+/// in the engine, so an idle record must not keep stepping forever).
+const TIMER_ACTIVE_IDLE_CAP_SECS: f32 = 30.0;
+
 /// `input.cursorWorldPosition` for a cursor in `[0,1]` with a top-left origin:
 /// `(x * scene_w, (1 - y) * scene_h, 0)`.
 pub fn cursor_world_position(cursor_norm: [f32; 2], scene_size: [f32; 2]) -> [f32; 3] {
@@ -271,10 +276,16 @@ pub struct SceneRuntime {
     /// Slots disabled by the engine during `applyUserProperties` whose timers keep
     /// running in the engine (handler-throw disables never stop timers): stepping must
     /// continue for their timers even when no slot remains registered. The engine
-    /// exposes no slow/throw split for handler disables, so slots disabled in the
-    /// apply context are tracked here conservatively (a slow-apply disable is tracked
-    /// too; stepping an idle engine is harmless next to not stepping live timers).
+    /// exposes no slow/throw split for handler disables, so slots disabled in a
+    /// handler context (apply / cursor / scriptProperties) are tracked here
+    /// conservatively. Slow disables stop their timers in the engine, so tracking
+    /// one would step an idle engine forever: `timer_active_idle_secs` caps that —
+    /// when no registered slot remains and stepped frames produce no slot/layer
+    /// output for a long stretch, the timer-active record is dropped.
     timer_active_slots: Vec<String>,
+    /// Scene-time stepped with only timer-active slots left and no output from
+    /// them (see `timer_active_slots`); resets on any output, caps the record.
+    timer_active_idle_secs: f32,
     /// Something other than a slot result may have written graph properties since the slots
     /// were last applied (user properties, script layer writes, animations, load).
     reapply_all: bool,
@@ -377,6 +388,7 @@ impl SceneRuntime {
             slot_values: HashMap::new(),
             failed_slots: Vec::new(),
             timer_active_slots: Vec::new(),
+            timer_active_idle_secs: 0.0,
             reapply_all: true,
             script_owned_fields: HashSet::new(),
             effect_visibility: HashMap::new(),
@@ -735,6 +747,22 @@ impl SceneRuntime {
         });
         self.drop_disabled_slots(false);
         let out = stepped?;
+        // Idle cap for timer-active-only stepping (see `timer_active_slots`):
+        // output from the stepped frame proves a timer fired; a long output-free
+        // stretch means the tracked disables were slow ones whose timers the
+        // engine stopped, so drop the record instead of stepping forever.
+        let produced_output = !out.slots.is_empty() || !out.layers.is_empty();
+        if self.registered_slots.is_empty() && !self.timer_active_slots.is_empty() {
+            if produced_output {
+                self.timer_active_idle_secs = 0.0;
+            } else {
+                self.timer_active_idle_secs += dt;
+                if self.timer_active_idle_secs >= TIMER_ACTIVE_IDLE_CAP_SECS {
+                    self.timer_active_slots.clear();
+                    self.timer_active_idle_secs = 0.0;
+                }
+            }
+        }
         let mut changed: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(out.slots.len());
         for (slot, value) in out.slots {
@@ -767,10 +795,13 @@ impl SceneRuntime {
     }
 
     /// Forgets slots the engine disabled (frame-budget circuit breaker).
-    /// `from_apply_user_properties` marks slots disabled by an `applyUserProperties`
-    /// call (handler throws keep their timers running in the engine) as timer-active,
-    /// so `wants_script_frames` keeps stepping for them.
-    fn drop_disabled_slots(&mut self, from_apply_user_properties: bool) {
+    /// `record_timer_active` marks slots disabled from a handler context
+    /// (`applyUserProperties`, cursor dispatch, `scriptProperties` updates —
+    /// handler throws keep their timers running in the engine) as timer-active,
+    /// so `wants_script_frames` keeps stepping for them. Frame-step disables
+    /// pass `false` (throwers are already in `failed_slots`; slow ones stop
+    /// their timers in the engine).
+    fn drop_disabled_slots(&mut self, record_timer_active: bool) {
         let failed = self.engine.take_failed_slots();
         self.failed_slots.extend(failed.iter().cloned());
         for slot in self.engine.take_disabled_slots() {
@@ -780,7 +811,7 @@ impl SceneRuntime {
             );
             self.registered_slots.retain(|s| *s != slot);
             self.slot_values.remove(&slot);
-            if from_apply_user_properties
+            if record_timer_active
                 && !failed.contains(&slot)
                 && !self.timer_active_slots.contains(&slot)
             {
@@ -793,6 +824,7 @@ impl SceneRuntime {
     /// Brings back slots the breaker disabled: a property change may be what they were waiting
     /// for, and a disabled slot otherwise stays off for the rest of the scene.
     fn reenable_disabled_slots(&mut self) {
+        self.timer_active_idle_secs = 0.0;
         for (slot, value) in self.engine.reenable_disabled_slots() {
             self.disabled_slots.retain(|s| *s != slot);
             self.failed_slots.retain(|s| *s != slot);
@@ -866,15 +898,17 @@ impl SceneRuntime {
         let world = cursor_world_position(cursor_norm, self.scene_size());
         if !self.engine.has_cursor_handler(kind) {
             // No script listens: only the cursor input changes, no layer traffic.
+            // Slots the cursor probe/handler disabled keep their timers when they
+            // threw, so record them timer-active (the idle cap drops slow ones).
             let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
-            self.drop_disabled_slots(false);
+            self.drop_disabled_slots(true);
             return result;
         }
         self.push_layers()?;
         let result = self.engine.dispatch_cursor_event(kind, world[0], world[1]);
         // A handler that overran its budget is disabled by the engine during dispatch:
-        // drop it here too, not only in the frame step.
-        self.drop_disabled_slots(false);
+        // drop it here too, not only in the frame step (timer-active, as above).
+        self.drop_disabled_slots(true);
         result?;
         self.pull_layers()?;
         Ok(())
@@ -964,12 +998,24 @@ impl SceneRuntime {
         // state, or the push below would overwrite the script context with the re-resolved
         // values and lose those writes for good.
         self.preserve_script_owned_layers();
-        // Instance-level `scriptproperties` bound to the changed properties.
+        // Instance-level `scriptproperties` bound to the changed properties. A
+        // throwing slot must not abort the remaining slots (or the apply below):
+        // catch per slot, record any disable the engine struck (timer-active —
+        // throwing handler disables keep their timers), and continue.
         for slot in self.graph.property_scripts() {
             if slot.script_properties_json != "{}" && self.registered_slots.contains(&slot.slot_key)
             {
-                self.engine
-                    .update_script_properties(&slot.slot_key, &slot.script_properties_json)?;
+                if let Err(err) = self
+                    .engine
+                    .update_script_properties(&slot.slot_key, &slot.script_properties_json)
+                {
+                    tracing::warn!(
+                        "scene {}: script '{}' scriptProperties update failed: {err}",
+                        self.graph.scene_path,
+                        slot.slot_key
+                    );
+                    self.drop_disabled_slots(true);
+                }
             }
         }
         self.push_layers()?;

@@ -526,10 +526,18 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
                 }
             }
             let Some(close) = close else { break };
+            // Grouped declarators in a parameter list / for-init (`vec3 a, b`,
+            // `for (int i = 0, j = 0; ...)`) put later names in comma segments with
+            // no type of their own: inherit the first declarator's width until a
+            // `;` moves the scan out of the init clause into cond/incr clauses.
+            let mut inherited_width: Option<usize> = None;
             for segment in split_top_level_commas(&code[i + 1..close]) {
                 // A for-header's `;`-separated clauses are separate first segments;
                 // the init clause is the one that can declare (`int i = 0`).
-                for clause in segment.split(';') {
+                for (clause_idx, clause) in segment.split(';').enumerate() {
+                    if clause_idx > 0 {
+                        inherited_width = None;
+                    }
                     let mut rest = clause.trim();
                     loop {
                         let stripped = [
@@ -543,21 +551,32 @@ fn declared_vector_widths(src: &str) -> HashMap<String, usize> {
                         }
                     }
                     let mut parts = rest.split_whitespace();
-                    let (Some(ty), Some(name)) = (parts.next(), parts.next()) else {
+                    let (Some(first), second) = (parts.next(), parts.next()) else {
                         continue;
                     };
-                    let Some(width) = type_width(ty) else {
+                    fn clean_name<'x>(raw: &'x str) -> &'x str {
+                        raw.trim_end_matches(',')
+                            .split(['[', '='])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                    }
+                    if let (Some(width), Some(name)) = (type_width(first), second) {
+                        // The name of `vec3 v_X` / `int i = 0` / `float a[4]`.
+                        let name = clean_name(name);
+                        if is_ident(name) {
+                            widths.entry(name.to_string()).or_insert(width);
+                            inherited_width = Some(width);
+                        }
                         continue;
-                    };
-                    // The name of `vec3 v_X` / `int i = 0` / `float a[4]`.
-                    let name = name
-                        .trim_end_matches(',')
-                        .split(['[', '='])
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    if is_ident(name) {
-                        widths.entry(name.to_string()).or_insert(width);
+                    }
+                    // Typeless continuation declarator (`b`, `b = ..`, `b[4]`):
+                    // record it at the inherited width.
+                    if let Some(width) = inherited_width {
+                        let name = clean_name(first);
+                        if is_ident(name) {
+                            widths.entry(name.to_string()).or_insert(width);
+                        }
                     }
                 }
             }
@@ -719,6 +738,39 @@ fn widening_rhs_width(rhs: &str, var_name: &str, widths: &HashMap<String, usize>
     }
     if is_ident(rhs) {
         return widths.get(rhs).copied().or(Some(2));
+    }
+    // A bare indexed expression (`v_Y[i]`, `arr[i][j]`): indexing yields an element,
+    // whose width is the declared width of the base array/variable.
+    if rhs.ends_with(']') {
+        let mut base = rhs;
+        loop {
+            if !base.ends_with(']') {
+                break;
+            }
+            let mut depth = 0i32;
+            let mut open = None;
+            for (i, &b) in base.as_bytes().iter().enumerate().rev() {
+                match b {
+                    b']' => depth += 1,
+                    b'[' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            open = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(open) = open else { break };
+            base = base[..open].trim_end();
+            if !base.ends_with(']') {
+                if is_ident(base) {
+                    return widths.get(base).copied().or(Some(2));
+                }
+                break;
+            }
+        }
     }
     // A lone swizzled identifier (`tmp.xyz`): the swizzle length is the width.
     if let Some((base, swizzle)) = rhs.split_once('.') {
@@ -1540,7 +1592,32 @@ fn rewrite_modulo(expr: &str) -> String {
         let Some(pos) = s.find('%') else { break };
         let (left, right) = (&s[..pos], &s[pos + 1..]);
         let l = left.trim_end();
-        let lstart = left_operand_start(l);
+        let mut lstart = left_operand_start(l);
+        // Extend over a multiplicative chain at the same precedence: `a * b % c`
+        // is `(a * b) % c`, so the left operand is the whole chain, not just `b`
+        // (`a * mod(float(b), float(c))` changed the value). `+`/`-` stop the walk.
+        loop {
+            let before = l[..lstart].trim_end();
+            let Some(op) = before.as_bytes().last().copied() else {
+                break;
+            };
+            if op != b'*' && op != b'/' {
+                break;
+            }
+            // Not a comment opener (`/*`, `//`) masquerading as an operator.
+            if op == b'/' && before[..before.len() - 1].ends_with(['/', '*']) {
+                break;
+            }
+            let prev = before[..before.len() - 1].trim_end();
+            if prev.is_empty() {
+                break;
+            }
+            let prev_start = left_operand_start(prev);
+            if prev_start >= prev.len() {
+                break;
+            }
+            lstart = prev_start;
+        }
         let r = right.trim_start();
         let rlen = right_operand_end(r);
         if rlen == 0 || lstart >= l.len() {
@@ -1883,12 +1960,19 @@ pub const WE_EXTRA_BINDING_STRIDE: u32 = 16;
 /// requiring the exact `"uniform sampler2D "` prefix in one place while the emitter
 /// trimmed first made a tab-aligned declaration emit at an extra slot that the
 /// reflect pass never reported (and vice versa).
+/// The declaration text after a `uniform` keyword on a trimmed line, whitespace-flexible
+/// (`uniform\tsampler2D ...` and `uniform  vec4 ...` both parse). Shared by the UBO scan,
+/// the sampler hoisting and the comment-metadata parse so a tab-aligned declaration is
+/// seen by all three identically.
+fn uniform_decl_rest(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("uniform")?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim_start())
+}
+
 pub fn sampler2d_declarator_names(line: &str) -> Option<Vec<String>> {
-    let rest = line.trim().strip_prefix("uniform")?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let rest = rest.trim_start().strip_prefix("sampler2D")?;
+    let rest = uniform_decl_rest(line.trim())?;
+    let rest = rest.strip_prefix("sampler2D")?;
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
@@ -2092,7 +2176,16 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                         {
                             self.pos += 1;
                         }
-                        let s = std::str::from_utf8(&self.bytes[start + 2..self.pos]).ok()?;
+                        let digits_end = self.pos;
+                        // Integer literal suffixes (`0x10u`, `0x10ul`): consume the
+                        // `u`/`l` run so the value parses instead of failing the
+                        // end-of-expression check on the leftover suffix.
+                        while self.pos < self.bytes.len()
+                            && matches!(self.bytes[self.pos], b'u' | b'U' | b'l' | b'L')
+                        {
+                            self.pos += 1;
+                        }
+                        let s = std::str::from_utf8(&self.bytes[start + 2..digits_end]).ok()?;
                         return i64::from_str_radix(s, 16).ok();
                     }
                     while self.pos < self.bytes.len()
@@ -2100,7 +2193,13 @@ fn eval_int_expr(expr: &str, defines: &HashMap<String, usize>) -> Option<i64> {
                     {
                         self.pos += 1;
                     }
-                    std::str::from_utf8(&self.bytes[start..self.pos])
+                    let digits_end = self.pos;
+                    while self.pos < self.bytes.len()
+                        && matches!(self.bytes[self.pos], b'u' | b'U' | b'l' | b'L')
+                    {
+                        self.pos += 1;
+                    }
+                    std::str::from_utf8(&self.bytes[start..digits_end])
                         .ok()?
                         .parse::<i64>()
                         .ok()
@@ -2147,7 +2246,7 @@ fn upgrade_to_naga_glsl450(
     for src in [vert_src, frag_src] {
         for line in src.lines() {
             let t = line.trim();
-            if let Some(rest) = t.strip_prefix("uniform ") {
+            if let Some(rest) = uniform_decl_rest(t) {
                 let decl = rest
                     .split("//")
                     .next()
@@ -2203,6 +2302,9 @@ fn upgrade_to_naga_glsl450(
             let vec = match normalize_glsl_type(&f.glsl_type) {
                 "float" => "vec4",
                 "int" => "ivec4",
+                // `uint` scalar arrays hit the same naga std140 stride rejection
+                // as float/int ones, so they pack into `uvec4` slots too.
+                "uint" => "uvec4",
                 _ => return None,
             };
             Some((name.to_string(), vec.to_string(), len))
@@ -2240,6 +2342,13 @@ fn upgrade_to_naga_glsl450(
         }
     }
     needed_defines.sort();
+    // The folded values above are re-emitted ahead of the UBO block; the original
+    // (expression) `#define NAME (... * ...)` lines still sit in the body, and
+    // naga's preprocessor rejects a second, different definition of the same
+    // macro. Strip those original lines from each stage (by exact name) so the
+    // folded definition is the only one.
+    let needed_define_names: std::collections::HashSet<&str> =
+        needed_defines.iter().map(|(n, _)| n.as_str()).collect();
 
     // Nonstandard sampler names get deterministic slots past the standard 0..15 range
     // (shared by both stages); defaulting them to slot 0 collided with `g_Texture0`.
@@ -2273,7 +2382,11 @@ fn upgrade_to_naga_glsl450(
             }
             out.push_str("};\n");
             for (name, vec, len) in &scalar_arrays {
-                let scalar = if vec == "ivec4" { "int" } else { "float" };
+                let scalar = match vec.as_str() {
+                    "ivec4" => "int",
+                    "uvec4" => "uint",
+                    _ => "float",
+                };
                 out.push_str(&format!("{scalar} {name}[{len}];\n"));
             }
         }
@@ -2297,6 +2410,25 @@ fn upgrade_to_naga_glsl450(
                 || t == "#define varying in"
             {
                 continue;
+            }
+            if !needed_define_names.is_empty() {
+                if let Some(rest) = t.strip_prefix("#define") {
+                    if rest.starts_with(char::is_whitespace) {
+                        let name = rest
+                            .trim_start()
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("")
+                            .trim_end_matches(|c: char| {
+                                c == '(' || !c.is_ascii_alphanumeric() && c != '_'
+                            });
+                        // Function-like spellings carry the name before any `(`.
+                        let name = name.split('(').next().unwrap_or(name);
+                        if needed_define_names.contains(name) {
+                            continue;
+                        }
+                    }
+                }
             }
             if t == "out vec4 out_FragColor;" {
                 out.push_str("layout(location = 0) out vec4 out_FragColor;\n");
@@ -2519,7 +2651,7 @@ pub struct UniformCommentMetadata {
 pub fn parse_uniform_comment_metadata(source: &str) -> Vec<UniformCommentMetadata> {
     let mut out = Vec::new();
     for line in source.lines() {
-        let Some(rest) = line.trim().strip_prefix("uniform ") else {
+        let Some(rest) = uniform_decl_rest(line.trim()) else {
             continue;
         };
         let Some((decl, comment)) = rest.split_once("//") else {
@@ -2532,21 +2664,34 @@ pub fn parse_uniform_comment_metadata(source: &str) -> Vec<UniformCommentMetadat
             continue;
         }
         let decl = decl.trim().trim_end_matches(';').trim();
-        let mut parts = decl.split_whitespace();
-        let (Some(ty), Some(name)) = (parts.next(), parts.next()) else {
+        let Some((ty, names)) = decl.split_once(char::is_whitespace) else {
             continue;
         };
-        let name = name.split(['=', '[']).next().unwrap_or(name).trim();
         let get_str = |k: &str| raw.get(k).and_then(Value::as_str).map(str::to_string);
-        out.push(UniformCommentMetadata {
-            glsl_type: ty.to_string(),
-            name: name.to_string(),
-            material: get_str("material"),
-            label: get_str("label"),
-            combo: get_str("combo"),
-            default: raw.get("default").cloned(),
-            raw: raw.clone(),
-        });
+        // One entry per declarator: taking only the first whitespace token kept a
+        // trailing comma on it (`uniform float a, b;` → name "a,") and dropped
+        // every later grouped declarator.
+        for segment in split_top_level_commas(names) {
+            let name = segment
+                .split(['=', '['])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(',')
+                .trim();
+            if name.is_empty() {
+                continue;
+            }
+            out.push(UniformCommentMetadata {
+                glsl_type: ty.to_string(),
+                name: name.to_string(),
+                material: get_str("material"),
+                label: get_str("label"),
+                combo: get_str("combo"),
+                default: raw.get("default").cloned(),
+                raw: raw.clone(),
+            });
+        }
     }
     out
 }
@@ -2871,5 +3016,65 @@ mod compat_tests {
         assert!(out.contains("(v_TexCoord.xy * 2.0 - 1.0)"), "{out}");
         assert!(out.contains("texSample2D(t, v_TexCoord.xy)"), "{out}");
         assert!(out.contains("v_TexCoord.z * 2.0"), "{out}");
+    }
+
+    #[test]
+    fn modulo_extends_over_multiplicative_chain() {
+        assert_eq!(rewrite_modulo("a * b % c"), "mod(float(a * b), float(c))");
+        assert_eq!(
+            rewrite_modulo("a + b * c % d"),
+            "a + mod(float(b * c), float(d))"
+        );
+        assert_eq!(rewrite_modulo("a / b % c"), "mod(float(a / b), float(c))");
+        // `+` at the same level is not part of the left operand.
+        assert_eq!(rewrite_modulo("a + b % c"), "a + mod(float(b), float(c))");
+    }
+
+    #[test]
+    fn int_expr_consumes_literal_suffixes() {
+        let none: HashMap<String, usize> = HashMap::new();
+        assert_eq!(eval_int_expr("16u", &none), Some(16));
+        assert_eq!(eval_int_expr("0x10u", &none), Some(16));
+        assert_eq!(eval_int_expr("0x10ul + 16L", &none), Some(32));
+        assert_eq!(eval_int_expr("16u * 2U", &none), Some(32));
+    }
+
+    #[test]
+    fn grouped_metadata_yields_every_declarator() {
+        let metas = parse_uniform_comment_metadata(
+            "uniform\tfloat g_A, g_B[2]; // {\"material\":\"x\"}\nuniform float g_C; // {\"material\":\"y\"}\n",
+        );
+        let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["g_A", "g_B", "g_C"]);
+        assert!(metas.iter().all(|m| m.glsl_type == "float"));
+    }
+
+    #[test]
+    fn folded_define_is_not_redefined_in_body_and_uint_arrays_pack() {
+        let frag = "#define COUNT (16 * 2)\nuniform uint g_Idx[COUNT];\nuniform\tfloat g_X;\nvoid main() {}\n";
+        let (_, f450, fields, _) = upgrade_to_naga_glsl450("", frag);
+        assert_eq!(f450.matches("#define COUNT").count(), 1, "{f450}");
+        assert!(f450.contains("#define COUNT 32"), "{f450}");
+        assert!(f450.contains("uvec4 g_Idx_WeArr[COUNT];"), "{f450}");
+        assert!(f450.contains("uint g_Idx[COUNT];"), "{f450}");
+        assert!(fields.iter().any(|f| f.name == "g_X"), "{fields:?}");
+    }
+
+    #[test]
+    fn param_and_for_init_grouped_declarators_inherit_width() {
+        let widths = declared_vector_widths(
+            "float f(vec3 a, b) { return a.x; }\nvoid m() { for (int i = 0, j = 0; i < 3; i++) {} }\n",
+        );
+        assert_eq!(widths.get("a"), Some(&3));
+        assert_eq!(widths.get("b"), Some(&3));
+        assert_eq!(widths.get("i"), Some(&1));
+        assert_eq!(widths.get("j"), Some(&1));
+    }
+
+    #[test]
+    fn bare_indexed_rhs_uses_base_width() {
+        let widths: HashMap<String, usize> = [("v_Y".to_string(), 4usize)].into_iter().collect();
+        assert_eq!(widening_rhs_width("v_Y[i]", "v_X", &widths), Some(4));
+        assert_eq!(widening_rhs_width("v_Y[i][j]", "v_X", &widths), Some(4));
     }
 }

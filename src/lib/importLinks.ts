@@ -76,13 +76,13 @@ function parseSteamWorkshopIdDepth(raw: string, depth: number): string | null {
       if (!lowered.startsWith(prefix)) return null;
       // Mirror the backend (`workshop_id.rs`) preprocessing exactly before the
       // nested-steam guard/recursion: remove ALL tab/LF/CR anywhere, then trim the
-      // ECMAScript trim set backend-side avoids any divergence on padded wrappers:
-      // TAB/VT/FF/SP/NBSP/FEFF/LS/PS plus every Unicode `Zs` separator — and NOT other
-      // C0 controls, and NOT U+0085 (NEL), which JS `trim()` also leaves alone. The
-      // class below spells that set out explicitly (U+200E and friends stay untrimmed
-      // on both sides), so a padded nested `steam://` is caught by the guard exactly
-      // like the backend catches it.
-      const jsTrimClass = '[\\t\\n\\v\\f\\r \\u00a0\\ufeff\\u2028\\u2029\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]';
+      // UNION of the backend's `c <= ' '` set (every C0 control up to space:
+      // U+0000-0008, U+000E-001F after the tab/LF/CR removal above, plus U+000B/C
+      // and space) and the JS trim set (NBSP/FEFF/LS/PS plus every Unicode `Zs`
+      // separator; U+0085 stays untrimmed on both sides). The same trimmed `rest`
+      // feeds both the nested-`steam://` guard and the recursive parse, so a
+      // C0-padded wrapper is caught / accepted exactly like the backend.
+      const jsTrimClass = '[\\u0000-\\u0020\\u00a0\\ufeff\\u2028\\u2029\\u1680\\u2000-\\u200a\\u202f\\u205f\\u3000]';
       const rest = candidate.slice(prefix.length)
         .replace(/[\t\n\r]/g, '')
         .replace(new RegExp(`^${jsTrimClass}+`), '')

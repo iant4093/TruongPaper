@@ -3,7 +3,9 @@ import { Image as ImageIcon } from 'lucide-react';
 import { toAssetUrl } from '../lib/format';
 
 export const ViewHeader: React.FC<{ title: string; subtitle?: string; actions?: React.ReactNode }> = ({ title, subtitle, actions }) => (
-  <div className="view-header"><div><h2>{title}</h2>{subtitle && <div className="view-subtitle">{subtitle}</div>}</div>{actions && <div className="view-actions">{actions}</div>}</div>
+  // tabIndex -1: programmatic focus target when the control holding focus unmounts
+  // (e.g. the last load-error card), so focus lands on the heading, not <body>.
+  <div className="view-header"><div><h2 tabIndex={-1}>{title}</h2>{subtitle && <div className="view-subtitle">{subtitle}</div>}</div>{actions && <div className="view-actions">{actions}</div>}</div>
 );
 export const SectionTitle: React.FC<{ children: React.ReactNode }> = ({ children }) => <h3 className="section-title">{children}</h3>;
 export const Badge: React.FC<{ children: React.ReactNode; tone?: 'cyan' | 'muted' | 'warn' }> = ({ children, tone }) => (
@@ -46,6 +48,13 @@ export const ToggleRow: React.FC<{ label: string; description?: string; checked:
     // Only reclaim focus when it was actually lost to the disabled state (focus on
     // <body>): if the user has since moved focus elsewhere, stealing it back is wrong.
     if (wasDisabled && !disabled && hadFocusRef.current && document.activeElement === document.body) inputRef.current?.focus();
+    // Focus that moved elsewhere during the disabled window (the blur above
+    // is suppressed while disabling) ends recovery rights on re-enable,
+    // like SegmentedControl: never reclaim it back for this toggle.
+    else if (wasDisabled && !disabled && hadFocusRef.current
+      && document.activeElement !== document.body && document.activeElement !== inputRef.current) {
+      hadFocusRef.current = false;
+    }
   }, [disabled]);
   return (
     <label className="toggle-row">

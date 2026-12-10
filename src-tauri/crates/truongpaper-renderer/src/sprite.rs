@@ -294,26 +294,37 @@ impl AtlasPacker {
             // on its own floored position, or the implied far corner drifts by a
             // scaled pixel into the slot padding. The axis endpoints keep their
             // floored edges; any far-corner residual is absorbed by the V axis.
-            let width = floor_div_sum(x, w_comp, 0.0) - nx;
-            let width_y = floor_div_sum(y, wy_comp, 0.0) - ny;
-            let height_x = floor_div_sum(x, hx_comp, 0.0) - nx;
-            let height = floor_div_sum(y, h_comp, 0.0) - ny;
-            let far_x = floor_div_sum(x, w_comp, hx_comp) - nx;
-            let far_y = floor_div_sum(y, wy_comp, h_comp) - ny;
+            // The residual arithmetic runs in f64: the per-corner quotients are
+            // individually clamped to the f32 range, but their *differences*
+            // (and the residual sums below) overflowed f32 back to infinity.
+            let clamp_f32 = |v: f64| -> f32 {
+                if v.is_nan() {
+                    0.0
+                } else {
+                    v.clamp(f32::MIN as f64, f32::MAX as f64) as f32
+                }
+            };
+            let (nx64, ny64) = (nx as f64, ny as f64);
+            let width = floor_div_sum(x, w_comp, 0.0) as f64 - nx64;
+            let width_y = floor_div_sum(y, wy_comp, 0.0) as f64 - ny64;
+            let height_x = floor_div_sum(x, hx_comp, 0.0) as f64 - nx64;
+            let height = floor_div_sum(y, h_comp, 0.0) as f64 - ny64;
+            let far_x = floor_div_sum(x, w_comp, hx_comp) as f64 - nx64;
+            let far_y = floor_div_sum(y, wy_comp, h_comp) as f64 - ny64;
             let mut height_x = height_x + (far_x - (width + height_x));
             let mut width_y = width_y + (far_y - (height + width_y));
             // The residual must not push the far corner outside the slot rect
             // (local slot spans [0, sw] x [0, sh] before the slot offset).
-            let far_x_abs = (nx + width + height_x).clamp(0.0, self.sw as f32);
-            height_x = far_x_abs - nx - width;
-            let far_y_abs = (ny + width_y + height).clamp(0.0, self.sh as f32);
-            width_y = far_y_abs - ny - height;
-            f.x = nx + (id % self.cols * self.sw) as f32;
-            f.y = ny + (id / self.cols * self.sh) as f32;
-            f.width = width;
-            f.width_y = width_y;
-            f.height_x = height_x;
-            f.height = height;
+            let far_x_abs = (nx64 + width + height_x).clamp(0.0, self.sw as f64);
+            height_x = far_x_abs - nx64 - width;
+            let far_y_abs = (ny64 + width_y + height).clamp(0.0, self.sh as f64);
+            width_y = far_y_abs - ny64 - height;
+            f.x = clamp_f32(nx64 + (id % self.cols * self.sw) as f64);
+            f.y = clamp_f32(ny64 + (id / self.cols * self.sh) as f64);
+            f.width = clamp_f32(width);
+            f.width_y = clamp_f32(width_y);
+            f.height_x = clamp_f32(height_x);
+            f.height = clamp_f32(height);
         }
         PackedAtlas {
             width: self.out_w,

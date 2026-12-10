@@ -67,11 +67,9 @@ export function relativizeToInstallDir(selected: string, installDir: string | un
 /** Wallpaper Engine bools arrive as boolean, 0/1 numbers, or 'true'/'false' strings
  *  in any case/whitespace ('True', ' FALSE '). */
 export function propertyBoolValue(value: string | number | boolean | undefined): boolean {
-  if (typeof value === 'string') {
-    const normalized = value.trim().toLowerCase();
-    return normalized === 'true' || normalized === '1';
-  }
-  return value === true || value === 1;
+  // Same encodings as the condition evaluator's asBool (below): numeric
+  // spellings count too, so '1.0' / ' 1.00 ' are on, '0.0' is off.
+  return asBool(value) ?? false;
 }
 
 /**
@@ -138,7 +136,11 @@ function conditionEquals(a: ConditionValue, b: ConditionValue): boolean {
   }
   if (typeof a === 'number' || typeof b === 'number') {
     const na = Number(a); const nb = Number(b);
-    if (Number.isFinite(na) && Number.isFinite(nb)) return na === nb;
+    // NaN compares false to everything (the != negation in the parser then
+    // yields true): never fall through to String() equality, where
+    // String(NaN) === String(NaN) would make NaN == NaN.
+    if (Number.isNaN(na) || Number.isNaN(nb)) return false;
+    return na === nb;
   }
   return String(a) === String(b);
 }
@@ -430,7 +432,12 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
   const effectiveValues = useMemo(() => {
     const out: Record<string, string | number | boolean> = { ...values };
     for (const prop of sortedProperties) {
-      if (out[prop.key] === undefined && prop.value !== undefined) out[prop.key] = prop.value;
+      // A stored null evaluates to null here while the controls below show
+      // the default via `??`: substitute the default for null too, so the
+      // visibility conditions judge the value the user actually sees.
+      if ((out[prop.key] === undefined || (out[prop.key] as unknown) === null) && prop.value !== undefined) {
+        out[prop.key] = prop.value;
+      }
     }
     return out;
   }, [sortedProperties, values]);

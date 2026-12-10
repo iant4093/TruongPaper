@@ -126,6 +126,10 @@ describe('Library downloads', () => {
       expect(btn.disabled).toBe(false);
     });
     expect(useFeedback.getState().toasts.some((t) => t.message.includes('not running yet'))).toBe(true);
+    // Disabling the focused Cancel button dropped focus to <body>; once the
+    // cancel settles (not-found path), focus recovery lands on the Search box
+    // instead of staying lost.
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('textbox', { name: 'Search library' })));
   });
 
   it('keeps the Cancelling… mark when the backend confirms the download was running (resolve true)', async () => {

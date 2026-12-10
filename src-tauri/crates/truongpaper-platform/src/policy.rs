@@ -399,9 +399,20 @@ unsafe fn is_ignored_desktop_window(
     if class == "Progman" || class == "WorkerW" {
         return true;
     }
-    if let Ok(def_view) = FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null()) {
-        if !def_view.0.is_null() {
-            return true;
+    // A `SHELLDLL_DefView` child only marks the desktop when the host
+    // itself is the desktop root (`Progman`/`WorkerW`, above): shell-view
+    // hosts such as legacy dialogs embed a DefView too and are ordinary
+    // windows, never desktop. (The class check above already returned for
+    // a genuine root; this keeps the DefView test from ever firing for a
+    // non-root host if that check changes.)
+    let is_desktop_root = hwnd == desktop.progman || hwnd == desktop.worker_w;
+    if is_desktop_root {
+        if let Ok(def_view) =
+            FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+        {
+            if !def_view.0.is_null() {
+                return true;
+            }
         }
     }
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;

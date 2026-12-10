@@ -105,6 +105,10 @@ it('keeps a GGNetwork availability error in the preview', async () => {
   });
   expect(useAppStore.getState().authModalOpen).toBe(false);
   expect(screen.getByRole('alert').textContent).toContain('GGNetwork requires its own account');
+  // The failed start must release its in-flight marks: both download buttons
+  // are usable again (a stuck `starting` would strand the preview inert).
+  expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false);
+  expect((screen.getByRole('button', { name: 'Download with Steam' }) as HTMLButtonElement).disabled).toBe(false);
 });
 it('supports a direct Workshop link inside Discover and keyword search', async () => {
   render(<WorkshopBrowser />);
@@ -150,6 +154,34 @@ it('browses a typed keyword after the 450ms debounce (positive control)', async 
     // The debounced effect fires exactly one browse for the typed keyword.
     expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(1);
     expectLastBrowse({query:expect.objectContaining({search:'mountain',page:1})});
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('debounces a typed keyword from NON-default filters with the full query preserved', async () => {
+  render(<WorkshopBrowser />);
+  const input = screen.getByLabelText('Search Steam Workshop');
+  await screen.findByRole('button', {name:'Preview Test mountain'});
+  // Move sort and tags off their defaults first, so the debounced keyword
+  // browse below must carry the whole non-default query, not a reset one.
+  fireEvent.click(screen.getByRole('button', { name: /^Filters/ }));
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workshop type' }));
+  await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Scene' })); });
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workshop sort' }));
+  await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'Newest' })); });
+  expectLastBrowse({query:{search:'',sort:'newest',page:1,days:7,tags:['Scene']}});
+  invokeMock.mockClear();
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(input,{target:{value:'mountain'}});
+    await act(async () => { await vi.advanceTimersByTimeAsync(449); });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'steam_browse_workshop')).toBe(false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'steam_browse_workshop')).toHaveLength(1);
+    // Full-object equality: debounce changes ONLY search (and page -> 1),
+    // the non-default sort/tags/days survive untouched.
+    expectLastBrowse({query:{search:'mountain',sort:'newest',page:1,days:7,tags:['Scene']}});
   } finally {
     vi.useRealTimers();
   }
@@ -288,6 +320,44 @@ it('keeps the stale GGNetwork status and disables its button while a recheck pro
   await act(async () => { probeResolvers[1]({ '1234567890': 'available' }); });
   await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Download via GGNetwork' })).toBeTruthy());
   expect((screen.getByRole('button', { name: 'Download via GGNetwork' }) as HTMLButtonElement).disabled).toBe(false);
+});
+
+it('keeps refreshing until probe 2 settles when probe 1 resolves AFTER probe 2 started (stale probe)', async () => {
+  useAppStore.setState({ inspectedWorkshop: item, guestAvailability: { '1234567890': 'unavailable' } });
+  const probeResolvers: Array<(v: Record<string, string>) => void> = [];
+  invokeMock.mockImplementation(async (cmd: string) => {
+    if (cmd === 'steam_guest_availability') return new Promise<Record<string, string>>((resolve) => { probeResolvers.push(resolve); });
+    return {};
+  });
+  render(<WorkshopPreviewModal />);
+  // Probe 1 in flight: stale unavailable kept, GG disabled.
+  const firstButton = await screen.findByRole('button', { name: 'Not on GGNetwork' });
+  expect((firstButton as HTMLButtonElement).disabled).toBe(true);
+  await vi.waitFor(() => expect(probeResolvers).toHaveLength(1));
+  // Close + reopen the SAME item before probe 1 settles: probe 2 starts and
+  // supersedes probe 1 (per-probe token bumped by the effect cleanup).
+  await act(async () => { useAppStore.getState().closeWorkshopPreview(); });
+  await act(async () => { useAppStore.setState({ inspectedWorkshop: item }); });
+  await vi.waitFor(() => expect(probeResolvers).toHaveLength(2));
+  expect((screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement).disabled).toBe(true);
+  // Probe 1 resolves LATE, out of order, claiming 'available': it must not
+  // clear probe 2's refreshing state — GG stays disabled (Checking… or the
+  // stale Not-on label, never the enabled download offer) until probe 2
+  // (the current probe) settles.
+  await act(async () => { probeResolvers[0]({ '1234567890': 'available' }); });
+  await act(async () => {});
+  const ggWhileRefreshing = screen.queryByRole('button', { name: 'Checking GGNetwork…' })
+    ?? screen.getByRole('button', { name: 'Not on GGNetwork' });
+  expect((ggWhileRefreshing as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: 'Download via GGNetwork' })).toBeNull();
+  // Probe 2 settles 'unavailable': refreshing clears and the stale/current
+  // unavailable status is what the button shows.
+  await act(async () => { probeResolvers[1]({ '1234567890': 'unavailable' }); });
+  await vi.waitFor(() => {
+    const btn = screen.getByRole('button', { name: 'Not on GGNetwork' }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+  });
+  expect(screen.queryByRole('button', { name: 'Checking GGNetwork…' })).toBeNull();
 });
 
 it('disables the GGNetwork button as Checking… during the first probe when there is NO stale entry', async () => {

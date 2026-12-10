@@ -68,6 +68,26 @@ describe('CaptionControls', () => {
     expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(true);
   });
 
+  it("single display: that display's own override drives the checkboxes and toggle patches it (not the default)", () => {
+    // With exactly one display there is no picker, but a stored per-monitor
+    // override for that display still governs what it shows (captionFor):
+    // the controls must reflect the OVERRIDE, and toggling must patch the
+    // override — patching the All-displays default would leave the override
+    // shadowing the change on the only display that exists.
+    const onChange = vi.fn();
+    const s = settings({ photoCaptionByMonitor: { A: { time: false, album: true, exif: true } } });
+    render(<CaptionControls settings={s} monitors={[two[0]]} onChange={onChange} />);
+    expect(screen.queryByRole('combobox', { name: 'Caption display' })).toBeNull();
+    expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);
+    expect((screen.getByRole('checkbox', { name: 'Album name' }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole('checkbox', { name: /^Camera settings/ }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Time and date' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({
+      photoCaptionByMonitor: { A: { time: true, album: true, exif: true } },
+    });
+  });
+
   it('starts with every part off when the settings carry no caption fields', () => {
     render(<CaptionControls settings={{} as AppSettings} monitors={[two[0]]} onChange={vi.fn()} />);
     expect((screen.getByRole('checkbox', { name: 'Time and date' }) as HTMLInputElement).checked).toBe(false);

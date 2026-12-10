@@ -94,6 +94,8 @@ describe('Steam sign-in form', () => {
     expect(invokeMock).toHaveBeenCalledWith('steam_login_credentials', { username: 'ian', password: 'secret' });
     expect(useAppStore.getState().steamSigningIn).toBe(true);
     expect(user.disabled).toBe(true);
+    // The password field is disabled too while signing in (not just username).
+    expect(pass.disabled).toBe(true);
     const button = screen.getByRole('button', { name: 'Signing in…' }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
   });
@@ -101,10 +103,14 @@ describe('Steam sign-in form', () => {
   it('forgets typed values when the window closes', async () => {
     await openPasswordTab();
     fireEvent.change(screen.getByLabelText('Steam username'), { target: { value: 'ian' } });
+    fireEvent.change(screen.getByLabelText('Steam password'), { target: { value: 'secret' } });
+    expect((screen.getByLabelText('Steam password') as HTMLInputElement).value).toBe('secret');
     await act(async () => { useAppStore.setState({ authModalOpen: false }); });
     await act(async () => { useAppStore.setState({ authModalOpen: true }); });
     fireEvent.click(screen.getByRole('button', { name: 'Username and code' }));
+    // BOTH fields are forgotten on close — username and password alike.
     expect((screen.getByLabelText('Steam username') as HTMLInputElement).value).toBe('');
+    expect((screen.getByLabelText('Steam password') as HTMLInputElement).value).toBe('');
   });
 });
 
@@ -135,6 +141,56 @@ describe('PresetBar', () => {
       .toEqual(['Could not apply the preset: gone']);
     await waitFor(() => expect(combo().textContent).toContain('Preset: Night'));
     expect(combo().textContent).not.toContain('Day');
+  });
+
+  it('A→B→C queue: B is selected-not-applied (seq-skipped), C fails → rollback to A (last actually applied)', async () => {
+    useAppStore.setState({
+      presetsByWallpaper: { 'workshop:1': [
+        { presetId: 'pA', wallpaperId: 'workshop:1', name: 'Alpha', properties: {}, adjustments: {} } as never,
+        { presetId: 'pB', wallpaperId: 'workshop:1', name: 'Bravo', properties: {}, adjustments: {} } as never,
+        { presetId: 'pC', wallpaperId: 'workshop:1', name: 'Charlie', properties: {}, adjustments: {} } as never,
+      ] },
+    });
+    // A's apply stays gated (in flight); B and C queue behind it in the
+    // component's serialized chain. C's apply will fail once it runs.
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+    const applied: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'wallpaper_apply_preset') {
+        const presetId = (args as { presetId: string }).presetId;
+        applied.push(presetId);
+        if (presetId === 'pA') await gateA;
+        if (presetId === 'pC') throw new Error('charlie gone');
+      }
+      return null;
+    });
+    render(<PresetBar wallpaperId="workshop:1" />);
+    const combo = () => screen.getByRole('combobox', { name: 'Preset' });
+    const choose = async (name: RegExp) => {
+      fireEvent.click(combo());
+      await act(async () => { fireEvent.click(await screen.findByRole('option', { name })); });
+    };
+    // Select A (apply starts, gated), then B, then C — all before A settles,
+    // so B and C are queued behind A's task in the chain.
+    await choose(/Alpha/);
+    await waitFor(() => expect(applied).toEqual(['pA']));
+    await choose(/Bravo/);
+    await choose(/Charlie/);
+    // Let the chain drain: A completes (last actually applied = A), B's task
+    // sees its seq superseded by C and is SKIPPED without applying, then C
+    // runs and fails.
+    releaseA();
+    await waitFor(() => expect(useFeedback.getState().toasts.some((t) => t.tone === 'error')).toBe(true));
+    expect(useFeedback.getState().toasts.filter((t) => t.tone === 'error').map((t) => t.message))
+      .toEqual(['Could not apply the preset: charlie gone']);
+    // B was never sent to the backend (selected-not-applied), and the failed
+    // C rolls the selection back to A — the last preset that actually
+    // applied — not to B (the previous selection) and not to empty.
+    expect(applied).toEqual(['pA', 'pC']);
+    await waitFor(() => expect(combo().textContent).toContain('Preset: Alpha'));
+    expect(combo().textContent).not.toContain('Bravo');
+    expect(combo().textContent).not.toContain('Charlie');
   });
 });
 

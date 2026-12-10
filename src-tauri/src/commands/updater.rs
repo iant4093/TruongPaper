@@ -42,15 +42,21 @@ fn begin_updater_shutdown(state: &crate::AppState) {
 
 /// Waits (bounded) until the host goes quiet: no epoch change for a full quiet
 /// window, meaning no in-flight apply/scheduler plan installed a runtime recently.
-/// The host exposes no in-flight apply count (`epoch()` is all there is), so this
-/// epoch-quiet poll is the drain — extended past a bare few polls: the quiet window
+/// The host exposes no in-flight apply count (`epoch()`/`wake()` are all there is),
+/// so this epoch-quiet poll is extended past a bare few polls: the quiet window
 /// must elapse *after the last observed epoch advance*, and every advance pushes
 /// the window out (bounded by a hard overall cap, after which shutdown proceeds
-/// and logs). An apply still in flight past this wait (e.g. hashing an Application
+/// and logs). The epoch alone cannot see a photo apply awaiting a refill/decode
+/// (it installs nothing and bumps nothing until the show), so quiescence also
+/// requires the commands-side photo in-flight counter
+/// (`commands::photo::photo_applies_in_flight`, held across each photo apply's
+/// refill/decode/show span, which also bumps the epoch via `host.wake()` at apply
+/// start): an epoch-quiet drain must not return while a photo apply is still in
+/// flight. An apply still in flight past this wait (e.g. hashing an Application
 /// executable, which bumps no epoch) is stopped at the spawn-point gates in
-/// `commands::monitor` (`activate`, the Application spawn) instead of installing
-/// a runtime into the install window; the host shutdown that follows is the hard
-/// stop for anything already installed.
+/// `commands::monitor`/`commands::photo` (`activate`, the Application spawn,
+/// `show_prepared`) instead of installing a runtime into the install window; the
+/// host shutdown that follows is the hard stop for anything already installed.
 async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost) {
     const POLL: std::time::Duration = std::time::Duration::from_millis(100);
     const QUIET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
@@ -66,7 +72,9 @@ async fn wait_for_host_quiesce(host: &crate::host::WallpaperHost) {
             seen = now;
             last_advance = t;
         }
-        if t.duration_since(last_advance) >= QUIET_WINDOW {
+        if t.duration_since(last_advance) >= QUIET_WINDOW
+            && crate::commands::photo::photo_applies_in_flight() == 0
+        {
             break;
         }
         if t.duration_since(started) >= MAX_WAIT {

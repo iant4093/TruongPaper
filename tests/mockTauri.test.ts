@@ -279,6 +279,21 @@ describe('createMockBackend (browser preview)', () => {
       backend.handle('photo_reset_history', { albumSlug });
       expect(history(backend), albumSlug).toBe(14);
     }
+    // Rust trim semantics (char::is_whitespace / Pattern_White_Space, cf.
+    // workshop_id.rs): U+0085 NEL IS trimmed by Rust, so a NEL-padded slug
+    // resets seattle (14 -> 11)…
+    for (const albumSlug of ['\u0085seattle-street-night\u0085', '\u0085seattle-street-night']) {
+      const backend = createMockBackend(() => {}, () => {});
+      backend.handle('photo_reset_history', { albumSlug });
+      expect(history(backend), JSON.stringify(albumSlug)).toBe(11);
+    }
+    // …but U+FEFF is NOT Rust whitespace (JS trim removes it, Rust does not):
+    // a FEFF-padded slug fails the slug charset and matches nothing (14).
+    for (const albumSlug of ['\ufeffseattle-street-night', 'seattle-street-night\ufeff']) {
+      const backend = createMockBackend(() => {}, () => {});
+      backend.handle('photo_reset_history', { albumSlug });
+      expect(history(backend), JSON.stringify(albumSlug)).toBe(14);
+    }
   });
 
   it('clamps photo_set_cache_limit writes to the 100 MB – 10 GB contract range', () => {
@@ -297,15 +312,33 @@ describe('createMockBackend (browser preview)', () => {
     // Rust `photo_set_cache_limit(max_bytes: u64)`: NaN/Infinity serialize to
     // null and a missing argument fails deserialization, so the command
     // rejects before any clamping — it must not silently become the 100 MB
-    // floor. SRC-BUG (mock): the preview mock currently maps every
-    // non-finite/missing value to 100 MB; these pins stay red until it rejects.
+    // floor. Fractional, negative, non-number and > u64::MAX values fail the
+    // same deserialization (serde rejects a JSON number outside u64 range).
     const backend = createMockBackend(() => {}, () => {});
     const maxCacheBytes = () => (backend.handle('photo_get_status') as { maxCacheBytes: number }).maxCacheBytes;
     const before = maxCacheBytes();
-    for (const args of [{ maxBytes: Number.NaN }, { maxBytes: Number.POSITIVE_INFINITY }, { maxBytes: Number.NEGATIVE_INFINITY }, {}, { maxBytes: undefined }]) {
+    for (const args of [
+      { maxBytes: Number.NaN },
+      { maxBytes: Number.POSITIVE_INFINITY },
+      { maxBytes: Number.NEGATIVE_INFINITY },
+      {},
+      { maxBytes: undefined },
+      { maxBytes: 1.5 },
+      { maxBytes: (100 * 1024 * 1024) + 0.5 },
+      { maxBytes: -1 },
+      { maxBytes: -100 * 1024 * 1024 },
+      { maxBytes: '524288000' },
+      { maxBytes: null },
+      { maxBytes: true },
+      { maxBytes: 2 ** 64 }, // one past u64::MAX: Rust rejects, mock must too
+      { maxBytes: Number.MAX_VALUE },
+    ]) {
       expect(() => backend.handle('photo_set_cache_limit', args), JSON.stringify(args)).toThrow();
       expect(maxCacheBytes()).toBe(before);
     }
+    // (u64::MAX itself cannot be expressed as a JS number distinct from 2**64,
+    // so no in-range boundary value is pinned here — every value above must
+    // reject and leave the stored limit untouched, asserted per case.)
   });
 
   it('rejects commands outside the contract', () => {
@@ -327,7 +360,11 @@ describe('createMockBackend (browser preview)', () => {
       unusedQueue: unknown[]; maxCacheBytes: number;
       albumTitles: Record<string, string>; downloadsToday: number; downloadsPerDay: number;
     };
-    expect(status.unusedQueue).toHaveLength(5);
+    // The status queue is filter-scoped (backend list_unused_queue): the
+    // default filter is 'featured' and 3 of the 5 sample queue photos are
+    // featured, so the contract-shaped status carries those 3.
+    expect(status.unusedQueue).toHaveLength(3);
+    expect(status.unusedQueue.every((p) => (p as { featured: boolean }).featured)).toBe(true);
     expect(status.maxCacheBytes).toBe(2 * 1024 * 1024 * 1024);
     // The Rust PhotoStatus carries the daily download budget and known album
     // titles; the preview must expose the same fields with its sample values.
@@ -417,9 +454,7 @@ describe('createMockBackend (browser preview)', () => {
   it('errors application_fingerprint for scene and unknown wallpapers, like Rust', () => {
     // Rust application_fingerprint -> application_exe_for_db: a wallpaper that
     // is not in the library, or whose type is not "application", is an error
-    // (never a fingerprint). SRC-BUG (mock): the preview mock currently
-    // returns a deterministic hex fingerprint for ANY id; these pins stay red
-    // until it mirrors the Rust type/library checks.
+    // (never a fingerprint); the mock mirrors that library/type gate.
     const backend = createMockBackend();
     expect(() => backend.handle('application_fingerprint', { wallpaperId: 'workshop:2841928371' }))
       .toThrow(/not an Application wallpaper/);
@@ -435,9 +470,8 @@ describe('createMockBackend (browser preview)', () => {
 
   it('accepts the full "<exe>|sha256:<hex>" fingerprint form as well as the bare hex (Rust)', () => {
     // Rust application_set_trusted accepts expected == current full stored
-    // fingerprint (`<exe path>|sha256:<hex>`) OR expected == the bare hex.
-    // SRC-BUG (mock): the preview mock currently accepts only its bare hex;
-    // the full-form pin stays red until it mirrors the Rust equality.
+    // fingerprint (`<exe path>|sha256:<hex>`) OR expected == the bare hex;
+    // the mock mirrors that equality.
     const backend = createMockBackend();
     const id = 'workshop:1100550912';
     const hex = backend.handle('application_fingerprint', { wallpaperId: id }) as string;
@@ -448,6 +482,19 @@ describe('createMockBackend (browser preview)', () => {
     const fresh = createMockBackend();
     expect(fresh.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: fullForm })).toBeNull();
     expect(fresh.handle('application_is_trusted', { wallpaperId: id })).toBe(true);
+    // Wrong-path full form (correct hex, different exe path) is neither the
+    // bare hex nor the current full fingerprint: Rust rejects it and records
+    // no trust — the hex alone inside a fabricated path must not pass.
+    const wrongPath = createMockBackend();
+    const wrongPathForm = `/mock/TruongPaper/workshop/1100550912/evil.exe|sha256:${hex}`;
+    expect(() => wrongPath.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: wrongPathForm }))
+      .toThrow(/changed since it was reviewed/);
+    expect(wrongPath.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
+    // Right path, wrong hex: equally rejected, nothing recorded.
+    const wrongHexForm = `/mock/TruongPaper/workshop/1100550912/aquarium.exe|sha256:${'0'.repeat(64)}`;
+    expect(() => wrongPath.handle('application_set_trusted', { wallpaperId: id, expectedFingerprint: wrongHexForm }))
+      .toThrow(/changed since it was reviewed/);
+    expect(wrongPath.handle('application_is_trusted', { wallpaperId: id })).toBe(false);
   });
 
   it('validates album slugs like the backend', () => {
@@ -455,5 +502,56 @@ describe('createMockBackend (browser preview)', () => {
     expect(() => backend.handle('photo_add_album', { urlOrSlug: 'not a slug!' })).toThrow();
     const album = backend.handle('photo_add_album', { urlOrSlug: 'cape-horn-11-7' }) as { displayName: string };
     expect(album.displayName).toBe('Cape Horn 11/7');
+  });
+
+  it('accepts URL, query, hash, padded and multi-slash photo_add_album forms (Rust parse_album_slug)', () => {
+    // Each form alone resolves to the same known album cape-horn-11-7.
+    for (const urlOrSlug of [
+      'https://iantruongphotography.com/album/cape-horn-11-7',
+      'https://iantruongphotography.com/album/cape-horn-11-7?featured=true',
+      'https://iantruongphotography.com/album/cape-horn-11-7#featured',
+      'https://iantruongphotography.com/album/cape-horn-11-7?featured=true#top',
+      'cape-horn-11-7?x=1',
+      'cape-horn-11-7#top',
+      // Padded (spaces) around bare and URL forms.
+      '  cape-horn-11-7  ',
+      '  https://iantruongphotography.com/album/cape-horn-11-7  ',
+      // Multi-slash trailing.
+      'cape-horn-11-7///',
+      'https://iantruongphotography.com/album/cape-horn-11-7//',
+      // Uppercase URL/host/slug normalizes to the lowercase canonical slug.
+      'HTTPS://IANTRUONGPHOTOGRAPHY.COM/album/Cape-Horn-11-7',
+    ]) {
+      const backend = createMockBackend();
+      const album = backend.handle('photo_add_album', { urlOrSlug }) as { albumSlug: string; displayName: string };
+      expect(album.albumSlug, urlOrSlug).toBe('cape-horn-11-7');
+      expect(album.displayName, urlOrSlug).toBe('Cape Horn 11/7');
+    }
+    // Whitespace-only and empty forms reject rather than saving a slug-less album.
+    for (const urlOrSlug of ['', '   ', 'https://iantruongphotography.com/album/']) {
+      const backend = createMockBackend();
+      expect(() => backend.handle('photo_add_album', { urlOrSlug }), JSON.stringify(urlOrSlug)).toThrow();
+    }
+  });
+
+  it('validates preset names like Rust db::save_preset (blank/whitespace/>128 rejected, trimmed)', () => {
+    const backend = createMockBackend(() => {}, () => {});
+    const scene = 'workshop:2841928371';
+    const presetCount = () => Object.values(backend.handle('wallpaper_list_presets') as Record<string, unknown[]>)
+      .flat().length;
+    const before = presetCount();
+    for (const presetName of ['', '   ', '\t\n ', 'x'.repeat(129), 'y'.repeat(200)]) {
+      expect(() => backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName }), JSON.stringify(presetName.slice(0, 20)))
+        .toThrow(/Preset name must be 1-128 characters/);
+      expect(presetCount()).toBe(before);
+    }
+    // Missing presetName is a missing required argument, not a default name.
+    expect(() => backend.handle('wallpaper_save_preset', { wallpaperId: scene })).toThrow(/Preset name/);
+    expect(presetCount()).toBe(before);
+    // Exactly 128 chars is accepted; surrounding whitespace is trimmed (Rust trim).
+    const exact = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: 'z'.repeat(128) }) as { name: string };
+    expect([...exact.name].length).toBe(128);
+    const padded = backend.handle('wallpaper_save_preset', { wallpaperId: scene, presetName: '  Night  ' }) as { name: string };
+    expect(padded.name).toBe('Night');
   });
 });

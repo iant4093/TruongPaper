@@ -13,6 +13,19 @@ describe('photo album helpers', () => {
     expect(photoAlbumTitle(photo, { 'some-other-album': 'Other' })).toBe('day 6 dresden');
   });
 
+  it('does not resolve prototype slugs through Object.prototype when titles are absent', () => {
+    // 'constructor'/'toString'/'hasOwnProperty' as album slugs with NO own
+    // title must fall back to the readable slug, never to a prototype member.
+    for (const albumSlug of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+      expect(photoAlbumTitle({ albumSlug }, {})).toBe(albumSlug.replace(/-/g, ' '));
+      expect(photoAlbumTitle({ albumSlug })).toBe(albumSlug.replace(/-/g, ' '));
+      expect(photoAlbumTitle({ albumSlug }, { 'some-other-album': 'Other' })).toBe(albumSlug.replace(/-/g, ' '));
+    }
+    // An OWN title under a prototype-named slug still wins.
+    expect(photoAlbumTitle({ albumSlug: 'constructor' }, { constructor: 'Built Things' })).toBe('Built Things');
+    expect(photoAlbumTitle({ albumSlug: 'toString' }, { toString: 'Stringed' })).toBe('Stringed');
+  });
+
   it('only opens the canonical bare-host album link, like the Rust-built URLs', () => {
     // Canonical form (what the backend constructs and stores):
     // https://iantruongphotography.com/album/<slug> — bare host, /album/ path.
@@ -74,6 +87,25 @@ describe('photo album helpers', () => {
     }
     // And the canonical stored form (already-valid albumUrl) is accepted too.
     expect(shellOpen.test(safeAlbumUrl({ albumSlug: 'a', albumUrl: 'https://iantruongphotography.com/album/a' }))).toBe(true);
+    // Sub-delims/reserved chars ; = & + , $ : @ / : the encodeURIComponent
+    // fallback escapes them (%3B, %3D, … — all covered by the conf `%`), so
+    // every fallback output must match the shell regex too.
+    const reservedSlugs = ['a;b', 'a=b', 'a&b', 'a+b', 'a,b', 'a$b', 'a:b', 'a@b', 'a/b', ';', '=', '&', '+', ',', '$', ':', '@', '/'];
+    for (const albumSlug of reservedSlugs) {
+      const url = safeAlbumUrl({ albumSlug, albumUrl: 'not a url' });
+      expect(shellOpen.test(url), `fallback ${albumSlug} -> ${url}`).toBe(true);
+    }
+    // As-is path: a stored albumUrl whose pathname literally equals
+    // /album/<slug> is returned unchecked by safeAlbumUrl. For slugs with
+    // reserved chars the raw href carries them unescaped (; = & + , $ : @,
+    // and a literal / splitting the segment) — characters the conf charset
+    // excludes — so "visit album" would silently fail in the shell plugin.
+    // Correct behaviour: EVERY emitted URL matches the shell regex, as-is
+    // forms included (pin the conf side; a failure here is a format.ts bug).
+    for (const albumSlug of reservedSlugs) {
+      const url = safeAlbumUrl({ albumSlug, albumUrl: `https://iantruongphotography.com/album/${albumSlug}` });
+      expect(shellOpen.test(url), `as-is ${albumSlug} -> ${url}`).toBe(true);
+    }
   });
 
   it('does not report a declined confirmation as an error', () => {

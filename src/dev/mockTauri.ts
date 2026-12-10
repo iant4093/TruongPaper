@@ -33,6 +33,19 @@ type Emitter = (event: string, payload: unknown) => void;
 
 const MB = 1024 * 1024;
 
+/** Rust `str::trim` / `char::is_whitespace` set (Unicode White_Space): includes
+ *  U+0085 (NEL) and excludes U+FEFF — the reverse of JS `trim()` on those two.
+ *  Slug, username, preset-name and property-key trimming must mirror Rust. */
+const RUST_WHITESPACE = '[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]';
+function rustTrim(value: string): string {
+  return value
+    .replace(new RegExp(`^${RUST_WHITESPACE}+`), '')
+    .replace(new RegExp(`${RUST_WHITESPACE}+$`), '');
+}
+function isRustWhitespace(char: string): boolean {
+  return new RegExp(`^${RUST_WHITESPACE}$`).test(char);
+}
+
 /** Inline SVG gradient thumbnails so the preview works fully offline. */
 function svgThumb(a: string, b: string, label: string, w = 640, h = 400): string {
   const svg =
@@ -390,6 +403,19 @@ export function createMockBackend(
   /** Bumped on every login start and every settle (cancel/logout), so scheduled
    *  QR/2FA/finish callbacks from a dead attempt never fire into a later one. */
   let steamLoginGeneration = 0;
+  /** Reject every pending sign-in as superseded by a newer sign-in (backend
+   *  account-generation rejection): a second login start must settle the first
+   *  attempt's promise instead of overwriting its rejecter/finisher and orphaning it. */
+  const supersedePendingSteamLogins = () => {
+    const rejectQr = rejectQrLogin;
+    rejectQrLogin = null;
+    finishSteamLogin = null;
+    const rejectCredentials = cancelCredentialsLogin;
+    cancelCredentialsLogin = null;
+    const superseded = () => new Error('Steam sign-in was superseded by a newer sign-in or signing out; please sign in again');
+    rejectQr?.(superseded());
+    rejectCredentials?.(superseded());
+  };
   /** Settle every pending sign-in (QR and credentials) as cancelled, like the backend
    *  task abort behind both `steam_cancel_login` and `steam_logout`. */
   const settlePendingSteamLogins = () => {
@@ -445,10 +471,39 @@ export function createMockBackend(
   /** Current item index per monitor showing a playlist (for `playback_next`). */
   const playlistIndexByMonitor = new Map<string, { playlistId: string; index: number }>();
 
+  /** Whether a photo matches the active featured/albums filter (backend
+   *  `list_unused_queue` scoping; orientation is not part of the status filter). */
+  const matchesActivePhotoFilter = (photo: PhotoItem): boolean => {
+    if (blacklistedIds.has(photo.id)) return false;
+    const featuredOnlyEffective = filterMode === 'featured' || (filterMode === 'albums' && featuredOnly);
+    if (featuredOnlyEffective && !photo.featured) return false;
+    if (filterMode === 'albums') {
+      const enabledSlugs = savedAlbums.filter((a) => a.isEnabled).map((a) => a.albumSlug);
+      if (enabledSlugs.length === 0) return false;
+      if (!enabledSlugs.includes(photo.albumSlug)) return false;
+    }
+    return true;
+  };
+
+  /** Overrides that generate a photo matching the active featured/albums filter
+   *  (null = the filter matches nothing, e.g. Albums with none enabled). */
+  const activePhotoFilterOverrides = (): Partial<PhotoItem> | null => {
+    const overrides: Partial<PhotoItem> = {};
+    const featuredOnlyEffective = filterMode === 'featured' || (filterMode === 'albums' && featuredOnly);
+    if (featuredOnlyEffective) overrides.featured = true;
+    if (filterMode === 'albums') {
+      const enabledSlugs = savedAlbums.filter((a) => a.isEnabled).map((a) => a.albumSlug);
+      if (enabledSlugs.length === 0) return null;
+      overrides.albumSlug = enabledSlugs[0];
+      overrides.albumUrl = `https://iantruongphotography.com/album/${enabledSlugs[0]}`;
+    }
+    return overrides;
+  };
+
   const photoStatus = (): PhotoStatus => ({
     filterMode,
     featuredOnly: filterMode === 'featured' || (filterMode === 'albums' && featuredOnly),
-    unusedQueue: queue,
+    unusedQueue: queue.filter(matchesActivePhotoFilter),
     favoritePhotos: [...favorites.values()],
     currentPhotoByMonitor: currentByMonitor,
     cachedBytes,
@@ -487,8 +542,15 @@ export function createMockBackend(
     return Math.max(perDay - downloadsToday, 3 - cached.size, 0);
   };
 
-  const refillQueue = (overridesFor?: () => Partial<PhotoItem> | null) => {
-    while (queue.length < 5 && downloadBudget() > 0) {
+  /** Refill to the backend target of 5 unused photos *per filter*: with a `matches`
+   *  predicate the cap counts only photos matching it, so 5 mismatching queued photos
+   *  never block downloading a matching one (backend `refill_for_rotation`). */
+  const refillQueue = (
+    overridesFor?: () => Partial<PhotoItem> | null,
+    matches?: (photo: PhotoItem) => boolean,
+  ) => {
+    const queuedCount = () => (matches ? queue.filter(matches).length : queue.length);
+    while (queuedCount() < 5 && downloadBudget() > 0) {
       // A null override means the active filter matches nothing (e.g. Albums with no
       // album enabled): the backend refill downloads nothing in that case either.
       const overrides = overridesFor ? overridesFor() : {};
@@ -499,6 +561,19 @@ export function createMockBackend(
       downloadsToday += 1;
       rateLimitRemaining = Math.max(0, rateLimitRemaining - 1);
     }
+  };
+
+  /** Scheduled filtered refill shared by `photo_trigger_refill` and `photo_retry_now`
+   *  (backend both refill the active filter, retry also clears the backoff). */
+  const scheduleActiveFilterRefill = () => {
+    isRefilling = true;
+    emitEvent('photo-queue://updated', photoStatus());
+    schedule(() => {
+      refillQueue(activePhotoFilterOverrides, matchesActivePhotoFilter);
+      isRefilling = false;
+      emitEvent('photo-queue://updated', photoStatus());
+    }, 600);
+    return null;
   };
 
   const rotate = (monitorId: string, fromPlaylistAdvance = false): PhotoItem => {
@@ -561,7 +636,7 @@ export function createMockBackend(
     };
     let queueIndex = queue.findIndex((p) => matchesPhotoFilter(p) && !displayedIds.has(p.id));
     if (queueIndex < 0) {
-      refillQueue(filteredRefillOverrides);
+      refillQueue(filteredRefillOverrides, matchesPhotoFilter);
       queueIndex = queue.findIndex((p) => matchesPhotoFilter(p) && !displayedIds.has(p.id));
     }
     let next: PhotoItem | undefined;
@@ -596,17 +671,18 @@ export function createMockBackend(
     return shown;
   };
 
-  /** Mirror of backend `parse_album_slug`: trim, drop trailing slashes, take the
-   *  segment after the last `/album/` (else last `/`), cut query/hash, lowercase;
-   *  only ASCII letters/digits/`-` survive, anything else (incl. empty) is null. */
+  /** Mirror of backend `parse_album_slug`: Rust-trim (NOT JS trim: U+0085 is
+   *  trimmed, U+FEFF is not), drop trailing slashes, take the segment after the
+   *  last `/album/` (else last `/`), cut query/hash, Rust-trim + lowercase; only
+   *  ASCII letters/digits/`-` survive, anything else (incl. empty) is null. */
   const parseAlbumSlug = (input: string): string | null => {
-    const trimmed = input.trim().replace(/\/+$/, '');
+    const trimmed = rustTrim(input).replace(/\/+$/, '');
     if (!trimmed) return null;
     const afterAlbum = trimmed.lastIndexOf('/album/');
     const tail = afterAlbum >= 0
       ? trimmed.slice(afterAlbum + '/album/'.length)
       : trimmed.includes('/') ? trimmed.slice(trimmed.lastIndexOf('/') + 1) : trimmed;
-    const slug = tail.split(/[?#]/)[0].trim().toLowerCase();
+    const slug = rustTrim(tail.split(/[?#]/)[0]).toLowerCase();
     return slug && /^[a-z0-9-]+$/.test(slug) ? slug : null;
   };
 
@@ -677,6 +753,40 @@ export function createMockBackend(
   const firstPlayablePlaylistIndex = (playlist: Playlist): number =>
     playlist.items.findIndex((item) => playlistItemAllowed(playlist, item) && playlistItemPlayable(item));
 
+  /** Backend `show_photo` orientation gate for reusing the on-screen photo: with
+   *  mismatched-orientation skipping on, a current photo in the other orientation
+   *  does not match the display (unknown dimensions pass, like rotation's filter). */
+  const photoMatchesMonitorOrientation = (photo: PhotoItem | null, monitorId: string): boolean => {
+    if (!photo) return false;
+    if (!settings.skipMismatchedOrientation) return true;
+    if (photo.width === null || photo.height === null) return true;
+    const monitor = monitors.find((m) => m.monitorId === monitorId);
+    return !monitor || (photo.height > photo.width) === monitor.isPortrait;
+  };
+
+  /** Mirror backend `show_photo` (draw_new=false) for a display whose source is
+   *  already set: reuse a matching current photo, else draw one (which emits), and
+   *  on draw failure fall back to the previous photo (or an empty change). Always
+   *  emits `wallpaper://changed` + `wallpaper://loaded` like the apply paths do. */
+  const drawPhotoForMonitor = (monitorId: string): PhotoItem | null => {
+    const source = monitors.find((m) => m.monitorId === monitorId)?.activeSource ?? ({ kind: 'photo_api' } as WallpaperSource);
+    const current = currentByMonitor[monitorId] ?? null;
+    if (photoMatchesMonitorOrientation(current, monitorId)) {
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
+      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+      return current;
+    }
+    try {
+      const shown = rotate(monitorId, true);
+      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+      return shown;
+    } catch {
+      emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
+      emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
+      return current;
+    }
+  };
+
   /** Show playlist item `index` on a monitor. A photo item draws a fresh photo only when advancing. */
   const showPlaylistItem = (monitorId: string, playlist: Playlist, index: number, drawPhoto: boolean) => {
     const item = playlist.items[index];
@@ -695,10 +805,9 @@ export function createMockBackend(
     monitors = monitors.map((m) => (m.monitorId === monitorId
       ? { ...m, activeSource: source, activeWallpaperId: null } : m));
     if (drawPhoto) return rotate(monitorId, true);
-    const current = currentByMonitor[monitorId] ?? null;
-    emitEvent('wallpaper://changed', { monitorId, source, currentItem: current, transitionUsed: settings.transitionType });
-    emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
-    return current;
+    // Re-applying a photo item reuses the current photo only when it matches the
+    // display orientation; otherwise `show_photo` draws a new one (see helper).
+    return drawPhotoForMonitor(monitorId);
   };
 
   /**
@@ -864,25 +973,12 @@ export function createMockBackend(
       }
       return rotate(String(args.monitorId));
     },
-    photo_trigger_refill: () => {
-      isRefilling = true;
-      emitEvent('photo-queue://updated', photoStatus());
-      schedule(() => {
-        refillQueue();
-        isRefilling = false;
-        emitEvent('photo-queue://updated', photoStatus());
-      }, 600);
-      return null;
-    },
+    photo_trigger_refill: () => scheduleActiveFilterRefill(),
     photo_add_album: (args) => {
-      // Mirrors the backend's parse_album_slug: trailing slashes trimmed, slug taken after
-      // the last `/album/` (or last `/`), query/hash cut, lower-cased; then only ASCII
-      // letters, digits and `-` are accepted.
-      const raw = String(args.urlOrSlug ?? '').trim().replace(/\/+$/, '');
-      const afterAlbum = raw.lastIndexOf('/album/');
-      const tail = afterAlbum >= 0 ? raw.slice(afterAlbum + '/album/'.length) : raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
-      const slug = tail.split(/[?#]/)[0].trim().toLowerCase();
-      if (!slug || !/^[a-z0-9-]+$/.test(slug)) throw new Error('Invalid album URL or slug');
+      // Backend `parse_album_slug` (see helper): Rust trim set, trailing slashes
+      // dropped, slug after the last `/album/` (or last `/`), query/hash cut.
+      const slug = parseAlbumSlug(String(args.urlOrSlug ?? ''));
+      if (!slug) throw new Error('Invalid album URL or slug');
       const known = catalog.find((c) => c.slug === slug);
       // The backend proves the album exists (a sample photo for the slug) before saving.
       if (!known) throw new Error(`Album '${slug}' not found or has no public photos`);
@@ -1011,7 +1107,9 @@ export function createMockBackend(
       // reject it instead of silently mapping it to the 100 MB floor. Valid values
       // clamp to the 100 MB–10 GB contract range (`clamp_max_cache_bytes`).
       const bytes = args.maxBytes;
-      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || !Number.isInteger(bytes) || bytes < 0) {
+      // `>= 2^64` is unrepresentable as a Rust u64 (the largest double below it is
+      // at most u64::MAX), so serde rejects it before clamping ever applies.
+      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || !Number.isInteger(bytes) || bytes < 0 || bytes >= 2 ** 64) {
         throw new Error('photo_set_cache_limit: maxBytes must be a non-negative integer');
       }
       const clamped = Math.min(10 * 1024 * MB, Math.max(100 * MB, bytes));
@@ -1108,12 +1206,16 @@ export function createMockBackend(
       return wallpaperId;
     },
     steam_login_qr: () => {
+      // A newer sign-in supersedes any pending attempt (backend generation bump):
+      // reject the prior QR/credentials promise instead of orphaning it.
+      supersedePendingSteamLogins();
       const generation = ++steamLoginGeneration;
       // Promise first (its executor runs synchronously and registers the rejecter), so
       // an immediate scheduler still sees the pending sign-in when the QR step fires.
       // Like DepotDownloader, wait until the phone approves (never in the preview) or a
       // cancel/logout rejects the sign-in as cancelled.
       const promise = new Promise<string>((_resolve, reject) => { rejectQrLogin = reject; });
+      promise.catch(() => {}); // callers that discard the promise must not leak an unhandled rejection
       schedule(() => {
         if (generation === steamLoginGeneration && rejectQrLogin) {
           emitEvent('steam-auth://qr-matrix', { matrix: buildDemoQrMatrix() });
@@ -1122,16 +1224,33 @@ export function createMockBackend(
       return promise;
     },
     steam_login_credentials: (args) => {
-      if (!args.username || !args.password) throw new Error('Steam username and password are required');
+      // Backend order (`steam.rs`): `validate_password` first, then
+      // `validate_username` — an invalid attempt never supersedes a pending one.
+      const password = typeof args.password === 'string' ? args.password : '';
+      if (!password) throw new Error('Steam password must not be empty');
+      if (/[\r\n]/.test(password)) throw new Error('Steam password must not contain line breaks');
+      const username = rustTrim(typeof args.username === 'string' ? args.username : '');
+      const badUsernameChar = (char: string): boolean => {
+        const cp = char.codePointAt(0) ?? 0;
+        return cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp === 0x061c || cp === 0x180e
+          || (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x202a && cp <= 0x202e)
+          || (cp >= 0x2060 && cp <= 0x2064) || (cp >= 0x2066 && cp <= 0x206f) || cp === 0xfeff;
+      };
+      if (!username || username.startsWith('-')
+        || [...username].some((char) => isRustWhitespace(char) || badUsernameChar(char))) {
+        throw new Error('Invalid Steam account name');
+      }
+      supersedePendingSteamLogins();
       const generation = ++steamLoginGeneration;
       const promise = new Promise<string>((resolve, reject) => {
         finishSteamLogin = () => {
           cancelCredentialsLogin = null;
-          steamAccount = String(args.username);
+          steamAccount = username;
           resolve(steamAccount);
         };
         cancelCredentialsLogin = reject;
       });
+      promise.catch(() => {}); // callers that discard the promise must not leak an unhandled rejection
       schedule(
         () => {
           if (generation === steamLoginGeneration && cancelCredentialsLogin) {
@@ -1260,12 +1379,19 @@ export function createMockBackend(
           if (!p.items.some((item) => playlistItemAllowed(p, item))) droppedPlaylists.add(p.playlistId);
           return p.items.some((item) => playlistItemAllowed(p, item));
         });
+      const photoFallbackMonitorIds = monitors
+        .filter((m) => (m.activeWallpaperId === wallpaperId && m.activeSource.kind !== 'playlist')
+          || (m.activeSource.kind === 'playlist' && droppedPlaylists.has(m.activeSource.playlistId)))
+        .map((m) => m.monitorId);
       monitors = monitors.map((m) => {
         const direct = m.activeWallpaperId === wallpaperId && m.activeSource.kind !== 'playlist';
         const viaDropped = m.activeSource.kind === 'playlist' && droppedPlaylists.has(m.activeSource.playlistId);
         if (direct || viaDropped) playlistIndexByMonitor.delete(m.monitorId);
         return direct || viaDropped ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null } : m;
       });
+      // Backend `switch_monitors_off` applies the Photo API fallback for real
+      // (`apply_source` -> `show_photo`): draw + emit, not just a source rewrite.
+      for (const monitorId of photoFallbackMonitorIds) drawPhotoForMonitor(monitorId);
       // Advance surviving-playlist displays to their next playable item; if none is
       // playable left, fall back to Photos like the backend does.
       for (const monitorId of viaPlaylistMonitorIds) {
@@ -1280,6 +1406,7 @@ export function createMockBackend(
           playlistIndexByMonitor.delete(monitorId);
           monitors = monitors.map((m) => (m.monitorId === monitorId
             ? { ...m, activeSource: { kind: 'photo_api' } as WallpaperSource, activeWallpaperId: null } : m));
+          drawPhotoForMonitor(monitorId);
         }
       }
       return null;
@@ -1339,9 +1466,10 @@ export function createMockBackend(
         ? { ...m, activeSource: source, activeWallpaperId: null } : m);
       playlistIndexByMonitor.delete(monitorId);
       // Backend `show_photo`: with no photo currently assigned (e.g. restored after a
-      // Workshop/none apply cleared it), a photo_api apply draws one instead of
-      // leaving the display empty.
-      if (source.kind === 'photo_api' && !currentByMonitor[monitorId]) {
+      // Workshop/none apply cleared it), or with a current photo in the wrong
+      // orientation (skipping on), a photo_api apply draws a matching one instead
+      // of leaving the display empty / mismatched.
+      if (source.kind === 'photo_api' && !photoMatchesMonitorOrientation(currentByMonitor[monitorId] ?? null, monitorId)) {
         try {
           rotate(monitorId, true);
           emitEvent('wallpaper://loaded', { monitorId, wallpaperId: null });
@@ -1355,9 +1483,23 @@ export function createMockBackend(
     },
     wallpaper_set_lock_screen: () => null,
     monitor_update_property: (args) => {
+      // Backend `validate_property_update`: Rust-trimmed key of 1-128 chars, and a
+      // bounded scalar value only (string ≤4096 chars, finite number within f32
+      // range, or boolean) — validated before the wallpaper lookup, stored trimmed.
+      const key = rustTrim(typeof args.propKey === 'string' ? args.propKey : String(args.propKey ?? ''));
+      if (!key || [...key].length > 128) throw new Error('Property key must be 1-128 characters');
+      const value = args.propValue;
+      const valueOk = typeof value === 'boolean'
+        || (typeof value === 'string' && [...value].length <= 4096)
+        || (typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 3.4028234663852886e38);
+      if (!valueOk) {
+        throw new Error(typeof value === 'string'
+          ? 'Property value is too long'
+          : 'Property value must be a string, number or boolean');
+      }
       const w = findWallpaper(args.wallpaperId);
       wallpapers = wallpapers.map((x) =>
-        x === w ? { ...x, userProperties: { ...x.userProperties, [String(args.propKey)]: args.propValue as string | number | boolean } } : x
+        x === w ? { ...x, userProperties: { ...x.userProperties, [key]: value } } : x
       );
       return null;
     },
@@ -1367,11 +1509,17 @@ export function createMockBackend(
       return null;
     },
     wallpaper_save_preset: (args) => {
+      // Backend `db::save_preset`: Rust-trimmed name must be 1–128 chars, validated
+      // before the wallpaper lookup and stored trimmed.
+      const presetName = rustTrim(typeof args.presetName === 'string' ? args.presetName : '');
+      if (!presetName || [...presetName].length > 128) {
+        throw new Error('Preset name must be 1-128 characters');
+      }
       const w = findWallpaper(args.wallpaperId);
       const preset: WallpaperPreset = {
         presetId: `preset-${Date.now().toString(36)}-${presets.length}`,
         wallpaperId: w.wallpaperId,
-        name: String(args.presetName ?? 'Preset'),
+        name: presetName,
         properties: { ...w.userProperties },
         adjustments: { ...w.adjustments },
       };
@@ -1612,9 +1760,14 @@ export function createMockBackend(
     playlist_delete: (args) => {
       if (!playlists.some((p) => p.playlistId === args.playlistId)) throw new Error('Unknown playlist');
       playlists = playlists.filter((p) => p.playlistId !== args.playlistId);
-      // Displays that played it go back to photos.
+      // Displays that played it go back to photos — applied for real like the
+      // backend (`apply_source` -> `show_photo`): draw + emit, not just a rewrite.
+      const affectedMonitorIds = monitors
+        .filter((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId)
+        .map((m) => m.monitorId);
       monitors = monitors.map((m) => m.activeSource.kind === 'playlist' && m.activeSource.playlistId === args.playlistId
         ? { ...m, activeSource: { kind: 'photo_api' }, activeWallpaperId: null } : m);
+      for (const monitorId of affectedMonitorIds) drawPhotoForMonitor(monitorId);
       return null;
     },
     backup_export: (args) => {
@@ -1633,10 +1786,7 @@ export function createMockBackend(
         missingWorkshopIds: String(args.path).includes('complete') ? [] : ['3800000001', '3800000002'],
       };
     },
-    photo_retry_now: () => {
-      emitEvent('photo-queue://updated', photoStatus());
-      return null;
-    },
+    photo_retry_now: () => scheduleActiveFilterRefill(),
   };
 
   const handlePlugin = (cmd: string, args: Args): unknown => {

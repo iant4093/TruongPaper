@@ -23,7 +23,7 @@ vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => win }));
 const invokeMock = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
 
-import { WindowsCaptionButtons } from '../src/components/WindowControls';
+import { WindowControls, WindowsCaptionButtons, isWindowsPlatform } from '../src/components/WindowControls';
 
 afterEach(() => { cleanup(); vi.clearAllMocks(); win.max = false; resizeHandler = null; });
 
@@ -31,7 +31,10 @@ describe('WindowsCaptionButtons', () => {
   it('shows minimize, maximize and close in Windows order', async () => {
     await act(async () => { render(<WindowsCaptionButtons />); });
     const labels = screen.getAllByRole('button').map((b) => b.getAttribute('aria-label'));
-    expect(labels).toEqual(['Minimize window', 'Maximize window', 'Hide window']);
+    // No tray query answered (invoke unset here): the close button must not
+    // promise "Hide" when the click would actually quit, so its label is
+    // 'Close window' until tray_is_reopenable confirms hide-to-tray.
+    expect(labels).toEqual(['Minimize window', 'Maximize window', 'Close window']);
   });
 
   it('starts as Restore when the window is already maximized', async () => {
@@ -89,7 +92,9 @@ describe('WindowsCaptionButtons', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Maximize window' })); });
     expect(win.toggleMaximize).toHaveBeenCalledTimes(1);
     expect(await screen.findByRole('button', { name: 'Restore window' })).toBeTruthy();
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Hide window' })); });
+    // Reopenable confirmed: the label flips to 'Hide window' and the click hides.
+    await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Hide window' })); });
+    expect(invokeMock).toHaveBeenCalledWith('tray_is_reopenable');
     expect(win.hide).toHaveBeenCalledTimes(1);
     expect(win.close).not.toHaveBeenCalled();
   });
@@ -97,7 +102,8 @@ describe('WindowsCaptionButtons', () => {
   it('close quits for real when no reopenable tray exists', async () => {
     invokeMock.mockResolvedValue(false);
     await act(async () => { render(<WindowsCaptionButtons />); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Hide window' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close window' })); });
+    expect(invokeMock).toHaveBeenCalledWith('tray_is_reopenable');
     expect(win.close).toHaveBeenCalledTimes(1);
     expect(win.hide).not.toHaveBeenCalled();
   });
@@ -105,8 +111,48 @@ describe('WindowsCaptionButtons', () => {
   it('close fails closed (quits) when the reopenable query rejects', async () => {
     invokeMock.mockRejectedValue(new Error('ipc down'));
     await act(async () => { render(<WindowsCaptionButtons />); });
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Hide window' })); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close window' })); });
+    expect(invokeMock).toHaveBeenCalledWith('tray_is_reopenable');
     expect(win.close).toHaveBeenCalledTimes(1);
     expect(win.hide).not.toHaveBeenCalled();
+  });
+
+  it('the mac/linux traffic-light variant closes through the same reopenable gate', async () => {
+    // Platform stub: App picks WindowsCaptionButtons only on Windows
+    // (isWindowsPlatform reads navigator.platform); elsewhere the traffic
+    // lights (WindowControls) render. Pin both the predicate and the
+    // variant's close behaviour under a non-Windows platform.
+    const originalPlatform = navigator.platform;
+    const stubPlatform = (value: string) => {
+      Object.defineProperty(navigator, 'platform', { value, configurable: true });
+    };
+    try {
+      stubPlatform('Win32');
+      expect(isWindowsPlatform()).toBe(true);
+      for (const platform of ['MacIntel', 'Linux x86_64']) {
+        stubPlatform(platform);
+        expect(isWindowsPlatform(), platform).toBe(false);
+        cleanup();
+        invokeMock.mockReset();
+        invokeMock.mockResolvedValue(true);
+        await act(async () => { render(<WindowControls />); });
+        await act(async () => { fireEvent.click(await screen.findByRole('button', { name: 'Hide window' })); });
+        expect(invokeMock, platform).toHaveBeenCalledWith('tray_is_reopenable');
+        expect(win.hide, platform).toHaveBeenCalledTimes(platform === 'MacIntel' ? 1 : 2);
+        expect(win.close, platform).not.toHaveBeenCalled();
+      }
+      // And non-reopenable on the variant quits for real, like Windows.
+      stubPlatform('MacIntel');
+      cleanup();
+      invokeMock.mockReset();
+      invokeMock.mockResolvedValue(false);
+      await act(async () => { render(<WindowControls />); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Close window' })); });
+      expect(invokeMock).toHaveBeenCalledWith('tray_is_reopenable');
+      expect(win.close).toHaveBeenCalledTimes(1);
+    } finally {
+      stubPlatform(originalPlatform);
+      cleanup();
+    }
   });
 });

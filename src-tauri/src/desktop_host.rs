@@ -1351,13 +1351,29 @@ mod platform {
     /// enough before destroying or reparenting a handle: a destroyed surface window's
     /// handle can be recycled by an unrelated window (another app's, or a later window
     /// of ours), and acting on the recycled handle would destroy/reparent a foreign
-    /// window. The owning pid separates our surfaces from recycled handles.
+    /// window. The owning pid plus the surface class name (`GetClassNameW` must match
+    /// the class surfaces are created with) separate our surfaces from recycled
+    /// handles: a same-process foreign window (another window of ours reusing the
+    /// handle) has a different class, and another process's window fails the pid.
     fn window_is_ours(hwnd: HWND) -> bool {
-        // SAFETY: read-only handle query; any handle value is accepted.
+        if hwnd.0.is_null() {
+            return false;
+        }
+        // SAFETY: read-only handle queries; any handle value is accepted.
         unsafe {
             let mut pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            pid != 0 && pid == GetCurrentProcessId()
+            if pid == 0 || pid != GetCurrentProcessId() {
+                return false;
+            }
+            let mut class_buf = [0u16; 64];
+            let len = GetClassNameW(hwnd, &mut class_buf);
+            if len <= 0 {
+                return false;
+            }
+            let len = (len as usize).min(class_buf.len());
+            let expected: Vec<u16> = "TruongPaperWallpaperSurface".encode_utf16().collect();
+            &class_buf[..len] == expected.as_slice()
         }
     }
 
@@ -1475,12 +1491,24 @@ mod platform {
         /// back (its desktop layer went away): every window must be created again.
         pub fn take_rebuild_required(&mut self) -> bool {
             let restarted = std::mem::take(&mut self.explorer_restarted);
+            // The pid+class gate first: a recycled foreign HWND is still a live
+            // window for raw `IsWindow`, so without the gate it would read as
+            // present and only be reparented/destroyed by later repairs. A
+            // foreign handle must force the full rebuild (whose recreation drops
+            // the entry without touching the foreign window).
+            let foreign = self
+                .hwnds
+                .iter()
+                .any(|(_, hwnd, _, _)| !window_is_ours(*hwnd));
+            if foreign {
+                self.lost_found = true;
+            }
             // SAFETY: read-only checks of window handles.
             let lost = self.hwnds.iter().any(|(_, hwnd, _, _)| unsafe {
                 !IsWindow(Some(*hwnd)).as_bool()
                     || GetParent(*hwnd).is_ok_and(|p| !IsWindow(Some(p)).as_bool())
             });
-            restarted || lost
+            restarted || lost || foreign
         }
 
         /// Whether the handles cached at creation no longer name live windows (Explorer
@@ -2630,6 +2658,17 @@ impl SceneState {
         }
         self.runtime.add_diagnostics(self.renderer.diagnostics());
         self.diag.load_warnings = warnings;
+        // The reload may have changed sound layers (visibility/volume bound to
+        // the changed properties, or script writes): rebuild the sound plans on
+        // the same path as the first-volume build, instead of leaving the old
+        // plans playing. Pause state is applied before the new plans start.
+        if self.sound_owner {
+            if let (Some(sounds), Some(volume)) = (&mut self.sounds, self.sound_volume) {
+                sounds.set_paused(self.paused);
+                let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
+                sounds.play_plans(plans);
+            }
+        }
         false
     }
 
@@ -2681,6 +2720,13 @@ impl SceneState {
         } else if let Some(mut sounds) = self.sounds.take() {
             sounds.stop_all();
         }
+        if !owner {
+            // Ownership loss clears the construction-failure latch: the next
+            // ownership gain retries player construction instead of staying
+            // silent for the rest of the scene's life (recoverable device
+            // failures — output unplugged/replugged — must not latch forever).
+            self.sound_unavailable = false;
+        }
         self.sound_volume = None;
         self.video_settings = None;
     }
@@ -2700,9 +2746,11 @@ impl SceneState {
             self.sound_volume = Some(volume);
             if let Some(sounds) = &mut self.sounds {
                 if first {
+                    // Pause before the first play: playing first and pausing
+                    // after let a paused scene blip audibly until `set_paused`.
+                    sounds.set_paused(self.paused);
                     let plans = self.runtime.sound_plans(&self.vfs, volume, &mut self.rng);
                     sounds.play_plans(plans);
-                    sounds.set_paused(self.paused);
                 } else {
                     sounds.set_master_volume(volume);
                 }
@@ -2916,6 +2964,7 @@ impl MonitorRenderer {
         let Content::Scene(scene) = &mut self.content else {
             return None;
         };
+        let current = scene.diagnostics();
         let first = match scene.diag.stage {
             0 => {
                 scene.diag.stage = 1;
@@ -2925,9 +2974,22 @@ impl MonitorRenderer {
                 scene.diag.stage = 2;
                 false
             }
-            _ => return None,
+            1 => return None,
+            // Post-settle: a later property reload (`flush_pending_reload`)
+            // replaces the load warnings, and new runtime diagnostics can
+            // appear — emit when something new showed up instead of stranding
+            // the reload warnings (`take_diagnostics` returning `None` forever
+            // after stage 2 kept them from ever reaching the UI).
+            _ => {
+                let messages = diagnostics_to_emit(&current, &scene.diag.last_sent)?;
+                scene.diag.last_sent = messages.clone();
+                return Some(WallpaperDiagnosticsPayload {
+                    monitor_id: self.monitor_id.clone(),
+                    wallpaper_id: scene.wallpaper_id.clone(),
+                    messages,
+                });
+            }
         };
-        let current = scene.diagnostics();
         // Every new load replaces the UI's list (an empty list clears the previous scene's
         // messages); the settle snapshot only adds when something new showed up.
         let messages = if first {
@@ -4029,11 +4091,15 @@ fn run_renderer(
     let mut cursor = CursorPoller::new();
     let Some(worker) = PhotoWorker::spawn(Arc::clone(host)) else {
         tracing::error!("could not start the photo decode worker");
+        // Poll explicitly before clearing: dropping the surfaces first would
+        // run `_poll_on_drop` only afterwards, with the surfaces already dead.
+        let _ = gpu.device.poll(wgpu::Maintain::Wait);
         monitors.clear();
         return RunEnd::SetupFailed;
     };
     let Some(scene_worker) = SceneLoadWorker::spawn(Arc::clone(host)) else {
         tracing::error!("could not start the scene load worker");
+        let _ = gpu.device.poll(wgpu::Maintain::Wait);
         monitors.clear();
         return RunEnd::SetupFailed;
     };
@@ -4107,8 +4173,17 @@ fn run_renderer(
                 // A partial retry keeps the displays that came up only on platforms
                 // whose windows can actually survive (`KEEPS_UNCHANGED_WINDOWS`):
                 // elsewhere keeping their renderers would point their surfaces at
-                // windows the recreation just tore down.
-                let keep = if partial_retry && platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS {
+                // windows the recreation just tore down. The keep must also not
+                // bypass the added/removed full rebuild when the present mode
+                // class changes with the display count (single-display `Fifo` vs
+                // multi-display `Mailbox`/`Immediate`): a kept surface would keep
+                // the old mode. Keep only when the target count stays in the same
+                // single/multi class as the surfaces already up.
+                let present_mode_class_unchanged = (surface_geoms.len() > 1) == (next.len() > 1);
+                let keep = if partial_retry
+                    && present_mode_class_unchanged
+                    && platform::DesktopSurfaces::KEEPS_UNCHANGED_WINDOWS
+                {
                     diff.unchanged.clone()
                 } else {
                     windows_to_keep(
@@ -4267,6 +4342,11 @@ fn run_renderer(
                 geoms = next;
                 geoms_at = Instant::now();
                 if target_changed {
+                    // A target-only change (a display that never came up vanished,
+                    // or appeared displays the surface subset already reflected)
+                    // is still a platform event: without it the idle-pass skip
+                    // below can step over the new target set entirely.
+                    platform_event = true;
                     for id in &target_restore_ids {
                         crate::scheduler::note_monitor_disconnected(id);
                     }
@@ -4281,6 +4361,13 @@ fn run_renderer(
                     // Surfaces cover the target set: no partial retry pending.
                     partial_retry_at = None;
                     partial_retry_delay = PARTIAL_RETRY_INITIAL;
+                } else if partial_retry_at.is_some() {
+                    // Empty target with a partial retry pending: the due time
+                    // that triggered this query stays in the past, so leaving
+                    // it re-queries on every pass. Respect the backoff instead:
+                    // push the next retry out and advance the delay.
+                    partial_retry_at = Some(Instant::now() + partial_retry_delay);
+                    partial_retry_delay = next_partial_retry_delay(partial_retry_delay);
                 }
                 refresh_hz = platform::DesktopSurfaces::primary_refresh_hz(app, &geoms);
             }

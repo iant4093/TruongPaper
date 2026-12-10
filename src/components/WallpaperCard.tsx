@@ -1,6 +1,39 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { AudioLines, Check, Info, Star } from 'lucide-react';
 import { Thumb } from './ui';
+
+/**
+ * Workshop-download retries in flight, keyed by workshop id — one shared
+ * registry for every surface that renders a retry (the Library download
+ * cards and the Workshop view's Downloads list), held as an external store
+ * (immutable snapshots swapped on every write, subscribers notified) so a
+ * view remounting mid-retry (tab switch) reflects the still-running retry
+ * instead of snapshotting a local set at mount and stranding its
+ * "Retrying…" mark (or re-enabling its button) after the retry settles.
+ */
+let retryingDownloadsSnapshot: ReadonlySet<string> = new Set();
+const retryingDownloadsListeners = new Set<() => void>();
+const notifyRetryingDownloads = () => { retryingDownloadsListeners.forEach((l) => l()); };
+export const subscribeRetryingDownloads = (listener: () => void): (() => void) => {
+  retryingDownloadsListeners.add(listener);
+  return () => { retryingDownloadsListeners.delete(listener); };
+};
+export const getRetryingDownloadsSnapshot = (): ReadonlySet<string> => retryingDownloadsSnapshot;
+export const useRetryingDownloads = (): ReadonlySet<string> =>
+  useSyncExternalStore(subscribeRetryingDownloads, getRetryingDownloadsSnapshot, getRetryingDownloadsSnapshot);
+export const isDownloadRetrying = (workshopId: string): boolean => retryingDownloadsSnapshot.has(workshopId);
+export const markDownloadRetrying = (workshopId: string): void => {
+  if (retryingDownloadsSnapshot.has(workshopId)) return;
+  retryingDownloadsSnapshot = new Set(retryingDownloadsSnapshot).add(workshopId);
+  notifyRetryingDownloads();
+};
+export const clearDownloadRetrying = (workshopId: string): void => {
+  if (!retryingDownloadsSnapshot.has(workshopId)) return;
+  const next = new Set(retryingDownloadsSnapshot);
+  next.delete(workshopId);
+  retryingDownloadsSnapshot = next;
+  notifyRetryingDownloads();
+};
 
 export interface WallpaperCardProps {
   /** Passed back to every handler, so parents can use one stable callback for all cards. */
@@ -33,6 +66,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     {badge && <span className="wallpaper-badge">{badge}</span>}
   </>;
   const tileRef = useRef<HTMLDivElement>(null);
+  const applyRef = useRef<HTMLButtonElement>(null);
   const applyHadFocusRef = useRef(false);
   const wasApplyDisabledRef = useRef(false);
   // Disabling Apply (applying, or becoming the current wallpaper) drops focus
@@ -42,7 +76,17 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
     const applyDisabled = !canApply || !!active || !!applying;
     const wasDisabled = wasApplyDisabledRef.current;
     wasApplyDisabledRef.current = applyDisabled;
-    if (wasDisabled && !applying && applyHadFocusRef.current && document.activeElement === document.body) {
+    if (!applyHadFocusRef.current) return;
+    const activeEl = document.activeElement;
+    // Focus that is on a real control now (anything that is neither lost to
+    // <body> nor still on this Apply button) ends recovery rights in EVERY
+    // branch: a stale had-focus must not later reclaim focus the user has
+    // deliberately put elsewhere just because it happens to hit <body> first.
+    if (activeEl !== document.body && activeEl !== applyRef.current) {
+      applyHadFocusRef.current = false;
+      return;
+    }
+    if (wasDisabled && !applying && activeEl === document.body) {
       applyHadFocusRef.current = false;
       tileRef.current?.focus();
     }
@@ -56,7 +100,16 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
           aria-disabled={!canApply || active || !!applying} aria-keyshortcuts="Enter Space"
           aria-label={`${title}${badge ? `, ${badge}` : ''}${active ? ', current wallpaper' : ''}`}
           onKeyDown={(event) => {
-            if ((event.key === 'Enter' || event.key === ' ') && canApply && !active && !applying) { event.preventDefault(); onApply(id); }
+            const isSpace = event.key === ' ';
+            const isEnter = event.key === 'Enter';
+            if (!isSpace && !isEnter) return;
+            // Space on the tile never scrolls the page, even while disabled
+            // (a disabled tile's Space is then simply a no-op).
+            if (isSpace) event.preventDefault();
+            // Modified activations (Ctrl/Cmd/Alt+Enter/Space) are the user's
+            // other commands, not this tile's apply.
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
+            if (canApply && !active && !applying) onApply(id);
           }}>
           {thumb}{chips}
         </div>
@@ -72,7 +125,7 @@ const WallpaperCardBase: React.FC<WallpaperCardProps> = ({
         <div className="wallpaper-title" title={title}>{title}</div>
         <div className="wallpaper-meta">{kind}{audioReactive && <AudioLines size={12} aria-label="Reacts to sound" />}</div>
         <div className="wallpaper-actions">
-          <button type="button" className="button wallpaper-apply" disabled={!canApply || active || applying}
+          <button ref={applyRef} type="button" className="button wallpaper-apply" disabled={!canApply || active || applying}
             aria-label={`${active ? 'Currently using' : applying ? 'Applying' : 'Set as wallpaper:'} ${title}`}
             onFocus={() => { applyHadFocusRef.current = true; }}
             onBlur={(event) => {

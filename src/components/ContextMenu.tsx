@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { ClipboardPaste, Copy, Pause, Play, Scissors, Settings, SkipForward, TextSelect } from 'lucide-react';
 import { useAppStore } from '../store/useAppStore';
 import { toast } from '../store/feedback';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 
 export interface ContextMenuItem {
   label: string;
@@ -142,10 +143,14 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     const onPointer = (event: PointerEvent) => {
       if (!listRef.current?.contains(event.target as Node)) close();
     };
-    // Escape/Tab are handled at window capture, before any modal's document-capture
-    // handler can stop the event and strand this menu open behind it.
+    // Escape is layer-ordered via the shared escape stack (modals, dropdowns,
+    // color pickers): this menu closes on Escape only while it is the top
+    // layer, whatever the capture registration order is. Tab still always
+    // closes+restores (focus is leaving the menu either way).
+    const layer = pushEscapeLayer();
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        if (!isTopEscapeLayer(layer)) return;
         event.preventDefault();
         event.stopPropagation();
         // One Escape closes only the top layer: same-node capture listeners
@@ -163,6 +168,7 @@ export const ContextMenu: React.FC<{ onOpenSettings: () => void }> = ({ onOpenSe
     window.addEventListener('resize', close);
     document.addEventListener('scroll', close, true);
     return () => {
+      popEscapeLayer(layer);
       window.removeEventListener('pointerdown', onPointer, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', close);

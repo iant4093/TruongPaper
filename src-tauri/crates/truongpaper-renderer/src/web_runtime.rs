@@ -48,18 +48,43 @@ pub fn is_reserved_video_host_path(request_path: &str) -> bool {
         // `name.html:stream`): the base file is what would be served.
         .map(|s| s.split(':').next().unwrap_or(s).to_string())
         .collect();
-    // Unicode case-fold, not ASCII-only: characters whose Unicode lowercase is
-    // not their case-insensitive match must be folded explicitly — `ſ` (long s)
-    // to `s`, dotless `ı` (U+0131, its own lowercase) to `i`, and the Kelvin
-    // sign (U+212A) to `k` — the way case-insensitive filesystems/protocol
-    // handlers compare, so a differently-spelled reserved name cannot slip past.
-    let fold = |s: &str| {
-        s.to_lowercase()
-            .replace('ſ', "s")
-            .replace('ı', "i")
-            .replace('\u{212A}', "k")
+    // Unicode case-fold, not ASCII-only, mirroring the VFS `fold_case`:
+    // characters whose Unicode lowercase is not their case-insensitive match
+    // must be folded explicitly — `ſ` (long s) to `s`, dotless `ı` (U+0131,
+    // its own lowercase) to `i`, dotted `İ` (U+0130, whose lowercase is
+    // `i` + combining dot and would never equal plain `i`) to `i`, and the
+    // Kelvin sign (U+212A) to `k` — the way case-insensitive
+    // filesystems/protocol handlers compare, so a differently-spelled
+    // reserved name cannot slip past.
+    let fold = |s: &str| -> String {
+        s.chars()
+            .flat_map(|c| match c {
+                'ſ' => 's'.to_lowercase().collect::<Vec<_>>(),
+                '\u{0131}' => 'i'.to_lowercase().collect::<Vec<_>>(),
+                '\u{0130}' => 'i'.to_lowercase().collect::<Vec<_>>(),
+                '\u{212A}' => 'k'.to_lowercase().collect::<Vec<_>>(),
+                _ => c.to_lowercase().collect::<Vec<_>>(),
+            })
+            .collect()
     };
-    segments.len() == 1 && fold(&segments[0]) == fold(VIDEO_HOST_PAGE)
+    if segments.len() != 1 {
+        return false;
+    }
+    let folded = fold(&segments[0]);
+    if folded == fold(VIDEO_HOST_PAGE) {
+        return true;
+    }
+    // 8.3 aliases of the reserved page (`__VIDE~<digits>.HT…`, any digit run —
+    // Windows generates ~2, ~3, … alongside ~1): the VFS resolves these to
+    // the builtin too, so the protocol predicate must claim them as well.
+    let Some(rest) = folded.strip_prefix("__vide~") else {
+        return false;
+    };
+    let Some(dot) = rest.find('.') else {
+        return false;
+    };
+    let (digits, ext) = rest.split_at(dot);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && ext[1..].starts_with("ht")
 }
 
 /// Percent-decodes `%XX` sequences (invalid sequences stay literal); the result

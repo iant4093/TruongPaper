@@ -172,13 +172,15 @@ impl AccentEntry {
     }
 }
 
-/// Total budget for every `WM_SETTINGCHANGE` broadcast in one
-/// `set_accent_color` call (the apply broadcast *and* the rollback
-/// re-broadcast share it). `SendMessageTimeoutW`'s timeout is per receiving
+/// Total budget for one `WM_SETTINGCHANGE` broadcast in a
+/// `set_accent_color` call (the apply broadcast; a rollback re-broadcast
+/// gets a fresh window of the same size — reusing the apply deadline there
+/// would usually already be exhausted, silently skipping the reload of the
+/// restored accent). `SendMessageTimeoutW`'s timeout is per receiving
 /// window, so a fixed 500 ms per broadcast stacked without bound across all
-/// top-level windows — and again on rollback. Passing each broadcast only the
-/// time remaining in this shared budget caps the total caller-visible wait at
-/// ~1 s instead of 500 ms × windows × broadcasts.
+/// top-level windows. Passing each window only the time remaining in this
+/// shared budget caps the caller-visible wait at ~1 s per broadcast instead
+/// of 500 ms × windows.
 const BROADCAST_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 /// Per-broadcast timeout ceiling (a single recipient never waits longer).
 const BROADCAST_PER_CALL_CAP_MS: u32 = 500;
@@ -216,11 +218,15 @@ fn send_setting_change(hwnd: HWND, timeout_ms: u32) -> Result<(), String> {
 /// Broadcasts `WM_SETTINGCHANGE("ImmersiveColorSet")` within `deadline`.
 ///
 /// `SendMessageTimeoutW`'s timeout applies per receiving window, so a single
-/// `HWND_BROADCAST` call can stack `timeout × windows` — and again on
-/// rollback. Instead, enumerate the top-level windows and send per window,
-/// recomputing the remaining budget before *each* window: the total is
-/// capped by the shared deadline (≈1s, rollback re-broadcast included),
-/// never by a fixed per-window timeout times the window count.
+/// `HWND_BROADCAST` call can stack `timeout × windows`. Instead, enumerate
+/// the top-level windows and send per window, recomputing the remaining
+/// budget before *each* window: the total is capped by the shared deadline
+/// (≈1s), never by a fixed per-window timeout times the window count.
+/// Partial success counts as success: once any window has accepted, budget
+/// exhaustion (or later per-window failures) is reported as success with
+/// the accepted count logged — every live window reads the same registry
+/// values, so a broadcast some windows accepted has applied the change,
+/// and failing here would roll back a successfully applied accent.
 fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> {
     fn remaining_ms(deadline: std::time::Instant) -> Result<u32, String> {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -250,16 +256,28 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
         return send_setting_change(HWND_BROADCAST, remaining_ms(deadline)?);
     }
 
+    let total = ctx.windows.len();
     let mut first_error: Option<String> = None;
-    let mut delivered = false;
+    let mut accepted = 0usize;
     for hwnd in ctx.windows {
         // Recompute the remaining shared budget per window.
         let timeout_ms = match remaining_ms(deadline) {
             Ok(ms) => ms,
-            Err(err) => return Err(err),
+            Err(err) => {
+                if accepted > 0 {
+                    // Partial success counts as success (see doc comment):
+                    // windows that already accepted have the new values.
+                    tracing::warn!(
+                        "accent broadcast: budget exhausted after {accepted}/{total} \
+                         windows accepted; treating partial delivery as success"
+                    );
+                    return Ok(());
+                }
+                return Err(err);
+            }
         };
         match send_setting_change(hwnd, timeout_ms) {
-            Ok(()) => delivered = true,
+            Ok(()) => accepted += 1,
             Err(err) => {
                 tracing::debug!("accent broadcast: {err}");
                 if first_error.is_none() {
@@ -268,7 +286,13 @@ fn broadcast_setting_change(deadline: std::time::Instant) -> Result<(), String> 
             }
         }
     }
-    if delivered {
+    if accepted > 0 {
+        if accepted < total {
+            tracing::warn!(
+                "accent broadcast: {accepted}/{total} windows accepted; \
+                 treating partial delivery as success"
+            );
+        }
         Ok(())
     } else {
         Err(first_error.unwrap_or_else(|| "no window accepted WM_SETTINGCHANGE".to_string()))
@@ -337,8 +361,10 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
             "could not snapshot a current accent value; refusing to overwrite it".to_string(),
         );
     }
-    // One shared deadline for the apply broadcast and any rollback
-    // re-broadcast (see BROADCAST_BUDGET).
+    // One shared deadline across every window of the apply broadcast (see
+    // BROADCAST_BUDGET). A rollback re-broadcast gets a fresh budget window
+    // below: the apply attempt may already have exhausted this deadline, and
+    // reusing it would skip reloading the restored accent.
     let broadcast_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
     let attempt = || -> Result<(), String> {
         for entry in &entries {
@@ -351,10 +377,12 @@ pub fn set_accent_color(rgb: [u8; 3]) -> Result<(), String> {
             entry.rollback(prev);
         }
         // Rollback changed the values back: tell Explorer/apps to reload the
-        // restored accent (best-effort; the original error is returned, and
-        // the re-broadcast shares the same deadline — by now it may simply
-        // report the budget exhausted, which is logged, not fatal).
-        if let Err(rb_err) = broadcast_setting_change(broadcast_deadline) {
+        // restored accent (best-effort; the original error is returned). The
+        // re-broadcast gets a fresh budget window: the apply deadline may
+        // already be exhausted (often why the attempt failed), and reusing
+        // it would silently skip the reload.
+        let rollback_deadline = std::time::Instant::now() + BROADCAST_BUDGET;
+        if let Err(rb_err) = broadcast_setting_change(rollback_deadline) {
             tracing::warn!("accent rollback rebroadcast failed: {rb_err}");
         }
         return Err(err);

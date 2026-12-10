@@ -70,6 +70,15 @@ pub struct SteamSession {
     /// never cleared: a sign-in completing during the drain must not clear the session
     /// shutdown flag and reopen registrations (`reset_shutdown` checks this).
     exit_drain: std::sync::atomic::AtomicBool,
+    /// Count of live quiesce guards (`quiesce_downloads` callers hold one across the
+    /// account-token forget/verify that follows the drain): while non-zero, no new
+    /// download/bootstrap registration is admitted — `track_download`,
+    /// `reserve_task_slot`/`register_reserved` and `spawn_bootstrap_task` refuse — so
+    /// a late-registering download cannot spawn a sidecar that rewrites the account
+    /// store after the forget was verified. A refcount (not a bool) so nested
+    /// quiesces (logout's verify retry) keep the gate closed until the outermost
+    /// guard drops.
+    quiesce_gate: AtomicU64,
     /// Serializes the legacy account migration's write with sign-in/sign-out account
     /// writes (which hold `login_gate`): the migration's generation recheck and file
     /// write happen under this lock, so a fresher login's write can never land between
@@ -168,11 +177,34 @@ impl Drop for DownloadGuard<'_> {
     }
 }
 
+/// One live `quiesce_downloads` registration gate (see `SteamSession::quiesce_gate`):
+/// created by `quiesce_downloads`, held by the caller across the token forget/verify
+/// that follows, dropped (reopening registrations) when that sequence finishes.
+struct QuiesceGuard<'a>(&'a SteamSession);
+
+impl Drop for QuiesceGuard<'_> {
+    fn drop(&mut self) {
+        self.0.quiesce_gate.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl SteamSession {
+    /// Whether new download/sidecar/bootstrap registrations are gated by a live
+    /// quiesce (account token being forgotten/verified).
+    fn registrations_quiesced(&self) -> bool {
+        self.quiesce_gate.load(Ordering::SeqCst) > 0
+    }
+
     fn track_download(&self, id: &str) -> Result<DownloadGuard<'_>, String> {
         let cancel = Arc::new(Notify::new());
         {
             let mut downloads = self.downloads.lock();
+            if self.registrations_quiesced() {
+                return Err(
+                    "Downloads are paused while the Steam account changes; please try again in a moment"
+                        .into(),
+                );
+            }
             if downloads.contains_key(id) {
                 return Err("This wallpaper is already downloading.".into());
             }
@@ -217,7 +249,7 @@ impl SteamSession {
     ) -> Option<u64> {
         let id = {
             let mut tasks = self.tasks.lock();
-            if self.is_shutting_down() {
+            if self.is_shutting_down() || self.registrations_quiesced() {
                 drop(tasks);
                 handle.abort();
                 return None;
@@ -240,7 +272,7 @@ impl SteamSession {
     /// past a drain that already returned nor be missed by it.
     fn reserve_task_slot(&self) -> Option<u64> {
         let tasks = self.tasks.lock();
-        if self.is_shutting_down() {
+        if self.is_shutting_down() || self.registrations_quiesced() {
             return None;
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -263,13 +295,37 @@ impl SteamSession {
         handle: tokio::task::JoinHandle<Result<(), String>>,
         two_fa: Option<mpsc::Sender<String>>,
     ) -> Option<()> {
+        // RAII reservation release: if this future is aborted while awaiting the
+        // refused task's teardown below, the explicit release at the end of that
+        // path would never run and the reservation would leak (every later drain
+        // would wait out its deadline on a phantom reservation). The guard releases
+        // on drop (including unwind/abort) unless admission already consumed the
+        // reservation.
+        struct ReservationGuard<'a> {
+            session: &'a SteamSession,
+            id: u64,
+            armed: bool,
+        }
+        impl Drop for ReservationGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.session.release_task_reservation(self.id);
+                }
+            }
+        }
+        let mut reservation = ReservationGuard {
+            session: self,
+            id,
+            armed: true,
+        };
         let mut handle = Some(handle);
         let admitted = {
             let mut tasks = self.tasks.lock();
-            if self.is_shutting_down() {
+            if self.is_shutting_down() || self.registrations_quiesced() {
                 false
             } else {
                 self.reserved_tasks.lock().remove(&id);
+                reservation.armed = false;
                 tasks.insert(id, handle.take().expect("handle present before insert"));
                 true
             }
@@ -279,7 +335,8 @@ impl SteamSession {
                 handle.abort();
                 let _ = handle.await;
             }
-            self.release_task_reservation(id);
+            // Released by the guard on return (after the teardown await above), or
+            // on drop if this future is aborted during that await.
             return None;
         }
         if let Some(two_fa) = two_fa {
@@ -341,35 +398,59 @@ impl SteamSession {
     /// non-login sidecar tasks are aborted and awaited directly. Used by sign-out
     /// before the saved login token is wiped and verified, so no still-running
     /// download sidecar can rewrite the account store after the verify.
-    async fn quiesce_downloads(&self) {
-        {
-            let downloads = self.downloads.lock();
-            for cancel in downloads.values() {
-                cancel.notify_one();
-            }
-        }
-        let login_ids: HashSet<u64> = self.logins.lock().clone();
-        let handles: Vec<_> = {
-            let mut tasks = self.tasks.lock();
-            let ids: Vec<u64> = tasks
-                .keys()
-                .filter(|id| !login_ids.contains(*id))
-                .copied()
-                .collect();
-            ids.into_iter().filter_map(|id| tasks.remove(&id)).collect()
-        };
-        for handle in &handles {
-            handle.abort();
-        }
-        for handle in handles {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
-        }
+    async fn quiesce_downloads(&self) -> QuiesceGuard<'_> {
+        // Gate new registrations first (refcounted, see `quiesce_gate`): downloads
+        // registering after this point are refused rather than needing to be caught
+        // by the drain below, and the returned guard keeps the gate closed across
+        // the caller's token forget/verify.
+        self.quiesce_gate.fetch_add(1, Ordering::SeqCst);
+        let guard = QuiesceGuard(self);
         // Guest downloads (no registered sidecar task) stop at their next poll; the
-        // guest branch drains for up to 35s, so bound the registry wait the same way.
+        // guest branch drains for up to 35s, so bound the whole drain the same way.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(35);
-        while !self.downloads.lock().is_empty() && std::time::Instant::now() < deadline {
+        loop {
+            // Re-notify every pass: a download that registered before the gate closed
+            // but after an earlier snapshot must still be cancelled, not run free.
+            {
+                let downloads = self.downloads.lock();
+                for cancel in downloads.values() {
+                    cancel.notify_one();
+                }
+            }
+            let login_ids: HashSet<u64> = self.logins.lock().clone();
+            let handles: Vec<_> = {
+                let mut tasks = self.tasks.lock();
+                let ids: Vec<u64> = tasks
+                    .keys()
+                    .filter(|id| !login_ids.contains(*id))
+                    .copied()
+                    .collect();
+                ids.into_iter().filter_map(|id| tasks.remove(&id)).collect()
+            };
+            for handle in &handles {
+                handle.abort();
+            }
+            for handle in handles {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+            }
+            let downloads_empty = self.downloads.lock().is_empty();
+            let tasks_drained = {
+                let tasks = self.tasks.lock();
+                tasks.keys().all(|id| login_ids.contains(id))
+            };
+            let reservations_drained = self.reserved_tasks.lock().is_empty();
+            if downloads_empty && tasks_drained && reservations_drained {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    "steam quiesce: downloads/tasks still registered after the bound; proceeding anyway"
+                );
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        guard
     }
 
     /// Whether new sidecar/bootstrap work is refused: the session ended
@@ -397,10 +478,40 @@ impl SteamSession {
     /// clearing the session flag here would make that check pass mid-drain. (Real app
     /// shutdown never signs in again afterwards.)
     fn reset_shutdown(&self) {
-        if self.updater_shutdown.load(Ordering::SeqCst) || self.exit_drain.load(Ordering::SeqCst) {
-            return;
+        // CAS loop, not check-then-store: a drain (`abort_all*`) stores
+        // `exit_drain = true` then `session_shutdown = true` (SeqCst). A bare
+        // check-then-store could read both flags clear, then have its
+        // `store(false)` land *after* the drain's `store(true)`, reopening
+        // registrations mid-drain. The CAS makes the clear atomic against the
+        // drain's store, and the post-CAS recheck restores `true` if a drain
+        // began during the CAS (its exit store precedes its session store in
+        // SeqCst order, so the recheck observes it whenever the CAS landed after
+        // the drain's session store; if the CAS landed first, the drain's own
+        // store overwrites ours).
+        loop {
+            if self.updater_shutdown.load(Ordering::SeqCst)
+                || self.exit_drain.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            match self.session_shutdown.compare_exchange(
+                true,
+                false,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => {
+                    if self.updater_shutdown.load(Ordering::SeqCst)
+                        || self.exit_drain.load(Ordering::SeqCst)
+                    {
+                        self.session_shutdown.store(true, Ordering::SeqCst);
+                    }
+                    return;
+                }
+                Err(false) => return,
+                Err(true) => continue,
+            }
         }
-        self.session_shutdown.store(false, Ordering::SeqCst);
     }
 
     /// Stops every running sign-in and waits (bounded) for the sidecars to actually die, so an
@@ -453,7 +564,7 @@ impl SteamSession {
     /// under, so a bootstrap cannot slip in after the drain snapshot.
     fn spawn_bootstrap_task(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
         let mut tasks = self.bootstrap_tasks.lock();
-        if self.is_shutting_down() {
+        if self.is_shutting_down() || self.registrations_quiesced() {
             tracing::debug!("core assets bootstrap skipped: session is shutting down");
             return;
         }
@@ -639,14 +750,22 @@ async fn run_sidecar(
     // sidecar child while a drain that had already snapshotted (and returned) could
     // not see it. Re-check right before the spawn too: callers checked before their
     // own awaits, and shutdown may have begun while waiting on the gate above.
+    let refused = |session: &SteamSession| {
+        if session.registrations_quiesced() {
+            "Downloads are paused while the Steam account changes; please try again in a moment"
+                .to_string()
+        } else {
+            "Steam session is shutting down".into()
+        }
+    };
     let Some(id) = session.reserve_task_slot() else {
         drop(_login_gate);
-        return Err("Steam session is shutting down".into());
+        return Err(refused(session));
     };
     if session.is_shutting_down() {
         session.release_task_reservation(id);
         drop(_login_gate);
-        return Err("Steam session is shutting down".into());
+        return Err(refused(session));
     }
     let task = tokio::spawn(async move {
         run_depot_downloader_sidecar(
@@ -667,7 +786,7 @@ async fn run_sidecar(
         .is_none()
     {
         drop(_login_gate);
-        return Err("Steam session is shutting down".into());
+        return Err(refused(session));
     }
     drop(_login_gate);
     let mut activity = watch_activity(limits.watch_dir.as_deref()).await;
@@ -788,9 +907,19 @@ impl SteamSession {
 
     /// Saved account name. Older builds kept it in the keychain; it is moved once.
     pub fn account(&self) -> Option<String> {
-        if let Ok(name) = std::fs::read_to_string(self.account_path()) {
-            let name = name.trim();
-            return (!name.is_empty()).then(|| name.to_string());
+        // Fast-path read under `account_write_lock` (the lock every account-file
+        // writer holds): an unlocked read racing a writer's truncate+write could
+        // observe an empty/partial name and report signed-out mid-sign-in. The
+        // guard drops before the legacy migration below, which locks again for its
+        // own recheck+write.
+        {
+            let _write_guard = self.account_write_lock.lock();
+            if let Ok(name) = std::fs::read_to_string(self.account_path()) {
+                let name = name.trim();
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
         }
         if !self.legacy_checked.swap(true, Ordering::Relaxed) {
             // Generation check around the keychain read: a logout (or a newer sign-in)
@@ -904,6 +1033,14 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
     is_active: F,
     active_downloads: Option<&Mutex<HashMap<String, Arc<Notify>>>>,
 ) {
+    // Snapshot the active-download ids under the registry lock once, then delete
+    // outside the lock: the previous per-entry lock-held `remove_dir_all` blocked
+    // `track_download`/`cancel_download` for the whole recursive delete. The folder
+    // entries below are likewise listed once up front, so a download registering
+    // after this snapshot works in folders this pass never listed (it creates its
+    // staging after registering; the deletes here only touch pre-existing entries).
+    let active_snapshot: Option<HashSet<String>> =
+        active_downloads.map(|downloads| downloads.lock().keys().cloned().collect());
     let entries = |dir: PathBuf| {
         std::fs::read_dir(dir)
             .into_iter()
@@ -924,15 +1061,12 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
             }
         };
         // A backup of a download still running is mid-swap, not a leftover: never touch it.
-        // `is_active` is re-asked per entry at deletion time (not a snapshot taken when
-        // recovery was queued), so a download started after that snapshot is still safe.
-        // When the live downloads registry is passed, the check *and* the deletion run
-        // under its lock, so a download registering between check and delete cannot have
-        // its staging/backup removed from under it.
-        match active_downloads {
-            Some(downloads) => {
-                let active = downloads.lock();
-                if !active.contains_key(&name) {
+        // With a live registry, activity is the snapshot taken under its lock at entry
+        // (deletion itself runs outside the lock — see `active_snapshot`); without
+        // one, `is_active` is asked per entry.
+        match &active_snapshot {
+            Some(active) => {
+                if !active.contains(&name) {
                     recover(&entry.path());
                 }
             }
@@ -949,10 +1083,9 @@ fn recover_install_leftovers<F: Fn(&str) -> bool>(
         if name.starts_with('.') {
             continue;
         }
-        match active_downloads {
-            Some(downloads) => {
-                let active = downloads.lock();
-                if !active.contains_key(&name) {
+        match &active_snapshot {
+            Some(active) => {
+                if !active.contains(&name) {
                     let _ = std::fs::remove_dir_all(entry.path());
                 }
             }
@@ -1522,6 +1655,11 @@ async fn save_signed_in_account(
     if state.steam.account_generation.load(Ordering::SeqCst) != login_generation {
         return Err(superseded());
     }
+    // Held across the forget (and to the end of the save) when switching accounts:
+    // quiesce running downloads before forgetting the previous account's token —
+    // a still-running download sidecar authenticated as the previous account could
+    // rewrite its token after the forget was verified (mirrors `steam_logout`).
+    let mut _quiesce_guard = None;
     if let Some(previous) = state
         .steam
         .account()
@@ -1530,6 +1668,10 @@ async fn save_signed_in_account(
         // Re-check immediately before the forget: the account read above (file/keychain)
         // is not under any generation guarantee, and a newer attempt's bump must not have
         // its predecessor's token forgotten by this stale save.
+        if state.steam.account_generation.load(Ordering::SeqCst) != login_generation {
+            return Err(superseded());
+        }
+        _quiesce_guard = Some(state.steam.quiesce_downloads().await);
         if state.steam.account_generation.load(Ordering::SeqCst) != login_generation {
             return Err(superseded());
         }
@@ -1599,17 +1741,40 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
     // store (token refresh) after a verify: quiesce them (cancel + abort + bounded
     // registry drain) *before* wiping/verifying the token below, and once more between
     // verify attempts if a download managed to rewrite it.
-    state.steam.quiesce_downloads().await;
-    // Remove a copy left by older builds without reading it first (a read can prompt).
-    // Propagated: if the keychain copy survives, the next launch's legacy migration would
-    // silently sign the user back in — report failure instead and leave state untouched.
+    // Held across the vault clear and the token forget/verify below (and re-acquired
+    // once between verify attempts): downloads registering meanwhile are refused at
+    // the gate above instead of spawning a sidecar that rewrites the token.
+    let mut _quiesce_guard = Some(state.steam.quiesce_downloads().await);
+    // Read the account *before* clearing the vault: for an older build the name may
+    // live only in the keychain, and `account()` migrates it to the account file on
+    // first read. Clearing first (and marking the legacy check done) would lose the
+    // name, skip the forget/verify below, and leave DepotDownloader's token behind
+    // while reporting a successful sign-out. Fail closed if the vault cannot even
+    // be read: leave everything untouched rather than wiping the only copy.
+    let mut account = state.steam.account();
+    if account.is_none() {
+        match VAULT.get(SECRET_STEAM_USERNAME) {
+            Ok(Some(name)) if !name.trim().is_empty() => {
+                account = Some(name.trim().to_string());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(format!(
+                    "Could not verify the saved Steam account before signing out: {err}"
+                ));
+            }
+        }
+    }
+    // Remove a copy left by older builds. Propagated: if the keychain copy survives,
+    // the next launch's legacy migration would silently sign the user back in —
+    // report failure instead and leave state untouched.
     VAULT.clear_all()?;
     state.steam.legacy_checked.store(true, Ordering::SeqCst);
     // DepotDownloader keeps its own remembered login outside TruongPaper's data: without
     // removing it, the account stayed usable (any password worked) after signing out.
     // Verify, mirroring the credentials path: if a store still holds the token, fail and
     // leave the account name in place instead of claiming a sign-out that did not happen.
-    if let Some(account) = state.steam.account() {
+    if let Some(account) = account {
         for attempt in 0..2 {
             let forget_account = account.clone();
             let (removed, still_present) = tokio::task::spawn_blocking(move || {
@@ -1630,7 +1795,7 @@ pub async fn steam_logout(state: State<'_, AppState>) -> Result<(), String> {
             if attempt == 0 {
                 // A still-running download sidecar may have rewritten the token after
                 // the first forget: quiesce downloads and verify once more.
-                state.steam.quiesce_downloads().await;
+                _quiesce_guard = Some(state.steam.quiesce_downloads().await);
                 continue;
             }
             return Err(format!(

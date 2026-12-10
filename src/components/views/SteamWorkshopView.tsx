@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RefreshCw, Search } from 'lucide-react';
 import { WorkshopBrowser } from '../WorkshopBrowser';
 import { WorkshopImport } from '../WorkshopImport';
-import { WallpaperCard } from '../WallpaperCard';
+import { WallpaperCard, clearDownloadRetrying, isDownloadRetrying, markDownloadRetrying, useRetryingDownloads } from '../WallpaperCard';
 import { VirtualGrid } from '../VirtualGrid';
 import { isCancelMessage, useAppStore } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
@@ -12,7 +12,6 @@ import { WALLPAPER_TYPE_LABEL, wallpaperPreviewSrc } from '../../lib/format';
 import { useSlashToFocus } from '../../lib/hooks';
 import type { WallpaperItem } from '../../types/ipc';
 import { SectionTitle, SegmentedControl, ViewHeader } from '../ui';
-import { isWindowsPlatform } from '../WindowControls';
 import { ensureApplicationTrusted } from '../applicationTrust';
 
 export type WorkshopFilter =
@@ -93,10 +92,11 @@ export const SteamStatusLine: React.FC = () => {
   );
 };
 
-/** Retries in flight, module-level (like Settings' busy registry): this list
- *  unmounts when the user leaves the Workshop tab, and a view-local set would
- *  forget a still-running retry — re-enabling its button mid-flight on return. */
-const retryingDownloadsRegistry = new Set<string>();
+/** Retries in flight live in the shared registry from WallpaperCard
+ *  (subscribed via useSyncExternalStore, like Settings' busy registry):
+ *  this list unmounts when the user leaves the Workshop tab, and a
+ *  mount-snapshotted local set would strand its "Retrying…" mark after the
+ *  still-running retry settles while the view is gone. */
 
 const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFocus }) => {
   const downloadsById = useAppStore((s) => s.downloadsById);
@@ -104,7 +104,7 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
   const dismissDownload = useAppStore((s) => s.dismissDownload);
   const cancelWorkshopDownload = useAppStore((s) => s.cancelWorkshopDownload);
   const [cancelling, setCancelling] = useState<Set<string>>(new Set());
-  const [retrying, setRetrying] = useState<Set<string>>(() => new Set(retryingDownloadsRegistry));
+  const retrying = useRetryingDownloads();
   // Recovery callback via ref so download-state effects don't churn on identity.
   const recoverRef = useRef(onRecoverFocus);
   recoverRef.current = onRecoverFocus;
@@ -169,16 +169,14 @@ const DownloadsList: React.FC<{ onRecoverFocus?: () => void }> = ({ onRecoverFoc
               <div className="download-error">{d.error}</div>
               <div className="download-actions">
                 <button type="button" className="button" disabled={retrying.has(d.workshopId)} aria-busy={retrying.has(d.workshopId)} onClick={() => {
-                  if (retryingDownloadsRegistry.has(d.workshopId)) return;
-                  retryingDownloadsRegistry.add(d.workshopId);
-                  setRetrying((set) => new Set(set).add(d.workshopId));
+                  if (isDownloadRetrying(d.workshopId)) return;
+                  markDownloadRetrying(d.workshopId);
                   // Keep the failed card until the retry makes progress (or fails again):
                   // the store replaces it with the downloading state on the first progress event.
                   downloadWorkshopItem(d.workshopId)
                     .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
                     .finally(() => {
-                      retryingDownloadsRegistry.delete(d.workshopId);
-                      setRetrying((set) => { const next = new Set(set); next.delete(d.workshopId); return next; });
+                      clearDownloadRetrying(d.workshopId);
                       recoverFocus();
                     });
                 }}>{retrying.has(d.workshopId) ? 'Retrying…' : 'Retry'}</button>
@@ -209,6 +207,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
   const applyMonitorSource = useAppStore((s) => s.applyMonitorSource);
   const syncLocalSteamFolders = useAppStore((s) => s.syncLocalSteamFolders);
   const setWallpaperFavorite = useAppStore((s) => s.setWallpaperFavorite);
+  const refreshAll = useAppStore((s) => s.refreshAll);
 
   const [filter, setFilter] = useState<WorkshopFilter>('all');
   const [query, setQuery] = useState('');
@@ -274,10 +273,16 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
         </button>
       </div>
 
+      {loadFailed && items.length > 0 && (
+        <div role="alert" className="offline-notice" style={{ marginBottom: 12 }}>
+          <span>Could not refresh your installed wallpapers — showing the last loaded list.</span>
+          <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>
+        </div>
+      )}
       <VirtualGrid items={items} getKey={(w) => w.wallpaperId} label="Installed Workshop wallpapers"
         renderItem={(w, cell) => (
           <WallpaperCard id={w.wallpaperId} title={w.title} preview={wallpaperPreviewSrc(w)}
-            kind={WALLPAPER_TYPE_LABEL[w.type]} badge={w.windowsOnly && !isWindowsPlatform() ? 'Windows only' : isLocalSteamItem(w) ? 'Steam app' : w.windowsOnly ? 'Windows only' : undefined}
+            kind={WALLPAPER_TYPE_LABEL[w.type]} badge={w.windowsOnly ? 'Windows only' : isLocalSteamItem(w) ? 'Steam app' : undefined}
             audioReactive={w.audioReactive}
             active={activeSource?.kind === 'workshop' && activeSource.wallpaperId === w.wallpaperId}
             applying={applyingId === w.wallpaperId}
@@ -294,6 +299,7 @@ const InstalledWorkshopView: React.FC<{ onBrowse: () => void; onOpenDetails: () 
             : workshopCount === 0 ? 'No Workshop wallpapers installed yet.' : 'No installed wallpapers match.'}
           <div className="empty-actions">
             <button type="button" className="button button-primary" onClick={onBrowse}>Browse Discover</button>
+            {loadFailed && <button type="button" className="button" onClick={() => void refreshAll().catch(() => {})}>Retry</button>}
           </div>
         </div>
       )}

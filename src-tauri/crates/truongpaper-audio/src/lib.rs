@@ -96,6 +96,14 @@ impl StereoRingBuffer {
         }
     }
 
+    /// Clears all buffered PCM back to the freshly-constructed silence state
+    /// (zero-filled deques, `last_write` long ago so snapshots read as silence).
+    /// Used when the worker pauses: resetting only the analyzer would let the
+    /// pre-pause PCM ghost back on the first post-resume tick from the ring.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
     /// Pushes interleaved PCM (`channels` samples per frame). Mono is duplicated to both sides.
     pub fn push_interleaved(&mut self, data: &[f32], channels: usize) {
         if channels == 0 {
@@ -512,10 +520,12 @@ where
                     }
                     // Publish silence while paused (once per pause): otherwise readers
                     // keep the last pre-pause spectrum frozen on screen indefinitely.
-                    // Reset the analyzer too, so the stale pre-pause frame cannot
-                    // ghost back (decaying) on the first tick after resume.
+                    // Reset the analyzer AND the ring buffer too, so neither the stale
+                    // pre-pause frame nor the pre-pause PCM can ghost back (decaying)
+                    // on the first tick after resume.
                     if !published_silence {
                         ticker.reset();
+                        ring_for_thread.lock().reset();
                         latest_frame.store(Arc::new(AudioSpectrumFrame::default()));
                         published_silence = true;
                     }

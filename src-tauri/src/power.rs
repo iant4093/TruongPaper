@@ -334,7 +334,7 @@ mod platform {
     fn seed_locked_state() {
         const UOI_NAME: i32 = 2;
         const DESKTOP_READOBJECTS: u32 = 0x0001;
-        const DESKTOP_WRITEOBJECTS: u32 = 0x0002;
+        const DESKTOP_WRITEOBJECTS: u32 = 0x0080;
         const READ_CONTROL: u32 = 0x0002_0000;
         // Request WRITEOBJECTS as well as READOBJECTS: opening the secure (Winlogon)
         // desktop for a name query is refused with READ_CONTROL/READOBJECTS alone on

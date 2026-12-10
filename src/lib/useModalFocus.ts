@@ -9,12 +9,17 @@ const FOCUSABLE =
 
 /** Actually tabbable right now: positive/zero tabIndex, not hidden, not inert. */
 function isTabbable(el: HTMLElement): boolean {
-  // `summary`, `contenteditable` (unless "false") and media with `controls` are
-  // tabbable by nature even though some engines report a default tabIndex of -1 for
-  // them (jsdom does): admit those unless an explicit `tabindex` says otherwise.
+  // The first `summary` of a `details`, `contenteditable` (unless "false") and media
+  // with `controls` are tabbable by nature even though some engines report a default
+  // tabIndex of -1 for them (jsdom does): admit those unless an explicit `tabindex`
+  // says otherwise. Only the FIRST summary child of a details is a tab stop — later
+  // summaries are ordinary (non-tabbable) content unless given an explicit tabindex.
   const contentEditableAttr = el.getAttribute('contenteditable');
+  const isFirstSummary = el.tagName === 'SUMMARY'
+    && el.parentElement?.tagName === 'DETAILS'
+    && [...el.parentElement.children].find((child) => child.tagName === 'SUMMARY') === el;
   const naturallyTabbable =
-    el.tagName === 'SUMMARY'
+    isFirstSummary
     || ((el.tagName === 'AUDIO' || el.tagName === 'VIDEO') && el.hasAttribute('controls'))
     || (contentEditableAttr !== null && contentEditableAttr.toLowerCase() !== 'false');
   if (el.tabIndex < 0 && !(naturallyTabbable && !el.hasAttribute('tabindex'))) return false;
@@ -24,9 +29,31 @@ function isTabbable(el: HTMLElement): boolean {
   try {
     if (el.matches(':disabled')) return false;
   } catch { /* selector unsupported: the checks above still apply */ }
-  if (el.hasAttribute('hidden')) return false;
   if (el instanceof HTMLInputElement && el.type === 'hidden') return false;
   if (el.closest('[inert]')) return false;
+  // Ancestor checks `checkVisibility`/jsdom do not reliably apply, decided by computed
+  // style so an author `display` override beats the `hidden` attribute: a closed
+  // `<details>` shows only its first summary (everything slotted outside it is
+  // hidden), a `content-visibility: hidden` subtree is not rendered, and a
+  // `display: none` (incl. an un-overridden `[hidden]`) ancestor hides its subtree.
+  try {
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      let node: HTMLElement | null = el;
+      let childOnPath: HTMLElement | null = null;
+      while (node) {
+        if (childOnPath && node.tagName === 'DETAILS' && !node.hasAttribute('open')) {
+          const firstSummary = [...node.children].find((child) => child.tagName === 'SUMMARY');
+          if (firstSummary !== childOnPath) return false;
+        }
+        const style = window.getComputedStyle(node) as CSSStyleDeclaration & { contentVisibility?: string };
+        if (style.contentVisibility === 'hidden') return false;
+        if (style.display === 'none') return false;
+        if (node.hasAttribute('hidden') && style.display === '') return false;
+        childOnPath = node;
+        node = node.parentElement;
+      }
+    }
+  } catch { /* keep the element: the visibility checks below still apply */ }
   const checkable = el as HTMLElement & { checkVisibility?: (options?: { checkVisibilityCSS?: boolean }) => boolean };
   if (typeof checkable.checkVisibility === 'function') {
     try {

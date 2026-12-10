@@ -154,12 +154,14 @@ unsafe fn process_creation_100ns(h: windows::Win32::Foundation::HANDLE) -> anyho
 }
 
 /// One ToolHelp pass collecting only `(pid, parent_pid)` pairs — no process
-/// opens. A failed snapshot is an error, never an empty list: "no descendants
+/// opens — plus the snapshot moment (taken immediately after the snapshot
+/// handle is created, so every pid in the frozen list was created no later
+/// than it). A failed snapshot is an error, never an empty list: "no descendants
 /// found" and "could not look" must not be indistinguishable (the caller would
 /// silently under-report RAM, and a truncated parent tree would silently drop
 /// whole descendant subtrees).
 #[cfg(target_os = "windows")]
-fn enumerate_process_parents() -> anyhow::Result<Vec<(u32, u32)>> {
+fn enumerate_process_parents() -> anyhow::Result<(Vec<(u32, u32)>, u64)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -170,6 +172,8 @@ fn enumerate_process_parents() -> anyhow::Result<Vec<(u32, u32)>> {
     unsafe {
         use windows::Win32::Foundation::{GetLastError, ERROR_NO_MORE_FILES};
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
+        // Frozen-list moment: every pid in this snapshot was created by now.
+        let snapshot_100ns = system_filetime_100ns();
         let mut e = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
@@ -199,8 +203,8 @@ fn enumerate_process_parents() -> anyhow::Result<Vec<(u32, u32)>> {
             return Err(err.into());
         }
         first?;
+        Ok((out, snapshot_100ns))
     }
-    Ok(out)
 }
 
 /// Current system time as a FILETIME-style 100ns count (same clock/epoch as
@@ -226,6 +230,12 @@ fn system_filetime_100ns() -> u64 {
 ///    unioned: freezing pass 1's set alone missed descendants created
 ///    between the passes. Pass-2-only descendants get their creation time
 ///    after the loop, verified against the snapshot timestamp (below).
+///    Union-only admissions (in the pass-1 set but no longer linked in
+///    pass 2, e.g. orphaned by a parent's exit) additionally require a
+///    creation time no later than the pass-1 snapshot: without it, a pid
+///    recycled between the passes by an unrelated process (whose pass-2
+///    parent is not a descendant) would be admitted on the strength of
+///    the dead descendant's pass-1 membership alone.
 ///
 /// Recycle guard: the ToolHelp snapshot is a frozen point-in-time list, so
 /// every pid in it was created no later than the snapshot moment. The
@@ -246,7 +256,7 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
     };
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    let parents1 = enumerate_process_parents()?;
+    let (parents1, pass1_snapshot_100ns) = enumerate_process_parents()?;
     let descendants1: std::collections::HashSet<u32> =
         descendant_pids(&parents1, root).into_iter().collect();
 
@@ -308,9 +318,12 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
     }
 
     // Union of both passes' descendant sets (pass-2 entries are the ones
-    // emitted; a pass-1 descendant gone by pass 2 has exited).
-    let mut descendants: std::collections::HashSet<u32> =
+    // emitted; a pass-1 descendant gone by pass 2 has exited). The pass-2
+    // set is kept separately: union-only admissions must still prove they
+    // are the pass-1 process (see the emission loop below).
+    let descendants2: std::collections::HashSet<u32> =
         descendant_pids(&parents2, root).into_iter().collect();
+    let mut descendants = descendants2.clone();
     descendants.extend(descendants1.iter().copied());
 
     let mut out = Vec::new();
@@ -335,6 +348,19 @@ fn process_snapshot(root: u32) -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
                 }
             }
         };
+        if !descendants2.contains(&pid)
+            && !(created_100ns != 0
+                && pass1_snapshot_100ns != 0
+                && created_100ns <= pass1_snapshot_100ns)
+        {
+            // Union-only admission: this pid was a descendant in pass 1 but
+            // is no longer descendant-linked in pass 2. Only a process that
+            // already existed at the pass-1 snapshot can be that pass-1
+            // descendant (e.g. orphaned by its parent's exit); a pid first
+            // created after pass 1 is a recycled pid whose pass-2 parent is
+            // unrelated, and must not inherit the dead descendant's place.
+            continue;
+        }
         if snapshot_100ns != 0 && created_100ns != 0 && created_100ns > snapshot_100ns {
             continue;
         }

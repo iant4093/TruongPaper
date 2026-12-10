@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 
 type Hsl = { hue: number; saturation: number; lightness: number };
 
@@ -86,19 +87,35 @@ export function ColorPicker({ label, value, onChange, disabled = false }: {
 
   // Escape via a native document capture listener (not React synthetic, which
   // is delegated at the app root and loses to a modal's own document-capture
-  // handler on the way down): this preempts the modal capture handler so the
-  // picker — the top layer — closes first. Works with focus on the trigger too.
+  // handler on the way down), layer-ordered through the shared escape stack:
+  // the topmost layer (modal, dropdown, another picker) answers, whatever
+  // the capture registration order is — so simultaneous pickers don't all
+  // close on one Escape. Works with focus on the trigger too.
   useEffect(() => {
     if (!open) return;
+    const layer = pushEscapeLayer();
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      // A picker left open inside a drawer that has since been hidden/inert
+      // (the details drawer closes over it) must not consume Escape: close
+      // silently and let the key reach its real owner.
+      const anchor = panel.current ?? document.getElementById(`${id}-trigger`);
+      let hiddenOrInert = !!anchor?.closest?.('[inert]');
+      if (!hiddenOrInert && anchor) {
+        try { hiddenOrInert = getComputedStyle(anchor).visibility === 'hidden'; } catch { /* keep false */ }
+      }
+      if (hiddenOrInert) { setOpen(false); return; }
+      if (!isTopEscapeLayer(layer)) return;
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
       close();
     };
     document.addEventListener('keydown', onKey, true);
-    return () => document.removeEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('keydown', onKey, true);
+      popEscapeLayer(layer);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, id]);
 

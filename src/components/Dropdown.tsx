@@ -2,6 +2,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
+import { isTopEscapeLayer, popEscapeLayer, pushEscapeLayer } from '../lib/escapeStack';
 
 type Option<T> = readonly [value: T, label: string];
 
@@ -20,7 +21,13 @@ export function Dropdown<T extends string | number>({
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLUListElement>(null);
   const search = useRef({ prefix: '', time: 0 });
+  // Last real pointer position over the menu: an item scrolling under a
+  // STATIONARY cursor (keyboard navigation) fires mouseenter with unchanged
+  // coordinates and must not drag the active option to wherever the cursor
+  // happens to sit.
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const [open, setOpen] = useState(false);
+  useEffect(() => { if (open) lastPointerRef.current = null; }, [open]);
   const [active, setActive] = useState(0);
   const [position, setPosition] = useState<CSSProperties>({});
   const positionRef = useRef<CSSProperties>({});
@@ -50,6 +57,13 @@ export function Dropdown<T extends string | number>({
         maxHeight: Math.max(0, Math.min(256, upwards ? above : below)),
         ...(upwards ? { bottom: window.innerHeight - rect.top + gap } : { top: rect.bottom + gap }),
       };
+      // Skip no-op placements: an identical position must not mint a new
+      // state object (the scroll-into-view effect below keys off position,
+      // and re-running it on every placement pass would fight scrolling).
+      const prev = positionRef.current;
+      if (prev.left === nextPosition.left && prev.width === nextPosition.width
+        && prev.maxHeight === nextPosition.maxHeight && prev.top === nextPosition.top
+        && prev.bottom === nextPosition.bottom) return;
       positionRef.current = nextPosition;
       setPosition(nextPosition);
     };
@@ -80,33 +94,40 @@ export function Dropdown<T extends string | number>({
     };
   }, [open]);
 
-  // Scroll the active option into view when the menu opens or the active index
-  // changes. Depend only on open/active (the recreated position object must not
-  // retrigger this on every placement pass and fight the scroll): the current
-  // position is read through the ref, never a stale state closure.
+  // Scroll the active option into view when the menu opens, the active index
+  // changes, or the placement commits. Placement setState lands a commit
+  // after the open commit, so depending on position re-runs this once the
+  // menu is actually positioned (the open-commit run is guarded off by the
+  // not-yet-placed check). No-op placements are deduped in place() above, so
+  // scroll/resize placement passes that don't move the menu don't retrigger.
   useLayoutEffect(() => {
-    if (open) {
-      void positionRef.current;
-      menu.current?.children[active]?.scrollIntoView?.({ block: 'nearest' });
-    }
-  }, [active, open]);
+    if (!open) return;
+    if (!position.top && !position.bottom) return; // placement not committed yet
+    menu.current?.children[active]?.scrollIntoView?.({ block: 'nearest' });
+  }, [active, open, position]);
 
-  // Escape at window capture, like the context menu: a modal's document-capture handler
-  // would otherwise swallow the keypress and strand this dropdown open behind it. Only
-  // this dropdown closes — propagation stops before lower layers see the key.
+  // Escape closes only the TOP layer (shared escape stack with the modals'
+  // useModalFocus, the context menu and the color picker): registration
+  // order at the capture node must not decide which layer answers. Opening
+  // pushes this dropdown's layer after any modal already open, so it closes
+  // first; a confirm opened over the dropdown pushes after it and takes the
+  // key instead, leaving this dropdown alone.
   useEffect(() => {
     if (!open) return;
+    const layer = pushEscapeLayer();
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      if (!isTopEscapeLayer(layer)) return;
       event.preventDefault();
       event.stopPropagation();
-      // Same-node (window capture) listeners below us must not also close:
-      // stopImmediatePropagation makes one Escape close only the top layer.
       event.stopImmediatePropagation();
       setOpen(false);
     };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('keydown', onKey, true);
+      popEscapeLayer(layer);
+    };
   }, [open]);
 
   // Keep open/active reconciled with the options and disabled state: shrinking options
@@ -189,7 +210,8 @@ export function Dropdown<T extends string | number>({
         <ChevronDown size={14} aria-hidden="true" />
       </button>
       {open && createPortal(
-        <ul ref={menu} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={position}>
+        <ul ref={menu} id={id} role="listbox" aria-label={label} className="dropdown-menu" style={position}
+          onMouseMove={(event) => { lastPointerRef.current = { x: event.clientX, y: event.clientY }; }}>
           {options.map(([key, text], index) => (
             <li
               key={key}
@@ -198,7 +220,16 @@ export function Dropdown<T extends string | number>({
               aria-selected={key === value}
               className={index === active ? 'is-highlighted' : undefined}
               onMouseDown={(event) => event.preventDefault()}
-              onMouseEnter={() => { if (!disabled) setActive(index); }}
+              onMouseEnter={(event) => {
+                const pos = { x: event.clientX, y: event.clientY };
+                const last = lastPointerRef.current;
+                lastPointerRef.current = pos;
+                // Same coordinates as the last real pointer position: this
+                // item moved under the cursor (keyboard scroll), not the
+                // pointer onto it — keep the keyboard's active option.
+                if (last && last.x === pos.x && last.y === pos.y) return;
+                if (!disabled) setActive(index);
+              }}
               onClick={() => choose(index)}
             >
               <span>{text}</span>

@@ -21,8 +21,11 @@ function usePlaybackInfo() {
       autoPaused,
       kind: monitor?.activeSource.kind,
       activeWallpaperId: monitor?.activeWallpaperId ?? null,
-      // Item identity (not title/preview metadata): what "next" actually changes.
-      itemId: wallpaper?.wallpaperId ?? photo?.id ?? null,
+      // Item identity (not title/preview metadata): what "next" actually
+      // changes. The monitor's own activeWallpaperId is the identity the
+      // backend reports — a library lookup miss must not fall through to a
+      // photo id (or null) and misdetect the change.
+      itemId: monitor?.activeWallpaperId ?? photo?.id ?? null,
       canRotate: monitor?.activeSource.kind === 'photo_api' || monitor?.activeSource.kind === 'playlist',
       playlistName: monitor?.activeSource.kind === 'playlist'
         ? s.playlists.find((p) => monitor.activeSource.kind === 'playlist' && p.playlistId === monitor.activeSource.playlistId)?.name
@@ -68,10 +71,11 @@ export const PlaybackBar: React.FC = () => {
   // a footer action in flight disables the retries. Retries are per-monitor.
   const [retryingIds, setRetryingIds] = useState<ReadonlySet<string>>(new Set());
   const removalSeqRef = useRef(0);
+  const nextPendingRef = useRef(false);
   const applyMonitorSourceForRetry = useAppStore((s) => s.applyMonitorSource);
   const dismissWallpaperError = useAppStore((s) => s.dismissWallpaperError);
   const retryLoadError = (monitorId: string) => {
-    if (retryingIds.has(monitorId) || pending) return;
+    if (retryingIds.has(monitorId) || pending || nextPendingRef.current) return;
     const stateNow = useAppStore.getState();
     const failure = stateNow.wallpaperErrors[monitorId];
     const monitor = stateNow.monitors.find((m) => m.monitorId === monitorId);
@@ -89,7 +93,6 @@ export const PlaybackBar: React.FC = () => {
       .catch((err) => toast.error(err, 'Could not set wallpaper'))
       .finally(() => setRetryingIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
-  const nextPendingRef = useRef(false);
   const runOnce = (action: () => Promise<unknown>) => {
     if (pending || nextPendingRef.current || retryingIds.size > 0) return;
     setPending(true);
@@ -120,9 +123,29 @@ export const PlaybackBar: React.FC = () => {
     nextSnapshotRef.current = snap;
     setNextPending(true);
     playbackNext(info.monitorId)
-      .catch((err) => {
+      .catch(async (err) => {
+        const clearIfSnap = () => {
+          if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); }
+        };
+        // Photo rotation awaits a status refresh after the rotate itself:
+        // that refresh failing does not mean the photo didn't advance.
+        // Re-read live state once; if the item identity moved, the next
+        // worked — log the refresh failure instead of toasting a false
+        // "could not go to the next one" over a successful advance.
+        if (info.kind === 'photo_api') {
+          try { await useAppStore.getState().refreshLive(); } catch { /* fall through to the identity check */ }
+          const fresh = useAppStore.getState();
+          const freshMonitor = fresh.monitors.find((m) => m.monitorId === snap.monitorId);
+          const freshItem = freshMonitor?.activeWallpaperId
+            ?? currentWallpaperForMonitor(freshMonitor, fresh.wallpapers, fresh.photoStatus).photo?.id ?? null;
+          if (freshItem !== snap.itemId) {
+            console.warn('Photo advanced but its status refresh failed', err);
+            clearIfSnap();
+            return;
+          }
+        }
         toast.error(err, 'Could not go to the next one');
-        if (nextSnapshotRef.current === snap) { nextSnapshotRef.current = null; setNextPending(false); }
+        clearIfSnap();
       });
     // Failsafe: if the next item is identical (same title/preview/id), the change
     // detection above can never fire — don't strand the button disabled forever.

@@ -49,9 +49,28 @@ pub fn collect_camera_objects(raw_scene: &Value) -> Vec<CameraObjectRef> {
 
 /// Eye, look-at point and up vector for a camera at `origin` rotated by `angles`.
 pub fn camera_basis(origin: Vec3, angles: Vec3) -> (Vec3, Vec3, Vec3) {
+    // Sanitise every input up front: non-finite angles made the rotation
+    // (and with it forward/up) NaN, and the centre fallback below only ran
+    // for a finite origin, so a non-finite origin/rotation pair returned a
+    // NaN triple. Non-finite components become 0 (angles) / 0 (origin,
+    // per-component), leaving any finite components intact.
+    let sane = |v: Vec3| {
+        Vec3::new(
+            if v.x.is_finite() { v.x } else { 0.0 },
+            if v.y.is_finite() { v.y } else { 0.0 },
+            if v.z.is_finite() { v.z } else { 0.0 },
+        )
+    };
+    let origin = sane(origin);
+    let angles = sane(angles);
     let rot = Quat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x);
     let forward = rot * Vec3::NEG_Z;
     let mut up = rot * Vec3::Y;
+    // Defensive: a finite rotation of finite axes is finite, but never hand
+    // a non-finite up vector to look-at construction.
+    if !up.is_finite() {
+        up = Vec3::Y;
+    }
     // Pitching a full 90 degrees makes the up vector parallel to the view direction, which
     // look-at matrices cannot orthonormalise (NaN). Fall back to the camera's local X axis.
     if up.dot(forward).abs() > 0.999 {
@@ -251,6 +270,17 @@ mod tests {
             (dir - Vec3::NEG_Z).length() < 1e-3,
             "eye {eye} center {center} dir {dir}"
         );
+    }
+
+    #[test]
+    fn camera_basis_sanitizes_non_finite_inputs() {
+        let (eye, center, up) = camera_basis(
+            Vec3::new(f32::NAN, 2.0, f32::INFINITY),
+            Vec3::new(f32::INFINITY, 0.0, f32::NAN),
+        );
+        assert_eq!(eye, Vec3::new(0.0, 2.0, 0.0));
+        assert!(eye.is_finite() && center.is_finite() && up.is_finite());
+        assert!(center != eye);
     }
 
     #[test]

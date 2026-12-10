@@ -425,12 +425,37 @@ pub fn rasterize(
     // bitmap (overflowing text lost its right/bottom). When the cap shrank the
     // bitmap, scale the pointsize (and padding) by the same factor so layout and
     // glyphs shrink together into the capped box.
-    let cap_scale = ((width as f64 / native_w as f64).min(height as f64 / native_h as f64))
-        .clamp(0.0, 1.0) as f32;
+    //
+    // In production `bitmap_size` caps the dims *before* `rasterize` is
+    // called, so the native-vs-capped comparison above is always 1.0 there
+    // and the shrink never happened. Derive the scale from the native
+    // layout instead: grow the box the text needs at the native pointsize
+    // (as `bitmap_size` did pre-cap) and scale by capped-box / layout-box.
+    let native_scale =
+        ((width as f64 / native_w as f64).min(height as f64 / native_h as f64)).clamp(0.0, 1.0);
     let mut scaled_style = style.clone();
-    if cap_scale < 1.0 && style.pointsize.is_finite() && style.pointsize > 0.0 {
-        scaled_style.pointsize = style.pointsize * cap_scale;
-        scaled_style.padding = style.padding * cap_scale;
+    // Substitute the default for a zero/non-finite pointsize consistently:
+    // `text_px_scale` already renders those at `DEFAULT_POINT_SIZE`, but the
+    // style kept the invalid value and skipped the cap scaling below.
+    if !(scaled_style.pointsize.is_finite() && scaled_style.pointsize > 0.0) {
+        scaled_style.pointsize = DEFAULT_POINT_SIZE;
+    }
+    let ((layout_w, layout_h), _) = grow_text_box(
+        &FontMetrics::new(font, scaled_style.pointsize),
+        text,
+        &scaled_style,
+        (width as f32, height as f32),
+    );
+    let layout_scale =
+        if layout_w.is_finite() && layout_h.is_finite() && layout_w > 0.0 && layout_h > 0.0 {
+            ((width as f64 / layout_w as f64).min(height as f64 / layout_h as f64)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    let cap_scale = native_scale.min(layout_scale) as f32;
+    if cap_scale < 1.0 && scaled_style.pointsize.is_finite() && scaled_style.pointsize > 0.0 {
+        scaled_style.pointsize *= cap_scale;
+        scaled_style.padding *= cap_scale;
     }
     let style = &scaled_style;
     let metrics = FontMetrics::new(font, style.pointsize);

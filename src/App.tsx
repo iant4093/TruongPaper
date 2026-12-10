@@ -65,9 +65,29 @@ export class ModalErrorBoundary extends React.Component<{ children: React.ReactN
   }
 
   render(): React.ReactNode {
-    return this.state.error ? null : this.props.children;
+    if (!this.state.error) return this.props.children;
+    // A failed lazy chunk stays rejected at module level, so remounting this
+    // boundary only re-throws: offer a reload, which is the only retry that
+    // re-imports it. The rest of the app keeps working behind this notice.
+    return (
+      <div role="alert" style={{ position: 'fixed', right: 16, bottom: 16, zIndex: 120, display: 'flex', gap: 10, alignItems: 'center', maxWidth: 420, padding: '10px 12px' }} className="card">
+        <span>That dialog could not be loaded{this.state.error.message ? `: ${this.state.error.message}` : ''}.</span>
+        <button type="button" className="button button-primary" onClick={() => window.location.reload()}>Reload app</button>
+      </div>
+    );
   }
 }
+
+/**
+ * Mounts only when a lazy modal's chunk actually rendered (it sits inside the
+ * same Suspense as the modal): clears that modal's reported-error episode so a
+ * later failure toasts again. A failed chunk never mounts it, so the
+ * catch → cleanup → remount re-throw stays a single episode (one toast).
+ */
+const ModalLoadSuccess: React.FC<{ onSuccess: () => void }> = ({ onSuccess }) => {
+  useEffect(() => { onSuccess(); }, [onSuccess]);
+  return null;
+};
 
 export class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null };
@@ -210,22 +230,17 @@ export const App: React.FC = () => {
   // One error toast per modal failure episode: a failed lazy chunk also throws
   // again when the cleanup above flips the open flag and remounts the boundary
   // (the rejection is cached), so the same failure must not toast twice. The
-  // episode ends when the modal is (re)opened for a different preview / again.
+  // episode must NOT end in a passive effect reacting to that same flag flip —
+  // it would clear the just-added key between the first catch-to-toast and the
+  // remount re-throw. It ends only when a modal renders successfully
+  // (ModalLoadSuccess inside its Suspense) — or never, for a chunk that stays
+  // broken, whose boundary fallback keeps the Reload affordance on screen.
   const reportedModalErrorsRef = useRef<ReadonlySet<string>>(new Set());
-  const prevPreviewKeyRef = useRef<string | null>(previewWorkshopId);
-  useEffect(() => {
-    if (prevPreviewKeyRef.current === previewWorkshopId) return;
-    prevPreviewKeyRef.current = previewWorkshopId;
-    reportedModalErrorsRef.current = new Set([...reportedModalErrorsRef.current].filter((k) => !k.startsWith('preview:')));
-  }, [previewWorkshopId]);
-  const prevSteamOpenRef = useRef(steamModalOpen);
-  useEffect(() => {
-    const was = prevSteamOpenRef.current;
-    prevSteamOpenRef.current = steamModalOpen;
-    if (!was && steamModalOpen) {
-      reportedModalErrorsRef.current = new Set([...reportedModalErrorsRef.current].filter((k) => !k.startsWith('steam:')));
-    }
-  }, [steamModalOpen]);
+  const clearModalErrorEpisode = useCallback((kind: 'steam' | 'preview') => {
+    reportedModalErrorsRef.current = new Set([...reportedModalErrorsRef.current].filter((k) => !k.startsWith(`${kind}:`)));
+  }, []);
+  const clearSteamModalErrorEpisode = useCallback(() => clearModalErrorEpisode('steam'), [clearModalErrorEpisode]);
+  const clearPreviewModalErrorEpisode = useCallback(() => clearModalErrorEpisode('preview'), [clearModalErrorEpisode]);
   const reportModalError = useCallback((kind: 'steam' | 'preview', err: Error, cleanup: () => void) => {
     cleanup();
     const key = `${kind}:${err.message}`;
@@ -301,13 +316,13 @@ export const App: React.FC = () => {
       <ModalErrorBoundary key={`steam:${steamModalOpen ? 'open' : 'closed'}`}
         onError={(err) => reportModalError('steam', err, closeSteamAuthModal)}>
         <Suspense fallback={null}>
-          {authOpen && <SteamAuthModal />}
+          {authOpen && <><SteamAuthModal /><ModalLoadSuccess onSuccess={clearSteamModalErrorEpisode} /></>}
         </Suspense>
       </ModalErrorBoundary>
       <ModalErrorBoundary key={`preview:${previewWorkshopId ?? 'closed'}`}
         onError={(err) => reportModalError('preview', err, closeWorkshopPreview)}>
         <Suspense fallback={null}>
-          {previewOpen && <WorkshopPreviewModal />}
+          {previewOpen && <><WorkshopPreviewModal /><ModalLoadSuccess onSuccess={clearPreviewModalErrorEpisode} /></>}
         </Suspense>
       </ModalErrorBoundary>
       <FeedbackHost floatingToasts={false} />

@@ -92,8 +92,13 @@ export const CaptionControls: React.FC<{
   onChange: (patch: Partial<AppSettings>) => void;
 }> = ({ settings, monitors, onChange }) => {
   const [scope, setScope] = useState<string>(ALL_DISPLAYS);
-  // A display that was unplugged falls back to "All displays".
-  const current = monitors.some((m) => m.monitorId === scope) ? scope : ALL_DISPLAYS;
+  // With exactly one display there is no picker, but that display's own
+  // stored override still governs what it shows: scope the controls to it
+  // (patching the All-displays default would leave the override shadowing
+  // the change on the only display that exists). With several, a display
+  // that was unplugged falls back to "All displays".
+  const current = monitors.length === 1 ? monitors[0].monitorId
+    : monitors.some((m) => m.monitorId === scope) ? scope : ALL_DISPLAYS;
   const parts = captionFor(settings, current);
   const own = hasOwnCaption(settings, current);
   const nameOf = (id: string) => monitors.find((m) => m.monitorId === id)?.name;
@@ -154,7 +159,13 @@ export const PhotoSchemeColorControls: React.FC<{
 }> = ({ settings, onChange }) => {
   const raw = settings?.photoSchemeColor ?? '';
   const custom = normalizeHex(raw);
-  const mode = raw === 'auto' ? 'auto' : custom ? 'custom' : '';
+  // Mirror the backend parse: 'auto' is trimmed/case-folded, and only a
+  // 6-digit hex is a stored custom color ('#abc' reads as Unchanged — the
+  // 3-digit expansion normalizeHex offers for picker input must not pose
+  // as a stored fixed color here).
+  const trimmed = raw.trim();
+  const isSixDigitHex = /^#?[0-9a-f]{6}$/i.test(trimmed);
+  const mode = trimmed.toLowerCase() === 'auto' ? 'auto' : isSixDigitHex ? 'custom' : '';
   const turnedOff = settings?.adjustWindowsColor === false;
   return (
     <div className="settings-field" style={{ marginTop: 12 }}>
@@ -237,13 +248,19 @@ export const PhotosApiView: React.FC = () => {
   // Albums removed while a load is in flight: the load's snapshot may still contain
   // them, and the merge below must not resurrect a slug removed during the flight.
   const tombstonedAlbumsRef = useRef<Set<string>>(new Set());
+  // Whether a photo_list_albums load is currently in flight (and would be
+  // discarded by a mutation's seq bump): a failed mutation must still take
+  // the load state out of 'unknown', or the view shows "Loading…" forever.
+  const albumsLoadInFlightRef = useRef(false);
   useEffect(() => {
     let alive = true;
     const seq = ++albumsSeq.current;
+    albumsLoadInFlightRef.current = true;
     tombstonedAlbumsRef.current = new Set();
     invoke<SavedAlbum[]>('photo_list_albums')
       .then((list) => {
         if (!alive || seq !== albumsSeq.current) return;
+        albumsLoadInFlightRef.current = false;
         // Functional merge: entries already in the store win (they may be newer than
         // this snapshot); only albums the store doesn't have yet (and that were not
         // removed during this flight) are added from it.
@@ -253,7 +270,11 @@ export const PhotosApiView: React.FC = () => {
         });
         setAlbumsLoadState('ready');
       })
-      .catch(() => { if (alive && seq === albumsSeq.current) setAlbumsLoadState('failed'); });
+      .catch(() => {
+        if (!alive || seq !== albumsSeq.current) return;
+        albumsLoadInFlightRef.current = false;
+        setAlbumsLoadState('failed');
+      });
     return () => { alive = false; };
   }, [albumsRetry]);
 
@@ -374,12 +395,22 @@ export const PhotosApiView: React.FC = () => {
   };
   const removeSavedAlbum = async (slug: string, name: string) => {
     if (!await confirmAction(`Remove the album “${name}”?`, 'Remove album', 'Its photos will no longer be used.')) return;
+    // A refill may have started while the confirm was open: recheck at action
+    // time, like clearCache, instead of mutating under it.
+    if (useAppStore.getState().photoStatus?.isRefilling) {
+      toast.info('Photos are downloading right now — try removing the album again in a moment.');
+      return;
+    }
+    const loadDiscarded = albumsLoadInFlightRef.current;
     tombstonedAlbumsRef.current.add(slug);
     albumsSeq.current += 1;
     const ok = await runPhotoAction(() => removeAlbum(slug), `Removed ${name}`);
     // The mutation discarded any in-flight load (seq bump): the store state it
-    // produced is authoritative, so mark ready instead of leaving "Loading…".
-    if (ok) setAlbumsLoadState('ready');
+    // produced is authoritative, so mark ready instead of leaving "Loading…" —
+    // and on failure mark the discarded load failed, so the Retry path shows
+    // rather than a forever-loading hint.
+    if (ok) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('ready'); }
+    else if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
   };
 
   const submitAlbum = async (e: React.FormEvent) => {
@@ -392,10 +423,12 @@ export const PhotosApiView: React.FC = () => {
       return;
     }
     setAlbumSubmitting(true);
+    const loadDiscarded = albumsLoadInFlightRef.current;
     albumsSeq.current += 1;
     try {
       const saved = await addAlbum(parsed.albumSlug);
       tombstonedAlbumsRef.current.delete(saved.albumSlug);
+      albumsLoadInFlightRef.current = false;
       setAlbumMsg(null);
       setAlbumsLoadState('ready');
       toast.success(`Saved “${saved.displayName}”`);
@@ -403,6 +436,9 @@ export const PhotosApiView: React.FC = () => {
       setAlbumInput((current) => (current === submittedInput ? '' : current));
     } catch (err) {
       setAlbumMsg(err instanceof Error ? err.message : String(err));
+      // The seq bump discarded any in-flight load: surface its failure (with
+      // Retry) instead of leaving the saved-albums area on "Loading…".
+      if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
     } finally {
       setAlbumSubmitting(false);
     }
@@ -475,7 +511,7 @@ export const PhotosApiView: React.FC = () => {
                 onClick={() => void hide(currentPhoto)}>
                 <EyeOff size={14} /> Hide
               </button>
-              <button type="button" className="button" onClick={() => void openExternal(safeAlbumUrl(currentPhoto))}>
+              <button type="button" className="button" onClick={() => void openExternal(safeAlbumUrl(currentPhoto)).catch((err) => toast.error(err, 'Could not open the album page'))}>
                 <ExternalLink size={14} /> View album
               </button>
             </div>
@@ -596,7 +632,19 @@ export const PhotosApiView: React.FC = () => {
                     className="button button-primary"
                     style={{ width: '100%', marginTop: 10, fontSize: 12 }}
                     disabled={savedSlugs.has(album.slug) || photoActionPending}
-                    onClick={() => void runPhotoAction(async () => { albumsSeq.current += 1; const saved = await addAlbum(album.slug, album.title); tombstonedAlbumsRef.current.delete(saved.albumSlug); setAlbumsLoadState('ready'); }, 'Saved')}
+                    onClick={() => void runPhotoAction(async () => {
+                      const loadDiscarded = albumsLoadInFlightRef.current;
+                      albumsSeq.current += 1;
+                      try {
+                        const saved = await addAlbum(album.slug, album.title);
+                        tombstonedAlbumsRef.current.delete(saved.albumSlug);
+                        albumsLoadInFlightRef.current = false;
+                        setAlbumsLoadState('ready');
+                      } catch (err) {
+                        if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
+                        throw err;
+                      }
+                    }, 'Saved')}
                   >
                     {savedSlugs.has(album.slug) ? 'Saved' : 'Add album'}
                   </button>
@@ -635,12 +683,19 @@ export const PhotosApiView: React.FC = () => {
             {album.imageCount != null && <div className="view-subtitle" style={{ marginTop: 2 }}>{plural(album.imageCount, 'photo')}</div>}
             <label className="album-switch">
               <input type="checkbox" className="toggle-switch" aria-label={`Use ${album.displayName}`} checked={album.isEnabled} disabled={photoActionPending || photoStatus?.isRefilling}
-                onChange={(e) => { albumsSeq.current += 1; void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked)).then((ok) => { if (ok) setAlbumsLoadState('ready'); }); }} />
+                onChange={(e) => {
+                  const loadDiscarded = albumsLoadInFlightRef.current;
+                  albumsSeq.current += 1;
+                  void runPhotoAction(() => toggleAlbum(album.albumSlug, e.target.checked)).then((ok) => {
+                    if (ok) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('ready'); }
+                    else if (loadDiscarded) { albumsLoadInFlightRef.current = false; setAlbumsLoadState('failed'); }
+                  });
+                }} />
               <span>{album.isEnabled ? 'On' : 'Off'}</span>
             </label>
             <div className="album-actions">
               <button type="button" className="icon-button" title="Open on the website" aria-label={`Open ${album.displayName} on the website`}
-                onClick={() => void openExternal(safeAlbumUrl(album))}>
+                onClick={() => void openExternal(safeAlbumUrl(album)).catch((err) => toast.error(err, 'Could not open the album page'))}>
                 <ExternalLink size={14} />
               </button>
               <button type="button" className="button button-quiet" aria-label={`Remove ${album.displayName}`} disabled={photoStatus?.isRefilling}

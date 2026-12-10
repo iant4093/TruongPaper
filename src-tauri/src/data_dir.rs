@@ -49,6 +49,57 @@ fn clear_marker(new_dir: &Path) {
     let _ = std::fs::remove_file(marker_path(new_dir));
 }
 
+/// Strips a Windows verbatim prefix (`\\?\`, `\\?\UNC\`, `//?/`) so stored paths
+/// written in verbatim form match plain old/new folder paths.
+fn strip_verbatim_prefix(value: &str) -> String {
+    if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = value.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else if let Some(rest) = value.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = value.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Char-wise Unicode lowercase equality (SQLite `lower()` and ASCII-only folding
+/// miss non-ASCII case, e.g. Turkish/German folder names on Windows).
+fn eq_ignore_case_unicode(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(|c| c.to_lowercase())
+        .eq(b.chars().flat_map(|c| c.to_lowercase()))
+}
+
+/// `value` with a leading `old` folder prefix (verbatim-normalized,
+/// Unicode-case-insensitive, separator boundary) replaced by `new`. Returns the
+/// original value untouched when it does not match.
+fn path_with_new_prefix(value: &str, old: &str, new: &str) -> String {
+    let normalized = strip_verbatim_prefix(value);
+    let old_chars = old.chars().count();
+    let prefix: String = normalized.chars().take(old_chars).collect();
+    let rest: String = normalized.chars().skip(old_chars).collect();
+    if eq_ignore_case_unicode(&prefix, old) && (rest.is_empty() || rest.starts_with(['\\', '/'])) {
+        format!("{new}{rest}")
+    } else {
+        value.to_string()
+    }
+}
+
+/// Whether two regular files have identical bytes (bounded by the caller paths
+/// being the migration's database/sidecar files).
+fn files_identical(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    ma.is_file()
+        && mb.is_file()
+        && ma.len() == mb.len()
+        && std::fs::read(a).ok().as_deref() == std::fs::read(b).ok().as_deref()
+}
+
 /// Whether a marker's recorded old folder is the one this launch expects to migrate from.
 /// Path equality is component-wise; Windows additionally ignores case. A marker naming any
 /// other folder is not this migration's resume state and must not drive the move.
@@ -58,9 +109,10 @@ fn marker_matches(marker_old: &Path, expected_old: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        marker_old
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&expected_old.to_string_lossy())
+        eq_ignore_case_unicode(
+            &marker_old.to_string_lossy(),
+            &expected_old.to_string_lossy(),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -313,8 +365,28 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
             continue;
         }
         if to.exists() {
+            if kind == EntryKind::Other && from.is_dir() && to.is_dir() {
+                // A colliding directory (e.g. a wallpaper folder): merge it
+                // recursively, moving only entries that do not exist yet,
+                // instead of skipping the whole subtree in the old folder.
+                if let Err(err) = merge_dir_recursive(&from, &to, &mut done) {
+                    rollback(&done);
+                    return Err(std::io::Error::new(
+                        err.kind(),
+                        format!("{}: {err}", from.display()),
+                    ));
+                }
+                continue;
+            }
             if kind != EntryKind::Other {
-                // A database (or its backup) already in the new folder: never overwrite.
+                // A database (or its backup) already in the new folder: never
+                // overwrite a different file. An identical copy is already moved,
+                // though — drop the old duplicate and continue instead of failing
+                // (and re-failing) every resume on it.
+                if files_identical(&from, &to) {
+                    let _ = std::fs::remove_file(&from);
+                    continue;
+                }
                 rollback(&done);
                 return Err(std::io::Error::other(format!(
                     "{} already exists",
@@ -335,6 +407,32 @@ fn move_contents(old_dir: &Path, new_dir: &Path, db_name: &str) -> std::io::Resu
     Ok(())
 }
 
+/// Moves every entry of `from` that does not exist in `to` into `to`, recursing
+/// into subdirectories present on both sides. Moved pairs are recorded in `done`
+/// so a later failure rolls the merge back like the top-level moves.
+fn merge_dir_recursive(
+    from: &Path,
+    to: &Path,
+    done: &mut Vec<(PathBuf, PathBuf)>,
+) -> std::io::Result<()> {
+    // Collect first: renaming entries while iterating the same directory can
+    // skip unvisited entries on some filesystems.
+    let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(from)?.collect::<Result<_, _>>()?;
+    for entry in entries {
+        let src = entry.path();
+        let dst = to.join(entry.file_name());
+        if dst.exists() {
+            if src.is_dir() && dst.is_dir() {
+                merge_dir_recursive(&src, &dst, done)?;
+            }
+            continue;
+        }
+        std::fs::rename(&src, &dst)?;
+        done.push((src, dst));
+    }
+    Ok(())
+}
+
 fn rollback(done: &[(PathBuf, PathBuf)]) {
     for (from, to) in done.iter().rev() {
         let _ = std::fs::rename(to, from);
@@ -351,30 +449,18 @@ pub fn rewrite_moved_paths(
     old_dir: &Path,
     new_dir: &Path,
 ) -> rusqlite::Result<usize> {
-    let old = old_dir
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_string();
-    let new = new_dir
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_string();
+    // Verbatim (`\\?\`) forms of either folder normalize to the plain form, so
+    // stored paths in verbatim form match too (the marker is only cleared once
+    // the coverage check below proves no old-prefix rows remain).
+    let old = strip_verbatim_prefix(old_dir.to_string_lossy().trim_end_matches(['\\', '/']));
+    let new = strip_verbatim_prefix(new_dir.to_string_lossy().trim_end_matches(['\\', '/']));
     let tx = conn.unchecked_transaction()?;
     let mut changed = 0;
     // Pending wallpaper deletes are absolute folder paths too (in the
     // `pending_wallpaper_deletes` setting): without rewriting them here the startup sweep
     // would try to delete the folders at their *old* locations — nonexistent now — and the
     // moved copies in the new folder would resurface as live wallpapers. Same transaction,
-    // same prefix rules (case-insensitive, separator boundary), so the rewrite stays atomic.
-    let rewrite_pending = |value: &str, old: &str, new: &str| -> String {
-        let prefix: String = value.chars().take(old.chars().count()).collect();
-        let rest: String = value.chars().skip(old.chars().count()).collect();
-        if prefix.eq_ignore_ascii_case(old) && (rest.is_empty() || rest.starts_with(['\\', '/'])) {
-            format!("{new}{rest}")
-        } else {
-            value.to_string()
-        }
-    };
+    // same prefix rules (Unicode case-insensitive, separator boundary), so the rewrite stays atomic.
     // The settings table may not exist in a minimal/partial database; only touch the
     // pending list when it (and the row) are there. A malformed (non-JSON-array) value is
     // left exactly as found rather than failing the whole path rewrite.
@@ -395,7 +481,7 @@ pub fn rewrite_moved_paths(
             if let Ok(dirs) = serde_json::from_str::<Vec<String>>(&raw) {
                 let rewritten: Vec<String> = dirs
                     .iter()
-                    .map(|dir| rewrite_pending(dir, &old, &new))
+                    .map(|dir| path_with_new_prefix(dir, &old, &new))
                     .collect();
                 if rewritten != dirs {
                     tx.execute(
@@ -407,17 +493,47 @@ pub fn rewrite_moved_paths(
             }
         }
     }
-    for column in ["install_dir", "preview_path"] {
-        changed += tx.execute(
-            &format!(
-                "UPDATE wallpaper_configs
-                 SET {column} = ?2 || substr({column}, length(?1) + 1)
-                 WHERE lower(substr({column}, 1, length(?1))) = lower(?1)
-                   AND (length({column}) = length(?1)
-                        OR substr({column}, length(?1) + 1, 1) IN ('\\', '/'))"
-            ),
-            params![old, new],
-        )?;
+    // Case-insensitive matching is done in Rust over the fetched paths: SQLite
+    // `lower()` folds ASCII only, missing non-ASCII folder-name case (and the
+    // verbatim-prefix forms `path_with_new_prefix` normalizes).
+    let has_wallpaper_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'wallpaper_configs')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_wallpaper_table {
+        let rows: Vec<(i64, Option<String>, Option<String>)> = {
+            let mut stmt =
+                tx.prepare("SELECT rowid, install_dir, preview_path FROM wallpaper_configs")?;
+            let mapped = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut rows = Vec::new();
+            for row in mapped {
+                rows.push(row?);
+            }
+            rows
+        };
+        for (rowid, install_dir, preview_path) in rows {
+            let new_install = install_dir
+                .as_deref()
+                .map(|v| path_with_new_prefix(v, &old, &new));
+            let new_preview = preview_path
+                .as_deref()
+                .map(|v| path_with_new_prefix(v, &old, &new));
+            if new_install != install_dir || new_preview != preview_path {
+                tx.execute(
+                    "UPDATE wallpaper_configs SET install_dir = ?1, preview_path = ?2 WHERE rowid = ?3",
+                    params![new_install, new_preview, rowid],
+                )?;
+                changed += usize::from(new_install != install_dir)
+                    + usize::from(new_preview != preview_path);
+            }
+        }
     }
     tx.commit()?;
     // Checkpoint before clearing the marker: while the marker stands a crash or a failed
@@ -437,6 +553,53 @@ pub fn rewrite_moved_paths(
         tracing::warn!(
             "app data move leftovers remain in {}; keeping the migration marker so the \
              move is retried on the next launch",
+            old_dir.display()
+        );
+        return Ok(changed);
+    }
+    // Coverage check: only clear the marker when the rewrite actually covered
+    // every stored path still pointing at the old folder (verbatim-normalized,
+    // Unicode case-insensitive like the rewrite itself).
+    let mut remaining = 0usize;
+    if has_wallpaper_table {
+        let mut stmt = conn.prepare("SELECT install_dir, preview_path FROM wallpaper_configs")?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+            ))
+        })?;
+        for row in mapped {
+            let (install_dir, preview_path) = row?;
+            for value in [install_dir, preview_path].into_iter().flatten() {
+                if path_with_new_prefix(&value, &old, &new) != value {
+                    remaining += 1;
+                }
+            }
+        }
+    }
+    if has_settings_table {
+        if let Some(raw) = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'pending_wallpaper_deletes'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+        {
+            if let Ok(dirs) = serde_json::from_str::<Vec<String>>(&raw) {
+                remaining += dirs
+                    .iter()
+                    .filter(|dir| path_with_new_prefix(dir, &old, &new) != dir.as_str())
+                    .count();
+            }
+        }
+    }
+    if remaining > 0 {
+        tracing::warn!(
+            "{remaining} stored path(s) still point at {}; keeping the migration \
+             marker so the rewrite is retried on the next launch",
             old_dir.display()
         );
         return Ok(changed);
@@ -707,5 +870,32 @@ mod tests {
         assert!(get("b").0.starts_with(r"D:\"));
         // A sibling folder that only shares the prefix is untouched.
         assert!(get("c").0.contains("-other"), "{:?}", get("c"));
+    }
+
+    #[test]
+    fn verbatim_and_non_ascii_case_paths_are_rewritten() {
+        let conn = crate::state::test_db();
+        let old = r"C:\Users\üser\AppData\Roaming\app";
+        let new = r"C:\Users\üser\AppData\Local\app";
+        // Verbatim prefix + uppercase non-ASCII: neither the old SQL `lower()`
+        // nor ASCII folding matched this.
+        let dir = format!(r"\\?\C:\Users\ÜSER\AppData\Roaming\app\wallpapers\w");
+        conn.execute(
+            "INSERT INTO wallpaper_configs
+                 (wallpaper_id, title, wallpaper_type, install_dir, preview_path, updated_at)
+             VALUES (?1, 't', 'scene', ?2, ?2, 0)",
+            params!["v", dir],
+        )
+        .unwrap();
+        let n = rewrite_moved_paths(&conn, Path::new(old), Path::new(new)).unwrap();
+        assert_eq!(n, 2);
+        let rewritten: String = conn
+            .query_row(
+                "SELECT install_dir FROM wallpaper_configs WHERE wallpaper_id = 'v'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(rewritten.starts_with(new), "{rewritten:?}");
     }
 }

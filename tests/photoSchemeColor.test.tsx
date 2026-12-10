@@ -38,6 +38,26 @@ describe('PhotoSchemeColorControls', () => {
     expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
   });
 
+  it("stored ' AUTO ' (padded/upper) is the auto mode, and '#abc' follows the backend parse", async () => {
+    // Backend PhotoSchemeColor::parse trims and case-folds 'auto', and only
+    // accepts 6-digit hex: ' AUTO ' is Auto; '#abc' (3-digit) is NOT a stored
+    // fixed color (Unchanged). The controls must mirror that parse — a
+    // frontend-only 3-digit expansion or exact-match 'auto' check diverges.
+    const onChange = vi.fn();
+    const { rerender } = render(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: ' AUTO ' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: 'Auto' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Match each photo');
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: '#abc' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Don’t change');
+    expect(screen.queryByRole('button', { name: /^Color(:|$)/ })).toBeNull();
+    // A padded 6-digit hex is a custom color (trimmed), shown normalized.
+    rerender(<PhotoSchemeColorControls settings={settings({ photoSchemeColor: ' #1e90ff ' })} onChange={onChange} />);
+    expect(screen.getByRole('combobox', { name: 'Windows color for photos' }).textContent).toContain('Custom color');
+    expect(screen.getByRole('button', { name: /^Color(:|$)/ }).textContent).toContain('#1E90FF');
+  });
+
   it('starts a custom color from the Windows blue and shows the picker', async () => {
     const onChange = vi.fn();
     const { rerender } = render(<PhotoSchemeColorControls settings={settings()} onChange={onChange} />);

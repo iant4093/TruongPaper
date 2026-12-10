@@ -2,7 +2,7 @@
 // Window controls for the frameless (decorations: false) studio window: Windows-style caption
 // buttons (minimize, maximize/restore, close) on Windows, "traffic lights" elsewhere. macOS uses
 // its native overlay title bar and shows neither.
-import React, { useLayoutEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke } from '@tauri-apps/api/core';
 
@@ -22,6 +22,23 @@ const closeStudio = async (w: AppWindow) => {
   else await w.close();
 };
 
+/** Whether closing here hides to a tray that can reopen Studio (fail-closed
+ *  false on error, matching closeStudio): drives the close button's label,
+ *  so it never promises "Hide" when the click would actually quit. */
+const useTrayReopenable = (): boolean => {
+  const [reopenable, setReopenable] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    // Async-wrapped so a synchronously-throwing invoke also fails closed.
+    void Promise.resolve()
+      .then(() => invoke<boolean>('tray_is_reopenable'))
+      .then((v) => { if (alive) setReopenable(v === true); })
+      .catch(() => { if (alive) setReopenable(false); });
+    return () => { alive = false; };
+  }, []);
+  return reopenable;
+};
+
 const dot = (color: string): React.CSSProperties => ({
   // 24px hit area with a 12px visible dot painted at its centre.
   width: 24,
@@ -34,6 +51,7 @@ const dot = (color: string): React.CSSProperties => ({
 });
 
 export const WindowControls: React.FC = () => {
+  const reopenable = useTrayReopenable();
   // Unknown until the first sync lands; the sync runs in a layout effect so the correct
   // label/glyph is in place before the first paint wherever possible.
   const [maximized, setMaximized] = useState<boolean | null>(null);
@@ -48,7 +66,7 @@ export const WindowControls: React.FC = () => {
   return (
     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
       {/* Closing the studio only hides it; TruongPaper keeps running in the menu bar / system tray. */}
-      <button type="button" aria-label="Hide window" title="Close (hide to tray)" style={dot('#ff5f57')} onClick={run(closeStudio)} />
+      <button type="button" aria-label={reopenable ? 'Hide window' : 'Close window'} title={reopenable ? 'Close (hide to tray)' : 'Close window'} style={dot('#ff5f57')} onClick={run(closeStudio)} />
       <button type="button" aria-label="Minimize window" title="Minimize" style={dot('#febc2e')} onClick={run((w) => w.minimize())} />
       <button type="button" aria-label={maximized === null ? 'Toggle window size' : maximized ? 'Restore window' : 'Maximize window'} title={maximized === null ? 'Window size' : maximized ? 'Restore Down' : 'Maximize'}
         style={dot('#28c840')} onClick={run(async (w) => { await w.toggleMaximize(); setMaximized(await w.isMaximized()); })} />
@@ -70,6 +88,7 @@ const Glyph: React.FC<{ kind: 'minimize' | 'maximize' | 'restore' | 'close' | 'u
 
 /** Windows 11 caption buttons for the top-right corner of the studio window. */
 export const WindowsCaptionButtons: React.FC = () => {
+  const reopenable = useTrayReopenable();
   const [maximized, setMaximized] = useState<boolean | null>(null);
   useLayoutEffect(() => {
     let alive = true;
@@ -88,8 +107,8 @@ export const WindowsCaptionButtons: React.FC = () => {
         onClick={run(async (w) => { await w.toggleMaximize(); setMaximized(await w.isMaximized()); })}>
         <Glyph kind={maximized === null ? 'unknown' : maximized ? 'restore' : 'maximize'} />
       </button>
-      {/* Closing the studio only hides it; TruongPaper keeps running in the system tray. */}
-      <button type="button" className="caption-button caption-close" aria-label="Hide window" title="Close (hide to tray)"
+      {/* Closing the studio only hides it when a tray can reopen it; otherwise it quits. */}
+      <button type="button" className="caption-button caption-close" aria-label={reopenable ? 'Hide window' : 'Close window'} title={reopenable ? 'Close (hide to tray)' : 'Close window'}
         onClick={run(closeStudio)}><Glyph kind="close" /></button>
     </div>
   );

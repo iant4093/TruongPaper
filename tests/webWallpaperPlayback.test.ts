@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest';
 
 const preload = readFileSync(new URL('../src-tauri/src/web-wallpaper-playback.js', import.meta.url), 'utf8');
 
-function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean } = {}) {
+function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boolean; withEvent?: boolean; injectedToken?: string } = {}) {
   const pending = new Map<number, (time: number) => void>();
   let next = 0;
   class Media extends EventTarget {
@@ -70,8 +70,34 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     pause() { this.playState = 'paused'; }
     play() { this.playState = 'running'; }
   }
+  // Fake shadow root with capturable listeners, so a test can dispatch a
+  // `play` event through the handler the preload wires into the root.
+  class FakeShadowRoot {
+    handlers = new Map<string, Array<(event: { target: unknown; composedPath?: () => unknown[] }) => void>>();
+    addEventListener(type: string, handler: (event: { target: unknown; composedPath?: () => unknown[] }) => void) {
+      this.handlers.set(type, [...(this.handlers.get(type) ?? []), handler]);
+    }
+    dispatch(type: string, event: { target: unknown; composedPath?: () => unknown[] }) {
+      for (const handler of this.handlers.get(type) ?? []) handler(event);
+    }
+  }
   class FakeElement {
+    shadowRoot: FakeShadowRoot | null = null;
     animate(_keyframes?: unknown, options?: { id?: string }) { return new FakeAnimation(options?.id); }
+    attachShadow(_init?: unknown) {
+      const root = new FakeShadowRoot();
+      this.shadowRoot = root;
+      return root;
+    }
+  }
+  // Captured MutationObserver instances: the preload constructs one to scan
+  // for pre-existing shadow roots; tests fire its callback explicitly.
+  const mutationObservers: Array<{ cb: (records: unknown) => void; observe: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn> }> = [];
+  class FakeMutationObserver {
+    observe = vi.fn();
+    disconnect = vi.fn();
+    takeRecords = () => [];
+    constructor(cb: (records: unknown) => void) { mutationObservers.push({ cb, observe: this.observe, disconnect: this.disconnect }); }
   }
   class FakeAudioContext {
     state = 'running';
@@ -163,7 +189,12 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
   // rawWindow: hand the preload the plain win object (no Proxy descriptor
   // rewriting), so non-writable/non-configurable host-control definitions
   // land exactly as they would in a real webview.
-  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass });
+  // Seed the injected host token BEFORE the preload evaluates, exactly like
+  // the backend prepends it to the init script.
+  if (opts.injectedToken !== undefined) {
+    (win as unknown as Record<string, unknown>).__truongpaper_injected_host_token = opts.injectedToken;
+  }
+  runInNewContext(preload, { window: opts.rawWindow ? win : sandboxWindow, document, HTMLMediaElement: Media, AudioNode, Element: FakeElement, AudioContext: FakeAudioContext, performance: clock, Date: FakeDateClass ?? date, Event: FakeEventClass, MutationObserver: FakeMutationObserver });
   // Host controls are token-gated (the wallpaper's own scripts must not be able to
   // unpause/unmute themselves): authenticate like the Rust bridge does, then wrap the
   // controls so existing call sites keep their pre-token signatures. The raw
@@ -188,6 +219,7 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
     win: (opts.rawWindow ? win : sandboxWindow) as unknown as typeof win, playing, idle, animation, reveal, AudioNode, root, clock, wall, date, timeout, interval,
     nativeRequest, nativeCancel, raw, hostToken, timerHandles, clearTimeoutNative, clearIntervalNative,
     FakeElement, FakeAudioContext, FakeAnimation, FakeDateClass, FakeEventClass,
+    FakeShadowRoot, FakeMutationObserver, mutationObservers,
     latestTimer() {
       return [...timerHandles.entries()].at(-1) as [number, { cb: unknown; delay?: number; args: unknown[] }] | undefined;
     },
@@ -197,8 +229,9 @@ function page(authenticate = true, opts: { rawWindow?: boolean; realDate?: boole
       timerHandles.delete(handle);
       (entry.cb as (...a: unknown[]) => void)(...entry.args);
     },
-    fire(type: string, target: unknown) {
-      for (const handler of docHandlers.get(type) ?? []) handler({ target });
+    fire(type: string, target: unknown, path?: unknown[]) {
+      const event = path ? { target, composedPath: () => path } : { target };
+      for (const handler of docHandlers.get(type) ?? []) (handler as (e: unknown) => void)(event);
     },
     frame(time: number) {
       for (const [id, callback] of [...pending]) {
@@ -762,4 +795,272 @@ it('calls interval handlers with window as this and re-arms even when the handle
   p.fireTimerHandle(rearmed[0]);
   expect(handler).toHaveBeenCalledTimes(2);
   expect(thisValue).toBe(win);
+});
+
+it('media pause/ended events clean up tracking, and ended media is not replayed on resume', async () => {
+  const p = page();
+  const { win, playing } = p;
+  // An element NOT in the sandbox querySelectorAll set, so activeMedia
+  // membership is observable through volume syncs (syncMedia only touches
+  // active media plus the document set).
+  const MediaCtor = playing.constructor as unknown as new () => typeof playing;
+  const extra = new MediaCtor();
+  await extra.play(); // tracked by the preload wrapper (master volume still 0)
+  win.__truongpaper_set_volume(0.5);
+  expect(extra.outputLevel()).toBeCloseTo(0.5);
+  // 'ended' event: cleanup removes it from the active set — a later volume
+  // change must not sync it any more (outputLevel stays at the old sync).
+  extra.ended = true;
+  extra.paused = true;
+  extra.dispatchEvent(new Event('ended'));
+  win.__truongpaper_set_volume(0.25);
+  expect(extra.outputLevel()).toBeCloseTo(0.5);
+  // Replay tracks it again; a 'pause' event cleans it up the same way.
+  extra.ended = false;
+  await extra.play();
+  expect(extra.outputLevel()).toBeCloseTo(0.25);
+  extra.paused = true;
+  extra.dispatchEvent(new Event('pause'));
+  win.__truongpaper_set_volume(0.75);
+  expect(extra.outputLevel()).toBeCloseTo(0.25);
+  // Ended media is never replayed by a host pause/resume cycle.
+  extra.ended = true;
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(false);
+  expect(extra.paused).toBe(true);
+  expect(extra.ended).toBe(true);
+  // Same for a document-set medium that was playing when it ended.
+  await playing.play();
+  expect(playing.paused).toBe(false);
+  playing.ended = true;
+  playing.paused = true;
+  playing.dispatchEvent(new Event('ended'));
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(false);
+  expect(playing.paused).toBe(true); // not replayed
+});
+
+it('shadow-tree media: play inside a shadow root pauses and rate-syncs (attachShadow wrap, MutationObserver scan, composedPath)', () => {
+  const p = page();
+  const { win, idle, playing } = p;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_paused(true);
+  // (a) attachShadow wrap: a root created AFTER the preload ran is wired
+  // directly; a play dispatched through it (target retargeted to the host,
+  // real element only in composedPath) pauses + rate-syncs the media.
+  const host = new p.FakeElement();
+  const shadow = host.attachShadow({ mode: 'open' });
+  expect(host.shadowRoot).toBe(shadow);
+  idle.paused = false;
+  shadow.dispatch('play', { target: host, composedPath: () => [idle, shadow, host] });
+  expect(idle.paused).toBe(true);
+  expect(idle.playbackRate).toBe(2);
+  // (b) MutationObserver scan: the preload observed the document element for
+  // added nodes; a host carrying an open shadowRoot in addedNodes gets wired.
+  expect(p.mutationObservers).toHaveLength(1);
+  expect(p.mutationObservers[0].observe).toHaveBeenCalledWith(p.root, { childList: true, subtree: true });
+  const host2 = new p.FakeElement();
+  const shadow2 = new p.FakeShadowRoot();
+  host2.shadowRoot = shadow2;
+  playing.paused = false;
+  p.mutationObservers[0].cb([{ addedNodes: [host2] }]);
+  shadow2.dispatch('play', { target: host2, composedPath: () => [playing, shadow2, host2] });
+  expect(playing.paused).toBe(true);
+  expect(playing.playbackRate).toBe(2);
+  // (c) Document-level composedPath: fire() with a path whose target is the
+  // retargeted host still finds and pauses/syncs the in-shadow media.
+  idle.paused = false;
+  idle.playbackRate = 1;
+  p.fire('play', host, [idle, shadow, host]);
+  expect(idle.paused).toBe(true);
+  expect(idle.playbackRate).toBe(2);
+  win.__truongpaper_set_paused(false);
+});
+
+it('injected host token: locks to the seeded token, is deleted after preload, and a page-set token cannot unlock it', () => {
+  const p = page(false, { injectedToken: 'injected-host-token' });
+  const rawWin = p.win as unknown as Record<string, unknown>;
+  // Consumed during preload init: the global is gone before page code could read it.
+  expect(rawWin.__truongpaper_injected_host_token).toBeUndefined();
+  const { raw, animation } = p;
+  const setPaused = raw.__truongpaper_set_paused as (t: string, paused: boolean) => void;
+  setPaused('wrong-token', true);
+  expect(animation.playState).toBe('running');
+  // A page script racing to lock its OWN token loses: already locked.
+  (rawWin.__truongpaper_set_host_token as (t: string) => void)('page-token');
+  setPaused('page-token', true);
+  expect(animation.playState).toBe('running');
+  // The harness-style post-hoc token does not unlock it either.
+  setPaused('test-host-token', true);
+  expect(animation.playState).toBe('running');
+  // Only the injected token drives the controls.
+  setPaused('injected-host-token', true);
+  expect(animation.playState).toBe('paused');
+  setPaused('injected-host-token', false);
+  expect(animation.playState).toBe('running');
+});
+
+it('FrozenDate: subclass extends Date, Date() call returns a string, statics parse/UTC are inherited', () => {
+  const p = page(true, { realDate: true, withEvent: true });
+  const { win, clock, wall } = p;
+  const WinDate = (win as unknown as { Date: (new (...args: never[]) => Date) & { now: () => number } }).Date;
+  const start = wall.t;
+  clock.t = 100;
+  wall.t = start + 100;
+  const WinDateCtor = WinDate as unknown as new (...args: never[]) => Date;
+  class Sub extends WinDateCtor {}
+  const sub = new Sub();
+  expect(sub).toBeInstanceOf(Sub);
+  expect(sub).toBeInstanceOf(Date);
+  expect(sub.getTime()).toBe(start + 100); // subclass instances join the page clock
+  expect((Sub as unknown as { now: () => number }).now()).toBe(start + 100);
+  // Called without `new`, native Date() returns a string — FrozenDate mirrors it.
+  const called = (WinDate as unknown as () => string)();
+  expect(typeof called).toBe('string');
+  expect(called).toBe(new WinDate().toString());
+  // Statics inherit through the prototype chain the preload sets up.
+  const WinDateStatics = WinDate as unknown as { parse: (s: string) => number; UTC: (...a: number[]) => number };
+  expect(WinDateStatics.parse('1970-01-01T00:00:00.000Z')).toBe(0);
+  expect(WinDateStatics.UTC(1970, 0, 1)).toBe(0);
+  const SubStatics = Sub as unknown as { parse: (s: string) => number; UTC: (...a: number[]) => number };
+  expect(SubStatics.parse('1970-01-01T00:00:00.000Z')).toBe(0);
+  expect(SubStatics.UTC(1970, 0, 1)).toBe(0);
+});
+
+it('event timeStamp is cached per event: re-reads across pause and rate changes keep the first mapped value', () => {
+  const p = page(true, { realDate: true, withEvent: true });
+  const { win, clock, wall } = p;
+  const start = wall.t;
+  clock.t = 100;
+  wall.t = start + 100;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  clock.t = 600;
+  wall.t = start + 600;
+  const ev = new p.FakeEventClass!('ping', clock.t);
+  expect(ev.timeStamp).toBe(1100); // first read at rate 2 maps 600 -> 1100
+  // Pause + real time passing: the SAME event object keeps its stamped value.
+  win.__truongpaper_set_paused(true);
+  clock.t = 1600;
+  wall.t = start + 1600;
+  expect(ev.timeStamp).toBe(1100);
+  // A rate change while paused must not remap already-read events either.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 1 });
+  clock.t = 2600;
+  wall.t = start + 2600;
+  expect(ev.timeStamp).toBe(1100);
+  win.__truongpaper_set_paused(false);
+  clock.t = 2700;
+  wall.t = start + 2700;
+  expect(ev.timeStamp).toBe(1100);
+  // A NEW event first read now maps through the current clock (rate 1):
+  // effective perf time is 2700-2400(paused stretch)=300 -> page 1100+100=1200... pinned via a fresh event's own mapping consistency with performance-based page time of a second read.
+  const ev2 = new p.FakeEventClass!('pong', clock.t);
+  expect(ev2.timeStamp).toBe(ev.timeStamp + 100);
+});
+
+it('redundant set_paused(true) while paused: no clock jump, and a single resume continues cleanly', async () => {
+  const { win, clock, wall, date, playing, animation } = page();
+  await playing.play();
+  const start = wall.t;
+  clock.t = 100;
+  wall.t = start + 100;
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  clock.t = 600;
+  wall.t = start + 600;
+  expect(clock.now()).toBe(1100);
+  expect(date.now()).toBe(start + 1100);
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(true);
+  win.__truongpaper_set_paused(true);
+  expect(animation.playState).toBe('paused');
+  expect(playing.paused).toBe(true);
+  clock.t = 1600;
+  wall.t = start + 1600;
+  // Clocks stay frozen at the pause point despite the redundant pauses
+  // (a guard-less re-pause would reset the pause start and jump on resume).
+  expect(clock.now()).toBe(1100);
+  expect(date.now()).toBe(start + 1100);
+  win.__truongpaper_set_paused(false);
+  clock.t = 1700;
+  wall.t = start + 1700;
+  expect(clock.now()).toBe(1300);
+  expect(date.now()).toBe(start + 1300);
+  expect(animation.playState).toBe('running');
+  expect(playing.paused).toBe(false);
+  // Redundant resume while running is likewise a no-op (no jump).
+  win.__truongpaper_set_paused(false);
+  clock.t = 1800;
+  wall.t = start + 1800;
+  expect(clock.now()).toBe(1500);
+  expect(date.now()).toBe(start + 1500);
+});
+
+it('rate change + set_volume while paused: gain stays 0 while paused, resume thaws at the new rate and volume', () => {
+  const p = page();
+  const { win, clock } = p;
+  const master = { gain: { value: 1 } };
+  const context = {
+    destination: {},
+    state: 'running',
+    createGain: () => master,
+    addEventListener: vi.fn(),
+    suspend: vi.fn(async () => {}),
+    resume: vi.fn(async () => {}),
+  };
+  win.__truongpaper_set_volume(0.5);
+  const node = new p.AudioNode(context);
+  node.connect(context.destination);
+  expect(master.gain.value).toBe(0.5);
+  const tick = vi.fn();
+  clock.t = 0;
+  win.setTimeout(tick, 1000);
+  expect(p.latestTimer()![1].delay).toBe(1000);
+  clock.t = 200;
+  win.__truongpaper_set_paused(true);
+  expect(master.gain.value).toBe(0);
+  // While paused: change rate and volume — gain must STAY 0 (paused master
+  // is silent regardless of the stored volume) and no timer arms.
+  win.__truongpaper_apply_web_adjustments({ playbackSpeed: 2 });
+  win.__truongpaper_set_volume(0.8);
+  expect(master.gain.value).toBe(0);
+  expect(p.timerHandles.size).toBe(0);
+  clock.t = 5000;
+  win.__truongpaper_set_paused(false);
+  // Resume: the NEW volume applies, and the pending timer thaws at the NEW
+  // rate — remaining 800 page-ms re-armed as exactly 400 native ms.
+  expect(master.gain.value).toBe(0.8);
+  const rearmed = p.latestTimer()!;
+  expect(rearmed[1].delay).toBe(400);
+  expect(p.timeout.mock.calls.at(-1)![1]).toBe(400);
+  p.fireTimerHandle(rearmed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+});
+
+it('interval re-arm: rearmed delay encodes duePage (next due) after firing and after pause/resume', () => {
+  const p = page();
+  const { win, clock, clearTimeoutNative } = p;
+  const tick = vi.fn();
+  clock.t = 0;
+  win.setInterval(tick, 1000);
+  const armed = p.latestTimer()!;
+  expect(armed[1].delay).toBe(1000); // duePage 1000, now 0
+  // Fire at t=900: next duePage = max(1000+1000, 900+1000) = 2000, so the
+  // re-armed native delay at t=900 is exactly 1100.
+  clock.t = 900;
+  p.fireTimerHandle(armed[0]);
+  expect(tick).toHaveBeenCalledTimes(1);
+  const rearmed = p.latestTimer()!;
+  expect(rearmed[0]).not.toBe(armed[0]);
+  expect(rearmed[1].delay).toBe(1100);
+  // Pause at t=1500 cancels it; resume re-arms against the SAME duePage
+  // (2000): remaining native delay exactly 500.
+  clock.t = 1500;
+  win.__truongpaper_set_paused(true);
+  expect(clearTimeoutNative).toHaveBeenCalledWith(rearmed[0]);
+  win.__truongpaper_set_paused(false);
+  const thawed = p.latestTimer()!;
+  expect(thawed[0]).not.toBe(rearmed[0]);
+  expect(thawed[1].delay).toBe(500);
+  p.fireTimerHandle(thawed[0]);
+  expect(tick).toHaveBeenCalledTimes(2);
 });

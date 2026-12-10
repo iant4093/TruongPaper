@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { Copy, Lock } from 'lucide-react';
 import { currentWallpaperForMonitor, useAppStore } from '../../store/useAppStore';
 import { sourceFromKey, sourceKey } from '../../lib/format';
-import { toast } from '../../store/feedback';
+import { CancelledError, toast } from '../../store/feedback';
 import { Dropdown } from '../Dropdown';
 import type { MonitorInfo, WallpaperSource } from '../../types/ipc';
 import { wallpaperWrites } from '../../lib/writeQueue';
@@ -60,11 +60,15 @@ const VolumeSlider: React.FC<{ monitor: MonitorInfo; onError: (message: string) 
     wallpaperWrites
       .schedule(key, () => invoke('monitor_set_volume', { monitorId, volume }))
       .then(() => { if (aliveRef.current && seq === changeSeq.current) onSuccess?.(); }, (error) => {
-        if (!aliveRef.current || seq !== changeSeq.current) return;
-        onError(error instanceof Error ? error.message : String(error));
+        if (seq !== changeSeq.current) return;
         // Targeted recovery only: refreshLive re-reads displays/photo status and keeps any
         // still-pending optimistic volume, instead of a full reload clobbering newer ticks.
+        // It is a mount-independent store call, so it runs even when this slider has
+        // unmounted (display switch mid-write): only the parent-owned message is
+        // suppressed then, not the recovery refresh for this monitor's volume.
         void useAppStore.getState().refreshLive().catch(() => {});
+        if (!aliveRef.current) return;
+        onError(error instanceof Error ? error.message : String(error));
       });
   };
   const flush = () => wallpaperWrites.flush(key);
@@ -129,7 +133,11 @@ export const MonitorsView: React.FC = () => {
   ], [wallpapers, playlists, untrustedApps]);
   // A newer picker change supersedes an older one's toasts: only the latest may speak.
   const showsSeq = useRef(0);
-  const setShows = async (monitor: MonitorInfo, key: string) => {
+  // The in-flight picker apply, so clone-to-all can wait it out (serialized
+  // behind it) instead of racing the same displays from a captured snapshot.
+  const pickerInFlightRef = useRef<Promise<void> | null>(null);
+  const setShows = (monitor: MonitorInfo, key: string): Promise<void> => {
+    const run = (async (): Promise<void> => {
     const seq = ++showsSeq.current;
     const source = sourceFromKey(key);
     let label = showsOptions.find(([k]) => k === key)?.[1] ?? 'Photos';
@@ -160,18 +168,41 @@ export const MonitorsView: React.FC = () => {
     } catch (err) {
       if (seq === showsSeq.current) toast.error(err, `Could not change ${name}`);
     }
+    })();
+    pickerInFlightRef.current = run;
+    void run.finally(() => { if (pickerInFlightRef.current === run) pickerInFlightRef.current = null; });
+    return run;
   };
   const [lockScreenPending, setLockScreenPending] = useState(false);
   const [lockScreenStatus, setLockScreenStatus] = useState<string | null>(null);
 
   const active = monitors.find((m) => m.monitorId === selectedMonitorId) ?? monitors[0] ?? null;
   const { wallpaper, photo } = currentWallpaperForMonitor(active ?? undefined, wallpapers, photoStatus);
-  // In span mode the picture on screen is the span source (anchored on the
-  // primary display), so lock-screen enablement derives from what is displayed
-  // there — not from the merely-selected display's own (possibly different) item.
-  const spanSourceMonitor = settings?.multiMonitorMode === 'span'
-    ? (monitors.find((m) => m.isPrimary) ?? monitors[0] ?? active) : active;
-  const { wallpaper: displayWallpaper, photo: displayPhoto } = currentWallpaperForMonitor(spanSourceMonitor ?? undefined, wallpapers, photoStatus);
+  // Lock-screen enablement must derive from the picture the backend will
+  // actually capture for the selected display (its `capture_route`): in span
+  // mode that is the span source (anchored on the primary) only when the
+  // selected display is not pinned to its own per-display runtime AND the
+  // span source's runtime is span-eligible (photo/scene). Otherwise each
+  // display runs/pins its own runtime, and the selected display's own item
+  // is what the still would come from — deriving from the primary
+  // unconditionally would enable/disable against the wrong picture.
+  const spanSourceMonitor = monitors.find((m) => m.isPrimary) ?? monitors[0] ?? active;
+  const isPinnedNative = (m: MonitorInfo | null) => {
+    const item = currentWallpaperForMonitor(m ?? undefined, wallpapers, photoStatus).wallpaper;
+    return !!item && (item.type === 'video' || item.type === 'web' || item.type === 'application');
+  };
+  const isSpanEligibleSource = (m: MonitorInfo | null) => {
+    if (!m) return false;
+    if (m.activeSource.kind === 'photo_api') return true;
+    const { wallpaper: item, photo: itemPhoto } = currentWallpaperForMonitor(m, wallpapers, photoStatus);
+    // A scene stretches; a playlist photo-draw (no workshop item) is a photo.
+    return item?.type === 'scene' || (!!itemPhoto && !item);
+  };
+  const lockSourceMonitor = settings?.multiMonitorMode === 'span' && active && spanSourceMonitor
+    && spanSourceMonitor.monitorId !== active.monitorId
+    && !isPinnedNative(active) && isSpanEligibleSource(spanSourceMonitor)
+    ? spanSourceMonitor : active;
+  const { wallpaper: displayWallpaper, photo: displayPhoto } = currentWallpaperForMonitor(lockSourceMonitor ?? undefined, wallpapers, photoStatus);
   // A volume/other message belongs to the display it was produced for.
   useEffect(() => { setMsg(null); }, [active?.monitorId]);
   // Span only stretches photos and scenes; the backend runs video/web/application per display
@@ -202,7 +233,13 @@ export const MonitorsView: React.FC = () => {
     // Claim the clone synchronously, before any await: a second click during the trust
     // prompt must not start a duplicate clone.
     setCloning(true);
+    // Supersede any picker apply still deciding (its late apply/toast is then
+    // seq-guarded off), and wait out one already in flight so the clone does
+    // not race it on the same displays from a stale snapshot.
+    const seq = ++showsSeq.current;
     try {
+      await pickerInFlightRef.current?.catch(() => {});
+      if (seq !== showsSeq.current) return;
       // Snapshot the source and target list at click time; neither may drift mid-clone.
       const activeId = active.monitorId;
       const activeSource = active.activeSource;
@@ -217,21 +254,45 @@ export const MonitorsView: React.FC = () => {
           forgetUntrusted(wallpaper.wallpaperId);
         }
       }
+      if (seq !== showsSeq.current) return;
       // Continue past a single display's failure and report the partial result,
       // instead of aborting the remaining displays on the first error.
+      // CancelledError is a parked trust prompt, not a failure to toast: it
+      // must never become firstError (that would swallow a later real error
+      // behind the CancelledError toast no-op, and report nothing at all when
+      // every failure was a park). Parked displays are counted and surfaced
+      // as replayable state instead: the trust prompt is showing for one of
+      // them, and the rest stay queued behind the user's confirmation.
       let cloned = 0;
       let failed = 0;
+      let parked = 0;
       let firstError: unknown = null;
       for (const monitorId of targets) {
         if (monitorId === activeId) continue;
-        try { await applyMonitorSource(monitorId, activeSource); cloned += 1; }
-        catch (err) { failed += 1; firstError ??= err; }
+        if (seq !== showsSeq.current) return;
+        try {
+          await applyMonitorSource(monitorId, activeSource);
+          // A resolved apply whose result never landed (superseded in the
+          // store, or a backend no-op) must not count as cloned: verify the
+          // display actually ended up showing the cloned source.
+          const landed = useAppStore.getState().monitors.find((m) => m.monitorId === monitorId);
+          if (!landed || sourceKey(landed.activeSource) !== sourceKey(activeSource)) {
+            failed += 1;
+            firstError ??= new Error(`${monitorLabel(landed ?? (monitors.find((m) => m.monitorId === monitorId) ?? active))} did not change`);
+          } else cloned += 1;
+        }
+        catch (err) {
+          if (err instanceof CancelledError) parked += 1;
+          else { failed += 1; firstError ??= err; }
+        }
       }
-      if (failed === 0) toast.success(`Showing ${describeSource(activeSource, lookup)} on all displays`);
-      else if (cloned > 0) toast.error(firstError, `Showed it on ${cloned + 1} of ${targets.length} displays — the rest could not be changed`);
-      else toast.error(firstError, 'Could not show it on every display');
+      const parkedNote = parked > 0 ? ` ${parked} display${parked === 1 ? '' : 's'} ${parked === 1 ? 'is' : 'are'} waiting on the trust confirmation shown — confirm it, then show on all displays again for the rest.` : '';
+      if (failed === 0 && parked === 0) toast.success(`Showing ${describeSource(activeSource, lookup)} on all displays`);
+      else if (cloned > 0) toast.error(firstError ?? new Error('some displays could not be changed'), `Showed it on ${cloned + 1} of ${targets.length} displays — the rest could not be changed.${parkedNote}`);
+      else if (firstError !== null) toast.error(firstError, `Could not show it on every display.${parkedNote}`);
+      else if (parked > 0) toast.info(`Could not show it on every display yet.${parkedNote}`);
     } catch (err) {
-      toast.error(err, 'Could not show it on every display');
+      if (!(err instanceof CancelledError)) toast.error(err, 'Could not show it on every display');
     } finally {
       setCloning(false);
     }
@@ -245,9 +306,16 @@ export const MonitorsView: React.FC = () => {
     setLockScreenPending(false);
   }, [active?.monitorId, wallpaper?.wallpaperId, photo?.id, displayWallpaper?.wallpaperId, displayPhoto?.id]);
 
+  // Seq-tagged like the other settlements here: a stale save finishing after
+  // a newer one must not toast over it.
+  const reportSeq = useRef(0);
   const report = (action: Promise<unknown>) => {
+    const seq = ++reportSeq.current;
     setMsg(null);
-    action.then(() => toast.success('Saved'), (err) => toast.error(err));
+    action.then(
+      () => { if (seq === reportSeq.current) toast.success('Saved'); },
+      (err) => { if (seq === reportSeq.current) toast.error(err); },
+    );
   };
   const setLockScreen = async () => {
     if (!active) return;
@@ -357,7 +425,9 @@ export const MonitorsView: React.FC = () => {
             description="Update the lock screen still when the primary wallpaper changes."
             checked={settings?.syncLockScreen ?? false}
             onChange={(syncLockScreen) => {
-              const seq = lockScreenSeq.current;
+              // Bump at capture: this save supersedes any in-flight lock-screen
+              // settlement, whose late result must not overwrite this toggle's.
+              const seq = ++lockScreenSeq.current;
               setLockScreenStatus(null);
               void updateSettings({ syncLockScreen }).catch((error) => {
                 if (seq === lockScreenSeq.current) setLockScreenStatus(String(error));

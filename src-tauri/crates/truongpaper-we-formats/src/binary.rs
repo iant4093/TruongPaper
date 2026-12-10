@@ -664,22 +664,47 @@ pub fn decode_tex_mipmap_to_rgba8(
         // (`MAX_TEX_TOTAL_BYTES`) and the renderer's decode estimator, which
         // accounts native + RGBA peaks against the same ceiling.
         const MAX_RGBA_BYTES: u64 = 512 * 1024 * 1024;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(16_384);
-        limits.max_image_height = Some(16_384);
-        limits.max_alloc = Some(MAX_RGBA_BYTES);
-        let mut reader = image::ImageReader::new(std::io::Cursor::new(&mipmap.raw_bytes))
-            .with_guessed_format()
-            .map_err(|e| invalid(format!("FreeImage decode failed: {e}")))?;
-        reader.limits(limits);
-        let img = reader
+        let make_reader = || {
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(16_384);
+            limits.max_image_height = Some(16_384);
+            limits.max_alloc = Some(MAX_RGBA_BYTES);
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(&mipmap.raw_bytes))
+                .with_guessed_format()
+                .map_err(|e| invalid(format!("FreeImage decode failed: {e}")))?;
+            reader.limits(limits);
+            Ok::<_, Error>(reader)
+        };
+        // Probe-reject on the COMBINED peak before decoding (mirrors the renderer's
+        // container-image estimator): `max_alloc` alone caps each allocation at
+        // 512 MiB, but the RGBA conversion holds the native buffer alive while the
+        // RGBA copy allocates, so native + RGBA together must fit the one budget.
+        // A true RGBA8 decode converts in place (no second buffer), so its peak is
+        // the RGBA alone.
+        {
+            use image::ImageDecoder as _;
+            let probe = make_reader()?;
+            let decoder = probe
+                .into_decoder()
+                .map_err(|e| invalid(format!("FreeImage decode failed: {e}")))?;
+            let (w, h) = decoder.dimensions();
+            let native_bpp = (decoder.color_type().bytes_per_pixel() as u64).max(1);
+            let px = u64::from(w).saturating_mul(u64::from(h));
+            let rgba_bytes = px.saturating_mul(4);
+            let peak_bytes = if decoder.color_type() == image::ColorType::Rgba8 {
+                rgba_bytes
+            } else {
+                px.saturating_mul(native_bpp).saturating_add(rgba_bytes)
+            };
+            if peak_bytes > MAX_RGBA_BYTES {
+                return Err(invalid(
+                    "Decoded image too large to convert to RGBA8 within the size cap",
+                ));
+            }
+        }
+        let img = make_reader()?
             .decode()
             .map_err(|e| invalid(format!("FreeImage decode failed: {e}")))?;
-        // The conversion materializes a fresh RGBA buffer (a decoded L8/RGB image at
-        // the dimension caps could expand well past the decode allocation cap), so
-        // bound it by the decoded dimensions before allocating. `into_rgba8()`
-        // consumes the decoded image (no clone when it is already RGBA8), keeping
-        // the peak at decoded-buffer + output rather than two full copies.
         let rgba_bytes = u64::from(img.width())
             .checked_mul(u64::from(img.height()))
             .and_then(|pixels| pixels.checked_mul(4));
@@ -688,7 +713,10 @@ pub fn decode_tex_mipmap_to_rgba8(
                 "Decoded image too large to convert to RGBA8 within the size cap",
             ));
         }
-        return Ok(img.into_rgba8().into_raw());
+        return Ok(match img {
+            image::DynamicImage::ImageRgba8(buf) => buf.into_raw(),
+            other => other.into_rgba8().into_raw(),
+        });
     }
 
     // 2. Native Wallpaper Engine pixel & block-compressed formats.
@@ -701,8 +729,32 @@ pub fn decode_tex_mipmap_to_rgba8(
         .checked_mul(h)
         .filter(|p| p.saturating_mul(4) <= MAX_MIPMAP_BYTES)
         .ok_or_else(|| invalid("Mipmap dimensions too large"))?;
-    let mut out = vec![0u8; pixels * 4];
     let src = &mipmap.raw_bytes;
+    // Validate the SOURCE length against the format's minimum BEFORE allocating the
+    // RGBA output: a header declaring huge dimensions over a tiny payload must be
+    // rejected as truncated instead of forcing a `pixels * 4` allocation (up to the
+    // 1 GiB mipmap cap) for data that is not even present.
+    let required_src = match format {
+        TexFormat::RGBA8888 => pixels.checked_mul(4),
+        TexFormat::R8 => Some(pixels),
+        TexFormat::RG88 => pixels.checked_mul(2),
+        TexFormat::DXT1 => w
+            .div_ceil(4)
+            .checked_mul(h.div_ceil(4))
+            .and_then(|blocks| blocks.checked_mul(8)),
+        TexFormat::DXT3 | TexFormat::DXT5 => w
+            .div_ceil(4)
+            .checked_mul(h.div_ceil(4))
+            .and_then(|blocks| blocks.checked_mul(16)),
+    }
+    .ok_or_else(|| invalid("Mipmap dimensions too large"))?;
+    if src.len() < required_src {
+        return Err(Error::new(
+            ErrorKind::UnexpectedEof,
+            "Truncated mipmap payload",
+        ));
+    }
+    let mut out = vec![0u8; pixels * 4];
     match format {
         TexFormat::RGBA8888 => {
             let expected = pixels * 4;

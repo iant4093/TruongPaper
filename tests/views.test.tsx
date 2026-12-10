@@ -9,6 +9,7 @@ import { installBrowserPreviewMocksIfNeeded } from '../src/dev/mockTauri';
 import { App, STUDIO_TABS } from '../src/App';
 import { TrayApp } from '../src/tray/TrayApp';
 import { useAppStore } from '../src/store/useAppStore';
+import { useFeedback } from '../src/store/feedback';
 
 const tileEls = () => Array.from(document.querySelectorAll<HTMLElement>('[data-grid-select]'));
 
@@ -45,6 +46,7 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  useFeedback.setState({ toasts: [], confirm: null });
   useAppStore.setState(initial, true);
 });
 
@@ -268,6 +270,10 @@ describe('Main studio window', () => {
   it('shows a saved photo after rotation and reapplies it from Photography favorites', async () => {
     await act(async () => { render(<App />); });
     const before = useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']!;
+    // The favorite + rotation this test performs hit the shared preview
+    // backend: whatever failed below, finally un-favorites the photo and
+    // puts it back on screen so later tests see the state they started from.
+    try {
     await act(async () => {
       // Clear any pre-existing sample favorites first: the shared preview
       // backend persists across tests in this file, and leftover favorites
@@ -304,6 +310,15 @@ describe('Main studio window', () => {
     expect(tile.getByRole('button', { name: 'Current' })).toBeTruthy();
     await act(async () => { fireEvent.click(within(document.querySelector('.view-content') as HTMLElement).getByRole('button', { name: 'Next photo' })); });
     expect(useAppStore.getState().photoStatus!.currentPhotoByMonitor['DISPLAY-1']?.id).not.toBe(before.id);
+    } finally {
+      await act(async () => {
+        // Re-apply the pre-test photo (it must still be a favorite to apply),
+        // then remove the favorite this test added.
+        await invoke('photo_set_favorite', { photoId: before.id, favorite: true }).catch(() => {});
+        await invoke('photo_apply_favorite', { monitorId: 'DISPLAY-1', photoId: before.id }).catch(() => {});
+        await invoke('photo_set_favorite', { photoId: before.id, favorite: false }).catch(() => {});
+      });
+    }
   });
 });
 

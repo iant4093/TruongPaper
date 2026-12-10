@@ -295,7 +295,7 @@ impl Resolver<'_> {
             Some(current.clone())
         } else if n == RT_FULL_FRAME_BUFFER {
             Some(RenderTargetId::FullFrame)
-        } else if self.fbos.iter().any(|f| f.name == n) {
+        } else if self.fbos.iter().any(|f| f.name.trim() == n) {
             Some(RenderTargetId::Named {
                 effect: self.effect_index,
                 name: n.to_string(),
@@ -314,7 +314,10 @@ impl Resolver<'_> {
             return None;
         }
         let (fbo, _kind) = rest.rsplit_once('_')?;
-        self.fbos.iter().any(|f| f.name == fbo).then_some(fbo)
+        self.fbos
+            .iter()
+            .any(|f| f.name.trim() == fbo)
+            .then_some(fbo)
     }
 
     fn texture(&self, name: &str, current: &RenderTargetId, slot: u32) -> TextureBinding {
@@ -432,7 +435,9 @@ impl EffectChainPlan {
                 plan.fbos.push(FboDesc {
                     id: RenderTargetId::Named {
                         effect: effect_index,
-                        name: fbo.name.clone(),
+                        // Trimmed at declaration (parser) and here, so the id
+                        // matches the trimmed name `Resolver::target` builds.
+                        name: fbo.name.trim().to_string(),
                     },
                     width: w,
                     height: h,
@@ -462,7 +467,7 @@ impl EffectChainPlan {
                 if pass
                     .command
                     .as_deref()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("copy"))
+                    .is_some_and(|c| c.trim().eq_ignore_ascii_case("copy"))
                 {
                     // An unknown source is as fatal as an unknown target: silently copying
                     // the current buffer instead would corrupt the chain.
@@ -540,13 +545,18 @@ impl EffectChainPlan {
                 let mut textures = BTreeMap::new();
                 textures.insert(0u32, TextureBinding::Target(current.clone()));
                 for (slot, name) in mpass.textures.iter().enumerate().skip(1) {
-                    if let Some(name) = name.as_deref().filter(|n| !n.is_empty()) {
+                    // Whitespace-only names are no texture at all (trim+skip):
+                    // `!is_empty` alone let `" "` become a bogus asset path.
+                    if let Some(name) = name.as_deref().filter(|n| !n.trim().is_empty()) {
                         textures.insert(slot as u32, resolver.texture(name, &current, slot as u32));
                     }
                 }
                 if let Some(over) = over {
-                    for (slot, name) in over.textures.iter().enumerate() {
-                        if let Some(name) = name.as_deref().filter(|n| !n.is_empty()) {
+                    // Capped at the 8 texture slots like the material list
+                    // (parser-truncated) and bind indexes (parser-validated
+                    // < 8): scene override lists are unbounded JSON.
+                    for (slot, name) in over.textures.iter().enumerate().take(8) {
+                        if let Some(name) = name.as_deref().filter(|n| !n.trim().is_empty()) {
                             textures
                                 .insert(slot as u32, resolver.texture(name, &current, slot as u32));
                         }

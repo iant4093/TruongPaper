@@ -41,9 +41,19 @@ pub async fn settings_update(
         // During the updater install window registration is skipped entirely: the
         // shutdown unregistered every shortcut on purpose, and re-arming them here would
         // let a stray press respawn a host the installer is tearing down.
-        let updater_shutdown = crate::commands::updater::updater_shutdown_requested();
-        if !updater_shutdown && (hotkeys_changed || crate::controls::has_orphaned_hotkeys()) {
+        if (hotkeys_changed || crate::controls::has_orphaned_hotkeys())
+            && !crate::commands::updater::updater_shutdown_requested()
+        {
             crate::controls::apply_hotkeys(&app, &after.next_hotkey, &after.pause_hotkey)?;
+            // Double-check (settings-side; the atomic recheck belongs inside
+            // `apply_hotkeys`' own APPLYING lock in `controls.rs`): the flag check
+            // above and the registration are not atomic against the updater
+            // shutdown, which unregisters every shortcut — if the window opened
+            // during registration, unregister again so a stray press cannot
+            // respawn a host the installer is tearing down.
+            if crate::commands::updater::updater_shutdown_requested() {
+                let _ = crate::controls::apply_hotkeys(&app, "", "");
+            }
         }
         // Rollback failures are reported, not just logged: the returned error must say when
         // the hotkeys/autostart could not be put back, or the caller believes the previous
@@ -55,7 +65,12 @@ pub async fn settings_update(
             // re-arm the shortcuts either.
             if hotkeys_changed && !crate::commands::updater::updater_shutdown_requested() {
                 crate::controls::apply_hotkeys(app, &before.next_hotkey, &before.pause_hotkey)
-                    .map_err(|err| format!("could not restore the previous hotkeys: {err}"))
+                    .map_err(|err| format!("could not restore the previous hotkeys: {err}"))?;
+                // Same post-registration double-check as the forward path above.
+                if crate::commands::updater::updater_shutdown_requested() {
+                    let _ = crate::controls::apply_hotkeys(app, "", "");
+                }
+                Ok(())
             } else {
                 Ok(())
             }
@@ -91,8 +106,16 @@ pub async fn settings_update(
         (before, after)
     };
 
-    if before.default_fit_mode != after.default_fit_mode
-        || before.transition_type != after.transition_type
+    // Post-lock effects are re-checked against the updater window one by one: the
+    // install window may have opened while this update waited on the settings lock,
+    // and none of these may respawn/restart a host (renderer restart, caption or
+    // lock-screen sync) the installer is tearing down. The settings themselves are
+    // already persisted above, so skipping an effect only defers it to the next
+    // launch's restore.
+    let updater_shutdown = crate::commands::updater::updater_shutdown_requested;
+    if (before.default_fit_mode != after.default_fit_mode
+        || before.transition_type != after.transition_type)
+        && !updater_shutdown()
     {
         state.host.update_photo_defaults(
             crate::models::IpcFitMode::from_setting(&after.default_fit_mode),
@@ -100,18 +123,21 @@ pub async fn settings_update(
         );
     }
 
-    if before.render_gpu != after.render_gpu {
+    if before.render_gpu != after.render_gpu && !updater_shutdown() {
         state.host.request_renderer_restart();
     }
 
     let overlay = crate::photo_caption::CaptionSettings::from_settings(&after);
-    if crate::photo_caption::CaptionSettings::from_settings(&before) != overlay {
+    if crate::photo_caption::CaptionSettings::from_settings(&before) != overlay
+        && !updater_shutdown()
+    {
         state.host.set_overlay_prefs(overlay);
         crate::commands::photo::refresh_photo_captions(&app);
     }
 
-    if before.adjust_windows_color != after.adjust_windows_color
-        || before.photo_scheme_color != after.photo_scheme_color
+    if (before.adjust_windows_color != after.adjust_windows_color
+        || before.photo_scheme_color != after.photo_scheme_color)
+        && !updater_shutdown()
     {
         crate::accent::refresh(&app);
     }
@@ -125,7 +151,7 @@ pub async fn settings_update(
     }
 
     #[cfg(target_os = "windows")]
-    if before.sync_lock_screen != after.sync_lock_screen {
+    if before.sync_lock_screen != after.sync_lock_screen && !updater_shutdown() {
         super::lock_screen::request_sync(&app);
     }
     let _ = app.emit(crate::models::EVENT_SETTINGS_CHANGED, after);

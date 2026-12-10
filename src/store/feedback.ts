@@ -110,8 +110,16 @@ export const useFeedback = create<FeedbackState>((set, get) => ({
     // Skip (and drop) any settled heads a reset left queued: they must never be promoted.
     const queue = (get().confirmQueue ?? []).filter((queued) => !settledConfirmIds.has(queued.id));
     set({ confirm: queue[0] ?? null, confirmQueue: queue.slice(1) });
-    const resolver = rawConfirmResolvers.get(current) ?? current.resolve;
-    resolver?.(ok);
+    const rawResolver = rawConfirmResolvers.get(current);
+    if (rawResolver) {
+      rawResolver(ok);
+    } else {
+      // A cloned entry (external setState) has no raw resolver: its `resolve` wrapper
+      // early-returns on the id just pre-added above, so bypass that check by removing
+      // the id first — the wrapper then records it settled and resolves the promise.
+      settledConfirmIds.delete(current.id);
+      current.resolve?.(ok);
+    }
   },
 }));
 

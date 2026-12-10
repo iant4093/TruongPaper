@@ -443,17 +443,21 @@ fn encode_checked(source: &Path, expected: Option<(u64, SystemTime)>) -> anyhow:
 /// the fd (regular file, exact size + mtime), reads it bounded, and decodes the bytes
 /// in memory — no path reopen for a swap to redirect.
 fn encode_from_open_file(
-    file: std::fs::File,
+    mut file: std::fs::File,
     source: &Path,
     expected_len: u64,
     expected_modified: SystemTime,
 ) -> anyhow::Result<Vec<u8>> {
-    use std::io::Read;
+    use std::io::{Read, Seek};
     let meta = file.metadata()?;
     anyhow::ensure!(
         meta.is_file() && meta.len() == expected_len && meta.modified()? == expected_modified,
         "preview source changed before decoding"
     );
+    // The caller hashed this fd to fingerprint it (on a cache miss it read to
+    // EOF): rewind before reading the bytes to decode, like the sync path in
+    // `photo_preview`.
+    file.seek(std::io::SeekFrom::Start(0))?;
     let mut contents = Vec::new();
     file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut contents)?;
     anyhow::ensure!(
@@ -464,19 +468,25 @@ fn encode_from_open_file(
     limits.max_image_width = Some(16_384);
     limits.max_image_height = Some(16_384);
     limits.max_alloc = Some(512 * 1024 * 1024);
+    let decode_guessed = |contents: &[u8]| {
+        let mut reader =
+            image::ImageReader::new(std::io::Cursor::new(contents)).with_guessed_format()?;
+        reader.limits(limits.clone());
+        reader.decode()
+    };
     let image = match image::ImageFormat::from_path(source) {
         Ok(format) => {
             let mut reader =
                 image::ImageReader::with_format(std::io::Cursor::new(&contents), format);
-            reader.limits(limits);
-            reader.decode()?
+            reader.limits(limits.clone());
+            match reader.decode() {
+                Ok(image) => image,
+                // Extension-forced format was wrong (mislabeled preview file):
+                // retry with the format guessed from the bytes.
+                Err(_) => decode_guessed(&contents)?,
+            }
         }
-        Err(_) => {
-            let mut reader =
-                image::ImageReader::new(std::io::Cursor::new(&contents)).with_guessed_format()?;
-            reader.limits(limits);
-            reader.decode()?
-        }
+        Err(_) => decode_guessed(&contents)?,
     };
     encode_decoded(image)
 }

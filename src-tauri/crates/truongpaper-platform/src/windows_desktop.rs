@@ -145,14 +145,33 @@ pub(crate) unsafe fn enumerate_monitors_win32_snapshot() -> (Vec<Win32MonitorDes
     let enumeration_complete = !enum_failed && ctx.failures == 0;
     let mut list = ctx.list;
     let identities = crate::display_identity::display_identities();
-    for m in &mut list {
-        m.monitor_id = identities
-            .iter()
-            .find(|d| d.gdi_name.eq_ignore_ascii_case(&m.device_name))
-            .map(|d| d.stable_id.clone())
+    assign_monitor_ids(&mut list, &identities);
+    (list, enumeration_complete)
+}
+
+/// Assigns each monitor its stable id from `identities` (deterministic
+/// per-GDI-name resolution, see
+/// [`crate::display_identity::stable_id_for_gdi_name`]; the volatile GDI
+/// device name when no identity matches).
+fn assign_monitor_ids(
+    monitors: &mut [Win32MonitorDesc],
+    identities: &[crate::display_identity::DisplayIdentity],
+) {
+    for m in monitors.iter_mut() {
+        m.monitor_id = crate::display_identity::stable_id_for_gdi_name(identities, &m.device_name)
+            .map(str::to_string)
             .unwrap_or_else(|| m.device_name.clone());
     }
-    (list, enumeration_complete)
+}
+
+/// Invalidates the cached display identities and re-assigns monitor ids
+/// from a fresh query. Used for poll payloads: they must not carry ids
+/// resolved from the pre-change cache (the snapshot was enumerated before
+/// the invalidation that used to follow it).
+fn refresh_monitor_ids(monitors: &mut [Win32MonitorDesc]) {
+    crate::display_identity::invalidate_display_identities();
+    let identities = crate::display_identity::display_identities();
+    assign_monitor_ids(monitors, &identities);
 }
 
 /// Finds `Progman` / `SHELLDLL_DefView` / `WorkerW` and detects the 24H2 raised layered desktop.
@@ -348,32 +367,60 @@ fn find_progman_hwnd() -> Option<HWND> {
     }
 }
 
+/// Reads a window's extended style, or `None` when the read itself failed
+/// (a zero return is a legitimate style only when no error was set: the
+/// last error is preset to `ERROR_SUCCESS` so a dying handle's failed read
+/// is distinguishable from a real zero style).
+fn read_window_exstyle(hwnd: HWND) -> Option<u32> {
+    use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_SUCCESS};
+    // SAFETY: plain last-error accessors.
+    unsafe { SetLastError(ERROR_SUCCESS) };
+    // SAFETY: read-only style query accepting any handle value.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 };
+    if style == 0 && unsafe { GetLastError() } != ERROR_SUCCESS {
+        return None;
+    }
+    Some(style)
+}
+
 /// Whether Progman carries `WS_EX_NOREDIRECTIONBITMAP` (Windows 11 24H2+ raised
 /// layered desktop). An OS-level property, so a *successful* detection
 /// (Progman found, style read) is cached together with the HWND it was read
 /// from. The cached handle is revalidated on every call by re-finding
-/// Progman and comparing HWNDs (plus the class check): an Explorer restart
-/// can recycle HWND values, and a Progman that died between the lookup and
-/// the style read yields style 0 — caching that `false` (the old behaviour,
-/// and a plain `OnceLock<bool>`'s early-miss latch) misclassified every
-/// later WorkerW-parent check on a 24H2 system. A stale/absent handle is
-/// never cached.
+/// Progman and comparing HWNDs (plus the class check) *and re-reading its
+/// style*: an Explorer restart can recycle HWND values (a new Progman at
+/// the same HWND value must not inherit the old generation's bit), and a
+/// Progman that died between the lookup and the style read yields a failed
+/// (zero-with-error) read — caching that `false` (the old behaviour, and a
+/// plain `OnceLock<bool>`'s early-miss latch) misclassified every later
+/// WorkerW-parent check on a 24H2 system. A stale/absent handle, and a
+/// failed style read, are never cached.
 fn progman_is_raised_layered() -> bool {
     static RAISED: parking_lot::Mutex<Option<(HWND, bool)>> = parking_lot::const_mutex(None);
     let mut cache = RAISED.lock();
     if let Some((hwnd, raised)) = *cache {
         // SAFETY: read-only queries accepting any handle value.
         if find_progman_hwnd() == Some(hwnd) && window_class_is(hwnd, "Progman") {
-            return raised;
+            match read_window_exstyle(hwnd) {
+                Some(style) => {
+                    let fresh = style & WS_EX_NOREDIRECTIONBITMAP.0 != 0;
+                    if fresh != raised {
+                        *cache = Some((hwnd, fresh));
+                    }
+                    return fresh;
+                }
+                // Dying handle (failed read): trust neither the cached bit
+                // nor the zero read — drop and redetect below.
+                None => *cache = None,
+            }
+        } else {
+            // Stale handle (Explorer restarted/recycled it): drop and redetect.
+            *cache = None;
         }
-        // Stale handle (Explorer restarted/recycled it): drop and redetect.
-        *cache = None;
     }
     // SAFETY: read-only window lookup/style query accepting any handle value.
-    let detected = find_progman_hwnd().map(|p| {
-        let raised =
-            unsafe { GetWindowLongPtrW(p, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 };
-        (p, raised)
+    let detected = find_progman_hwnd().and_then(|p| {
+        read_window_exstyle(p).map(|style| (p, style & WS_EX_NOREDIRECTIONBITMAP.0 != 0))
     });
     match detected {
         Some((p, raised)) => {
@@ -743,8 +790,25 @@ impl Drop for LifecycleSlotGuard {
 
 /// Last complete topology fingerprint reported (by the poll loop or the
 /// wndproc), shared so a wndproc-reported change moves the poll baseline
-/// instead of being re-reported as a change by the next poll.
-type TopologyFingerprint = Vec<(String, i32, i32, i32, i32, u32)>;
+/// instead of being re-reported as a change by the next poll. Per monitor:
+/// `(device name, stable id, monitor rect l/t/r/b, work rect l/t/r/b,
+/// is-primary, effective DPI)` — work rect (taskbar-driven work-area
+/// changes), primary flag and stable id are all topology-visible, so all
+/// are fingerprinted.
+type TopologyFingerprint = Vec<(
+    String,
+    String,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    i32,
+    bool,
+    u32,
+)>;
 static TOPOLOGY_BASELINE: parking_lot::Mutex<Option<TopologyFingerprint>> =
     parking_lot::const_mutex(None);
 
@@ -756,7 +820,7 @@ static TOPOLOGY_BASELINE: parking_lot::Mutex<Option<TopologyFingerprint>> =
 /// least one monitor and a non-zero effective DPI for every entry. An
 /// incomplete fingerprint must not be treated as a topology change.
 fn fingerprint_complete(fingerprint: &TopologyFingerprint, enumeration_complete: bool) -> bool {
-    enumeration_complete && !fingerprint.is_empty() && fingerprint.iter().all(|e| e.5 != 0)
+    enumeration_complete && !fingerprint.is_empty() && fingerprint.iter().all(|e| e.11 != 0)
 }
 
 /// Sends one lifecycle event. On failure (receiver gone) the slot is cleared,
@@ -829,22 +893,38 @@ unsafe extern "system" fn lifecycle_wndproc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-/// One topology snapshot: the monitor list, its fingerprint (device, rect,
-/// effective DPI) and whether the underlying enumeration was complete.
+/// One topology snapshot: the monitor list, its fingerprint (device and
+/// stable id, monitor/work rects, primary flag, effective DPI) and whether
+/// the underlying enumeration was complete.
 /// The watcher window is 0x0 on the primary, so `WM_DPICHANGED` never
 /// fires for DPI changes on other monitors; polling this fingerprint catches
 /// them. Callers send `monitors` (not a re-enumeration) as the change
 /// payload, so payload and fingerprint are the same generation.
 fn monitor_topology_snapshot() -> (Vec<Win32MonitorDesc>, TopologyFingerprint, bool) {
-    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
-    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     // SAFETY: read-only enumeration/query calls on current monitor rects.
     unsafe {
         let (monitors, enumeration_complete) = enumerate_monitors_win32_snapshot();
-        let fingerprint = monitors
+        let fingerprint = topology_fingerprint(&monitors);
+        (monitors, fingerprint, enumeration_complete)
+    }
+}
+
+/// The topology fingerprint of an already-enumerated monitor list (see
+/// [`TopologyFingerprint`]). Recomputed from the same list after a stable-id
+/// refresh so the stored baseline and the sent payload stay one generation.
+///
+/// # Safety
+/// Calls read-only monitor/DPI queries on the monitors' rects.
+unsafe fn topology_fingerprint(monitors: &[Win32MonitorDesc]) -> TopologyFingerprint {
+    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    // SAFETY: read-only queries on current monitor rects (see doc comment).
+    unsafe {
+        monitors
             .iter()
             .map(|m| {
                 let r = m.monitor_rect;
+                let w = m.work_rect;
                 let hmon = MonitorFromRect(&r, MONITOR_DEFAULTTONULL);
                 let dpi = if hmon.0.is_null() {
                     0
@@ -854,10 +934,22 @@ fn monitor_topology_snapshot() -> (Vec<Win32MonitorDesc>, TopologyFingerprint, b
                         .map(|_| dx)
                         .unwrap_or(0)
                 };
-                (m.device_name.clone(), r.left, r.top, r.right, r.bottom, dpi)
+                (
+                    m.device_name.clone(),
+                    m.monitor_id.clone(),
+                    r.left,
+                    r.top,
+                    r.right,
+                    r.bottom,
+                    w.left,
+                    w.top,
+                    w.right,
+                    w.bottom,
+                    m.is_primary,
+                    dpi,
+                )
             })
-            .collect();
-        (monitors, fingerprint, enumeration_complete)
+            .collect()
     }
 }
 
@@ -1123,9 +1215,19 @@ fn spawn_desktop_lifecycle_watcher_impl(
                             if fingerprint_complete(&fingerprint, enumeration_complete)
                                 && fingerprint != last_fingerprint
                             {
+                                // Refresh stable ids *before* they are
+                                // assigned into the payload: the snapshot
+                                // above resolved them from the cached
+                                // identities, and invalidating only after
+                                // the snapshot (the old order) sent those
+                                // stale ids. Recompute the fingerprint from
+                                // the refreshed list so the baseline and
+                                // the payload are the same generation.
+                                let mut monitors = monitors;
+                                refresh_monitor_ids(&mut monitors);
+                                let fingerprint = topology_fingerprint(&monitors);
                                 last_fingerprint = fingerprint.clone();
                                 *TOPOLOGY_BASELINE.lock() = Some(fingerprint);
-                                crate::display_identity::invalidate_display_identities();
                                 if !lifecycle_send(DesktopLifecycleEvent::DisplayTopologyChanged(
                                     monitors,
                                 )) {
@@ -1170,9 +1272,10 @@ fn spawn_desktop_lifecycle_watcher_impl(
     }
 }
 
-/// Names of the GPUs that have displays connected (DXGI adapters with outputs), the one with
-/// the most displays first; ties keep DXGI's order, which lists the primary display's GPU
-/// first. Drawing on another GPU costs a copy across the PCIe bus every frame.
+/// Names of the GPUs that have displays connected (DXGI adapters with outputs attached to
+/// the desktop), the one with the most displays first; ties keep DXGI's order, which lists
+/// the primary display's GPU first. Drawing on another GPU costs a copy across the PCIe bus
+/// every frame.
 pub fn display_gpu_names() -> Vec<String> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     // SAFETY: plain DXGI enumeration; every interface is released when dropped.
@@ -1184,9 +1287,19 @@ pub fn display_gpu_names() -> Vec<String> {
         let mut i = 0;
         while let Ok(adapter) = factory.EnumAdapters1(i) {
             i += 1;
-            let mut outputs = 0;
-            while adapter.EnumOutputs(outputs).is_ok() {
-                outputs += 1;
+            // Count only outputs attached to the desktop: an adapter whose
+            // connectors are all disconnected (or disabled) has no displays
+            // and must not be named as a display GPU.
+            let mut outputs = 0u32;
+            let mut index = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(index) {
+                index += 1;
+                if output
+                    .GetDesc()
+                    .is_ok_and(|desc| desc.AttachedToDesktop.as_bool())
+                {
+                    outputs += 1;
+                }
             }
             if outputs == 0 {
                 continue;

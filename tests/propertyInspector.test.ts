@@ -57,7 +57,7 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
   });
 
   it('treats the mixed WE bool encodings consistently (evaluator and checkbox)', () => {
-    const enc = { s0: '0', sf: 'false', s1: '1', st: 'true', n0: 0, n1: 1, bt: true, bf: false, sp: ' True ', sf2: 'FALSE', s1p: ' 1 ', s0p: ' 0 ' };
+    const enc = { s0: '0', sf: 'false', s1: '1', st: 'true', n0: 0, n1: 1, bt: true, bf: false, sp: ' True ', sf2: 'FALSE', s1p: ' 1 ', s0p: ' 0 ', s100: '1.00', s01: '01', szero: '0.0', sempty: '' };
     // Bare truthiness: string '0'/'false' are OFF despite being non-empty strings.
     expect(evaluatePropertyCondition('s0.value', enc)).toBe(false);
     expect(evaluatePropertyCondition('!s0.value', enc)).toBe(true);
@@ -96,6 +96,23 @@ describe('Safe Tokenized Condition Evaluator (evaluatePropertyCondition)', () =>
     expect(propertyBoolValue(' 1 ')).toBe(true);
     expect(propertyBoolValue(' 0 ')).toBe(false);
     expect(propertyBoolValue(undefined)).toBe(false);
+    // Numeric spellings of 0/1: the evaluator's asBool takes the numeric path
+    // ('1.00'/'01' are 1 — true; '0.0' is 0 — false; '' is Number('')===0 —
+    // false). The checkbox helper must agree on every one of them; a helper
+    // that only matches the exact strings 'true'/'1' diverges on '1.00'/'01'.
+    expect(evaluatePropertyCondition('s100.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('s01.value', enc)).toBe(true);
+    expect(evaluatePropertyCondition('szero.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition('sempty.value', enc)).toBe(false);
+    expect(evaluatePropertyCondition("s100.value == true", enc)).toBe(true);
+    expect(evaluatePropertyCondition("s01.value == 1", enc)).toBe(true);
+    expect(evaluatePropertyCondition("szero.value == false", enc)).toBe(true);
+    expect(propertyBoolValue('1.00')).toBe(true);
+    expect(propertyBoolValue('01')).toBe(true);
+    expect(propertyBoolValue('0.0')).toBe(false);
+    expect(propertyBoolValue('')).toBe(false);
+    expect(propertyBoolValue(' 1.00 ')).toBe(true);
+    expect(propertyBoolValue('00.0')).toBe(false);
   });
 
   it('evaluates compound && and || numeric and string comparisons', () => {

@@ -206,10 +206,67 @@ fn region_override(locale: &str) -> Option<String> {
     None
 }
 
+/// Likely region for a regionless locale language (CLDR likely-subtag
+/// maximization, common languages only): `fr` -> `FR` (24-hour), `de` ->
+/// `DE`, `es` -> `ES`, `zh_Hans` -> `CN` (24-hour), `zh_Hant` -> `TW`.
+/// The caller keeps the `US` fallback only for `en` and for languages not
+/// listed here, instead of defaulting every regionless locale to the US
+/// 12-hour clock. `script` is the locale's 4-letter script subtag when
+/// present (`Hans`/`Hant`, `Latn`, ...).
+fn likely_region(language: &str, script: Option<&str>) -> Option<&'static str> {
+    match language {
+        "en" => Some("US"),
+        "fr" => Some("FR"),
+        "de" => Some("DE"),
+        "es" => Some("ES"),
+        "it" => Some("IT"),
+        "pt" => Some("PT"),
+        "nl" => Some("NL"),
+        "da" => Some("DK"),
+        "sv" => Some("SE"),
+        "no" | "nb" | "nn" => Some("NO"),
+        "fi" => Some("FI"),
+        "pl" => Some("PL"),
+        "cs" => Some("CZ"),
+        "sk" => Some("SK"),
+        "hu" => Some("HU"),
+        "ro" => Some("RO"),
+        "bg" => Some("BG"),
+        "uk" => Some("UA"),
+        "el" => Some("GR"),
+        "tr" => Some("TR"),
+        "ru" => Some("RU"),
+        "ja" => Some("JP"),
+        "ko" => Some("KR"),
+        "zh" => Some(
+            if matches!(script, Some(s) if s.eq_ignore_ascii_case("Hant")) {
+                "TW"
+            } else {
+                // `zh_Hans` (and bare `zh`) maximizes to mainland China.
+                "CN"
+            },
+        ),
+        "ar" => Some("EG"),
+        "he" => Some("IL"),
+        "fa" => Some("IR"),
+        "hi" => Some("IN"),
+        "ur" => Some("PK"),
+        "th" => Some("TH"),
+        "vi" => Some("VN"),
+        "id" => Some("ID"),
+        "ms" => Some("MY"),
+        "fil" | "tl" => Some("PH"),
+        _ => None,
+    }
+}
+
 /// Whether a macOS locale (`en_US`, `zh_Hans_US`, `en_US@rg=GBZZ`, ...) defaults to
-/// 12-hour time. An `@rg=` region override wins over the locale's region subtag, and
-/// language+region entries win over the bare region (CLDR: `fr_CA` prefers `H`
-/// although `CA` prefers `h`, and `en_001` prefers `h` although `001` prefers `H`).
+/// 12-hour time. An `@rg=` region override wins over the locale's region subtag, a
+/// regionless locale takes its language's likely region (see
+/// [`likely_region`]: bare `fr` is `fr_FR`, 24-hour — not the US fallback),
+/// and language+region entries win over the bare region (CLDR: `fr_CA`
+/// prefers `H` although `CA` prefers `h`, and `en_001` prefers `h`
+/// although `001` prefers `H`).
 pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
     // Language+region preferred-hour-cycle overrides that contradict the bare region.
     fn locale_override(language: &str, region: &str) -> Option<bool> {
@@ -224,14 +281,25 @@ pub fn locale_defaults_to_12_hour(locale: &str) -> bool {
         }
     }
     let base = locale.split('@').next().unwrap_or_default();
-    let mut subtags = base.split(['_', '-']);
-    let language = subtags.next().unwrap_or_default().to_ascii_lowercase();
-    let region_from_subtag = subtags.find(|sub| {
+    let subtags: Vec<&str> = base.split(['_', '-']).collect();
+    let language = subtags
+        .first()
+        .copied()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let rest = subtags.get(1..).unwrap_or_default();
+    let region_from_subtag = rest.iter().copied().find(|sub| {
         (sub.len() == 2 && sub.bytes().all(|b| b.is_ascii_alphabetic()))
             || (sub.len() == 3 && sub.bytes().all(|b| b.is_ascii_digit()))
     });
+    let script_from_subtag = rest
+        .iter()
+        .copied()
+        .find(|sub| sub.len() == 4 && sub.bytes().all(|b| b.is_ascii_alphabetic()));
     let region = region_override(locale)
         .or_else(|| region_from_subtag.map(|r| r.to_ascii_uppercase()))
+        .or_else(|| likely_region(&language, script_from_subtag).map(str::to_string))
+        // US fallback only for `en` (mapped above) and unknown languages.
         .unwrap_or_else(|| "US".to_string());
     if let Some(is_12) = locale_override(&language, &region) {
         return is_12;
@@ -367,6 +435,29 @@ mod tests {
         // Script subtags are skipped when looking for the region.
         assert!(locale_defaults_to_12_hour("zh_Hans_US"));
         assert!(!locale_defaults_to_12_hour("de_DE"));
+    }
+
+    #[test]
+    fn regionless_locales_use_the_likely_region_not_us() {
+        // Bare language tags maximize to their likely region (CLDR), whose
+        // clock may be 24-hour — the US 12-hour fallback is only for
+        // `en`/unknown languages.
+        assert!(!locale_defaults_to_12_hour("fr")); // fr_FR
+        assert!(!locale_defaults_to_12_hour("de")); // de_DE
+        assert!(!locale_defaults_to_12_hour("es")); // es_ES
+        assert!(!locale_defaults_to_12_hour("zh_Hans")); // zh_Hans_CN
+        assert!(!locale_defaults_to_12_hour("zh")); // zhHans -> CN
+        assert!(locale_defaults_to_12_hour("zh_Hant")); // zh_Hant -> TW (`h`)
+        assert!(!locale_defaults_to_12_hour("it")); // it_IT
+        assert!(!locale_defaults_to_12_hour("ja")); // ja_JP
+        assert!(locale_defaults_to_12_hour("ko")); // ko_KR (`h`)
+        assert!(locale_defaults_to_12_hour("hi")); // hi_IN (`h`)
+        assert!(locale_defaults_to_12_hour("en")); // en -> US fallback
+        assert!(locale_defaults_to_12_hour("xx")); // unknown -> US fallback
+        assert!(locale_defaults_to_12_hour("")); // empty -> US fallback
+                                                 // An explicit region still wins over the likely region.
+        assert!(!locale_defaults_to_12_hour("fr_CA"));
+        assert!(locale_defaults_to_12_hour("es_MX")); // es_MX is `h`, not es_ES
     }
 
     #[test]

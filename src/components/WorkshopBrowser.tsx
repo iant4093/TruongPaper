@@ -1,5 +1,5 @@
 import { Dropdown } from './Dropdown';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { ChevronLeft, ChevronRight, Search, SlidersHorizontal, Star } from 'lucide-react';
 import type { WorkshopBrowsePage, WorkshopBrowseQuery, WorkshopSort } from '../types/ipc';
@@ -43,9 +43,26 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   }, [active, closePreview]);
 
   // A preview error belongs to the search/filter context it failed in: changing
-  // the search, a filter/sort, or the tab must clear it, not only the next
-  // preview attempt (which is where it was previously cleared).
-  useEffect(() => { setPreviewError(null); }, [active, query.search, query.sort, query.days, query.tags]);
+  // the search, a filter/sort, the page, or the tab must clear it, not only
+  // the next preview attempt (which is where it was previously cleared). A
+  // query change also cancels any preview from the old context: bump the
+  // request token and close the store preview (which itself invalidates an
+  // in-flight inspect in the store), so a late inspect cannot open a modal
+  // for results the user has already moved away from.
+  const prevQueryRef = useRef({ search: query.search, sort: query.sort, days: query.days, tags: query.tags, page: query.page });
+  useEffect(() => {
+    setPreviewError(null);
+    const prev = prevQueryRef.current;
+    const cur = { search: query.search, sort: query.sort, days: query.days, tags: query.tags, page: query.page };
+    prevQueryRef.current = cur;
+    if (prev.search !== cur.search || prev.sort !== cur.sort || prev.days !== cur.days
+      || prev.page !== cur.page || JSON.stringify(prev.tags) !== JSON.stringify(cur.tags)) {
+      previewRequest.current += 1;
+      closePreview();
+      setPreviewing(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, query.search, query.sort, query.days, query.tags, query.page]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -87,12 +104,45 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
   // Unmounting cancels any preview this view started, in the store too, so a late
   // inspect response cannot open the modal after the user has left.
   useEffect(() => () => { previewRequest.current++; closePreview(); }, [closePreview]);
+  // Tiles are disabled while a preview opens, which drops the focused tile
+  // to <body>. Remember the activated tile so focus can be restored to it
+  // when the preview settles (failure) or its modal closes (success) — not
+  // only when a later browse load settles.
+  const activatedTileRef = useRef<string | null>(null);
+  const inspectedId = useAppStore((s) => s.inspectedWorkshop?.workshopId ?? null);
+  const focusPreviewTile = useCallback((id: string) => {
+    const escaped = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
+    document.querySelector<HTMLElement>(`[data-workshop-tile="${escaped}"]`)?.focus();
+  }, []);
+  const prevInspectedRef = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = prevInspectedRef.current;
+    prevInspectedRef.current = inspectedId;
+    if (prev !== null && inspectedId === null && activatedTileRef.current) {
+      const id = activatedTileRef.current;
+      activatedTileRef.current = null;
+      if (active && document.activeElement === document.body) focusPreviewTile(id);
+    }
+  }, [inspectedId, active, focusPreviewTile]);
   const preview = async (id: string) => {
     const request = ++previewRequest.current;
+    activatedTileRef.current = id;
     setPreviewing(id); setPreviewError(null);
     try { await inspect(id); }
     catch (err) { if (request === previewRequest.current) setPreviewError(err instanceof Error ? err.message : String(err)); }
-    finally { if (request === previewRequest.current) setPreviewing(null); }
+    finally {
+      if (request === previewRequest.current) {
+        setPreviewing(null);
+        // Settle without a modal (inspect failed): restore the activated
+        // tile if the disable dropped focus to <body>. When a modal did
+        // open it owns focus now; the inspected-id effect above restores
+        // the tile when that modal closes instead.
+        requestAnimationFrame(() => {
+          if (request !== previewRequest.current) return;
+          if (!useAppStore.getState().inspectedWorkshop && document.activeElement === document.body) focusPreviewTile(id);
+        });
+      }
+    }
   };
   const update = (partial: Partial<WorkshopBrowseQuery>) => {
     // Resubmitting the unchanged search at page 1 is a no-op: don't mint a new
@@ -182,7 +232,7 @@ export const WorkshopBrowser: React.FC<{ active?: boolean }> = ({ active = true 
       {/^(sign in to steam|steam login required)/i.test(previewError) && <button className="button" onClick={openAuth}>Sign in</button>}</div>}
     <div ref={gridRef} className="wallpaper-grid workshop-browse-grid" aria-busy={loading}
       style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
-      {!loading && !error && data?.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" aria-label={`Preview ${item.title}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
+      {!loading && !error && data?.items.map((item) => <button key={item.workshopId} type="button" className="workshop-result card" data-workshop-tile={item.workshopId} aria-label={`Preview ${item.title}`} onClick={() => void preview(item.workshopId)} disabled={!!previewing}>
         <Thumb src={safeWorkshopPreviewUrl(item.previewUrl)} alt={item.title} height={150} lazy />
         <div className="workshop-result-body"><div className="workshop-result-type"><span>{workshopTypeFromTags(item.tags)}</span><span>{guest[item.workshopId] === 'available' && <span className="workshop-mirror-badge" title="Available on GGNetwork, a third-party mirror">GGNetwork</span>}{installedIds.has(item.workshopId) ? 'Installed' : previewing === item.workshopId ? 'Opening…' : ''}</span></div>
           <div className="workshop-result-title" title={item.title}>{item.title}</div>

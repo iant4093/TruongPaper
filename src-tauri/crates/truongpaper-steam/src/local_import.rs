@@ -110,10 +110,24 @@ pub fn planned_local_import_id_in(source: &Path, local_root: Option<&Path>) -> O
         if !parsed.is_object() {
             return None;
         }
+        // Mirror the staged-payload checks `import_local` runs before the swap
+        // (payload containment inside the folder, regular non-empty file, video
+        // container header): a project whose payload would fail there yields no
+        // planned id, so callers never release files for an import that then fails.
+        validate_staged_payload(&canonical, &parsed).ok()?;
         // Same tree limits as import (symlinks anywhere / oversize / too many entries).
         measure(&canonical, 0, &mut 0).ok()?;
     } else if meta.is_file() {
         if !is_video(&canonical) || meta.len() == 0 || meta.len() > MAX_IMPORT_BYTES {
+            return None;
+        }
+        // Mirror the staged video-header check the copied file must pass.
+        let ext = canonical
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !video_header_matches(&canonical, &ext).unwrap_or(false) {
             return None;
         }
     } else {
@@ -283,13 +297,41 @@ fn install(staging: &Path, local_root: &Path, folder: &str) -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// Spot-checks the STAGED payload named by the project's `file` field before
-/// the install swap: it must exist as a regular non-empty file, and a video
-/// payload must carry its container header (ISO-BMFF `ftyp`/`moov`/… box for
-/// mp4/mov, EBML magic for webm/mkv). A truncated or swapped-mid-copy payload
-/// aborts here, with the previous good import untouched.
-fn validate_staged_payload(staged: &Path, project: &serde_json::Value) -> Result<()> {
+/// Container-header sniff for a video payload: ISO-BMFF box type at bytes 4..8
+/// (`ftyp`/`moov`/`free`/`skip`/`mdat`/`wide`) or EBML magic (WebM/Matroska). A
+/// known extension pins the expected family; an unknown or missing extension must
+/// still match one of the two families — a video-typed payload with no recognisable
+/// container header is rejected regardless of how it is named.
+fn video_header_matches(path: &Path, ext: &str) -> Result<bool> {
     use std::io::Read as _;
+    let mut head = [0u8; 12];
+    let mut f = fs::File::open(path)?;
+    let n = f.read(&mut head)?;
+    let is_bmff = n >= 8
+        && [
+            b"ftyp".as_slice(),
+            b"moov".as_slice(),
+            b"free".as_slice(),
+            b"skip".as_slice(),
+            b"mdat".as_slice(),
+            b"wide".as_slice(),
+        ]
+        .contains(&&head[4..8]);
+    let is_ebml = n >= 4 && head[..4] == [0x1a, 0x45, 0xdf, 0xa3];
+    Ok(match ext {
+        "mp4" | "mov" => is_bmff,
+        "webm" | "mkv" => is_ebml,
+        _ => is_bmff || is_ebml,
+    })
+}
+
+/// Spot-checks the STAGED payload named by the project's `file` field before
+/// the install swap: the named path must stay INSIDE the staged dir (no absolute
+/// path, no `..` or other escaping components, and no symlink resolving outside),
+/// exist as a regular non-empty file, and a video payload must carry its
+/// container header (see [`video_header_matches`]). A truncated or
+/// swapped-mid-copy payload aborts here, with the previous good import untouched.
+fn validate_staged_payload(staged: &Path, project: &serde_json::Value) -> Result<()> {
     let Some(file) = project
         .get("file")
         .and_then(|v| v.as_str())
@@ -297,7 +339,16 @@ fn validate_staged_payload(staged: &Path, project: &serde_json::Value) -> Result
     else {
         return Ok(());
     };
-    let payload = staged.join(file);
+    let rel = Path::new(file);
+    ensure!(
+        rel.is_relative()
+            && rel.components().all(|c| matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )),
+        "The staged copy's main file escapes the staged folder."
+    );
+    let payload = staged.join(rel);
     let meta =
         fs::symlink_metadata(&payload).context("The staged copy is missing its main file.")?;
     ensure!(
@@ -305,36 +356,33 @@ fn validate_staged_payload(staged: &Path, project: &serde_json::Value) -> Result
         "The staged copy is missing its main file."
     );
     ensure!(meta.len() > 0, "The staged copy's main file is empty.");
+    // Containment on canonical forms: a symlink inside the staged tree that
+    // resolves outside it must not be followed out.
+    let staged_canon = staged
+        .canonicalize()
+        .context("The staged copy is missing its main file.")?;
+    let payload_canon = payload
+        .canonicalize()
+        .context("The staged copy is missing its main file.")?;
+    ensure!(
+        payload_canon.starts_with(&staged_canon),
+        "The staged copy's main file escapes the staged folder."
+    );
     let kind = project
         .get("type")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     if kind == "video" {
-        let mut head = [0u8; 12];
-        let mut f = fs::File::open(&payload)?;
-        let n = f.read(&mut head)?;
-        let ext = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-        match ext.as_str() {
-            "mp4" | "mov" => ensure!(
-                n >= 8
-                    && [
-                        b"ftyp".as_slice(),
-                        b"moov".as_slice(),
-                        b"free".as_slice(),
-                        b"skip".as_slice(),
-                        b"mdat".as_slice(),
-                        b"wide".as_slice(),
-                    ]
-                    .contains(&&head[4..8]),
-                "The staged copy's video file does not look like an MP4 or MOV video."
-            ),
-            "webm" | "mkv" => ensure!(
-                n >= 4 && head[..4] == [0x1a, 0x45, 0xdf, 0xa3],
-                "The staged copy's video file does not look like a WebM or MKV video."
-            ),
-            _ => {}
-        }
+        let ext = rel
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        ensure!(
+            video_header_matches(&payload_canon, &ext)?,
+            "The staged copy's video file does not look like a video."
+        );
     }
     Ok(())
 }
@@ -470,8 +518,15 @@ fn newest_mtime_within(
         seen: &mut usize,
         newest: &mut Option<std::time::SystemTime>,
         fresh_after: std::time::SystemTime,
+        depth: usize,
     ) -> bool {
         // Returns false when the walk must abort as "not provably stale".
+        // Depth cap (the import walk's own limit): a pathologically deep tree
+        // must not overflow the stack via unbounded recursion; past the cap the
+        // measurement is incomplete and the folder is kept.
+        if depth > MAX_DEPTH {
+            return false;
+        }
         *seen += 1;
         if *seen > MAX_SWEEP_VISITS {
             return false;
@@ -508,7 +563,7 @@ fn newest_mtime_within(
             }
             let path = entry.path();
             if kind.is_dir() {
-                if !walk(&path, seen, newest, fresh_after) {
+                if !walk(&path, seen, newest, fresh_after, depth + 1) {
                     return false;
                 }
             } else if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
@@ -523,7 +578,7 @@ fn newest_mtime_within(
         true
     }
     let mut newest = None;
-    walk(dir, &mut 0, &mut newest, fresh_after)
+    walk(dir, &mut 0, &mut newest, fresh_after, 0)
         .then_some(newest)
         .flatten()
 }
@@ -770,8 +825,13 @@ mod tests {
         fs::create_dir_all(&no_project).unwrap();
         assert_eq!(planned_local_import_id(&no_project), None);
         let video = base.join("clip.mp4");
-        fs::write(&video, [0u8; 4]).unwrap();
+        fs::write(&video, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00").unwrap();
         assert!(planned_local_import_id(&video).is_some());
+        // A headerless garbage .mp4 would fail the staged header check on import,
+        // so the planned id mirrors that and refuses it up front.
+        let garbage = base.join("garbage.mp4");
+        fs::write(&garbage, [0u8; 4]).unwrap();
+        assert_eq!(planned_local_import_id(&garbage), None);
         let text = base.join("notes.txt");
         fs::write(&text, "x").unwrap();
         assert_eq!(planned_local_import_id(&text), None);

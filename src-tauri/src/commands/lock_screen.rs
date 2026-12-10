@@ -61,6 +61,11 @@ mod sync {
         tauri::async_runtime::spawn(async move {
             let mut last = None;
             let mut last_signature: Option<Option<SyncIdentity>> = None;
+            // Consecutive-failure backoff for the poll wait below: starts at the 2s
+            // poll cadence, doubles per failed/no-still pass up to ~60s (a wallpapers-
+            // with-no-still source would otherwise retry every 2s forever), and
+            // resets on a successful apply.
+            let mut retry_wait = std::time::Duration::from_secs(2);
             loop {
                 // Wake on wallpaper-changed/toggle notifications, but also poll: no
                 // event fires for a span toggle / route rearrangement (the host/setting
@@ -69,8 +74,7 @@ mod sync {
                 // monitor + generation + wallpaper/source identity) changes exactly
                 // when the still source would, so a changed signature runs an update
                 // pass even without a notification.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), pending.notified())
-                    .await;
+                let _ = tokio::time::timeout(retry_wait, pending.notified()).await;
                 let state = app.state::<AppState>();
                 if !state.settings.lock().sync_lock_screen {
                     last = None;
@@ -81,20 +85,24 @@ mod sync {
                 if last_signature.is_some() && last_signature == Some(signature.clone()) {
                     continue;
                 }
-                // Record only the signature captured *before* the pass, and only when
-                // the pass actually applied a still. Recording a signature recomputed
-                // after the pass would mark a wallpaper that changed (and aborted the
-                // encode) mid-pass as handled, so its still would never be applied;
-                // recording on Err / no-still / aborted passes would likewise skip
-                // retries. Failures and no-still passes simply retry next poll (the
-                // loop's existing timeout cadence bounds them).
+                // Record the signature the pass actually *applied* (returned by
+                // `update`), not the pre-pass snapshot above: the wallpaper can
+                // change between this snapshot and the pass's own capture, and
+                // recording the pre-pass one would leave the applied key
+                // unrecorded (a redundant pass) — recording anything on Err /
+                // no-still / aborted passes would skip retries instead. Failures
+                // and no-still passes back off exponentially (see `retry_wait`).
                 match update(&app, &state, &mut last).await {
-                    Ok(true) => {
-                        last_signature = Some(signature);
+                    Ok(Some(applied)) => {
+                        last_signature = Some(applied);
+                        retry_wait = std::time::Duration::from_secs(2);
                     }
-                    Ok(false) => {}
+                    Ok(None) => {
+                        retry_wait = (retry_wait * 2).min(std::time::Duration::from_secs(60));
+                    }
                     Err(error) => {
                         tracing::warn!("could not sync lock screen: {error}");
+                        retry_wait = (retry_wait * 2).min(std::time::Duration::from_secs(60));
                     }
                 }
             }
@@ -107,28 +115,29 @@ mod sync {
         }
     }
 
-    /// `Ok(true)` = a still was applied (or was already applied for this identity);
-    /// `Ok(false)` = nothing applied this pass (no usable still, or the wallpaper
-    /// changed mid-encode/mid-apply and the result was dropped) — the caller must not
+    /// `Ok(Some(key))` = a still was applied for `key` (or was already applied for
+    /// this identity) — the caller records that applied key; `Ok(None)` = nothing
+    /// applied this pass (no usable still, or the wallpaper changed
+    /// mid-encode/mid-apply and the result was dropped) — the caller must not
     /// record the pass's signature as handled then.
     async fn update(
         app: &AppHandle,
         state: &AppState,
         last: &mut Option<SyncIdentity>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<SyncIdentity>, String> {
         let _setting = SET_LOCK_SCREEN.lock().await;
         if !state.settings.lock().sync_lock_screen {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(monitor) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some((effective_id, generation, wallpaper_id, wallpaper_source, source)) =
             capture_source(state, &monitor.id).await?
         else {
             // Some wallpapers have no local still. Leave the last usable image in place.
             // (Unexpected failures — e.g. the DB read — propagate and are logged by the caller.)
-            return Ok(false);
+            return Ok(None);
         };
         // Keyed by the routed (span-source) monitor: in span mode the primary's own
         // runtime may be empty while the shown wallpaper lives on the source monitor.
@@ -136,7 +145,7 @@ mod sync {
         // change on every source/wallpaper switch under the same runtime.
         let key = (effective_id, generation, wallpaper_id, wallpaper_source);
         if last.as_ref() == Some(&key) {
-            return Ok(true);
+            return Ok(Some(key));
         }
         let folder = state.app_data_dir.join("lock-screen").join("sync");
         let output = prepare_output(source, folder.clone()).await?;
@@ -146,7 +155,7 @@ mod sync {
             || !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3)
         {
             let _ = tokio::fs::remove_file(&output).await;
-            return Ok(false);
+            return Ok(None);
         }
         if let Err(error) = apply_still(app.clone(), output.clone()).await {
             let _ = tokio::fs::remove_file(&output).await;
@@ -156,9 +165,9 @@ mod sync {
         // pass that applies the correct still, so do not record this stale generation as
         // done (and leave its file for that pass to replace/prune).
         if !still_current_route(state, &monitor.id, &key.0, key.1, &key.2, &key.3) {
-            return Ok(false);
+            return Ok(None);
         }
-        *last = Some(key);
+        *last = Some(key.clone());
         // Keep the image Windows currently references; replace it with a new filename each time.
         if let Ok(mut files) = tokio::fs::read_dir(folder).await {
             while let Ok(Some(file)) = files.next_entry().await {
@@ -168,7 +177,7 @@ mod sync {
                 }
             }
         }
-        Ok(true)
+        Ok(Some(key))
     }
 }
 

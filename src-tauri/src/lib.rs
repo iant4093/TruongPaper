@@ -375,14 +375,26 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
              close-to-hide is disabled so the Studio window can still close the app"
         );
     }
-    if tray_reopenable {
-        // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
-        if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview_window("main") {
+        if tray_reopenable {
+            // Closing Studio hides it. The tray keeps running and uses it for Pause and Next.
             let studio = window.clone();
             window.on_window_event(move |event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = studio.hide();
+                }
+            });
+        } else {
+            // No visible tray to reopen Studio from: destroying only the Studio
+            // window would strand a windowless process while the Web/Video
+            // wallpaper windows stay alive (Tauri exits only once every window
+            // is destroyed). Exit the app instead so all windows are torn down.
+            let studio = window.clone();
+            window.on_window_event(move |event| {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    studio.app_handle().exit(0);
                 }
             });
         }

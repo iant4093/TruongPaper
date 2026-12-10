@@ -54,11 +54,15 @@
   let cachedProps = null;
   let cachedGeneral = null;
   let propertyListener = undefined;
-  // Last successful delivery per listener+method ({fn, payload} by identity),
-  // so the late-appearance watcher below can replay a buffered payload to a
-  // newly-appearing method exactly once — never duplicating a delivery the
-  // setter/dispatch path already made with that same payload object.
+  // Successful deliveries per listener+method: a small bounded set of
+  // {fn, payload} pairs (by identity), so the late-appearance watcher below
+  // can replay a buffered payload to a newly-appearing method exactly once —
+  // never duplicating a delivery the setter/dispatch path already made with
+  // that same payload object, and never re-delivering to a method that
+  // returns (A -> B -> A) while the same payload is still buffered (a single
+  // remembered pair per method forgot A as soon as B was delivered to).
   const lastDelivered = new WeakMap();
+  const DELIVERED_SET_LIMIT = 8;
   const recordDelivery = (listener, name, fn, payload) => {
     try {
       let rec = lastDelivered.get(listener);
@@ -66,18 +70,63 @@
         rec = {};
         lastDelivered.set(listener, rec);
       }
-      rec[name] = { fn, payload };
+      let entries = rec[name];
+      if (!Array.isArray(entries)) {
+        entries = [];
+        rec[name] = entries;
+      }
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].fn === fn && entries[i].payload === payload) entries.splice(i, 1);
+      }
+      entries.push({ fn, payload });
+      while (entries.length > DELIVERED_SET_LIMIT) entries.shift();
     } catch (err) { /* non-object listener: delivery tracking is best-effort */ }
   };
   const deliveredMatches = (listener, name, fn, payload) => {
     try {
       const rec = lastDelivered.get(listener);
-      const entry = rec && rec[name];
-      return !!entry && entry.fn === fn && entry.payload === payload;
+      const entries = rec && rec[name];
+      return !!entries && entries.some((e) => e.fn === fn && e.payload === payload);
     } catch (err) {
       return false;
     }
   };
+  // Last payload the watcher replayed per listener+method, regardless of the
+  // function identity it replayed to. A getter that returns a fresh bound
+  // function on every access defeats fn-identity dedupe (the resolved fn
+  // differs every 50 ms tick); the watcher still replays at most once per
+  // payload per method unless the payload itself changed.
+  const watcherReplayed = new WeakMap();
+  const watcherReplayMatches = (listener, name, payload) => {
+    try {
+      const rec = watcherReplayed.get(listener);
+      return !!rec && rec[name] === payload;
+    } catch (err) {
+      return false;
+    }
+  };
+  const recordWatcherReplay = (listener, name, payload) => {
+    try {
+      let rec = watcherReplayed.get(listener);
+      if (!rec) {
+        rec = {};
+        watcherReplayed.set(listener, rec);
+      }
+      rec[name] = payload;
+    } catch (err) { /* best-effort, as above */ }
+  };
+  // Listeners already instrumented, by object identity. A WeakSet needs no
+  // property on the listener, so it also covers frozen/non-extensible
+  // listeners whose marker property cannot be defined (those previously
+  // accumulated a fresh pair of watchers on every assignment).
+  const instrumentedListeners = new WeakSet();
+  // Per-listener method boxes (`own` below), kept across a watcher
+  // stop/reassignment cycle: reusing the same box preserves whether the
+  // method was an own assignment or a prototype method. Recapturing on
+  // re-instrumentation would call the getter once and freeze whatever it
+  // returned (e.g. a prototype method) as an own value forever, so later
+  // prototype replacements would never be seen again.
+  const listenerMethodOwn = new WeakMap();
   const deliverProperties = (propsPayload, generalSettings) => {
     if (!propertyListener) return;
     for (const [name, payload] of [
@@ -85,14 +134,25 @@
       ['applyGeneralProperties', generalSettings],
     ]) {
       if (!payload) continue;
-      // Resolve the method at call time through the listener's getter on
-      // every dispatch — never a function snapshot captured earlier, so a
-      // method replaced on the instance/prototype since is the one called.
-      const fn = propertyListener[name];
-      if (typeof fn !== 'function') continue;
       try {
+        // Resolve the method at call time through the listener's getter on
+        // every dispatch — never a function snapshot captured earlier, so a
+        // method replaced on the instance/prototype since is the one called.
+        // The read is inside the try: a throwing getter for one method must
+        // not break delivery of the other.
+        const fn = propertyListener[name];
+        if (typeof fn !== 'function') continue;
         fn.call(propertyListener, payload);
-        recordDelivery(propertyListener, name, fn, payload);
+        // Record the *merged* buffered payload (what the watcher/setter
+        // replay paths compare against), not the raw dispatch delta: for
+        // user properties `payload` here may be just the delta, while the
+        // buffered/replayed payload is the merged `cachedProps`. Recording
+        // the delta made watcher dedupe miss and replay the merged payload
+        // a second time. General settings are replaced wholesale, so their
+        // merged payload is the payload itself.
+        const deliveredPayload =
+          name === 'applyUserProperties' ? (cachedProps || payload) : (cachedGeneral || payload);
+        recordDelivery(propertyListener, name, fn, deliveredPayload);
       } catch (err) {
         console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
       }
@@ -162,6 +222,12 @@
         try {
           if (propertyListener !== listener) {
             clearInterval(timer);
+            // Allow a later reassignment of this same listener to be
+            // instrumented (and watched) again: without clearing, the
+            // instrumented marker/WeakSet entry made re-instrumentation a
+            // no-op and this watcher never restarted.
+            try { instrumentedListeners.delete(listener); } catch (err) { /* best-effort */ }
+            try { delete listener.__truongpaperPropsInstrumented; } catch (err) { /* best-effort */ }
             return;
           }
           const current = resolveListenerMethod(listener, name, own);
@@ -171,9 +237,23 @@
           const payload = name === 'applyUserProperties' ? cachedProps : cachedGeneral;
           if (!payload) return;
           if (deliveredMatches(listener, name, current, payload)) return;
+          // A getter returning a fresh bound function per access resolves
+          // to a different identity every tick, so fn-identity dedupe can
+          // never match and the same payload would replay every 50 ms.
+          // Detect that (a second resolve within this tick differs) and
+          // replay at most once per payload per method unless the payload
+          // changed. A stable replacement function resolves identically
+          // twice and still replays whenever it has not received this
+          // payload (above).
+          let freshPerAccess = false;
+          try {
+            freshPerAccess = resolveListenerMethod(listener, name, own) !== current;
+          } catch (err) { freshPerAccess = false; }
+          if (freshPerAccess && watcherReplayMatches(listener, name, payload)) return;
           try {
             current.call(listener, payload);
             recordDelivery(listener, name, current, payload);
+            recordWatcherReplay(listener, name, payload);
           } catch (err) {
             console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
           }
@@ -183,49 +263,79 @@
   };
   const instrumentPropertyListener = (listener) => {
     if (!listener || (typeof listener !== 'object' && typeof listener !== 'function')) return;
+    // Identity-based guard first: a WeakSet entry needs no property on the
+    // listener, so frozen/non-extensible listeners (whose marker property
+    // cannot be defined) are still instrumented exactly once instead of
+    // accumulating a fresh pair of watchers on every assignment. The
+    // watcher clears this entry when it stops (listener replaced), so a
+    // later reassignment of the same listener re-instruments.
     try {
-      if (listener.__truongpaperPropsInstrumented) return;
+      if (instrumentedListeners.has(listener)) return;
+      instrumentedListeners.add(listener);
+    } catch (err) { /* WeakSet is best-effort for exotic objects; fall through */ }
+    try {
       Object.defineProperty(listener, '__truongpaperPropsInstrumented', {
         configurable: true,
         value: true,
       });
     } catch (err) {
       // Marker cannot be defined (frozen/non-extensible listener): do NOT abort
-      // instrumentation wholesale — fall through and try each method anyway
-      // (writable existing methods can still be wrapped by assignment below).
-      // Assignment-time replay in the setter of `wallpaperPropertyListener`
-      // still applies regardless.
+      // instrumentation wholesale — the WeakSet above already tracks this
+      // listener, and each method below is tried anyway (writable existing
+      // methods can still be wrapped by assignment). Assignment-time replay
+      // in the setter of `wallpaperPropertyListener` still applies regardless.
     }
     for (const name of ['applyUserProperties', 'applyGeneralProperties']) {
       // Own value assigned through the accessor, if any. Kept in a box so the
       // assignment fallback's wrapper can share the same call-time resolution.
-      const own = { hasOwn: false, value: undefined, getter: undefined };
-      // Capture a pre-existing *own* method before the accessor replaces its
-      // descriptor (an own data property shadows the prototype, so it is the
-      // current method; resolveListenerMethod's proto-walk alone would miss
-      // it and return undefined / a prototype method). Prototype-only methods
-      // stay unresolved here so the getter tracks later prototype changes.
+      // Reused across re-instrumentation of the same listener (see
+      // `listenerMethodOwn`): a box from an earlier instrumentation already
+      // distinguishes own assignments from prototype methods.
+      let own;
       try {
-        const existing = Object.getOwnPropertyDescriptor(listener, name);
-        if (existing && 'value' in existing) {
-          own.hasOwn = true;
-          own.value = existing.value;
-        } else if (existing && existing.get) {
-          const v = existing.get.call(listener);
-          if (v !== undefined) { own.hasOwn = true; own.value = v; }
-        }
-      } catch (err) { /* unreadable descriptor: resolve dynamically below */ }
+        const boxes = listenerMethodOwn.get(listener);
+        own = boxes && boxes[name];
+      } catch (err) { own = undefined; }
+      if (!own) {
+        own = { hasOwn: false, value: undefined, getter: undefined };
+        // Capture a pre-existing *own* method before the accessor replaces its
+        // descriptor (an own data property shadows the prototype, so it is the
+        // current method; resolveListenerMethod's proto-walk alone would miss
+        // it and return undefined / a prototype method). Prototype-only methods
+        // stay unresolved here so the getter tracks later prototype changes.
+        try {
+          const existing = Object.getOwnPropertyDescriptor(listener, name);
+          if (existing && 'value' in existing) {
+            own.hasOwn = true;
+            own.value = existing.value;
+          } else if (existing && existing.get) {
+            const v = existing.get.call(listener);
+            if (v !== undefined) { own.hasOwn = true; own.value = v; }
+          }
+        } catch (err) { /* unreadable descriptor: resolve dynamically below */ }
+        try {
+          let boxes = listenerMethodOwn.get(listener);
+          if (!boxes) {
+            boxes = {};
+            listenerMethodOwn.set(listener, boxes);
+          }
+          boxes[name] = own;
+        } catch (err) { /* box reuse is best-effort */ }
+      }
       const replay = (fn) => {
         try {
           // Late-attach replay must keep the listener as receiver: pages may
           // rely on `this` when a method is attached after the payload arrived.
-          if (name === 'applyUserProperties' && cachedProps) {
-            fn.call(listener, cachedProps);
-            recordDelivery(listener, name, fn, cachedProps);
-          } else if (name === 'applyGeneralProperties' && cachedGeneral) {
-            fn.call(listener, cachedGeneral);
-            recordDelivery(listener, name, fn, cachedGeneral);
-          }
+          // Consult the delivered set first: re-attaching (or re-assigning)
+          // a method that already received this exact buffered payload via
+          // dispatch/the watcher must not deliver it a second time.
+          const payload =
+            name === 'applyUserProperties' ? cachedProps :
+            name === 'applyGeneralProperties' ? cachedGeneral : null;
+          if (!payload) return;
+          if (deliveredMatches(listener, name, fn, payload)) return;
+          fn.call(listener, payload);
+          recordDelivery(listener, name, fn, payload);
         } catch (err) {
           console.error('[TruongPaper WebBridge] ' + name + ' error:', err);
         }

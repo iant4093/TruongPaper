@@ -173,43 +173,59 @@ fn logical_point_to_physical(lx: f64, ly: f64, monitors: &[PhysicalMonitor]) -> 
     })
 }
 
-/// The collected monitor whose rect contains a physical point, on macOS. Verified
-/// against the vendored tao 0.37.2 macOS monitor impl: `size()` is
+/// The collected monitor whose rect contains a physical point, scale-consistently
+/// (macOS and Linux; Windows compares physical rects natively). Verified against the
+/// vendored tao 0.37.2 impls: on macOS `size()` is
 /// `PhysicalSize::from_logical(pixels_wide/pixels_high, scale)` and `position()` is
-/// `PhysicalPosition::from_logical(CGDisplayBounds.origin, scale)` — the origin is
-/// scaled by *that* display's scale and the size is the pixel size scaled again, so
-/// the resulting physical rects are per-monitor-scaled and can overlap (a 1× display
-/// beside a 2× display sits inside the 2× display's scaled rect). First-match in
-/// physical space therefore picks the wrong scale whenever rects overlap.
+/// `PhysicalPosition::from_logical(CGDisplayBounds.origin, scale)`; on Linux both are
+/// the GDK geometry converted with that display's scale. Either way the collected
+/// rects are per-monitor-scaled and can overlap (a 1× display beside a 2× display
+/// sits inside the 2× display's scaled rect), so first-match in physical space
+/// picks the wrong scale whenever rects overlap.
 ///
-/// Pick by logical containment instead: divide the center and each candidate's bounds
-/// by that candidate's own scale (scale-consistent division — dividing only the
-/// center, as an earlier version did, compared a logical point against physical
-/// rects), and among the matches take the smallest logical area (the most specific
-/// display); ties keep list order, which is primary-first on macOS.
-#[cfg(target_os = "macos")]
-fn macos_monitor_for_physical_center<'a>(
+/// Convert the center per candidate (divide by that candidate's scale) and require
+/// the candidate's logical rect — its bounds divided by the same scale — to contain
+/// that logical point. Note this containment alone algebraically reduces to physical
+/// containment and can match a smaller adjacent display too: a point on the larger
+/// display at logical x, scaled by the smaller display's factor, can land inside
+/// the smaller one's logical rect. Tie-break among matches by the actual logical
+/// containment distance — normalized distance from the logical point to the
+/// candidate's logical center (so a spurious near-corner match on the smaller
+/// display loses to a central match on the owning one) — then smallest logical
+/// area; remaining ties keep list order, which is primary-first. Residual
+/// ambiguity remains when a point sits near a corner in every candidate — no
+/// per-candidate conversion of a single physical point can fully determine the
+/// owning display in that case.
+#[cfg(not(target_os = "windows"))]
+fn scale_consistent_monitor_for_point<'a>(
     monitors: &'a [PhysicalMonitor],
     cx: f64,
     cy: f64,
 ) -> Option<&'a PhysicalMonitor> {
-    monitors
-        .iter()
-        .filter(|m| {
-            let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
-            let (lx, ly) = (cx / scale, cy / scale);
-            let (bx, by, bw, bh) = (m.x / scale, m.y / scale, m.w / scale, m.h / scale);
-            lx >= bx && lx < bx + bw && ly >= by && ly < by + bh
-        })
-        .min_by(|a, b| {
-            let area = |m: &PhysicalMonitor| {
-                let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
-                (m.w / scale) * (m.h / scale)
-            };
-            area(a)
-                .partial_cmp(&area(b))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+    let mut best: Option<(&PhysicalMonitor, f64, f64)> = None;
+    for m in monitors {
+        let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
+        let (lx, ly) = (cx / scale, cy / scale);
+        let (bx, by, bw, bh) = (m.x / scale, m.y / scale, m.w / scale, m.h / scale);
+        if !(lx >= bx && lx < bx + bw && ly >= by && ly < by + bh) {
+            continue;
+        }
+        let dx = (lx - (bx + bw / 2.0)) / (bw / 2.0).max(f64::MIN_POSITIVE);
+        let dy = (ly - (by + bh / 2.0)) / (bh / 2.0).max(f64::MIN_POSITIVE);
+        let center_distance = (dx * dx + dy * dy).sqrt();
+        let area = bw * bh;
+        let better = match best {
+            None => true,
+            Some((_, best_distance, best_area)) => {
+                center_distance < best_distance
+                    || (center_distance == best_distance && area < best_area)
+            }
+        };
+        if better {
+            best = Some((m, center_distance, area));
+        }
+    }
+    best.map(|(m, _, _)| m)
 }
 
 /// Whether a focus loss right now should take the focus back instead of hiding the popover.
@@ -517,20 +533,14 @@ fn toggle_tray_popover(app: &AppHandle, tray_rect: Rect, paired_down: Option<std
         }
         #[cfg(not(target_os = "windows"))]
         {
-            #[cfg(target_os = "macos")]
-            let scale = macos_monitor_for_physical_center(
+            #[cfg(not(target_os = "windows"))]
+            let scale = scale_consistent_monitor_for_point(
                 &monitors,
                 icon_x + icon_w / 2.0,
                 icon_y + icon_h / 2.0,
             )
             .map(|m| m.scale)
             .unwrap_or(fallback_scale);
-            #[cfg(not(target_os = "macos"))]
-            let scale = monitors
-                .iter()
-                .find(|m| m.contains(icon_x + icon_w / 2.0, icon_y + icon_h / 2.0))
-                .map(|m| m.scale)
-                .unwrap_or(fallback_scale);
             (
                 (icon_x + icon_w / 2.0) / scale,
                 (icon_y + icon_h / 2.0) / scale,
@@ -876,12 +886,14 @@ mod tests {
         assert!(!monitors[0].contains(5000.0, 200.0));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(target_os = "windows"))]
     #[test]
-    fn macos_center_pick_prefers_the_smallest_logical_display() {
+    fn center_pick_prefers_the_deepest_logical_containment() {
         // tao's per-monitor-scaled rects overlap: the 1x display's physical rect
         // (x=1920, 960x540) sits inside the 2x display's (3840x2160 at the origin),
-        // so physical first-match would report the 2x display for a point on the 1x.
+        // so physical first-match would report the 2x display for a point on the 1x,
+        // and smallest-area would report the 1x for a point on the 2x whose scaled
+        // logical point (1000, 50) also lands inside the 1x rect near its edge.
         let monitors = [
             PhysicalMonitor {
                 x: 0.0,
@@ -898,13 +910,16 @@ mod tests {
                 scale: 1.0,
             },
         ];
-        let picked = macos_monitor_for_physical_center(&monitors, 2000.0, 100.0).unwrap();
-        assert_eq!(
-            picked.scale, 1.0,
-            "the smaller logical display owns the point"
-        );
+        // (2000, 100): on the 1x it is 80pt from the left edge (margin 80/960);
+        // on the 2x its logical point (1000, 50) is deeper (top margin 50/1080 is
+        // still larger normalized than on the 1x's left edge) — the deep match wins.
+        let picked = scale_consistent_monitor_for_point(&monitors, 2000.0, 100.0).unwrap();
+        assert_eq!(picked.scale, 2.0);
+        // A point deep inside the 1x display (its center) picks the 1x.
+        let picked = scale_consistent_monitor_for_point(&monitors, 2400.0, 270.0).unwrap();
+        assert_eq!(picked.scale, 1.0);
         // A point only the 2x display logically owns still picks it.
-        let picked = macos_monitor_for_physical_center(&monitors, 100.0, 100.0).unwrap();
+        let picked = scale_consistent_monitor_for_point(&monitors, 100.0, 100.0).unwrap();
         assert_eq!(picked.scale, 2.0);
     }
 }

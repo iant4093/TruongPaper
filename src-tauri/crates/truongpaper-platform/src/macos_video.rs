@@ -458,9 +458,13 @@ fn kick_transform_load(
 ///
 /// Created paused at rate `1.0`; call [`MacVideoDecoder::play`] to start.
 pub struct MacVideoDecoder {
-    player: Retained<AnyObject>,
-    item: Retained<AnyObject>,
-    output: Retained<AnyObject>,
+    // `Option` so `Drop` can take the retained objects out (a bitwise move,
+    // no release) and release them on the main queue after a successful
+    // cleanup: AVPlayer and friends are main-actor isolated, and the final
+    // release must not happen on whatever random thread drops this struct.
+    player: Option<Retained<AnyObject>>,
+    item: Option<Retained<AnyObject>>,
+    output: Option<Retained<AnyObject>>,
     end_observer: Option<Retained<AnyObject>>,
     rate: f32,
     /// Rate shared with the DidPlayToEndTime observer block (re-asserted after each seek).
@@ -613,9 +617,9 @@ impl MacVideoDecoder {
 
             tracing::debug!(path = %path.display(), "opened AVFoundation video decoder");
             Ok(Self {
-                player,
-                item,
-                output,
+                player: Some(player),
+                item: Some(item),
+                output: Some(output),
                 end_observer,
                 rate: 1.0,
                 shared_rate,
@@ -672,8 +676,8 @@ impl MacVideoDecoder {
         if self.paused && self.delivered_frame {
             return None;
         }
-        let output = SendRetained(self.output.clone());
-        let item = SendRetained(self.item.clone());
+        let output = SendRetained(self.output_retained());
+        let item = SendRetained(self.item_retained());
         let transform_resolved = std::sync::Arc::clone(&self.transform_resolved);
         // SAFETY (inside on_main): `output` is a live AVPlayerItemVideoOutput; the returned
         // pixel buffer is +1 (copy rule) and released below after its base address is unlocked
@@ -748,7 +752,7 @@ impl MacVideoDecoder {
         self.rate = rate;
         self.shared_rate
             .store(rate.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        let player = SendRetained(self.player.clone());
+        let player = SendRetained(self.player_retained());
         let applied = on_main(move || {
             let player = player.into_inner();
             // SAFETY: `player` is a live AVPlayer; `setRate:` takes a `float`.
@@ -772,7 +776,7 @@ impl MacVideoDecoder {
     /// the next sync retries).
     pub fn set_volume(&mut self, volume: f32) -> bool {
         let volume = clamp_video_volume(volume);
-        let player = SendRetained(self.player.clone());
+        let player = SendRetained(self.player_retained());
         let applied = on_main(move || {
             let player = player.into_inner();
             // SAFETY: `player` is a live AVPlayer; `setVolume:` takes a `float`.
@@ -789,7 +793,7 @@ impl MacVideoDecoder {
 
     /// Sets mute state; returns whether the main-queue message actually ran.
     pub fn set_muted(&mut self, muted: bool) -> bool {
-        let player = SendRetained(self.player.clone());
+        let player = SendRetained(self.player_retained());
         let applied = on_main(move || {
             let player = player.into_inner();
             // SAFETY: `player` is a live AVPlayer; `setMuted:` takes a `BOOL`.
@@ -808,7 +812,7 @@ impl MacVideoDecoder {
     /// main-queue message actually ran (on timeout the decoder stays paused
     /// and the shared rate stays zeroed, for the next sync to retry).
     pub fn play(&mut self) -> bool {
-        let player = SendRetained(self.player.clone());
+        let player = SendRetained(self.player_retained());
         let rate = self.rate;
         let applied = on_main(move || {
             let player = player.into_inner();
@@ -840,7 +844,7 @@ impl MacVideoDecoder {
         let prev_shared = self.shared_rate.load(std::sync::atomic::Ordering::Relaxed);
         self.shared_rate
             .store(0.0f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        let player = SendRetained(self.player.clone());
+        let player = SendRetained(self.player_retained());
         let applied = on_main(move || {
             let player = player.into_inner();
             // SAFETY: `player` is a live AVPlayer.
@@ -864,7 +868,7 @@ impl MacVideoDecoder {
 
     /// `AVPlayerItem.status`: lets callers detect files AVFoundation cannot decode.
     pub fn item_status(&self) -> MacVideoItemStatus {
-        let item = SendRetained(self.item.clone());
+        let item = SendRetained(self.item_retained());
         on_main(move || {
             let item = item.into_inner();
             // SAFETY: `item` is a live AVPlayerItem; `status` returns an NSInteger enum.
@@ -880,7 +884,7 @@ impl MacVideoDecoder {
 
     /// `AVPlayerItem.error.localizedDescription` once the item has failed.
     pub fn item_error(&self) -> Option<String> {
-        let item = SendRetained(self.item.clone());
+        let item = SendRetained(self.item_retained());
         on_main(move || {
             let item = item.into_inner();
             // SAFETY: `item` is a live AVPlayerItem; `error` is a nullable NSError and
@@ -910,6 +914,132 @@ impl MacVideoDecoder {
     /// Last mute state successfully applied on the main queue.
     pub fn muted(&self) -> bool {
         self.muted
+    }
+
+    fn player_retained(&self) -> Retained<AnyObject> {
+        self.player
+            .as_ref()
+            .expect("player is only taken during Drop")
+            .clone()
+    }
+
+    fn item_retained(&self) -> Retained<AnyObject> {
+        self.item
+            .as_ref()
+            .expect("item is only taken during Drop")
+            .clone()
+    }
+
+    fn output_retained(&self) -> Retained<AnyObject> {
+        self.output
+            .as_ref()
+            .expect("output is only taken during Drop")
+            .clone()
+    }
+
+    /// Takes the retained AVFoundation objects out of `self` (bitwise moves,
+    /// no release happens here). `None` without touching anything when any
+    /// field was already taken (the all-or-none invariant otherwise).
+    fn take_retained_fields(
+        &mut self,
+    ) -> Option<(
+        Retained<AnyObject>,
+        Retained<AnyObject>,
+        Retained<AnyObject>,
+    )> {
+        let player = self.player.take();
+        let item = self.item.take();
+        let output = self.output.take();
+        match (player, item, output) {
+            (Some(player), Some(item), Some(output)) => Some((player, item, output)),
+            (player, item, output) => {
+                self.player = player;
+                self.item = item;
+                self.output = output;
+                None
+            }
+        }
+    }
+
+    /// Releases the retained fields (and the observer token) on the main
+    /// queue after a successful cleanup, so the final release of the
+    /// main-actor-isolated AVPlayer graph happens there instead of on
+    /// whatever thread drops this struct. A timed-out release dispatch
+    /// drops the work unrun on this thread (the degraded pre-existing
+    /// behavior for a wedged main queue) and is logged.
+    fn release_taken_fields(
+        &mut self,
+        token: Option<SendRetained<AnyObject>>,
+        timeout: Option<Duration>,
+    ) {
+        let Some((player, item, output)) = self.take_retained_fields() else {
+            return;
+        };
+        if !release_retained_on_main(
+            SendRetained(player),
+            SendRetained(item),
+            SendRetained(output),
+            token,
+            timeout,
+        ) {
+            tracing::warn!(
+                "macOS video decoder: retained AVFoundation objects could not be \
+                 released on the main queue within budget; released on the drop thread"
+            );
+        }
+    }
+
+    /// Hands the retained fields to a detached thread that releases them on
+    /// the main queue without a timeout, for the path where the inline
+    /// cleanup already timed out and a detached thread is finishing it.
+    /// The fields live in a shared cell so a failed spawn attempt does not
+    /// drop them (the closure would be dropped unrun on this thread).
+    fn spawn_detached_release(&mut self, token: Option<SendRetained<AnyObject>>) {
+        let Some(fields) = self.take_retained_fields() else {
+            return;
+        };
+        let (player, item, output) = fields;
+        let cell = std::sync::Arc::new(std::sync::Mutex::new(Some((
+            SendRetained(player),
+            SendRetained(item),
+            SendRetained(output),
+            token,
+        ))));
+        let mut spawned_ok = false;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let cell_retry = std::sync::Arc::clone(&cell);
+            match std::thread::Builder::new()
+                .name("truongpaper-mac-video-release".into())
+                .spawn(move || {
+                    let taken = cell_retry.lock().unwrap().take();
+                    if let Some((player, item, output, token)) = taken {
+                        let _ = release_retained_on_main(player, item, output, token, None);
+                    }
+                }) {
+                Ok(_handle) => {
+                    spawned_ok = true;
+                    break;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "could not spawn detached video release thread \
+                         (attempt {}): {err}",
+                        attempt + 1
+                    );
+                }
+            }
+        }
+        if !spawned_ok {
+            // The cell (and the retained objects in it) drops here, on the
+            // drop thread: degraded, but only when no thread could spawn.
+            tracing::warn!(
+                "detached video release thread unavailable; retained \
+                 AVFoundation objects will be released on the drop thread"
+            );
+        }
     }
 }
 
@@ -947,6 +1077,34 @@ fn run_cleanup_on_main(
     .is_some()
 }
 
+/// Releases the given retained objects by dropping them on the main queue
+/// (the closure body runs there, so the `Retained` values — moved here,
+/// not cloned — are released there). Returns `true` when the block ran.
+fn release_retained_on_main(
+    player: SendRetained<AnyObject>,
+    item: SendRetained<AnyObject>,
+    output: SendRetained<AnyObject>,
+    token: Option<SendRetained<AnyObject>>,
+    timeout: Option<Duration>,
+) -> bool {
+    on_main_impl(
+        move || {
+            let player = player.into_inner();
+            let item = item.into_inner();
+            let output = output.into_inner();
+            let token = token.map(|t| t.into_inner());
+            // Dropping on the main queue (via these bindings going out of
+            // scope at the end of the block) is the point of the dispatch.
+            drop(player);
+            drop(item);
+            drop(output);
+            drop(token);
+        },
+        timeout,
+    )
+    .is_some()
+}
+
 impl Drop for MacVideoDecoder {
     fn drop(&mut self) {
         // Fresh clones per attempt: a timed-out `on_main` drops its work unrun,
@@ -957,12 +1115,18 @@ impl Drop for MacVideoDecoder {
         // First attempt with a generous budget: Drop must not stall teardown
         // for long, but the usual (unwedged) main queue services this at once.
         if run_cleanup_on_main(
-            SendRetained(self.player.clone()),
-            SendRetained(self.item.clone()),
-            SendRetained(self.output.clone()),
+            SendRetained(self.player_retained()),
+            SendRetained(self.item_retained()),
+            SendRetained(self.output_retained()),
             token_clone(),
             Some(Duration::from_secs(2)),
         ) {
+            // Cleanup ran on the main queue (its clones were released
+            // there). Now release this struct's own retained fields there
+            // too, before they can be dropped on this (arbitrary) thread:
+            // take them out and drop the taken values on the main queue.
+            drop(token_clone);
+            self.release_taken_fields(token, Some(Duration::from_secs(2)));
             return;
         }
         // The main queue did not service cleanup in time (wedged/harness
@@ -984,9 +1148,9 @@ impl Drop for MacVideoDecoder {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let player = SendRetained(self.player.clone());
-            let item = SendRetained(self.item.clone());
-            let output = SendRetained(self.output.clone());
+            let player = SendRetained(self.player_retained());
+            let item = SendRetained(self.item_retained());
+            let output = SendRetained(self.output_retained());
             let token = token_clone();
             match std::thread::Builder::new()
                 .name("truongpaper-mac-video-cleanup".into())
@@ -1006,26 +1170,36 @@ impl Drop for MacVideoDecoder {
                 }
             }
         }
-        if !spawned_ok {
-            // Last resort: block inline on a longer budget rather than leak
-            // the observer. The main queue may still service it (the usual
-            // reason the 2s attempt failed is a temporarily busy queue).
+        if spawned_ok {
+            // The detached thread finishes cleanup on the main queue; hand
+            // this struct's retained fields to a detached releaser so their
+            // final release also happens there, not on this thread when the
+            // struct's fields drop at the end of `drop`.
+            drop(token_clone);
+            self.spawn_detached_release(token);
+            return;
+        }
+        // Last resort: block inline on a longer budget rather than leak
+        // the observer. The main queue may still service it (the usual
+        // reason the 2s attempt failed is a temporarily busy queue).
+        tracing::warn!(
+            "detached video cleanup thread unavailable; \
+             blocking inline for observer removal"
+        );
+        if run_cleanup_on_main(
+            SendRetained(self.player_retained()),
+            SendRetained(self.item_retained()),
+            SendRetained(self.output_retained()),
+            token_clone(),
+            Some(Duration::from_secs(10)),
+        ) {
+            drop(token_clone);
+            self.release_taken_fields(token, Some(Duration::from_secs(2)));
+        } else {
             tracing::warn!(
-                "detached video cleanup thread unavailable; \
-                 blocking inline for observer removal"
+                "macOS video decoder cleanup still timed out; \
+                 loop observer may leak"
             );
-            if !run_cleanup_on_main(
-                SendRetained(self.player.clone()),
-                SendRetained(self.item.clone()),
-                SendRetained(self.output.clone()),
-                token_clone(),
-                Some(Duration::from_secs(10)),
-            ) {
-                tracing::warn!(
-                    "macOS video decoder cleanup still timed out; \
-                     loop observer may leak"
-                );
-            }
         }
     }
 }

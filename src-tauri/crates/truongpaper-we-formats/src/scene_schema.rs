@@ -522,6 +522,28 @@ pub fn parse_scene_json(json: &str) -> serde_json::Result<SceneFile> {
     serde_json::from_value(value)
 }
 
+/// Parses an effect descriptor document (`effect.json`), Value-first exactly like
+/// [`parse_scene_json`] so duplicate keys are last-wins at every level instead of
+/// aborting the whole file on the first duplicated key.
+pub fn parse_effect_json(json: &str) -> serde_json::Result<EffectFile> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    serde_json::from_value(value)
+}
+
+/// Parses a material descriptor document (`.json`), Value-first like
+/// [`parse_scene_json`] (duplicate keys last-wins).
+pub fn parse_material_json(json: &str) -> serde_json::Result<MaterialFile> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    serde_json::from_value(value)
+}
+
+/// Parses a model descriptor document (`model.json`), Value-first like
+/// [`parse_scene_json`] (duplicate keys last-wins).
+pub fn parse_model_json(json: &str) -> serde_json::Result<ModelJsonFile> {
+    let value: serde_json::Value = serde_json::from_str(json)?;
+    serde_json::from_value(value)
+}
+
 /// Parses a JSON object of user-property values into a [`UserPropertyMap`].
 pub fn parse_user_properties(json: &str) -> serde_json::Result<UserPropertyMap> {
     serde_json::from_str(json)
@@ -564,6 +586,24 @@ where
         return Ok(None);
     }
     Ok(tolerant_int_value::<i32>(&v).filter(|n| *n > 0))
+}
+
+/// `unbound` for plain `i32` fields (object `id`/`parent`, `colorBlendMode`): like
+/// [`de_model_dim`] but without the positivity filter — integer-valued floats
+/// (`12.0`) and numeric strings (`"12"`) are accepted instead of collapsing to
+/// `None`, and a user-property binding object contributes its `value`.
+fn de_unbound_i32<'de, D>(deserializer: D) -> Result<Option<i32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let mut v = serde_json::Value::deserialize(deserializer)?;
+    if let Some(inner) = v.as_object_mut().and_then(|o| o.remove("value")) {
+        v = inner;
+    }
+    if v.is_null() {
+        return Ok(None);
+    }
+    Ok(tolerant_int_value::<i32>(&v))
 }
 
 /// Whole-section tolerance: explicit `null` AND wrong-typed sections (a string where
@@ -634,8 +674,9 @@ where
     Ok(serde_json::from_value::<bool>(v).unwrap_or(false))
 }
 
-/// Object `effects`: null/wrong-typed → empty; malformed entries are skipped
-/// individually instead of aborting the scene (like a missing effect file).
+/// Object `effects`: null/wrong-typed → empty; malformed entries become a
+/// placeholder default entry instead of aborting the scene (like a missing effect
+/// file) — dropping them would shift the indices of the effects that follow.
 fn effects_or_empty<'de, D>(deserializer: D) -> Result<Vec<SceneEffectRef>, D::Error>
 where
     D: Deserializer<'de>,
@@ -644,25 +685,26 @@ where
     Ok(match v {
         serde_json::Value::Array(arr) => arr
             .iter()
-            .filter_map(|e| serde_json::from_value(e.clone()).ok())
+            .map(|e| serde_json::from_value(e.clone()).unwrap_or_default())
             .collect(),
         _ => Vec::new(),
     })
 }
 
 /// Per-entry tolerant struct list: null/wrong-typed → empty; each array entry is
-/// parsed independently and malformed entries are skipped, so one bad entry
-/// cannot discard the whole list (objects, animation layers, passes, binds…).
+/// parsed independently and malformed/non-object entries become a placeholder
+/// `T::default()` entry, so one bad entry cannot discard the whole list NOR shift
+/// the indices of the entries after it (objects, animation layers, passes…).
 fn tolerant_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
-    T: DeserializeOwned,
+    T: DeserializeOwned + Default,
 {
     let v = serde_json::Value::deserialize(deserializer)?;
     Ok(match v {
         serde_json::Value::Array(arr) => arr
             .iter()
-            .filter_map(|e| serde_json::from_value(e.clone()).ok())
+            .map(|e| serde_json::from_value(e.clone()).unwrap_or_default())
             .collect(),
         _ => Vec::new(),
     })
@@ -780,7 +822,9 @@ where
     D: Deserializer<'de>,
 {
     let v = serde_json::Value::deserialize(deserializer)?;
-    Ok(tolerant_int_value::<u32>(&v).unwrap_or(1).max(1))
+    // Capped at 64 like the renderer's mirrored FBO parser (`MAX_FBO_SCALE`): an
+    // unbounded u32 scale would size the framebuffer astronomically.
+    Ok(tolerant_int_value::<u32>(&v).unwrap_or(1).clamp(1, 64))
 }
 
 fn de_bool_false<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -956,9 +1000,9 @@ impl Default for SceneGeneral {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneObject {
-    #[serde(default, deserialize_with = "unbound")]
+    #[serde(default, deserialize_with = "de_unbound_i32")]
     pub id: Option<i32>,
-    #[serde(default, deserialize_with = "unbound")]
+    #[serde(default, deserialize_with = "de_unbound_i32")]
     pub parent: Option<i32>,
     // Present-null/non-string name takes the empty default instead of aborting the scene.
     #[serde(default, deserialize_with = "de_empty_string")]
@@ -985,7 +1029,11 @@ pub struct SceneObject {
     pub brightness: UserBoundValue<f32>,
     #[serde(default = "default_color", deserialize_with = "de_bound_one_vec")]
     pub color: UserBoundValue<String>,
-    #[serde(default, rename = "colorBlendMode", deserialize_with = "unbound")]
+    #[serde(
+        default,
+        rename = "colorBlendMode",
+        deserialize_with = "de_unbound_i32"
+    )]
     pub color_blend_mode: Option<i32>,
     #[serde(default, rename = "parallaxDepth", deserialize_with = "unbound")]
     pub parallax_depth: Option<String>,
@@ -1043,6 +1091,46 @@ pub struct SceneObject {
     pub instanceoverride: Option<HashMap<String, serde_json::Value>>,
 }
 
+impl Default for SceneObject {
+    fn default() -> Self {
+        Self {
+            id: None,
+            parent: None,
+            name: String::new(),
+            visible: default_visible(),
+            origin: default_origin(),
+            scale: default_scale(),
+            angles: default_angles(),
+            size: None,
+            alignment: None,
+            copybackground: None,
+            alpha: default_alpha(),
+            brightness: default_brightness(),
+            color: default_color(),
+            color_blend_mode: None,
+            parallax_depth: None,
+            image: None,
+            model: None,
+            particle: None,
+            sound: None,
+            playbackmode: None,
+            volume: None,
+            mintime: None,
+            maxtime: None,
+            text: None,
+            pointsize: None,
+            font: None,
+            horizontalalign: None,
+            verticalalign: None,
+            anchor: None,
+            padding: None,
+            animation_layers: Vec::new(),
+            effects: Vec::new(),
+            instanceoverride: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScenePuppetAnimation {
     #[serde(default, deserialize_with = "de_i32_zero")]
@@ -1055,6 +1143,17 @@ pub struct ScenePuppetAnimation {
     pub rate: UserBoundValue<f32>,
     #[serde(default, deserialize_with = "de_bool_false")]
     pub additive: bool,
+}
+impl Default for ScenePuppetAnimation {
+    fn default() -> Self {
+        Self {
+            animation: 0,
+            visible: default_visible(),
+            blend: default_alpha(),
+            rate: default_alpha(),
+            additive: false,
+        }
+    }
 }
 fn default_visible() -> UserBoundValue<bool> {
     UserBoundValue::Plain(true)
@@ -1091,6 +1190,17 @@ pub struct SceneEffectRef {
     pub visible: UserBoundValue<bool>,
     #[serde(default, deserialize_with = "tolerant_list")]
     pub passes: Vec<ScenePassOverride>,
+}
+
+impl Default for SceneEffectRef {
+    fn default() -> Self {
+        Self {
+            file: String::new(),
+            name: String::new(),
+            visible: default_visible(),
+            passes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1138,6 +1248,15 @@ pub struct EffectFboSpec {
     #[serde(default, deserialize_with = "de_empty_string")]
     pub format: String,
 }
+impl Default for EffectFboSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            scale: default_scale_u32(),
+            format: String::new(),
+        }
+    }
+}
 fn default_scale_u32() -> u32 {
     1
 }
@@ -1154,6 +1273,18 @@ pub struct EffectPassSpec {
     pub source: Option<String>,
     #[serde(default, deserialize_with = "bind_slots")]
     pub bind: Vec<EffectBindSlot>,
+}
+
+impl Default for EffectPassSpec {
+    fn default() -> Self {
+        Self {
+            material: None,
+            command: None,
+            target: None,
+            source: None,
+            bind: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1188,6 +1319,20 @@ pub struct MaterialPassSpec {
     pub combos: HashMap<String, i32>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub constantshadervalues: HashMap<String, serde_json::Value>,
+}
+impl Default for MaterialPassSpec {
+    fn default() -> Self {
+        Self {
+            shader: String::new(),
+            blending: default_blending(),
+            depthtest: default_disabled(),
+            depthwrite: default_disabled(),
+            cullmode: default_cull_nocull(),
+            textures: Vec::new(),
+            combos: HashMap::new(),
+            constantshadervalues: HashMap::new(),
+        }
+    }
 }
 fn default_blending() -> String {
     "normal".into()
@@ -1752,5 +1897,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scene.camera.center, "2 2 2");
+    }
+
+    #[test]
+    fn value_first_helpers_last_wins_and_tolerant_lists_keep_indices() {
+        // Effect/material/model helpers mirror parse_scene_json: duplicate keys
+        // (root and nested) are last-wins instead of aborting the parse.
+        let effect = parse_effect_json(
+            r#"{"name":"first","name":"second","fbos":[{"scale":999}],"passes":[42,{"material":"m"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(effect.name, "second");
+        assert_eq!(effect.fbos[0].scale, 64, "FBO scale capped at 64");
+        // Non-object pass entries become placeholder defaults (indices preserved),
+        // not dropped.
+        assert_eq!(effect.passes.len(), 2);
+        assert_eq!(effect.passes[0].material, None);
+        assert_eq!(effect.passes[1].material.as_deref(), Some("m"));
+
+        let material =
+            parse_material_json(r#"{"passes":[{"shader":"a"},{"shader":"b"}]}"#).unwrap();
+        assert_eq!(material.passes.len(), 2);
+        assert_eq!(material.passes[1].shader, "b");
+
+        let model = parse_model_json(r#"{"material":"x","material":"y","width":"800.0"}"#).unwrap();
+        assert_eq!(model.material, "y");
+        assert_eq!(model.width, Some(800));
+
+        // Objects list: a non-object entry keeps its slot as a default object.
+        let scene = parse_scene_json(
+            r#"{"objects":[{"name":"a"},"junk",{"name":"c","id":"7","parent":2.0,"colorBlendMode":"3"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(scene.objects.len(), 3);
+        assert_eq!(scene.objects[0].name, "a");
+        assert_eq!(scene.objects[1].name, "");
+        assert_eq!(scene.objects[2].name, "c");
+        // id/parent/colorBlendMode accept integer floats and numeric strings.
+        assert_eq!(scene.objects[2].id, Some(7));
+        assert_eq!(scene.objects[2].parent, Some(2));
+        assert_eq!(scene.objects[2].color_blend_mode, Some(3));
     }
 }

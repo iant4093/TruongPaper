@@ -270,10 +270,14 @@
   // here too, except in the one case the page itself hands the root to `attachShadow`
   // through the wrap).
   const wiredShadowRoots = new WeakSet();
+  let shadowObserver = null;
   function wireShadowRoot(root) {
     if (!root || typeof root.addEventListener !== 'function' || wiredShadowRoots.has(root)) return;
     wiredShadowRoots.add(root);
     root.addEventListener('play', onPlay, true);
+    // A document-level observer cannot see insertions inside a shadow tree:
+    // observe this root too (its callback rescans recursively, below).
+    try { shadowObserver?.observe(root, { childList: true, subtree: true }); } catch {}
   }
   if (typeof Element !== 'undefined' && typeof Element.prototype.attachShadow === 'function') {
     const attachShadow = Element.prototype.attachShadow;
@@ -284,16 +288,34 @@
     };
   }
   if (typeof MutationObserver === 'function' && document.documentElement) {
+    // Recursive scan: `querySelectorAll` alone stays in the light DOM, so nested
+    // open roots (a shadow root inside a shadow root) were never wired. Walk
+    // each element's open shadow root as well; observing wired roots (above)
+    // covers later insertions inside them.
+    const scannedNodes = new WeakSet();
     const scanForShadowRoots = (node) => {
-      const visit = (el) => {
-        try { if (el && el.shadowRoot) wireShadowRoot(el.shadowRoot); } catch {}
-      };
-      visit(node);
-      if (node && typeof node.querySelectorAll === 'function') node.querySelectorAll('*').forEach(visit);
+      const stack = [node];
+      while (stack.length) {
+        const cur = stack.pop();
+        if (!cur || (typeof cur !== 'object' && typeof cur !== 'function') || scannedNodes.has(cur)) continue;
+        scannedNodes.add(cur);
+        try {
+          if (cur.shadowRoot) {
+            wireShadowRoot(cur.shadowRoot);
+            stack.push(cur.shadowRoot);
+          }
+        } catch {}
+        try {
+          if (typeof cur.querySelectorAll === 'function') cur.querySelectorAll('*').forEach((el) => stack.push(el));
+        } catch {}
+      }
     };
-    new MutationObserver((records) => {
+    shadowObserver = new MutationObserver((records) => {
       for (const record of records) for (const node of record.addedNodes) scanForShadowRoots(node);
-    }).observe(document.documentElement, { childList: true, subtree: true });
+    });
+    shadowObserver.observe(document.documentElement, { childList: true, subtree: true });
+    // Roots that already existed when this preload ran (no insertion will fire).
+    scanForShadowRoots(document.documentElement);
   }
   document.addEventListener('animationstart', () => {
     if (rate !== 1) for (const a of document.getAnimations()) { if (a.id !== 'truongpaper-reveal') a.playbackRate = rate; }

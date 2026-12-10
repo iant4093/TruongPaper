@@ -130,24 +130,33 @@ mod imp {
         state.settings.lock().adjust_windows_color
     }
 
-    fn apply(rgb: [u8; 3]) {
-        apply_tracked(rgb, None);
-    }
-
     /// Supersedes any queued broadcast: bumps the apply sequence while holding the
     /// tail lock, so a broadcast thread that already passed its sequence check
     /// finishes (and records) before the bump, and a still-queued one then aborts at
     /// its check. Bumping without the tail let an in-flight broadcast land its color
-    /// after the superseding state was already decided.
+    /// after the superseding state was already decided. With `expected_photo_seq`
+    /// the bump is gated under the same tail on that sequence still being current,
+    /// so a supersede decided against an older snapshot cannot kill a newer claim
+    /// that landed in between (claims re-check the photo sequence under the tail).
+    #[allow(dead_code)]
     fn supersede_queued_broadcasts() {
+        supersede_queued_broadcasts_gated(None);
+    }
+
+    fn supersede_queued_broadcasts_gated(expected_photo_seq: Option<u64>) {
         let _tail = APPLY_TAIL.lock();
+        if let Some(expected) = expected_photo_seq {
+            if PHOTO_SEQ.load(Ordering::Acquire) != expected {
+                return;
+            }
+        }
         APPLY_SEQ.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// [`apply`] with an expected photo sequence: the broadcast thread re-checks the photo
+    /// An apply with an expected photo sequence: the broadcast thread re-checks the photo
     /// generation *inside* the serialized tail (atomically with the apply-sequence claim),
     /// so a slow decode whose photo was superseded cannot land its color afterwards.
-    fn apply_tracked(rgb: [u8; 3], photo_seq: Option<u64>) {
+    fn apply_tracked(rgb: [u8; 3], photo_seq: Option<u64>, state: Option<&AppState>) {
         if let Some(expected) = photo_seq {
             if PHOTO_SEQ.load(Ordering::Acquire) != expected {
                 return;
@@ -157,9 +166,16 @@ mod imp {
         // inside the tail, so reading it outside could act on a stale record while a
         // broadcast is in flight — and the supersede bump outside the tail could not
         // stop a thread that had already passed its check. Claiming under the tail
-        // serializes both against in-flight broadcasts.
+        // serializes both against in-flight broadcasts. The enabled setting is
+        // rechecked at the claim under the tail, so a disable landing between the
+        // caller's check and the claim is not broadcast over.
         let seq = {
             let _tail = APPLY_TAIL.lock();
+            if let Some(state) = state {
+                if !enabled(state) {
+                    return;
+                }
+            }
             if let Some(expected) = photo_seq {
                 if PHOTO_SEQ.load(Ordering::Acquire) != expected {
                     return;
@@ -235,13 +251,16 @@ mod imp {
             return;
         }
         // A photo's color still being worked out must not land after this wallpaper's.
-        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
+        // Capture the bumped sequence: the apply is tracked against it (a photo shown
+        // meanwhile bumps it and aborts this broadcast at the tail), and the supersede
+        // below is gated on it still being current.
+        let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(rgb) = scheme_color(item) {
-            apply(rgb);
+            apply_tracked(rgb, Some(seq), Some(&state));
         } else {
             // No scheme color to apply: still supersede any queued (tracked) broadcast,
             // or a slow photo decode lands its color over this wallpaper afterwards.
-            supersede_queued_broadcasts();
+            supersede_queued_broadcasts_gated(Some(seq));
         }
     }
 
@@ -264,18 +283,39 @@ mod imp {
 
     fn photo_color(state: &AppState, path: &Path, decoded: Option<&RgbaImageData>) {
         let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        photo_color_tracked(state, path, decoded, seq);
+    }
+
+    /// [`photo_color`] against an already-allocated sequence (the caller bumped
+    /// `PHOTO_SEQ` to `seq` and read its runtime snapshot after that bump): aborts
+    /// at once when a newer claim has since bumped the sequence, and revalidates
+    /// `adjust_windows_color` after the bump (the caller's check may predate a
+    /// disable landing in between).
+    fn photo_color_tracked(
+        state: &AppState,
+        path: &Path,
+        decoded: Option<&RgbaImageData>,
+        seq: u64,
+    ) {
+        if PHOTO_SEQ.load(Ordering::Acquire) != seq || !enabled(state) {
+            return;
+        }
         let choice = PhotoSchemeColor::parse(&state.settings.lock().photo_scheme_color);
         match choice {
             PhotoSchemeColor::Unchanged => {
                 // Supersede queued broadcasts like `wallpaper_applied`'s no-scheme path:
                 // photos leave the accent alone, but a queued color must not land now.
-                supersede_queued_broadcasts();
+                supersede_queued_broadcasts_gated(Some(seq));
             }
-            PhotoSchemeColor::Fixed(rgb) => apply_tracked(rgb, Some(seq)),
+            PhotoSchemeColor::Fixed(rgb) => apply_tracked(rgb, Some(seq), Some(state)),
             PhotoSchemeColor::Auto => {
                 if let Some(image) = decoded {
                     if let Some(rgb) = photo_accent(image.width, image.height, &image.pixels) {
-                        apply_tracked(rgb, Some(seq));
+                        apply_tracked(rgb, Some(seq), Some(state));
+                    } else {
+                        // No color from this photo: supersede queued broadcasts like
+                        // the other no-color exits, gated on this claim still current.
+                        supersede_queued_broadcasts_gated(Some(seq));
                     }
                     return;
                 }
@@ -301,12 +341,17 @@ mod imp {
                         };
                         if let Some(rgb) = rgb {
                             if PHOTO_SEQ.load(Ordering::Acquire) == seq {
-                                apply_tracked(rgb, Some(seq));
+                                apply_tracked(rgb, Some(seq), None);
                             }
+                        } else {
+                            // No color from this photo: supersede queued broadcasts
+                            // (gated on this claim still being current).
+                            supersede_queued_broadcasts_gated(Some(seq));
                         }
                     });
                 if let Err(err) = spawned {
                     tracing::warn!("photo accent thread: {err}");
+                    supersede_queued_broadcasts_gated(Some(seq));
                 }
             }
         }
@@ -316,10 +361,13 @@ mod imp {
     pub fn refresh(app: &AppHandle) {
         // Every refresh supersedes photo colors still being decoded, including the early
         // returns below (disabled, no primary, nothing showing): without this a slow decode
-        // from before the change could land its color afterwards.
-        PHOTO_SEQ.fetch_add(1, Ordering::AcqRel);
+        // from before the change could land its color afterwards. Capture this refresh's
+        // sequence *first*: the runtime snapshot below is read after the capture, and
+        // every apply/supersede in this refresh is tracked/gated against it, so a runtime
+        // snapshot taken before a newer claim landed cannot be applied over it.
+        let seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         let Some(state) = app.try_state::<AppState>() else {
-            supersede_queued_broadcasts();
+            supersede_queued_broadcasts_gated(Some(seq));
             return;
         };
         if !enabled(&state) {
@@ -337,24 +385,24 @@ mod imp {
         let Some(primary) = live_monitors(app).into_iter().find(|m| m.is_primary) else {
             // Nothing to refresh from: still supersede queued broadcasts, or one
             // lands untracked over the state this refresh just invalidated.
-            supersede_queued_broadcasts();
+            supersede_queued_broadcasts_gated(Some(seq));
             return;
         };
+        // Re-read the runtime after the capture above: `photo_color_tracked` /
+        // `apply_tracked` revalidate `seq` at their claims, so a change landing
+        // after this read (a photo shown, a disable, a newer refresh — all bump
+        // `PHOTO_SEQ`) aborts instead of landing this snapshot over newer state.
         let Some(runtime) = state.host.monitor(&primary.id) else {
-            supersede_queued_broadcasts();
+            supersede_queued_broadcasts_gated(Some(seq));
             return;
         };
         if let ActiveRuntime::Photo { path: Some(path) } = &runtime.active {
-            photo_color(&state, path, None);
+            photo_color_tracked(&state, path, None, seq);
             return;
         }
-        // Capture the photo generation *after* this refresh's bump and apply tracked:
-        // the broadcast tail revalidates it, so any change since this read (a photo
-        // shown, a disable, a newer refresh — all bump `PHOTO_SEQ`) aborts the apply
-        // instead of landing this snapshot's color untracked over the newer state.
-        let photo_seq = PHOTO_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let photo_seq = seq;
         let Some(wallpaper_id) = runtime.wallpaper_id else {
-            supersede_queued_broadcasts();
+            supersede_queued_broadcasts_gated(Some(seq));
             return;
         };
         let row = crate::db::get_wallpaper(&state.db.lock(), &wallpaper_id);
@@ -370,15 +418,15 @@ mod imp {
             // reads above are this refresh's, but a settings/runtime change landing
             // meanwhile is superseded via the tracked photo sequence at the tail.
             if enabled(&state) {
-                apply_tracked(rgb, Some(photo_seq));
+                apply_tracked(rgb, Some(photo_seq), Some(&state));
             } else {
-                supersede_queued_broadcasts();
+                supersede_queued_broadcasts_gated(Some(seq));
             }
         } else {
             // No scheme color on the refreshed wallpaper: supersede queued broadcasts
             // like `wallpaper_applied`'s no-scheme path instead of letting one land
             // untracked over this refresh.
-            supersede_queued_broadcasts();
+            supersede_queued_broadcasts_gated(Some(seq));
         }
     }
 }

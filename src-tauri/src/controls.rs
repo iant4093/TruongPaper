@@ -271,19 +271,22 @@ async fn playlist_item_playable_now(state: &AppState, item: &crate::models::Play
 
 /// Whether the scheduler's forced-Next path will advance `playlist`.
 ///
-/// Mirrors the scheduler's seeding exactly, using the persisted position as the
-/// accessible mirror of its in-memory schedule index: a persisted index counts
-/// only when it is in range and its item is mode-allowed *and* playable (the
-/// scheduler's `saved_index` gate); an invalid persisted index — out of range,
-/// disallowed, or unplayable — and no persisted position at all seed a fresh
-/// schedule with the first allowed+playable item, exactly like schedule
-/// creation. From that seeded index `rotation_action` searches forward
-/// (wrapping) for the first allowed+playable item, and its
-/// unchanged-single-Workshop rule compares against the seeded index.
+/// Mirrors the scheduler exactly. When a live schedule entry exists
+/// (`live_entry`, from `scheduler::live_playlist_index`), `rotation_action`
+/// reads its *raw* index: the search wraps from `raw % len` and the
+/// unchanged-single-Workshop rule compares against the raw index — an
+/// invalid persisted index does not re-seed an existing entry. With no live
+/// entry, schedule creation seeds from the persisted position via the
+/// scheduler's `saved_index` gate (in range, mode-allowed and playable);
+/// an invalid persisted index — out of range, disallowed, or unplayable —
+/// and no persisted position at all seed with the first allowed+playable
+/// item, exactly like schedule creation. From the seeded/live index the
+/// search goes forward (wrapping) for the first allowed+playable item.
 async fn forced_next_can_advance(
     state: &AppState,
     playlist: &crate::models::Playlist,
     persisted: Option<usize>,
+    live_entry: Option<usize>,
 ) -> bool {
     let len = playlist.items.len();
     if len == 0 {
@@ -302,17 +305,22 @@ async fn forced_next_can_advance(
         }
         _ => None,
     };
-    let (search_from, unchanged_index) = match seeded {
-        Some(raw) => (raw, raw),
-        None => {
-            let Some(first) =
-                crate::commands::monitor::first_playable_playlist_index_async(state, playlist)
-                    .await
-            else {
-                return false;
-            };
-            (first, first)
-        }
+    let (search_from, unchanged_index) = match live_entry {
+        // Live entry: mirror `rotation_action`'s raw-index semantics (both
+        // the wrapped search start and the raw unchanged comparison).
+        Some(raw) => (raw % len, raw),
+        None => match seeded {
+            Some(raw) => (raw, raw),
+            None => {
+                let Some(first) =
+                    crate::commands::monitor::first_playable_playlist_index_async(state, playlist)
+                        .await
+                else {
+                    return false;
+                };
+                (first, first)
+            }
+        },
     };
     let mut next = None;
     for step in 1..=len {
@@ -376,7 +384,13 @@ pub async fn next_on_monitor(app: &AppHandle, monitor_id: &str) -> Result<(), St
             // blocking worker), never synchronously on this async task.
             // `next_on_monitor` is async — its callers are the `playback_next`
             // command and `next_wallpaper_now`.
-            let can_advance = forced_next_can_advance(&state, &playlist, current).await;
+            let can_advance = forced_next_can_advance(
+                &state,
+                &playlist,
+                current,
+                crate::scheduler::live_playlist_index(monitor_id),
+            )
+            .await;
             if !can_advance {
                 return Err("This playlist has nothing to advance".into());
             }
@@ -581,6 +595,18 @@ fn track_orphan_kind(shortcut: Shortcut, kind: OrphanKind) {
 /// failure as orphaned instead of aborting back to the removed hotkeys.
 pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), String> {
     let _applying = APPLYING.lock();
+    // In-lock recheck of the updater shutdown flag: a settings thread preempted
+    // between its flag sample and this lock must not re-register shortcuts the
+    // updater already unregistered. Non-empty targets degrade to the empty
+    // force-clear path below (previous unregistered, nothing registered); the
+    // updater's own empty-target call is unaffected.
+    let (next, pause) = if crate::commands::updater::updater_shutdown_requested()
+        && (!next.is_empty() || !pause.is_empty())
+    {
+        ("", "")
+    } else {
+        (next, pause)
+    };
     let manager = app.global_shortcut();
     // Unregister with one retry and a log line: a discarded error here leaves an OS-level
     // "zombie" shortcut that swallows keypresses. Zombies that survive the retry are kept
@@ -725,7 +751,7 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                     track_orphan(*s);
                 }
             }
-            return Err(if failed_restores.is_empty() {
+            let base = if failed_restores.is_empty() {
                 format!(
                     "Could not release the previous hotkey '{shortcut:?}'; your previous hotkeys stay in effect"
                 )
@@ -742,6 +768,30 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
                     } else {
                         "are"
                     }
+                )
+            };
+            // Mirror the commit-failure error: still-registered zombies (the
+            // pre-registered orphans just above whose unregister failed, and
+            // any surviving from the swap-start retry) swallow keypresses
+            // while untracked, so say so instead of claiming the previous
+            // hotkeys simply stay in effect.
+            let zombies: Vec<Shortcut> = ORPHANED
+                .lock()
+                .iter()
+                .filter(|o| o.kind == OrphanKind::StillRegistered)
+                .map(|o| o.shortcut)
+                .collect();
+            return Err(if zombies.is_empty() {
+                base
+            } else {
+                format!(
+                    "{base}; additionally {} shortcut(s) could not be unregistered and remain registered with the OS untracked (orphaned, still swallowing their keypress; retried on the next hotkey change): {}",
+                    zombies.len(),
+                    zombies
+                        .iter()
+                        .map(|s| format!("{s:?}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )
             });
         }
@@ -765,7 +815,23 @@ pub fn apply_hotkeys(app: &AppHandle, next: &str, pause: &str) -> Result<(), Str
         match manager.register(shortcut) {
             Ok(()) => done.push(shortcut),
             Err(err) => {
-                for s in done {
+                // Unregister everything this swap registered: the commit-loop
+                // `done` *and* any not-registered orphan pre-registered into
+                // `already_registered` that this failure never reached in the
+                // loop (it is not in `done` then). The latter was dropped from
+                // `ORPHANED` when pre-registered and is absent from the
+                // restored `REGISTERED` below, so leaving it registered would
+                // strand an untracked zombie. Unregistering before the
+                // rollback re-register also covers the overlap case (a
+                // pre-registered shortcut that is a previous hotkey): the
+                // rollback registers it again.
+                let mut rollback_release: Vec<Shortcut> = Vec::new();
+                for s in done.into_iter().chain(already_registered.iter().copied()) {
+                    if !rollback_release.contains(&s) {
+                        rollback_release.push(s);
+                    }
+                }
+                for s in rollback_release {
                     if !unregister(s) {
                         track_orphan(s);
                     }
@@ -1132,13 +1198,13 @@ mod tests {
                 // Persisted index points at the unplayable item: the scheduler's
                 // seeding rejects it (not allowed+playable) and fresh-seeds the
                 // first playable item — unchanged single Workshop, dead Next.
-                forced_next_can_advance(&state, &pair, Some(1)).await,
+                forced_next_can_advance(&state, &pair, Some(1), None).await,
                 // Persisted index is the only playable Workshop item: dead.
-                forced_next_can_advance(&state, &pair, Some(0)).await,
+                forced_next_can_advance(&state, &pair, Some(0), None).await,
                 // No persisted position seeds the first playable item: dead.
-                forced_next_can_advance(&state, &pair, None).await,
+                forced_next_can_advance(&state, &pair, None, None).await,
                 // Out-of-range persisted index also fresh-seeds: dead here.
-                forced_next_can_advance(&state, &pair, Some(99)).await,
+                forced_next_can_advance(&state, &pair, Some(99), None).await,
                 // Photo draws always advance (redraw), even wrapping to self;
                 // the invalid persisted index fresh-seeds the PhotoApiDraw.
                 forced_next_can_advance(
@@ -1148,18 +1214,27 @@ mod tests {
                         workshop("workshop:missing"),
                     ]),
                     Some(1),
+                    None,
                 )
                 .await,
-                forced_next_can_advance(&state, &mk(vec![]), Some(0)).await,
+                forced_next_can_advance(&state, &mk(vec![]), Some(0), None).await,
                 // Valid persisted indexes with a second playable item advance.
-                forced_next_can_advance(&state, &two_ok, Some(0)).await,
-                forced_next_can_advance(&state, &two_ok, Some(1)).await,
+                forced_next_can_advance(&state, &two_ok, Some(0), None).await,
+                forced_next_can_advance(&state, &two_ok, Some(1), None).await,
+                // Live entry exists: its raw index (not the invalid persisted
+                // one) drives `rotation_action` — search wraps from raw % len
+                // and the unchanged rule compares against raw, so the single
+                // playable Workshop item at index 0 *does* advance from raw 1
+                // or 99. The other direction (raw 0) stays dead.
+                forced_next_can_advance(&state, &pair, Some(1), Some(1)).await,
+                forced_next_can_advance(&state, &pair, Some(99), Some(99)).await,
+                forced_next_can_advance(&state, &pair, Some(1), Some(0)).await,
             )
         };
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             results,
-            (false, false, false, false, true, false, true, true)
+            (false, false, false, false, true, false, true, true, true, true, false)
         );
     }
 

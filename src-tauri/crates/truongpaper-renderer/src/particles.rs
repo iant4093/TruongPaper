@@ -437,6 +437,13 @@ pub struct ParticleSystemInstance {
     /// used to budget its own 50k independently, so a deep tree prewarmed
     /// 50k-steps *per child* (and re-entered through every parent's step).
     pub(crate) prewarm_budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// `true` while this instance's own [`Self::prewarm`] loop is stepping it:
+    /// child steps taken from here are prewarm work and charge the budget.
+    pub(crate) prewarming: bool,
+    /// `true` while an ancestor's prewarm is stepping this instance (set by
+    /// the parent around the step, cleared right after): its own child steps
+    /// are then prewarm work too.
+    pub(crate) prewarm_driven: bool,
 }
 
 impl ParticleSystemInstance {
@@ -482,9 +489,28 @@ impl ParticleSystemInstance {
                 return;
             }
             let dt = (prewarm / steps as f32).max(0.05);
+            self.prewarming = true;
             for _ in 0..steps {
                 self.step(dt, Vec3::ZERO);
             }
+            self.prewarming = false;
+        }
+    }
+
+    /// Claims one prewarm step's worth of this instance's particles from the
+    /// tree-shared prewarm budget. Ancestor-driven prewarm stepping (a parent
+    /// stepping this child during the parent's own prewarm) goes through
+    /// here: those steps used to run entirely uncharged on top of the
+    /// child's own prewarm claim.
+    pub(crate) fn try_charge_prewarm_step(&self) -> bool {
+        let charge = self.max_count().max(1);
+        match self.prewarm_budget.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |cur| (cur >= charge).then_some(cur - charge),
+        ) {
+            Ok(_) => true,
+            Err(_) => false,
         }
     }
 
@@ -509,6 +535,8 @@ impl ParticleSystemInstance {
             groups: Vec::new(),
             budget: crate::particle_tree::new_budget(),
             prewarm_budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(50_000)),
+            prewarming: false,
+            prewarm_driven: false,
             emit_accumulators: vec![0.0; spec.emitter.len()],
             particles: Vec::with_capacity(max_count),
             control_points,

@@ -45,6 +45,14 @@ pub async fn playlist_delete(
     crate::scheduler::invalidate_playlist_cache();
     let mut first_error: Option<String> = None;
     for monitor_id in affected {
+        // Per-iteration gate (the entry gate above is not enough): the updater window
+        // can open while this delete works through the affected displays, and the
+        // PhotoApi fallback below must not spawn a photo/runtime into it. The photo
+        // spawn points are gated too; this stops the loop promptly instead.
+        if let Err(err) = crate::commands::updater::ensure_not_updater_shutdown() {
+            first_error.get_or_insert(err);
+            break;
+        }
         let res = {
             let _apply = lock_monitor_apply(&monitor_id).await;
             // Re-check under the lock: a user apply that landed after the DB rewrite (while

@@ -59,12 +59,37 @@ interface SettingsBusyState {
   downloadingMissing: boolean;
   installing: boolean;
   backupSummary: BackupImportSummary | null;
+  /** Ordinary settings saves in flight (module-level, like the busy flags:
+   *  a tab switch mid-save must not re-enable controls on return). */
+  savingCount: number;
+  /** Hotkey field draft + save status, lifted so unmounting mid-edit/mid-save
+   *  does not lose the typed values or surface/failure state. `hotkeyDraft`
+   *  null means "follow the saved props". */
+  hotkeyDraft: { next: string; pause: string } | null;
+  hotkeySaving: boolean;
+  hotkeyStatus: { error: boolean; text: string } | null;
+  /** Which in-flight/failed hotkey write the next prop echo belongs to, so
+   *  the draft adoption can tell our own echo (settle) and a rejected save's
+   *  revert (keep the attempted draft) from a genuine external replacement. */
+  hotkeyProtection: { kind: 'self' | 'failed'; nextHotkey: string; pauseHotkey: string } | null;
+  /** Update check/install progress, lifted for the same remount reason. */
+  updateMsg: string | null;
+  checking: boolean;
+  progress: { downloaded: number; total: number | null } | null;
 }
 let settingsBusyState: SettingsBusyState = {
   backupAction: null,
   downloadingMissing: false,
   installing: false,
   backupSummary: null,
+  savingCount: 0,
+  hotkeyDraft: null,
+  hotkeySaving: false,
+  hotkeyStatus: null,
+  hotkeyProtection: null,
+  updateMsg: null,
+  checking: false,
+  progress: null,
 };
 const settingsBusyListeners = new Set<() => void>();
 const subscribeSettingsBusy = (listener: () => void): (() => void) => {
@@ -80,23 +105,22 @@ const updateBackupSummary = (updater: (summary: BackupImportSummary | null) => B
   setSettingsBusy({ backupSummary: updater(settingsBusyState.backupSummary) });
 const useSettingsBusy = (): SettingsBusyState =>
   useSyncExternalStore(subscribeSettingsBusy, getSettingsBusySnapshot, getSettingsBusySnapshot);
+const bumpSavingCount = (delta: number): void =>
+  setSettingsBusy({ savingCount: Math.max(0, settingsBusyState.savingCount + delta) });
 
 /** Two accelerator fields saved together. */
 const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disabled?: boolean; onSavingChange?: (delta: number) => void }> = ({ nextHotkey, pauseHotkey, disabled = false, onSavingChange }) => {
   const updateSettings = useAppStore((s) => s.updateSettings);
-  const [next, setNext] = useState(nextHotkey);
-  const [pause, setPause] = useState(pauseHotkey);
-  const [status, setStatus] = useState<{ error: boolean; text: string } | null>(null);
-  const [saving, setSaving] = useState(false);
+  // Draft, saving flag and status live in the module registry: leaving the
+  // Settings tab mid-edit or mid-save must not lose the typed values or the
+  // in-flight/failure state (a null draft simply follows the saved props).
+  const registry = useSettingsBusy();
+  const next = registry.hotkeyDraft?.next ?? nextHotkey;
+  const pause = registry.hotkeyDraft?.pause ?? pauseHotkey;
+  const status = registry.hotkeyStatus;
+  const saving = registry.hotkeySaving;
   const dirty = next.trim() !== nextHotkey.trim() || pause.trim() !== pauseHotkey.trim();
-  /** True once the user typed; a settings event then must not overwrite the draft. */
-  const editedRef = useRef(false);
   const prevPropsRef = useRef({ nextHotkey, pauseHotkey });
-  // Our own writes, echoed back through the settings prop, and a failed save's
-  // revert to the pre-edit prop values, are not external replacements: track both
-  // so the adoption below can ignore them and preserve the draft on reject.
-  const selfWrittenRef = useRef<{ nextHotkey: string; pauseHotkey: string } | null>(null);
-  const failedRevertRef = useRef<{ nextHotkey: string; pauseHotkey: string } | null>(null);
   const draftNextRef = useRef(next);
   draftNextRef.current = next;
   const draftPauseRef = useRef(pause);
@@ -104,63 +128,57 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
   useEffect(() => {
     const prev = prevPropsRef.current;
     const external = prev.nextHotkey !== nextHotkey || prev.pauseHotkey !== pauseHotkey;
-    if (!external) {
-      if (!editedRef.current) { setNext(nextHotkey); setPause(pauseHotkey); }
-      return;
-    }
+    if (!external) return; // a null draft follows the props; a typed draft is preserved
     prevPropsRef.current = { nextHotkey, pauseHotkey };
-    const self = selfWrittenRef.current;
-    if (self && self.nextHotkey === nextHotkey && self.pauseHotkey === pauseHotkey) {
-      // Echo of our own save: only settle the draft if it is still what we saved.
-      selfWrittenRef.current = null;
-      if (draftNextRef.current.trim() === nextHotkey && draftPauseRef.current.trim() === pauseHotkey) {
-        editedRef.current = false;
-        setNext(nextHotkey); setPause(pauseHotkey);
+    // Our own writes echoed back through the props, and a failed save's
+    // revert to the pre-edit values, are not external replacements (the
+    // protection record lives in the registry with the draft, so this
+    // survives a remount mid-save too).
+    const protection = settingsBusyState.hotkeyProtection;
+    if (protection && protection.nextHotkey === nextHotkey && protection.pauseHotkey === pauseHotkey) {
+      if (protection.kind === 'self'
+        && draftNextRef.current.trim() === nextHotkey && draftPauseRef.current.trim() === pauseHotkey) {
+        // Echo of our own save, draft still what we saved: settle to props.
+        setSettingsBusy({ hotkeyProtection: null, hotkeyDraft: null });
+      } else {
+        // Failed-save revert (keep the attempted draft for fix-and-retry), or
+        // our echo while the user has since typed on: consume the one-shot
+        // protection and keep the current draft.
+        setSettingsBusy({ hotkeyProtection: null });
       }
       return;
     }
-    const revert = failedRevertRef.current;
-    if (revert && revert.nextHotkey === nextHotkey && revert.pauseHotkey === pauseHotkey) {
-      // Our save was rejected and the prop reverted to its pre-edit value: keep
-      // the draft (the attempted values) so the user can fix and retry.
-      failedRevertRef.current = null;
-      return;
-    }
-    // A genuine external replacement (e.g. a backup restore) wins over a draft.
-    // Neither tracked write matches: consume both one-shot refs so a stale
-    // self-written/failed-revert pair cannot linger and later swallow (or
-    // preserve a draft against) an unrelated future change that happens to
-    // carry the same values.
-    selfWrittenRef.current = null;
-    failedRevertRef.current = null;
-    editedRef.current = false; setNext(nextHotkey); setPause(pauseHotkey);
+    // A genuine external replacement (e.g. a backup restore) wins over a
+    // draft. Consuming any stale protection here too stops it lingering and
+    // later swallowing an unrelated change carrying the same values.
+    setSettingsBusy({ hotkeyProtection: null, hotkeyDraft: null });
   }, [nextHotkey, pauseHotkey]);
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     if (saving) return;
-    setStatus(null);
-    setSaving(true);
+    setSettingsBusy({ hotkeyStatus: null, hotkeySaving: true });
     // Route through the parent's ordinary-save counter too: while a hotkey save
     // is in flight every other settings control (backup included) stays gated,
     // instead of this save bypassing savingCount entirely.
     onSavingChange?.(1);
     const attempted = { nextHotkey: next.trim(), pauseHotkey: pause.trim() };
     const preEdit = { nextHotkey, pauseHotkey };
-    selfWrittenRef.current = attempted;
+    setSettingsBusy({ hotkeyProtection: { kind: 'self', ...attempted } });
     try {
       await updateSettings(attempted);
       if (draftNextRef.current.trim() === attempted.nextHotkey && draftPauseRef.current.trim() === attempted.pauseHotkey) {
-        editedRef.current = false;
+        setSettingsBusy({ hotkeyDraft: null });
       }
-      setStatus({ error: false, text: 'Shortcuts saved' });
+      setSettingsBusy({ hotkeyStatus: { error: false, text: 'Shortcuts saved' } });
       toast.success('Shortcuts saved');
     } catch (err) {
-      failedRevertRef.current = preEdit;
-      selfWrittenRef.current = null;
-      setStatus({ error: true, text: errorMessage(err) });
+      setSettingsBusy({
+        hotkeyProtection: { kind: 'failed', ...preEdit },
+        hotkeyStatus: { error: true, text: errorMessage(err) },
+      });
     } finally {
       onSavingChange?.(-1);
-      setSaving(false);
+      setSettingsBusy({ hotkeySaving: false });
     }
   };
   return (
@@ -169,11 +187,11 @@ const GlobalShortcuts: React.FC<{ nextHotkey: string; pauseHotkey: string; disab
       <form className="card" style={{ padding: 16 }} onSubmit={(e) => void save(e)}>
         <label className="settings-field">
           <span>Next wallpaper</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} disabled={saving || disabled} onChange={(e) => { editedRef.current = true; setNext(e.target.value); }} />
+          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}Right`} value={next} disabled={saving || disabled} onChange={(e) => setSettingsBusy({ hotkeyDraft: { next: e.target.value, pause } })} />
         </label>
         <label className="settings-field">
           <span>Pause / resume</span>
-          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} disabled={saving || disabled} onChange={(e) => { editedRef.current = true; setPause(e.target.value); }} />
+          <input type="text" className="button" placeholder={`CmdOrCtrl+Alt+${HOTKEY_SHIFT}P`} value={pause} disabled={saving || disabled} onChange={(e) => setSettingsBusy({ hotkeyDraft: { next, pause: e.target.value } })} />
         </label>
         <div className="view-subtitle" style={{ marginBottom: 10 }}>
           For example CmdOrCtrl+Alt+{HOTKEY_SHIFT}Right. Leave empty to turn off.
@@ -197,15 +215,42 @@ const GPU_KIND_LABEL: Record<GpuAdapterInfo['kind'], string> = { integrated: 'in
 export const GpuPicker: React.FC<{ value: string; onChange: (next: string) => void; disabled?: boolean }> = ({ value, onChange, disabled = false }) => {
   const [adapters, setAdapters] = useState<GpuAdapterInfo[] | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
+  // Per-call token: the initial load and the post-change reload (and any
+  // backoff retry) race each other, and only the newest call may publish.
+  const loadTokenRef = useRef(0);
   useEffect(() => {
-    let alive = true;
-    const load = () => invoke<GpuAdapterInfo[]>('gpu_list_adapters')
-      .then((list) => { if (alive) { setAdapters(list); setLoadFailed(false); } })
-      .catch(() => { if (alive) { setAdapters([]); setLoadFailed(true); } });
-    void load();
+    // A value change restarts the load from the loading placeholder, so a
+    // saved adapter is never judged against the previous value's list
+    // ("(not found)" only once a list for THIS value has actually landed).
+    setAdapters(null);
+    setLoadFailed(false);
+    let cancelled = false;
+    let retryTimer: number | undefined;
+    const load = (attempt: number) => {
+      const token = ++loadTokenRef.current;
+      invoke<GpuAdapterInfo[]>('gpu_list_adapters')
+        .then((list) => {
+          if (cancelled || token !== loadTokenRef.current) return;
+          setAdapters(list);
+          setLoadFailed(false);
+        })
+        .catch(() => {
+          if (cancelled || token !== loadTokenRef.current) return;
+          // Keep the previous good list (never blank it on failure) and
+          // retry with backoff until a load succeeds or the value changes.
+          setLoadFailed(true);
+          retryTimer = window.setTimeout(() => load(attempt + 1), Math.min(8000, 500 * 2 ** attempt));
+        });
+    };
+    load(0);
     // The renderer restarts on the new GPU a moment after a change; show which one it took.
-    const timer = window.setTimeout(() => void load(), 2500);
-    return () => { alive = false; window.clearTimeout(timer); };
+    const timer = window.setTimeout(() => load(0), 2500);
+    return () => {
+      cancelled = true;
+      loadTokenRef.current += 1;
+      window.clearTimeout(timer);
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
   }, [value]);
   const list = adapters ?? [];
   const recommended = list.find((a) => a.recommended) ?? list.find((a) => a.kind === 'integrated') ?? list[0];
@@ -290,6 +335,9 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
       const skipped: string[] = [];
       if (!restored.settings) skipped.push('settings were not restored');
       if ((restored as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped) skipped.push('keyboard shortcuts were skipped');
+      if (restored.refreshFailures?.length > 0) {
+        skipped.push(`${plural(restored.refreshFailures.length, 'display')} could not be refreshed (${restored.refreshFailures.join(', ')})`);
+      }
       if (skipped.length > 0) toast.error(new Error(`Backup restored, but ${skipped.join(' and ')}.`), 'Partial restore');
       else toast.success('Backup restored');
     } catch (err) { toast.error(err, 'Could not restore the backup'); }
@@ -336,6 +384,7 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
             <div>Restored {summary.settings ? 'settings, ' : ''}{plural(summary.playlists, 'playlist')}, {plural(summary.favorites, 'favorite')} and {plural(summary.wallpapers, 'wallpaper')}.</div>
             {!summary.settings && <div>Settings were not restored from this backup.</div>}
             {(summary as BackupImportSummary & { hotkeysSkipped?: boolean }).hotkeysSkipped && <div>Keyboard shortcuts could not be registered and were skipped.</div>}
+            {summary.refreshFailures?.length > 0 && <div>{plural(summary.refreshFailures.length, 'display')} could not be refreshed ({summary.refreshFailures.join(', ')}) and {summary.refreshFailures.length === 1 ? 'keeps' : 'keep'} showing the previous wallpaper.</div>}
             {summary.missingWorkshopIds.length > 0 && (
               <div className="backup-missing">
                 <span>{plural(summary.missingWorkshopIds.length, 'Workshop wallpaper')} {summary.missingWorkshopIds.length === 1 ? 'is' : 'are'} not on this computer.</span>
@@ -354,24 +403,26 @@ const BackupSection: React.FC<{ disabled?: boolean }> = ({ disabled = false }) =
 export const SettingsView: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
   const store = useAppStore((s) => s.updateSettings);
-  const [savingCount, setSavingCount] = useState(0);
-  const saving = savingCount > 0;
+  // The save counter lives in the module registry with the other busy flags:
+  // a tab switch mid-save keeps every control gated on return (and the
+  // hotkey form's save routes through the same counter).
   // A backup restore replaces settings wholesale, so nothing else may write settings meanwhile.
   // Subscribed to the module registry (not just read on mount) so a tab switch
   // away and back — including busy flags cleared while this view was gone —
   // is reflected immediately.
   const busyState = useSettingsBusy();
+  const saving = busyState.savingCount > 0;
   const backupBusy = busyState.backupAction !== null || busyState.downloadingMissing;
   const installing = busyState.installing;
   const setInstalling = (value: boolean) => setSettingsBusy({ installing: value });
-  const bumpSaving = (delta: number) => setSavingCount((n) => Math.max(0, n + delta));
+  const bumpSaving = bumpSavingCount;
   const controlsDisabled = saving || backupBusy || installing;
   /** Every change says it was saved, or why it was not. Controls stay disabled while it saves. */
   const updateSettings = (partial: Partial<AppSettings>) => {
-    setSavingCount((n) => n + 1);
+    bumpSavingCount(1);
     return store(partial)
       .then(() => toast.success('Saved'), (err) => toast.error(err, 'Could not save'))
-      .finally(() => setSavingCount((n) => Math.max(0, n - 1)));
+      .finally(() => bumpSavingCount(-1));
   };
   const openSteamAuthModal = useAppStore((s) => s.openSteamAuthModal);
   const steamLogout = useAppStore((s) => s.steamLogout);
@@ -379,9 +430,12 @@ export const SettingsView: React.FC = () => {
 
   const [version, setVersion] = useState<string | null>(null);
   const [update, setUpdate] = useState<AvailableUpdate | null>(availableUpdate());
-  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
-  const [checking, setChecking] = useState(false);
-  const [progress, setProgress] = useState<{ downloaded: number; total: number | null } | null>(null);
+  // Check/install message, busy flag and download progress live in the module
+  // registry, so leaving the tab mid-check or mid-download and returning
+  // shows the still-running state instead of defaults.
+  const updateMsg = busyState.updateMsg;
+  const checking = busyState.checking;
+  const progress = busyState.progress;
 
   useEffect(() => {
     let alive = true;
@@ -396,26 +450,24 @@ export const SettingsView: React.FC = () => {
   }, []);
 
   const runCheck = async () => {
-    setChecking(true);
-    setUpdateMsg(null);
+    setSettingsBusy({ checking: true, updateMsg: null });
     try {
       const found = await checkForUpdate();
-      setUpdateMsg(found ? `TruongPaper ${found.version} is available` : 'You are on the latest version');
+      setSettingsBusy({ updateMsg: found ? `TruongPaper ${found.version} is available` : 'You are on the latest version' });
     } catch (err) {
-      setUpdateMsg(err instanceof Error ? err.message : String(err));
+      setSettingsBusy({ updateMsg: err instanceof Error ? err.message : String(err) });
     } finally {
-      setChecking(false);
+      setSettingsBusy({ checking: false });
     }
   };
 
   const runInstall = async () => {
     setInstalling(true);
-    setUpdateMsg('Downloading update…');
+    setSettingsBusy({ updateMsg: 'Downloading update…' });
     try {
-      await installUpdate((downloaded, total) => setProgress({ downloaded, total }));
+      await installUpdate((downloaded, total) => setSettingsBusy({ progress: { downloaded, total } }));
     } catch (err) {
-      setUpdateMsg(err instanceof Error ? err.message : String(err));
-      setProgress(null);
+      setSettingsBusy({ updateMsg: err instanceof Error ? err.message : String(err), progress: null });
     } finally {
       setInstalling(false);
     }

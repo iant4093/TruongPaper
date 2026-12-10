@@ -10,9 +10,7 @@ use crate::qr::{is_qr_line, parse_ascii_qr_to_matrix, QR_HEADER};
 use serde::Serialize;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
-#[cfg(windows)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex};
@@ -39,6 +37,19 @@ const PASSWORD_PROMPT_END: &str = "\":";
 const MAX_PENDING_LINE: usize = 64 * 1024;
 /// Hard cap on how long a sign-in run may take (the child is killed afterwards).
 pub const SIGN_IN_RUN_TIMEOUT: Duration = Duration::from_secs(185);
+/// Shared blocking budget for one whole tree kill: a single deadline computed when
+/// the kill starts is passed INTO `kill_process_group`, whose serial steps check it
+/// and stop (logging) past it — including the Windows root `taskkill /T`.
+const KILL_BUDGET: Duration = Duration::from_secs(20);
+/// Grace added to `KILL_BUDGET` for the async wrapper's timeout, so the async
+/// budget always EXCEEDS the blocking budget: the caller awaits the kill's own
+/// completion (past which remaining steps self-skip) instead of detaching a kill
+/// that is still inside its budget and can no longer be accounted for.
+const KILL_ASYNC_GRACE: Duration = Duration::from_secs(10);
+/// Bounded wait for output streams to reach EOF after a kill on the wait-wins
+/// path, before a second kill escalation and a final bounded wait (after which
+/// the streams are dropped rather than hanging the run forever).
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Steam Guard codes are short alphanumeric strings (5 chars for TOTP/email).
 pub fn is_valid_guard_code(code: &str) -> bool {
@@ -834,6 +845,131 @@ fn pid_stamp_matches(_pid: u32, _stamp: &str) -> bool {
     true
 }
 
+/// Creation stamp of `pid` right now, in the same format the descendant snapshots
+/// carry (Linux `starttime`, macOS `lstart`, Windows CIM `CreationDate`). Captured
+/// for the leader at spawn so later kills can prove a pid/pgid still denotes OUR
+/// process before signalling it. Platforms without a stamp source return the
+/// empty-string sentinel (their `pid_stamp_matches` stub accepts everything).
+#[cfg(target_os = "linux")]
+fn pid_creation_stamp(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| linux_stat_starttime(&stat))
+}
+
+#[cfg(target_os = "macos")]
+fn pid_creation_stamp(pid: u32) -> Option<String> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let stamp = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!stamp.is_empty()).then_some(stamp)
+}
+
+#[cfg(windows)]
+fn pid_creation_stamp(pid: u32) -> Option<String> {
+    windows_process_rows()
+        .into_iter()
+        .find(|(p, _, _)| *p == pid)
+        .map(|r| r.2)
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn pid_creation_stamp(_pid: u32) -> Option<String> {
+    Some(String::new())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn pid_creation_stamp(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Whether `pid` still carries exactly the creation stamp captured at spawn.
+#[cfg(unix)]
+fn leader_stamp_matches(pid: u32, stamp: &str) -> bool {
+    pid_stamp_matches(pid, stamp)
+}
+
+#[cfg(windows)]
+fn leader_stamp_matches(pid: u32, stamp: &str) -> bool {
+    !stamp.is_empty() && pid_creation_stamp(pid).as_deref() == Some(stamp)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn leader_stamp_matches(_pid: u32, _stamp: &str) -> bool {
+    false
+}
+
+/// Processes currently in process group `pgid`, with creation stamps (Linux
+/// `/proc` pgrp field / macOS `ps` pgid column). Post-reap group-kill identity
+/// check: a member whose stamp matches a snapshotted descendant proves the group
+/// is still ours before a bare `kill -KILL -pgid` is issued.
+#[cfg(target_os = "linux")]
+fn unix_group_members(pgid: u32) -> Vec<DescendantPid> {
+    let mut members = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return members;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[close + 1..].split_whitespace();
+        let _state = fields.next();
+        let _ppid = fields.next();
+        let Some(pgrp) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pgrp == pgid {
+            let stamp = linux_stat_starttime(&stat).unwrap_or_default();
+            members.push((pid, stamp));
+        }
+    }
+    members
+}
+
+#[cfg(target_os = "macos")]
+fn unix_group_members(pgid: u32) -> Vec<DescendantPid> {
+    let Ok(output) = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pid=,pgid=,lstart="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut members = Vec::new();
+    for line in text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 3 {
+            continue;
+        }
+        let (Ok(pid), Ok(member_pgid)) = (toks[0].parse::<u32>(), toks[1].parse::<u32>()) else {
+            continue;
+        };
+        if member_pgid == pgid {
+            members.push((pid, toks[2..].join(" ")));
+        }
+    }
+    members
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn unix_group_members(_pgid: u32) -> Vec<DescendantPid> {
+    Vec::new()
+}
+
 /// Best-effort descendant snapshot for the platform (used pre-reap on Unix, where
 /// orphans reparent to init the moment the leader is reaped and their parent link
 /// to it is lost).
@@ -856,10 +992,21 @@ fn descendant_snapshot(root: u32) -> Vec<DescendantPid> {
 ///
 /// `pid` is the leader pid for the Unix fallback / the Windows tree root. Callers pass
 /// `Some` only while the leader is still our unreaped child (verified via `Child::id()`
-/// or the not-yet-reaped abort guard): after `wait()` reaps it the pid could have been
-/// reused by an unrelated process, so the post-reap drain path passes `None` and relies
-/// on the group kill (Unix) / descendant snapshot (Windows) instead.
-fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[DescendantPid]) {
+/// or the abort guard's spawn-captured stamp): after `wait()` reaps it the pid could
+/// have been reused by an unrelated process, so the post-reap drain path passes `None`
+/// and relies on the stamp-verified group kill (Unix) / descendant snapshot (Windows).
+///
+/// `leader_stamp` is the leader's creation stamp captured at spawn; `deadline` is the
+/// ONE shared kill budget computed by the caller — every serial step (including the
+/// Windows root `/T`) checks it and self-skips past it, so a detached blocking task
+/// can never still be killing after its budget.
+fn kill_process_group(
+    pgid: Option<u32>,
+    pid: Option<u32>,
+    extra_descendants: &[DescendantPid],
+    leader_stamp: Option<&str>,
+    deadline: Instant,
+) {
     #[cfg(unix)]
     {
         // Snapshot descendants BEFORE killing anything (best effort; callers that
@@ -874,19 +1021,40 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[
                 upsert_descendant(&mut descendants, d, stamp);
             }
         }
+        // Identity gate for the bare group kill: never `kill -pgid` on an unverified
+        // pgid. The group is proven ours when the leader (== pgid at spawn) still
+        // carries its spawn creation stamp, or when a current group member's stamp
+        // matches a snapshotted descendant, or when the caller simultaneously
+        // verified the leader pid as its live unreaped child (`pid == pgid` from a
+        // `Child` handle whose pid cannot have been recycled yet).
         let mut group_killed = false;
         if let Some(group) = pgid {
-            match std::process::Command::new("kill")
-                .args(["-KILL", &format!("-{group}")])
-                .status()
-            {
-                Ok(status) if status.success() => group_killed = true,
-                Ok(status) => {
-                    tracing::warn!("sidecar process-group kill exited with {status}");
+            let leader_verified =
+                leader_stamp.is_some_and(|stamp| leader_stamp_matches(group, stamp));
+            let member_verified = unix_group_members(group).iter().any(|(mpid, mstamp)| {
+                !mstamp.is_empty()
+                    && descendants
+                        .iter()
+                        .any(|(d, s)| d == mpid && !s.is_empty() && s == mstamp)
+            });
+            let caller_verified = pid == Some(group);
+            if leader_verified || member_verified || caller_verified {
+                match std::process::Command::new("kill")
+                    .args(["-KILL", &format!("-{group}")])
+                    .status()
+                {
+                    Ok(status) if status.success() => group_killed = true,
+                    Ok(status) => {
+                        tracing::warn!("sidecar process-group kill exited with {status}");
+                    }
+                    Err(err) => {
+                        tracing::warn!("could not run kill for sidecar process group: {err}");
+                    }
                 }
-                Err(err) => {
-                    tracing::warn!("could not run kill for sidecar process group: {err}");
-                }
+            } else {
+                tracing::warn!(
+                    "skipping sidecar process-group kill for pgid {group}: identity unverified (no stamp-matching leader or member)"
+                );
             }
         }
         // Kill snapshotted descendants individually (covers setsid escapees the
@@ -894,6 +1062,12 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[
         // creation stamp at kill time. Already-dead pids fail with ESRCH:
         // expected, only spawn failures are logged.
         for (descendant, stamp) in &descendants {
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    "sidecar tree kill exceeded its shared budget; skipping remaining descendants"
+                );
+                break;
+            }
             if !pid_stamp_matches(*descendant, stamp) {
                 tracing::warn!(
                     "skipping sidecar descendant {descendant}: creation stamp changed (pid recycled or process gone)"
@@ -930,48 +1104,61 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[
     }
     #[cfg(windows)]
     if let Some(target) = pid.or(pgid) {
-        // Overall budget for the serial Windows kills (each CIM snapshot can
-        // take seconds): past it, remaining steps are logged and skipped
-        // rather than blocking the caller unboundedly (async callers also wrap
-        // this whole fn in a spawn_blocking timeout — see
-        // `kill_process_group_async`).
-        let kill_started = Instant::now();
-        let over_budget = |started: Instant| started.elapsed() > Duration::from_secs(20);
+        // Shared deadline (computed by the caller, see `kill_process_group`): past
+        // it, remaining steps — including the root `/T` — are logged and skipped.
+        // The async wrapper's timeout exceeds this budget, so callers await this
+        // function's own completion instead of detaching a still-killing task.
+        let over_budget = || Instant::now() >= deadline;
+        // Per-pid re-verification against a FRESH CIM listing, keeping the stamps
+        // through the serial kills: an empty listing is unverified (fail-closed),
+        // never a pass.
+        let windows_stamp_verified = |pid: u32, stamp: &str| -> bool {
+            !stamp.is_empty()
+                && windows_process_rows()
+                    .iter()
+                    .any(|(p, _, created)| *p == pid && created == stamp)
+        };
         // Snapshot the FULL tree first (parent→children map captured in one
         // CIM listing, leaves-up order), then kill from that captured list:
         // killing an intermediate first must not strand its grandchildren,
         // which a re-walk after the kill would miss once reparented.
-        // `extra_descendants` (accumulated pre-reap snapshots) is unioned in
-        // only after re-verification against a FRESH CIM listing: a pid whose
-        // creation stamp changed (recycled) or which is gone is skipped.
+        // Every candidate (fresh snapshot or accumulated `extra_descendants`)
+        // must re-verify pid+stamp against a FRESH CIM listing; an empty CIM
+        // listing verifies nothing and the whole Windows kill is skipped.
         let fresh_stamps: std::collections::HashMap<u32, String> = windows_process_rows()
             .into_iter()
             .map(|(pid, _, created)| (pid, created))
             .collect();
         let mut known: Vec<DescendantPid> = Vec::new();
-        for (d, stamp) in sidecar_descendant_pids(target) {
-            let stale = !fresh_stamps.is_empty()
-                && fresh_stamps
-                    .get(&d)
-                    .is_some_and(|current| !stamp.is_empty() && current.as_str() != stamp.as_str());
-            if !stale {
-                upsert_descendant(&mut known, d, stamp);
+        if fresh_stamps.is_empty() {
+            tracing::warn!("sidecar Windows tree kill skipped: empty CIM listing (unverified)");
+        } else {
+            for (d, stamp) in sidecar_descendant_pids(target) {
+                if !stamp.is_empty() && fresh_stamps.get(&d) == Some(&stamp) {
+                    upsert_descendant(&mut known, d, stamp);
+                }
+            }
+            for (d, stamp) in extra_descendants {
+                let verified = fresh_stamps
+                    .get(d)
+                    .is_some_and(|current| *current == *stamp);
+                if verified && !known.iter().any(|(k, _)| k == d) {
+                    known.push((*d, stamp.clone()));
+                }
             }
         }
-        for (d, stamp) in extra_descendants {
-            let verified = fresh_stamps
-                .get(d)
-                .is_some_and(|current| *current == *stamp);
-            if verified && !known.iter().any(|(k, _)| k == d) {
-                known.push((*d, stamp.clone()));
-            }
-        }
-        for (descendant, _) in &known {
-            if over_budget(kill_started) {
+        for (descendant, stamp) in &known {
+            if over_budget() {
                 tracing::warn!(
                     "sidecar tree kill exceeded its budget; skipping remaining descendants"
                 );
                 break;
+            }
+            if !windows_stamp_verified(*descendant, stamp) {
+                tracing::warn!(
+                    "skipping sidecar descendant {descendant}: fresh CIM re-verification failed (pid recycled, gone, or empty CIM)"
+                );
+                continue;
             }
             if let Err(err) = std::process::Command::new("taskkill")
                 .args(["/PID", &descendant.to_string(), "/F"])
@@ -980,31 +1167,50 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[
                 tracing::warn!("could not run taskkill for sidecar descendant: {err}");
             }
         }
-        match std::process::Command::new("taskkill")
-            .args(["/PID", &target.to_string(), "/T", "/F"])
-            .status()
-        {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                tracing::warn!("sidecar taskkill exited with {status}");
-            }
-            Err(err) => {
-                tracing::warn!("could not run taskkill for sidecar: {err}");
+        // Root tree kill only with the leader's spawn creation stamp verified
+        // against a FRESH CIM query: `taskkill /T` on a recycled pid would kill an
+        // unrelated process tree.
+        let root_verified = leader_stamp
+            .is_some_and(|stamp| !stamp.is_empty() && windows_stamp_verified(target, stamp));
+        if !root_verified {
+            tracing::warn!(
+                "skipping sidecar root taskkill /T for {target}: leader creation stamp unverified"
+            );
+        } else if over_budget() {
+            tracing::warn!("sidecar tree kill exceeded its budget; skipping root taskkill /T");
+        } else {
+            match std::process::Command::new("taskkill")
+                .args(["/PID", &target.to_string(), "/T", "/F"])
+                .status()
+            {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    tracing::warn!("sidecar taskkill exited with {status}");
+                }
+                Err(err) => {
+                    tracing::warn!("could not run taskkill for sidecar: {err}");
+                }
             }
         }
         // Re-snapshot after the leader kill (cache bypassed): descendants spawned
         // after the first snapshot — including ones just orphaned by it, which
         // still carry the leader pid as parent in CIM — must not survive on the
         // strength of the stale first snapshot.
-        for (descendant, _) in windows_descendant_snapshot(target, true) {
+        for (descendant, stamp) in windows_descendant_snapshot(target, true) {
             if known.iter().any(|(k, _)| *k == descendant) {
                 continue;
             }
-            if over_budget(kill_started) {
+            if over_budget() {
                 tracing::warn!(
                     "sidecar tree kill exceeded its budget; skipping post-kill descendants"
                 );
                 break;
+            }
+            if !windows_stamp_verified(descendant, &stamp) {
+                tracing::warn!(
+                    "skipping post-kill sidecar descendant {descendant}: fresh CIM re-verification failed"
+                );
+                continue;
             }
             if let Err(err) = std::process::Command::new("taskkill")
                 .args(["/PID", &descendant.to_string(), "/F"])
@@ -1015,27 +1221,39 @@ fn kill_process_group(pgid: Option<u32>, pid: Option<u32>, extra_descendants: &[
         }
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = (pgid, pid, extra_descendants);
+    let _ = (pgid, pid, extra_descendants, leader_stamp, deadline);
 }
 
 /// Async kill path: the synchronous tree kill (CIM/`taskkill` on Windows can
 /// take seconds; serial `kill` spawns on Unix) must never run on the async
-/// executor, so it is offloaded to `spawn_blocking` under a timeout budget.
-/// On timeout the blocking task is detached (it cannot be aborted) and keeps
-/// running bounded by the kill path's own internal budgets — logged, not
-/// silently dropped.
+/// executor, so it is offloaded to `spawn_blocking`. ONE shared deadline
+/// ([`KILL_BUDGET`] from now) is passed into the blocking kill, whose steps
+/// self-skip past it (including any root kill); the async timeout is that budget
+/// PLUS grace, so it exceeds the blocking budget and callers await the kill's own
+/// completion instead of detaching a task that is still inside its budget. On
+/// timeout the blocking task is detached (it cannot be aborted) but its internal
+/// deadline has already stopped further kills — logged, not silently dropped.
 async fn kill_process_group_async(
     pgid: Option<u32>,
     pid: Option<u32>,
     extra_descendants: Vec<DescendantPid>,
+    leader_stamp: Option<String>,
 ) {
-    let task =
-        tokio::task::spawn_blocking(move || kill_process_group(pgid, pid, &extra_descendants));
-    match tokio::time::timeout(Duration::from_secs(15), task).await {
+    let deadline = Instant::now() + KILL_BUDGET;
+    let task = tokio::task::spawn_blocking(move || {
+        kill_process_group(
+            pgid,
+            pid,
+            &extra_descendants,
+            leader_stamp.as_deref(),
+            deadline,
+        )
+    });
+    match tokio::time::timeout(KILL_BUDGET + KILL_ASYNC_GRACE, task).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => tracing::warn!("sidecar tree kill task failed: {err}"),
         Err(_) => tracing::warn!(
-            "sidecar tree kill exceeded its time budget; detached kill continues in background"
+            "sidecar tree kill exceeded its time budget; detached kill continues in background (its shared deadline has stopped further kills)"
         ),
     }
 }
@@ -1046,22 +1264,59 @@ async fn kill_tree(
     child: &mut tokio::process::Child,
     pgid: Option<u32>,
     extra_descendants: &[DescendantPid],
+    leader_stamp: Option<String>,
 ) {
-    kill_process_group_async(pgid, child.id(), extra_descendants.to_vec()).await;
+    kill_process_group_async(pgid, child.id(), extra_descendants.to_vec(), leader_stamp).await;
     let _ = child.kill().await;
+}
+
+/// Kill tasks handed off by `KillOnAbort::drop` inside a runtime: tracked (not
+/// fire-and-forget) so the NEXT sidecar run awaits them to completion within the
+/// same shared budget before spawning, instead of losing their handles.
+static PENDING_KILLS: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn register_pending_kill(handle: tokio::task::JoinHandle<()>) {
+    if let Ok(mut pending) = PENDING_KILLS.lock() {
+        pending.retain(|h| !h.is_finished());
+        pending.push(handle);
+    }
+}
+
+async fn await_pending_kills() {
+    let pending = match PENDING_KILLS.lock() {
+        Ok(mut pending) => std::mem::take(&mut *pending),
+        Err(_) => Vec::new(),
+    };
+    for handle in pending {
+        match tokio::time::timeout(KILL_BUDGET + KILL_ASYNC_GRACE, handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!("pending sidecar kill from an aborted run failed: {err}"),
+            Err(_) => tracing::warn!(
+                "pending sidecar kill from an aborted run exceeded its budget; detached (its shared deadline has stopped further kills)"
+            ),
+        }
+    }
 }
 
 /// Kill-on-abort guard: `kill_on_drop(false)` on the child means a dropped/
 /// cancelled run future would otherwise leak the sidecar. Dropping this guard (abort,
 /// panic, or early return) kills the captured process group plus every descendant
-/// accumulated in `descendants`; normal paths disarm it after the child has been
-/// reaped. The Drop itself is BOUNDED: inside a runtime it hands the kill to a
-/// detached `spawn_blocking` task instead of blocking the dropping thread on
-/// CIM/`taskkill` time; with no runtime available it falls back to the direct
-/// synchronous kill.
+/// accumulated in `descendants`; normal paths disarm it at the reap moment (see
+/// `race_child_exit`: exit-first disarms as soon as the leader is reaped,
+/// streams-first disarms in the caller just BEFORE the reap `wait()` — the guard
+/// is never armed across a reap gap). The Drop itself is BOUNDED: inside a runtime
+/// it hands the kill to a TRACKED `spawn_blocking` task (registered in
+/// `PENDING_KILLS`, awaited by the next run) instead of blocking the dropping
+/// thread on CIM/`taskkill` time; with no runtime available it falls back to the
+/// direct synchronous kill under the same shared budget. The pgid is NEVER passed
+/// as a live pid: Drop re-verifies the leader's creation stamp first, and an
+/// unverified leader yields only stamp-verified descendant kills (fail-closed).
 struct KillOnAbort {
     pgid: Option<u32>,
     armed: bool,
+    /// Leader creation stamp captured right after spawn (see `pid_creation_stamp`).
+    leader_stamp: Option<String>,
     /// Union of every descendant snapshot taken while the leader was alive
     /// (entry, periodic, and streams-first refreshes), stamp-verified again
     /// at kill time.
@@ -1071,22 +1326,46 @@ struct KillOnAbort {
 impl Drop for KillOnAbort {
     fn drop(&mut self) {
         if self.armed {
-            let pgid = self.pgid;
             let descendants = std::mem::take(&mut self.descendants);
+            // Re-verify creation identity before killing anything by pgid/pid: the
+            // leader (pgid == pid at spawn) must still carry its spawn stamp. An
+            // unverified leader (stamp not yet captured, leader gone/reaped with the
+            // pid possibly recycled, or a stamp mismatch) downgrades to
+            // descendants-only kills, each of which `kill_process_group`
+            // stamp-verifies individually.
+            // An unverified leader also forfeits the group/tree root kill inside
+            // `kill_process_group` (its member/stamp gates see no pgid at all);
+            // descendants are still addressed individually. Verification runs
+            // INSIDE the blocking task (on Windows it is a CIM query — it must not
+            // run on the dropping thread).
+            let captured_pgid = self.pgid;
+            let leader_stamp = self.leader_stamp.clone();
+            let deadline = Instant::now() + KILL_BUDGET;
+            let verified_kill = move || {
+                let (pgid, pid) = match (captured_pgid, &leader_stamp) {
+                    (Some(leader), Some(stamp)) if leader_stamp_matches(leader, stamp) => {
+                        (Some(leader), Some(leader))
+                    }
+                    _ => (None, None),
+                };
+                kill_process_group(pgid, pid, &descendants, leader_stamp.as_deref(), deadline)
+            };
             match tokio::runtime::Handle::try_current() {
                 Ok(handle) => {
-                    handle.spawn_blocking(move || kill_process_group(pgid, pgid, &descendants));
+                    let kill_handle = handle.spawn_blocking(verified_kill);
+                    register_pending_kill(kill_handle);
                 }
-                Err(_) => kill_process_group(pgid, pgid, &descendants),
+                Err(_) => verified_kill(),
             }
         }
     }
 }
 
 impl KillOnAbort {
-    /// Disarms the guard and forgets the captured pgid: called once the leader is
-    /// reaped and its descendants have been addressed, so dropping the guard can
-    /// never SIGKILL a reused pgid/pid belonging to an unrelated process.
+    /// Disarms the guard and forgets the captured pgid: called at the reap moment
+    /// (exit-first) or just before reaping (streams-first), so dropping the guard
+    /// can never SIGKILL a reused pgid/pid belonging to an unrelated process. The
+    /// leader stamp is RETAINED for the explicit post-disarm kills' verification.
     fn disarm(&mut self) {
         self.armed = false;
         self.pgid = None;
@@ -1128,8 +1407,6 @@ where
             }
         }
     }
-    let wait_fut = child.wait();
-    tokio::pin!(wait_fut);
     loop {
         let tick = tokio::time::sleep(Duration::from_secs(1));
         tokio::pin!(tick);
@@ -1139,8 +1416,10 @@ where
                 // Streams finished first: the leader is unreaped (exiting). Refresh
                 // the descendant union NOW — parent links are still intact — for
                 // the caller's tree kill before it reaps (see the `None` exit-status
-                // branch in `run_depot_downloader_sidecar`). The leader itself is
-                // left to exit naturally here.
+                // branch in `run_depot_downloader_sidecar`, which disarms the guard
+                // just before that reap). The leader itself is left to exit
+                // naturally here; the guard stays armed (leader unreaped, its pid
+                // cannot have been recycled) until the caller disarms it.
                 #[cfg(any(unix, windows))]
                 if let Some(root) = root_pid {
                     if let Ok(snapshot) =
@@ -1153,13 +1432,11 @@ where
                 }
                 return (res, None);
             }
-            waited = &mut wait_fut => {
-                // Exit detected. One last snapshot attempt (Windows CIM still
-                // sees orphans by parent pid; on Unix the accumulated union and
-                // the group kill carry the load), then kill with the FULL union.
-                // The leader is reaped now: do not SIGKILL its pid directly (it
-                // may have been reused) — group kill + stamp-verified individual
-                // descendant kills reach the survivors.
+            _ = &mut tick => {
+                // Periodic pre-reap snapshot, THEN the exit check: `try_wait` is
+                // what reaps the leader, so the snapshot taken just above always
+                // precedes the reap on this path (parent links intact), and its
+                // union is what the kill below uses.
                 #[cfg(any(unix, windows))]
                 if let Some(root) = root_pid {
                     if let Ok(snapshot) =
@@ -1170,28 +1447,73 @@ where
                         }
                     }
                 }
-                kill_process_group_async(
-                    abort_guard.pgid,
-                    None,
-                    abort_guard.descendants.clone(),
-                )
-                .await;
-                // Reaped and descendants addressed: disarm + forget the pgid NOW, before
-                // the drain await, so an abort during the drain cannot kill a reused pgid.
-                abort_guard.disarm();
-                let drained = (&mut streams).await;
-                return (drained, Some(waited));
-            }
-            _ = &mut tick => {
-                #[cfg(any(unix, windows))]
-                if let Some(root) = root_pid {
-                    if let Ok(snapshot) =
-                        tokio::task::spawn_blocking(move || descendant_snapshot(root)).await
-                    {
-                        for (pid, stamp) in snapshot {
-                            upsert_descendant(&mut abort_guard.descendants, pid, stamp);
-                        }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        // Reaped by `try_wait` just now: disarm at the reap moment,
+                        // BEFORE any further await, so an abort during the kill or
+                        // the drain can never kill a reused pgid. Do not SIGKILL the
+                        // leader pid directly (it may have been reused) — the
+                        // stamp-verified group kill + verified descendant kills
+                        // reach the survivors.
+                        abort_guard.disarm();
+                        kill_process_group_async(
+                            root_pid,
+                            None,
+                            abort_guard.descendants.clone(),
+                            abort_guard.leader_stamp.clone(),
+                        )
+                        .await;
+                        // Bounded drain: a setsid escapee holding the pipes past
+                        // the kill must not hang the run unbounded. Escalate once
+                        // with a fresh snapshot + kill, then a final bounded wait;
+                        // after that the streams are dropped (closing our ends)
+                        // and the run reports the drain failure instead of hanging.
+                        let drained =
+                            match tokio::time::timeout(DRAIN_TIMEOUT, &mut streams).await {
+                                Ok(d) => d,
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "sidecar output streams still open after the exit kill; re-snapshotting and killing pipe holders again"
+                                    );
+                                    #[cfg(any(unix, windows))]
+                                    if let Some(root) = root_pid {
+                                        if let Ok(snapshot) = tokio::task::spawn_blocking(
+                                            move || descendant_snapshot(root),
+                                        )
+                                        .await
+                                        {
+                                            for (pid, stamp) in snapshot {
+                                                upsert_descendant(
+                                                    &mut abort_guard.descendants,
+                                                    pid,
+                                                    stamp,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    kill_process_group_async(
+                                        root_pid,
+                                        None,
+                                        abort_guard.descendants.clone(),
+                                        abort_guard.leader_stamp.clone(),
+                                    )
+                                    .await;
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        &mut streams,
+                                    )
+                                    .await
+                                    {
+                                        Ok(d) => d,
+                                        Err(_) => Err(anyhow::anyhow!(
+                                            "sidecar output streams did not close after killing descendants"
+                                        )),
+                                    }
+                                }
+                            };
+                        return (drained, Some(Ok(status)));
                     }
+                    Ok(None) | Err(_) => {}
                 }
             }
         }
@@ -1253,6 +1575,9 @@ pub async fn run_depot_downloader_sidecar(
     timeout: Option<Duration>,
     event_tx: mpsc::Sender<SidecarEvent>,
 ) -> anyhow::Result<()> {
+    // A previous run's abort handed its kill to a tracked blocking task: await it
+    // (bounded by the same shared budget) before spawning anything new.
+    await_pending_kills().await;
     tokio::fs::create_dir_all(working_dir).await?;
     let mut cmd = Command::new(sidecar_bin);
     cmd.current_dir(working_dir)
@@ -1283,8 +1608,19 @@ pub async fn run_depot_downloader_sidecar(
     let mut abort_guard = KillOnAbort {
         pgid,
         armed: true,
+        leader_stamp: None,
         descendants: Vec::new(),
     };
+    // Capture the leader's creation stamp at spawn (the identity every later
+    // group/tree kill re-verifies against). The guard above already exists, so an
+    // abort during this query drops it fail-closed (descendants-only) instead of
+    // leaking an armed-but-unstamped guard.
+    if let Some(leader) = pgid {
+        abort_guard.leader_stamp = tokio::task::spawn_blocking(move || pid_creation_stamp(leader))
+            .await
+            .ok()
+            .flatten();
+    }
     let stdin = child.stdin.take();
     let stdout = child
         .stdout
@@ -1347,7 +1683,13 @@ pub async fn run_depot_downloader_sidecar(
     let failure = match outcome {
         Ok(failure) => failure,
         Err(err) => {
-            kill_tree(&mut child, pgid, &abort_guard.descendants).await;
+            kill_tree(
+                &mut child,
+                pgid,
+                &abort_guard.descendants,
+                abort_guard.leader_stamp.clone(),
+            )
+            .await;
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             // Still armed on purpose if the wait timed out: dropping the guard kills the
             // group. Disarm (and forget the pgid) only when the leader is confirmed reaped.
@@ -1378,11 +1720,22 @@ pub async fn run_depot_downloader_sidecar(
                     }
                 }
             }
-            kill_process_group_async(pgid, child.id(), union).await;
+            kill_process_group_async(pgid, child.id(), union, abort_guard.leader_stamp.clone())
+                .await;
+            // Streams-first disarm BEFORE the reap below: the explicit kill above
+            // has addressed the tree, and the guard must not stay armed across the
+            // `wait()` reap gap. The stamp is retained for the retry kill.
+            abort_guard.disarm();
             match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
                 Ok(status) => status?,
                 Err(_) => {
-                    kill_tree(&mut child, pgid, &abort_guard.descendants).await;
+                    kill_tree(
+                        &mut child,
+                        pgid,
+                        &abort_guard.descendants,
+                        abort_guard.leader_stamp.clone(),
+                    )
+                    .await;
                     match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
                         Ok(status) => status?,
                         Err(_) => anyhow::bail!("sidecar did not exit after being killed"),

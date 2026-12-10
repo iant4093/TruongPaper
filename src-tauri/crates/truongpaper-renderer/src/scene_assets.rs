@@ -260,7 +260,12 @@ impl EffectFboSpec {
     pub fn from_json(v: &Value) -> Result<Self, SceneAssetError> {
         expect_object(v, "effect fbo")?;
         Ok(Self {
-            name: get_str(v, "name").ok_or(SceneAssetError::MissingField("effect fbo", "name"))?,
+            // Trimmed at declaration: resolver lookups trim the *referenced*
+            // name, so an untrimmed declared name never matched.
+            name: get_str(v, "name")
+                .ok_or(SceneAssetError::MissingField("effect fbo", "name"))?
+                .trim()
+                .to_string(),
             scale: get_number(v, "scale")
                 .filter(|n| n.is_finite())
                 .map(|n| n.clamp(1.0, MAX_FBO_SCALE as f64) as u32)

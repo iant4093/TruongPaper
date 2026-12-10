@@ -229,13 +229,17 @@ impl SpanSourceSnapshot {
     }
 
     fn matches(&self, rt: &MonitorRuntime) -> bool {
-        self.source == rt.source
-            && self.wallpaper_id == rt.wallpaper_id
-            && uniforms_equal(&self.uniforms, &rt.uniforms)
-            && self.transition_secs == rt.transition_secs
-            && self.generation == rt.generation
-            && self.active == rt.active
-            && adjustments_equal(&self.adjustments, &rt.adjustments)
+        self.matches_snapshot(&SpanSourceSnapshot::of(rt))
+    }
+
+    fn matches_snapshot(&self, other: &SpanSourceSnapshot) -> bool {
+        self.source == other.source
+            && self.wallpaper_id == other.wallpaper_id
+            && uniforms_equal(&self.uniforms, &other.uniforms)
+            && self.transition_secs == other.transition_secs
+            && self.generation == other.generation
+            && self.active == other.active
+            && adjustments_equal(&self.adjustments, &other.adjustments)
     }
 }
 
@@ -289,6 +293,10 @@ fn uniforms_equal(a: &CompositorUniforms, b: &CompositorUniforms) -> bool {
 struct ClobberedSpanSource {
     previous: Option<SpanSourceSnapshot>,
     written: SpanSourceSnapshot,
+    /// The paired per-display runtime already landed (its restore was deferred
+    /// behind a later routed write). Only landed entries cascade-restore when a
+    /// later restore exposes them again; a still-pending entry stays standing.
+    landed: bool,
 }
 
 /// Restores one clobbered entry into `monitors`, but only while the span source still shows
@@ -593,40 +601,75 @@ impl WallpaperHost {
         // Lock order stash -> monitors, like the routed writes in `set_source`.
         let mut stash = self.clobbered_span_source.lock();
         let mut monitors = self.monitors.lock();
+        // Cascade: restoring this target's entry reverts its source to the entry's
+        // `previous` fields, which can expose a chain predecessor on the *same*
+        // source (its `written` now matches again). Loop until no newly-exposed
+        // matched entry remains — but only *landed* predecessors cascade (their
+        // own per-display landing already happened; their restore was deferred
+        // behind this write, so nothing else will ever restore them and the
+        // source would strand at their fields). A still-pending predecessor
+        // stays standing until its own landing.
+        let mut restored_sources: Vec<String> = Vec::new();
         loop {
             let key = stash
                 .iter()
-                .filter(|((_, target), _)| target == monitor_id)
+                .filter(|((source_id, target), entry)| {
+                    target == monitor_id || (entry.landed && restored_sources.contains(source_id))
+                })
                 .find(|((source_id, _), entry)| {
                     monitors
                         .get(source_id)
                         .is_some_and(|rt| entry.written.matches(rt))
                 })
                 .map(|(key, _)| key.clone());
-            let Some(key) = key else { break };
+            let Some(key) = key else {
+                if restored_sources.is_empty() {
+                    // This target landed but its guard is deferred behind a
+                    // later write: mark its entries landed so a later cascade
+                    // (that write's own restore) unwinds them.
+                    for ((_, target), entry) in stash.iter_mut() {
+                        if target == monitor_id {
+                            entry.landed = true;
+                        }
+                    }
+                }
+                break;
+            };
             let Some(entry) = stash.remove(&key) else {
                 break;
             };
-            restore_clobbered_entry(&mut monitors, &key.0, entry);
+            if restore_clobbered_entry(&mut monitors, &key.0, entry)
+                && !restored_sources.contains(&key.0)
+            {
+                restored_sources.push(key.0.clone());
+            }
         }
     }
 
-    /// Refreshes the `written` snapshot of stash entries whose span source a live mutator
-    /// just changed (uniforms / scene properties), so the restore guard still recognises the
-    /// source's current fields instead of silently giving up. Callers must not hold the
-    /// monitors lock (lock order here is stash -> monitors, like the routed writes).
-    fn refresh_clobbered_written(&self, affected: &[String]) {
+    /// Refreshes the `written` snapshot of the *standing* stash entry (the latest
+    /// routed write on the source, i.e. the one whose `written` matched the source
+    /// before the mutator changed it) whose span source a live mutator just changed
+    /// (uniforms / scene properties), so the restore guard still recognises the
+    /// source's current fields instead of silently giving up. Earlier chain entries
+    /// keep their intermediate `written` snapshots: rewriting every entry to the
+    /// current fields broke the chain unwind (any entry then matched spuriously).
+    /// `affected` carries `(source, pre-mutation snapshot, post-mutation snapshot)`
+    /// captured by the mutators under the monitors lock at write time (no separate
+    /// `monitor()` snapshot after lock release, which could race a newer write).
+    /// Callers must not hold the monitors lock (lock order here is stash -> monitors,
+    /// like the routed writes).
+    fn refresh_clobbered_written(
+        &self,
+        affected: &[(String, SpanSourceSnapshot, SpanSourceSnapshot)],
+    ) {
         if affected.is_empty() {
             return;
         }
         let mut stash = self.clobbered_span_source.lock();
-        for ((source_id, _), entry) in stash.iter_mut() {
-            if affected.contains(source_id) {
-                if let Some(snapshot) = self
-                    .monitor(source_id)
-                    .map(|rt| SpanSourceSnapshot::of(&rt))
-                {
-                    entry.written = snapshot;
+        for (source_id, pre, post) in affected {
+            for ((src, _), entry) in stash.iter_mut() {
+                if src == source_id && entry.written.matches_snapshot(pre) {
+                    entry.written = post.clone();
                 }
             }
         }
@@ -854,10 +897,22 @@ impl WallpaperHost {
             // Keeping the photo already on the (routed) span source satisfies this ensure,
             // so the routed source fields stand — drain this target's stash entry instead
             // of leaving it to resurrect the pre-apply fields at the next span toggle.
+            // Only when this target's entry is the standing write (its guard still
+            // matches the routed source): an entry superseded by a later routed write
+            // must keep its link to the original fields for the chain unwind.
             if routed != monitor_id {
-                self.clobbered_span_source
-                    .lock()
-                    .remove(&(routed.clone(), monitor_id.to_string()));
+                let mut stash = self.clobbered_span_source.lock();
+                let monitors = self.monitors.lock();
+                let standing = stash
+                    .get(&(routed.clone(), monitor_id.to_string()))
+                    .is_some_and(|entry| {
+                        monitors
+                            .get(&routed)
+                            .is_some_and(|rt| entry.written.matches(rt))
+                    });
+                if standing {
+                    stash.remove(&(routed.clone(), monitor_id.to_string()));
+                }
             }
         } else {
             self.set_runtime(
@@ -939,8 +994,27 @@ impl WallpaperHost {
                 if !drained.is_empty() {
                     // Guard never matched (a standing later write): keep the entries so
                     // that write's own landing / the span-toggle drain can still unwind
-                    // the chain to the original fields.
-                    self.clobbered_span_source.lock().extend(drained);
+                    // the chain to the original fields. Re-validate under both locks
+                    // before re-stashing: while the stash lock was dropped a routed
+                    // write for the same key may have been inserted (a blind `extend`
+                    // would overwrite it with this stale drained entry), and a drained
+                    // entry whose guard matches again now restores instead of
+                    // re-stashing over the standing fields.
+                    let mut stash = self.clobbered_span_source.lock();
+                    let mut monitors = self.monitors.lock();
+                    for (key, entry) in drained {
+                        if stash.contains_key(&key) {
+                            continue;
+                        }
+                        let matches_now = monitors
+                            .get(&key.0)
+                            .is_some_and(|rt| entry.written.matches(rt));
+                        if matches_now {
+                            restore_clobbered_entry(&mut monitors, &key.0, entry);
+                        } else {
+                            stash.insert(key, entry);
+                        }
+                    }
                 }
             }
         }
@@ -992,14 +1066,16 @@ impl WallpaperHost {
         adjustments: UniversalAdjustments,
         uniforms: CompositorUniforms,
     ) {
-        let affected: Vec<String> = {
+        let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
             let mut monitors = self.monitors.lock();
             let mut affected = Vec::new();
             for (id, rt) in monitors.iter_mut() {
                 if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
+                    let pre = SpanSourceSnapshot::of(rt);
                     rt.adjustments = adjustments;
                     rt.uniforms = uniforms;
-                    affected.push(id.clone());
+                    let post = SpanSourceSnapshot::of(rt);
+                    affected.push((id.clone(), pre, post));
                 }
             }
             affected
@@ -1112,13 +1188,14 @@ impl WallpaperHost {
         wallpaper_id: &str,
         changed: &serde_json::Map<String, serde_json::Value>,
     ) {
-        let affected: Vec<String> = {
+        let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
             let mut monitors = self.monitors.lock();
             let mut affected = Vec::new();
             for (id, rt) in monitors.iter_mut() {
                 if rt.wallpaper_id.as_deref() != Some(wallpaper_id) {
                     continue;
                 }
+                let pre = SpanSourceSnapshot::of(rt);
                 if let ActiveRuntime::Scene(desc) = &mut rt.active {
                     let mut props: serde_json::Map<String, serde_json::Value> =
                         serde_json::from_str(&desc.user_properties_json).unwrap_or_default();
@@ -1126,7 +1203,8 @@ impl WallpaperHost {
                         props.insert(k.clone(), v.clone());
                     }
                     desc.user_properties_json = serde_json::Value::Object(props).to_string();
-                    affected.push(id.clone());
+                    let post = SpanSourceSnapshot::of(rt);
+                    affected.push((id.clone(), pre, post));
                 }
             }
             affected
@@ -1280,7 +1358,11 @@ impl WallpaperHost {
             // first target's pending write.
             match stash.entry((routed.clone(), monitor_id.to_string())) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(ClobberedSpanSource { previous, written });
+                    entry.insert(ClobberedSpanSource {
+                        previous,
+                        written,
+                        landed: false,
+                    });
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     // A direct apply may have landed on the source since the stash was
@@ -1325,33 +1407,38 @@ impl WallpaperHost {
         fit: crate::models::IpcFitMode,
         transition: crate::models::IpcTransitionType,
     ) {
-        let affected: Vec<String> = {
+        let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
             let mut monitors = self.monitors.lock();
             let mut affected = Vec::new();
             for (id, rt) in monitors.iter_mut() {
                 if matches!(rt.active, ActiveRuntime::Photo { .. }) {
+                    let pre = SpanSourceSnapshot::of(rt);
                     rt.adjustments.fit_mode = fit;
                     rt.uniforms = rt.adjustments.compositor_uniforms(transition);
-                    affected.push(id.clone());
+                    let post = SpanSourceSnapshot::of(rt);
+                    affected.push((id.clone(), pre, post));
                 }
             }
             affected
         };
         self.refresh_clobbered_written(&affected);
         // Restore must not revert the fit/transition globals just refreshed.
-        self.refresh_clobbered_photo_defaults(&affected);
+        let affected_ids: Vec<String> = affected.into_iter().map(|(id, _, _)| id).collect();
+        self.refresh_clobbered_photo_defaults(&affected_ids);
         self.bump();
     }
 
     /// Updates compositor uniforms on every monitor currently showing `wallpaper_id`.
     pub fn update_uniforms_for_wallpaper(&self, wallpaper_id: &str, uniforms: CompositorUniforms) {
-        let affected: Vec<String> = {
+        let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
             let mut monitors = self.monitors.lock();
             let mut affected = Vec::new();
             for (id, rt) in monitors.iter_mut() {
                 if rt.wallpaper_id.as_deref() == Some(wallpaper_id) {
+                    let pre = SpanSourceSnapshot::of(rt);
                     rt.uniforms = uniforms;
-                    affected.push(id.clone());
+                    let post = SpanSourceSnapshot::of(rt);
+                    affected.push((id.clone(), pre, post));
                 }
             }
             affected
@@ -1400,18 +1487,28 @@ impl WallpaperHost {
     pub fn set_transition_secs(&self, monitor_id: &str, secs: Option<f32>) {
         let routed = self.route_apply(monitor_id, true);
         if routed != monitor_id {
+            let global = *self.global_paused.lock();
             let mut stash = self.clobbered_span_source.lock();
             let mut monitors = self.monitors.lock();
             let previous = monitors.get(&routed).map(SpanSourceSnapshot::of);
-            let Some(rt) = monitors.get_mut(&routed) else {
-                self.bump();
-                return;
-            };
+            // Entry-less span source: create the entry (like a routed `set_source`)
+            // so the transition is stored and carried by a stash entry, instead of
+            // returning and losing it until the source's next apply.
+            let rt = monitors
+                .entry(routed.clone())
+                .or_insert_with(|| MonitorRuntime {
+                    user_paused: global,
+                    ..MonitorRuntime::default()
+                });
             rt.transition_secs = secs;
             let written = SpanSourceSnapshot::of(&monitors[&routed]);
             match stash.entry((routed.clone(), monitor_id.to_string())) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(ClobberedSpanSource { previous, written });
+                    entry.insert(ClobberedSpanSource {
+                        previous,
+                        written,
+                        landed: false,
+                    });
                 }
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     if let Some(current) = &previous {
@@ -1426,14 +1523,23 @@ impl WallpaperHost {
                 }
             }
         } else {
-            if let Some(rt) = self.monitors.lock().get_mut(monitor_id) {
-                rt.transition_secs = secs;
-            }
+            let affected: Vec<(String, SpanSourceSnapshot, SpanSourceSnapshot)> = {
+                let mut monitors = self.monitors.lock();
+                match monitors.get_mut(monitor_id) {
+                    Some(rt) => {
+                        let pre = SpanSourceSnapshot::of(rt);
+                        rt.transition_secs = secs;
+                        let post = SpanSourceSnapshot::of(rt);
+                        vec![(monitor_id.to_string(), pre, post)]
+                    }
+                    None => Vec::new(),
+                }
+            };
             // A stash entry recorded against this monitor as a span source (from another
             // target's routed write) must recognise the new transition as its `written`
             // snapshot, like the other live mutators — otherwise the restore guard
             // compares stale and gives up, dangling the entry.
-            self.refresh_clobbered_written(&[monitor_id.to_string()]);
+            self.refresh_clobbered_written(&affected);
         }
         self.bump();
     }
@@ -1910,6 +2016,19 @@ mod tests {
     }
 
     #[test]
+    fn transition_secs_to_entryless_span_source_is_stored() {
+        let host = WallpaperHost::new();
+        host.set_span_source(Some("A".into()));
+        assert!(host.monitor("A").is_none());
+        host.set_transition_secs("B", Some(1.75));
+        assert_eq!(
+            host.monitor("A").unwrap().transition_secs,
+            Some(1.75),
+            "entry-less span source gets an entry carrying the transition"
+        );
+    }
+
+    #[test]
     fn audio_demand_ignores_span_shadowed_entries() {
         let host = WallpaperHost::new();
         let mut quiet = UniversalAdjustments::default();
@@ -2323,11 +2442,13 @@ mod tests {
             UniversalAdjustments::default(),
             false,
         );
+        // …and B's entry (already landed, its restore deferred behind C) cascades
+        // in the same restore: A's fields unwind to the original scene instead
+        // of stranding at B's written fields until the span toggle.
         assert_eq!(
             host.monitor("A").unwrap().wallpaper_id.as_deref(),
-            Some("web1")
+            Some("scene")
         );
-        // …and B's retained entry still unwinds to the original scene at the span toggle.
         host.set_span_source(None);
         let a = host.monitor("A").unwrap();
         assert_eq!(a.wallpaper_id.as_deref(), Some("scene"));

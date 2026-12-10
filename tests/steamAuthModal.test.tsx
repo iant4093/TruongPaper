@@ -249,6 +249,50 @@ describe('<SteamAuthModal />', () => {
     expect(useAppStore.getState().steamSigningIn).toBe(false);
   });
 
+  it('a late QR REJECTION from a closed attempt does not clobber the reopened attempt', async () => {
+    let rejectFirst!: (err: Error) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }));
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    expect(useAppStore.getState().steamSigningIn).toBe(true);
+    // Close (cancels attempt 1), reopen, and start attempt 2 (pending forever
+    // under the default invoke) — attempt 2 now owns the modal state.
+    fireEvent.click(screen.getByText('Close'));
+    expect(useAppStore.getState().steamSigningIn).toBe(false);
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true });
+    // Attempt 1 now rejects late: its error is stale and must not land on
+    // attempt 2 (no error alert state, still signing in, modal still open).
+    await act(async () => { rejectFirst(new Error('QR session expired')); });
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true, steamAccount: null });
+    expect(useAppStore.getState().steamAuthError).toBeNull();
+    expect(screen.getByText('Generating Steam QR session...')).toBeTruthy();
+  });
+
+  it('a late QR RESOLUTION from a closed attempt does not clobber the reopened attempt', async () => {
+    let resolveFirst!: (account: string) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }));
+    await act(async () => {
+      useAppStore.setState({ authModalOpen: true });
+      render(<SteamAuthModal />);
+    });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    expect(useAppStore.getState().steamSigningIn).toBe(true);
+    fireEvent.click(screen.getByText('Close'));
+    await act(async () => { useAppStore.setState({ authModalOpen: true }); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Show QR code' })); });
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true });
+    // Attempt 1 resolves late with an account: stale success must not sign
+    // in, close the modal, or clear attempt 2's signing-in state.
+    await act(async () => { resolveFirst('ian'); });
+    expect(useAppStore.getState()).toMatchObject({ steamSigningIn: true, authModalOpen: true, steamAccount: null });
+    expect(screen.getByText('Generating Steam QR session...')).toBeTruthy();
+  });
+
   it('shows the QR error alert and offers New QR code retry when the QR session is rejected', async () => {
     invokeMock.mockImplementationOnce(async () => { throw new Error('QR session expired'); });
     await act(async () => {
@@ -310,6 +354,16 @@ describe('<SteamAuthModal />', () => {
       // The prompt stays up for another try and the spinner is released.
       expect(screen.getByText('Enter the code')).toBeTruthy();
       expect((screen.getByRole('button', { name: 'Verify code' }) as HTMLButtonElement).disabled).toBe(false);
+      // The underlying sign-in is still running (a rejected code does not end
+      // it): steamSigningIn remains true so a follow-up need-2fa event lands.
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
+      await act(async () => {
+        listeners.get('steam-auth://need-2fa')!({ payload: { kind: 'totp', prompt: 'Enter the fresh code' } } as never);
+      });
+      expect(screen.getByText('Enter the fresh code')).toBeTruthy();
+      expect(screen.queryByText('Enter the code')).toBeNull();
+      expect(useAppStore.getState().steamSigningIn).toBe(true);
+      expect(useAppStore.getState().need2Fa).toMatchObject({ prompt: 'Enter the fresh code' });
     } finally {
       unlisten();
     }

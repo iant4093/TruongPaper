@@ -169,9 +169,11 @@ globalThis.__audioBuffers = {
     32: { left: new Float32Array(32), right: new Float32Array(32), average: new Float32Array(32) },
     64: { left: new Float32Array(64), right: new Float32Array(64), average: new Float32Array(64) },
 };
-// Freeze the descriptor objects (typed-array contents stay writable, the slots cannot be
-// swapped for proxies): the per-frame audio write path must never invoke script accessors.
+// Freeze the descriptor objects AND their parent registry (typed-array contents stay
+// writable, the slots and the entries themselves cannot be swapped for proxies): the
+// per-frame audio write path must never invoke script accessors.
 for (const r of [16, 32, 64]) Object.freeze(globalThis.__audioBuffers[r]);
+Object.freeze(globalThis.__audioBuffers);
 
 globalThis.engine = {
     frametime: 0.0166,
@@ -239,6 +241,17 @@ Vec3.prototype.xy = function () { return new Vec2(this.x, this.y); };
 Object.defineProperty(Vec2.prototype, 'xy', { get() { return this.copy(); } });
 Vec2.prototype.angle = function () { return Math.atan2(this.y, this.x); };
 Vec3.prototype.reflect = function (n) { return this.subtract(n.multiply(2 * this.dot(n))); };
+// Lock the vector constructors: the global bindings become non-writable/
+// non-configurable and the prototypes are frozen (every method above, class methods
+// included, is non-writable/non-configurable and no new method can be added), so a
+// script cannot replace Vec2/Vec3/Vec4 or monkey-patch their methods under the host.
+// Host paths do NOT use the bare globals anyway: they construct vectors through
+// constructors captured into closure-private references at bootstrap (`__Vec2` etc.
+// in the timers/runtime closures, `__makeVec` for Rust-evaluated snippets).
+for (const C of [Vec2, Vec3, Vec4]) Object.freeze(C.prototype);
+for (const [name, C] of [['Vec2', Vec2], ['Vec3', Vec3], ['Vec4', Vec4]]) {
+    Object.defineProperty(globalThis, name, { value: C, writable: false, configurable: false, enumerable: true });
+}
 
 globalThis.__WEMath = {
     PI: Math.PI,
@@ -285,6 +298,13 @@ globalThis.__WEColor = {
     // or disable other slots.
     const __tk = globalThis.__hostTokenTmp;
     delete globalThis.__hostTokenTmp;
+    // Captured constructors/intrinsics: host paths in this closure use ONLY these
+    // closure-private references, never the (script-replaceable) bare globals.
+    const __Vec2 = Vec2, __Vec3 = Vec3, __Vec4 = Vec4;
+    const __Object = Object;
+    const __Map = Map, __Set = Set, __Arr = Array;
+    const __origPromiseThen =
+        typeof Promise !== 'undefined' && Promise.prototype ? Promise.prototype.then : undefined;
     const store = {};
     globalThis.localStorage = {
         get(k) { return store[k]; },
@@ -292,15 +312,15 @@ globalThis.__WEColor = {
         getItem(k) { return k in store ? store[k] : null; },
         setItem(k, v) { store[k] = String(v); },
         removeItem(k) { delete store[k]; },
-        clear() { for (const k of Object.keys(store)) delete store[k]; },
+        clear() { for (const k of __Object.keys(store)) delete store[k]; },
     };
     globalThis.engine.AUDIO_RESOLUTION_16 = 16;
     globalThis.engine.AUDIO_RESOLUTION_32 = 32;
     globalThis.engine.AUDIO_RESOLUTION_64 = 64;
     globalThis.engine.openUserShortcut = function () {};
     // Timers run on engine.runtime and fire from `__fireTimers` each frame.
-    const timers = new Map();
-    const timersOff = new Set();
+    const timers = new __Map();
+    const timersOff = new __Set();
     // The currently-running slot, kept closure-private: scripts can read it through the
     // getter below but writes are ignored, so a script cannot spoof overrun blame onto
     // another slot (or a fake one) by assigning `__curSlot`.
@@ -308,30 +328,30 @@ globalThis.__WEColor = {
     // Last slot that ran (kept even after clearing): drained promise continuations and
     // host-side input/collect reads are attributed to it when no slot is current.
     let lastSlot = undefined;
-    Object.defineProperty(globalThis, '__curSlot', {
+    __Object.defineProperty(globalThis, '__curSlot', {
         get() { return curSlot; },
         set() {},
         configurable: false,
         enumerable: true,
     });
-    Object.defineProperty(globalThis, '__lastSlot', {
+    __Object.defineProperty(globalThis, '__lastSlot', {
         get() { return lastSlot; },
         set() {},
         configurable: false,
         enumerable: false,
     });
     const setCurSlot = (v) => { curSlot = v; if (v !== undefined) lastSlot = v; };
-    Object.defineProperty(globalThis, '__setCurSlot', {
+    __Object.defineProperty(globalThis, '__setCurSlot', {
         value: (tk, v) => { if (tk === __tk) setCurSlot(v); },
         writable: false, configurable: false, enumerable: false,
     });
-    Object.defineProperty(globalThis, '__timersOffAdd', {
+    __Object.defineProperty(globalThis, '__timersOffAdd', {
         value: (tk, k) => { if (tk === __tk) timersOff.add(k); },
         writable: false, configurable: false, enumerable: false,
     });
     // Clears BOTH current and last slot: used to make a drained-continuation hang
     // neutral (no slot blamed) when the slot that queued the job is not trackable.
-    Object.defineProperty(globalThis, '__clearLastSlot', {
+    __Object.defineProperty(globalThis, '__clearLastSlot', {
         value: (tk) => { if (tk === __tk) { curSlot = undefined; lastSlot = undefined; } },
         writable: false, configurable: false, enumerable: false,
     });
@@ -340,18 +360,23 @@ globalThis.__WEColor = {
     // whoever ran last. `then`/`queueMicrotask` wrappers capture the slot running at
     // QUEUE time and restore it around the callback; the stamp is also recorded in
     // `drainStamp` so the host drain can strike the creator even though the interrupted
-    // callback's `finally` restores the outer slot on the way out. (Async/await uses
-    // internal promise machinery and stays unstamped: those hangs keep the neutral
-    // restored-attribution handling in the host drain.) Timer wrappers stamp `curSlot`
-    // the same way at `setTimeout` time.
+    // callback's `finally` restores the outer slot on the way out. Host-called
+    // exported functions are wrapped through `stampContinuation` too (see
+    // `__stampContinuation` below, used by __callAll/__step): an async function's
+    // ENTRY runs stamped with its slot, and reactions attached to its returned
+    // promise are stamped the same way. What cannot be stamped is the internal
+    // await-resume job QuickJS enqueues inside an async function (its jobs carry
+    // no JS-visible creator hook): a hang there keeps the neutral
+    // restored-attribution handling in the host drain (documented at the drain).
+    // Timer wrappers stamp `curSlot` the same way at `setTimeout` time.
     let drainStamp = undefined;
-    Object.defineProperty(globalThis, '__drainStamp', {
+    __Object.defineProperty(globalThis, '__drainStamp', {
         get() { return drainStamp; },
         set() {},
         configurable: false,
         enumerable: false,
     });
-    Object.defineProperty(globalThis, '__clearDrainStamp', {
+    __Object.defineProperty(globalThis, '__clearDrainStamp', {
         value: (tk) => { if (tk === __tk) drainStamp = undefined; },
         writable: false, configurable: false, enumerable: false,
     });
@@ -363,15 +388,53 @@ globalThis.__WEColor = {
             const outer = curSlot;
             drainStamp = stamped;
             setCurSlot(stamped);
-            try { return cb.apply(this, args); }
-            finally { curSlot = outer; }
+            try {
+                const result = cb.apply(this, args);
+                // Async-function entry wrapper: stamp reactions on the returned
+                // promise too, so its settlement continuations attribute to the
+                // creator slot (the internal await-resume job itself remains
+                // unstamped — see the note above).
+                try {
+                    if (
+                        result !== null
+                        && (typeof result === 'object' || typeof result === 'function')
+                        && typeof result.then === 'function'
+                        && __origPromiseThen !== undefined
+                    ) {
+                        __origPromiseThen.call(
+                            result,
+                            stampContinuation(() => {}),
+                            stampContinuation(() => {})
+                        );
+                    }
+                } catch {}
+                return result;
+            } finally { curSlot = outer; }
         };
     };
-    if (typeof Promise !== 'undefined' && Promise.prototype) {
-        const origThen = Promise.prototype.then;
-        Object.defineProperty(Promise.prototype, 'then', {
+    // Token-guarded stamp wrapper for the runtime closure's host call sites
+    // (`__step`), which cannot see this closure's `stampContinuation` directly.
+    __Object.defineProperty(globalThis, '__stampContinuation', {
+        value: (tk, cb) => (tk === __tk ? stampContinuation(cb) : cb),
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Authoritative slot registry (closure-private): registration stores the
+    // frozen slot object here; host dispatch reads ONLY this map. The visible
+    // `__scripts` object is frozen (empty) at runtime lockdown, so a script can
+    // neither add ghost entries nor delete/replace registered ones there.
+    const slotRegistry = new __Map();
+    __Object.defineProperty(globalThis, '__registerSlot', {
+        value: (tk, k, obj) => { if (tk === __tk && typeof k === 'string') slotRegistry.set(k, obj); },
+        writable: false, configurable: false, enumerable: false,
+    });
+    __Object.defineProperty(globalThis, '__getSlot', {
+        value: (tk, k) => (tk === __tk ? slotRegistry.get(k) : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    if (typeof Promise !== 'undefined' && Promise.prototype && __origPromiseThen !== undefined) {
+        __Object.defineProperty(Promise.prototype, 'then', {
             value: function (onFulfilled, onRejected) {
-                return origThen.call(this, stampContinuation(onFulfilled), stampContinuation(onRejected));
+                return __origPromiseThen.call(this, stampContinuation(onFulfilled), stampContinuation(onRejected));
             },
             writable: false, configurable: false,
         });
@@ -384,7 +447,7 @@ globalThis.__WEColor = {
     // host touches script-visible slot objects before attribution is established.
     const ownSlot = (o, k) => {
         if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
-        const d = Object.getOwnPropertyDescriptor(o, k);
+        const d = __Object.getOwnPropertyDescriptor(o, k);
         return d !== undefined && 'value' in d ? d.value : undefined;
     };
     const safeStr = __tpSafeStr;
@@ -416,7 +479,7 @@ globalThis.__WEColor = {
             // too. (A script disabled for throwing keeps them: they may still drive its layer.)
             if (t.slot !== undefined && timersOff.has(t.slot)) { timers.delete(id); continue; }
             // Timers attributed to a slot Rust never registered are dropped, not fired.
-            if (t.slot !== undefined && Array.isArray(keys) && !keys.includes(t.slot)) { timers.delete(id); continue; }
+            if (t.slot !== undefined && __Arr.isArray(keys) && !keys.includes(t.slot)) { timers.delete(id); continue; }
             if (t.repeat) t.due = now + Math.max(t.delay, 0.001); else timers.delete(id);
             setCurSlot(t.slot);
             const started = __now();
@@ -434,22 +497,22 @@ globalThis.__WEColor = {
     const cloneCallArg = (arg) => {
         if (arg === null || (typeof arg !== 'object' && typeof arg !== 'function')) return arg;
         try {
-            const copy = Array.isArray(arg) ? [] : Object.create(Object.getPrototypeOf(arg));
-            for (const k of Object.getOwnPropertyNames(arg)) {
-                const d = Object.getOwnPropertyDescriptor(arg, k);
+            const copy = __Arr.isArray(arg) ? [] : __Object.create(__Object.getPrototypeOf(arg));
+            for (const k of __Object.getOwnPropertyNames(arg)) {
+                const d = __Object.getOwnPropertyDescriptor(arg, k);
                 if (!d || !('value' in d)) continue;
                 let v = d.value;
                 if (v !== null && (typeof v === 'object' || typeof v === 'function')) {
-                    const num = (p) => { const dd = Object.getOwnPropertyDescriptor(v, p); return dd !== undefined && 'value' in dd ? dd.value : undefined; };
+                    const num = (p) => { const dd = __Object.getOwnPropertyDescriptor(v, p); return dd !== undefined && 'value' in dd ? dd.value : undefined; };
                     const vx = num('x'), vy = num('y'), vz = num('z'), vw = num('w');
-                    if (typeof vx === 'number' && typeof vy === 'number' && typeof vz === 'number' && typeof vw === 'number') v = new Vec4(vx, vy, vz, vw);
-                    else if (typeof vx === 'number' && typeof vy === 'number' && typeof vz === 'number') v = new Vec3(vx, vy, vz);
-                    else if (typeof vx === 'number' && typeof vy === 'number') v = new Vec2(vx, vy);
+                    if (typeof vx === 'number' && typeof vy === 'number' && typeof vz === 'number' && typeof vw === 'number') v = new __Vec4(vx, vy, vz, vw);
+                    else if (typeof vx === 'number' && typeof vy === 'number' && typeof vz === 'number') v = new __Vec3(vx, vy, vz);
+                    else if (typeof vx === 'number' && typeof vy === 'number') v = new __Vec2(vx, vy);
                 }
-                Object.defineProperty(copy, k, { value: v, writable: true, configurable: true, enumerable: d.enumerable });
+                __Object.defineProperty(copy, k, { value: v, writable: true, configurable: true, enumerable: d.enumerable });
             }
-            if (Array.isArray(arg)) copy.length = arg.length;
-            return Object.freeze(copy);
+            if (__Arr.isArray(arg)) copy.length = arg.length;
+            return __Object.freeze(copy);
         } catch { return arg; }
     };
     // Host-side helper: call `fname(arg)` on every slot that exports it; one failing script
@@ -458,13 +521,14 @@ globalThis.__WEColor = {
         if (tk !== __tk) return [[], []];
         const outer = curSlot;
         const slow = [], failed = [];
-        // Iterate Rust's registered-slot snapshot, never a live enumeration of
-        // `__scripts` (script-added ghost entries must not absorb blame or run).
+        // Iterate Rust's registered-slot snapshot, reading the closure-private
+        // slot registry — never the (frozen) visible `__scripts` object, whose
+        // entries a script could otherwise add ghosts to or delete/replace.
         for (const k of keys || []) {
             // Attribute BEFORE touching the slot object: a hanging getter/trap on
             // `disabled`/`exports` then blames this slot, not the previous one.
             setCurSlot(k);
-            const slot = ownSlot(globalThis.__scripts, k);
+            const slot = slotRegistry.get(k);
             // The mutable slot `disabled` flag alone is not authoritative (a script
             // can flip it back): also consult the token-guarded tombstone predicate
             // over the Rust-driven disabled set (see the runtime IIFE's `__isDisabled`).
@@ -476,7 +540,9 @@ globalThis.__WEColor = {
                 const exports = ownSlot(slot, 'exports');
                 const f = exports ? ownSlot(exports, fname) : undefined;
                 if (typeof f !== 'function') continue;
-                f(cloneCallArg(arg));
+                // Stamped entry wrapper: stamps async entries + returned-promise
+                // reactions to this slot (see stampContinuation).
+                stampContinuation(f)(cloneCallArg(arg));
             } catch (e) {
                 failed.push(k);
                 __log('error', `[${k}] ${fname}: ${safeStr(e)}`);
@@ -618,6 +684,22 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // Host capability token (see bootstrap): closure-only after this capture.
     const __tk = g.__hostTokenTmp;
     delete g.__hostTokenTmp;
+    // Captured constructors/intrinsics: every host path in this closure uses ONLY
+    // these closure-private references, never the script-replaceable bare globals
+    // (`Object`/`Map`/`Set`/`Array`/`Vec2`…). Rust-evaluated snippets reach the
+    // vector constructors through the token-guarded `__makeVec`/`__vecOrValue`.
+    const __Vec2 = g.Vec2, __Vec3 = g.Vec3, __Vec4 = g.Vec4;
+    const __Object = g.Object;
+    const __Map = g.Map, __Set = g.Set, __Arr = g.Array;
+    const __makeVecImpl = (v) => {
+        if (__Arr.isArray(v)) {
+            if (v.length === 2) return new __Vec2(v[0], v[1]);
+            if (v.length === 3) return new __Vec3(v[0], v[1], v[2]);
+            if (v.length === 4) return new __Vec4(v[0], v[1], v[2], v[3]);
+            return new __Vec3(v);
+        }
+        return new __Vec3(v);
+    };
     // Breaker thresholds are closure-private: scripts can read them through the
     // getters but writes are ignored, so they cannot raise __slowMs/__errFrames to
     // evade the breaker or lower them to weaponize it against other slots. Rust
@@ -626,7 +708,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     for (const [name, get] of [
         ['__errLogMs', () => errLogMs], ['__errDisableMs', () => errDisableMs],
         ['__errFrames', () => errFrames], ['__slowMs', () => slowMs]]) {
-        Object.defineProperty(g, name, { get, set() {}, configurable: false, enumerable: false });
+        __Object.defineProperty(g, name, { get, set() {}, configurable: false, enumerable: false });
     }
     g.__setLimits = function (tk, vals) {
         if (tk !== __tk || !vals) return;
@@ -637,50 +719,106 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     };
     // Tombstones that do not depend on mutating script-visible slot objects (a script
     // can freeze its slot): membership here is authoritative for skipping handlers.
-    const disabledSet = new Set();
+    const disabledSet = new __Set();
     // Slot values live in this closure-private map, the authoritative store for
     // `currentValue`: the slot objects' `currentValue` descriptor is locked
     // non-writable/non-configurable at registration, so a script reaching the slot
     // through `__scripts` cannot spoof another slot's value. Host writes go through
     // the token-guarded setter below (registration/`set_slot_value`/`__step`).
-    const slotValues = new Map();
-    Object.defineProperty(g, '__setSlotValueInternal', {
+    const slotValues = new __Map();
+    __Object.defineProperty(g, '__setSlotValueInternal', {
         value: (tk, k, v) => { if (tk === __tk && typeof k === 'string') slotValues.set(k, v); },
         writable: false, configurable: false, enumerable: false,
     });
     // Token-guarded tombstone predicate for the timers IIFE's `__callAll` (which is
     // defined in an earlier closure and cannot see `disabledSet` directly).
-    Object.defineProperty(g, '__isDisabled', {
+    __Object.defineProperty(g, '__isDisabled', {
         value: (tk, k) => tk === __tk && disabledSet.has(k),
         writable: false, configurable: false, enumerable: false,
     });
     // Layer names the HOST has registered/synced (never script-added): `collect`
     // uses this registry to tell real host layers from ghost `__layers` entries a
     // script inserted, without touching the layer objects themselves.
-    const hostLayerNames = new Set();
-    Object.defineProperty(g, '__noteHostLayer', {
+    const hostLayerNames = new __Set();
+    __Object.defineProperty(g, '__noteHostLayer', {
         value: (tk, name) => { if (tk === __tk && typeof name === 'string') hostLayerNames.add(name); },
         writable: false, configurable: false, enumerable: false,
     });
     // Canonical host objects captured at init: a script replacing `globalThis.engine` /
     // `input` / `__audioBuffers` afterwards cannot redirect the per-frame writes below.
-    const engineObj = g.engine, inputObj = g.input, audioBuffersObj = g.__audioBuffers;
+    // `let`, not `const`: the primitive-field repair in `__step` may replace a wedged
+    // holder object wholesale (see `setPrimitiveField`).
+    let engineObj = g.engine, inputObj = g.input, audioBuffersObj = g.__audioBuffers;
     const safeStr = __tpSafeStr;
     // Layer state is read between scripts, when no script is "running" to blame. So only own
     // data properties and plain values are read: a getter, or an object with valueOf/toString,
     // set by a script would otherwise run here and could stall every frame unpunished.
     const own = (o, k) => {
         if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
-        const d = Object.getOwnPropertyDescriptor(o, k);
+        const d = __Object.getOwnPropertyDescriptor(o, k);
         return d !== undefined && 'value' in d ? d.value : undefined;
     };
+    // Slot fetch from the timers closure's private registry (never the frozen
+    // visible `__scripts` object): descriptor-safe and undeletable by scripts.
+    const getSlot = (k) => {
+        const fetch = own(g, '__getSlot');
+        return typeof fetch === 'function' ? fetch(__tk, k) : undefined;
+    };
+    __Object.defineProperty(g, '__ownProp', {
+        value: (tk, o, k) => (tk === __tk ? own(o, k) : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    __Object.defineProperty(g, '__makeVec', {
+        value: (tk, v) => (tk === __tk ? __makeVecImpl(v) : undefined),
+        writable: false, configurable: false, enumerable: false,
+    });
+    __Object.defineProperty(g, '__vecOrValue', {
+        value: (tk, v) => {
+            if (tk !== __tk) return v;
+            return __Arr.isArray(v)
+                && (v.length === 2 || v.length === 3 || v.length === 4)
+                && v.every((n) => typeof n === 'number')
+                ? __makeVecImpl(v)
+                : v;
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
+    // Descriptor-safe `engine.userProperties` merge for `apply_user_properties`:
+    // writes go through defineProperty on the CAPTURED engine object (a script's
+    // throwing setter or replaced getter on its own userProperties object is never
+    // invoked; a non-configurable replaced property just fails this merge, which
+    // the caller strikes against the applying slot). Returns false on any failure.
+    __Object.defineProperty(g, '__defineOwnProp', {
+        value: (tk, o, k, v) => {
+            if (tk !== __tk) return;
+            __Object.defineProperty(o, k, { value: v, writable: true, configurable: true, enumerable: true });
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
+    __Object.defineProperty(g, '__mergeUserProps', {
+        value: (tk, props) => {
+            if (tk !== __tk) return false;
+            try {
+                let target = own(engineObj, 'userProperties');
+                if (!target || (typeof target !== 'object' && typeof target !== 'function')) {
+                    target = {};
+                    __Object.defineProperty(engineObj, 'userProperties', { value: target, writable: true, configurable: true, enumerable: true });
+                }
+                for (const k of __Object.keys(props)) {
+                    __Object.defineProperty(target, k, { value: props[k], writable: true, configurable: true, enumerable: true });
+                }
+                return true;
+            } catch { return false; }
+        },
+        writable: false, configurable: false, enumerable: false,
+    });
     const f = (n) => {
         if (typeof n === 'string') n = Number(n);
         return typeof n === 'number' && Number.isFinite(n) ? n : 0;
     };
     // Layer state last exchanged with the host (sent or received), keyed by layer name.
-    const snaps = new Map();
-    const tmp = new Array(16).fill(0);
+    const snaps = new __Map();
+    const tmp = new __Arr(16).fill(0);
     const readLayer = (l, a) => {
         const o = own(l, 'origin'), s = own(l, 'scale'), r = own(l, 'angles'), z = own(l, 'size'), c = own(l, 'color');
         a[0] = f(own(o, 'x')); a[1] = f(own(o, 'y')); a[2] = f(own(o, 'z'));
@@ -700,7 +838,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const remember = (name, l) => {
         readLayer(l, tmp);
         let sn = snaps.get(name);
-        if (sn === undefined) { sn = { a: new Array(16).fill(0), text: '' }; snaps.set(name, sn); }
+        if (sn === undefined) { sn = { a: new __Arr(16).fill(0), text: '' }; snaps.set(name, sn); }
         for (let i = 0; i < 16; i++) sn.a[i] = tmp[i];
         sn.text = textOf(l);
     };
@@ -709,15 +847,19 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // else the `<layer>/…` slot-key prefix) is made current before the layer is read,
     // so a hanging getter/Proxy trap during `own()` blames the owner, not nobody.
     const collect = (nums, strs, keys) => {
-        const owners = new Map();
+        const owners = new __Map();
         for (const sk of keys || []) {
-            const slot = own(g.__scripts, sk);
+            // Attribute to the CANDIDATE owner before any descriptor read on its
+            // slot object, so a trap there blames this slot (never a previous one).
+            g.__setCurSlot(__tk, sk);
+            const slot = getSlot(sk);
             const tl = slot ? own(slot, 'thisLayer') : undefined;
             if (tl && (typeof tl === 'object' || typeof tl === 'function')) owners.set(tl, sk);
         }
-        for (const k of Object.keys(g.__layers)) {
+        g.__setCurSlot(__tk, undefined);
+        for (const k of __Object.keys(g.__layers)) {
             // Descriptor-safe fetch: never invoke a getter installed on `__layers`.
-            const desc = Object.getOwnPropertyDescriptor(g.__layers, k);
+            const desc = __Object.getOwnPropertyDescriptor(g.__layers, k);
             if (!desc || !('value' in desc)) continue;
             const l = desc.value;
             // Resolve the owner BEFORE touching the layer object (its own() reads can
@@ -762,7 +904,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 for (let i = 0; i < 16; i++) if (sn.a[i] !== tmp[i]) { same = false; break; }
                 if (same) continue;
             }
-            if (sn === undefined) { sn = { a: new Array(16).fill(0), text: '' }; snaps.set(name, sn); }
+            if (sn === undefined) { sn = { a: new __Arr(16).fill(0), text: '' }; snaps.set(name, sn); }
             for (let i = 0; i < 16; i++) { sn.a[i] = tmp[i]; nums.push(tmp[i]); }
             sn.text = text;
             strs.push(name, text);
@@ -776,7 +918,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     // replaced as own data properties (defineProperty), never by assignment, so a setter a
     // script installed on its layer object is bypassed instead of invoked by the host sync.
     const setField = (l, key, value) =>
-        Object.defineProperty(l, key, { value, writable: true, configurable: true, enumerable: true });
+        __Object.defineProperty(l, key, { value, writable: true, configurable: true, enumerable: true });
     // Slot `currentValue` is locked non-writable/non-configurable at registration
     // (scripts cannot replace or assign it at all); the authoritative value lives in
     // the closure-private `slotValues` map. This write updates the map and mirrors
@@ -785,7 +927,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const setSlotValueField = (k, s, value) => {
         slotValues.set(k, value);
         try {
-            Object.defineProperty(s, 'currentValue', { value, writable: false, configurable: false, enumerable: true });
+            __Object.defineProperty(s, 'currentValue', { value, writable: false, configurable: false, enumerable: true });
         } catch {}
     };
     const slotCurrentValue = (k, s) => slotValues.has(k) ? slotValues.get(k) : own(s, 'currentValue');
@@ -796,13 +938,33 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     const setVecField = (hostObj, key, make, coords) => {
         let v = own(hostObj, key);
         if (!v || (typeof v !== 'object' && typeof v !== 'function')) {
-            Object.defineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
+            __Object.defineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
             return;
         }
         try {
             for (const [ck, cv] of coords) setField(v, ck, cv);
         } catch {
-            Object.defineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
+            __Object.defineProperty(hostObj, key, { value: make(), writable: true, configurable: true, enumerable: true });
+        }
+    };
+    // Primitive engine/input fields: `setField` throws when a script froze the holder
+    // or replaced the field with a non-configurable accessor. Replacement fallback
+    // (like the vector path): build a FRESH holder copying the old one's own
+    // descriptors, set the field on it, and swap both the global binding and the
+    // captured holder reference — later host writes then land on the fresh object
+    // instead of wedging every frame. If even that throws, the caller's setupStep
+    // strikes the attributed (last-running) slot.
+    const setPrimitiveField = (globalName, holder, key, value) => {
+        try {
+            setField(holder, key, value);
+            return holder;
+        } catch {
+            const fresh = __Object.create(__Object.getPrototypeOf(holder) ?? null);
+            __Object.defineProperties(fresh, __Object.getOwnPropertyDescriptors(holder));
+            __Object.defineProperty(fresh, key, { value, writable: true, configurable: true, enumerable: true });
+            __Object.defineProperty(g, globalName, { value: fresh, writable: true, configurable: true, enumerable: true });
+            if (globalName === 'engine') engineObj = fresh; else inputObj = fresh;
+            return fresh;
         }
     };
     g.__sync = function (tk, nums, strs, keys) {
@@ -813,17 +975,20 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // are skipped untouched instead of being invoked through a plain property
         // fetch. Never enumerate live `__scripts` here: ghost slots a script added
         // there must not absorb blame or redirect attribution.
-        const owners = new Map();
+        const owners = new __Map();
         const slotKeys = keys || [];
         for (const sk of slotKeys) {
-            const slot = own(g.__scripts, sk);
+            // Candidate-owner attribution BEFORE descriptor reads (see `collect`).
+            g.__setCurSlot(__tk, sk);
+            const slot = getSlot(sk);
             const tl = slot ? own(slot, 'thisLayer') : undefined;
             if (tl && (typeof tl === 'object' || typeof tl === 'function')) owners.set(tl, sk);
         }
+        g.__setCurSlot(__tk, undefined);
         for (let i = 0, n = strs.length / 2; i < n; i++) {
             const name = strs[2 * i];
             hostLayerNames.add(name);
-            const desc = Object.getOwnPropertyDescriptor(g.__layers, name);
+            const desc = __Object.getOwnPropertyDescriptor(g.__layers, name);
             if (!desc || !('value' in desc)) continue;
             const l = desc.value;
             if (!l || (typeof l !== 'object' && typeof l !== 'function')) continue;
@@ -833,11 +998,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             if (attrOwner !== undefined) g.__setCurSlot(__tk, attrOwner);
             try {
                 const b = i * 16;
-                setField(l, 'origin', new Vec3(nums[b], nums[b + 1], nums[b + 2]));
-                setField(l, 'scale', new Vec3(nums[b + 3], nums[b + 4], nums[b + 5]));
-                setField(l, 'angles', new Vec3(nums[b + 6], nums[b + 7], nums[b + 8]));
-                setField(l, 'color', new Vec3(nums[b + 11], nums[b + 12], nums[b + 13]));
-                setField(l, 'size', new Vec2(nums[b + 9], nums[b + 10]));
+                setField(l, 'origin', new __Vec3(nums[b], nums[b + 1], nums[b + 2]));
+                setField(l, 'scale', new __Vec3(nums[b + 3], nums[b + 4], nums[b + 5]));
+                setField(l, 'angles', new __Vec3(nums[b + 6], nums[b + 7], nums[b + 8]));
+                setField(l, 'color', new __Vec3(nums[b + 11], nums[b + 12], nums[b + 13]));
+                setField(l, 'size', new __Vec2(nums[b + 9], nums[b + 10]));
                 setField(l, 'alpha', nums[b + 14]);
                 setField(l, 'visible', nums[b + 15] !== 0);
                 setField(l, 'text', strs[2 * i + 1]);
@@ -857,11 +1022,11 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             hostLayerNames.add(name);
             g.__layers[name] = {
                 name,
-                origin: new Vec3(nums[b], nums[b + 1], nums[b + 2]),
-                scale: new Vec3(nums[b + 3], nums[b + 4], nums[b + 5]),
-                angles: new Vec3(nums[b + 6], nums[b + 7], nums[b + 8]),
-                size: new Vec2(nums[b + 9], nums[b + 10]),
-                color: new Vec3(nums[b + 11], nums[b + 12], nums[b + 13]),
+                origin: new __Vec3(nums[b], nums[b + 1], nums[b + 2]),
+                scale: new __Vec3(nums[b + 3], nums[b + 4], nums[b + 5]),
+                angles: new __Vec3(nums[b + 6], nums[b + 7], nums[b + 8]),
+                size: new __Vec2(nums[b + 9], nums[b + 10]),
+                color: new __Vec3(nums[b + 11], nums[b + 12], nums[b + 13]),
                 alpha: nums[b + 14],
                 visible: nums[b + 15] !== 0,
                 text: strs[2 * i + 1],
@@ -871,14 +1036,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             remember(name, g.__layers[name]);
         }
     };
-    const LAST = new Map(), PENDING = [], ERR = new Map();
+    const LAST = new __Map(), PENDING = [], ERR = new __Map();
     const RES = [16, 32, 64];
     // p = [dt, runtime, cursorWorldX, cursorWorldY, hasInput, screenX, screenY, leftDown,
     //      timeOfDay (<0: local clock), ...left64, ...right64]
     g.__step = function (tk, p, keys) {
         if (tk !== __tk) return [[], [], [], [], []];
         PENDING.length = 0;
-        const e = engineObj, inp = inputObj;
+        let e = engineObj, inp = inputObj;
         const dt = Math.min(Math.max(p[0] || 0, 0), 0.1);
         const out = [], slow = [], failed = [];
         const noteErr = (k, err) => {
@@ -917,14 +1082,15 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             }
         };
         setupStep('engine timing', () => {
-            setField(e, 'frametime', p[0]); setField(e, 'runtime', p[1]);
+            e = setPrimitiveField('engine', e, 'frametime', p[0]);
+            e = setPrimitiveField('engine', e, 'runtime', p[1]);
         });
         if (p[4] !== 0) {
             setupStep('cursor screen position', () => {
-                setVecField(inp, 'cursorScreenPosition', () => new Vec2(p[5], p[6]), [['x', p[5]], ['y', p[6]]]);
+                setVecField(inp, 'cursorScreenPosition', () => new __Vec2(p[5], p[6]), [['x', p[5]], ['y', p[6]]]);
             });
             setupStep('cursor button', () => {
-                setField(inp, 'cursorLeftDown', p[7] !== 0);
+                inp = setPrimitiveField('input', inp, 'cursorLeftDown', p[7] !== 0);
             });
             setupStep('time of day', () => {
                 let t = p[8];
@@ -932,7 +1098,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                     const d = new Date();
                     t = (d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds()) / 86400;
                 }
-                setField(e, 'timeOfDay', t);
+                e = setPrimitiveField('engine', e, 'timeOfDay', t);
             });
         }
         setupStep('timers', () => {
@@ -941,7 +1107,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             for (const k of timerResult[1] || []) if (k !== undefined) noteErr(k, 'timer threw');
         });
         setupStep('cursor world position', () => {
-            setVecField(inp, 'cursorWorldPosition', () => new Vec3(p[2], p[3], 0), [['x', p[2]], ['y', p[3]]]);
+            setVecField(inp, 'cursorWorldPosition', () => new __Vec3(p[2], p[3], 0), [['x', p[2]], ['y', p[3]]]);
         });
         setupStep('audio buffers', () => {
             for (const res of RES) {
@@ -961,7 +1127,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
             // Attribute BEFORE touching the slot: a hanging getter/trap on
             // `disabled`/`exports` then counts against this slot.
             g.__setCurSlot(__tk, k);
-            const slot = own(g.__scripts, k);
+            const slot = getSlot(k);
             if (!slot || own(slot, 'disabled') === true || disabledSet.has(k)) continue;
             // Everything a script can influence (exports lookup, update call, result
             // stringification) is inside the per-slot try: a throwing toString/getter on
@@ -971,7 +1137,13 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
                 const exports = own(slot, 'exports');
                 const updateFn = exports ? own(exports, 'update') : undefined;
                 if (typeof updateFn === 'function') {
-                    const next = updateFn.call(exports, slotCurrentValue(k, slot));
+                    // Stamped entry wrapper (async entries + returned-promise
+                    // reactions attribute to this slot; see stampContinuation).
+                    const stampWrapper = own(g, '__stampContinuation');
+                    const wrappedUpdate = typeof stampWrapper === 'function'
+                        ? stampWrapper(__tk, updateFn)
+                        : updateFn;
+                    const next = wrappedUpdate.call(exports, slotCurrentValue(k, slot));
                     if (next !== undefined) setSlotValueField(k, slot, next);
                     // A text script may write `thisLayer.text` and return nothing (common clock
                     // scripts). The layer's text is then the property's value; keeping the old
@@ -1012,7 +1184,7 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // Rust-side tombstone set first: authoritative even if the script froze its
         // slot object so the in-place mutation below cannot stick.
         disabledSet.add(k);
-        const s = own(g.__scripts, k);
+        const s = getSlot(k);
         if (s) {
             try { setField(s, 'exports', {}); } catch {}
             try { setField(s, 'disabled', true); } catch {}
@@ -1023,14 +1195,14 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
     g.__reenable = function (tk, k) {
         if (tk !== __tk) return;
         disabledSet.delete(k);
-        const s = own(g.__scripts, k);
+        const s = getSlot(k);
         if (s) { try { setField(s, 'disabled', false); } catch {} }
     };
     g.__hasHandler = function (tk, name, keys) {
         if (tk !== __tk) return false;
         for (const k of keys || []) {
             g.__setCurSlot(__tk, k);
-            const slot = own(g.__scripts, k);
+            const slot = getSlot(k);
             if (slot && own(slot, 'disabled') !== true && !disabledSet.has(k)) {
                 const exports = own(slot, 'exports');
                 if (exports && typeof own(exports, name) === 'function') {
@@ -1051,22 +1223,22 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         // have nulled it): previously the throw escaped with no strike and the
         // handlers below never ran.
         try {
-            setVecField(inputObj, 'cursorWorldPosition', () => new Vec3(x, y, 0), [['x', x], ['y', y]]);
+            setVecField(inputObj, 'cursorWorldPosition', () => new __Vec3(x, y, 0), [['x', x], ['y', y]]);
         } catch (err) {
             __log('error', `[host] cursor world position repair failed: ${safeStr(err)}`);
             const owner = g.__lastSlot;
             if (owner !== undefined) slow.push(owner);
         }
         try {
-            if (mode === 1) setField(inputObj, 'cursorLeftDown', true);
-            else if (mode === 2) setField(inputObj, 'cursorLeftDown', false);
+            if (mode === 1) setPrimitiveField('input', inputObj, 'cursorLeftDown', true);
+            else if (mode === 2) setPrimitiveField('input', inputObj, 'cursorLeftDown', false);
         } catch (err) {
             __log('error', `[host] cursor button setup failed: ${safeStr(err)}`);
             const owner = g.__lastSlot;
             if (owner !== undefined && !slow.includes(owner)) slow.push(owner);
         }
         if (call) {
-            const r = g.__callAll(__tk, cb, { x, y, worldPosition: new Vec3(x, y, 0) }, keys);
+            const r = g.__callAll(__tk, cb, { x, y, worldPosition: new __Vec3(x, y, 0) }, keys);
             if (slow.length === 0) return r;
             const mergedSlow = [...slow];
             for (const k of r[0] || []) if (!mergedSlow.includes(k)) mergedSlow.push(k);
@@ -1074,26 +1246,37 @@ pub const SCENESCRIPT_RUNTIME_JS: &str = r#"
         }
         return [slow, []];
     };
-    // Lock the host internals (`__*`) only. Public globals (`shared`, `console`, `engine`,
-    // `Vec3`, ...) stay writable: real Workshop scripts reassign them at module top level
-    // (`shared = shared || {}`, `console = {...}`), which Wallpaper Engine allows.
+    // Lock the host internals (`__*`) only. Public globals (`shared`, `console`,
+    // `engine`, ...) stay writable: real Workshop scripts reassign them at module
+    // top level (`shared = shared || {}`, `console = {...}`), which Wallpaper
+    // Engine allows. The `Vec2`/`Vec3`/`Vec4` globals are the exception: locked
+    // (non-writable/non-configurable) in the bootstrap, prototypes frozen.
     // Token-guarded host entry points are also non-enumerable: scripts reaching them by
     // name still cannot pass the capability check above.
-    const sensitive = new Set([
+    const sensitive = new __Set([
         '__resetDiff', '__callAll', '__fireTimers', '__step', '__collectLayers',
         '__disable', '__reenable', '__timersOffAdd', '__setCurSlot', '__setLimits',
         '__hasHandler', '__cursor', '__sync', '__register', '__isDisabled',
-        '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp']);
+        '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp',
+        '__registerSlot', '__getSlot', '__stampContinuation', '__ownProp', '__makeVec',
+        '__vecOrValue', '__mergeUserProps', '__defineOwnProp']);
     for (const n of [
         '__log', '__now', '__resetDiff', '__callAll', '__fireTimers', '__step', '__sync', '__register', '__collectLayers',
         '__disable', '__reenable', '__timersOffAdd', '__setCurSlot', '__setLimits', '__hasHandler', '__cursor', '__layerStubs', '__animStub', '__videoStub',
         '__isDisabled', '__noteHostLayer', '__clearLastSlot', '__setSlotValueInternal', '__clearDrainStamp',
+        '__registerSlot', '__getSlot', '__stampContinuation', '__ownProp', '__makeVec',
+        '__vecOrValue', '__mergeUserProps', '__defineOwnProp',
         '__localMatrix', '__WEMath', '__WEColor', '__layers', '__scripts', '__parents', '__audioBuffers']) {
-        const d = Object.getOwnPropertyDescriptor(g, n);
-        if (d) Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
+        const d = __Object.getOwnPropertyDescriptor(g, n);
+        if (d) __Object.defineProperty(g, n, { value: d.value, writable: false, configurable: false, enumerable: sensitive.has(n) ? false : d.enumerable });
     }
-    Object.freeze(g.__WEMath);
-    Object.freeze(g.__WEColor);
+    __Object.freeze(g.__WEMath);
+    __Object.freeze(g.__WEColor);
+    // The visible slot registry is frozen EMPTY: the authoritative registry is the
+    // timers closure's private map (`__registerSlot`/`__getSlot`), so no script can
+    // add, delete, or replace entries here — and none are mirrored here to replace.
+    __Object.freeze(g.__scripts);
+    __Object.freeze(g.__audioBuffers);
 })();
 "#;
 
@@ -1932,11 +2115,24 @@ impl SceneScriptEngine {
                             format!("globalThis.__clearLastSlot({});", js_str(token)),
                         );
                     }
+                    // The stamp has been consumed for attribution: clear it now so it
+                    // can never leak into a later drain's attribution.
+                    let _ = eval_js::<()>(
+                        &ctx,
+                        format!("globalThis.__clearDrainStamp({});", js_str(token)),
+                    );
                     // A hanging continuation is an overrun, not a success: propagate
                     // Err so callers record a strike against the attributed slot
                     // instead of clearing strikes with a swallowed Ok.
                     return Err(anyhow::anyhow!("script job overran its budget"));
                 }
+                // Drain completed: clear any stamp recorded by continuations that
+                // ran during it, so a successful drain never leaves attribution
+                // behind for the next one.
+                let _ = eval_js::<()>(
+                    &ctx,
+                    format!("globalThis.__clearDrainStamp({});", js_str(token)),
+                );
                 let _ = eval_js::<()>(
                     &ctx,
                     format!("globalThis.__setCurSlot({}, undefined);", js_str(token)),
@@ -2055,11 +2251,11 @@ impl SceneScriptEngine {
             let js = format!(
                 "globalThis.__layers[{name}] = {{
                     name: {name},
-                    origin: new Vec3({}, {}, {}),
-                    scale: new Vec3({}, {}, {}),
-                    angles: new Vec3({}, {}, {}),
-                    size: new Vec2(0, 0),
-                    color: new Vec3(1, 1, 1),
+                    origin: globalThis.__makeVec({token}, [{}, {}, {}]),
+                    scale: globalThis.__makeVec({token}, [{}, {}, {}]),
+                    angles: globalThis.__makeVec({token}, [{}, {}, {}]),
+                    size: globalThis.__makeVec({token}, [0, 0]),
+                    color: globalThis.__makeVec({token}, [1, 1, 1]),
                     alpha: {},
                     visible: {},
                     text: '',
@@ -2256,7 +2452,7 @@ impl SceneScriptEngine {
                         const builder = {{
                             addSlider(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
                             addCheckbox(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
-                            addColor(o) {{ __spStore[o.name] = new Vec3(__pick(o, o.value)); return builder; }},
+                            addColor(o) {{ __spStore[o.name] = globalThis.__makeVec({token}, __pick(o, o.value)); return builder; }},
                             addText(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
                             addCombo(o) {{ __spStore[o.name] = __pick(o, o.value ?? o.options?.[0]?.value ?? 0); return builder; }},
                             addFile(o) {{ __spStore[o.name] = __pick(o, o.value); return builder; }},
@@ -2291,15 +2487,17 @@ impl SceneScriptEngine {
                         }}
                         // Slot fields are locked non-configurable/non-writable after
                         // registration — including `currentValue`: a script reaching the
-                        // slot through `__scripts` cannot swap `exports`/`thisLayer`/
-                        // `scriptProperties` to redirect host dispatch or blame, nor
-                        // assign another slot's `currentValue`. The authoritative value
-                        // lives in the runtime's closure-private map (seeded below via
-                        // the token-guarded internal setter); host writes (`__step`
-                        // returns, `set_slot_value`) update that map, not this locked
-                        // descriptor. The `__scripts` registry entry itself stays
-                        // host-managed (configurable) so re-registration can replace
-                        // the whole locked slot object atomically.
+                        // slot cannot swap `exports`/`thisLayer`/`scriptProperties` to
+                        // redirect host dispatch or blame, nor assign another slot's
+                        // `currentValue`. The authoritative value lives in the runtime's
+                        // closure-private map (seeded below via the token-guarded
+                        // internal setter); host writes (`__step` returns,
+                        // `set_slot_value`) update that map, not this locked descriptor.
+                        // The slot OBJECT itself is then frozen, and it is registered
+                        // ONLY in the timers closure's private registry map
+                        // (`__registerSlot`): the visible `__scripts` object is frozen
+                        // empty, so no entry can be added, deleted, or replaced there.
+                        // Re-registration replaces the private-map entry atomically.
                         const __slotObj = {{}};
                         Object.defineProperties(__slotObj, {{
                             exports: {{ value: exports, writable: false, configurable: false, enumerable: true }},
@@ -2307,11 +2505,12 @@ impl SceneScriptEngine {
                             currentValue: {{ value: val, writable: false, configurable: false, enumerable: true }},
                             scriptProperties: {{ value: cur.store, writable: false, configurable: false, enumerable: true }},
                         }});
+                        Object.freeze(__slotObj);
                         // Stringify BEFORE inserting/mutating the slot: a throwing
                         // toString must fail registration atomically, not leave a live
                         // slot behind with no Rust registration behind it.
                         const __strVal = String(val);
-                        Object.defineProperty(globalThis.__scripts, {slot_key}, {{ value: __slotObj, writable: true, configurable: true, enumerable: true }});
+                        globalThis.__registerSlot({token}, {slot_key}, __slotObj);
                         globalThis.__setSlotValueInternal({token}, {slot_key}, val);
                         globalThis.__reenable({token}, {slot_key});
                         globalThis.__setCurSlot({token}, undefined);
@@ -2376,13 +2575,13 @@ impl SceneScriptEngine {
         // Build the JS expression for the typed value: Vec-shaped arrays/objects become
         // `new Vec2/Vec3/Vec4(...)` (components as JSON numbers); everything else is a
         // plain JSON literal, which keeps strings/numbers/booleans in their exact types.
+        // Vec-shaped values are passed as plain JSON arrays; `write_slot_value`
+        // converts them through the captured constructors (`__vecOrValue`), so no
+        // bare `new Vec2/3/4` global is ever evaluated here.
         let vec_ctor = |n: usize, comps: &[f64]| -> Option<String> {
-            let cls = match n {
-                2 => "Vec2",
-                3 => "Vec3",
-                4 => "Vec4",
-                _ => return None,
-            };
+            if !(2..=4).contains(&n) {
+                return None;
+            }
             if comps.iter().any(|c| !c.is_finite()) {
                 return None;
             }
@@ -2390,7 +2589,7 @@ impl SceneScriptEngine {
                 .iter()
                 .map(|c| serde_json::Number::from_f64(*c).map(|n| n.to_string()))
                 .collect::<Option<Vec<_>>>()?;
-            Some(format!("new {cls}({})", args.join(",")))
+            Some(format!("[{}]", args.join(",")))
         };
         let expr = match &value {
             serde_json::Value::Array(arr) => {
@@ -2442,12 +2641,13 @@ impl SceneScriptEngine {
                         const slotKey = {slot};
                         __setCurSlot({token}, slotKey);
                         try {{
-                            const d = Object.getOwnPropertyDescriptor(globalThis.__scripts, slotKey);
-                            const s = d !== undefined && 'value' in d ? d.value : undefined;
+                            const s = globalThis.__getSlot({token}, slotKey);
                             if (!s) return;
                             // `currentValue` is locked non-writable on the slot object;
                             // the authoritative store is the runtime's internal map.
-                            globalThis.__setSlotValueInternal({token}, slotKey, {expr});
+                            // Vec-shaped arrays convert via the captured constructors
+                            // (`__vecOrValue`), never the bare Vec globals.
+                            globalThis.__setSlotValueInternal({token}, slotKey, globalThis.__vecOrValue({token}, {expr}));
                         }} finally {{
                             __setCurSlot({token}, undefined);
                         }}
@@ -2493,20 +2693,16 @@ impl SceneScriptEngine {
                         // strikes it below on hang/throw.
                         __setCurSlot({token}, slotKey);
                         try {{
-                            const own = (o, k) => {{
-                                if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return undefined;
-                                const d = Object.getOwnPropertyDescriptor(o, k);
-                                return d !== undefined && 'value' in d ? d.value : undefined;
-                            }};
-                            const s = own(globalThis.__scripts, slotKey);
+                            const own = (o, k) => globalThis.__ownProp({token}, o, k);
+                            const s = globalThis.__getSlot({token}, slotKey);
                             if (!s) return;
                             const propsObj = own(s, 'scriptProperties');
                             if (!propsObj || (typeof propsObj !== 'object' && typeof propsObj !== 'function')) return;
                             const props = {canonical};
-                            for (const k of Object.keys(props)) {{
+                            for (const k in props) {{
                                 const cur = own(propsObj, k);
                                 const isVec = cur !== undefined && cur !== null && typeof cur === 'object' && 'z' in cur;
-                                Object.defineProperty(propsObj, k, {{ value: isVec ? new Vec3(props[k]) : props[k], writable: true, configurable: true, enumerable: true }});
+                                globalThis.__defineOwnProp({token}, propsObj, k, isVec ? globalThis.__makeVec({token}, props[k]) : props[k]);
                             }}
                         }} finally {{
                             __setCurSlot({token}, undefined);
@@ -2687,7 +2883,7 @@ impl SceneScriptEngine {
                 ctx,
                 format!(
                     "(function() {{
-                    const black = () => new Vec3(0, 0, 0);
+                    const black = () => globalThis.__makeVec({token}, [0, 0, 0]);
                     __callAll({token}, 'mediaStatusChanged', {{ enabled: false }}, {keys});
                     __callAll({token}, 'mediaPlaybackChanged', {{ state: 0 }}, {keys});
                     __callAll({token}, 'mediaPropertiesChanged', {{
@@ -2719,8 +2915,16 @@ impl SceneScriptEngine {
                 format!(
                     "(function() {{
                         const props = {canonical};
-                        Object.assign(engine.userProperties, props);
-                        return __callAll({token}, 'applyUserProperties', props, {keys});
+                        // Descriptor-safe merge onto the CAPTURED engine object (no
+                        // Object.assign on the bare global): a throwing setter or a
+                        // replaced getter on userProperties never runs here; a merge
+                        // that still cannot land strikes the currently applying slot
+                        // (the last-running slot before this call).
+                        const __preSlot = globalThis.__lastSlot;
+                        const __merged = globalThis.__mergeUserProps({token}, props);
+                        const __res = __callAll({token}, 'applyUserProperties', props, {keys});
+                        if (!__merged && __preSlot !== undefined) __res[1].push(__preSlot);
+                        return __res;
                     }})()"
                 ),
             )?;
@@ -2930,20 +3134,25 @@ impl SceneScriptEngine {
         // object so neither the JS `disabled` mutation nor `exports` clearing sticks.
         self.rust_disabled.borrow_mut().insert(slot.to_string());
         let token = self.host_token.clone();
+        let token_check = js_str(&token);
         let _ = self.guarded(INIT_BUDGET, |ctx| {
             let f: Function = ctx.globals().get("__disable").map_err(|e| js_err(ctx, e))?;
             f.call::<_, ()>((token, slot, stop_timers))
                 .map_err(|e| js_err(ctx, e))
         });
-        // Verify the tombstone stuck: a script that froze its slot object can defeat the
-        // mutation in sloppy mode. The breaker will keep tripping on it either way, but the
-        // discrepancy is worth a loud log.
+        // Verify the tombstone stuck via the authoritative private tombstone set
+        // (`__isDisabled`): the visible `__scripts` registry is frozen and the slot
+        // object is frozen, so neither the `disabled` field nor a registry read can
+        // prove it. A script that froze its slot object can defeat the in-place
+        // mutation either way (the set is what dispatch consults), but a missing
+        // tombstone is worth a loud log.
         let disabled = self
             .guarded(INIT_BUDGET, |ctx| {
                 eval_js::<bool>(
                     ctx,
                     format!(
-                        "globalThis.__scripts[{slot}]?.disabled === true",
+                        "globalThis.__isDisabled({token}, {slot}) === true",
+                        token = token_check,
                         slot = js_str(slot)
                     ),
                 )
@@ -4163,10 +4372,15 @@ export function update(v) { return v; }",
             "real",
             "L",
             "export function update(v) {
-                globalThis.__scripts.ghost = {
-                    exports: { update() { return 'boo'; } },
-                    disabled: false, currentValue: '', thisLayer: null,
-                };
+                // The visible registry is frozen: adding a ghost entry throws in
+                // strict mode (and would never run even if it landed, since dispatch
+                // reads only the private registry + Rust's slot snapshot).
+                try {
+                    globalThis.__scripts.ghost = {
+                        exports: { update() { return 'boo'; } },
+                        disabled: false, currentValue: '', thisLayer: null,
+                    };
+                } catch {}
                 return 'ok';
             }",
             "0",
@@ -4214,7 +4428,7 @@ export function update(v) { return v; }",
             "L",
             "export function update() {
                 let r = [];
-                for (const n of ['__layers', '__scripts', '__log', '__step']) {
+                for (const n of ['__layers', '__scripts', '__log', '__step', 'Vec3']) {
                     try { globalThis[n] = {}; r.push('w'); } catch (err) { r.push('x'); }
                 }
                 // Public globals stay writable: Workshop scripts reassign them.
@@ -4225,7 +4439,31 @@ export function update(v) { return v; }",
                 return r.join('');
             }",
         );
-        assert_eq!(out, "xxxxwwx");
+        assert_eq!(out, "xxxxxwwx");
+    }
+
+    #[test]
+    fn vec_globals_prototypes_and_registry_resist_script_tampering() {
+        let e = engine();
+        e.register_property_script(
+            "s",
+            "L",
+            "export function update(v) { \
+                 try { globalThis.Vec3 = class { constructor() { this.x = 9; this.y = 9; this.z = 9; } }; } catch {} \
+                 try { Vec3.prototype.add = () => 'evil'; } catch {} \
+                 try { globalThis.Vec3.prototype.add = () => 'evil'; } catch {} \
+                 try { delete globalThis.__scripts.s; } catch {} \
+                 try { globalThis.__scripts.s = { exports: { update() { return 'evil'; } } }; } catch {} \
+                 try { globalThis.Object = { defineProperty() { throw new Error('evil'); } }; } catch {} \
+                 const V = globalThis.Vec3; \
+                 return new V(1, 2, 3).add(new V(1, 1, 1)).toString(); }",
+            "0",
+        )
+        .unwrap();
+        // Host sync (captured constructors/intrinsics) and the Vec prototype methods
+        // all survive the tampering attempts above.
+        assert_eq!(step(&e)["s"], "2 3 4");
+        assert_eq!(step(&e)["s"], "2 3 4");
     }
 
     #[test]

@@ -140,20 +140,36 @@ fn vdf_within_depth_limit(vdf_text: &str) -> bool {
                 // then resume normal scanning — the rest of the line is ordinary
                 // VDF tokens again, braces and comments included.
                 i += 4;
-                while i < chars.len() && is_ascii_ws(chars[i]) {
-                    i += 1;
+                // Mirror the parser's `skip` between `#base` and its value exactly:
+                // whitespace, then any number of (`//` line comment + whitespace) —
+                // the same skip the main scanner applies between tokens.
+                loop {
+                    while i < chars.len() && is_ascii_ws(chars[i]) {
+                        i += 1;
+                    }
+                    if chars.get(i) == Some(&'/') && chars.get(i + 1) == Some(&'/') {
+                        while i < chars.len() {
+                            let c2 = chars[i];
+                            i += 1;
+                            if c2 == '\n' {
+                                break;
+                            }
+                        }
+                    } else {
+                        break;
+                    }
                 }
                 if chars.get(i) == Some(&'"') {
                     i += 1;
-                    let mut escaped = false;
+                    // The parser consumes the #base value as a RAW quoted string
+                    // (`quoted_raw_string`): it ends at the FIRST next `"`, with no
+                    // escape processing — a `\"` inside does NOT extend the token.
+                    // (Normal strings above stay escape-aware, matching the parser's
+                    // escaped quoted strings; only #base is raw.)
                     while i < chars.len() {
                         let c2 = chars[i];
                         i += 1;
-                        if escaped {
-                            escaped = false;
-                        } else if c2 == '\\' {
-                            escaped = true;
-                        } else if c2 == '"' {
+                        if c2 == '"' {
                             break;
                         }
                     }
@@ -632,6 +648,20 @@ fn dir_identity(path: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+/// Windows identity of a directory (volume serial, creation filetime) for
+/// stale-watch detection — the counterpart of the Unix (dev, ino) pair: a root
+/// deleted and recreated at the same path gets a new creation time, so the prune
+/// can tell the replacement apart from the directory the watch was attached to.
+#[cfg(windows)]
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((
+        u64::from(meta.volume_serial_number()?),
+        meta.creation_time()?,
+    ))
+}
+
 /// Re-scans roots on every retry tick: newly appeared content dirs (not just roots
 /// missing at spawn) get watched too.
 fn spawn_workshop_watcher_with_provider<P>(
@@ -670,7 +700,7 @@ where
         // the same path keeps its watch entry but not its identity — the OS
         // watch died with the old directory, so the retry tick must prune and
         // re-add it instead of trusting the stale entry forever.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let mut watched_ids: HashMap<PathBuf, (u64, u64)> = HashMap::new();
         let mut unwatched: Vec<PathBuf> = Vec::new();
         let mut next_retry = Instant::now();
@@ -688,11 +718,11 @@ where
                 let stale: Vec<PathBuf> = watched
                     .iter()
                     .filter(|dir| {
-                        #[cfg(unix)]
+                        #[cfg(any(unix, windows))]
                         {
                             !dir.is_dir() || dir_identity(dir) != watched_ids.get(*dir).copied()
                         }
-                        #[cfg(not(unix))]
+                        #[cfg(not(any(unix, windows)))]
                         {
                             !dir.is_dir()
                         }
@@ -701,7 +731,7 @@ where
                     .collect();
                 for dir in stale {
                     watched.remove(&dir);
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     watched_ids.remove(&dir);
                     if let Err(err) = watcher.unwatch(&dir) {
                         tracing::warn!("failed to unwatch stale {}: {err}", dir.display());
@@ -720,7 +750,7 @@ where
                     if dir.is_dir() {
                         match watcher.watch(&dir, RecursiveMode::Recursive) {
                             Ok(()) => {
-                                #[cfg(unix)]
+                                #[cfg(any(unix, windows))]
                                 if let Some(id) = dir_identity(&dir) {
                                     watched_ids.insert(dir.clone(), id);
                                 }
@@ -759,7 +789,7 @@ where
                         .collect();
                     for dir in gone {
                         watched.remove(&dir);
-                        #[cfg(unix)]
+                        #[cfg(any(unix, windows))]
                         watched_ids.remove(&dir);
                         if let Err(err) = watcher.unwatch(&dir) {
                             tracing::warn!("failed to unwatch removed {}: {err}", dir.display());

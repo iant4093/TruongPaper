@@ -108,6 +108,10 @@ fn fold_case(s: &str) -> String {
     s.chars()
         .flat_map(|c| match c {
             'ſ' => 's'.to_lowercase().collect::<Vec<_>>(),
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0)
+                .unwrap_or(c)
+                .to_lowercase()
+                .collect::<Vec<_>>(),
             '\u{0131}' => 'i'.to_lowercase().collect::<Vec<_>>(),
             '\u{0130}' => 'i'.to_lowercase().collect::<Vec<_>>(),
             '\u{212a}' => 'k'.to_lowercase().collect::<Vec<_>>(),
@@ -146,14 +150,30 @@ fn fold_dos_char(c: char) -> char {
 /// `folded` must already be case-folded. Extension must start with `HT`
 /// (`HTM`/`HTML` forms), matching how the 8.3 view truncates `.html`.
 fn is_video_host_alias(folded: &str) -> bool {
-    let Some(rest) = folded.strip_prefix("__vide~") else {
+    fn digits_then_ht(rest: &str) -> bool {
+        let Some(dot) = rest.find('.') else {
+            return false;
+        };
+        let (digits, ext) = rest.split_at(dot);
+        !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && ext[1..].starts_with("ht")
+    }
+    if let Some(rest) = folded.strip_prefix("__vide~") {
+        return digits_then_ht(rest);
+    }
+    // NTFS 8.3 hash aliases: Windows also generates `__<4 hex>~<n>.HTM` short names
+    // for files whose long name cannot be losslessly shortened (the stem is a hash of
+    // the long name, not a prefix of it), so the reserved page can hide behind e.g.
+    // `__a3f9~1.htm` as well.
+    let Some(rest) = folded.strip_prefix("__") else {
         return false;
     };
-    let Some(dot) = rest.find('.') else {
-        return false;
-    };
-    let (digits, ext) = rest.split_at(dot);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) && ext[1..].starts_with("ht")
+    let bytes = rest.as_bytes();
+    bytes.len() > 5
+        && bytes[..4].iter().all(|b| b.is_ascii_hexdigit())
+        && bytes[4] == b'~'
+        && digits_then_ht(&rest[5..])
 }
 
 /// Whether the OPENED handle still denotes the file at `path`. Both sides use
@@ -205,16 +225,26 @@ fn fd_matches_path(file: &File, path: &Path) -> bool {
 }
 
 /// Post-open verification shared by both `open_contained` branches: re-canonicalize
-/// the ROOT at open time (never trust the mount-time cache for this check) and the
-/// opened path NOW, require the canonical path to stay inside the canonical root,
-/// and require the handle to still denote that canonical file. A swap of any
-/// intermediate component (or the root itself) between the pre-open link check and
-/// the open is caught here, because the canonical forms are recomputed after it.
-fn verified_opened(file: &File, path: &Path, root: &Path) -> bool {
+/// the ROOT at open time and the opened path NOW, require the canonical path to stay
+/// inside the canonical root, and require the handle to still denote that canonical
+/// file. When a mount-pinned canonical root is supplied, the re-canonicalized root
+/// must EQUAL it exactly — a swapped/repointed root path (the public root fields are
+/// mutable) must not quietly become the new containment root just because the file
+/// happens to sit under wherever the path points now. A swap of any intermediate
+/// component between the pre-open link check and the open is likewise caught here,
+/// because the canonical forms are recomputed after it.
+fn verified_opened(file: &File, path: &Path, root: &Path, pinned_root: Option<&Path>) -> bool {
     let (Ok(real), Ok(real_root)) = (path.canonicalize(), root.canonicalize()) else {
         return false;
     };
-    real.starts_with(&real_root) && fd_matches_path(file, &real)
+    if let Some(pinned) = pinned_root {
+        if real_root != pinned {
+            return false;
+        }
+        real.starts_with(pinned) && fd_matches_path(file, &real)
+    } else {
+        real.starts_with(&real_root) && fd_matches_path(file, &real)
+    }
 }
 
 /// Opens a regular file without ever blocking on a FIFO/device. On Unix the file is
@@ -396,7 +426,7 @@ fn open_contained(
                         VfsAsset::File(file, _) => file,
                         VfsAsset::Bytes(_) => return Ok(None),
                     };
-                    if !verified_opened(file, &candidate, root) {
+                    if !verified_opened(file, &candidate, root, canonical_root) {
                         return Err(Error::new(
                             ErrorKind::PermissionDenied,
                             format!("Rejected path swapped during open: {rel}"),
@@ -438,7 +468,7 @@ fn open_contained(
                 VfsAsset::File(file, _) => file,
                 VfsAsset::Bytes(_) => return Ok(None),
             };
-            if !verified_opened(file, &real, root) {
+            if !verified_opened(file, &real, root, canonical_root) {
                 return Err(Error::new(
                     ErrorKind::PermissionDenied,
                     format!("Rejected link swapped during open: {rel}"),
@@ -454,7 +484,10 @@ impl WeVirtualFileSystem {
     /// Opens a package inside the wallpaper dir through the same contained, regular-file
     /// checked path as loose files (a symlinked `scene.pkg` escaping the dir is refused).
     fn open_contained_pkg(wallpaper_dir: &Path, name: &str) -> Option<MappedPkg> {
-        match open_contained(wallpaper_dir, None, name) {
+        // Pin the canonical root at this mount-time call so `verified_opened` can
+        // require the re-canonicalized root to still equal it.
+        let pinned = wallpaper_dir.canonicalize().ok();
+        match open_contained(wallpaper_dir, pinned.as_deref(), name) {
             Ok(Some(VfsAsset::File(file, _))) => MappedPkg::from_file(file).ok(),
             _ => None,
         }
@@ -566,13 +599,14 @@ impl WeVirtualFileSystem {
             // or `CON,` must be judged as COM1/CON. Superscript/subscript digits
             // and fullwidth ASCII fold to ASCII (`COM²`, `COM₁`, `ＣＯＭ１` → COM1)
             // and the console devices CONIN$/CONOUT$ are reserved too.
-            let stem = seg.split('.').next().unwrap_or(seg);
-            let stem_folded: String = stem
-                .trim_end_matches([' ', '.', ','])
-                .chars()
-                .map(fold_dos_char)
-                .collect();
-            let stem_upper = stem_folded.to_ascii_uppercase();
+            // Fold FIRST (fullwidth dot/space/letters, super/subscript digits), then
+            // split/trim/upper-case: splitting or trimming before folding misses
+            // separators and trailing junk written in fullwidth forms
+            // (`ＣＯＭ１．txt`, `ＣＯＮ　`), and ASCII-only upper-casing misses
+            // non-ASCII letters that Unicode-uppercase to the reserved stems.
+            let seg_folded: String = seg.chars().map(fold_dos_char).collect();
+            let stem = seg_folded.split('.').next().unwrap_or(&seg_folded);
+            let stem_upper = stem.trim_end_matches([' ', '.', ',']).to_uppercase();
             let reserved_device = matches!(
                 stem_upper.as_str(),
                 "CON"

@@ -24,6 +24,7 @@ export const safeAlbumUrl = (photo: { albumSlug: string; albumUrl: string }): st
     const url = new URL(photo.albumUrl);
     if (url.protocol === 'https:' && url.hostname === SITE && url.port === ''
       && url.username === '' && url.password === '' && url.search === '' && url.hash === ''
+      && encodeURIComponent(photo.albumSlug) === photo.albumSlug
       && url.pathname === `/album/${photo.albumSlug}`) {
       return url.href;
     }

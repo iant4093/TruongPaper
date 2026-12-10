@@ -28,32 +28,38 @@ export const TrayApp: React.FC = () => {
   const dismissWallpaperError = useAppStore((s) => s.dismissWallpaperError);
   const refreshLive = useAppStore((s) => s.refreshLive);
   const nextRef = useRef<HTMLButtonElement>(null);
-  const [switching, setSwitching] = useState(false);
+  // Per-monitor in-flight marks: switching displays mid-action must not show
+  // (or clear) another display's busy state.
+  const [switchingMonitorId, setSwitchingMonitorId] = useState<string | null>(null);
+  const [pausingMonitorIds, setPausingMonitorIds] = useState<ReadonlySet<string>>(new Set());
   const [actionError, setActionError] = useState<string | null>(null);
   // Focus-refresh sequence: a refresh started on focus may only clear/set the
   // action error while it is still the latest word — a newer action (or a
   // newer focus) supersedes it.
   const refreshSeqRef = useRef(0);
   const run = (action: () => Promise<unknown>) => {
-    refreshSeqRef.current += 1;
+    const seq = ++refreshSeqRef.current;
     setActionError(null);
     action().catch((error) => {
       // A parked untrusted-Application prompt (rendered below) owns that outcome;
       // showing "CancelledError" here would be noise next to the dialog.
-      if (!(error instanceof CancelledError)) setActionError(String(error));
+      // Seq-guarded: a stale action settling after a newer one spoke must not
+      // overwrite the current error state.
+      if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
     });
   };
 
   useEffect(() => {
     let cancelled = false;
     let cleanup: (() => void) | undefined;
+    const seq = ++refreshSeqRef.current;
     void initAppListeners({ light: true })
       .then((fn) => {
         if (cancelled) fn();
         else cleanup = fn;
       })
       .catch((error) => {
-        if (!cancelled) setActionError(`Could not load TruongPaper status: ${String(error)}`);
+        if (!cancelled && seq === refreshSeqRef.current) setActionError(`Could not load TruongPaper status: ${String(error)}`);
       });
     return () => {
       cancelled = true;
@@ -123,10 +129,11 @@ export const TrayApp: React.FC = () => {
   const failedTitle = loadFailure
     ? wallpapers.find((w) => w.wallpaperId === loadFailure.wallpaperId)?.title ?? 'Wallpaper'
     : '';
-  // Scoped to the monitor the retry is for: a boolean would keep showing
-  // "Trying…" (and block retry) on another display after switching mid-retry.
-  const [retryingMonitorId, setRetryingMonitorId] = useState<string | null>(null);
-  const retryingLoad = retryingMonitorId !== null && retryingMonitorId === activeMonitorId;
+  // Scoped per monitor (a set, not a single id): two displays' retries can
+  // overlap after a mid-retry switch, and neither may clear or inherit the
+  // other's "Trying…" mark.
+  const [retryingMonitorIds, setRetryingMonitorIds] = useState<ReadonlySet<string>>(new Set());
+  const retryingLoad = !!activeMonitorId && retryingMonitorIds.has(activeMonitorId);
   const retryLoad = () => {
     if (!activeMonitor || !loadFailure || retryingLoad) return;
     // The display's own source (a playlist stays a playlist), not only the item that failed.
@@ -134,15 +141,17 @@ export const TrayApp: React.FC = () => {
     const monitorId = activeMonitor.monitorId;
     // Keep the card until the retry settles so a failure doesn't lose it (and its error).
     const failureAtStart = loadFailure;
-    refreshSeqRef.current += 1;
-    setRetryingMonitorId(monitorId);
+    const seq = ++refreshSeqRef.current;
+    setRetryingMonitorIds((set) => new Set(set).add(monitorId));
     setActionError(null);
     applyMonitorSource(monitorId, source)
       // Dismiss only the error instance captured at retry start: a fresh error
       // landing during the retry must survive this settle.
       .then(() => { if (useAppStore.getState().wallpaperErrors[monitorId] === failureAtStart) dismissWallpaperError(monitorId); })
-      .catch((error) => { if (!(error instanceof CancelledError)) setActionError(String(error)); })
-      .finally(() => setRetryingMonitorId((cur) => (cur === monitorId ? null : cur)));
+      .catch((error) => {
+        if (seq === refreshSeqRef.current && !(error instanceof CancelledError)) setActionError(String(error));
+      })
+      .finally(() => setRetryingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }));
   };
   const switchDisplay = (monitorId: string) => {
     // The previous display's error/retry state must not follow the switch.
@@ -151,26 +160,33 @@ export const TrayApp: React.FC = () => {
     selectMonitor(monitorId);
   };
 
+  const switching = switchingMonitorId !== null && switchingMonitorId === activeMonitorId;
   const showPhotos = async () => {
-    if (!activeMonitorId) return;
-    refreshSeqRef.current += 1;
-    setSwitching(true);
+    if (!activeMonitorId || switching) return;
+    const monitorId = activeMonitorId;
+    const seq = ++refreshSeqRef.current;
+    setSwitchingMonitorId(monitorId);
     setActionError(null);
     try {
-      if (canRotate) await playbackNext(activeMonitorId);
-      else await applyMonitorSource(activeMonitorId, { kind: 'photo_api' });
+      if (canRotate) await playbackNext(monitorId);
+      else await applyMonitorSource(monitorId, { kind: 'photo_api' });
     } catch (error) {
-      setActionError(String(error));
+      if (seq === refreshSeqRef.current) setActionError(String(error));
     } finally {
-      setSwitching(false);
+      setSwitchingMonitorId((cur) => (cur === monitorId ? null : cur));
     }
   };
+  const pausing = !!activeMonitorId && pausingMonitorIds.has(activeMonitorId);
   const togglePause = async () => {
-    if (!activeMonitorId) return;
-    refreshSeqRef.current += 1;
+    if (!activeMonitorId || pausing) return;
+    const monitorId = activeMonitorId;
+    const pausedAtStart = isPaused;
+    const seq = ++refreshSeqRef.current;
     setActionError(null);
-    try { await setPlaybackPaused(!isPaused, activeMonitorId); }
-    catch (error) { setActionError(String(error)); }
+    setPausingMonitorIds((set) => new Set(set).add(monitorId));
+    try { await setPlaybackPaused(!pausedAtStart, monitorId); }
+    catch (error) { if (seq === refreshSeqRef.current) setActionError(String(error)); }
+    finally { setPausingMonitorIds((set) => { const next = new Set(set); next.delete(monitorId); return next; }); }
   };
 
   return (
@@ -185,6 +201,7 @@ export const TrayApp: React.FC = () => {
             style={{ padding: '5px 12px', fontSize: 12 }}
             onClick={async () => {
               // Bring the main studio window forward, then dismiss this popover.
+              const seq = ++refreshSeqRef.current;
               try {
                 const studio = await WebviewWindow.getByLabel('main');
                 if (studio) {
@@ -193,7 +210,7 @@ export const TrayApp: React.FC = () => {
                   await studio.setFocus();
                 }
                 await getCurrentWebviewWindow().hide();
-              } catch (error) { setActionError(String(error)); }
+              } catch (error) { if (seq === refreshSeqRef.current) setActionError(String(error)); }
             }}
           >
             Studio
@@ -225,10 +242,11 @@ export const TrayApp: React.FC = () => {
               type="button"
               className="button"
               style={{ flex: 1 }}
-              disabled={!activeMonitorId}
+              disabled={!activeMonitorId || pausing}
+              aria-busy={pausing}
               onClick={() => void togglePause()}
             >
-              {isPaused ? 'Resume this display' : 'Pause this display'}
+              {pausing ? 'Working…' : isPaused ? 'Resume this display' : 'Pause this display'}
             </button>
             <button
               type="button"

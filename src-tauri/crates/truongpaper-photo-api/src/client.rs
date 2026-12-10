@@ -496,15 +496,75 @@ fn is_route_not_found(body: &[u8]) -> bool {
         return v.get("error").and_then(|e| e.as_str()) == Some("not_found");
     }
     // Oversized/truncated error bodies (the transport keeps only a prefix): the route
-    // error field near the start still classifies the 404, so look for `"error"` followed
-    // shortly by `"not_found"` in the lossy prefix instead of misreading it as no-photos.
+    // error field near the start still classifies the 404, so scan the lossy prefix for
+    // an `"error"` KEY whose string value contains `not_found` instead of misreading it
+    // as no-photos. Every occurrence is tried (an earlier quoted `"error"` — e.g. inside
+    // another string value — must not shadow a later real key), and an occurrence whose
+    // opening quote is escaped (`\"error\"` inside a string) is skipped.
     let text = String::from_utf8_lossy(body);
-    if let Some(at) = text.find("\"error\"") {
-        let window = &text[at..];
-        let window = &window[..window.len().min(64)];
-        return window.contains("\"not_found\"");
+    let bytes = text.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find("\"error\"") {
+        let at = search_from + rel;
+        search_from = at + 1;
+        // Escaped quote inside a string literal: count preceding backslashes; an odd
+        // run means this quote is escaped content, not a key delimiter.
+        let mut backslashes = 0usize;
+        let mut j = at;
+        while j > 0 && bytes[j - 1] == b'\\' {
+            backslashes += 1;
+            j -= 1;
+        }
+        if backslashes % 2 == 1 {
+            continue;
+        }
+        // Bounded window after the key, floored to a char boundary (a byte-index cut
+        // through a multi-byte UTF-8 char would panic on slicing).
+        let window_end = {
+            let mut end = (at + 7).saturating_add(256).min(text.len());
+            while end > at && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            end
+        };
+        let window = &text[at + 7..window_end];
+        if error_value_is_not_found(window) {
+            return true;
+        }
     }
     false
+}
+
+/// Whether a JSON-ish window following an `"error"` key (`: "value"…`) carries a string
+/// value containing `not_found`. Whitespace around the colon is skipped; the value must
+/// be a quoted string (escapes are skipped over, not decoded — `not_found` is plain
+/// ASCII in every spelling that reaches us).
+fn error_value_is_not_found(window: &str) -> bool {
+    let mut chars = window.chars();
+    // Skip whitespace, expect ':', skip whitespace, expect opening quote.
+    let mut next_significant = || chars.by_ref().find(|c| !c.is_whitespace());
+    if next_significant() != Some(':') {
+        return false;
+    }
+    if next_significant() != Some('"') {
+        return false;
+    }
+    let mut value = String::new();
+    let mut escaped = false;
+    for c in chars {
+        if escaped {
+            value.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            break;
+        } else {
+            value.push(c);
+        }
+        // The window itself is bounded (256 bytes), so the collected value is too.
+    }
+    value.contains("not_found")
 }
 
 /// Client for the Ian Truong Photography public API.
@@ -1263,5 +1323,30 @@ mod tests {
             client.fetch_random(&q).await,
             Err(PhotoApiError::InvalidParameters)
         ));
+    }
+
+    #[test]
+    fn route_not_found_scan_handles_truncation_decoys_and_multibyte() {
+        // Truncated (invalid JSON) prefix: the real key still classifies.
+        assert!(is_route_not_found(br#"{"error" : "not_found", "detail":"#));
+        // An earlier quoted "error" inside another string value must not shadow the
+        // real key that follows it.
+        assert!(is_route_not_found(
+            br#"{"message":"\"error\" mentioned","error":"not_found""#
+        ));
+        // An escaped-only mention is not a key.
+        assert!(!is_route_not_found(
+            br#"{"message":"\"error\": \"not_found\" here"}"#
+        ));
+        // A different error value does not classify, even with later prose.
+        assert!(!is_route_not_found(
+            b"{\"error\":\"no_photos\",\"detail\":\"not_found\"}"
+        ));
+        // Multi-byte chars straddling the old 64-byte window cut must not panic.
+        let mut body = Vec::new();
+        body.extend_from_slice(b"{\"error\":\"");
+        body.extend_from_slice("\u{00e9}\u{20ac}".repeat(40).as_bytes());
+        body.extend_from_slice(b"not_found\"");
+        assert!(is_route_not_found(&body));
     }
 }

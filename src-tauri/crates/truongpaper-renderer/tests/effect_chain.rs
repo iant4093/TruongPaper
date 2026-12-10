@@ -566,3 +566,50 @@ fn bloom_non_finite_strength_and_threshold_fall_back() {
     assert_eq!(plan.strength, 2.0);
     assert_eq!(plan.threshold, 0.65);
 }
+
+#[test]
+fn spaced_command_and_fbo_names_trim_and_override_caps_at_eight_slots() {
+    let t = TempDir::new("fx-trim");
+    t.write(
+        "effects/trim/effect.json",
+        r#"{ "name": "trim",
+             "fbos": [ { "name": " _rt_Half ", "scale": 2, "format": "r8" } ],
+             "passes": [
+                { "material": "materials/fx/blur.json", "target": " _rt_Half " },
+                { "command": " Copy ", "source": "previous", "target": " _rt_Half " }
+             ] }"#,
+    );
+    let p = plan(
+        &t,
+        r#"[ { "file": "effects/trim/effect.json",
+               "passes": [ { "textures": [null, " ", "util/white", null, null, null, null, null, "util/white", "util/white"] } ] } ]"#,
+        None,
+    );
+    let half = RenderTargetId::Named {
+        effect: 0,
+        name: "_rt_Half".into(),
+    };
+    assert_eq!(p.fbos[0].id, half);
+    let pass = p.passes().next().unwrap();
+    assert_eq!(pass.target, half);
+    // Whitespace-only override names are skipped; slots past 7 are capped.
+    assert!(!pass.textures.contains_key(&1), "{:?}", pass.textures);
+    assert_eq!(
+        pass.textures[&2],
+        TextureBinding::Asset("materials/util/white.tex".into())
+    );
+    assert!(!pass.textures.contains_key(&8), "{:?}", pass.textures);
+    assert!(!pass.textures.contains_key(&9), "{:?}", pass.textures);
+    // The spaced ` Copy ` command is recognised as a copy step.
+    assert!(
+        p.steps.iter().any(|s| matches!(
+            s,
+            EffectStep::Copy {
+                target: RenderTargetId::Named { .. },
+                ..
+            }
+        )),
+        "{:?}",
+        p.steps
+    );
+}

@@ -70,16 +70,30 @@ const isValidPropertyValue = (key: string, v: unknown): boolean => {
   return typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= 3.4028235e38;
 };
 
+/** Mirror the backend `u64` interval: an integer in u64 range (serde rejects
+ *  fractions, negatives and out-of-range values at deserialize). */
+const isValidIntervalSeconds = (v: unknown): boolean =>
+  typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 1.8446744073709552e19;
+
 const isValidPlaylist = (p: unknown): p is Playlist =>
   isPlainRecord(p) &&
   typeof p.playlistId === 'string' && p.playlistId.trim() !== '' && charCount(p.playlistId.trim()) <= MAX_ID_CHARS &&
   typeof p.name === 'string' && p.name.trim() !== '' && charCount(p.name.trim()) <= MAX_NAME_CHARS &&
   ['photos_only', 'workshop_only', 'mixed'].includes(p.mode as string) &&
-  typeof p.intervalSeconds === 'number' && Number.isFinite(p.intervalSeconds) && p.intervalSeconds >= 0 &&
+  isValidIntervalSeconds(p.intervalSeconds) &&
   Array.isArray(p.items) && p.items.length > 0 && p.items.length <= MAX_PLAYLIST_ITEMS &&
   p.items.every((i) =>
     isPlainRecord(i) &&
     (i.kind === 'photo_api_draw' || (i.kind === 'workshop' && typeof i.wallpaperId === 'string' && (i.wallpaperId as string).trim() !== '' && charCount((i.wallpaperId as string).trim()) <= MAX_ID_CHARS)),
+  ) &&
+  // Mirror `save_playlist`: at least one item the mode actually allows
+  // (photos_only needs a photo draw; workshop_only needs a workshop item).
+  p.items.some((i) =>
+    p.mode === 'mixed'
+      ? isPlainRecord(i)
+      : p.mode === 'photos_only'
+        ? isPlainRecord(i) && i.kind === 'photo_api_draw'
+        : isPlainRecord(i) && i.kind === 'workshop',
   ) &&
   (p.transition === undefined || (isPlainRecord(p.transition) &&
     ['crossfade', 'blur_dissolve', 'liquid_glass'].includes(p.transition.type as string) &&
@@ -142,6 +156,16 @@ export function parsePlaylistExport(raw: string): PlaylistExportFile {
 
 export interface PlaylistsDraftState { draft: Playlist | null; original: Playlist | null; stash?: PlaylistModeStash | null; existed?: boolean }
 
+/**
+ * The live draft object, module-level so an async completion belonging to a
+ * since-unmounted instance (tab switch remounts this view) re-reads the
+ * CURRENT draft identity instead of its own frozen per-instance ref: a
+ * completion must never close a newer draft opened by the remounted instance
+ * just because the dead instance's frozen ref still matched its start object.
+ * Every instance writes it on render; only one PlaylistsView is ever mounted.
+ */
+const livePlaylistsDraftRef: { current: Playlist | null } = { current: null };
+
 export const PlaylistsView: React.FC<{
   /** Draft lifted into App, so leaving this tab does not discard a dirty draft. */
   draftState?: PlaylistsDraftState | null;
@@ -175,10 +199,15 @@ export const PlaylistsView: React.FC<{
   // only for the former — a new playlist legitimately has no store copy yet.
   const [draftExisted, setDraftExisted] = useState<boolean>(() => draftState?.existed ?? (draftState?.original ? useAppStore.getState().playlists.some((p) => p.playlistId === draftState.original?.playlistId) : false));
   const [savingDraft, setSavingDraft] = useState(false);
+  // An import in flight: the trigger stays disabled and re-entry is refused,
+  // so a second file picked mid-import cannot interleave its writes.
+  const [importingPlaylists, setImportingPlaylists] = useState(false);
+  const importingPlaylistsRef = useRef(false);
   // Latest-value mirrors for async completions (save/import/remove) that must not
   // act on the draft captured when they started.
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  livePlaylistsDraftRef.current = draft;
   const draftExistedRef = useRef(draftExisted);
   draftExistedRef.current = draftExisted;
   React.useEffect(() => {
@@ -273,7 +302,10 @@ export const PlaylistsView: React.FC<{
       const saved = await savePlaylist(draft);
       // Only close the draft this save started from: a newer draft opened (or
       // adopted) during the flight must not be discarded by this completion.
-      if (draftRef.current === draftAtStart) closeDraft();
+      // Read the live (App-lifted, module-level) identity, not this instance's
+      // ref: after a tab-switch remount this instance may be the dead one
+      // whose frozen ref still matches, while the live draft is a newer one.
+      if (livePlaylistsDraftRef.current === draftAtStart) closeDraft();
       toast.success(`Saved playlist “${saved.name}”. Set it from Library.`);
     } catch (err) {
       toast.error(err);
@@ -389,7 +421,10 @@ export const PlaylistsView: React.FC<{
 
   const importPlaylists = async (fileList: FileList | null) => {
     const file = fileList?.[0];
-    if (!file) return;
+    if (!file || importingPlaylistsRef.current) return;
+    importingPlaylistsRef.current = true;
+    setImportingPlaylists(true);
+    try {
     if (file.size > MAX_PLAYLIST_IMPORT_BYTES) {
       toast.error(new Error(`That file is too large (limit ${Math.round(MAX_PLAYLIST_IMPORT_BYTES / (1024 * 1024))} MB).`), 'Could not load the playlist file');
       if (fileRef.current) fileRef.current.value = '';
@@ -449,7 +484,9 @@ export const PlaylistsView: React.FC<{
       // leaves the store copy untouched, so the draft must stay open. And only when
       // the current draft is still the one open at import start: a newer draft
       // opened during the import must not be discarded by this completion.
-      if (draftIdAtImport && savedPlaylistIds.has(draftIdAtImport) && draftRef.current === draftAtImport) closeDraft();
+      // Live identity (module-level, App-lifted), not this possibly-dead
+      // instance's frozen ref — see livePlaylistsDraftRef.
+      if (draftIdAtImport && savedPlaylistIds.has(draftIdAtImport) && livePlaylistsDraftRef.current === draftAtImport) closeDraft();
       if (restoredPresets > 0 || partialPresets > 0 || rollbackFailedPresets > 0) await refreshAll().catch(() => {});
       const problems: string[] = [];
       if (parsed.droppedPlaylists) problems.push(`${plural(parsed.droppedPlaylists, 'invalid playlist')} skipped`);
@@ -470,6 +507,11 @@ export const PlaylistsView: React.FC<{
     } finally {
       if (fileRef.current) fileRef.current.value = '';
     }
+    } finally {
+      importingPlaylistsRef.current = false;
+      setImportingPlaylists(false);
+      if (fileRef.current) fileRef.current.value = '';
+    }
   };
 
   const intervalLabel = (seconds: number) =>
@@ -485,14 +527,15 @@ export const PlaylistsView: React.FC<{
             <button type="button" className="button" onClick={() => void exportPlaylists()}>
               <Download size={14} /> Save playlists to a file
             </button>
-            <button type="button" className="button" onClick={() => fileRef.current?.click()}>
-              <Upload size={14} /> Load playlists from a file
+            <button type="button" className="button" disabled={importingPlaylists} aria-busy={importingPlaylists} onClick={() => fileRef.current?.click()}>
+              <Upload size={14} /> {importingPlaylists ? 'Loading…' : 'Load playlists from a file'}
             </button>
             <input
               ref={fileRef}
               type="file"
               accept="application/json,.json"
               aria-label="Import playlist file"
+              disabled={importingPlaylists}
               style={{ display: 'none' }}
               onChange={(e) => void importPlaylists(e.target.files)}
             />
@@ -518,7 +561,7 @@ export const PlaylistsView: React.FC<{
               <button type="button" className="button" aria-label={`Edit ${p.name}`} onClick={() => void editPlaylist(p)}>
                 <Pencil size={13} /> Edit
               </button>
-              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} onClick={() => void removePlaylist(p)}>
+              <button type="button" className="button button-quiet" aria-label={`Delete ${p.name}`} disabled={savingDraft} onClick={() => void removePlaylist(p)}>
                 <Trash2 size={13} /> Delete
               </button>
             </div>
@@ -560,7 +603,7 @@ export const PlaylistsView: React.FC<{
             >
               <Save size={14} /> {savingDraft ? 'Saving…' : 'Save playlist'}
             </button>
-            <button type="button" className="button" onClick={() => void cancelDraft()}>
+            <button type="button" className="button" disabled={savingDraft} onClick={() => void cancelDraft()}>
               Cancel
             </button>
           </div>

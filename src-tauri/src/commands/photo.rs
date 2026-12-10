@@ -21,7 +21,7 @@ use reqwest::Client;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use truongpaper_core::AppSettings;
@@ -30,6 +30,34 @@ use truongpaper_renderer::{RgbaImageData, MAX_PHOTO_TEXTURE_DIMENSION};
 
 /// How many queued photos `photo_rotate_next` tries per monitor when decoding fails.
 const MAX_DECODE_ATTEMPTS: usize = 3;
+
+/// Photo applies currently in flight (refill/decode/show), process-wide. The host
+/// exposes no in-flight apply count and photo applies bump no epoch while awaiting a
+/// decode, so the updater drain (`wait_for_host_quiesce`) consults this counter
+/// alongside the host epoch: a quiet epoch with photo applies still in flight is not
+/// quiescence. Held via [`PhotoApplyGuard`] for the whole apply span.
+static PHOTO_APPLIES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of photo applies in flight right now (see [`PHOTO_APPLIES_IN_FLIGHT`]).
+pub(crate) fn photo_applies_in_flight() -> usize {
+    PHOTO_APPLIES_IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// RAII registration of one in-flight photo apply; drops decrement the counter.
+pub(crate) struct PhotoApplyGuard;
+
+impl PhotoApplyGuard {
+    pub(crate) fn new() -> Self {
+        PHOTO_APPLIES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for PhotoApplyGuard {
+    fn drop(&mut self) {
+        PHOTO_APPLIES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 /// Photos kept on disk per filter and display orientation before the daily download budget
 /// applies (a new install or a new album is not stuck on one photo for a day).
 const MIN_CACHED_PHOTOS: usize = 3;
@@ -158,10 +186,21 @@ impl PhotoServiceState {
         item: &PhotoItem,
         decoded: Option<Arc<RgbaImageData>>,
     ) -> Result<(), String> {
+        // Updater install window: gate here (the spawn point) as well as at the
+        // commands' entries, register as an in-flight photo apply for the drain, and
+        // bump the host epoch so the drain observes this apply. Re-checked below
+        // immediately before `set_photo` (the shutdown can begin during the decode
+        // that preceded this call, or during `set_photo_host_source`).
+        crate::commands::updater::ensure_not_updater_shutdown()?;
+        let _photo_guard = PhotoApplyGuard::new();
+        if let Some(state) = app.try_state::<AppState>() {
+            state.host.wake();
+        }
         let source = if let Some(state) = app.try_state::<AppState>() {
             let source = set_photo_host_source(&state, monitor_id)?;
             set_host_caption(app, &state, item);
             let path = PathBuf::from(&item.file_path);
+            crate::commands::updater::ensure_not_updater_shutdown()?;
             crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
             state.host.set_photo(monitor_id, path, decoded);
             source
@@ -516,17 +555,19 @@ fn photo_assigned_elsewhere(
 /// The runtime a photo install on `monitor_id` replaced, read from the entry the install
 /// actually lands on (the routed span source in span mode, not necessarily the target's
 /// own entry — restoring the target entry's stale runtime onto the source would clobber
-/// the source's previous photo with the wrong one).
+/// the source's previous photo with the wrong one). Deliberately *no* fallback to the
+/// target entry when the routed span source has no entry yet: the install will create
+/// that entry, so its previous runtime is `None`, and capturing the target's (e.g.
+/// Web/App) runtime would make `unshow_photo` restore that runtime onto the target
+/// while the shown photo stays installed on the span source. The target's own runtime
+/// is untouched by a routed install, so `None` (clear the source entry) is correct.
 fn routed_previous_runtime(
     app: &AppHandle,
     monitor_id: &str,
 ) -> Option<crate::host::MonitorRuntime> {
     let state = app.try_state::<AppState>()?;
     let routed = state.host.route_apply(monitor_id, true);
-    state
-        .host
-        .monitor(&routed)
-        .or_else(|| state.host.monitor(monitor_id))
+    state.host.monitor(&routed)
 }
 
 /// Undoes a photo just installed by `show_prepared` when the post-show recheck found it
@@ -608,13 +649,22 @@ fn unshow_photo(
             prev.source.clone()
         }
         None => {
+            // Restore the host source fields too: `show_prepared` installed the
+            // *current* DB source on the (routed) entry (e.g. PhotoApi committed
+            // just for this show), and leaving them in place would strand the
+            // monitor classified under that source after the DB source is rolled
+            // back to the previous one. `set_photo_host_source` re-reads the DB
+            // source (callers roll the DB back before unshowing) and re-installs
+            // it on the routed entry with the photo defaults.
+            let restored =
+                set_photo_host_source(&state, monitor_id).unwrap_or(WallpaperSource::PhotoApi);
             host.set_runtime(
                 monitor_id,
                 crate::host::ActiveRuntime::Photo { path: None },
                 crate::models::UniversalAdjustments::default(),
                 false,
             );
-            WallpaperSource::PhotoApi
+            restored
         }
     };
     crate::accent::refresh(app);
@@ -766,7 +816,7 @@ pub(crate) fn drop_cached_photos_without_camera_settings(
                 removal_failed = true;
                 let conn = db.lock();
                 let _ = conn.execute(
-                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1",
+                    "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                     rusqlite::params![id],
                 );
                 tracing::warn!(
@@ -977,8 +1027,18 @@ async fn rotate_photo_targets(
     };
     let mut last_applied_item: Option<PhotoItem> = None;
     let mut refill_needed = false;
+    // First post-show recording failure, collected instead of aborting the rotation
+    // (see the `post_show` error arm below): reported only when nothing applied.
+    let mut first_recording_error: Option<String> = None;
 
     for (mid, is_portrait) in &target_monitors {
+        // Register this monitor's whole refill/decode/show span as an in-flight photo
+        // apply and bump the host epoch, so the updater drain observes the apply even
+        // while it awaits a refill/decode that installs nothing yet.
+        let _photo_guard = PhotoApplyGuard::new();
+        if let Some(host) = host.as_ref() {
+            host.wake();
+        }
         base_filter.required_orientation =
             skip_mismatched.then(|| display_orientation(*is_portrait).as_str().into());
 
@@ -1104,8 +1164,11 @@ async fn rotate_photo_targets(
                             row.file_present && cached_row_matches_filter(&row, &now_filter)
                         });
                 if still_eligible {
-                    mark_photo_shown(&mut conn, &chosen.id).map_err(e)?;
+                    // Assign first, mark shown only after the assignment landed: if
+                    // assigning fails, history must not claim a photo shown that
+                    // never reached the screen (the error arm unshows it).
                     assign_photo_to_monitor(&conn, mid, &chosen.id).map_err(e)?;
+                    mark_photo_shown(&mut conn, &chosen.id).map_err(e)?;
                 }
                 Ok(still_eligible)
             })();
@@ -1113,8 +1176,11 @@ async fn rotate_photo_targets(
                 Ok(still_eligible) => still_eligible,
                 Err(err) => {
                     // Post-show DB failure: unified with the ineligible path — unshow
-                    // what was just installed and report the failure instead of
-                    // leaving the photo on screen unrecorded (or propagating past it).
+                    // what was just installed instead of leaving the photo on screen
+                    // unrecorded. Collect the failure and move on to the remaining
+                    // monitors instead of returning here: an early `return` discarded
+                    // photos already applied to earlier monitors and skipped the
+                    // status emit, refill and timer reset below.
                     tracing::warn!(
                         "photo {} shown but recording failed on {mid}: {err}; unshowing it",
                         chosen.id
@@ -1126,7 +1192,11 @@ async fn rotate_photo_targets(
                         &chosen_path,
                         state.transition_used(),
                     );
-                    return Err(err);
+                    if first_recording_error.is_none() {
+                        first_recording_error = Some(err);
+                    }
+                    displayed_ids.push(chosen.id.clone());
+                    break;
                 }
             };
             if !still_eligible {
@@ -1166,7 +1236,7 @@ async fn rotate_photo_targets(
     }
 
     state.emit_status(app);
-    if refill_needed && last_applied_item.is_some() {
+    if refill_needed {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             if let Some(state) = app.try_state::<PhotoServiceState>() {
@@ -1175,7 +1245,10 @@ async fn rotate_photo_targets(
         });
     }
 
-    last_applied_item.ok_or_else(no_other_photo_ready)
+    match last_applied_item {
+        Some(item) => Ok(item),
+        None => Err(first_recording_error.unwrap_or_else(no_other_photo_ready)),
+    }
 }
 
 fn no_other_photo_ready() -> String {
@@ -1342,6 +1415,10 @@ pub(crate) async fn trigger_refill(
     force_deck_refresh: bool,
     wait: bool,
 ) -> Result<(), String> {
+    // Updater install window: a refill (manual, retry-task or rotation-spawned) must
+    // not download photos or show them on empty displays while hosts are torn down.
+    // Gating here covers every caller, including the detached retry task.
+    crate::commands::updater::ensure_not_updater_shutdown()?;
     let _guard = if wait {
         state.refill_mutex.lock().await
     } else {
@@ -1731,12 +1808,42 @@ pub async fn photo_apply_favorite(
     let previous_db_source = crate::db::monitor_sources(&state.db.lock())?
         .remove(&monitor_id)
         .unwrap_or_default();
+    // The assignment this apply is about to replace: a non-PhotoApi previous source
+    // (e.g. a playlist showing a photo) keeps its `current_photo_id` only while the
+    // source stays put — `set_monitor_source` clears it for non-PhotoApi sources, so
+    // rolling the source back would clear it while `unshow_photo` restores that very
+    // photo on screen (evictable while displayed, invisible to status). Captured here
+    // so the rollback can put it back.
+    let previous_current_photo_id: Option<String> = {
+        use rusqlite::OptionalExtension as _;
+        let conn = state.db.lock();
+        conn.query_row(
+            "SELECT current_photo_id FROM monitor_assignments WHERE monitor_id = ?1",
+            rusqlite::params![monitor_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .flatten()
+    };
     let rollback_db_source = |state: &PhotoServiceState| {
         let conn = state.db.lock();
         if let Err(err) = crate::db::set_monitor_source(&conn, &monitor_id, &previous_db_source) {
             tracing::warn!(
                 "favorite apply on {monitor_id}: could not roll its source back to {previous_db_source:?}: {err}"
             );
+            return;
+        }
+        if let Some(previous_id) = &previous_current_photo_id {
+            if let Err(err) = conn.execute(
+                "UPDATE monitor_assignments SET current_photo_id = ?1 WHERE monitor_id = ?2",
+                rusqlite::params![previous_id, monitor_id],
+            ) {
+                tracing::warn!(
+                    "favorite apply on {monitor_id}: could not restore its previous photo assignment: {err}"
+                );
+            }
         }
     };
     {
@@ -1809,6 +1916,9 @@ pub async fn photo_apply_favorite(
                 "favorite {photo_id} showed but became unavailable or assigned elsewhere \
                  before recording; unshowing it"
             );
+            // Roll the DB back first: the no-previous unshow restores the host source
+            // from the DB, so it must already hold the previous source again.
+            rollback_db_source(&state);
             unshow_photo(
                 &app,
                 &monitor_id,
@@ -1816,13 +1926,14 @@ pub async fn photo_apply_favorite(
                 &shown_path,
                 state.transition_used(),
             );
-            rollback_db_source(&state);
             return Err("This favorite is no longer available on this display".into());
         }
         Err(err) => {
             tracing::warn!(
                 "favorite {photo_id} showed but recording failed on {monitor_id}: {err}; unshowing it"
             );
+            // DB rollback first (see the ineligible arm above).
+            rollback_db_source(&state);
             unshow_photo(
                 &app,
                 &monitor_id,
@@ -1830,7 +1941,6 @@ pub async fn photo_apply_favorite(
                 &shown_path,
                 state.transition_used(),
             );
-            rollback_db_source(&state);
             return Err(err);
         }
     }
@@ -1895,8 +2005,11 @@ pub async fn photo_blacklist_and_skip(
 
     for mid in affected_monitors {
         // Generation of the runtime at entry (captured above, before any await this
-        // call made); used to avoid clobbering a newer apply below.
-        let generation_before = generations_at_entry.get(&mid).copied();
+        // call made); used to avoid clobbering a newer apply below. Resolved on the
+        // routed entry further down: in span mode the blacklisted photo is drawn
+        // from the span source's runtime, and generations are per-entry — checking
+        // the target's own entry would pass even after a newer apply replaced the
+        // drawn runtime on the source.
         if photo_rotate_next(app.clone(), state.clone(), Some(mid.clone()))
             .await
             .is_err()
@@ -1907,8 +2020,14 @@ pub async fn photo_blacklist_and_skip(
             // meantime (newer generation) must not be clobbered to `None`.
             if let Some(app_state) = app.try_state::<AppState>() {
                 let _apply = lock_monitor_apply(&mid).await;
+                // The clear below installs via `set_runtime(&mid, Photo{None})`,
+                // which routes span-eligible runtimes to the span source: guard on
+                // that routed entry's generation (captured at entry), not the
+                // target's, which a spanned apply never bumps.
+                let routed = app_state.host.route_apply(&mid, true);
+                let generation_before = generations_at_entry.get(&routed).copied();
                 let unchanged = generation_before.is_some()
-                    && app_state.host.monitor(&mid).map(|rt| rt.generation) == generation_before;
+                    && app_state.host.monitor(&routed).map(|rt| rt.generation) == generation_before;
                 if unchanged {
                     // `Photo { path: None }`, not `None`: `empty_photo_displays` only finds
                     // Photo-API displays still waiting for a photo, so an `ActiveRuntime::None`
@@ -2026,8 +2145,12 @@ pub async fn photo_clear_cache(
             // camera-settings drop does, instead of orphaning the bytes on disk with the
             // row permanently claiming the file is gone. The next clear retries it.
             let conn = state.db.lock();
+            // Guarded on still-evicted: a refill/download that landed meanwhile has
+            // already restored `file_present = 1` for the new bytes; an unguarded
+            // restore here must not resurrect bytes this call failed to remove over
+            // a row a concurrent writer now owns.
             let _ = conn.execute(
-                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1",
+                "UPDATE photos_cache SET file_present = 1 WHERE id = ?1 AND file_present = 0",
                 rusqlite::params![id],
             );
             tracing::warn!(

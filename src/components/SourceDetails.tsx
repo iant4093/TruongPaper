@@ -135,22 +135,27 @@ export const PlaylistDetails: React.FC<{ playlist: Playlist; onClose: () => void
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
+    const savingFor = draft.playlistId;
     let succeeded = false;
     try { await savePlaylist(draft); succeeded = true; toast.success(`Saved “${draft.name}”`); }
     catch (err) { toast.error(err, 'Could not save the playlist'); }
     finally {
       savingRef.current = false;
       setSaving(false);
-      // Apply the deferred reset only on success: on failure the user's draft is
-      // kept (recreated playlist objects from a mid-flight publish must not
-      // silently discard the edits they were trying to save). Either way, only
-      // clear the pending reset when the playlist it was captured for is still
-      // the current one — clearing on a failure that settles against a
-      // different playlist would pair (and lose) the wrong identity's reset.
+      // Apply the deferred reset on success, and on failure too when the
+      // pending reset belongs to a DIFFERENT playlist than the one this save
+      // was for (the user switched playlists mid-save: the form must show
+      // that playlist, not the failed save's stale draft — clearing its
+      // reset without applying it would strand the wrong draft under it).
+      // Only a same-playlist failure keeps both the draft and the pending
+      // reset: recreated playlist objects from a mid-flight publish must not
+      // silently discard the edits they were trying (and failing) to save.
+      // The pending reset is cleared only together with applying it.
       const pendingFor = pendingResetRef.current;
-      if (pendingFor !== null && pendingFor === playlistRef.current.playlistId) {
+      if (pendingFor !== null && pendingFor === playlistRef.current.playlistId
+        && (succeeded || pendingFor !== savingFor)) {
         pendingResetRef.current = null;
-        if (succeeded) setDraft(playlistRef.current);
+        setDraft(playlistRef.current);
       }
     }
   };

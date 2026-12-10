@@ -42,13 +42,14 @@ const project: ProjectJsonSchema = {
 beforeEach(() => invokeMock.mockClear());
 afterEach(cleanup);
 
-function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project) {
+function renderInspector(values: Record<string, string | number | boolean>, usedProject: ProjectJsonSchema = project, installDir?: string) {
   const onPropertyChange = vi.fn();
   const onAdjustmentChange = vi.fn();
   const { container, unmount } = render(
     <PropertyInspector
       wallpaperId="workshop:1"
       project={usedProject}
+      installDir={installDir}
       values={values}
       adjustments={adjustments}
       onPropertyChange={onPropertyChange}
@@ -139,6 +140,8 @@ describe('<PropertyInspector />', () => {
       ['1', true], ['true', true], [1, true], [true, true],
       // Trimmed/case-folded forms normalize identically in the checkbox.
       [' True ', true], ['FALSE', false], [' 1 ', true], [' 0 ', false],
+      // Numeric spellings of 0/1 agree with the evaluator's numeric path.
+      ['1.00', true], ['01', true], ['0.0', false], ['', false], [' 1.00 ', true],
     ];
     for (const [value, checked] of cases) {
       renderInspector({ enable_rain: value });
@@ -250,6 +253,49 @@ describe('<PropertyInspector />', () => {
     await vi.waitFor(() => expect(onPropertyChange).toHaveBeenCalledWith('logo', '/Users/ian/Pictures/logo.png'));
     expect(dialogOpenMock).toHaveBeenCalledWith({ directory: false, multiple: false });
   });
+
+  it('relativizes scenetexture/directory picks inside installDir in the monitor_update_property write', async () => {
+    const texProject: ProjectJsonSchema = {
+      title: 'Neon Rain',
+      type: 'scene',
+      file: 'scene.json',
+      general: {
+        properties: {
+          tex: { type: 'scenetexture', text: 'Rain Texture', order: 0 },
+          dir: { type: 'directory', text: 'Assets Folder', order: 1 },
+          logo: { type: 'file', text: 'Logo', order: 2 },
+        },
+      },
+    };
+    dialogOpenMock.mockReset();
+    dialogOpenMock
+      .mockResolvedValueOnce('/walls/scene1/textures/rain.png')
+      .mockResolvedValueOnce('/walls/scene1/subfolder')
+      .mockResolvedValueOnce('/elsewhere/outside.png');
+    const { onPropertyChange } = renderInspector({}, texProject, '/walls/scene1');
+    // scenetexture inside the install dir: stored relative, and written through.
+    fireEvent.click(screen.getByRole('button', { name: 'Choose file for Rain Texture' }));
+    await vi.waitFor(() => expect(onPropertyChange).toHaveBeenCalledWith('tex', 'textures/rain.png'));
+    expect(dialogOpenMock).toHaveBeenCalledWith({ directory: false, multiple: false });
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'tex', propValue: 'textures/rain.png',
+    });
+    invokeMock.mockClear();
+    // directory inside the install dir: directory dialog, stored relative.
+    fireEvent.click(screen.getByRole('button', { name: 'Choose file for Assets Folder' }));
+    await vi.waitFor(() => expect(onPropertyChange).toHaveBeenCalledWith('dir', 'subfolder'));
+    expect(dialogOpenMock).toHaveBeenCalledWith({ directory: true, multiple: false });
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'dir', propValue: 'subfolder',
+    });
+    invokeMock.mockClear();
+    // Plain file picks are NOT relativized (even inside the dir), by design.
+    fireEvent.click(screen.getByRole('button', { name: 'Choose file for Logo' }));
+    await vi.waitFor(() => expect(onPropertyChange).toHaveBeenCalledWith('logo', '/elsewhere/outside.png'));
+    expect(invokeMock).toHaveBeenCalledWith('monitor_update_property', {
+      wallpaperId: 'workshop:1', propKey: 'logo', propValue: '/elsewhere/outside.png',
+    });
+  });
 });
 
 describe('evaluatePropertyCondition edge cases', () => {
@@ -297,6 +343,77 @@ describe('evaluatePropertyCondition edge cases', () => {
     ['c.value == a.value', true],
   ])('%s → %s', (cond, expected) => {
     expect(evaluatePropertyCondition(cond, v)).toBe(expected);
+  });
+
+  it('treats a runtime-null property as a falsy VALUE, not a parse failure (PARSE_FAILURE sentinel)', () => {
+    // A null-valued prop (malformed project.json / backend row) flows through
+    // as null: falsy bare, true negated, and compound conditions evaluate
+    // normally instead of failing the WHOLE condition open (true).
+    const withNull = { ...v, x: null } as unknown as Record<string, string | number | boolean>;
+    expect(evaluatePropertyCondition('x.value', withNull)).toBe(false);
+    expect(evaluatePropertyCondition('!x.value', withNull)).toBe(true);
+    expect(evaluatePropertyCondition('x.value && a.value == 1', withNull)).toBe(false);
+    expect(evaluatePropertyCondition('x.value || a.value == 2', withNull)).toBe(false);
+    expect(evaluatePropertyCondition('x.value == true', withNull)).toBe(false);
+  });
+
+  it("missing only equals missing and null only equals null (never the strings 'undefined'/'null')", () => {
+    const withNull = { ...v, x: null } as unknown as Record<string, string | number | boolean>;
+    expect(evaluatePropertyCondition("missing.value == 'undefined'", withNull)).toBe(false);
+    expect(evaluatePropertyCondition("missing.value != 'undefined'", withNull)).toBe(true);
+    expect(evaluatePropertyCondition("x.value == 'null'", withNull)).toBe(false);
+    expect(evaluatePropertyCondition("x.value != 'null'", withNull)).toBe(true);
+    // …while missing==missing and null==null still hold.
+    expect(evaluatePropertyCondition('missing.value == other_missing.value', withNull)).toBe(true);
+    expect(evaluatePropertyCondition('x.value == x.value', withNull)).toBe(true);
+    expect(evaluatePropertyCondition('missing.value == x.value', withNull)).toBe(false);
+  });
+
+  it('normalizes bool encodings in RELATIONAL comparisons on both sides', () => {
+    const vals = { t: 'True', f: 'false', one: '1', zero: '0', bt: true, bf: false, n1: 1 as string | number | boolean, n0: 0 };
+    expect(evaluatePropertyCondition('t.value > f.value', vals)).toBe(true);
+    expect(evaluatePropertyCondition("f.value < 'true'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("one.value >= 'true'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("one.value > 'true'", vals)).toBe(false);
+    expect(evaluatePropertyCondition('bt.value > bf.value', vals)).toBe(true);
+    expect(evaluatePropertyCondition('one.value >= bt.value', vals)).toBe(true);
+    expect(evaluatePropertyCondition('zero.value <= bf.value', vals)).toBe(true);
+    expect(evaluatePropertyCondition('zero.value < one.value', vals)).toBe(true);
+    expect(evaluatePropertyCondition("'1' >= 'true'", vals)).toBe(true);
+    expect(evaluatePropertyCondition("'True' > 'false'", vals)).toBe(true);
+    expect(evaluatePropertyCondition('n1.value >= true', vals)).toBe(true);
+    expect(evaluatePropertyCondition('n0.value < true', vals)).toBe(true);
+  });
+
+  it('associates chained comparisons left-to-right fed by the boolean result', () => {
+    // ((a < b) < c): the boolean outcome of the first comparison (as 1/0 via
+    // bool normalization) is the left operand of the second.
+    expect(evaluatePropertyCondition('a.value < 2 < 3', v)).toBe(true); // (1<2)=true→1 < 3
+    expect(evaluatePropertyCondition('z.value < a.value < c.value', v)).toBe(false); // (0<1)=true→1 < true(1)
+    expect(evaluatePropertyCondition('a.value == c.value == true', v)).toBe(true); // (1==true)=true == true
+    expect(evaluatePropertyCondition('a.value == 1 == true', v)).toBe(true);
+    expect(evaluatePropertyCondition('a.value > 0 > 0', v)).toBe(true); // (1>0)=true→1 > 0
+    expect(evaluatePropertyCondition('a.value > 0 > 1', v)).toBe(false); // (1>0)=true→1 > 1
+  });
+
+  it('parse bounds: pathological nesting/steps terminate quickly and fail open', () => {
+    // MAX_DEPTH=32: 200-deep parens must fail open (true) promptly, never hang
+    // or throw — the paren backtracking is exponential without the cap.
+    const deep = '('.repeat(200) + 'a.value == 1' + ')'.repeat(200);
+    const t0 = performance.now();
+    expect(evaluatePropertyCondition(deep, v)).toBe(true);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    // MAX_STEPS=4096: a 6000-term conjunction must also fail open promptly
+    // (a successful parse would evaluate false via z.value; fail-open is true).
+    const wide = Array.from({ length: 6000 }, () => 'a.value == 1').join(' && ') + ' && z.value';
+    const t1 = performance.now();
+    expect(evaluatePropertyCondition(wide, v)).toBe(true);
+    expect(performance.now() - t1).toBeLessThan(1000);
+    // Many negations likewise: depth-capped, fails open.
+    const negated = '!'.repeat(200) + 'z.value';
+    const t2 = performance.now();
+    expect(evaluatePropertyCondition(negated, v)).toBe(true);
+    expect(performance.now() - t2).toBeLessThan(1000);
   });
 });
 

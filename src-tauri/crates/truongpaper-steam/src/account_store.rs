@@ -514,13 +514,14 @@ pub fn forget_login_token_checked(account: &str) -> ForgetOutcome {
 }
 
 /// Whether one parsed store holds a login-token entry (field [`LOGIN_TOKENS`])
-/// for `account`; with `include_guard`, a readable guard-data entry (field
-/// [`GUARD_DATA`]) also counts. A token/guard entry whose key cannot be read
-/// counts as present in BOTH modes (it may be this account's; that cannot be
-/// proven otherwise — scan incompleteness, fail-closed). A READABLE field-5
-/// guard entry alone never counts as a login token: [`forget_login_token`]
-/// deliberately leaves guard data behind, so the password-sign-in verification
-/// (token-only mode) must not refuse on it.
+/// for `account`; with `include_guard`, a guard-data entry (field [`GUARD_DATA`])
+/// also counts. A TOKEN entry whose key cannot be read counts as present in BOTH
+/// modes (it may be this account's; that cannot be proven otherwise — scan
+/// incompleteness, fail-closed). An unreadable GUARD entry, however, only counts
+/// in guard-inclusive mode: in token-only mode it does not count at all (readable
+/// or not), because [`forget_login_token`] deliberately leaves guard data behind,
+/// so the password-sign-in verification must not refuse on it. Guard-inclusive
+/// mode keeps the fail-closed treatment for unreadable guard entries.
 fn store_has_login_entry(raw: &[u8], account: &str, include_guard: bool) -> bool {
     let Some(parsed) = fields(raw) else {
         return true;
@@ -530,7 +531,7 @@ fn store_has_login_entry(raw: &[u8], account: &str, include_guard: bool) -> bool
         match f.number {
             LOGIN_TOKENS => key.is_none_or(|k| k.eq_ignore_ascii_case(account)),
             GUARD_DATA => match key {
-                None => true,
+                None => include_guard,
                 Some(k) => include_guard && k.eq_ignore_ascii_case(account),
             },
             _ => false,
@@ -573,8 +574,9 @@ fn scan_has_login_entry(account: &str, include_guard: bool) -> bool {
 /// stays), a readable field-5 guard entry alone must NOT count, or every
 /// password sign-in for an account with guard data would be refused.
 /// Fail-closed cases still count: an unreadable/oversized/unparseable store,
-/// an incomplete directory scan, and any token (or guard) entry whose key
-/// cannot be read. Logout verification needs the guard-inclusive check
+/// an incomplete directory scan, and any token entry whose key cannot be read
+/// (an unreadable guard entry counts only in the guard-inclusive check below).
+/// Logout verification needs the guard-inclusive check
 /// ([`has_login_token_or_guard_data`]) because sign-out removes both fields.
 pub fn has_login_token(account: &str) -> bool {
     scan_has_login_entry(account, false)
@@ -704,6 +706,17 @@ mod tests {
         // Per-account: "other" keeps its own token, "nobody" has neither.
         assert!(store_has_login_entry(&after, "other", false));
         assert!(!store_has_login_entry(&after, "nobody", true));
+        // An UNREADABLE field-5 guard entry alone (key cannot be parsed) does not
+        // count in token-only mode, but still counts fail-closed when guard data
+        // is included; an unreadable field-4 token entry counts in both modes.
+        let mut unreadable_guard = Vec::new();
+        bytes_field(5, &[0xff], &mut unreadable_guard);
+        assert!(!store_has_login_entry(&unreadable_guard, "ian_t", false));
+        assert!(store_has_login_entry(&unreadable_guard, "ian_t", true));
+        let mut unreadable_token = Vec::new();
+        bytes_field(4, &[0xff], &mut unreadable_token);
+        assert!(store_has_login_entry(&unreadable_token, "ian_t", false));
+        assert!(store_has_login_entry(&unreadable_token, "ian_t", true));
     }
 
     #[test]

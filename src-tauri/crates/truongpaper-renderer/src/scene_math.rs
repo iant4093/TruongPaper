@@ -154,11 +154,41 @@ pub fn build_pass_matrices(
     let view_projection = mat4_mul_sane(projection, scene_view_matrix(eye_offset));
     let model = layer_model_matrix(layer);
     let mvp = mat4_mul_sane(view_projection, model);
+    // Sanitise the inverses at the source: a singular/huge layer transform
+    // inverts to inf/NaN entries, which uploaded as poisoned uniforms for
+    // every direct caller of this builder (not just the scene-graph path
+    // that re-checked finiteness afterwards). Identity is the finite fallback.
+    let finite_inverse = |m: &Mat4| {
+        let inv = m.inverse();
+        if inv.is_finite() {
+            inv
+        } else {
+            Mat4::IDENTITY
+        }
+    };
     PassMatrices {
         model_view_projection: mvp,
-        model_view_projection_inverse: mvp.inverse(),
+        model_view_projection_inverse: finite_inverse(&mvp),
         model,
-        model_inverse: model.inverse(),
+        model_inverse: finite_inverse(&model),
         view_projection,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singular_layer_inverses_are_finite_identity_at_the_source() {
+        let layer = LayerTransform {
+            scale: Vec3::ZERO,
+            ..LayerTransform::default()
+        };
+        let m = build_pass_matrices(Vec2::new(800.0, 600.0), &layer, Vec2::ZERO);
+        assert!(m.model_inverse.is_finite());
+        assert_eq!(m.model_inverse, Mat4::IDENTITY);
+        assert!(m.model_view_projection_inverse.is_finite());
+        assert_eq!(m.model_view_projection_inverse, Mat4::IDENTITY);
     }
 }

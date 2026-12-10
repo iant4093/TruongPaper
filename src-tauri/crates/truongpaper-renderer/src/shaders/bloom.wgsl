@@ -49,7 +49,15 @@ fn box4(uv: vec2<f32>) -> vec3<f32> {
 fn fs_threshold_downsample(in: VsOut) -> @location(0) vec4<f32> {
     let c = box4(in.uv);
     let l = luminance(c);
-    let knee = max(l - u.threshold, 0.0) / max(l, 0.0001);
+    var knee = max(l - u.threshold, 0.0) / max(l, 0.0001);
+    // Infinite luminance (an HDR pixel at/over the f16 max, or an overflowed
+    // sum) is maximally bright: knee 1 passes it instead of inf/inf = NaN.
+    // A NaN luminance suppresses the tap instead of poisoning the chain.
+    if (l > 3.4028235e38) {
+        knee = 1.0;
+    } else if (l != l) {
+        knee = 0.0;
+    }
     return vec4<f32>(c * knee, 1.0);
 }
 
@@ -82,5 +90,8 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_combine(in: VsOut) -> @location(0) vec4<f32> {
     let bloom = textureSample(src_tex, src_sampler, in.uv).rgb;
-    return vec4<f32>(bloom * u.strength, 1.0);
+    // Saturate to the f16 range: a huge strength (or bloom) product would
+    // otherwise store infinity into the scene target.
+    let scaled = clamp(bloom * u.strength, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    return vec4<f32>(scaled, 1.0);
 }

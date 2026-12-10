@@ -87,8 +87,19 @@ pub unsafe fn poll_desktop_cursor_win32(
         use windows::Win32::UI::WindowsAndMessaging::{
             GetParent, GetWindowLongPtrW, GWL_STYLE, WS_CHILD,
         };
+        // Walk the whole WS_CHILD ancestor chain to its root, remembering
+        // whether a desktop-class window was seen along the way. A bare
+        // `SHELLDLL_DefView`/`WorkerW` anywhere in the chain is not enough:
+        // shell-view hosts (legacy dialogs and other windows embedding a
+        // DefView) would then count as the desktop. Only a chain rooted at
+        // a desktop-owned `Progman`/`WorkerW` (by class or by the cached
+        // handles) is the desktop. Stop at the root/top-level window:
+        // `GetParent` past a top-level window returns its *owner*, and
+        // continuing into the owner chain would make owned popups of
+        // ordinary apps count as desktop-visible.
         let mut cur = hovered_hwnd;
-        let mut found = false;
+        let mut saw_desktop_class = false;
+        let mut root: Option<windows::Win32::Foundation::HWND> = None;
         for _ in 0..32 {
             if cur.0.is_null() {
                 break;
@@ -100,16 +111,12 @@ pub unsafe fn poll_desktop_cursor_win32(
                 || crate::win_desktop::window_class_is(cur, "WorkerW")
                 || crate::win_desktop::window_class_is(cur, "Progman")
             {
-                found = true;
-                break;
+                saw_desktop_class = true;
             }
-            // Stop at the root/top-level window: `GetParent` past a top-level
-            // window returns its *owner*, and continuing the walk into the owner
-            // chain would make owned popups of ordinary apps count as
-            // desktop-visible. Only genuine WS_CHILD ancestors are walked.
             // SAFETY: read-only style query on a live handle from WindowFromPoint.
             let is_child = unsafe { GetWindowLongPtrW(cur, GWL_STYLE) as u32 & WS_CHILD.0 } != 0;
             if !is_child {
+                root = Some(cur);
                 break;
             }
             match GetParent(cur) {
@@ -117,7 +124,13 @@ pub unsafe fn poll_desktop_cursor_win32(
                 _ => break,
             }
         }
-        found
+        let root_is_desktop = root.is_some_and(|r| {
+            r == desktop.progman
+                || r == desktop.worker_w
+                || crate::win_desktop::window_class_is(r, "Progman")
+                || crate::win_desktop::window_class_is(r, "WorkerW")
+        });
+        saw_desktop_class && root_is_desktop
     };
 
     Some((norm_x, norm_y, is_desktop_visible_under_cursor))

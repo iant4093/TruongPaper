@@ -56,7 +56,13 @@ export const LoadErrorCard: React.FC<{
       }
       const headings = [...document.querySelectorAll<HTMLElement>(headingSel)];
       const target = headings[Math.max(0, Math.min(indexBefore < 0 ? 0 : indexBefore, headings.length - 1))];
-      target?.focus();
+      if (target) { target.focus(); return; }
+      // The only card is gone (dismissed, or its retry succeeded): fall back
+      // to the view heading / search box instead of stranding focus on <body>.
+      const fallback = document.querySelector<HTMLElement>('h2[tabindex="-1"]')
+        ?? document.querySelector<HTMLElement>('input[aria-label="Search library"], input[aria-label="Search Workshop library"]')
+        ?? document.querySelector<HTMLElement>('main button:not(:disabled), .tray-shell button:not(:disabled)');
+      fallback?.focus();
     };
     requestAnimationFrame(check);
   };

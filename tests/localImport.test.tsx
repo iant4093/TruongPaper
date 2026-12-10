@@ -56,10 +56,14 @@ it('imports a chosen folder and selects it', async () => {
 it('opens a directory picker for folders and does nothing when cancelled', async () => {
   openMock.mockResolvedValue(null);
   render(<LocalImport />);
-  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  const trigger = screen.getByRole('button', { name: /Import from computer/ }) as HTMLButtonElement;
+  fireEvent.click(trigger);
   await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Folder with project.json' })); });
   expect(openMock).toHaveBeenCalledWith(expect.objectContaining({ directory: true }));
   expect(invokeMock).not.toHaveBeenCalled();
+  // Cancelling the dialog leaves the trigger usable (not stuck Importing…/disabled).
+  await vi.waitFor(() => expect(trigger.disabled).toBe(false));
+  expect(trigger.textContent).not.toContain('Importing');
 });
 
 it('does nothing (no error) when the dialog is cancelled, with onError handlers and through WorkshopImport', async () => {
@@ -137,6 +141,25 @@ it('reports a rejected file dialog through onError, not as a status message', as
   expect(onError).toHaveBeenCalledWith('Dialog unavailable');
   expect(status.mock.calls.map((c) => String(c[0]))).not.toContain('Dialog unavailable');
   expect(invokeMock).not.toHaveBeenCalled();
+});
+
+it('imports successfully through WorkshopImport: Copying status is filtered, Imported becomes a toast', async () => {
+  useFeedback.setState({ toasts: [] });
+  openMock.mockResolvedValue('/Users/me/clip.mp4');
+  // invokeMock resolves `item` (title 'clip') from beforeEach.
+  render(<WorkshopImport />);
+  fireEvent.click(screen.getByRole('button', { name: /Import from computer/ }));
+  await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Video file' })); });
+  expect(openMock).toHaveBeenCalledWith(expect.objectContaining({ directory: false, filters: [{ name: 'Video', extensions: ['mp4', 'webm', 'mov', 'mkv'] }] }));
+  expect(invokeMock).toHaveBeenCalledWith('library_import_local', { path: '/Users/me/clip.mp4' });
+  const toasts = useFeedback.getState().toasts;
+  // The 'Copying into your library…' status is filtered out by WorkshopImport
+  // (no toast for it); only the Imported confirmation toasts.
+  expect(toasts.some((t) => t.message.includes('Copying'))).toBe(false);
+  expect(toasts).toHaveLength(1);
+  expect(toasts[0]).toMatchObject({ tone: 'info' });
+  expect(toasts[0].message).toBe('Imported “clip”.');
+  expect(useAppStore.getState().selectedWallpaperId).toBe('local:clip-1234abcd');
 });
 
 it('surfaces import failures as an error toast through the production WorkshopImport caller', async () => {

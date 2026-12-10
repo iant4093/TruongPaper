@@ -156,6 +156,10 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
       // expire it instead of stealing focus back.
       const active = document.activeElement;
       if (active !== document.body && !focusIsSelectTile()) { clearPendingFocus(); return; }
+      // Focus lost to <body> is reclaimable only if it was lost FROM this
+      // grid: a pending jump whose focus was already abandoned (blur to
+      // <body> cleared hadFocus) must expire, not steal focus back.
+      if (active === document.body && !hadFocusInGridRef.current) { clearPendingFocus(); return; }
       clearPendingFocus(); target.focus(); return;
     }
     // The wanted tile was filtered out of the list: forget it instead of pending forever.
@@ -172,10 +176,32 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
   // tab return) must not steal focus back.
   const prevColsRef = useRef(cols);
   const prevRowHeightRef = useRef(rowHeight);
+  const prevHeightRef = useRef(effectiveHeight);
+  // A focused tile that unmounts WITHOUT a rewindow (filtered out, scrolled
+  // away by pointer/wheel, star/Apply replacing content) must not leave a
+  // stale focusKey behind: a later rewindow's body fallback cannot tell that
+  // unmount from a rewindow unmount and would steal focus back to it. Clear
+  // the key (and any pending jump to it) on non-rewindow unmounts; a
+  // rewindow commit (cols/rowHeight/window-height change) keeps it for the
+  // recovery effect below. Runs before that effect, which owns prev* updates.
+  const prevVisibleKeysRef = useRef<ReadonlySet<string>>(new Set());
   useEffect(() => {
-    const rewindowed = prevColsRef.current !== cols || prevRowHeightRef.current !== rowHeight;
+    const rewindowed = prevColsRef.current !== cols || prevRowHeightRef.current !== rowHeight
+      || prevHeightRef.current !== effectiveHeight;
+    const nowKeys = new Set(visible.map((item) => getKey(item)));
+    if (focusKey && prevVisibleKeysRef.current.has(focusKey) && !nowKeys.has(focusKey) && !rewindowed) {
+      if (pendingFocus.current === focusKey) pendingFocus.current = null;
+      setFocusKey(null);
+    }
+    prevVisibleKeysRef.current = nowKeys;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, focusKey, cols, rowHeight, effectiveHeight]);
+  useEffect(() => {
+    const rewindowed = prevColsRef.current !== cols || prevRowHeightRef.current !== rowHeight
+      || prevHeightRef.current !== effectiveHeight;
     prevColsRef.current = cols;
     prevRowHeightRef.current = rowHeight;
+    prevHeightRef.current = effectiveHeight;
     if (!rewindowed || !focusKey || !hadFocusInGridRef.current) return;
     const activeEl = document.activeElement;
     // focusKey ownership counts only while focus is on a select tile (or lost
@@ -202,7 +228,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
     }
     setFocusTick((t) => t + 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cols, rowHeight, focusKey]);
+  }, [cols, rowHeight, effectiveHeight, focusKey]);
 
   const move = (to: number) => {
     const index = Math.min(lastIndex, Math.max(0, to));
@@ -275,6 +301,7 @@ export function VirtualGrid<T>({ items, getKey, renderItem, label, minColumn = 2
           if (ref.current && !ref.current.contains(next)) hadFocusInGridRef.current = false;
         } else if (document.activeElement === document.body) {
           hadFocusInGridRef.current = false;
+          clearPendingFocus();
         }
       }}>
       {visible.map((item, i) => (

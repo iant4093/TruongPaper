@@ -163,7 +163,21 @@ impl ParticleSystemInstance {
             let cap = (spec.maxcount.max(1) as usize).min(MAX_GROUP_INSTANCES);
             match spec.kind {
                 ParticleChildKind::Static => {
-                    if g.instances.is_empty() {
+                    // Orphan/expired parent chain first: when this system was
+                    // orphaned (its followed particle died) or its emission
+                    // window ended, a static child kept emitting (and
+                    // respawning its own static grandchildren) forever,
+                    // because nothing ever cleared it. Propagate the stop
+                    // down the chain — and check before creating anything:
+                    // creating (and prewarming) a child here first meant an
+                    // already-orphaned parent still spawned a fresh child
+                    // every time its instance list was empty.
+                    if !self.emitting {
+                        for ci in &mut g.instances {
+                            ci.orphan = true;
+                            ci.inst.emitting = false;
+                        }
+                    } else if g.instances.is_empty() {
                         if let Some(slot) = BudgetSlot::acquire(&self.budget) {
                             let inst =
                                 self.make_child(&spec, &file, self.anchor + spec.origin, false);
@@ -179,17 +193,6 @@ impl ParticleSystemInstance {
                         let prev = first.inst.anchor;
                         first.inst.anchor =
                             finite_or_per_component(self.anchor + spec.origin, prev);
-                    }
-                    // Orphan/expired parent chain: when this system was orphaned
-                    // (its followed particle died) or its emission window ended,
-                    // a static child kept emitting (and respawning its own static
-                    // grandchildren) forever, because nothing ever cleared it.
-                    // Propagate the stop down the chain.
-                    if !self.emitting {
-                        for ci in &mut g.instances {
-                            ci.orphan = true;
-                            ci.inst.emitting = false;
-                        }
                     }
                 }
                 ParticleChildKind::EventFollow => {
@@ -262,9 +265,24 @@ impl ParticleSystemInstance {
                 }
             }
             let overrides = self.overrides;
+            // Prewarm-driven stepping (this system is in its own prewarm loop,
+            // or an ancestor's prewarm is stepping this system) charges every
+            // child step to the shared prewarm budget. Without the charge, an
+            // ancestor's ~200 prewarm steps each stepped the whole subtree
+            // for free on top of every child's own prewarm claim.
+            let prewarm_context = self.prewarming || self.prewarm_driven;
             for ci in &mut g.instances {
                 ci.inst.overrides = overrides;
-                ci.inst.step(dt, cursor);
+                if prewarm_context {
+                    if !ci.inst.try_charge_prewarm_step() {
+                        continue;
+                    }
+                    ci.inst.prewarm_driven = true;
+                    ci.inst.step(dt, cursor);
+                    ci.inst.prewarm_driven = false;
+                } else {
+                    ci.inst.step(dt, cursor);
+                }
             }
             g.instances
                 .retain(|ci| !((ci.orphan || !ci.inst.emitting) && ci.inst.is_drained()));

@@ -12,7 +12,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 import { GpuPicker } from '../src/components/views/SettingsView';
 import { Dropdown } from '../src/components/Dropdown';
 
-afterEach(() => { cleanup(); invokeMock.mockReset(); });
+afterEach(() => { cleanup(); invokeMock.mockReset(); vi.useRealTimers(); });
 
 const twoGpus = [
   { name: 'AMD Radeon(TM) Graphics', kind: 'integrated', inUse: false, recommended: false },
@@ -37,6 +37,15 @@ describe('GpuPicker', () => {
       'AMD Radeon(TM) Graphics (integrated)',
       'NVIDIA GeForce RTX 4080 (dedicated, recommended)',
     ]);
+    // Mouse-open highlights the SELECTED option (auto → NVIDIA, index 1):
+    // it carries is-highlighted and is the combobox's active descendant,
+    // with aria-expanded reporting the open listbox.
+    const combo = screen.getByRole('combobox', { name: 'Graphics card' });
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
+    const options = screen.getAllByRole('option');
+    expect(options[1].className).toContain('is-highlighted');
+    expect(options[0].className).not.toContain('is-highlighted');
+    expect(combo.getAttribute('aria-activedescendant')).toBe(options[1].id);
     await act(async () => { fireEvent.click(screen.getByRole('option', { name: 'AMD Radeon(TM) Graphics (integrated)' })); });
     expect(onChange).toHaveBeenCalledWith('adapter:AMD Radeon(TM) Graphics');
   });
@@ -146,6 +155,36 @@ describe('GpuPicker', () => {
     expect(onChange).toHaveBeenCalledWith('alpine');
   });
 
+  it('type-ahead window expiry: a repeat letter after 650ms starts a fresh search instead of cycling', async () => {
+    vi.useFakeTimers();
+    try {
+      const onChange = vi.fn();
+      const options: Array<readonly [string, string]> = [['alpha', 'Alpha'], ['alpine', 'Alpine'], ['beta', 'Beta']];
+      await act(async () => { render(<Dropdown label="Test" value="beta" options={options} onChange={onChange} />); });
+      const combo = screen.getByRole('combobox', { name: 'Test' });
+      combo.focus();
+      const highlighted = () => screen.getAllByRole('option').findIndex((o) => o.className.includes('is-highlighted'));
+      // First 'a' opens at the first A option…
+      await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+      expect(highlighted()).toBe(0);
+      // …an immediate repeat cycles to the next A option…
+      await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+      expect(highlighted()).toBe(1);
+      // …but after the 650ms window expires, the same letter starts a FRESH
+      // search from the first match (index 0) instead of cycling on to wrap.
+      await act(async () => { await vi.advanceTimersByTimeAsync(651); });
+      await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+      expect(highlighted()).toBe(0);
+      // And cycling still works inside the new window.
+      await act(async () => { fireEvent.keyDown(combo, { key: 'a' }); });
+      expect(highlighted()).toBe(1);
+      await act(async () => { fireEvent.keyDown(combo, { key: 'Enter' }); });
+      expect(onChange).toHaveBeenCalledWith('alpine');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('passes disabled through while saving: trigger inert and no change emitted', async () => {
     invokeMock.mockResolvedValue(twoGpus);
     const onChange = vi.fn();
@@ -184,6 +223,7 @@ describe('GpuPicker', () => {
     combo.focus();
     await act(async () => { fireEvent.keyDown(combo, { key: 'ArrowDown' }); });
     expect(screen.getByRole('listbox', { name: 'Test' })).toBeTruthy();
+    expect(combo.getAttribute('aria-expanded')).toBe('true');
     await act(async () => { rerender(<Dropdown label="Test" value="a" options={three} onChange={onChange} disabled />); });
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(combo.getAttribute('aria-expanded')).toBe('false');

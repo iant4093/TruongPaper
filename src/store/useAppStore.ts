@@ -410,6 +410,17 @@ export const useAppStore = create<AppState>((set, get) => {
   /** Latest `refreshLive` start seq and the still-in-flight one's seq (0 = none), so a
    *  mid-flight refresh invalidated by an event bump can be recognised at load landing. */
   let refreshLiveInFlightSeq = 0;
+  /** Seq of the newest `refreshLive` dropped as invalidated, recorded when it settles
+   *  (independent of the in-flight slot its settle clears), and the newest seq that
+   *  actually landed. Together they let a load landing relaunch a refresh invalidated
+   *  during its flight even when that refresh already settled dropped. */
+  let invalidatedRefreshLiveSeq = 0;
+  let landedRefreshLiveSeq = 0;
+  /** `settings://changed` arrivals while a write is in flight are queued (latest payload
+   *  + arrival seq) instead of dropped, so the write can re-read after it settles. */
+  let settingsChangedSeq = 0;
+  let queuedSettingsChangedSeq = 0;
+  let queuedSettingsPayload: AppSettings | null = null;
   /** Bumped when local playlists/albums/presets change through their actions. */
   let playlistsSeq = 0;
   let albumsSeq = 0;
@@ -756,7 +767,16 @@ export const useAppStore = create<AppState>((set, get) => {
    * it), re-run it so exactly one of them provides the post-flight data.
    */
   const relaunchInvalidatedRefreshLive = (sinceSeq: number) => {
-    if (refreshLiveInFlightSeq > sinceSeq && refreshLiveSeq !== refreshLiveInFlightSeq) {
+    const inFlightInvalidated = refreshLiveInFlightSeq > sinceSeq && refreshLiveSeq !== refreshLiveInFlightSeq;
+    // A refresh invalidated during this load may already have settled dropped (its
+    // settle cleared the in-flight slot) before the load lands: the recorded seq
+    // still makes that recognisable, unless a newer refresh already landed or a
+    // current (`refreshLiveSeq`-matching) refresh is still in flight to land it.
+    const settledInvalidated = invalidatedRefreshLiveSeq > sinceSeq
+      && invalidatedRefreshLiveSeq > landedRefreshLiveSeq
+      && !(refreshLiveInFlightSeq !== 0 && refreshLiveSeq === refreshLiveInFlightSeq);
+    if (inFlightInvalidated || settledInvalidated) {
+      invalidatedRefreshLiveSeq = 0;
       void get().refreshLive().catch(() => {});
     }
   };
@@ -1050,6 +1070,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ]);
         // A newer refresh, a full load, or a live event superseded this snapshot meanwhile.
         if (seq !== refreshLiveSeq) return;
+        landedRefreshLiveSeq = Math.max(landedRefreshLiveSeq, seq);
         photoStatusSeq += 1;
         liveMonitorsLandedSeq += 1;
         livePhotoLandedSeq += 1;
@@ -1065,6 +1086,10 @@ export const useAppStore = create<AppState>((set, get) => {
             : monitors[0]?.monitorId ?? null,
         }));
       } finally {
+        // Record an invalidated settle independently of the in-flight slot: a load
+        // still in flight must relaunch this refresh after it lands even though the
+        // slot is gone by then. A throw with a moved seq is likewise a dropped refresh.
+        if (seq !== refreshLiveSeq) invalidatedRefreshLiveSeq = Math.max(invalidatedRefreshLiveSeq, seq);
         if (refreshLiveInFlightSeq === seq) refreshLiveInFlightSeq = 0;
       }
     },
@@ -1185,7 +1210,14 @@ export const useAppStore = create<AppState>((set, get) => {
           });
         }),
         listen<AppSettings>('settings://changed', ({ payload }) => {
-          if (settingsInFlight > 0) return; // the write's own refresh publishes the final state
+          const arrivalSeq = ++settingsChangedSeq;
+          if (settingsInFlight > 0) {
+            // Don't flicker the optimistic value mid-write, but don't drop the change
+            // either: queue the latest one so the settling write re-reads after publish.
+            queuedSettingsChangedSeq = arrivalSeq;
+            queuedSettingsPayload = payload;
+            return;
+          }
           updateDisplay(() => { settingsLandedSeq += 1; set({ settings: payload }); });
         }),
         listen<PlaybackPauseChanged>('playback://pause-changed', ({ payload }) => {
@@ -1219,9 +1251,23 @@ export const useAppStore = create<AppState>((set, get) => {
             // Pending-aware merge (not a wholesale replace): a debounced edit for the
             // downloaded wallpaper that is still in flight must keep its local value.
             const pendingWrites = capturePendingWrites(get().wallpapers);
+            const startWallpapersLandedSeq = liveWallpapersLandedSeq;
             void invoke<WallpaperItem[]>('library_list_wallpapers').then((listed) => {
+              // Landed-epoch guard like the other landings: wallpaper data that landed
+              // during this fetch (a favorite mark, a delete scrub, a changed event)
+              // is fresher than this snapshot, so the wholesale merge must not land.
+              // Only the just-downloaded item is still added when it is missing locally;
+              // everything already shown keeps its fresher local state.
+              const stale = liveWallpapersLandedSeq !== startWallpapersLandedSeq;
               liveWallpapersLandedSeq += 1;
               set((state) => {
+                if (stale) {
+                  const downloaded = listed.find((w) => w.workshopId === prog.workshopId)
+                    ?? listed.find((w) => w.wallpaperId === `workshop:${prog.workshopId}`);
+                  return downloaded && !state.wallpapers.some((w) => w.wallpaperId === downloaded.wallpaperId)
+                    ? { wallpapers: upsertWallpaper(state.wallpapers, downloaded) }
+                    : state;
+                }
                 const mergedListed = mergeListedWallpapers(state.wallpapers, listed, pendingWrites);
                 const listedIds = new Set(listed.map((w) => w.wallpaperId));
                 const localOnly = state.wallpapers.filter((w) => !listedIds.has(w.wallpaperId));
@@ -1473,6 +1519,17 @@ export const useAppStore = create<AppState>((set, get) => {
       mark(favorite);
       try {
         await invoke('library_set_favorite', { wallpaperId, favorite });
+        // Re-mark the landed epoch on backend success too: a loadAll that started
+        // after the optimistic mark (capturing its epoch) but read the list before
+        // this commit landed would otherwise see no epoch change and overwrite the
+        // favorite with its pre-commit snapshot. Pending-aware: only re-apply the
+        // value when no newer toggle has superseded it locally (the epoch bump
+        // itself always lands, so the snapshot is still recognised as stale).
+        if (get().wallpapers.find((w) => w.wallpaperId === wallpaperId)?.isFavorite === favorite) {
+          mark(favorite);
+        } else {
+          liveWallpapersLandedSeq += 1;
+        }
       } catch (error) {
         mark(before);
         throw error;
@@ -1597,8 +1654,22 @@ export const useAppStore = create<AppState>((set, get) => {
       // tokens or clear its prompts afterwards (the backend gate serializes the actual
       // account save either way).
       const attemptAtStart = steamLoginRun;
+      const accountAtStart = get().steamAccount;
+      const landedAtStart = steamAccountLandedSeq;
       await invoke('steam_logout');
-      if (steamLoginRun !== attemptAtStart) return;
+      if (steamLoginRun !== attemptAtStart) {
+        // A superseding sign-in owns the attempt/UI state, but if it produced no
+        // account (still running, cancelled or failed — no account landing since
+        // sign-out started, and the shown account is still the pre-logout one) the
+        // backend signed-out state must still land instead of leaving the old
+        // account displayed. A landed superseding login (epoch moved, account
+        // changed) is left untouched.
+        if (get().steamAccount === accountAtStart && steamAccountLandedSeq === landedAtStart) {
+          steamAccountLandedSeq += 1;
+          set({ steamAccount: null });
+        }
+        return;
+      }
       // End any sign-in surface too: bump both tokens so late QR/2FA events from the
       // old attempt stay dropped, and clear both prompts.
       steamLoginRun += 1;
@@ -1783,6 +1854,12 @@ export const useAppStore = create<AppState>((set, get) => {
       wallpaperWrites.flush(`prop:${wallpaperId}:`);
       wallpaperWrites.flush(adjustmentWriteKey(wallpaperId));
       await drainWallpaperWrites(wallpaperId);
+      // Recheck point for writes scheduled after the drain: the preset invoke and
+      // landing below are async, so a slider write can be scheduled (optimistically
+      // shown, not yet sent) while they are in flight. Fields written since this
+      // generation must keep their local value instead of the preset's snapshot.
+      const scheduleAfterDrain = wallpaperWrites.scheduleGeneration();
+      const pendingAtDrain = capturePendingWrites(get().wallpapers);
       await invoke('wallpaper_apply_preset', { wallpaperId, presetId });
       const preset = get().presetsByWallpaper[wallpaperId]?.find((p) => p.presetId === presetId);
       // Landed-data epoch (both branches): a loadAll snapshot read before this preset
@@ -1790,16 +1867,32 @@ export const useAppStore = create<AppState>((set, get) => {
       liveWallpapersLandedSeq += 1;
       if (preset) {
         set((state) => ({
-          wallpapers: state.wallpapers.map((w) =>
-            w.wallpaperId === wallpaperId
-              ? { ...w, userProperties: { ...preset.properties }, adjustments: preset.adjustments }
-              : w
-          ),
+          wallpapers: state.wallpapers.map((w) => {
+            if (w.wallpaperId !== wallpaperId) return w;
+            const propPrefix = `prop:${wallpaperId}:`;
+            const userProperties = { ...preset.properties };
+            for (const key of wallpaperWrites.keysScheduledSince(propPrefix, scheduleAfterDrain)) {
+              const propKey = key.slice(propPrefix.length);
+              if (Object.hasOwn(w.userProperties ?? {}, propKey)) userProperties[propKey] = (w.userProperties ?? {})[propKey];
+            }
+            const adjustments = wallpaperWrites.scheduledSince(adjustmentWriteKey(wallpaperId), scheduleAfterDrain)
+              ? w.adjustments
+              : preset.adjustments;
+            return { ...w, userProperties, adjustments };
+          }),
         }));
       } else {
-        // Not in the local list: take the applied values from the backend instead.
+        // Not in the local list: take the applied values from the backend instead,
+        // pending-aware against the after-drain capture so fields written since the
+        // drain keep their local values over the listed snapshot.
         const listed = await invoke<WallpaperItem[]>('library_list_wallpapers');
-        set((state) => ({ wallpapers: replaceWallpaper(state.wallpapers, listed, wallpaperId) }));
+        set((state) => ({
+          wallpapers: replaceWallpaper(
+            state.wallpapers,
+            mergeListedWallpapers(state.wallpapers, listed, pendingAtDrain),
+            wallpaperId,
+          ),
+        }));
       }
     },
 
@@ -1818,6 +1911,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
     updateSettings: async (partial) => {
       const seq = ++settingsSeq;
+      const startChangedSeq = settingsChangedSeq;
       settingsInFlight++;
       const before = get().settings;
       // Show the change at once; the backend value replaces it when the write returns.
@@ -1846,6 +1940,31 @@ export const useAppStore = create<AppState>((set, get) => {
         throw error;
       } finally {
         settingsInFlight--;
+        // A `settings://changed` arrived while this write was in flight and was queued
+        // instead of dropped. Once the last in-flight write settles, re-read the
+        // backend and publish it (above the write's own publish) when the queued
+        // arrival is newer than this write's baseline. Skipped when a newer write
+        // or a newer changed event landed during the re-read — those publish fresher.
+        if (settingsInFlight === 0 && queuedSettingsChangedSeq > startChangedSeq) {
+          const consumedSeq = queuedSettingsChangedSeq;
+          const consumedPayload = queuedSettingsPayload;
+          const settingsSeqAtConsume = settingsSeq;
+          queuedSettingsChangedSeq = 0;
+          queuedSettingsPayload = null;
+          const stillCurrent = () => settingsSeq === settingsSeqAtConsume && settingsChangedSeq === consumedSeq;
+          try {
+            const settings = await invoke<AppSettings>('settings_get');
+            if (stillCurrent()) {
+              settingsLandedSeq += 1;
+              set({ settings });
+            }
+          } catch {
+            if (stillCurrent() && consumedPayload) {
+              settingsLandedSeq += 1;
+              set({ settings: consumedPayload });
+            }
+          }
+        }
       }
     },
 

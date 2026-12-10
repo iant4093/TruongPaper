@@ -57,10 +57,12 @@ export const PlaylistEditor: React.FC<{
   // matching change on the next render is not an external replacement.
   const pendingInternalItemsSigRef = useRef<string | null>(null);
   const prevItemsSigRef = useRef<string | null>(null);
-  const noteInternalItems = (items: PlaylistItem[]) => { pendingInternalItemsSigRef.current = itemsSignature(items); };
-  // True while the draft's single photo draw is the synthetic one switchMode
-  // forced into photos_only (it must never be captured as a real pick).
-  const syntheticForcedDrawRef = useRef(false);
+  // The signature internal edits are about to push through onChange. It
+  // includes the mode (and the photosExplicit the mode implies for seeding):
+  // an external same-items mode-only change must still count as a replacement.
+  const draftSignature = (items: PlaylistItem[], mode: Playlist['mode']) =>
+    `${mode}|${items.some((i) => i.kind === 'photo_api_draw') || mode === 'mixed'}|${itemsSignature(items)}`;
+  const noteInternalItems = (items: PlaylistItem[], mode: Playlist['mode'] = draft.mode) => { pendingInternalItemsSigRef.current = draftSignature(items, mode); };
   // A host clearing its stash to null (e.g. opening a fresh draft of the same
   // playlist) must also clear the local ref, or the stale ref resurrects old picks.
   const prevStashPropRef = useRef(stashProp);
@@ -77,9 +79,8 @@ export const PlaylistEditor: React.FC<{
       photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
       photosExplicit: draft.items.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
     };
-    syntheticForcedDrawRef.current = false;
     pendingInternalItemsSigRef.current = null;
-    prevItemsSigRef.current = itemsSignature(draft.items);
+    prevItemsSigRef.current = draftSignature(draft.items, draft.mode);
   } else {
     // Items replaced externally (same playlist + mode, e.g. the drawer host
     // re-seeding the draft from the store after a resize/refresh): the stash
@@ -88,18 +89,23 @@ export const PlaylistEditor: React.FC<{
     // so the host-null reset above never fires there — detect the base-items
     // signature change here and reseed from the new items. Internal edits are
     // exempt (they committed the stash themselves via noteInternalItems).
-    const sig = itemsSignature(draft.items);
+    const sig = draftSignature(draft.items, draft.mode);
     if (prevItemsSigRef.current !== null && sig !== prevItemsSigRef.current) {
       if (pendingInternalItemsSigRef.current === sig) {
         pendingInternalItemsSigRef.current = null;
-      } else if (!(stashProp && stashProp.playlistId === draft.playlistId)) {
-        stashRef.current = {
-          playlistId: draft.playlistId,
-          workshop: draft.items.filter((i) => i.kind === 'workshop'),
-          photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
-          photosExplicit: draft.items.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
-        };
-        syntheticForcedDrawRef.current = false;
+      } else {
+        // Any external reseed consumes the pending-internal marker: leaving
+        // it set would exempt a later, genuinely external change that happens
+        // to reproduce the stale signature.
+        pendingInternalItemsSigRef.current = null;
+        if (!(stashProp && stashProp.playlistId === draft.playlistId)) {
+          stashRef.current = {
+            playlistId: draft.playlistId,
+            workshop: draft.items.filter((i) => i.kind === 'workshop'),
+            photos: draft.items.filter((i) => i.kind === 'photo_api_draw'),
+            photosExplicit: draft.items.some((i) => i.kind === 'photo_api_draw') || draft.mode === 'mixed',
+          };
+        }
       }
       prevItemsSigRef.current = sig;
     }
@@ -107,6 +113,14 @@ export const PlaylistEditor: React.FC<{
   const stash: PlaylistModeStash = stashProp && stashProp.playlistId === draft.playlistId
     ? stashProp
     : stashRef.current;
+  // The draft's single photos_only draw is the synthetic one switchMode
+  // forced in when no real photo pick (and no explicit zero) is stashed: it
+  // must never be captured as a real pick on the way out. Derived from the
+  // stash rather than an editor-local ref, so it survives the host view
+  // unmounting (tab switch) and remounting with only draft+stash lifted.
+  const isSyntheticForcedDraw = draft.mode === 'photos_only'
+    && draft.items.length === 1 && draft.items[0].kind === 'photo_api_draw'
+    && stash.photos.length === 0 && stash.photosExplicit !== true;
   const commitStash = (workshop: PlaylistItem[], photos: PlaylistItem[], photosExplicit?: boolean) => {
     const next: PlaylistModeStash = { playlistId: draft.playlistId, workshop, photos, photosExplicit: photosExplicit ?? photos.length > 0 };
     stashRef.current = next;
@@ -130,7 +144,7 @@ export const PlaylistEditor: React.FC<{
     // A forced photos_only draw is synthetic (see below): on the way out it is
     // not a real pick, so the stash's photos/explicit flag stay authoritative
     // instead of the forced draw overwriting an explicit zero.
-    const leavingSyntheticDraw = syntheticForcedDrawRef.current && draft.mode === 'photos_only';
+    const leavingSyntheticDraw = isSyntheticForcedDraw;
     const currentPhotos = leavingSyntheticDraw
       ? []
       : draft.items.filter((i) => i.kind === 'photo_api_draw');
@@ -141,7 +155,6 @@ export const PlaylistEditor: React.FC<{
     // to be a valid non-empty playlist.
     const photosExplicit = currentPhotos.length > 0 || stash.photosExplicit === true;
     commitStash(workshop, photos, photosExplicit);
-    const forcedDraw = mode === 'photos_only' && photos.length === 0;
     const items: PlaylistItem[] = mode === 'photos_only'
       ? (photos.length > 0 ? photos : [{ kind: 'photo_api_draw' }])
       : mode === 'workshop_only'
@@ -149,12 +162,13 @@ export const PlaylistEditor: React.FC<{
         : photosExplicit && photos.length === 0
           ? workshop
           : [...(photos.length > 0 ? photos : [{ kind: 'photo_api_draw' as const }]), ...workshop];
-    // Remember whether the draw now on screen was forced in by this switch:
-    // it must not be stored into stash/currentPhotos when leaving again. The
-    // mixed-mode fallback draw above is likewise only inserted when photos
-    // were neither picked nor explicitly zero, so it never outlives the switch.
-    syntheticForcedDrawRef.current = forcedDraw;
-    noteInternalItems(items);
+    // Whether the draw now on screen was forced in by this switch is derived
+    // from the stash committed above (photos_only + empty stash + no explicit
+    // zero pick), so it need not be remembered here — deriving it survives a
+    // remount. The mixed-mode fallback draw above is likewise only inserted
+    // when photos were neither picked nor explicitly zero, so it never
+    // outlives the switch.
+    noteInternalItems(items, mode);
     onChange({ ...draft, mode, items });
   };
 
@@ -204,7 +218,6 @@ export const PlaylistEditor: React.FC<{
                 // Keep the stash current: a later mode switch must restore these picks.
                 // Even 0 is explicit: mark it so a later mixed switch keeps 0 draws.
                 commitStash(workshop.length > 0 ? workshop : stash.workshop, photos, true);
-                syntheticForcedDrawRef.current = false;
                 noteInternalItems([...photos, ...workshop]);
                 onChange({ ...draft, items: [...photos, ...workshop] });
               }} />

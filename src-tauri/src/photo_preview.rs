@@ -137,13 +137,87 @@ pub(crate) fn open_no_follow_sync(path: &Path) -> io::Result<std::fs::File> {
     {
         open_walk_no_follow(path)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
-        let file = std::fs::File::open(path)?;
-        #[cfg(windows)]
-        verify_final_path(&file, path)?;
-        Ok(file)
+        open_windows_no_follow(path)
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+/// Windows open without following the final symlink: attributes are checked
+/// first (no-follow `GetFileAttributesW` refuses reparse points and devices —
+/// a plain `File::open` of a pipe/device path can block indefinitely), then
+/// `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` so even a symlink swapped
+/// in after the check opens as the reparse point itself, and the handle's final
+/// path is verified against the caller's canonical `path`. Residual: a swap
+/// between the attributes check and `CreateFileW` to a device whose attributes
+/// were not rechecked can still block the open; the reparse flag prevents
+/// following a swapped-in symlink, which is the confinement-relevant case.
+#[cfg(windows)]
+fn open_windows_no_follow(path: &Path) -> io::Result<std::fs::File> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+    }
+    const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+    const FILE_ATTRIBUTE_DEVICE: u32 = 0x0000_0040;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path for both calls; the
+    // returned handle is owned by the `File` constructed from it.
+    let file = unsafe {
+        let attrs = GetFileAttributesW(wide.as_ptr());
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return Err(io::Error::last_os_error());
+        }
+        if attrs & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to open a reparse point or device",
+            ));
+        }
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        );
+        if handle.is_null() || handle as isize == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle)
+    };
+    verify_final_path(&file, path)?;
+    Ok(file)
 }
 
 /// Opens the canonical `path` component-by-component with `openat` (declared directly:
@@ -160,6 +234,7 @@ fn open_walk_no_follow(path: &Path) -> io::Result<std::fs::File> {
             dirfd: std::ffi::c_int,
             pathname: *const std::ffi::c_char,
             flags: std::ffi::c_int,
+            ...
         ) -> std::ffi::c_int;
     }
     const AT_FDCWD: std::ffi::c_int = -100;
@@ -229,10 +304,12 @@ fn open_walk_no_follow(path: &Path) -> io::Result<std::fs::File> {
 
 /// Windows: verifies the opened handle's final path (via `GetFinalPathNameByHandleW`,
 /// declared directly — the `windows` crate feature for it is not enabled here) names
-/// exactly the canonical `path`, so a symlink swapped in after canonicalization (which
-/// a plain `File::open` would follow) is refused instead of read through.
+/// exactly the caller-canonicalized `expected` path, so a symlink swapped in after
+/// canonicalization is refused instead of read through. The expected path is passed
+/// in by the caller (which canonicalized it); re-canonicalizing `path` here after
+/// the open would resolve whatever is at the path *now* and could bless the swap.
 #[cfg(windows)]
-fn verify_final_path(file: &std::fs::File, path: &Path) -> io::Result<()> {
+fn verify_final_path(file: &std::fs::File, expected: &Path) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
 
     extern "system" {
@@ -270,7 +347,7 @@ fn verify_final_path(file: &std::fs::File, path: &Path) -> io::Result<()> {
         buf.resize(n as usize + 1, 0);
     };
     let final_path = String::from_utf16_lossy(&buf[..len]);
-    let expected = std::fs::canonicalize(path)?.to_string_lossy().into_owned();
+    let expected = expected.to_string_lossy().into_owned();
     if normalize(&final_path) != normalize(&expected) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -278,6 +355,120 @@ fn verify_final_path(file: &std::fs::File, path: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Windows `BY_HANDLE_FILE_INFORMATION` via `GetFileInformationByHandle`:
+/// `(volume-serial ^ file-index) identity, hard-link count`. Declared directly
+/// (the `windows` crate feature for it is not enabled here); the stable
+/// `MetadataExt` surface has no file index (`windows_by_handle` is unstable),
+/// and its creation/write-time composite is spoofable by a same-size/same-mtime
+/// replacement that copies timestamps.
+#[cfg(windows)]
+fn windows_file_info(handle: *mut std::ffi::c_void) -> Option<(u64, u32)> {
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: (u32, u32),
+        ft_last_access_time: (u32, u32),
+        ft_last_write_time: (u32, u32),
+        dw_volume_serial_number: u32,
+        n_file_index_size: u32,
+        n_file_index_low: u32,
+        n_file_index_high: u32,
+        n_number_of_links: u32,
+    }
+    extern "system" {
+        fn GetFileInformationByHandle(
+            h_file: *mut std::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+    let mut info = ByHandleFileInformation {
+        dw_file_attributes: 0,
+        ft_creation_time: (0, 0),
+        ft_last_access_time: (0, 0),
+        ft_last_write_time: (0, 0),
+        dw_volume_serial_number: 0,
+        n_file_index_size: 0,
+        n_file_index_low: 0,
+        n_file_index_high: 0,
+        n_number_of_links: 0,
+    };
+    // SAFETY: `handle` is a live file handle from the caller; `info` is a valid
+    // writable buffer for the call.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let file_index = ((u64::from(info.n_file_index_high)) << 32) | u64::from(info.n_file_index_low);
+    let id =
+        file_index ^ u64::from(info.dw_volume_serial_number).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    Some((id, info.n_number_of_links))
+}
+
+/// Hard-link count of an opened Windows file (`None` where unavailable).
+#[cfg(windows)]
+fn windows_link_count(file: &std::fs::File) -> Option<u32> {
+    use std::os::windows::io::AsRawHandle;
+    windows_file_info(file.as_raw_handle() as *mut std::ffi::c_void).map(|(_, n)| n)
+}
+
+/// Per-file identity from an *open handle* (Windows: the `FILE_ID` above, which
+/// a timestamp-copying replacement cannot spoof; elsewhere [`file_inode`] of the
+/// fd's metadata).
+pub(crate) fn file_identity_for_handle(file: &std::fs::File, metadata: &std::fs::Metadata) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        if let Some((id, _)) = windows_file_info(file.as_raw_handle() as *mut std::ffi::c_void) {
+            if id != 0 {
+                return id;
+            }
+        }
+        file_inode(metadata)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        file_inode(metadata)
+    }
+}
+
+/// [`file_identity_for_handle`] for the async (tokio) twin.
+fn tokio_file_identity(file: &tokio::fs::File, metadata: &std::fs::Metadata) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        if let Some((id, _)) = windows_file_info(file.as_raw_handle() as *mut std::ffi::c_void) {
+            if id != 0 {
+                return id;
+            }
+        }
+        file_inode(metadata)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        file_inode(metadata)
+    }
+}
+
+/// `true` for a file with more than one hard link: a planted hard link inside
+/// the cache root passes the `starts_with` confinement (it *is* the path) while
+/// naming a file outside it, so multi-link sources are refused on Unix (Windows
+/// checks the handle link count on the sync generation path; the async path
+/// there has no stable link-count surface — residual).
+fn has_multiple_links(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 
 /// Stable per-file identity for the hash cache key: `(dev, ino)` on Unix, the NTFS file
@@ -342,7 +533,7 @@ async fn content_hash(
 ) -> anyhow::Result<u64> {
     let nanos = modified_nanos(modified);
     let pre = file.metadata().await?;
-    let inode = file_inode(&pre);
+    let inode = tokio_file_identity(file, &pre);
     let ctime = file_ctime_nanos(&pre);
     if let Some(&(_, _, _, _, hash)) = HASH_CACHE.lock().get(path).filter(
         |&&(cached_len, cached_nanos, cached_ctime, cached_inode, _)| {
@@ -381,7 +572,7 @@ async fn content_hash(
             && post.len() == len
             && post.modified().map_or(0, modified_nanos) == nanos
             && file_ctime_nanos(&post) == ctime
-            && file_inode(&post) == inode,
+            && tokio_file_identity(file, &post) == inode,
         "photo changed while it was being fingerprinted"
     );
     let mut cache = HASH_CACHE.lock();
@@ -394,12 +585,14 @@ async fn content_hash(
 
 /// Blocking twin of [`content_hash`] for the generation thread (no stat cache: a miss is
 /// rare, and the fingerprint comparison must cover the bytes the decoder is about to
-/// see). `expected` is the fd stat taken just before the read: the byte count must
+/// see). `expected` is the fd stat taken just before the read and `expected_id`
+/// its handle identity ([`file_identity_for_handle`]): the byte count must
 /// match its length exactly, and the fd is re-statted afterwards, so a file that grows,
 /// shrinks or is replaced under the read is refused instead of hashed halfway.
 fn content_hash_sync(
     file: &mut std::fs::File,
     expected: &std::fs::Metadata,
+    expected_id: u64,
 ) -> anyhow::Result<u64> {
     use std::io::Read;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -428,7 +621,7 @@ fn content_hash_sync(
             && post.modified().map_or(0, modified_nanos)
                 == expected.modified().map_or(0, modified_nanos)
             && file_ctime_nanos(&post) == file_ctime_nanos(expected)
-            && file_inode(&post) == file_inode(expected),
+            && file_identity_for_handle(file, &post) == expected_id,
         "photo changed while it was being fingerprinted"
     );
     Ok(hash)
@@ -448,6 +641,10 @@ async fn fingerprint_open(path: &Path) -> anyhow::Result<(String, tokio::fs::Fil
     let mut file = open_no_follow(path).await?;
     let metadata = file.metadata().await?;
     anyhow::ensure!(metadata.is_file(), "photo is not a regular file");
+    anyhow::ensure!(
+        !has_multiple_links(&metadata),
+        "photo has multiple hard links"
+    );
     anyhow::ensure!(
         metadata.len() <= truongpaper_photo_api::queue::MAX_IMAGE_BYTES as u64,
         "photo file exceeds the preview size limit"
@@ -531,10 +728,19 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
         let checked = opened.metadata()?;
         anyhow::ensure!(checked.is_file(), "photo is not a regular file");
         anyhow::ensure!(
+            !has_multiple_links(&checked),
+            "photo has multiple hard links"
+        );
+        #[cfg(windows)]
+        if let Some(links) = windows_link_count(&opened) {
+            anyhow::ensure!(links <= 1, "photo has multiple hard links");
+        }
+        anyhow::ensure!(
             checked.len() <= truongpaper_photo_api::queue::MAX_IMAGE_BYTES as u64,
             "photo file exceeds the preview size limit"
         );
-        let opened_hash = content_hash_sync(&mut opened, &checked)?;
+        let checked_id = file_identity_for_handle(&opened, &checked);
+        let opened_hash = content_hash_sync(&mut opened, &checked, checked_id)?;
         anyhow::ensure!(
             source_fingerprint(checked.len(), checked.modified()?, opened_hash)
                 == fingerprint_for_encode,
@@ -585,7 +791,8 @@ async fn load_preview(root: PathBuf, source: PathBuf) -> anyhow::Result<LoadedPr
         }
         let after = opened.metadata()?;
         anyhow::ensure!(after.is_file(), "photo is not a regular file");
-        let after_hash = content_hash_sync(&mut opened, &after)?;
+        let after_id = file_identity_for_handle(&opened, &after);
+        let after_hash = content_hash_sync(&mut opened, &after, after_id)?;
         anyhow::ensure!(
             source_fingerprint(after.len(), after.modified()?, after_hash)
                 == fingerprint_for_encode,
@@ -620,7 +827,10 @@ fn preview_hash(bytes: &[u8]) -> u64 {
 async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
     let sidecar = open_no_follow(&fingerprint_path(path)).await.ok()?;
     let sidecar_meta = sidecar.metadata().await.ok()?;
-    if !sidecar_meta.is_file() || sidecar_meta.len() > MAX_SIDECAR_BYTES {
+    if !sidecar_meta.is_file()
+        || sidecar_meta.len() > MAX_SIDECAR_BYTES
+        || has_multiple_links(&sidecar_meta)
+    {
         return None;
     }
     let mut stored = String::new();
@@ -637,7 +847,10 @@ async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
     }
     let file = open_no_follow(path).await.ok()?;
     let metadata = file.metadata().await.ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_CACHED_PREVIEW_BYTES {
+    if !metadata.is_file()
+        || metadata.len() > MAX_CACHED_PREVIEW_BYTES
+        || has_multiple_links(&metadata)
+    {
         return None;
     }
     let mut bytes = Vec::new();
@@ -653,42 +866,188 @@ async fn cached_preview(path: &Path, fingerprint: &str) -> Option<Vec<u8>> {
 /// Writes `contents` to `target` via a unique `create_new` (O_EXCL) temp sibling +
 /// rename: a pre-planted symlink at a predictable `.part` path is refused instead of
 /// followed, and a collision moves on to the next unique name (the `backup.rs` pattern).
+/// The parent directory is pinned where the platform allows it (Unix `openat`/
+/// `renameat` relative to a directory fd, so a swapped parent symlink cannot redirect
+/// the temp or the rename); elsewhere (Windows) the parent is re-canonicalized
+/// immediately before the create and again before the rename, and the created temp's
+/// final path must name the expected canonical parent before it is renamed.
 fn write_atomic_excl(target: &Path, contents: &[u8]) -> io::Result<()> {
-    use std::io::Write;
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let target_name = target
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "target has no file name"))?;
     for _attempt in 0..16 {
-        let temp = target.with_extension(format!(
-            "part{}-{}",
+        let temp_name = format!(
+            "{}.part{}-{}",
+            target_name.to_string_lossy(),
             std::process::id(),
             COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
+        );
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        };
-        let result = file
-            .write_all(contents)
-            .and_then(|()| file.sync_all())
-            .map_err(|err| err)
-            .and_then(|()| {
-                drop(file);
-                std::fs::rename(&temp, target)
-            });
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
-            return result;
+            if write_atomic_pinned(parent, target_name, &temp_name, contents)? {
+                return Ok(());
+            }
+            continue;
         }
-        return Ok(());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            match write_atomic_fallback(parent, target, &temp_name, contents) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
         "could not claim a unique preview temp file",
     ))
+}
+
+/// Unix pinned write: temp creation and rename are relative to an opened parent
+/// directory fd (`openat`/`renameat` with `O_NOFOLLOW` on the temp), so a parent
+/// swapped for a symlink after any check cannot redirect either operation.
+/// Returns `false` when the temp name was already taken.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_atomic_pinned(
+    parent: &Path,
+    target_name: &std::ffi::OsStr,
+    temp_name: &str,
+    contents: &[u8],
+) -> io::Result<bool> {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    extern "C" {
+        #[link_name = "openat"]
+        fn openat_create(
+            dirfd: std::ffi::c_int,
+            pathname: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+            ...
+        ) -> std::ffi::c_int;
+        fn renameat(
+            olddirfd: std::ffi::c_int,
+            oldpath: *const std::ffi::c_char,
+            newdirfd: std::ffi::c_int,
+            newpath: *const std::ffi::c_char,
+        ) -> std::ffi::c_int;
+        fn unlinkat(
+            dirfd: std::ffi::c_int,
+            pathname: *const std::ffi::c_char,
+            flags: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    const O_WRONLY: std::ffi::c_int = 0x1;
+    #[cfg(target_os = "macos")]
+    const O_CREAT: std::ffi::c_int = 0x0200;
+    #[cfg(target_os = "macos")]
+    const O_EXCL: std::ffi::c_int = 0x0800;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: std::ffi::c_int = 0x0100;
+    #[cfg(target_os = "macos")]
+    const O_CLOEXEC: std::ffi::c_int = 0x0100_0000;
+    #[cfg(target_os = "linux")]
+    const O_CREAT: std::ffi::c_int = 0x40;
+    #[cfg(target_os = "linux")]
+    const O_EXCL: std::ffi::c_int = 0x80;
+    #[cfg(target_os = "linux")]
+    const O_NOFOLLOW: std::ffi::c_int = 0x2_0000;
+    #[cfg(target_os = "linux")]
+    const O_CLOEXEC: std::ffi::c_int = 0x8_0000;
+
+    let dir = std::fs::File::open(parent)?;
+    let dirfd = dir.as_raw_fd();
+    let temp_c = std::ffi::CString::new(temp_name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "temp name contains NUL"))?;
+    let target_c = std::ffi::CString::new(target_name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "target name contains NUL"))?;
+    // SAFETY: plain openat/renameat on NUL-terminated names relative to the
+    // parent dir fd; the temp fd is wrapped in a `File` immediately.
+    unsafe {
+        let fd = openat_create(
+            dirfd,
+            temp_c.as_ptr(),
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o600,
+        );
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return if err.kind() == io::ErrorKind::AlreadyExists {
+                Ok(false)
+            } else {
+                Err(err)
+            };
+        }
+        let mut file = std::fs::File::from_raw_fd(fd);
+        let written = file.write_all(contents).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = written {
+            let _ = unlinkat(dirfd, temp_c.as_ptr(), 0);
+            return Err(err);
+        }
+        if renameat(dirfd, temp_c.as_ptr(), dirfd, target_c.as_ptr()) != 0 {
+            let err = io::Error::last_os_error();
+            let _ = unlinkat(dirfd, temp_c.as_ptr(), 0);
+            return Err(err);
+        }
+        Ok(true)
+    }
+}
+
+/// Non-Unix fallback: canonicalize the parent, re-verify it immediately before
+/// creating the temp (and again before the rename), and on Windows verify the
+/// created temp's final path is the expected canonical-parent temp.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn write_atomic_fallback(
+    parent: &Path,
+    target: &Path,
+    temp_name: &str,
+    contents: &[u8],
+) -> io::Result<()> {
+    use std::io::Write;
+    let expected_parent = std::fs::canonicalize(parent)?;
+    if std::fs::canonicalize(parent)? != expected_parent {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "preview parent changed while writing",
+        ));
+    }
+    let temp = expected_parent.join(temp_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = file
+        .write_all(contents)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            #[cfg(windows)]
+            verify_final_path(&file, &temp)?;
+            Ok(())
+        });
+    drop(file);
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err);
+    }
+    if std::fs::canonicalize(parent)? != expected_parent {
+        let _ = std::fs::remove_file(&temp);
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "preview parent changed while writing",
+        ));
+    }
+    std::fs::rename(&temp, target).map_err(|err| {
+        let _ = std::fs::remove_file(&temp);
+        err
+    })
 }
 
 fn save_preview(path: &Path, bytes: &[u8], fingerprint: &str) -> io::Result<()> {

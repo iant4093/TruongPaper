@@ -171,15 +171,81 @@ fn number(value: &Value) -> u64 {
     0
 }
 
+/// Canonical decimal integer string for a non-negative integer given as plain
+/// digits (`"0123"`) or a float spelling (`"123.0"`, `"1.23e3"`), computed with
+/// exact decimal string arithmetic — NEVER via `f64`, which rounds 17-digit
+/// Steam IDs (> 2^53) to a different integer. `None` when the value is not a
+/// non-negative integer (signs, fractions with a non-zero tail, huge exponents).
+fn canonical_uint_string(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.bytes().all(|b| b.is_ascii_digit()) {
+        let stripped = t.trim_start_matches('0');
+        return Some(if stripped.is_empty() {
+            "0".to_string()
+        } else {
+            stripped.to_string()
+        });
+    }
+    // Float spelling: mantissa ["." frac] [("e"|"E") [sign] exp].
+    let (mantissa, exp) = match t.find(['e', 'E']) {
+        Some(pos) => {
+            let exp: i64 = t[pos + 1..].parse().ok()?;
+            if !(-1000..=1000).contains(&exp) {
+                return None;
+            }
+            (&t[..pos], exp)
+        }
+        None => (t, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits = format!("{int_part}{frac_part}");
+    digits = digits.trim_start_matches('0').to_string();
+    if digits.is_empty() {
+        return Some("0".to_string());
+    }
+    let scale = exp - frac_part.len() as i64;
+    let result = if scale >= 0 {
+        let mut out = digits;
+        out.push_str(&"0".repeat(scale as usize));
+        out
+    } else {
+        let drop = (-scale) as usize;
+        if digits.len() <= drop || !digits[digits.len() - drop..].bytes().all(|b| b == b'0') {
+            return None;
+        }
+        digits[..digits.len() - drop].to_string()
+    };
+    // Refuse absurd magnitudes (the f64 fallback in callers keeps small spellings).
+    (result.len() <= 64)
+        .then_some(result)
+        .filter(|r| !r.is_empty())
+}
+
 /// Author-map key for a steamid/creator field: Steam sends these as strings in
 /// some payloads and bare numbers in others; both must meet at one key.
 fn author_key(value: &Value) -> String {
     if let Some(s) = value.as_str() {
         let t = s.trim();
         // Numeric-canonicalize string keys so "0123" and "123.0" meet the bare
-        // number 123 at one key (a steamid sent either way must match).
-        if let Ok(n) = t.parse::<u64>() {
-            return n.to_string();
+        // number 123 at one key (a steamid sent either way must match). The
+        // canonicalization is exact string arithmetic: going through `f64` would
+        // ROUND 17-digit steamids (> 2^53) to a neighboring integer.
+        if let Some(c) = canonical_uint_string(t) {
+            return c;
         }
         if let Ok(f) = t.parse::<f64>() {
             if f.is_finite() && f.fract() == 0.0 && f >= 0.0 && f < 18446744073709551616.0 {
@@ -296,18 +362,41 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 Some(&b) if b.is_ascii_whitespace() || b == b'/' || b == b'>'
             );
             if boundary_ok {
+                // Quote tracking with attribute-value semantics: a quote only opens
+                // a quoted value when it appears where a value is expected (after
+                // `=`); quotes inside unquoted values or names are ordinary bytes
+                // and must not hide the tag's real `>`.
                 let mut in_single = false;
                 let mut in_double = false;
+                let mut expecting_value = false;
                 let mut closed = false;
                 for &b in &lower_bytes[rel..at] {
-                    match b {
-                        b'\'' if !in_double => in_single = !in_single,
-                        b'"' if !in_single => in_double = !in_double,
-                        b'>' if !in_single && !in_double => {
-                            closed = true;
-                            break;
+                    if in_single {
+                        if b == b'\'' {
+                            in_single = false;
                         }
-                        _ => {}
+                    } else if in_double {
+                        if b == b'"' {
+                            in_double = false;
+                        }
+                    } else if b == b'>' {
+                        closed = true;
+                        break;
+                    } else if expecting_value {
+                        match b {
+                            b'\'' => {
+                                in_single = true;
+                                expecting_value = false;
+                            }
+                            b'"' => {
+                                in_double = true;
+                                expecting_value = false;
+                            }
+                            b if b.is_ascii_whitespace() => {}
+                            _ => expecting_value = false,
+                        }
+                    } else if b == b'=' {
+                        expecting_value = true;
                     }
                 }
                 if !closed {
@@ -327,6 +416,13 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
     // text is rejected — the marker is only real inside an actual `<script …>`
     // start tag. (Bounded: this runs at most once per candidate occurrence.)
     let marker_context_ok = |at: usize| -> bool {
+        // Element contents that are raw text / RCDATA (plus inert template
+        // contents): a `<script …>` spelled inside them is text, not a tag, so the
+        // scan skips to the matching end tag. `plaintext` never ends.
+        const RAW_TEXT_TAGS: [&str; 9] = [
+            "script", "style", "title", "textarea", "xmp", "template", "iframe", "noembed",
+            "noframes",
+        ];
         let mut i = 0usize;
         let mut in_comment = false;
         let mut in_tag = false;
@@ -334,7 +430,23 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         let mut tag_name = String::new();
         let mut in_single = false;
         let mut in_double = false;
-        let mut in_rawtext = false;
+        let mut expecting_value = false;
+        // Raw-text state: the end-tag prefix (`</script` …) that closes it, the tag
+        // name, script-data escape state (0 plain, 1 `<!--`-escaped, 2 double-escaped
+        // after a nested `<script` inside escaped data), and template nesting depth.
+        let mut raw_end: Vec<u8> = Vec::new();
+        let mut raw_tag = String::new();
+        let mut script_escape = 0u8;
+        let mut template_depth = 0usize;
+        let end_tag_at = |i: usize, prefix: &[u8]| -> bool {
+            // An end tag only counts with a delimiter after the name (whitespace,
+            // `/`, or `>`): `</scriptx>` is text inside the raw-text element.
+            lower_bytes[i..].starts_with(prefix)
+                && matches!(
+                    lower_bytes.get(i + prefix.len()),
+                    Some(&b) if b.is_ascii_whitespace() || b == b'/' || b == b'>'
+                )
+        };
         while i < at {
             let window = &lower_bytes[i..];
             if in_comment {
@@ -346,16 +458,64 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 continue;
             }
-            if in_rawtext {
-                if window.len() >= 8 && &window[..8] == b"</script" {
-                    in_rawtext = false;
+            if !raw_end.is_empty() {
+                if raw_tag == "plaintext" {
+                    // `<plaintext>` swallows the rest of the document as text.
+                    i += 1;
+                    continue;
+                }
+                let is_script = raw_tag == "script";
+                if is_script && script_escape == 1 && end_tag_at(i, b"<script") {
+                    // Nested `<script` inside escaped script data: entering the
+                    // double-escaped state, where the next `</script>` only drops
+                    // back to single-escaped instead of ending the element.
+                    script_escape = 2;
+                    i += 7;
+                    continue;
+                }
+                if end_tag_at(i, &raw_end) {
+                    if is_script && script_escape == 2 {
+                        script_escape = 1;
+                        i += raw_end.len();
+                        continue;
+                    }
+                    if raw_tag == "template" && template_depth > 1 {
+                        template_depth -= 1;
+                        i += raw_end.len();
+                        continue;
+                    }
+                    // Real end tag: switch to parsing it as a (closing) tag.
                     in_tag = true;
                     tag_closing = true;
-                    tag_name = "script".to_string();
-                    i += 8;
-                } else {
-                    i += 1;
+                    tag_name = raw_tag.clone();
+                    in_single = false;
+                    in_double = false;
+                    expecting_value = false;
+                    let end_len = raw_end.len();
+                    raw_end.clear();
+                    raw_tag.clear();
+                    script_escape = 0;
+                    template_depth = 0;
+                    i += end_len;
+                    continue;
                 }
+                if is_script {
+                    if script_escape == 0 && window.starts_with(b"<!--") {
+                        script_escape = 1;
+                        i += 4;
+                        continue;
+                    }
+                    if script_escape > 0 && window.starts_with(b"-->") {
+                        script_escape = 0;
+                        i += 3;
+                        continue;
+                    }
+                } else if raw_tag == "template" && end_tag_at(i, b"<template") {
+                    template_depth += 1;
+                    i += 9;
+                    continue;
+                }
+                i += 1;
                 continue;
             }
             if in_single {
@@ -373,18 +533,38 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 continue;
             }
             if in_tag {
-                match lower_bytes[i] {
-                    b'\'' => in_single = true,
-                    b'"' => in_double = true,
-                    b'>' => {
-                        in_tag = false;
-                        if tag_name == "script" && !tag_closing {
-                            in_rawtext = true;
+                // Quotes only open a quoted attribute value where a value is
+                // expected (after `=`); a quote inside an unquoted value or a name
+                // is ordinary tag text and must not toggle quote state.
+                let b = lower_bytes[i];
+                if expecting_value {
+                    match b {
+                        b'\'' => {
+                            in_single = true;
+                            expecting_value = false;
                         }
-                        tag_name.clear();
-                        tag_closing = false;
+                        b'"' => {
+                            in_double = true;
+                            expecting_value = false;
+                        }
+                        b if b.is_ascii_whitespace() => {}
+                        _ => expecting_value = false,
                     }
-                    _ => {}
+                } else if b == b'=' {
+                    expecting_value = true;
+                } else if b == b'>' {
+                    in_tag = false;
+                    if !tag_closing && RAW_TEXT_TAGS.contains(&tag_name.as_str()) {
+                        raw_end = format!("</{tag_name}").into_bytes();
+                        raw_tag = tag_name.clone();
+                        script_escape = 0;
+                        template_depth = if tag_name == "template" { 1 } else { 0 };
+                    } else if !tag_closing && tag_name == "plaintext" {
+                        raw_end = b"</plaintext".to_vec();
+                        raw_tag = tag_name.clone();
+                    }
+                    tag_name.clear();
+                    tag_closing = false;
                 }
                 i += 1;
                 continue;
@@ -408,12 +588,24 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                 }
                 tag_name = String::from_utf8_lossy(&lower_bytes[name_start..j]).into_owned();
                 in_tag = true;
+                in_single = false;
+                in_double = false;
+                expecting_value = false;
                 i = j;
                 continue;
             }
             i += 1;
         }
-        in_tag && tag_name == "script" && !tag_closing
+        // The marker must sit inside the script start tag with every quote opened
+        // before it CLOSED — except the id value's own opening quote, which the
+        // backward `id=` check in `is_marker_at` validates and which must be the
+        // byte immediately before the marker.
+        let open_quote_is_marker_value = (in_double && at > 0 && lower_bytes[at - 1] == b'"')
+            || (in_single && at > 0 && lower_bytes[at - 1] == b'\'');
+        in_tag
+            && tag_name == "script"
+            && !tag_closing
+            && ((!in_single && !in_double) || open_quote_is_marker_value)
     };
     let is_marker_at = |at: usize| -> bool {
         if !marker_context_ok(at) {
@@ -421,8 +613,9 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         }
         // End boundary: the marker must be the WHOLE id value — the MATCHING
         // closing quote (an `id="valve-ssr-data'` mismatched-quote decoy ends
-        // somebody else's string, not this value), or (unquoted)
-        // whitespace/`>`/`/` right after.
+        // somebody else's string, not this value), or (unquoted) whitespace/`>`
+        // right after. A `/` does NOT terminate an unquoted value (it is part of
+        // the value: `id=valve-ssr-data/` is a different id).
         // `valve-ssr-dataX` / `valve-ssr-data-extra` are different values.
         let end = at + "valve-ssr-data".len();
         let opening_quote = (at > 0)
@@ -431,7 +624,7 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         match (opening_quote, lower_bytes.get(end)) {
             (Some(q), Some(&b)) if b == q => {}
             (Some(_), _) => return false,
-            (None, Some(&b)) if b.is_ascii_whitespace() || b == b'>' || b == b'/' => {}
+            (None, Some(&b)) if b.is_ascii_whitespace() || b == b'>' => {}
             _ => return false,
         }
         let Some(tag_start) = find_script_tag_start(at) else {
@@ -460,59 +653,113 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
         if !(i > tag_start && lower_bytes[i - 1].is_ascii_whitespace()) {
             return false;
         }
-        // No SECOND `id=` attribute earlier in the same tag (outside quoted values):
+        // No earlier `id` attribute in the same tag (outside quoted values):
         // browsers keep the FIRST id, so `<script id="decoy" id="valve-ssr-data">`
-        // does not actually carry the marker id. A `data-id=` does not count (its
-        // name is not preceded by whitespace).
+        // does not actually carry the marker id — and neither does a BARE earlier
+        // `id` (`<script id id="valve-ssr-data">`: the first id wins with an empty
+        // value). A `data-id=` does not count (its name is not preceded by
+        // whitespace). Quote tracking follows attribute-value semantics (quotes
+        // only open after `=`), so a quote inside an unquoted earlier value cannot
+        // hide the earlier id.
         let mut seen_in_single = false;
         let mut seen_in_double = false;
+        let mut seen_expecting_value = false;
         let mut j = tag_start;
         while j < i {
             let b = lower_bytes[j];
-            match b {
-                b'\'' if !seen_in_double => seen_in_single = !seen_in_single,
-                b'"' if !seen_in_single => seen_in_double = !seen_in_double,
-                b'i' if !seen_in_single
-                    && !seen_in_double
-                    && j > tag_start
-                    && lower_bytes[j - 1].is_ascii_whitespace()
-                    && lower_bytes[j..].starts_with(b"id") =>
-                {
-                    let mut k = j + 2;
-                    while k < lower_bytes.len() && lower_bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if lower_bytes.get(k) == Some(&b'=') {
-                        return false;
-                    }
+            if seen_in_single {
+                if b == b'\'' {
+                    seen_in_single = false;
                 }
-                _ => {}
+            } else if seen_in_double {
+                if b == b'"' {
+                    seen_in_double = false;
+                }
+            } else if b == b'i'
+                && j > tag_start
+                && lower_bytes[j - 1].is_ascii_whitespace()
+                && lower_bytes[j..].starts_with(b"id")
+            {
+                // `id` as a whole attribute name: the next byte ends the name
+                // (whitespace, `=`, `/`, `>`), or the name is followed (after
+                // whitespace) by `=`. Bare `id` counts just like `id=…`.
+                let after = lower_bytes.get(j + 2).copied();
+                let name_ended = matches!(
+                    after,
+                    Some(b) if b.is_ascii_whitespace() || b == b'=' || b == b'/' || b == b'>'
+                );
+                let mut k = j + 2;
+                while k < lower_bytes.len() && lower_bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if name_ended || lower_bytes.get(k) == Some(&b'=') {
+                    return false;
+                }
+            } else if seen_expecting_value {
+                match b {
+                    b'\'' => {
+                        seen_in_single = true;
+                        seen_expecting_value = false;
+                    }
+                    b'"' => {
+                        seen_in_double = true;
+                        seen_expecting_value = false;
+                    }
+                    b if b.is_ascii_whitespace() => {}
+                    _ => seen_expecting_value = false,
+                }
+            } else if b == b'=' {
+                seen_expecting_value = true;
             }
             j += 1;
         }
         true
     };
+    // Candidate positions come from the lowercased copy (tag/attribute NAMES are
+    // case-insensitive), but the id VALUE match is case-sensitive: only the exact
+    // `valve-ssr-data` spelling in the original document is the marker.
     let marker = lower
         .match_indices("valve-ssr-data")
         .map(|(at, _)| at)
-        .find(|&at| is_marker_at(at))
+        .find(|&at| html[at..].starts_with("valve-ssr-data") && is_marker_at(at))
         .context(
             "Steam changed its Workshop page format. Try again later or import a direct link.",
         )?;
-    // Scan from the tag's `<` (not from inside the id value) so quote tracking starts even.
+    // Scan from the tag's `<` (not from inside the id value) so quote tracking starts
+    // even, with attribute-value semantics (quotes only open after `=`).
     let tag_start = find_script_tag_start(marker).unwrap_or(marker);
     let mut in_single = false;
     let mut in_double = false;
+    let mut expecting_value = false;
     let mut start = None;
-    for (i, c) in html[tag_start..].char_indices() {
-        match c {
-            '\'' if !in_double => in_single = !in_single,
-            '"' if !in_single => in_double = !in_double,
-            '>' if !in_single && !in_double => {
-                start = Some(tag_start + i + 1);
-                break;
+    for i in tag_start..lower_bytes.len() {
+        let b = lower_bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
             }
-            _ => {}
+        } else if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if b == b'>' {
+            start = Some(i + 1);
+            break;
+        } else if expecting_value {
+            match b {
+                b'\'' => {
+                    in_single = true;
+                    expecting_value = false;
+                }
+                b'"' => {
+                    in_double = true;
+                    expecting_value = false;
+                }
+                b if b.is_ascii_whitespace() => {}
+                _ => expecting_value = false,
+            }
+        } else if b == b'=' {
+            expecting_value = true;
         }
     }
     let start = start.context("Missing Workshop data")?;
@@ -569,10 +816,14 @@ fn parse_browse_page(html: &str) -> Result<WorkshopBrowsePage> {
                     .map(|f| (f as u64).to_string())
             })
             .unwrap_or_default();
-        // A string id in float spelling ("2841928371.0") normalizes via the
-        // float-int parse before the canonical digit check below.
+        // A string id in float spelling ("2841928371.0") normalizes before the
+        // canonical digit check below — via exact decimal string arithmetic, not
+        // `f64` (which rounds ids above 2^53); the float parse remains only as a
+        // fallback for spellings the decimal parser rejects.
         let raw_id = if crate::workshop_id::normalize_workshop_id(&raw_id).is_some() {
             raw_id
+        } else if let Some(c) = canonical_uint_string(&raw_id) {
+            c
         } else {
             raw_id
                 .trim()
@@ -756,6 +1007,23 @@ mod tests {
         let page = parse_browse_page(&html).unwrap();
         assert_eq!(page.items[0].preview.workshop_id, "1234567890");
         assert_eq!(page.items[0].author, "Artist");
+        // 17-digit steamids (> 2^53) canonicalize EXACTLY, never through f64.
+        assert_eq!(
+            canonical_uint_string("76561198012345678.0").as_deref(),
+            Some("76561198012345678")
+        );
+        assert_eq!(
+            author_key(&json!("076561198012345678")),
+            author_key(&json!("76561198012345678.0"))
+        );
+        // An apostrophe inside an UNQUOTED attribute value must not open a quoted
+        // string that hides the tag end or the marker.
+        let html = fixture(json!([
+            {"publishedfileid":"1234567890","consumer_appid":431960,"title":"Ocean"}
+        ]))
+        .replacen("<script", "<script data-x=don't", 1);
+        let page = parse_browse_page(&html).unwrap();
+        assert_eq!(page.items[0].preview.title, "Ocean");
     }
 
     #[test]
@@ -769,8 +1037,30 @@ mod tests {
             "<script id=\"valve-ssr-data' >{}</script>",
             "<script id=\"decoy\" id=\"valve-ssr-data\">{}</script>",
             "<script>var s = \"<script id='valve-ssr-data'>\";</script>",
+            // Id VALUE matching is case-sensitive (only names fold case).
+            "<script id=\"VALVE-SSR-DATA\">{}</script>",
+            // A `/` is part of an unquoted value, so this id is `valve-ssr-data/`.
+            "<script id=valve-ssr-data/>{}</script>",
+            // A bare earlier `id` wins (empty value) over the later marker id.
+            "<script id id=\"valve-ssr-data\">{}</script>",
+            // Script-like markup inside other raw-text/RCDATA elements is text.
+            "<style><script id=\"valve-ssr-data\">{}</script></style>",
+            "<title><script id=\"valve-ssr-data\">{}</script></title>",
+            "<textarea><script id=\"valve-ssr-data\">{}</script></textarea>",
+            "<xmp><script id=\"valve-ssr-data\">{}</script></xmp>",
+            "<template><script id=\"valve-ssr-data\">{}</script></template>",
+            // `</scriptx>` does not end script raw text (no delimiter after name):
+            // the marker script tag after it is still inside the first script's text.
+            "<script>var s = \"</scriptx><script id='valve-ssr-data'>\";</script>",
+            // Double-escaped script data: the inner `</script>` only drops back to
+            // single-escaped; the marker script tag stays inert text until `-->`.
+            "<script><!--<script></script><script id=\"valve-ssr-data\">{}</script>--></script>",
+            // A quote still open (not the id value's own) at the marker: the marker
+            // sits inside another attribute's quoted value.
+            "<script data-x=\"oops <script id='valve-ssr-data'>\"></script>",
         ] {
-            let page = parse_browse_page(&format!("{decoy}{real}")).unwrap();
+            let page = parse_browse_page(&format!("{decoy}{real}"))
+                .unwrap_or_else(|e| panic!("decoy {decoy:?} accepted as marker: {e}"));
             assert_eq!(page.items.len(), 1, "decoy: {decoy}");
             assert_eq!(page.items[0].preview.title, "Ocean");
         }

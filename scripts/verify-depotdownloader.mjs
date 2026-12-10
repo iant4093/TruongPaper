@@ -15,13 +15,20 @@
 //    code page is identical. So on macOS the packaged copy must instead
 //    (1) match the pinned source byte-for-byte outside its signature —
 //    `machoCodeHash` below hashes the whole image with the signature blob
-//    truncated at LC_CODE_SIGNATURE (entitlements excluded — see below) and the
-//    fields codesign must rewrite (the LC_CODE_SIGNATURE load command and
-//    the __LINKEDIT segment sizing) zeroed — but only after those fields
-//    are validated against the image's own segment layout (page congruence,
-//    bounds, no segment overlap, symtab/dyld-info ranges inside __LINKEDIT)
-//    and the signature blob's offset, so tampering hidden in them fails
-//    closed — and
+//    truncated at LC_CODE_SIGNATURE (the entitlements blobs inside it are
+//    bound separately — see (1b)) and the fields codesign must rewrite (the
+//    LC_CODE_SIGNATURE load command and the __LINKEDIT segment sizing)
+//    zeroed — but only after those fields are validated against the image's
+//    own segment layout (page congruence, bounds, no segment overlap,
+//    symtab/dyld-info ranges inside __LINKEDIT) and the signature blob's
+//    offset, so tampering hidden in them fails closed —
+//    (1b) carry exactly the pinned app entitlements: the packaged slot-5
+//    (XML) + slot-7 (DER) blobs, sorted by SuperBlob offset and concatenated,
+//    must hash to the per-target `packagedEntitlementsSha256` pin (present
+//    iff the pin expects them), and the packaged __LINKEDIT sizing must bind
+//    to the source's (vmaddr preserved, vmaddr-fileoff congruence preserved,
+//    filesize/vmsize growth exactly the signature-size delta, page-rounded)
+//    — and
 //    (2) pass `codesign --verify --strict`. Both the verified source and the
 //    packaged copy must satisfy machoCodeHash, and a signed image's
 //    signature must end exactly at EOF (no trailing bytes can hide there).
@@ -102,22 +109,30 @@ if (sourceDigest !== pin.exeSha256) {
 /**
  * SHA-256 of a thin 64-bit Mach-O image with everything `codesign` rewrites
  * when re-signing removed: the signature blob is truncated whole (its
- * entitlements blobs are NOT hashed — the pinned source is signed without
- * entitlements while Tauri re-signs sidecars with the app's
- * Entitlements.plist, so binding them would fail every legitimate release;
- * the SuperBlob structure is still bounds-validated below), the
+ * entitlements blobs are NOT part of this code hash — they are bound
+ * separately against the per-target packaged-entitlements pin, see
+ * `entitlementsOf`; the SuperBlob structure is bounds-validated below), the
  * LC_CODE_SIGNATURE payload and the __LINKEDIT segment_command_64 sizing
  * fields (vmaddr/vmsize/fileoff/filesize) are zeroed, and any
  * LC_DYLIB_CODE_SIGN_DRS blob is zeroed. Two images that differ only by an
  * ad-hoc re-sign therefore hash equally; any other byte change differs.
+ * Returns the layout (LINKEDIT sizing, signature range, page size,
+ * entitlements) alongside the hash so the caller can cross-check the zeroed
+ * __LINKEDIT fields of the packaged image against the pinned source's.
  * The zeroed fields are validated first (fail closed): __LINKEDIT must be
  * page-congruent (vmaddr vs fileoff), hold at least its file contents in
  * memory (vmsize >= filesize), contain the signature blob, and end exactly
  * at EOF on a signed image; no other segment may run into the signature
  * or past __LINKEDIT. Throws on anything that is not a well-formed thin
  * 64-bit Mach-O, or a signature that does not end exactly at EOF.
+ * @typedef {object} MachoLayout
+ * @property {string} hash hex SHA-256 code hash (signature truncated, rewritten fields zeroed)
+ * @property {{ name: string, vmaddr: number, vmsize: number, fileoff: number, filesize: number } | null} linkedit
+ * @property {{ off: number, size: number } | null} signature
+ * @property {number} pageSize
+ * @property {{ present: boolean, types: number[], sha256: string | null }} entitlements
  * @param {Buffer} bytes
- * @returns {string} hex SHA-256
+ * @returns {MachoLayout}
  */
 function machoThinHash(bytes) {
   const fail = (/** @type {string} */ why) => {
@@ -278,28 +293,50 @@ function machoThinHash(bytes) {
     if (signature.off + signature.size !== bytes.length) {
       fail(`signature ends at ${signature.off + signature.size}, file is ${bytes.length} bytes (trailing data?)`);
     }
-    // Entitlements are deliberately excluded from the hash: the pinned
-    // source carries none, but Tauri signs sidecars with the app's
-    // Entitlements.plist (allow-jit for the .NET JIT), so binding them
-    // would reject every legitimate signed build. The SuperBlob is still
-    // structurally validated (fail closed on malformed offsets/sizes);
-    // code bytes remain bound by the truncated hash, and entitlements are
-    // applied by our own trusted signing pipeline, not attacker input.
-    signatureEntitlementBlobs(bytes, signature, fail);
-    return sha256Bytes(copy.subarray(0, signature.off));
+    // Entitlements are excluded from the truncated code hash (the pinned
+    // source carries none, Tauri signs sidecars with the app's
+    // Entitlements.plist) but are NOT left unbound: their blobs are
+    // structurally validated here (fail closed on malformed offsets/sizes),
+    // extracted, and digest-bound by the caller against the per-target
+    // packaged-entitlements pin (DER + XML both). Code bytes remain bound
+    // by the truncated hash below.
+    const entitlements = entitlementsOf(signatureEntitlementBlobs(bytes, signature, fail));
+    return {
+      hash: sha256Bytes(copy.subarray(0, signature.off)),
+      linkedit, signature, pageSize, entitlements,
+    };
   }
-  return sha256Bytes(copy);
+  return {
+    hash: sha256Bytes(copy),
+    linkedit, signature, pageSize,
+    entitlements: { present: false, types: [], sha256: null },
+  };
+}
+
+/**
+ * Digest summary of the extracted entitlements blobs (sorted by SuperBlob
+ * offset): which slots (5 = XML, 7 = DER) are present and the SHA-256 over
+ * their concatenation in that order — the value pinned per macOS target.
+ * @param {Array<{ type: number, blob: Buffer }>} blobs
+ */
+function entitlementsOf(blobs) {
+  if (blobs.length === 0) return { present: false, types: [], sha256: null };
+  return {
+    present: true,
+    types: [...new Set(blobs.map((b) => b.type))].sort((a, b) => a - b),
+    sha256: sha256Bytes(Buffer.concat(blobs.map((b) => b.blob))),
+  };
 }
 
 /**
  * The entitlements blobs (CSSLOT_ENTITLEMENTS = 5 and its DER form = 7) of
- * an embedded-signature SuperBlob, in slot order. A signature that is not
- * a SuperBlob has no entitlements slot to bind and contributes nothing; a
- * malformed SuperBlob fails closed via `fail`.
+ * an embedded-signature SuperBlob, sorted by blob offset (the digest order).
+ * A signature that is not a SuperBlob has no entitlements slot to bind and
+ * contributes nothing; a malformed SuperBlob fails closed via `fail`.
  * @param {Buffer} bytes
  * @param {{ off: number, size: number }} signature
  * @param {(why: string) => never} fail
- * @returns {Buffer[]}
+ * @returns {Array<{ type: number, blob: Buffer }>}
  */
 function signatureEntitlementBlobs(bytes, signature, fail) {
   const { off: start, size } = signature;
@@ -312,20 +349,21 @@ function signatureEntitlementBlobs(bytes, signature, fail) {
   // bytes in an ad-hoc re-sign) and stay outside the hash, exactly as the
   // rest of the truncated signature does.
   if (12 + count * 8 > length) fail('signature SuperBlob index overruns the blob');
-  /** @type {Buffer[]} */
-  const blobs = [];
+  /** @type {Array<{ type: number, offset: number }>} */
   const wanted = [];
   for (let i = 0; i < count; i += 1) {
     const type = bytes.readUInt32BE(start + 12 + i * 8);
     const blobOff = bytes.readUInt32BE(start + 16 + i * 8);
-    if (type === 5 || type === 7) wanted.push(blobOff);
+    if (type === 5 || type === 7) wanted.push({ type, offset: blobOff });
   }
-  wanted.sort((a, b) => a - b);
-  for (const blobOff of wanted) {
+  wanted.sort((a, b) => a.offset - b.offset);
+  /** @type {Array<{ type: number, blob: Buffer }>} */
+  const blobs = [];
+  for (const { type, offset: blobOff } of wanted) {
     if (blobOff + 8 > length) fail('entitlements blob offset overruns the signature SuperBlob');
     const blobLength = bytes.readUInt32BE(start + blobOff + 4);
     if (blobLength < 8 || blobOff + blobLength > length) fail('entitlements blob overruns the signature SuperBlob');
-    blobs.push(bytes.subarray(start + blobOff, start + blobOff + blobLength));
+    blobs.push({ type, blob: bytes.subarray(start + blobOff, start + blobOff + blobLength) });
   }
   return blobs;
 }
@@ -347,7 +385,114 @@ function machoCodeHash(bytes) {
   if (isFat) {
     throw new Error('[depotdownloader] Cannot bind packaged Mach-O to the pinned source: fat binaries are not supported (the pinned DepotDownloader assets are thin per-target images). Refusing to execute it.');
   }
+  return machoThinHash(bytes).hash;
+}
+
+/**
+ * Full layout (code hash + __LINKEDIT sizing + signature + entitlements) of a
+ * thin Mach-O, with the same fail-closed validation. Fat rejection as above.
+ * @param {Buffer} bytes
+ */
+function machoLayout(bytes) {
+  const isFat = bytes.length >= 4 && (
+    (bytes[0] === 0xca && bytes[1] === 0xfe && bytes[2] === 0xba && bytes[3] === 0xbe)
+    || (bytes[0] === 0xbe && bytes[1] === 0xba && bytes[2] === 0xfe && bytes[3] === 0xca)
+  );
+  if (isFat) {
+    throw new Error('[depotdownloader] Cannot bind packaged Mach-O to the pinned source: fat binaries are not supported (the pinned DepotDownloader assets are thin per-target images). Refusing to execute it.');
+  }
   return machoThinHash(bytes);
+}
+
+/**
+ * Page-round `value` up to a multiple of `page` (values here are < 2^53).
+ * @param {number} value
+ * @param {number} page
+ * @returns {number}
+ */
+function roundUpToPage(value, page) {
+  return Math.ceil(value / page) * page;
+}
+
+/**
+ * Bind the packaged image's __LINKEDIT sizing (zeroed out of the code hash)
+ * to the pinned source's. codesign preserves the segment's vmaddr and its
+ * vmaddr/fileoff congruence when it re-signs — the signature is appended
+ * inside __LINKEDIT at EOF, so fileoff may only be read through that
+ * congruence, never trusted on its own — and grows filesize by exactly the
+ * signature-size delta, with vmsize following the same page-rounded span
+ * (vmsize - filesize padding is preserved modulo page rounding). Verified
+ * against both pinned macOS binaries re-signed with the app entitlements.
+ * @param {ReturnType<typeof machoLayout>} source
+ * @param {ReturnType<typeof machoLayout>} packaged
+ */
+function assertLinkeditBinding(source, packaged) {
+  const fail = /** @type {(why: string) => never} */ ((why) => {
+    throw new Error(`[depotdownloader] Packaged downloader __LINKEDIT does not bind to the pinned source: ${why}. Refusing to execute it.`);
+  });
+  const src = source.linkedit;
+  const pkg = packaged.linkedit;
+  if (!src || !pkg) {
+    throw new Error('[depotdownloader] Packaged downloader __LINKEDIT does not bind to the pinned source: missing __LINKEDIT segment on source or packaged image. Refusing to execute it.');
+  }
+  if (packaged.pageSize !== source.pageSize) {
+    fail(`page size differs (source ${source.pageSize}, packaged ${packaged.pageSize})`);
+  }
+  const page = source.pageSize;
+  // vmaddr is preserved by codesign — equality, hence also (vmaddr mod page).
+  if (pkg.vmaddr !== src.vmaddr) {
+    fail(`__LINKEDIT vmaddr ${pkg.vmaddr} differs from source vmaddr ${src.vmaddr} (codesign preserves vmaddr)`);
+  }
+  if (((pkg.vmaddr % page) + page) % page !== ((src.vmaddr % page) + page) % page) {
+    fail(`__LINKEDIT vmaddr mod page differs (source ${src.vmaddr % page}, packaged ${pkg.vmaddr % page})`);
+  }
+  // The vmaddr-fileoff congruence delta must be identical (with vmaddr equal
+  // this pins fileoff too; a shift of both by whole pages would still have
+  // to keep this delta, and the size checks below pin the segment end).
+  if (pkg.vmaddr - pkg.fileoff !== src.vmaddr - src.fileoff) {
+    fail(`__LINKEDIT vmaddr-fileoff congruence differs (source ${src.vmaddr - src.fileoff}, packaged ${pkg.vmaddr - pkg.fileoff})`);
+  }
+  // Signature growth accounting: the signature sits at the end of
+  // __LINKEDIT (each image internally validated to end the segment at EOF/signature
+  // end), so filesize grows by exactly the signature-size delta (an unsigned
+  // source counts as size 0), and vmsize grows by the page-rounded delta of
+  // the filesize span — i.e. equality of (vmaddr mod page, vmsize) after
+  // accounting for signature growth.
+  const sigDelta = (packaged.signature?.size ?? 0) - (source.signature?.size ?? 0);
+  if (pkg.filesize !== src.filesize + sigDelta) {
+    fail(`__LINKEDIT filesize ${pkg.filesize} is not source filesize ${src.filesize} plus signature-size delta ${sigDelta}`);
+  }
+  const expectedVmsize = src.vmsize + roundUpToPage(pkg.filesize, page) - roundUpToPage(src.filesize, page);
+  if (pkg.vmsize !== expectedVmsize) {
+    fail(`__LINKEDIT vmsize ${pkg.vmsize} differs from source vmsize ${src.vmsize} adjusted by the page-rounded signature-growth span (expected ${expectedVmsize})`);
+  }
+}
+
+/**
+ * Bind the packaged image's entitlements to the per-target pin: present iff
+ * the pin expects them, both slot 5 (XML) and slot 7 (DER) present when
+ * expected, and their sorted concatenation hashing to the pinned digest.
+ * @param {ReturnType<typeof machoLayout>} packaged
+ */
+function assertEntitlementsBinding(packaged) {
+  const fail = /** @type {(why: string) => never} */ ((why) => {
+    throw new Error(`[depotdownloader] Packaged downloader entitlements do not match the pin: ${why}. Refusing to execute it.`);
+  });
+  const expected = pin.packagedEntitlementsSha256 ?? null;
+  const actual = packaged.entitlements;
+  if (expected === null) {
+    if (actual.present) fail(`entitlements present (slots ${actual.types.join(',')}) but the pin for ${target} expects none`);
+    return;
+  }
+  if (!actual.present) {
+    fail(`no entitlements blobs in the packaged signature, but the pin for ${target} expects the app entitlements (digest ${expected})`);
+  }
+  if (!actual.types.includes(5) || !actual.types.includes(7)) {
+    fail(`entitlements slots present are [${actual.types.join(',')}], expected both 5 (XML) and 7 (DER)`);
+  }
+  if (actual.sha256 !== expected) {
+    fail(`entitlements digest ${actual.sha256} != pinned ${expected} for ${target} (packaged signing did not use src-tauri/Entitlements.plist, or the plist changed without re-pinning)`);
+  }
 }
 
 // 2. Packaged copy: read once through an open fd (fstat inode/size/mtime
@@ -393,6 +538,17 @@ try {
   if (sha256Bytes(readFileSync(execBinary)) !== packagedDigest) {
     throw new Error('[depotdownloader] Verified temp copy of the packaged downloader does not match the hashed bytes; refusing to execute it.');
   }
+  if (isMac) {
+    // Entitlements + __LINKEDIT binding apply on every macOS path (present
+    // iff the pin expects them): an unsigned packaged copy identical to the
+    // pinned download would otherwise slip past the signature branch below
+    // carrying no app entitlements at all.
+    const packagedLayout = machoLayout(packagedBytes);
+    assertEntitlementsBinding(packagedLayout);
+    if (packagedDigest !== pin.exeSha256) {
+      assertLinkeditBinding(machoLayout(sourceBytes), packagedLayout);
+    }
+  }
   if (packagedDigest !== pin.exeSha256) {
     if (isWindows) {
       throw new Error(
@@ -419,8 +575,8 @@ try {
     }
     console.warn(
       `[depotdownloader] Packaged macOS downloader digest ${packagedDigest} differs from the pinned download ` +
-        `${pin.exeSha256} (expected after ad-hoc signing); packaged code hash matches the verified source ` +
-        `and codesign --verify passed.`,
+        `${pin.exeSha256} (expected after ad-hoc signing); packaged code hash matches the verified source, ` +
+        `entitlements and __LINKEDIT bind to the pin/source, and codesign --verify passed.`,
     );
   }
 

@@ -211,10 +211,21 @@ describe('services/updates', () => {
     checkMock.mockResolvedValue(update);
     await m.checkForUpdate();
     const order: string[] = [];
-    messageMock.mockImplementationOnce(async () => { order.push('message'); });
+    // Hold the dialog pending: the restart must wait for message() to settle
+    // (an unawaited message() would relaunch — exiting this process — before
+    // the user ever saw why, and a dropped await would hide that entirely).
+    let releaseMessage!: () => void;
+    const messageGate = new Promise<void>((resolve) => { releaseMessage = resolve; });
+    messageMock.mockImplementationOnce(async () => { order.push('message'); await messageGate; });
     invokeMock.mockImplementation(async (cmd: string) => { order.push(cmd); });
     update.install.mockRejectedValueOnce(new Error('admin prompt cancelled'));
-    await expect(m.installUpdate(() => {})).rejects.toThrow('admin prompt cancelled');
+    const installing = m.installUpdate(() => {});
+    const assertion = expect(installing).rejects.toThrow('admin prompt cancelled');
+    await vi.waitFor(() => expect(order).toContain('message'));
+    expect(order).not.toContain('restart_app_after_update');
+    expect(invokeMock).not.toHaveBeenCalledWith('restart_app_after_update');
+    releaseMessage();
+    await assertion;
     expect(messageMock).toHaveBeenCalledWith(expect.stringContaining('admin prompt cancelled'), expect.anything());
     expect(invokeMock).toHaveBeenCalledWith('restart_app_after_update');
     // Relaunching exits this process, so the dialog must be shown first.

@@ -1,4 +1,5 @@
 import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { Images, Search, X } from 'lucide-react';
 import { isCancelMessage, useAppStore, type SteamDownloadProgress } from '../../store/useAppStore';
 import { toast } from '../../store/feedback';
@@ -9,7 +10,7 @@ import { Dropdown } from '../Dropdown';
 import { LocalImport } from '../LocalImport';
 import { ViewHeader, SegmentedControl } from '../ui';
 import { VirtualGrid } from '../VirtualGrid';
-import { DownloadCard, WallpaperCard } from '../WallpaperCard';
+import { DownloadCard, WallpaperCard, clearDownloadRetrying, isDownloadRetrying, markDownloadRetrying, useRetryingDownloads } from '../WallpaperCard';
 import { ensureApplicationTrusted } from '../applicationTrust';
 
 type LibraryFilter = 'all' | 'favorites' | 'playlists' | WallpaperType;
@@ -217,17 +218,20 @@ export const AllWallpapersView: React.FC<{
         recoverDownloadFocus();
       });
   }, [cancelWorkshopDownload, recoverDownloadFocus]);
-  const [retryingDownloads, setRetryingDownloads] = useState<ReadonlySet<string>>(new Set());
+  // Shared with the Workshop view's Downloads list (one registry keyed by
+  // workshop id): a retry started on either surface disables both, and a
+  // remount mid-retry still sees (and later clears) the mark.
+  const retryingDownloads = useRetryingDownloads();
   const retryDownload = useCallback((workshopId: string) => {
-    if (retryingDownloads.has(workshopId)) return;
-    setRetryingDownloads((set) => new Set(set).add(workshopId));
+    if (isDownloadRetrying(workshopId)) return;
+    markDownloadRetrying(workshopId);
     downloadWorkshopItem(workshopId)
       .catch((e) => { if (!isCancelMessage(e)) toast.error(e, 'Download failed'); })
       .finally(() => {
-        setRetryingDownloads((set) => { const next = new Set(set); next.delete(workshopId); return next; });
+        clearDownloadRetrying(workshopId);
         recoverDownloadFocus();
       });
-  }, [downloadWorkshopItem, retryingDownloads, recoverDownloadFocus]);
+  }, [downloadWorkshopItem, recoverDownloadFocus]);
 
   const applySeq = useRef(0);
   const apply = useCallback(async (id: string) => {
@@ -266,8 +270,10 @@ export const AllWallpapersView: React.FC<{
       () => {
         toast.success(next ? 'Added to favorites' : 'Removed from favorites');
         // Un-starring under the Favorites filter unmounts the focused card: move
-        // focus to the search box instead of dropping it on <body>.
-        if (!next && filter === 'favorites') searchRef.current?.focus();
+        // focus to the search box instead of dropping it on <body> — but only
+        // reclaim focus actually lost to <body>, never steal it from wherever
+        // the user has since put it (same body-only guard as the failure path).
+        if (!next && filter === 'favorites' && document.activeElement === document.body) searchRef.current?.focus();
       },
       (err) => {
         toast.error(err, 'Could not update favorites');
@@ -303,13 +309,26 @@ export const AllWallpapersView: React.FC<{
     if (wasLoadFailed.current && !loadFailed && document.activeElement === document.body) searchRef.current?.focus();
     wasLoadFailed.current = loadFailed;
   }, [loadFailed]);
+  // `loaded && !loadFailed` is not proof the playlist list actually arrived:
+  // the store loads playlist_list soft (a failure lands as null → the prior,
+  // possibly empty, list), so a stored 'playlists' filter could be normalized
+  // away over a failed playlist load. Gate on our own playlist_list success
+  // (the store exposes no playlistsLoaded flag; see the integration note).
+  const [playlistsLoaded, setPlaylistsLoaded] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    invoke<Playlist[]>('playlist_list')
+      .then(() => { if (alive) setPlaylistsLoaded(true); })
+      .catch(() => { if (alive) setPlaylistsLoaded(false); });
+    return () => { alive = false; };
+  }, []);
   // A stored type/playlist filter whose entries no longer exist displays as
   // "all" (see `filter` above) without updating state: normalize the stored
   // selection (persisting 'all') once the library has actually loaded, so a
   // later install cannot silently resurrect a filter the user no longer sees.
   useEffect(() => {
-    if (loaded && !loadFailed && filter !== selectedFilter) setFilter(filter);
-  }, [loaded, loadFailed, filter, selectedFilter]);
+    if (loaded && !loadFailed && playlistsLoaded && filter !== selectedFilter) setFilter(filter);
+  }, [loaded, loadFailed, playlistsLoaded, filter, selectedFilter]);
 
   // Stable across renders that don't change what a tile shows, so memoized cards can skip.
   const renderEntry = useCallback((entry: Entry, cell: { index: number; tabIndex: 0 | -1 }) => entry.kind === 'download' ? (

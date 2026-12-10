@@ -166,19 +166,39 @@ pub fn rasterize_overlay(
         );
     }
     // Right: album name above the camera settings.
+    // Room beside the clock column, shared by the exif line and the album
+    // block: neither may run into the clock.
+    let room = if left_column > 0.0 {
+        right - (left + left_column + layout.margin * 1.5)
+    } else {
+        right - left
+    };
     let mut y = bottom;
     if let Some(exif) = &text.exif {
-        draw_line(
-            &mut cover,
-            w,
-            h,
-            &fonts.sans,
-            layout.exif_px,
-            exif,
-            right,
-            y,
-            true,
-        );
+        // The camera-settings line is clamped to the room with an ellipsis
+        // (one line via `wrap_words`, like the album text below) instead of
+        // running unwrapped over the clock column.
+        let max_width = if room.is_finite() && room > 0.0 {
+            room
+        } else {
+            width as f32 * 0.25
+        };
+        let lines = wrap_words(exif, max_width, 1, |s| {
+            line_width(&fonts.sans, layout.exif_px, s)
+        });
+        if let Some(line) = lines.first() {
+            draw_line(
+                &mut cover,
+                w,
+                h,
+                &fonts.sans,
+                layout.exif_px,
+                line,
+                right,
+                y,
+                true,
+            );
+        }
         y -= layout.exif_px * 1.9;
     }
     if let Some(album) = &text.album {
@@ -187,11 +207,6 @@ pub fn rasterize_overlay(
             .exif
             .as_deref()
             .map_or(0.0, |e| line_width(&fonts.sans, layout.exif_px, e));
-        let room = if left_column > 0.0 {
-            right - (left + left_column + layout.margin * 1.5)
-        } else {
-            right - left
-        };
         let max_width = album_wrap_width(width as f32, exif_width, room);
         let lines = wrap_words(album, max_width, ALBUM_MAX_LINES, |s| {
             line_width(&fonts.serif, layout.album_px, s)

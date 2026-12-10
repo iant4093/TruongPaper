@@ -244,7 +244,40 @@ fn point_along(origin: Vec3, dir: Vec3, mut dist: f64) -> Vec3 {
         if p.is_finite() {
             dist *= 10.0;
         } else {
-            dist *= 1e-3;
+            // The old fixed `1e-3` shrink steps over the finite-and-distinct
+            // window when the origin sits within a few ulps of f32::MAX (the
+            // window between the f32 spacing at that magnitude and the
+            // overflow threshold can be narrower than the 1000x step).
+            // Binary-search the largest distance whose point is still finite
+            // (the finite predicate is monotone: the feasible set is an
+            // interval containing 0), which lands inside that window whenever
+            // one exists.
+            let at = |d: f64| {
+                Vec3::new(
+                    (origin.x as f64 + dir.x as f64 * d) as f32,
+                    (origin.y as f64 + dir.y as f64 * d) as f32,
+                    (origin.z as f64 + dir.z as f64 * d) as f32,
+                )
+            };
+            let (mut lo, mut hi) = (0.0f64, dist);
+            for _ in 0..80 {
+                let mid = (lo + hi) / 2.0;
+                if mid <= lo || mid >= hi {
+                    break;
+                }
+                if at(mid).is_finite() {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            let candidate = at(lo);
+            if candidate.is_finite() && candidate != origin {
+                return candidate;
+            }
+            // No finite-and-distinct point exists along `dir` (or `dir` is
+            // unusable): fall through to the explicit axis-step fallback.
+            break;
         }
     }
     // Escalation exhausted (pathological magnitudes): fall back to an explicit axis
@@ -406,6 +439,53 @@ fn add_vec3_clamped(a: Vec3, b: Vec3) -> Vec3 {
     Vec3::new(comp(a.x, b.x), comp(a.y, b.y), comp(a.z, b.z))
 }
 
+/// Shifts an eye/center pair by `off` while preserving the eye→center delta:
+/// the delta is clamped first (uniformly scaled into the finite f32 component
+/// range so its direction survives), then the shifted pair is clamped into
+/// range by moving *both* points by the same per-component overflow, so the
+/// delta is unchanged. Clamping eye and center independently (the old
+/// behaviour) silently collapsed the delta component whenever either point
+/// saturated, rotating the view direction.
+fn shifted_eye_center(eye: Vec3, center: Vec3, off: Vec3) -> (Vec3, Vec3) {
+    if !eye.is_finite() || !center.is_finite() || !off.is_finite() {
+        return (add_vec3_clamped(eye, off), add_vec3_clamped(center, off));
+    }
+    let mut delta = [
+        center.x as f64 - eye.x as f64,
+        center.y as f64 - eye.y as f64,
+        center.z as f64 - eye.z as f64,
+    ];
+    let max_abs = delta.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if max_abs > f32::MAX as f64 && max_abs.is_finite() {
+        let scale = f32::MAX as f64 / max_abs;
+        for d in &mut delta {
+            *d *= scale;
+        }
+    }
+    let eye = eye.to_array();
+    let off = off.to_array();
+    let (mut new_eye, mut new_center) = ([0f32; 3], [0f32; 3]);
+    for i in 0..3 {
+        let mut e = eye[i] as f64 + off[i] as f64;
+        let mut c = e + delta[i];
+        // Move both points by the same overflow so `c - e == delta[i]` exactly.
+        let hi = f32::MAX as f64;
+        let lo = f32::MIN as f64;
+        if c > hi || e > hi {
+            let shift = e.max(c) - hi;
+            e -= shift;
+            c -= shift;
+        } else if c < lo || e < lo {
+            let shift = lo - e.min(c);
+            e += shift;
+            c += shift;
+        }
+        new_eye[i] = e.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+        new_center[i] = c.clamp(f32::MIN as f64, f32::MAX as f64) as f32;
+    }
+    (Vec3::from(new_eye), Vec3::from(new_center))
+}
+
 /// `Mat4::look_at_rh` built manually from an f64-normalised basis: glam's
 /// `look_at_rh` normalises `center - eye` in f32, whose squared length
 /// overflows to infinity for the (already re-anchored, huge) eye/center pairs
@@ -555,7 +635,10 @@ impl CameraState {
         if !self.time.is_finite() {
             self.time = 0.0;
         }
-        self.time += dt;
+        // Saturating accumulation in f64: a near-MAX `time` plus a large
+        // finite `dt` overflowed f32 to infinity, poisoning the shake phase
+        // (and resetting the clock to 0 on the next step).
+        self.time = (self.time as f64 + dt as f64).clamp(0.0, f32::MAX as f64) as f32;
         if pointer.is_finite() {
             self.pointer = pointer;
         }
@@ -2165,13 +2248,14 @@ impl SceneGraph {
                 // Eye/center + offset in f64 (clamped), *then* sanitised: adding
                 // in f32 first overflowed a huge eye to infinity before the
                 // sanitiser ever saw it.
+                let (shifted_eye, shifted_center) = shifted_eye_center(eye, center, off);
                 let (fov_degrees, aspect, nearz, farz, eye, center, up) = sane_perspective_params(
                     fov_degrees,
                     aspect,
                     nearz,
                     farz,
-                    add_vec3_clamped(eye, off),
-                    add_vec3_clamped(center, off),
+                    shifted_eye,
+                    shifted_center,
                     up,
                 );
                 mat4_mul_sane(

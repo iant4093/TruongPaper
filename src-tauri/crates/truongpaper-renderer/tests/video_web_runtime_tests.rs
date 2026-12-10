@@ -605,3 +605,37 @@ fn runtime_kind_parses_project_types() {
     assert!(!WallpaperRuntimeKind::Scene.uses_webview());
     assert_eq!(WallpaperRuntimeKind::Application.as_str(), "application");
 }
+
+#[test]
+fn reserved_video_host_fold_covers_dotted_i_and_83_aliases() {
+    // Dotted capital İ (U+0130) folds to plain i like the VFS fold_case.
+    assert!(is_reserved_video_host_path("__v\u{130}deo_host__.html"));
+    assert!(is_reserved_video_host_path("__VIDEO_HOST__.HTML"));
+    // 8.3 aliases, any digit run, HT* extensions.
+    assert!(is_reserved_video_host_path("__VIDE~1.HTM"));
+    assert!(is_reserved_video_host_path("__vide~42.html"));
+    assert!(is_reserved_video_host_path("__VIDE~3.HT"));
+    assert!(!is_reserved_video_host_path("__VIDE~X.HTM"));
+    assert!(!is_reserved_video_host_path("__VIDE~1.PNG"));
+    assert!(!is_reserved_video_host_path("__VIDE~1HTM"));
+}
+
+#[test]
+fn loop_clock_survives_overflow_and_poisoned_positions() {
+    // Huge dt overflowing to infinity: saturated wraps, finite restart.
+    let mut clock = VideoLoopClock::new(10.0);
+    assert_eq!(clock.advance(1e308, 2.0), u32::MAX);
+    assert!(clock.position_secs.is_finite());
+    // A poisoned preset position recovers instead of staying NaN.
+    let mut poisoned = VideoLoopClock::new(4.0);
+    poisoned.position_secs = f64::NAN;
+    assert_eq!(poisoned.advance(1.0, 1.0), 0);
+    assert_eq!(poisoned.position_secs, 1.0);
+    poisoned.position_secs = f64::INFINITY;
+    assert_eq!(poisoned.advance(1.0, 1.0), 0);
+    assert_eq!(poisoned.position_secs, 1.0);
+    // Subnormal duration: wrap count saturates, remainder stays finite.
+    let mut tiny = VideoLoopClock::new(5e-324);
+    assert_eq!(tiny.advance(1.0, 1.0), u32::MAX);
+    assert!(tiny.position_secs.is_finite());
+}

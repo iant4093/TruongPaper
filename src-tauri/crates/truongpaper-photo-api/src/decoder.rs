@@ -8,7 +8,7 @@
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Seek};
+use std::io::{BufRead, BufReader, Cursor, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::{PhotoApiError, PhotoApiResult};
@@ -22,6 +22,55 @@ pub const MIN_TEXTURE_DIMENSION: u32 = 2048;
 pub const MAX_DECODE_DIMENSION: u32 = 16384;
 /// Largest total decoded byte size accepted before allocation.
 pub const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest WebP `EXIF` chunk accepted before a decoder is created. The `image` crate's
+/// WebP wrapper reads the whole EXIF chunk into memory when `orientation()` is asked for
+/// (sized by the chunk's untrusted u32 length, under image-webp's default
+/// `usize::MAX` memory limit, which the `image` wrapper does not expose a setter for), so
+/// the RIFF chunk table is pre-scanned and an oversized EXIF chunk is rejected up front.
+pub const MAX_WEBP_EXIF_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Whether the seekable input is a WebP whose `EXIF` RIFF chunk exceeds
+/// [`MAX_WEBP_EXIF_BYTES`]. Only chunk headers are read (8 bytes per chunk, seeking over
+/// payloads); the reader position is restored before returning.
+fn webp_exif_chunk_over_limit<R: BufRead + Seek>(reader: &mut R) -> bool {
+    let Ok(start) = reader.stream_position() else {
+        return false;
+    };
+    let restore = |reader: &mut R| {
+        let _ = reader.seek(SeekFrom::Start(start));
+    };
+    let mut header = [0u8; 12];
+    if reader.read_exact(&mut header).is_err() {
+        restore(reader);
+        return false;
+    }
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WEBP" {
+        restore(reader);
+        return false;
+    }
+    let riff_end = u64::from(u32::from_le_bytes([
+        header[4], header[5], header[6], header[7],
+    ]))
+    .saturating_add(8);
+    let mut offset = 12u64;
+    while offset.saturating_add(8) <= riff_end {
+        if reader.seek(SeekFrom::Start(offset)).is_err() {
+            break;
+        }
+        let mut chunk = [0u8; 8];
+        if reader.read_exact(&mut chunk).is_err() {
+            break;
+        }
+        let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        if &chunk[0..4] == b"EXIF" && size > MAX_WEBP_EXIF_BYTES {
+            restore(reader);
+            return true;
+        }
+        offset = offset.saturating_add(8 + size + (size & 1));
+    }
+    restore(reader);
+    false
+}
 
 /// Rejects a decoder whose header declares absurd dimensions/total_bytes, before
 /// `from_decoder` allocates the full pixel buffer from those untrusted numbers.
@@ -53,9 +102,17 @@ fn swaps_axes(orientation: Orientation) -> bool {
 
 /// Reads the image header + EXIF Orientation (1..8) from any seekable reader without decoding
 /// pixels. Swaps `(width, height)` when the orientation is 5, 6, 7 or 8.
-pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(reader: R) -> Option<(u32, u32)> {
+pub fn inspect_display_dimensions_from_reader<R: BufRead + Seek>(
+    mut reader: R,
+) -> Option<(u32, u32)> {
+    if webp_exif_chunk_over_limit(&mut reader) {
+        return None;
+    }
     let reader = ImageReader::new(reader).with_guessed_format().ok()?;
     let mut decoder = reader.into_decoder().ok()?;
+    // Limits BEFORE orientation(): asking a WebP decoder for its orientation materializes
+    // the EXIF chunk, so an oversized header must be rejected without ever reaching it.
+    check_decoder_limits(&decoder).ok()?;
     let (raw_w, raw_h) = decoder.dimensions();
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     if swaps_axes(orientation) {
@@ -94,15 +151,20 @@ pub fn effective_max_dimension(device_max_texture_dim_2d: u32) -> u32 {
     }
 }
 
-fn decode_oriented<R: BufRead + Seek>(reader: R) -> PhotoApiResult<DynamicImage> {
+fn decode_oriented<R: BufRead + Seek>(mut reader: R) -> PhotoApiResult<DynamicImage> {
+    if webp_exif_chunk_over_limit(&mut reader) {
+        return Err(PhotoApiError::Rejected(format!(
+            "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
+        )));
+    }
     let reader = ImageReader::new(reader)
         .with_guessed_format()
         .map_err(PhotoApiError::Io)?;
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     check_decoder_limits(&decoder)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut dyn_img =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     dyn_img.apply_orientation(orientation);
@@ -137,14 +199,20 @@ pub fn decode_photo_for_wgpu_fitted(
     device_max_texture_dim_2d: u32,
     target: impl FnOnce((u32, u32)) -> (u32, u32),
 ) -> PhotoApiResult<DecodedGpuPhoto> {
-    let reader = ImageReader::new(BufReader::new(File::open(path)?))
+    let mut buf_reader = BufReader::new(File::open(path)?);
+    if webp_exif_chunk_over_limit(&mut buf_reader) {
+        return Err(PhotoApiError::Rejected(format!(
+            "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
+        )));
+    }
+    let reader = ImageReader::new(buf_reader)
         .with_guessed_format()
         .map_err(PhotoApiError::Io)?;
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     check_decoder_limits(&decoder)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut img =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     let swap = swaps_axes(orientation);
@@ -178,14 +246,20 @@ pub fn decode_photo_for_wgpu_fitted(
 
 /// Encodes a display-oriented JPEG for the app UI, capped at 800 pixels on either edge.
 pub fn encode_photo_preview(path: &Path) -> PhotoApiResult<Vec<u8>> {
-    let reader = ImageReader::new(BufReader::new(File::open(path)?))
+    let mut buf_reader = BufReader::new(File::open(path)?);
+    if webp_exif_chunk_over_limit(&mut buf_reader) {
+        return Err(PhotoApiError::Rejected(format!(
+            "WebP EXIF chunk exceeds the {MAX_WEBP_EXIF_BYTES}-byte limit"
+        )));
+    }
+    let reader = ImageReader::new(buf_reader)
         .with_guessed_format()
         .map_err(PhotoApiError::Io)?;
     let mut decoder = reader
         .into_decoder()
         .map_err(|e| PhotoApiError::Decode(e.to_string()))?;
-    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     check_decoder_limits(&decoder)?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image =
         DynamicImage::from_decoder(decoder).map_err(|e| PhotoApiError::Decode(e.to_string()))?;
     // Shrunk first, rotated after: the 800 px box is square, so the order does not change the
@@ -354,6 +428,37 @@ mod tests {
         // A genuine small device limit is respected, not floored to 2048.
         assert_eq!(effective_max_dimension(512), 512);
         assert_eq!(effective_max_dimension(0), 2048);
+    }
+
+    #[test]
+    fn webp_exif_prescan_caps_chunk_and_restores_position() {
+        fn webp_with_exif(exif_size: u32) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"RIFF");
+            v.extend_from_slice(&((20 + exif_size) as u32).to_le_bytes());
+            v.extend_from_slice(b"WEBP");
+            v.extend_from_slice(b"EXIF");
+            v.extend_from_slice(&exif_size.to_le_bytes());
+            v
+        }
+        // Oversized chunk header (no payload needed: the length alone convicts it).
+        let mut cursor = Cursor::new(webp_with_exif(9 * 1024 * 1024));
+        assert!(webp_exif_chunk_over_limit(&mut cursor));
+        assert_eq!(cursor.position(), 0);
+        // Within the cap: not flagged, position restored.
+        let mut cursor = Cursor::new(webp_with_exif(1024));
+        assert!(!webp_exif_chunk_over_limit(&mut cursor));
+        assert_eq!(cursor.position(), 0);
+        // Non-WebP input is never flagged.
+        let jpeg = make_jpeg(8, 8);
+        let mut cursor = Cursor::new(jpeg);
+        assert!(!webp_exif_chunk_over_limit(&mut cursor));
+        assert_eq!(cursor.position(), 0);
+        // The inspect path rejects the oversized-EXIF WebP without decoding.
+        assert_eq!(
+            inspect_display_dimensions_from_bytes(&webp_with_exif(9 * 1024 * 1024)),
+            None
+        );
     }
 
     #[test]

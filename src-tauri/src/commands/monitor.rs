@@ -344,17 +344,24 @@ async fn lock_new_wallpaper_write_targets(
     }
 }
 
-/// The persisted `(user_paused, volume)` for one monitor: the per-monitor pause override
-/// or the global flag, and the stored volume when present and valid.
-fn persisted_pause_volume(state: &AppState, monitor_id: &str) -> (bool, Option<f32>) {
-    let conn = state.db.lock();
-    let pause = crate::controls::load_pause(&conn);
+/// The persisted `(user_paused, volume)` for one monitor over an already-locked
+/// connection (per-monitor pause override or the global flag; stored volume when
+/// present and valid): callers hold the DB lock across the read *and* the host
+/// setters that follow it (see [`seed_persisted_pause_volume`]) — pause/volume
+/// writers persist under the same lock and apply to the host while still holding
+/// it, so a value read here is either already fully applied to the host or the
+/// writer is still blocked, never a half-landed stale one.
+fn persisted_pause_volume_locked(
+    conn: &rusqlite::Connection,
+    monitor_id: &str,
+) -> (bool, Option<f32>) {
+    let pause = crate::controls::load_pause(conn);
     let paused = pause
         .monitors
         .get(monitor_id)
         .copied()
         .unwrap_or(pause.global);
-    let volume = crate::controls::load_monitor_volumes(&conn)
+    let volume = crate::controls::load_monitor_volumes(conn)
         .get(monitor_id)
         .copied()
         .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
@@ -376,20 +383,24 @@ fn seed_persisted_pause_volume(state: &AppState, monitor_id: &str) {
         targets.push(routed);
     }
     for id in targets {
+        // Hold the DB lock across the read, the generation re-checks and both host
+        // setters: pause/volume writers (`apply_user_pause` / `monitor_set_volume`)
+        // persist-then-set under this same lock, so no fresher writer can land between
+        // the read and the setters and then be overwritten with the stale snapshot
+        // (which would diverge host/DB permanently once generation > 0, where the
+        // generation guard here no longer protects the entry). The generation is
+        // re-checked immediately before each setter for the remaining install race.
+        let conn = state.db.lock();
         if state.host.monitor(&id).is_some_and(|rt| rt.generation != 0) {
             continue;
         }
-        let (paused, _) = persisted_pause_volume(state, &id);
+        let (paused, volume) = persisted_pause_volume_locked(&conn, &id);
         // Re-check right before the write: a runtime installed since the check above
         // must not have its (newer) pause clobbered by these persisted values.
         if state.host.monitor(&id).is_some_and(|rt| rt.generation != 0) {
             continue;
         }
         state.host.set_user_paused(Some(&id), paused);
-        // At the second setter's time, re-read the persisted volume and re-check the
-        // generation: a concurrent pause/volume writer (persist-first, then host) may
-        // have landed between the two setters, and its fresh persisted value wins.
-        let (_, volume) = persisted_pause_volume(state, &id);
         if let Some(volume) = volume {
             if state.host.monitor(&id).is_some_and(|rt| rt.generation != 0) {
                 continue;
@@ -1004,11 +1015,31 @@ fn directory_files_js(
         }
         let dir = install_dir.join(rel_path);
         // A symlinked/junctioned folder inside the install dir must not be followed out
-        // of it: canonical containment is what authorizes enumerating the folder.
-        if !crate::commands::library::is_strictly_within(&dir, install_dir) {
+        // of it: canonical containment is what authorizes enumerating the folder. The
+        // canonical check alone is not enough — `read_dir` on the lexical path would
+        // re-resolve whatever the components point at *now*, so a symlink swapped in
+        // after the check would be enumerated instead. Open the canonical directory
+        // no-follow (component-wise `openat` on Unix, final-path-verified handle on
+        // Windows), confirm it is a directory, then re-canonicalize and compare
+        // immediately before reading so a swapped component is refused.
+        let (Ok(canon_dir), Ok(canon_parent)) = (dir.canonicalize(), install_dir.canonicalize())
+        else {
+            continue;
+        };
+        if canon_dir == canon_parent || !canon_dir.starts_with(&canon_parent) {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Ok(handle) = crate::photo_preview::open_no_follow_sync(&canon_dir) else {
+            continue;
+        };
+        if !handle.metadata().is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        drop(handle);
+        if canon_dir.canonicalize().ok() != Some(canon_dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&canon_dir) else {
             continue;
         };
         let base = rel.trim_end_matches('/');
@@ -1232,6 +1263,23 @@ async fn start_wallpaper_runtime(
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| format!("Could not start '{}': {e}", item.title))?;
+            let mut process = process;
+            // The rect and the monitor's presence were captured before the (potentially
+            // long) hash above: recheck both now — after the hash, before activating —
+            // and kill the just-spawned process instead of activating a wallpaper sized
+            // for a display that moved, resized or disconnected meanwhile.
+            let still_current = live_monitors(app)
+                .iter()
+                .find(|m| m.id == monitor_id)
+                .map(crate::host::application_rect)
+                == Some(rect);
+            if !still_current {
+                process.stop();
+                return Err(format!(
+                    "Monitor '{monitor_id}' changed while '{title}' was being checked; not starting it",
+                    title = item.title
+                ));
+            }
             activate()?;
             host.set_runtime(
                 monitor_id,
@@ -1443,6 +1491,13 @@ pub(crate) async fn show_photo(
     monitor_id: &str,
     draw_new: bool,
 ) -> Result<(), String> {
+    // Updater install window: gate at entry and again at the spawn points below (a
+    // decode/rotation await can straddle the shutdown), register as a photo apply in
+    // flight so the updater drain waits for us, and bump the host epoch so the drain's
+    // quiet-window observes this apply even before anything is installed.
+    crate::commands::updater::ensure_not_updater_shutdown()?;
+    let _photo_guard = crate::commands::photo::PhotoApplyGuard::new();
+    state.host.wake();
     let (_, transition) = settings_modes(state);
     let current = if draw_new {
         None
@@ -1477,6 +1532,7 @@ pub(crate) async fn show_photo(
             let source = set_photo_host_source(state, monitor_id)?;
             crate::commands::photo::set_host_caption(app, state, &item);
             if !on_screen {
+                crate::commands::updater::ensure_not_updater_shutdown()?;
                 crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
                 state.host.set_photo(monitor_id, path, decoded);
             }
@@ -1502,6 +1558,7 @@ pub(crate) async fn show_photo(
                         crate::commands::photo::decode_for_desktop(&state.host, &path).await;
                     let source = set_photo_host_source(state, monitor_id)?;
                     crate::commands::photo::set_host_caption(app, state, &item);
+                    crate::commands::updater::ensure_not_updater_shutdown()?;
                     crate::accent::photo_shown(app, monitor_id, &path, decoded.as_deref());
                     state.host.set_photo(monitor_id, path, decoded);
                     // Like every other apply path: tell listeners what is on screen now.
@@ -1516,9 +1573,24 @@ pub(crate) async fn show_photo(
                     );
                     return Ok(());
                 }
-                if let Some(previous) = state.host.monitor(monitor_id).filter(|rt| {
-                    !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
-                }) {
+                // Look for the previous non-photo runtime on the entry the photo
+                // install actually lands on: in span mode a Scene drawn spanned
+                // lives on the span source's entry, and the target entry's own
+                // runtime (often Photo/None) would miss it, leaving the persisted
+                // PhotoApi source over the scene still on screen.
+                let routed = state.host.route_apply(monitor_id, true);
+                let previous = state
+                    .host
+                    .monitor(&routed)
+                    .filter(|rt| {
+                        !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
+                    })
+                    .or_else(|| {
+                        state.host.monitor(monitor_id).filter(|rt| {
+                            !matches!(rt.active, ActiveRuntime::None | ActiveRuntime::Photo { .. })
+                        })
+                    });
+                if let Some(previous) = previous {
                     db::set_monitor_source(&state.db.lock(), monitor_id, &previous.source)?;
                     return Err(err);
                 }
@@ -1824,7 +1896,12 @@ pub async fn monitors_list(
     // the entry is still generation 0 / absent. A runtime installed after the snapshot
     // (generation > 0) is never clobbered.
     for (monitor_id, _paused_snapshot, _volume_snapshot) in seeded {
-        let (paused, _) = persisted_pause_volume(&state, &monitor_id);
+        // Hold the DB lock across the fresh read, the generation re-checks and both
+        // host setters (see `seed_persisted_pause_volume`): writers persist-then-set
+        // under this lock, so the values read here cannot be a stale snapshot a writer
+        // has already superseded on the host.
+        let conn = state.db.lock();
+        let (paused, volume) = persisted_pause_volume_locked(&conn, &monitor_id);
         if state
             .host
             .monitor(&monitor_id)
@@ -1833,7 +1910,6 @@ pub async fn monitors_list(
             continue;
         }
         state.host.set_user_paused(Some(&monitor_id), paused);
-        let (_, volume) = persisted_pause_volume(&state, &monitor_id);
         if let Some(volume) = volume {
             if state
                 .host
@@ -1990,10 +2066,17 @@ pub(crate) fn apply_user_pause(
     }
     // Persist first (mirroring `monitor_set_volume`): if the write fails, the host
     // keeps the old pause instead of diverging from the database until restart, and
-    // no host rollback is needed because the host was never touched.
-    crate::controls::persist_pause(&state.db.lock(), monitor_id.as_deref(), paused)
-        .map_err(|err| err.to_string())?;
-    state.host.set_user_paused(monitor_id.as_deref(), paused);
+    // no host rollback is needed because the host was never touched. The DB lock is
+    // held across persist + host setter, so two concurrent writers cannot interleave
+    // persist-A, persist-B, host-B, host-A and leave host/DB diverged (and the
+    // pause/volume seeders, which take the same lock, cannot apply a stale snapshot
+    // over this write either).
+    {
+        let conn = state.db.lock();
+        crate::controls::persist_pause(&conn, monitor_id.as_deref(), paused)
+            .map_err(|err| err.to_string())?;
+        state.host.set_user_paused(monitor_id.as_deref(), paused);
+    }
     let _ = app.emit(
         EVENT_PLAYBACK_PAUSE_CHANGED,
         PlaybackPauseChanged { monitor_id, paused },
@@ -2021,9 +2104,14 @@ pub async fn monitor_set_volume(
     let volume = crate::controls::validate_volume(volume)?;
     ensure_live_monitor(&app, &monitor_id)?;
     // Persist first: if the write fails the host keeps the old volume instead of diverging
-    // from the database until restart.
-    crate::controls::persist_monitor_volume(&state.db.lock(), &monitor_id, volume)?;
-    state.host.set_monitor_volume(&monitor_id, volume);
+    // from the database until restart. The DB lock is held across persist + host setter
+    // (see `apply_user_pause`) so concurrent writers/seeders cannot leave host/DB
+    // diverged by interleaving their persist and setter steps.
+    {
+        let conn = state.db.lock();
+        crate::controls::persist_monitor_volume(&conn, &monitor_id, volume)?;
+        state.host.set_monitor_volume(&monitor_id, volume);
+    }
     Ok(())
 }
 
